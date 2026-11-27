@@ -1200,7 +1200,7 @@
   ;:  weld
     (expect-eq !>(`path`/page) !>((kind-root:ls %page)))
     (expect-eq !>(`@ta`%code) !>((kind-leaf:ls %page)))
-    (expect-eq !>(`(list share-kind:ls)`~[%page]) !>(kinds:ls))
+    (expect-eq !>(`(list share-kind:ls)`~[%page %know]) !>(kinds:ls))
     (expect-eq !>(`path`/apps/x/page/notes/a/code) !>((item-path:ls %page /apps/x /notes/a)))
   ==
 ++  test-kind-rel
@@ -1212,7 +1212,7 @@
     (expect-eq !>(`(unit [share-kind:ls path])`~) !>((kind-rel:ls /apps/x /apps/x/pages/a)))
     (expect-eq !>(`(unit [share-kind:ls path])`~) !>((kind-rel:ls /apps/x /apps/x/page-x/a)))
     (expect-eq !>(`(unit [share-kind:ls path])`~) !>((kind-rel:ls /apps/x /apps/y/page/a)))
-    (expect-eq !>(`(unit [share-kind:ls path])`~) !>((kind-rel:ls /apps/x /apps/x/know/vault/a/entry)))
+    (expect-eq !>(`(unit [share-kind:ls path])``[%know /a/entry]) !>((kind-rel:ls /apps/x /apps/x/know/vault/a/entry)))
   ==
 ::  +folder-roads excludes root page [~ &] and grants dir-index to dual-role subfolders
 ++  test-folder-roads-dual-role
@@ -1264,5 +1264,47 @@
   ;:  weld
     (expect-eq !>(279) !>((met 3 cut)))
     (expect-eq !>(pad) !>(cut))
+  ==
+++  test-know-kind
+  ;:  weld
+    (expect-eq !>(`path`/know/vault) !>((kind-root:ls %know)))
+    (expect-eq !>(`@ta`%entry) !>((kind-leaf:ls %know)))
+    (expect-eq !>(`path`/apps/lattice/know/vault/a/b/entry) !>((item-path:ls %know /apps/lattice /a/b)))
+    (expect-eq !>(`(unit [share-kind:ls path])``[%know /a/b/entry]) !>((kind-rel:ls /apps/lattice /apps/lattice/know/vault/a/b/entry)))
+    (expect-eq !>(`(unit path)``/a/b) !>((code-page:ls %know /a/b/entry)))
+    (expect-eq !>(`(unit [share-kind:ls path])`~) !>((kind-rel:ls /apps/lattice /apps/lattice/know/trash-vault/a/entry)))
+    (expect-eq !>(`(unit [share-kind:ls path])`~) !>((kind-rel:ls /apps/lattice /apps/lattice/know/terms)))
+    (expect-eq !>(`(unit [share-kind:ls path])`~) !>((kind-rel:ls /apps/x /apps)))
+    (expect-eq !>(`(unit [share-kind:ls path])``[%know /a/entry]) !>((kind-rel:ls ~ /know/vault/a/entry)))
+  ==
+++  test-notice-kind
+  ;:  weld
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])``[%page /a |]) !>((notice-kind:ls /apps/lattice/page/a/code)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])``[%page /a &]) !>((notice-kind:ls /apps/lattice/page/a/dir-index)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])``[%know /a/b |]) !>((notice-kind:ls /apps/lattice/know/vault/a/b/entry)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])``[%know /a &]) !>((notice-kind:ls /apps/lattice/know/vault/a/dir-index)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])``[%page /know/vault/x &]) !>((notice-kind:ls /apps/lattice/page/know/vault/x/dir-index)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])``[%know /page/x &]) !>((notice-kind:ls /apps/lattice/know/vault/page/x/dir-index)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])``[%know /x/dir-index |]) !>((notice-kind:ls /apps/lattice/know/vault/x/dir-index/entry)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])`~) !>((notice-kind:ls /apps/lattice/page/a/entry)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])`~) !>((notice-kind:ls /apps/lattice/know/trash-vault/a/entry)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])`~) !>((notice-kind:ls /apps/lattice/know/vault/entry)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])`~) !>((notice-kind:ls /apps/lattice/know/vault/dir-index)))
+  ==
+++  test-held-out
+  ;:  weld
+    (expect-eq !>((silt `(list path)`~[/a])) !>((held-out:ls %page & (silt `(list path)`~[/a]) ~)))
+    (expect-eq !>(*(set path)) !>((held-out:ls %know & (silt `(list path)`~[/a]) ~)))
+    (expect-eq !>((silt `(list path)`~[/a])) !>((held-out:ls %know | (silt `(list path)`~[/a /b]) (silt `(list path)`~[/b]))))
+  ==
+++  test-know-edit-ok
+  =/  gs=(list [g=@t ships=(set @p) held=?])
+    ~[['~zod' (silt ~[~zod]) &] ['fr' (silt ~[~nec ~bud]) &] ['off' (silt ~[~nec]) |]]
+  ;:  weld
+    (expect-eq !>(&) !>((know-edit-ok:ls ~nec gs ~ (my ~[['fr' 'edit']]))))
+    (expect-eq !>(&) !>((know-edit-ok:ls ~zod gs (my ~[['~zod' 'edit']]) ~)))
+    (expect-eq !>(|) !>((know-edit-ok:ls ~nec gs ~ (my ~[['fr' 'read']]))))
+    (expect-eq !>(|) !>((know-edit-ok:ls ~nec gs ~ (my ~[['off' 'edit']]))))
+    (expect-eq !>(|) !>((know-edit-ok:ls ~wes gs ~ (my ~[['fr' 'edit']]))))
   ==
 --

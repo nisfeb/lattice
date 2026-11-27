@@ -74,8 +74,15 @@ HELPERS = {
 }
 
 # where a share kind's items live, by the term that names its root. Mirrors
-# +kind-root in lib/lattice-share.hoon: a list once there is more than one.
-KIND_ROOTS = {'(kind-root:ls sk)': '/page'}
+# +kind-root in lib/lattice-share.hoon: a list, one root per share kind.
+KIND_ROOTS = {'(kind-root:ls sk)': ['/page', '/know/vault']}
+
+
+def under(d):
+    """The pattern(s) for everything below a directory pattern or list."""
+    if isinstance(d, list):
+        return [under(x) for x in d]
+    return d.rstrip('*').rstrip('/') + '/*'
 
 WRITES = re.compile(
     r'(?<![\w-])(put-file|over:fio|over-gained:fio|make:fio|over:io|'
@@ -208,9 +215,7 @@ class Resolver:
                 head = self.dir(args[0], at, depth + 1)
                 if head is None:
                     return None
-                if isinstance(head, list):
-                    return [h.rstrip('*').rstrip('/') + '/*' for h in head]
-                return head.rstrip('*').rstrip('/') + '/*'
+                return under(head)
         if re.fullmatch(r'[\w-]+(\.[\w.-]+)?', t) and depth < 6:
             k = f'{self.arm(at)}:{t}'
             if k in PARAMS:
@@ -230,12 +235,15 @@ class Resolver:
             args = split_args(m.group(1))
             if len(args) == 3:
                 d = self.dir(args[1], at)
-                if d is None or isinstance(d, list) or d == 'beacons':
+                if d is None or d == 'beacons':
                     return d
                 n = lit_name(args[2])
                 claim = PARAMS.get(f'{self.arm(at)}:{args[2]}')
                 if n is None and claim is not None:
                     return claim
+                if isinstance(d, list):
+                    return [f'{x.rstrip("*").rstrip("/")}/{n}' if n and not x.endswith('*')
+                            else under(x) for x in d]
                 base = d.rstrip('*').rstrip('/')
                 if d.endswith('*'):
                     return base + '/*'
@@ -245,7 +253,7 @@ class Resolver:
             args = split_args(m.group(1))
             if len(args) == 2:
                 d = self.dir(args[1], at)
-                return None if d is None else d.rstrip('*').rstrip('/') + '/*'
+                return None if d is None else under(d)
         m = re.fullmatch(r'\(([\w-]+)\s+(.*)\)', t, re.S)
         if m and m.group(1) in HELPERS:
             h = HELPERS[m.group(1)]
@@ -254,7 +262,7 @@ class Resolver:
             args = split_args(m.group(2))
             if len(args) >= 2:
                 d = self.dir(args[1], at)
-                return None if d is None else d.rstrip('*').rstrip('/') + '/*'
+                return None if d is None else under(d)
         if re.fullmatch(r'[\w-]+(\.[\w.-]+)?', t) and depth < 6:
             if t in HELPERS and HELPERS[t]:
                 return HELPERS[t]

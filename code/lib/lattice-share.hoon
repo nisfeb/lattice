@@ -346,21 +346,22 @@
 ::  ==  share kinds  ==
 ::  A share kind is a family of shareable items under the app's root:
 ::  where its items live and what their leaf grub is called. Pages are
-::  the only kind so far. A new kind goes in +kinds, +kind-root and
-::  +kind-leaf here too, and in KIND_ROOTS in scripts/onload-check.py.
-+$  share-kind  %page
+::  pages and memories. A new kind goes in +kinds, +kind-root and
+::  +kind-leaf here too, and in KIND_ROOTS in scripts/onload-check.py,
+::  which holds a list of roots, one per kind.
++$  share-kind  ?(%page %know)
 ::  +kinds: every share kind, in the order +kind-rel tries them.
-++  kinds  ^-((list share-kind) ~[%page])
+++  kinds  ^-((list share-kind) ~[%page %know])
 ::  +kind-root: the path under the app's root that a kind's items sit in
 ++  kind-root
   |=  sk=share-kind
   ^-  path
-  ?-(sk %page /page)
+  ?-(sk %page /page, %know /know/vault)
 ::  +kind-leaf: the name of a kind's leaf grub, the one a notice names
 ++  kind-leaf
   |=  sk=share-kind
   ^-  @ta
-  ?-(sk %page %code)
+  ?-(sk %page %code, %know %entry)
 ::  +item-path: the notice path of the item `rel` of kind `sk` under `sb`
 ++  item-path
   |=  [sk=share-kind sb=path rel=path]
@@ -389,6 +390,56 @@
   ?.  =((kind-leaf sk) (rear rel))  ~
   =/  pg=path  (snip `path`rel)
   ?~(pg ~ `pg)
+::  +notice-kind: the kind of a notice path from any host, whose base we
+::  do not know, with the item it names and whether that is a folder.
+::  The leftmost position where a kind's root starts wins. The last
+::  segment must be the kind's leaf (an item) or `dir-index` (a folder)
+::  and the item path between root and last segment must not be empty.
+++  notice-kind
+  |=  pax=path
+  ^-  (unit [sk=share-kind rel=path dir=?])
+  |-  ^-  (unit [sk=share-kind rel=path dir=?])
+  ?:  =(~ pax)  ~
+  =/  ks=(list share-kind)
+    %+  skim  kinds
+    |=  k=share-kind
+    =((kind-root k) (scag (lent (kind-root k)) pax))
+  ?~  ks  $(pax (slag 1 pax))
+  =/  root=path  (kind-root i.ks)
+  =/  tail=path  (slag (lent root) pax)
+  ?~  tail  ~
+  =/  rel=path  (snip `path`tail)
+  ?~  rel  ~
+  ?:  =((kind-leaf i.ks) (rear tail))  `[i.ks rel |]
+  ?:  =(%'dir-index' (rear tail))  `[i.ks rel &]
+  ~
+::  +held-out: the items a folder grant or index leaves out of `sens`,
+::  the sensitive ones. Pages never share a sensitive page. A memory
+::  does when a grant names it (`via`), so a folder share holds out
+::  none and a later sync holds out those not named.
+++  held-out
+  |=  [sk=share-kind at-share=? sens=(set path) via=(set path)]
+  ^-  (set path)
+  ?-  sk
+    %page  sens
+    %know  ?:(at-share ~ (~(dif in sens) via))
+  ==
+::  +know-edit-ok: may `who` edit a memory? Some group `g` holds them,
+::  its weir peeks the entry (`held`), and the wider of the entry's own
+::  grant and its folder's in `g` is edit.
+++  know-edit-ok
+  |=  $:  who=@p
+          gs=(list [g=@t ships=(set @p) held=?])
+          own=(map @t @t)
+          fold=(map @t @t)
+      ==
+  ^-  ?
+  %+  lien  gs
+  |=  [g=@t ships=(set @p) held=?]
+  ?&  held
+      (~(has in ships) who)
+      =('edit' (mode-max (~(gut by own) g '') (~(gut by fold) g '')))
+  ==
 ::  +road-text: an absolute road as an app's groups.json names it,
 ::  relative to `sb`, the app's root: a directory ends in /, a file does
 ::  not (the shell's +app-parse-road). ~ for a road outside `sb`, or a

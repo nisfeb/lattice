@@ -851,4 +851,14 @@
   (expect-eq !>(`[put=(set path) cull=(set path)]`[~ ~]) !>((sens-plan sens-ents after)))
 ++  test-sens-plan-empty
   (expect-eq !>(`[put=(set path) cull=(set path)]`[~ ~]) !>((sens-plan ~ ~)))
+::  +raise-sens sets the mark once and touches nothing else
+++  test-raise-sens
+  =/  up=@t  (raise-sens 'plain')
+  =/  marked=@t  '---\0asensitive: yes\0a---\0abody'
+  ;:  weld
+    (expect-eq !>(&) !>((sens-text up)))
+    (expect-eq !>(marked) !>((raise-sens marked)))
+    (expect-eq !>('plain') !>(rest:(front up)))
+    (expect-eq !>('body') !>(rest:(front (raise-sens marked))))
+  ==
 --
