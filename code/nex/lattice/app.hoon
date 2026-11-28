@@ -7409,11 +7409,12 @@
 ::  entry, after memory actions. Each key is read and its record probed
 ::  (a repeated key is read again, and its last read wins), then
 ::  +sens-plan:lk decides and +sens-apply writes. Every tenth key the
-::  writer sleeps a moment, as a batch does.
+::  writer sleeps a moment, as a batch does. It answers the plan, the
+::  records written (put) and dropped (cull), for +know-grants.
 ::
 ++  sens-sync
   |=  [root=@ud acts=(list know-action:lk)]
-  =/  m  (fiber:fiber:nexus ,~)
+  =/  m  (fiber:fiber:nexus ,[put=(set path) cull=(set path)])
   ^-  form:m
   =/  ks=(list [k=path imp=(unit know-entry:lk)])  (touched-keys acts)
   =|  ents=(map path (unit know-entry:lk))
@@ -7422,7 +7423,8 @@
   |-  ^-  form:m
   ?~  ks
     =/  pl=[put=(set path) cull=(set path)]  (sens-plan:lk ents recs)
-    (sens-apply root ~(tap in put.pl) ~(tap in cull.pl))
+    ;<  ~  bind:m  (sens-apply root ~(tap in put.pl) ~(tap in cull.pl))
+    (pure:m pl)
   ;<  ~  bind:m  (tree-yield done 10)
   ;<  e=(unit (unit know-entry:lk))  bind:m
     ?^  imp.i.ks  (pure:(fiber:fiber:nexus ,(unit (unit know-entry:lk))) `imp.i.ks)
@@ -7435,6 +7437,152 @@
     ents  ?~(e (~(del by ents) k.i.ks) (~(put by ents) k.i.ks u.e))
     recs  ?:(has (~(put in recs) k.i.ks) recs)
   ==
+::  +live-keys: the keys the actions touch that hold an entry now
+::
+++  live-keys
+  |=  [root=@ud acts=(list know-action:lk)]
+  =/  m  (fiber:fiber:nexus ,(set path))
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  =/  ks=(list path)  (turn (touched-keys acts) head)
+  =|  out=(set path)
+  =|  done=@ud
+  |-  ^-  form:m
+  ?~  ks  (pure:m out)
+  ;<  ~  bind:m  (tree-yield done 10)
+  ;<  ex=?  bind:m  (peek-exists:fio (entry-road up /know/vault i.ks))
+  $(ks t.ks, done +(done), out ?.(ex out (~(put in out) i.ks)))
+::  +know-grants: a memory's grants follow what the actions just did, as
+::  a page's follow the page actions. `had` is the keys they touch that
+::  held an entry before them, `pl` the sensitive records +sens-sync
+::  just wrote (put) and dropped (cull). A deleted memory's grants go and
+::  a moved one's follow it. A new one takes its folders' grants
+::  (+grant-new), and one newly marked or unmarked sensitive loses or
+::  takes them again (+sens-revoke, +sens-regrant). Each step runs after
+::  the actions' own writes, under +fiber-try: a failed one is recorded
+::  and the save stands.
+::  ponytail: a batch is judged whole, before and after, so one that
+::  deletes a key and saves it again keeps the old grants on the new
+::  memory. Judge each item if batches ever do that.
+::
+++  know-grants
+  |=  $:  root=@ud
+          acts=(list know-action:lk)
+          had=(set path)
+          pl=[put=(set path) cull=(set path)]
+      ==
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  live=(set path)  bind:m  (live-keys root acts)
+  =/  gone  |=(k=path &((~(has in had) k) !(~(has in live) k)))
+  =/  new  |=(k=path &(!(~(has in had) k) (~(has in live) k)))
+  =/  kept  |=(k=path &((~(has in had) k) (~(has in live) k)))
+  =/  steps=(list [what=tape run=form:m])
+    ;:  weld
+      %+  murn  acts
+      |=  act=know-action:lk
+      ^-  (unit [tape form:m])
+      ?+    -.act  ~
+          %del
+        =/  k=(unit path)  (know-key key.act)
+        ?~  k  ~
+        ?.  (gone u.k)  ~
+        `["a delete at {(spud u.k)}" (know-del-grants u.k)]
+      ::
+          %move
+        =/  f=(unit path)  (know-key from.act)
+        =/  t=(unit path)  (know-key to.act)
+        ?~  f  ~
+        ?~  t  ~
+        ?.  &((gone u.f) (new u.t))  ~
+        `["a move from {(spud u.f)}" (know-move-grants u.f u.t)]
+      ==
+    ::
+      %+  turn  (skim ~(tap in (silt (turn (touched-keys acts) head))) new)
+      |=(k=path ["a new memory at {(spud k)}" (grant-new %know root k)])
+    ::
+      %+  turn  (skim ~(tap in put.pl) kept)
+      |=(k=path ["a sensitive mark at {(spud k)}" (sens-revoke %know root k)])
+    ::
+      %+  turn  (skim ~(tap in cull.pl) kept)
+      |=(k=path ["an unmarked memory at {(spud k)}" (sens-regrant %know root k)])
+    ==
+  =|  done=@ud
+  |-  ^-  form:m
+  ?~  steps  (pure:m ~)
+  ;<  ~  bind:m  (tree-yield done 10)
+  ;<  err=(unit tang)  bind:m  (fiber-try run.i.steps)
+  ;<  ~  bind:m
+    ?~  err  (pure:m ~)
+    %:  fault  'know-grants'  2
+      "lattice /main.sig: memory grants did not follow {what.i.steps}"
+      u.err
+    ==
+  $(steps t.steps, done +(done))
+::  +know-drop-grants: the memory at `k` left it, deleted or moved to
+::  `to`. What its folders granted it comes out of their groups, with a
+::  %del notice to each that loses it (+revoke-folder-grants, as a page
+::  delete). Its own grants' roads go with it to `to`, or go
+::  (+move-grants-in), and its grant records at `k` go.
+::
+++  know-drop-grants
+  |=  [k=path to=(unit path)]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  =/  kd=path  (weld /know/vault k)
+  ;<  dv=view:nexus  bind:m  (peek:fio (rv up kd) ~)
+  ;<  ~  bind:m
+    ?.  ?=([%ball *] dv)  (pure:m ~)
+    ::  the key's own grubs alone: the memories under it stay, and
+    ::  +revoke-folder-grants names the root first, so a tomb of the
+    ::  entry would name it twice
+    =/  fl  fil.ball.dv
+    %^  revoke-folder-grants  %know  k
+    %=  ball.dv
+      dir  ~
+      fil  ?~(fl ~ `u.fl(contents (~(del by contents.u.fl) (kind-leaf:ls %know))))
+    ==
+  ;<  ~  bind:m  (move-grants-in %know k to &)
+  =/  ns=(list @ta)  ~[%'own-grants' %'grant-via']
+  |-  ^-  form:m
+  ?~  ns  (pure:m ~)
+  =/  r=road:tarball  (rf up kd i.ns)
+  ;<  ex=?  bind:m  (peek-exists:fio r)
+  ;<  *  bind:m
+    ?.  ex  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
+    (cull-soft:io r)
+  $(ns t.ns)
+::  +know-del-grants: the memory at `k` was deleted. Its grants go
+::  (+know-drop-grants), and the indexes above it stop listing it.
+::
+++  know-del-grants
+  |=  k=path
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  ~  bind:m  (know-drop-grants k ~)
+  ;<  root=@ud  bind:m  nexus-up
+  (refresh-dir-index-above %know root (snip `path`k))
+::  +know-move-grants: the memory at `fk` moved to `tk`. It leaves its
+::  folders' grants, its own grants go with it and are noted there (as a
+::  page move's %grant-own), and the indexes above both keys are written
+::  again. Its new folders' grants come from +grant-new, as for any new
+::  key.
+::
+++  know-move-grants
+  |=  [fk=path tk=path]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  own=(map @t @t)  bind:m  (read-own-grants %know fk)
+  ;<  ~  bind:m  (know-drop-grants fk `tk)
+  =/  l=(list [g=@t md=@t])  ~(tap by own)
+  |-  ^-  form:m
+  ?^  l
+    ;<  ~  bind:m  (grant-own-do %know up tk g.i.l md.i.l)
+    $(l t.l)
+  ;<  ~  bind:m  (refresh-dir-index-above %know up (snip `path`fk))
+  (refresh-dir-index-above %know up (snip `path`tk))
 ::  +read-terms: the term cache, ~ when absent or undecodable, or when
 ::  its rows were stemmed by another rule set (`sr`, /know/terms-stem
 ::  beside it, is not +stem-ver:lk). A row is checked against its entry's time
@@ -7978,9 +8126,11 @@
   ?:  =([/ %noun] p.sage)  (pure:m ~)
   ?:  =([/lattice %know-action] p.sage)
     =/  act=know-action:lk  !<(know-action:lk q.sage)
+    ;<  had=(set path)  bind:m  (live-keys root ~[act])
     ;<  ~  bind:m  (apply root now act)
-    ;<  ~  bind:m  (sens-sync root ~[act])
-    (terms-sync root ~[act])
+    ;<  pl=[put=(set path) cull=(set path)]  bind:m  (sens-sync root ~[act])
+    ;<  ~  bind:m  (terms-sync root ~[act])
+    (know-grants root ~[act] had pl)
   ::  many memory actions in one poke (POST /know-save-batch): each applied
   ::  in order, then one record sync and one term-cache sync for them
   ::  all. Every tenth, the writer sleeps a moment so the ship takes what is waiting: unbroken,
@@ -7988,12 +8138,14 @@
   ::  to the writer stay queued meanwhile (+take-wake-drain skips them).
   ?:  =([/lattice %know-batch] p.sage)
     =/  acts=(list know-action:lk)  !<((list know-action:lk) q.sage)
+    ;<  had=(set path)  bind:m  (live-keys root acts)
     =/  todo=(list know-action:lk)  acts
     =|  done=@ud
     |-  ^-  form:m
     ?~  todo
-      ;<  ~  bind:m  (sens-sync root acts)
-      (terms-sync root acts)
+      ;<  pl=[put=(set path) cull=(set path)]  bind:m  (sens-sync root acts)
+      ;<  ~  bind:m  (terms-sync root acts)
+      (know-grants root acts had pl)
     ;<  ~  bind:m
       ?.  &(!=(0 done) =(0 (mod done 10)))  (pure:m ~)
       (sleep-draining (div ~s1 100))

@@ -280,7 +280,6 @@ def main():
         st3, _ = shares('one', 0, auth=tok)
         check('key cannot share: 403 on share, unshare and know-shares', (st1, st2, st3) == (403, 403, 403),
               (st1, st2, st3))
-        lat('POST', f'key-revoke?id={q(kid)}')
     st, j = shares('two', 0)
     check('key cannot share: two has no grant', st == 200 and j and j.get('ships') == [], f'{st} {j}')
     check_closed('key cannot share: B gains nothing', entry('two'))
@@ -291,13 +290,116 @@ def main():
     check('revoke: unshare answers 200', st == 200, f'{st} {txt[:200]}')
     until('revoke', lambda: True if closed(entry('one'))[0] else closed(entry('one'))[1], secs=240)
 
+    # ── part 2: the writer keeps grants in step ──
+    # f is shared with B for read. Owner saves do not wait for the writer,
+    # so a check that B cannot read something comes after a later save B
+    # can read: the writer takes them in order.
+    def kpost(path, body=None, auth=None):
+        st, txt = lat('POST', path, body, auth=auth)
+        if st != 200:
+            check(f'POST {path}', False, f'{st} {txt[:200]}')
+
+    def gone(k):
+        return lambda: True if closed(entry(k))[0] else closed(entry(k))[1]
+
+    def roads_on(k):
+        pre = f'{sb}/know/vault/{NS}/{k}/'
+        out = []
+        for g in js(lat('GET', 'share-groups')[1]) or []:
+            st, w = a('GET', f'/grubbery/api/peek{sb}/ug/{g["name"]}.grp/how.weir')
+            out += [ln for ln in w.split('\n') if pre in ln]
+        return out
+
+    def no_roads(k):
+        return lambda: True if not roads_on(k) else roads_on(k)
+
+    def not_listed(row):
+        st, j, txt = bread(f'{sb}/know/vault/{NS}/f/dir-index')
+        ok = st == 200 and j and f'/{NS}/{row}\t' not in (j.get('body') or '')
+        check(f'later sensitive stays private: f/dir-index does not list {row}', ok, f'{st} {txt[:300]}')
+
+    st, txt = share('one', 0, WHO)
+    check('part 2: one shared with B again', st == 200, f'{st} {txt[:200]}')
+    until('part 2: B reads one again', lambda: reads('one', 'memshare one body'))
+
+    # owner saves: the sensitive one first, the plain one behind it
+    save('f/s3', SEN + 's3')
+    save('f/p2', 'memshare plain p2')
+    until('later plain shared: B reads f/p2', lambda: reads('f/p2', 'plain p2'))
+    until("later plain shared: f's index lists f/p2", lambda: index_has('f', 'f/p2'))
+    check_closed('later sensitive stays private: B cannot read f/s3', entry('f/s3'))
+    not_listed('f/s3')
+    # agent key saves (they wait for the writer). A key's mark comes from
+    # sensitive=1, not the body, and force_new passes the duplicate check.
+    if tok:
+        kpost(f'know-save?key={q(NS + "/f/s4")}&sensitive=1&force_new=1', 'secret s4', auth=tok)
+        kpost(f'know-save?key={q(NS + "/f/p3")}&force_new=1', 'memshare plain p3', auth=tok)
+        until('later plain shared: B reads f/p3 (agent key)', lambda: reads('f/p3', 'plain p3'))
+        until("later plain shared: f's index lists f/p3 (agent key)", lambda: index_has('f', 'f/p3'))
+        check_closed('later sensitive stays private: B cannot read f/s4 (agent key)', entry('f/s4'))
+        not_listed('f/s4')
+
+    # ── becomes sensitive ──
+    kpost(f'know-save?key={q(NS + "/f/p")}&sensitive=1', 'memshare plain p')
+    until('becomes sensitive: raised f/p closes to B', gone('f/p'), secs=240)
+    # a is shared with B by hand: raising it keeps that grant
+    kpost(f'know-save?key={q(NS + "/a")}&sensitive=1', 'memshare memory a')
+    kpost(f'know-save?key={q(NS + "/f/p")}&sensitive=0', 'memshare plain p')
+    until('becomes sensitive: lowered f/p reads again', lambda: reads('f/p', 'plain p'))
+    check('becomes sensitive: raised hand share a keeps its road', bool(roads_on('a')), 'no road on a')
+    until('becomes sensitive: B still reads raised a', lambda: reads('a', 'memshare memory a'))
+
+    # ── move ──
+    kpost(f'know-move?from={q(NS + "/one")}&to={q(NS + "/one-moved")}')
+    until('move: B reads one-moved', lambda: reads('one-moved', 'memshare one body'))
+    until('move: B no longer reads one', gone('one'), secs=240)
+    until('move: no road left on one', no_roads('one'))
+    kpost(f'know-move?from={q(NS + "/f/p")}&to={q(NS + "/g/p")}')
+    until('move: f/p out of f closes to B', gone('f/p'), secs=240)
+    check_closed('move: B cannot read g/p', entry('g/p'))
+    check('move: no road on g/p', not roads_on('g/p'), roads_on('g/p'))
+
+    # ── delete ──
+    kpost(f'know-delete?key={q(NS + "/f/p2")}')
+    until('delete: B cannot read f/p2', gone('f/p2'), secs=240)
+    until('delete: no group weir holds a road on f/p2', no_roads('f/p2'))
+
+    # ── restore ──
+    kpost(f'know-restore?key={q(NS + "/f/p2")}')
+    until('restore: B reads f/p2 again', lambda: reads('f/p2', 'plain p2'))
+    save('h', 'memshare hand h')
+    st, txt = share('h', 0, WHO)
+    check('restore: h shared with B', st == 200, f'{st} {txt[:200]}')
+    until('restore: B reads h', lambda: reads('h', 'memshare hand h'))
+    kpost(f'know-delete?key={q(NS + "/h")}')
+    until('restore: deleted h closes to B', gone('h'), secs=240)
+    kpost(f'know-restore?key={q(NS + "/h")}')
+    check('restore: restored h has no road', not roads_on('h'), roads_on('h'))
+    check_closed('restore: B cannot read restored h', entry('h'))
+
+    # ── vault walks unchanged ──
+    want = {f'/{NS}/{k}' for k in (
+        'one-moved', 'two', 'a', 'a/b', 'c', 'c/d', 'f/s1', 'f/s2', 's', 'f/x/dir-index',
+        'f/x/entry', 'f/x/sensitive', 'one2', 'f/s3', 'f/p2', 'g/p', 'h')}
+    if tok:
+        want |= {f'/{NS}/f/s4', f'/{NS}/f/p3'}
+    st, txt = lat('GET', 'know-list')
+    got = {r.get('key') for r in (js(txt) or {}).get('keys') or [] if (r.get('key') or '').startswith(f'/{NS}/')}
+    check('vault walks unchanged: know-list', got == want, f'{st} extra {got - want} missing {want - got}')
+    st, txt = lat('GET', 'know-all')
+    got = {r.get('key') for r in (js(txt) or {}).get('items') or [] if (r.get('key') or '').startswith(f'/{NS}/')}
+    check('vault walks unchanged: know-all', got == want, f'{st} extra {got - want} missing {want - got}')
+
     # ── clean up ──
+    if kid:
+        lat('POST', f'key-revoke?id={q(kid)}')
     share('one2', 0, f'group={G}', verb='unshare-file')
-    for k, d in (('a', 0), ('c', 1), ('f', 1), ('s', 0)):
+    for k, d in (('a', 0), ('c', 1), ('f', 1), ('s', 0), ('one-moved', 0)):
         share(k, d, WHO, verb='unshare-file')
     lat('POST', f'share-group-del?name={G}')
     for k in ('one', 'two', 'a', 'a/b', 'c', 'c/d', 'f/p', 'f/s1', 'f/s2', 's',
-              'f/x/dir-index', 'f/x/entry', 'f/x/sensitive', 'one2'):
+              'f/x/dir-index', 'f/x/entry', 'f/x/sensitive', 'one2',
+              'one-moved', 'f/s3', 'f/s4', 'f/p2', 'f/p3', 'g/p', 'h'):
         lat('POST', f'know-delete?key={q(NS + "/" + k)}')
 
     print(f'{len(fails)} failure(s)' if fails else 'all ok')
