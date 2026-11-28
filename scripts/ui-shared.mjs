@@ -23,6 +23,8 @@ const check = makeCheck();
 function El(tag) {
   this.tag = tag; this.kids = []; this.style = {}; this.className = ''; this.text = '';
   this.dataset = {}; this.attrs = {};
+  const cl = new Set();
+  this.classList = { add: (c) => cl.add(c), contains: (c) => cl.has(c) };
 }
 El.prototype.setAttribute = function (k, v) { this.attrs[k] = String(v); };
 Object.defineProperty(El.prototype, 'textContent', {
@@ -35,7 +37,7 @@ El.prototype.append = function (...k) {
 El.prototype.appendChild = function (k) { this.kids.push(k); };
 
 const D = '/apps/shell.shell/desks/lattice.desk/desk/data/lattice.lattice_app';
-function boot(items, coll = []) {
+function boot(items, coll = [], extra = {}) {
   const treeList = new El('div'), opened = [];
   const localStorage = { appColl: JSON.stringify(coll) };
   const ctx = {
@@ -53,6 +55,8 @@ function boot(items, coll = []) {
     document: { createElement: (t) => new El(t), createTextNode: (t) => ({ textContent: t }), addEventListener() {}, hidden: false },
     // the refocus refetch (69-shared.js) listens on the window
     window: { addEventListener() {} },
+    folds: [], foldIx: () => new El('a'), foldBadge: (t) => ({ textContent: t }),
+    ...extra,
   };
   vm.runInNewContext(src, ctx);
   ctx.renderShared(coll);
@@ -106,6 +110,45 @@ const items = [
       && mv.dataset.action === 'swm-move' && mv.title === 'Move into my pages'
       && mv.attrs['aria-label'] === mv.title,
     JSON.stringify(row && { draggable: row.draggable, mv: mv && mv.title }));
+}
+
+{
+  //  memories shared by key (share kinds, step 3): kind 'know' is decided
+  //  before the page regexes, so a folder whose key starts with page/ is
+  //  still a memory folder
+  const KB = '/apps/lattice/know/vault';
+  const kitems = [
+    { host: '~nec', path: KB + '/a/b/entry', mode: 'edit', kind: 'know', rel: '/a/b', dir: false },
+    { host: '~nec', path: KB + '/page/x/dir-index', mode: 'read', kind: 'know', rel: '/page/x', dir: true },
+  ];
+  const b = boot(kitems);
+  const row = b.pages().find((r) => r.textContent.startsWith('/a/b'));
+  check('a memory row is named by its key', !!row && row.textContent === '/a/bedit\u00d7', JSON.stringify(b.rows()));
+  check('a memory row has no Move into my pages button',
+    !b.treeList.kids.some((r) => r.className === 'swrow'), JSON.stringify(b.rows()));
+  if (row) row.onclick({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 0));
+  check('a memory row opens its entry grub on its ship',
+    JSON.stringify(b.opened) === JSON.stringify([['grub', KB + '/a/b/entry', '~nec']]), JSON.stringify(b.opened));
+  check('a memory folder is a folder row named by its key, not a page folder',
+    b.rows().some((r) => r.startsWith('fold ') && r.includes('/page/x/')), JSON.stringify(b.rows()));
+
+  //  its folder-pages read says kind=know; each memory opens by its key
+  const urls = [], got = [], grubs = [];
+  const k = boot(kitems, [' shared/~nec/' + KB + '/page/x/dir-index +'], {
+    fetch: async (u) => { urls.push(u); return { ok: true, json: async () => [{ key: '/page/x/m1', title: '/page/x/m1\tsensitive', when: 1 }] }; },
+    foldPage: (host, rel, p, depth, key, open) => got.push({ host, rel, p, open }),
+    openGrub: (p, h) => grubs.push([p, h]), browseIn: (u) => grubs.push(['browse', u]),
+  });
+  k.ctx.renderTree();
+  await new Promise((r) => setTimeout(r, 5));
+  check('a memory folder reads folder-pages with kind=know and its key as path',
+    urls.length === 1 && /kind=know/.test(urls[0]) && /path=%2Fpage%2Fx(&|$)/.test(urls[0]), JSON.stringify(urls));
+  check('its rows show the key, never the raw title',
+    got.length === 1 && got[0].p.title === '/page/x/m1', JSON.stringify(got));
+  if (got[0]) got[0].open();
+  check('a memory in a folder opens by base + /know/vault + key + /entry',
+    JSON.stringify(grubs) === JSON.stringify([['/apps/lattice/know/vault/page/x/m1/entry', '~nec']]), JSON.stringify(grubs));
 }
 
 {

@@ -6491,8 +6491,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       item('del', 'Delete', () => treeDelete(row));
     } else {
       item('link', 'Copy link', () => copyLink(swmUrb(t.it)));
-      if (!swmDir(t.it.path)) item('in', 'Move into my pages', () => askMoveIn(t.it));
-      if (t.it.mode === 'read') item('ask', 'Request edit access', () => askEdit(t.it.host, t.it.path));
+      if (!itDir(t.it) && t.it.kind !== 'know') item('in', 'Move into my pages', () => askMoveIn(t.it));
+      if (t.it.mode === 'read' && t.it.kind !== 'know') item('ask', 'Request edit access', () => askEdit(t.it.host, t.it.path));
       item('del', 'Remove from list', () => treeDelete(row));
     }
     m.onkeydown = (e) => {
@@ -9441,6 +9441,10 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const m = /\/page\/(.+)\/code$/.exec(p);
     return m ? m[1] : p.replace(/^\/+/, '');
   };
+  const isKnow = (it) => it.kind === 'know';
+  const itDir = (it) => (isKnow(it) ? !!it.dir : swmDir(it.path));
+  const itName = (it) => (isKnow(it) ? it.rel + (it.dir ? '/' : '') : sharedName(it.path));
+  const knowGrub = (path, key) => path.slice(0, path.indexOf('/know/vault')) + '/know/vault' + key + '/entry';
   const swmRead = (host, rel) => api + '?url=' + encodeURIComponent('urb://' + host + rel);
   async function loadShared(bg = false) {
     let r = null;
@@ -9489,15 +9493,15 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     return x;
   }
   async function removeShared(it) {
-    const kind = swmDir(it.path) ? 'folder' : 'page';
-    const what = 'remove ' + it.host + '/' + sharedName(it.path) + ' from shared with me?\n'
+    const kind = isKnow(it) ? (itDir(it) ? 'memory folder' : 'memory') : (itDir(it) ? 'folder' : 'page');
+    const what = 'remove ' + it.host + '/' + itName(it) + ' from shared with me?\n'
       + 'Nothing is deleted: the ' + kind + ' is ' + it.host + "'s, and their grant to you stays. "
       + 'It comes back here if they share it again.';
     if (!(await askDanger(what, 'remove'))) return false;
     const r = await busyFetch(api + '/shared-with-me-del?host=' + encodeURIComponent(it.host) +
       '&path=' + encodeURIComponent(it.path), { method: 'POST' }).catch(() => null);
     if (!r || !r.ok) { st('remove failed' + await errText(r), false); return false; }
-    st('removed ' + sharedName(it.path) + ' from shared with me');
+    st('removed ' + itName(it) + ' from shared with me');
     loadShared();
     return true;
   }
@@ -9520,8 +9524,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     let rows = null;
     try {
       const r = await fetch(api + '/folder-pages?host=' + encodeURIComponent(it.host) +
-        '&path=' + encodeURIComponent(swmRel(it.path)));
+        '&path=' + encodeURIComponent(isKnow(it) ? it.rel : swmRel(it.path)) + (isKnow(it) ? '&kind=know' : ''));
       if (r.ok) rows = await r.json();
+      if (rows && isKnow(it)) rows = rows.map((p) => ({ ...p, title: p.key }));
     } catch {}
     if (swmPages.get(k) === 'wait') swmPages.set(k, rows);
     renderTree();
@@ -9530,20 +9535,20 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const key = SWM + '/' + host + '/' + it.path;
     const okey = key + ' +';           // folded unless opened
     const shut = !coll.includes(okey);
-    const rel = swmRel(it.path);
-    const row = folderRow(sharedName(it.path), 2, shut,
+    const know = isKnow(it);
+    const rel = know ? it.rel : swmRel(it.path);
+    const row = folderRow(itName(it), 2, shut,
       () => { paneColl.flip(okey); renderTree(); }, undefined, key);
     row.classList.add('swdir');
     row.title = host + ' ' + rel + '/';
-    const f = folds.find((x) => x.host === host && x.path === rel);
+    const f = know ? undefined : folds.find((x) => x.host === host && x.path === rel);
     if (f && f.ok && f.new) row.append(foldBadge(f.new + ' new'));
     const md = document.createElement('span');
     md.className = 'swmode';
     md.textContent = it.mode;
-    const ix = foldIx(host, rel);
     const x = rmX('remove from this list (their grant is untouched)', () => removeShared(it));
-    row.append(md, ix, x);
-    rowMore(row, sharedName(it.path) + ' from ' + host);
+    if (know) row.append(md, x); else row.append(md, foldIx(host, rel), x);
+    rowMore(row, itName(it) + ' from ' + host);
     treeList.appendChild(row);
     if (shut) return;
     let pages = f && f.ok ? f.pages : swmPages.get(host + ' ' + it.path);
@@ -9558,7 +9563,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     }
     const lim = swmShown.get(okey) || SWM_ROWS;
     for (const p of pages.slice(0, lim))
-      foldPage(host, rel, p, 3, okey, () => (f && f.ok ? openFoldPage(f, p) : browseIn(swmRead(host, p.key))));
+      foldPage(host, rel, p, 3, okey, () => (know ? openGrub(knowGrub(it.path, p.key), host)
+        : f && f.ok ? openFoldPage(f, p) : browseIn(swmRead(host, p.key))));
     if (pages.length > lim) moreRow(okey, pages.length - lim, 3);
   }
   function renderShared(coll) {
@@ -9574,11 +9580,11 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       if (!fold(SWM + '/' + host, host, 1)) continue;
       const hk = SWM + '/' + host;
       const mine = sharedWithMe.filter((s) => s.host === host)
-        .sort((a, b) => sharedName(a.path).localeCompare(sharedName(b.path)));
+        .sort((a, b) => itName(a).localeCompare(itName(b)));
       const lim = swmShown.get(hk) || SWM_ROWS;
       if (mine.length > lim) mine.length = lim;
       for (const it of mine) {
-        if (swmDir(it.path)) { renderSwmDir(it, host, coll); continue; }
+        if (itDir(it)) { renderSwmDir(it, host, coll); continue; }
         const a = document.createElement('a');
         a.className = 'pg swm';
         a.href = '/apps/lattice/app?grub=' + encodeURIComponent(it.path) +
@@ -9586,13 +9592,13 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
         a.title = host + ' ' + it.path;
         const nm = document.createElement('span');
         nm.className = 'swn';
-        fitName(nm, sharedName(it.path));
+        fitName(nm, itName(it));
         const md = document.createElement('span');
         md.className = 'swmode';
         md.textContent = it.mode;
         const x = rmX('remove from this list (their grant is untouched)', () => removeShared(it));
         a.append(nm, md, x);
-        rowMore(a, sharedName(it.path) + ' from ' + host);   // its Remove from list (34-treemenu.js)
+        rowMore(a, itName(it) + ' from ' + host);   // its Remove from list (34-treemenu.js)
         a.draggable = true;
         a.ondragstart = (e) => {
           swmDrag = it;
@@ -9602,6 +9608,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
         a.ondragend = () => { swmDrag = null; };
         treeItem(a, 2, SWM + '/' + host + '/' + it.path);
         tabLink(a, 'grub', it.path, { ship: host });
+        if (isKnow(it)) { treeList.appendChild(a); a.style.marginLeft = '28px'; continue; }
         const mv = document.createElement('button');
         mv.type = 'button';
         mv.className = 'swmv';

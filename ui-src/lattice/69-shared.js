@@ -16,6 +16,16 @@
     const m = /\/page\/(.+)\/code$/.exec(p);
     return m ? m[1] : p.replace(/^\/+/, '');
   };
+  // A memory (or a memory folder) shared by key arrives with kind 'know',
+  // rel (its key, with a leading slash) and dir. That is decided first: a
+  // memory folder's key can start with page/, and the regexes above would
+  // take it for a page. A row without a kind is a page, as before. A
+  // memory's path is <their base>/know/vault/<key>/entry (a folder's ends
+  // /dir-index), and it is named by its key.
+  const isKnow = (it) => it.kind === 'know';
+  const itDir = (it) => (isKnow(it) ? !!it.dir : swmDir(it.path));
+  const itName = (it) => (isKnow(it) ? it.rel + (it.dir ? '/' : '') : sharedName(it.path));
+  const knowGrub = (path, key) => path.slice(0, path.indexOf('/know/vault')) + '/know/vault' + key + '/entry';
   // the reader on urb://<host><rel>, a folder's index with a trailing /
   const swmRead = (host, rel) => api + '?url=' + encodeURIComponent('urb://' + host + rel);
   //  bg as in loadPerms: only boot uses it
@@ -83,15 +93,15 @@
   //  the page is theirs, and their grant stays as it is. The ×, the tree's
   //  menu and its Delete key (34-treemenu.js) all come here.
   async function removeShared(it) {
-    const kind = swmDir(it.path) ? 'folder' : 'page';
-    const what = 'remove ' + it.host + '/' + sharedName(it.path) + ' from shared with me?\n'
+    const kind = isKnow(it) ? (itDir(it) ? 'memory folder' : 'memory') : (itDir(it) ? 'folder' : 'page');
+    const what = 'remove ' + it.host + '/' + itName(it) + ' from shared with me?\n'
       + 'Nothing is deleted: the ' + kind + ' is ' + it.host + "'s, and their grant to you stays. "
       + 'It comes back here if they share it again.';
     if (!(await askDanger(what, 'remove'))) return false;
     const r = await busyFetch(api + '/shared-with-me-del?host=' + encodeURIComponent(it.host) +
       '&path=' + encodeURIComponent(it.path), { method: 'POST' }).catch(() => null);
     if (!r || !r.ok) { st('remove failed' + await errText(r), false); return false; }
-    st('removed ' + sharedName(it.path) + ' from shared with me');
+    st('removed ' + itName(it) + ' from shared with me');
     loadShared();
     return true;
   }
@@ -122,8 +132,10 @@
     let rows = null;
     try {
       const r = await fetch(api + '/folder-pages?host=' + encodeURIComponent(it.host) +
-        '&path=' + encodeURIComponent(swmRel(it.path)));
+        '&path=' + encodeURIComponent(isKnow(it) ? it.rel : swmRel(it.path)) + (isKnow(it) ? '&kind=know' : ''));
       if (r.ok) rows = await r.json();
+      // a memory is its key: the title can carry the owner's sensitive mark
+      if (rows && isKnow(it)) rows = rows.map((p) => ({ ...p, title: p.key }));
     } catch {}
     if (swmPages.get(k) === 'wait') swmPages.set(k, rows);
     renderTree();
@@ -135,20 +147,21 @@
     const key = SWM + '/' + host + '/' + it.path;
     const okey = key + ' +';           // folded unless opened
     const shut = !coll.includes(okey);
-    const rel = swmRel(it.path);
-    const row = folderRow(sharedName(it.path), 2, shut,
+    const know = isKnow(it);
+    const rel = know ? it.rel : swmRel(it.path);
+    const row = folderRow(itName(it), 2, shut,
       () => { paneColl.flip(okey); renderTree(); }, undefined, key);
     row.classList.add('swdir');
     row.title = host + ' ' + rel + '/';
-    const f = folds.find((x) => x.host === host && x.path === rel);
+    // a memory folder is never followed
+    const f = know ? undefined : folds.find((x) => x.host === host && x.path === rel);
     if (f && f.ok && f.new) row.append(foldBadge(f.new + ' new'));
     const md = document.createElement('span');
     md.className = 'swmode';
     md.textContent = it.mode;
-    const ix = foldIx(host, rel);
     const x = rmX('remove from this list (their grant is untouched)', () => removeShared(it));
-    row.append(md, ix, x);
-    rowMore(row, sharedName(it.path) + ' from ' + host);
+    if (know) row.append(md, x); else row.append(md, foldIx(host, rel), x);
+    rowMore(row, itName(it) + ' from ' + host);
     treeList.appendChild(row);
     if (shut) return;
     let pages = f && f.ok ? f.pages : swmPages.get(host + ' ' + it.path);
@@ -163,7 +176,8 @@
     }
     const lim = swmShown.get(okey) || SWM_ROWS;
     for (const p of pages.slice(0, lim))
-      foldPage(host, rel, p, 3, okey, () => (f && f.ok ? openFoldPage(f, p) : browseIn(swmRead(host, p.key))));
+      foldPage(host, rel, p, 3, okey, () => (know ? openGrub(knowGrub(it.path, p.key), host)
+        : f && f.ok ? openFoldPage(f, p) : browseIn(swmRead(host, p.key))));
     if (pages.length > lim) moreRow(okey, pages.length - lim, 3);
   }
   // appended by renderTree, after the pages
@@ -180,11 +194,11 @@
       if (!fold(SWM + '/' + host, host, 1)) continue;
       const hk = SWM + '/' + host;
       const mine = sharedWithMe.filter((s) => s.host === host)
-        .sort((a, b) => sharedName(a.path).localeCompare(sharedName(b.path)));
+        .sort((a, b) => itName(a).localeCompare(itName(b)));
       const lim = swmShown.get(hk) || SWM_ROWS;
       if (mine.length > lim) mine.length = lim;
       for (const it of mine) {
-        if (swmDir(it.path)) { renderSwmDir(it, host, coll); continue; }
+        if (itDir(it)) { renderSwmDir(it, host, coll); continue; }
         const a = document.createElement('a');
         a.className = 'pg swm';
         a.href = '/apps/lattice/app?grub=' + encodeURIComponent(it.path) +
@@ -193,13 +207,13 @@
         // the name gives way to the tag and the ×, never the other way round
         const nm = document.createElement('span');
         nm.className = 'swn';
-        fitName(nm, sharedName(it.path));
+        fitName(nm, itName(it));
         const md = document.createElement('span');
         md.className = 'swmode';
         md.textContent = it.mode;
         const x = rmX('remove from this list (their grant is untouched)', () => removeShared(it));
         a.append(nm, md, x);
-        rowMore(a, sharedName(it.path) + ' from ' + host);   // its Remove from list (34-treemenu.js)
+        rowMore(a, itName(it) + ' from ' + host);   // its Remove from list (34-treemenu.js)
         a.draggable = true;
         a.ondragstart = (e) => {
           swmDrag = it;
@@ -213,6 +227,8 @@
         // into my own tree as a link: this, or a drag onto a folder. A
         // button of its own beside the row (a button cannot sit in a link),
         // so a keyboard reaches it too
+        // a memory is not a page: nothing to move into the pages tree
+        if (isKnow(it)) { treeList.appendChild(a); a.style.marginLeft = '28px'; continue; }
         const mv = document.createElement('button');
         mv.type = 'button';
         mv.className = 'swmv';
