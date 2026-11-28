@@ -23,7 +23,8 @@ save a memory empty. A group named like a ship lists as a group.
 Unsharing a folder inside a shared folder takes back a sensitive memory
 only the inner folder granted, and its index stops listing it. A folder
 that granted a memory to one group gives it to no other group, for read,
-edit or after a hand unshare. urb_read with list=1 reads the folder at
+edit or after a hand unshare, and deleting that group unlists it from
+the folder's index. urb_read with list=1 reads the folder at
 a key that is a memory too.
 
 Seeds memories under memshare-<pid>/ and deletes them at the end.
@@ -908,13 +909,17 @@ def main():
 
     # B still holds nf/b's index through nf. Once no grant of nf/b/s is
     # left, that index stops listing it.
-    def nf_index():
-        st, j, txt = bread(f'{sb}/know/vault/{NS}/nf/b/dir-index')
-        body = (j or {}).get('body') or ''
-        if st != 200 or f'/{NS}/nf/b/q\t' not in body:
-            return f'{st} {txt[:200]}'
-        return True if f'/{NS}/nf/b/s\t' not in body else body[:300]
-    until('nested unshare: nf/b/dir-index stops listing nf/b/s', nf_index, secs=60)
+    def lists(d, q, k, want):
+        # B reads folder d's index with plain q in it, and k listed if want
+        def f():
+            st, j, txt = bread(f'{sb}/know/vault/{NS}/{d}/dir-index')
+            body = (j or {}).get('body') or ''
+            if st != 200 or f'/{NS}/{q}\t' not in body:
+                return f'{st} {txt[:200]}'
+            return True if (f'/{NS}/{k}\t' in body) == want else body[:300]
+        return f
+    until('nested unshare: nf/b/dir-index stops listing nf/b/s',
+          lists('nf/b', 'nf/b/q', 'nf/b/s', False), secs=60)
 
     # ── two groups ── A folder gives a memory only to the groups it granted
     # it to. ng is shared with B for edit. ng/b/s, saved sensitive after,
@@ -950,6 +955,15 @@ def main():
     st, txt = share('ng/b/s', 0, WHO, verb='unshare-file')
     check('two groups: the hand share undone', st == 200, f'{st} {txt[:200]}')
     until('two groups: B loses ng/b/s with its hand share', gone('ng/b/s'), secs=60)
+    # Deleting H takes ng's grant to H out of grant-via as an unshare
+    # does, so ng's index, which B holds, stops listing ng/b/s.
+    until('two groups: ng/dir-index lists ng/b/s while H holds it',
+          lists('ng', 'ng/b/q', 'ng/b/s', True), secs=60)
+    st, txt = lat('POST', f'share-group-del?name={H}')
+    check('two groups: H deleted', st == 200, f'{st} {txt[:200]}')
+    until('two groups: ng/dir-index stops listing ng/b/s once H is gone',
+          lists('ng', 'ng/b/q', 'ng/b/s', False), secs=60)
+    until('two groups: B still reads ng/b/q once H is gone', lambda: reads('ng/b/q', 'memshare ng b q'))
 
     # ── list=1 ── dl is a memory and a folder. Its address reads the memory,
     # and with list=1 the folder, as a trailing / does and as for a /p address.
@@ -978,11 +992,9 @@ def main():
                  ('f4', 1), ('ks', 0), ('lo', 0), ('bn', 0), ('nf', 1), ('dl', 0), ('dl', 1), ('ng', 1)):
         share(k, d, WHO, verb='unshare-file')
     share('gv', 0, 'group=dev', verb='unshare-file')
-    share('ng', 1, f'group={H}', verb='unshare-file')
     lat('POST', f'share-group-del?name={G}')
     lat('POST', f'share-group-del?name={G2}')
     lat('POST', 'share-group-del?name=dev')
-    lat('POST', f'share-group-del?name={H}')
     for k in ('one', 'two', 'a', 'a/b', 'c', 'c/d', 'f/p', 'f/s1', 'f/s2', 's',
               'f/x/dir-index', 'f/x/entry', 'f/x/sensitive', 'one2',
               'one-moved', 'f/s3', 'f/s4', 'f/p2', 'f/p3', 'g/p', 'h',
