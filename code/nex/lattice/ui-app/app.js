@@ -9325,16 +9325,17 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const h = knowHold;
     host.className = 'muted';
     if (!h) { host.textContent = 'open a memory to grant access.'; return; }
-    if (!permsLoaded && permsErr) { permsFailed(host); return; }
+    const failed = !permsLoaded && permsErr;
     const own = permGroups.filter((g) => !g.ship && !g.name.includes('/'));
     const names = [...new Set([...(permsLoaded ? own.map((g) => g.name) : []),
       ...h.groups.map((g) => g.name)])];
-    if (!names.length) {
+    if (!names.length && !failed) {
       host.textContent = permsLoaded ? 'no groups yet — use manage → to make one.' : 'loading groups…';
       return;
     }
     host.className = '';
     for (const n of names) knowRow(host, 'group', n, (h.groups.find((g) => g.name === n) || {}).mode);
+    if (failed) permsFailed(host.appendChild(document.createElement('div')));
   }
   async function knowGrant(h, who, md) {
     await h.ready;

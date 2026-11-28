@@ -52,6 +52,7 @@ function boot({ shares, grants, confirms = [true, true], cur = {} }) {
   return { ctx, els, calls, asked, said, t: ctx.__t };
 }
 const posts = (c) => c.filter((x) => x[0] === 'POST').map((x) => x[1]);
+const deep = (e, f) => (f(e) ? e : e.kids.reduce((a, k) => a || deep(k, f), null));
 const SHARES = { ships: [{ ship: '~bus', mode: 'read' }], groups: [{ name: 'crew', mode: 'edit' }], sensitive: 2 };
 
 { // a folder with sensitive memories: confirm, then grant with sens
@@ -181,14 +182,21 @@ check('a folder as share target is not a live memory document', live() === null)
   check('group rows leave out a ship\'s own group and nested groups',
     JSON.stringify(grp) === '["crew","dev"]', JSON.stringify(grp));
 }
-{ // a failed first groups load: the error and a retry, as a page shows it
+{ // a failed first groups load: the groups that hold the memory, then the
+  // error and a retry, as a page shows it
   let loads = 0;
   const b = boot({ shares: SHARES, grants: [],
     cur: { permsLoaded: false, permsErr: '500', loadPerms() { loads++; } } });
   await b.t.knowShareShow();
   const host = b.els.grouplist;
-  const retry = host.kids.find((k) => k.id === 'button' && k.textContent === 'retry');
-  check('a failed groups load says so', host.textContent.startsWith('could not load groups (500)'), host.textContent);
+  const grp = host.kids.filter((r) => r.className === 'grow-row')
+    .map((r) => r.kids[0].textContent + ':' + r.kids.filter((k) => k.className === 'on').map((k) => k.textContent));
+  check('a failed groups load still lists the groups holding the memory',
+    JSON.stringify(grp) === '["crew:Edit"]', JSON.stringify(grp));
+  const last = host.kids[host.kids.length - 1];
+  check('...and says it failed below them',
+    !!last && last.textContent.startsWith('could not load groups (500)'), host.textContent);
+  const retry = deep(host, (k) => k.id === 'button' && k.textContent === 'retry');
   if (retry) retry.onclick();
   check('...and its retry loads them again', !!retry && loads === 1, String(loads));
 }
