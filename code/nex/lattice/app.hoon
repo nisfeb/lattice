@@ -19239,8 +19239,12 @@
     =/  to=path  (unfold-base:lu u.pb pax)
     ?:  &(?=(^ key) !(may-path:ky u.key [%ship shp] to %read))
       (send-err eyre-id 403 'outside this key\'s scope')
-    =/  kr=(unit path)  (strip-prefix:lu know-prefix:lu pax)
-    ?^  kr  (urb-know eyre-id key hed shp to u.kr =('/' (rear (trip u.raw))))
+    ::  a memory is judged on the path peeked, so the desk-base spelling
+    ::  of one meets the same sensitive rule as its /k address
+    =/  kr=(list path)
+      %+  murn  peer-bases:lu
+      |=(b=path (strip-prefix:lu (weld b (kind-root:ls %know)) to))
+    ?^  kr  (urb-know eyre-id key hed shp to i.kr =('/' (rear (trip u.raw))))
     ::  a page's address names its dir; the text is its code grub
     =/  fp=path  ?~(pr to (snoc to %code))
     ?~  fp  (send-err eyre-id 400 'empty path')
