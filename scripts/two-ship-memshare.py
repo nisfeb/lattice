@@ -120,8 +120,9 @@ def main():
 
     def closed(path):
         st, j, txt = bread(path)
+        # A answers a denied read with no file (404) or not at all (504).
         # 415 would be a grub B could read that is not text: open all the same
-        return st not in (200, 415), f'{st} {txt[:200]}'
+        return st in (404, 504), f'{st} {txt[:200]}'
 
     def check_closed(name, path):
         ok, why = closed(path)
@@ -559,9 +560,11 @@ def main():
     # ── banned cannot edit ── (last: a ban takes away every grant B had)
     rev = brev('e1')
     st, txt = lat('POST', f'ban?ship={q(ship_b)}')
-    check('banned cannot edit: ban answers 200', st == 200, f'{st} {txt[:200]}')
-    st, j, txt = rsave('e1', 'memshare e1 from banned B', rev)
-    lat('POST', f'unban?ship={q(ship_b)}')
+    try:
+        check('banned cannot edit: ban answers 200', st == 200, f'{st} {txt[:200]}')
+        st, j, txt = rsave('e1', 'memshare e1 from banned B', rev)
+    finally:
+        lat('POST', f'unban?ship={q(ship_b)}')
     # Both answers come only from B's peek of e1, before any poke: A
     # answers a denied peek with no file (404), or not at all (504).
     err = j.get('error') or ''
@@ -800,9 +803,11 @@ def main():
     check('banned: bn shared with B for edit', st == 200, f'{st} {txt[:200]}')
     until('banned: B reads bn', lambda: reads('bn', 'memshare bn body'))
     st, txt = lat('POST', f'ban?ship={q(ship_b)}')
-    check('banned: ban answers 200', st == 200, f'{st} {txt[:200]}')
-    until('banned: know-shares drops B from bn', none_on('bn', 'ships'), secs=60)
-    st, txt = lat('POST', f'unban?ship={q(ship_b)}')
+    try:
+        check('banned: ban answers 200', st == 200, f'{st} {txt[:200]}')
+        until('banned: know-shares drops B from bn', none_on('bn', 'ships'), secs=60)
+    finally:
+        st, txt = lat('POST', f'unban?ship={q(ship_b)}')
     check('banned: unban answers 200', st == 200, f'{st} {txt[:200]}')
     st, txt = share('bn', 0, WHO)
     check('banned: bn shared with B for read', st == 200, f'{st} {txt[:200]}')
