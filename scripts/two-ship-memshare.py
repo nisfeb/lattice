@@ -16,7 +16,9 @@ Later parts: the writer keeps grants in step with saves, moves, deletes
 and restores, and B's edits land through A's writer. B's shared with me
 lists each memory and memory folder with its kind, key and whether it is
 a folder, /folder-pages?kind=know and urb_read read them, and a ban
-clears the list.
+clears the list. B's agent keys meet the sensitive rule on /browse-file
+and /remote-save as on urb_read. A share lowered to read, or a share for
+read after a ban or a group delete, leaves B unable to edit.
 
 Seeds memories under memshare-<pid>/ and deletes them at the end.
 gate.mjs runs it with --two-ship. Exits non-zero on any failure.
@@ -411,8 +413,9 @@ def main():
         st, j, txt = bread(entry(k))
         return (j or {}).get('rev') if st == 200 else None
 
-    def rsave(k, body, rev):
-        st, txt = b('POST', f'/apps/lattice/remote-save?ship={q(ship_a)}&path={q(entry(k))}&base={rev}', body)
+    def rsave(k, body, rev, auth=None):
+        st, txt = b('POST', f'/apps/lattice/remote-save?ship={q(ship_a)}&path={q(entry(k))}&base={rev}', body,
+                    auth=auth)
         return st, js(txt) or {}, txt
 
     def landed(st, j):
@@ -593,6 +596,11 @@ def main():
     save('f4/s3', SEN + 'f4 s3')
     save('f4/p2', 'memshare plain f4 p2')
     until('part 4: B reads f4/p2', lambda: reads('f4/p2', 'plain f4 p2'))
+    KS = SEN + 'memshare ks body'
+    save('ks', KS)
+    st, txt = share('ks', 0, WHO, mode='edit', sens=1)
+    check('part 4: ks shared with B for edit', st == 200, f'{st} {txt[:200]}')
+    until('part 4: B reads ks', lambda: reads('ks', 'memshare ks body'))
 
     # ── listed ──
     def row(k):
@@ -674,7 +682,60 @@ def main():
         check('sensitive gate: a cleared key reads a sensitive memory',
               st == 200 and 'f4 s1' in (j.get('body') or ''), f'{st} {txt[:300]}')
         until('sensitive gate: the cleared key is tainted', lambda: tainted(ckid) or 'not tainted', secs=30)
-    for k in (ukid, ckid):
+
+    # ── keyed reads and saves ── /browse-file and /remote-save are the other
+    # routes B's keys reach A's memories by, and they keep the same rule. An
+    # uncleared key reads no sensitive memory, sees no sensitive row of a
+    # folder's index and writes over no sensitive memory, not even a no-op
+    # that would confirm a guessed body. A cleared key reads one and is
+    # tainted by it.
+    def kbread(path, tok):
+        st, txt = b('GET', f'/apps/lattice/browse-file?ship={q(ship_a)}&path={q(path)}', auth=tok)
+        return st, js(txt) or {}, txt
+
+    def wkey(name):
+        st, txt = b('POST', '/apps/lattice/key-mint', json.dumps({
+            'name': name, 'by': f'two-ship-{name}-{os.getpid()}',
+            'scope': {'memory': 'none', 'pages': {'all': 'none'},
+                      'web': {'some': {ship_a: {'read': [sb], 'write': [sb]}}}, 'sensitive': False}}))
+        m = js(txt) or {}
+        return m.get('token'), (m.get('key') or {}).get('id'), f'{st} {txt[:200]}'
+
+    wtok, wkid, why = wkey('memshare-write')
+    check('keyed: B mints an uncleared key that writes to A', bool(wtok), why)
+    c2tok, c2kid, why = bkey('memshare-cleared2', True)
+    check('keyed: B mints a second cleared key', bool(c2tok), why)
+    if utok and wtok and c2tok:
+        st, j, txt = kbread(entry('f4/s1'), utok)
+        check('keyed: browse-file gives an uncleared key no sensitive memory',
+              st == 404 and 'f4 s1' not in txt, f'{st} {txt[:300]}')
+        st, j, txt = kbread(entry('f4/p'), utok)
+        check('keyed: browse-file gives an uncleared key a plain memory',
+              st == 200 and 'plain f4 p' in (j.get('body') or ''), f'{st} {txt[:300]}')
+        ix = f'{sb}/know/vault/{NS}/f4/dir-index'
+        st, j, txt = kbread(ix, utok)
+        body = j.get('body') or ''
+        check("keyed: browse-file lists an uncleared key only f4's plain rows",
+              st == 200 and f'/{NS}/f4/p\t' in body and f'/{NS}/f4/s1\t' not in body
+              and f'/{NS}/f4/s2\t' not in body, f'{st} {txt[:300]}')
+        st, j, txt = kbread(ix, c2tok)
+        check("keyed: browse-file lists a cleared key f4's sensitive rows",
+              st == 200 and f'/{NS}/f4/s1\t' in (j.get('body') or ''), f'{st} {txt[:300]}')
+        check('keyed: the second cleared key is not tainted yet', not tainted(c2kid), 'tainted')
+        st, j, txt = kbread(entry('f4/s1'), c2tok)
+        check('keyed: browse-file gives a cleared key a sensitive memory',
+              st == 200 and 'f4 s1' in (j.get('body') or ''), f'{st} {txt[:300]}')
+        until('keyed: browse-file taints the cleared key', lambda: tainted(c2kid) or 'not tainted', secs=30)
+        rv = brev('ks')
+        st, j, txt = rsave('ks', KS, rv, auth=wtok)
+        check("keyed: remote-save will not confirm a sensitive memory's body to an uncleared key",
+              st == 403, f'{st} {txt[:200]}')
+        st, j, txt = rsave('ks', 'memshare ks from an uncleared key', rv, auth=wtok)
+        check('keyed: remote-save refuses an uncleared key over a sensitive memory', st == 403,
+              f'{st} {txt[:200]}')
+        settle('keyed remote-save')
+        check("keyed: A's ks is unchanged", aread('ks') == KS, aread('ks'))
+    for k in (ukid, ckid, wkid, c2kid):
         if k:
             b('POST', f'/apps/lattice/key-revoke?id={q(k)}')
 
@@ -686,18 +747,94 @@ def main():
     st, txt = lat('POST', f'unban?ship={q(ship_b)}')
     check('ban clears: unban answers 200', st == 200, f'{st} {txt[:200]}')
 
+    # ── part 5: a lowered or lost grant takes edit away ──
+    # Edit lives in A's grant records: own-grants for a memory and
+    # share-grants for a folder. A share for read sets a memory's own grant
+    # to read. A ban or a group delete drops the group's own grants with
+    # its roads, so a later share for read gives read. Each drop shows in
+    # know-shares before anything is shared again.
+    def refused_save(k, label):
+        was = aread(k)
+        st, j, txt = rsave(k, f'memshare {k} from B after {label}', brev(k))
+        check(f'{label}: B cannot edit {k}', unverified(st, j), f'{st} {txt[:200]}')
+        settle(f'{label} {k}')
+        check(f"{label}: A's {k} is unchanged", aread(k) == was, aread(k))
+
+    def granted(k, side):
+        st, j = shares(k, 0)
+        return (j or {}).get(side) if st == 200 else f'{st} {j}'
+
+    def none_on(k, side):
+        return lambda: True if granted(k, side) == [] else granted(k, side)
+
+    # ── edit lowered to read ──
+    save('lo', 'memshare lo body')
+    st, txt = share('lo', 0, WHO, mode='edit')
+    check('lowered: lo shared with B for edit', st == 200, f'{st} {txt[:200]}')
+    until('lowered: B reads lo', lambda: reads('lo', 'memshare lo body'))
+    st, j, txt = rsave('lo', 'memshare lo edited by B', brev('lo'))
+    check('lowered: B edits lo', landed(st, j), f'{st} {txt[:200]}')
+    st, txt = share('lo', 0, WHO)
+    check('lowered: share for read answers 200', st == 200, f'{st} {txt[:200]}')
+    check('lowered: know-shares says read', granted('lo', 'ships') == [{'ship': ship_b, 'mode': 'read'}],
+          granted('lo', 'ships'))
+    refused_save('lo', 'lowered')
+
+    # ── ban, unban, share for read ──
+    save('bn', 'memshare bn body')
+    st, txt = share('bn', 0, WHO, mode='edit')
+    check('banned: bn shared with B for edit', st == 200, f'{st} {txt[:200]}')
+    until('banned: B reads bn', lambda: reads('bn', 'memshare bn body'))
+    st, txt = lat('POST', f'ban?ship={q(ship_b)}')
+    check('banned: ban answers 200', st == 200, f'{st} {txt[:200]}')
+    until('banned: know-shares drops B from bn', none_on('bn', 'ships'), secs=60)
+    st, txt = lat('POST', f'unban?ship={q(ship_b)}')
+    check('banned: unban answers 200', st == 200, f'{st} {txt[:200]}')
+    st, txt = share('bn', 0, WHO)
+    check('banned: bn shared with B for read', st == 200, f'{st} {txt[:200]}')
+    until('banned: B reads bn again', lambda: reads('bn', 'memshare bn body'))
+    check('banned: know-shares says read for bn', granted('bn', 'ships') == [{'ship': ship_b, 'mode': 'read'}],
+          granted('bn', 'ships'))
+    refused_save('bn', 'banned')
+
+    # ── group delete and recreate ──
+    G2 = f'mh{os.getpid()}'
+
+    def make_g2():
+        return lat('POST', f'share-group-save?name={G2}',
+                   json.dumps({'ships': [ship_b], 'peek': [], 'make': [], 'v': 2}))
+    st, txt = make_g2()
+    check('group gone: group made', st == 200, f'{st} {txt[:200]}')
+    save('gd', 'memshare gd body')
+    st, txt = share('gd', 0, f'group={G2}', mode='edit')
+    check('group gone: gd shared with the group for edit', st == 200, f'{st} {txt[:200]}')
+    until('group gone: B reads gd', lambda: reads('gd', 'memshare gd body'))
+    st, txt = lat('POST', f'share-group-del?name={G2}')
+    check('group gone: delete answers 200', st == 200, f'{st} {txt[:200]}')
+    until('group gone: know-shares drops the group from gd', none_on('gd', 'groups'), secs=60)
+    st, txt = make_g2()
+    check('group gone: group made again', st == 200, f'{st} {txt[:200]}')
+    st, txt = share('gd', 0, f'group={G2}')
+    check('group gone: gd shared with the group for read', st == 200, f'{st} {txt[:200]}')
+    until('group gone: B reads gd again', lambda: reads('gd', 'memshare gd body'))
+    check('group gone: know-shares says read for gd', granted('gd', 'groups') == [{'name': G2, 'mode': 'read'}],
+          granted('gd', 'groups'))
+    refused_save('gd', 'group gone')
+
     # ── clean up ──
     if kid:
         lat('POST', f'key-revoke?id={q(kid)}')
     share('one2', 0, f'group={G}', verb='unshare-file')
     for k, d in (('a', 0), ('c', 1), ('f', 1), ('s', 0), ('one-moved', 0), ('e1', 0), ('e2', 0), ('r1', 0),
-                 ('f4', 1)):
+                 ('f4', 1), ('ks', 0), ('lo', 0), ('bn', 0)):
         share(k, d, WHO, verb='unshare-file')
     lat('POST', f'share-group-del?name={G}')
+    lat('POST', f'share-group-del?name={G2}')
     for k in ('one', 'two', 'a', 'a/b', 'c', 'c/d', 'f/p', 'f/s1', 'f/s2', 's',
               'f/x/dir-index', 'f/x/entry', 'f/x/sensitive', 'one2',
               'one-moved', 'f/s3', 'f/s4', 'f/p2', 'f/p3', 'g/p', 'h',
-              'e1', 'e2', 'r1', 'settle', 'f4/p', 'f4/s1', 'f4/s2', 'f4/s3', 'f4/p2'):
+              'e1', 'e2', 'r1', 'settle', 'f4/p', 'f4/s1', 'f4/s2', 'f4/s3', 'f4/p2',
+              'ks', 'lo', 'bn', 'gd'):
         lat('POST', f'know-delete?key={q(NS + "/" + k)}')
 
     print(f'{len(fails)} failure(s)' if fails else 'all ok')
