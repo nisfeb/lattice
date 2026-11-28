@@ -19234,7 +19234,7 @@
     ?:  &(?=(^ key) !(may-path:ky u.key [%ship shp] to %read))
       (send-err eyre-id 403 'outside this key\'s scope')
     =/  kr=(unit path)  (strip-prefix:lu know-prefix:lu pax)
-    ?^  kr  (urb-know eyre-id hed shp to u.kr =('/' (rear (trip u.raw))))
+    ?^  kr  (urb-know eyre-id key hed shp to u.kr =('/' (rear (trip u.raw))))
     ::  a page's address names its dir; the text is its code grub
     =/  fp=path  ?~(pr to (snoc to %code))
     ?~  fp  (send-err eyre-id 400 'empty path')
@@ -19460,16 +19460,24 @@
   ~[['kind' s+'folder'] ['path' s+(spat dir)] ['entries' a+(turn rows ent)]]
 ::  +urb-know: a peer's memory by its /k/ address, its body as Markdown,
 ::  or else the memory folder there, its dir-index rows each with its /k/
-::  url. `to` is the key's dir on the peer. `dir` is a trailing slash on
-::  the address, which reads only the folder, since a key can be both a
-::  memory and a folder. The peer's weir decides what reads, and its
-::  index holds only what this ship may see.
+::  url. `to` is the memory's dir on the peer and `mem` its key. `dir` is
+::  a trailing slash on the address, which reads only the folder, since a
+::  key can be both a memory and a folder. The peer's weir decides what
+::  reads, and its index holds only what this ship may see. A sensitive
+::  body (+sens-text:lk, as +sensitive:lk judges an entry) reads only to
+::  the owner or a key cleared for it, and taints that key, as know-read
+::  does. An entry that will not decode shows no text at all.
+::  ponytail: index rows carry no sensitive mark, so the folder names a
+::  sensitive memory's key to an uncleared key, never its text. A mark on
+::  the dir-index row is the upgrade, not a peek per row.
 ++  urb-know
-  |=  [eyre-id=@ta hed=(list [@t json]) shp=@p to=path key=path dir=?]
+  |=  $:  eyre-id=@ta  key=(unit key-row:ky)  hed=(list [@t json])
+          shp=@p  to=path  mem=path  dir=?
+      ==
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   =/  nope  'not found, or not shared with this ship'
-  ?~  key  (send-err eyre-id 404 nope)
+  ?~  mem  (send-err eyre-id 404 nope)
   ;<  fv=(unit view:nexus)  bind:m
     ?:  dir  (pure:(fiber:fiber:nexus ,(unit view:nexus)) ~)
     (peek-remote-wait-in [%& %& to (kind-leaf:ls %know)] shp ~s8)
@@ -19478,18 +19486,21 @@
     ?.  =([/lattice %know-entry] p.sang.u.fv)  ~
     (mole |.(-:;;([body=@t *] (sang-noun:tarball sang.u.fv))))
   ?^  bo
+    =/  sen=?  (sens-text:lk u.bo)
+    ?:  &(sen ?=(^ key) !sensitive.scope.u.key)  (send-err eyre-id 404 nope)
+    ;<  ~  bind:m  (taint-if key sen)
     %+  send-json  eyre-id
     %-  pairs:enjs:format
     %+  weld  hed
     ^-  (list [@t json])
     :~  ['kind' s+'page']
         ['shared' b+&]
-        ['path' s+(spat key)]
+        ['path' s+(spat mem)]
         ['mode' s+'md']
         ['body' s+u.bo]
         ['size' (numb:enjs:format (met 3 u.bo))]
     ==
-  ;<  gix=(unit (map @t title-row:ls))  bind:m  (peer-dir-index %know shp key)
+  ;<  gix=(unit (map @t title-row:ls))  bind:m  (peer-dir-index %know shp mem)
   ?~  gix  (send-err eyre-id 404 nope)
   =/  ks=(list [rel=path when=@da])
     %+  sort  (titles-keys:ls u.gix)
@@ -19508,7 +19519,7 @@
   %-  pairs:enjs:format
   %+  weld  hed
   ^-  (list [@t json])
-  ~[['kind' s+'folder'] ['path' s+(spat key)] ['entries' a+(turn ks ent)]]
+  ~[['kind' s+'folder'] ['path' s+(spat mem)] ['entries' a+(turn ks ent)]]
 ::  +urb-own-page: our own page by its urb:// address, published or not,
 ::  through the key's page scope and sensitive gate (page-source's rules)
 ++  urb-own-page

@@ -574,6 +574,51 @@ def main():
     st, j, txt = uread(f'urb://{ship_a}/k/{NS}/two')
     check('urb_read: a memory never shared answers 404', st == 404, f'{st} {txt[:300]}')
 
+    # ── sensitive gate ── An agent key on B reads A's shared memories by its
+    # web scope. A sensitive one reads only to a cleared key, which it taints.
+    # The folder still names sensitive keys to an uncleared key: its index
+    # rows carry no sensitive mark. Only the body is refused.
+    def bkey(name, sens):
+        st, txt = b('POST', '/apps/lattice/key-mint', json.dumps({
+            'name': name, 'by': f'two-ship-{name}-{os.getpid()}',
+            'scope': {'memory': 'none', 'pages': {'all': 'none'}, 'web': {'all': None}, 'sensitive': sens}}))
+        m = js(txt) or {}
+        return m.get('token'), (m.get('key') or {}).get('id'), f'{st} {txt[:200]}'
+
+    def tainted(kid):
+        rows = js(b('GET', '/apps/lattice/keys')[1])
+        r = next((k for k in rows if k.get('id') == kid), {}) if isinstance(rows, list) else {}
+        return r.get('tainted_until') is not None
+
+    def kread(u, tok):
+        st, txt = b('GET', f'/apps/lattice/urb-read?url={q(u, safe="")}', auth=tok)
+        return st, js(txt) or {}, txt
+
+    utok, ukid, why = bkey('memshare-plain', False)
+    check('sensitive gate: B mints an uncleared key', bool(utok), why)
+    ctok, ckid, why = bkey('memshare-cleared', True)
+    check('sensitive gate: B mints a cleared key', bool(ctok), why)
+    if utok and ctok:
+        st, j, txt = kread(f'urb://{ship_a}/k/{NS}/f4/p', utok)
+        check('sensitive gate: an uncleared key reads a plain memory',
+              st == 200 and 'plain f4 p' in (j.get('body') or ''), f'{st} {txt[:300]}')
+        st, j, txt = kread(f'urb://{ship_a}/k/{NS}/f4/s1', utok)
+        check('sensitive gate: an uncleared key cannot read a sensitive memory',
+              st == 404 and 'f4 s1' not in txt, f'{st} {txt[:300]}')
+        check('sensitive gate: the uncleared key is not tainted', not tainted(ukid), 'tainted')
+        st, j, txt = kread(f'urb://{ship_a}/k/{NS}/f4/', utok)
+        urls = {e.get('url') for e in j.get('entries') or []}
+        want = {f'urb://{ship_a}/k/{NS}/f4/{k}' for k in ('s1', 's2')}
+        check('sensitive gate: the folder still names f4/s1 and f4/s2 to it',
+              st == 200 and want <= urls, f'{st} {txt[:300]}')
+        st, j, txt = kread(f'urb://{ship_a}/k/{NS}/f4/s1', ctok)
+        check('sensitive gate: a cleared key reads a sensitive memory',
+              st == 200 and 'f4 s1' in (j.get('body') or ''), f'{st} {txt[:300]}')
+        until('sensitive gate: the cleared key is tainted', lambda: tainted(ckid) or 'not tainted', secs=30)
+    for k in (ukid, ckid):
+        if k:
+            b('POST', f'/apps/lattice/key-revoke?id={q(k)}')
+
     # ── ban clears ──
     check('ban clears: B lists rows from A before the ban', bool(swm()), 'no rows')
     st, txt = lat('POST', f'ban?ship={q(ship_b)}')
