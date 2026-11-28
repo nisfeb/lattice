@@ -154,7 +154,7 @@ const items = [
     ev('sharedName')(pg));
   {
     const els = [];
-    const tb = boot(kitems, [], { paneTab() {} });
+    const tb = boot(kitems, [], { paneTab() {}, paneOpen() {} });
     tb.ctx.document.body = { appendChild: (e) => els.push(e) };
     tb.ctx.setTimeout = () => 0;
     tb.ctx.shareToast({ host: '~nec', path: KB + '/page/x/dir-index' });
@@ -183,6 +183,44 @@ const items = [
   if (got[0]) got[0].open();
   check('a memory in a folder opens by base + /know/vault + key + /entry',
     JSON.stringify(grubs) === JSON.stringify([['grub', '/apps/lattice/know/vault/page/x/m1/entry', '~nec']]), JSON.stringify(grubs));
+
+  //  the real row (69x-follow.js): a new tab of it opens the same grub as
+  //  a click, not the reader on its /k address (a 504, PR 537)
+  const opened = [];
+  const f = boot(kitems, [' shared/~nec/' + KB + '/page/x/dir-index +'], {
+    fetch: async () => ({ ok: true, json: async () => [{ key: '/page/x/m1', title: '/page/x/m1', when: 1 }] }),
+    openIn: (kind, p, o) => opened.push([kind, p, o.ship]), browseIn: (u) => opened.push(['browse', u]),
+    foldUrl: (h, k) => 'urb://' + h + k,
+  });
+  vm.runInContext(cut(L + '69x-follow.js', /function foldPage\([\s\S]*?\n {2}\}/, 'foldPage'), f.ctx);
+  f.ctx.renderTree();
+  await new Promise((r) => setTimeout(r, 5));
+  const m1 = f.pages().find((r) => r.className.includes('folpg'));
+  const g = KB + '/page/x/m1/entry';
+  check('a memory in a folder links its grub, for a new tab',
+    !!m1 && m1.href === '/apps/lattice/app?grub=' + encodeURIComponent(g) + '&ship=~nec', m1 && m1.href);
+  if (m1) m1.onclick({ ctrlKey: true, preventDefault() {} });
+  check('...a ctrl-click is left to the browser', opened.length === 0, JSON.stringify(opened));
+  if (m1) m1.onclick({ preventDefault() {} });
+  check('...and a click still opens it in place',
+    JSON.stringify(opened) === JSON.stringify([['grub', g, '~nec']]), JSON.stringify(opened));
+
+  //  the toast's unfold, twice, into a left pane that was shut
+  const opens = [];
+  const r = boot(kitems, [], { paneTab() {}, paneOpen: (s, o) => opens.push([s, o]) });
+  r.ctx.revealSwmDir('~nec', KB + '/page/x/dir-index');
+  r.ctx.revealSwmDir('~nec', KB + '/page/x/dir-index');
+  const keys = JSON.parse(r.ctx.localStorage.appColl);
+  check('revealing a memory folder twice opens it once',
+    keys.filter((k) => k === ' shared/~nec/' + KB + '/page/x/dir-index +').length === 1, JSON.stringify(keys));
+  check('...and opens the left pane', opens.some((o) => o[0] === 'l' && o[1] === true), JSON.stringify(opens));
+
+  //  a memory's key has its own leading slash
+  const asked = [];
+  const d = boot(kitems, [], { askDanger: async (w) => { asked.push(w); return false; } });
+  await d.ctx.removeShared(kitems[0]);
+  check('removing a memory names it ~host/key, one slash',
+    !!asked[0] && asked[0].startsWith('remove ~nec/a/b from'), asked[0]);
 }
 
 {

@@ -9462,6 +9462,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   const itName = (it) => (isKnow(it) ? it.rel + (it.dir ? '/' : '') : sharedName(it.path));
   const knowUrb = (it) => 'urb://' + it.host + '/k' + it.rel + (it.dir ? '/' : '');
   const knowGrub = (path, key) => path.slice(0, path.indexOf('/know/vault')) + '/know/vault' + key + '/entry';
+  const grubHref = (path, host) => '/apps/lattice/app?grub=' + encodeURIComponent(path) +
+    '&ship=' + encodeURIComponent(host);
   const swmRead = (host, rel) => api + '?url=' + encodeURIComponent('urb://' + host + rel);
   async function loadShared(bg = false) {
     let r = null;
@@ -9496,8 +9498,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     t.setAttribute('role', 'status');
     const kd = knowOf(j.path);
     t.href = swmDir(j.path) ? swmRead(j.host, swmRel(j.path) + '/')
-      : kd && kd.dir ? '#'
-      : '/apps/lattice/app?grub=' + encodeURIComponent(j.path) + '&ship=' + encodeURIComponent(j.host);
+      : kd && kd.dir ? '#' : grubHref(j.path, j.host);
     t.textContent = j.host + ' shared ' + sharedName(j.path) + ' with you';
     t.title = 'open it';
     if (kd && kd.dir) t.onclick = (e) => { e.preventDefault(); revealSwmDir(j.host, j.path); };
@@ -9506,7 +9507,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
   function revealSwmDir(host, path) {
     const open = SWM + '/' + host + '/' + path + ' +';
-    paneColl.set([...paneColl.get().filter((k) => k !== SWM && k !== SWM + '/' + host), open]);
+    paneColl.set([...paneColl.get().filter((k) => k !== SWM && k !== SWM + '/' + host && k !== open), open]);
+    paneOpen('l', true);
     paneTab('l', 'files');
     renderTree();
   }
@@ -9520,7 +9522,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
   async function removeShared(it) {
     const kind = isKnow(it) ? (itDir(it) ? 'memory folder' : 'memory') : (itDir(it) ? 'folder' : 'page');
-    const what = 'remove ' + it.host + '/' + itName(it) + ' from shared with me?\n'
+    const what = 'remove ' + it.host + '/' + itName(it).replace(/^\//, '') + ' from shared with me?\n'
       + 'Nothing is deleted: the ' + kind + ' is ' + it.host + "'s, and their grant to you stays. "
       + 'It comes back here if they share it again.';
     if (!(await askDanger(what, 'remove'))) return false;
@@ -9588,9 +9590,11 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       return;
     }
     const lim = swmShown.get(okey) || SWM_ROWS;
-    for (const p of pages.slice(0, lim))
-      foldPage(host, rel, p, 3, okey, () => (know ? openIn('grub', knowGrub(it.path, p.key), { ship: host })
-        : f && f.ok ? openFoldPage(f, p) : browseIn(swmRead(host, p.key))), know);
+    for (const p of pages.slice(0, lim)) {
+      const g = know && knowGrub(it.path, p.key);
+      foldPage(host, rel, p, 3, okey, () => (g ? openIn('grub', g, { ship: host })
+        : f && f.ok ? openFoldPage(f, p) : browseIn(swmRead(host, p.key))), g);
+    }
     if (pages.length > lim) moreRow(okey, pages.length - lim, 3);
   }
   function renderShared(coll) {
@@ -9613,8 +9617,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
         if (itDir(it)) { renderSwmDir(it, host, coll); continue; }
         const a = document.createElement('a');
         a.className = 'pg swm';
-        a.href = '/apps/lattice/app?grub=' + encodeURIComponent(it.path) +
-          '&ship=' + encodeURIComponent(host);
+        a.href = grubHref(it.path, host);
         a.title = host + ' ' + it.path;
         const nm = document.createElement('span');
         nm.className = 'swn';
@@ -9821,10 +9824,10 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     };
     return ix;
   }
-  function foldPage(host, rel, p, depth, key, open, know) {
+  function foldPage(host, rel, p, depth, key, open, grub) {
     const a = document.createElement('a');
     a.className = 'pg swm folpg' + (p.new ? ' new' : '');
-    a.href = api + '?url=' + encodeURIComponent(know ? knowUrb({ host, rel: p.key }) : foldUrl(host, p.key));
+    a.href = grub ? grubHref(grub, host) : api + '?url=' + encodeURIComponent(foldUrl(host, p.key));
     a.title = host + p.key + (p.new ? ' (new)' : '');
     const nm = document.createElement('span');
     nm.className = 'swn';

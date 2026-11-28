@@ -41,6 +41,9 @@
   // trailing slash (a key can be both)
   const knowUrb = (it) => 'urb://' + it.host + '/k' + it.rel + (it.dir ? '/' : '');
   const knowGrub = (path, key) => path.slice(0, path.indexOf('/know/vault')) + '/know/vault' + key + '/entry';
+  // a shared page or memory in a tab of its own: the app opens it as a grub
+  const grubHref = (path, host) => '/apps/lattice/app?grub=' + encodeURIComponent(path) +
+    '&ship=' + encodeURIComponent(host);
   // the reader on urb://<host><rel>, a folder's index with a trailing /
   const swmRead = (host, rel) => api + '?url=' + encodeURIComponent('urb://' + host + rel);
   //  bg as in loadPerms: only boot uses it
@@ -90,8 +93,7 @@
     t.setAttribute('role', 'status');
     const kd = knowOf(j.path);
     t.href = swmDir(j.path) ? swmRead(j.host, swmRel(j.path) + '/')
-      : kd && kd.dir ? '#'
-      : '/apps/lattice/app?grub=' + encodeURIComponent(j.path) + '&ship=' + encodeURIComponent(j.host);
+      : kd && kd.dir ? '#' : grubHref(j.path, j.host);
     t.textContent = j.host + ' shared ' + sharedName(j.path) + ' with you';
     t.title = 'open it';
     // a memory folder has no page to open: its row, unfolded
@@ -102,7 +104,8 @@
   // Shared with me, in the Files pane, with this host's folder unfolded
   function revealSwmDir(host, path) {
     const open = SWM + '/' + host + '/' + path + ' +';
-    paneColl.set([...paneColl.get().filter((k) => k !== SWM && k !== SWM + '/' + host), open]);
+    paneColl.set([...paneColl.get().filter((k) => k !== SWM && k !== SWM + '/' + host && k !== open), open]);
+    paneOpen('l', true);
     paneTab('l', 'files');
     renderTree();
   }
@@ -120,7 +123,8 @@
   //  menu and its Delete key (34-treemenu.js) all come here.
   async function removeShared(it) {
     const kind = isKnow(it) ? (itDir(it) ? 'memory folder' : 'memory') : (itDir(it) ? 'folder' : 'page');
-    const what = 'remove ' + it.host + '/' + itName(it) + ' from shared with me?\n'
+    // a memory's name is its key, which starts with a slash already
+    const what = 'remove ' + it.host + '/' + itName(it).replace(/^\//, '') + ' from shared with me?\n'
       + 'Nothing is deleted: the ' + kind + ' is ' + it.host + "'s, and their grant to you stays. "
       + 'It comes back here if they share it again.';
     if (!(await askDanger(what, 'remove'))) return false;
@@ -201,9 +205,11 @@
       return;
     }
     const lim = swmShown.get(okey) || SWM_ROWS;
-    for (const p of pages.slice(0, lim))
-      foldPage(host, rel, p, 3, okey, () => (know ? openIn('grub', knowGrub(it.path, p.key), { ship: host })
-        : f && f.ok ? openFoldPage(f, p) : browseIn(swmRead(host, p.key))), know);
+    for (const p of pages.slice(0, lim)) {
+      const g = know && knowGrub(it.path, p.key);
+      foldPage(host, rel, p, 3, okey, () => (g ? openIn('grub', g, { ship: host })
+        : f && f.ok ? openFoldPage(f, p) : browseIn(swmRead(host, p.key))), g);
+    }
     if (pages.length > lim) moreRow(okey, pages.length - lim, 3);
   }
   // appended by renderTree, after the pages
@@ -227,8 +233,7 @@
         if (itDir(it)) { renderSwmDir(it, host, coll); continue; }
         const a = document.createElement('a');
         a.className = 'pg swm';
-        a.href = '/apps/lattice/app?grub=' + encodeURIComponent(it.path) +
-          '&ship=' + encodeURIComponent(host);
+        a.href = grubHref(it.path, host);
         a.title = host + ' ' + it.path;
         // the name gives way to the tag and the ×, never the other way round
         const nm = document.createElement('span');

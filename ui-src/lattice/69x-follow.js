@@ -108,11 +108,13 @@
     return ix;
   }
   // one page of a folder `rel` on `host`, by its title, bold while new. A
-  // memory row of a shared memory folder (`know`) links its /k address.
-  function foldPage(host, rel, p, depth, key, open, know) {
+  // memory row of a shared memory folder links its grub, `grub`, as a left
+  // click opens it. Its /k address in the reader ends on the memory's
+  // folder, which a new tab could not open (504).
+  function foldPage(host, rel, p, depth, key, open, grub) {
     const a = document.createElement('a');
     a.className = 'pg swm folpg' + (p.new ? ' new' : '');
-    a.href = api + '?url=' + encodeURIComponent(know ? knowUrb({ host, rel: p.key }) : foldUrl(host, p.key));
+    a.href = grub ? grubHref(grub, host) : api + '?url=' + encodeURIComponent(foldUrl(host, p.key));
     a.title = host + p.key + (p.new ? ' (new)' : '');
     const nm = document.createElement('span');
     nm.className = 'swn';
