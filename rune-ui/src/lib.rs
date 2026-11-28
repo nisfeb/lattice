@@ -17054,13 +17054,13 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
     for h in held.map_or(&[][..], |i| i.groups.as_slice()) {
         groups = groups.child(holder(api::Holder::Group(h.name.clone()), &h.mode, format!("holder-grp-{}", h.name)));
     }
-    for g in s.groups.iter().filter(|g| g.name != "public" && !g.name.starts_with('~')) {
-        let now = held.and_then(|i| i.groups.iter().find(|h| h.name == g.name)).map(|h| h.mode.as_str());
+    // a ship's own group is that ship, under Ships. A group in a group cannot be granted a memory, and one holding it has its row above
+    let holds = |name: &str| held.is_some_and(|i| i.groups.iter().any(|h| h.name == name));
+    for g in s.groups.iter().filter(|g| g.name != "public" && g.ship.is_none() && !g.name.contains('/') && !holds(&g.name)) {
         let mut line = row().key(format!("grp-{}", g.name)).w_full().gap(6.0).center_y().child(text(g.name.clone()).font(k.ty.ui).color(c.text_base).grow(1.0).min_w(0.0).truncate());
         for (label, edit) in [("Read", false), ("Edit", true)] {
             let (group, key) = (g.name.clone(), format!("grp-{}-{}", g.name, label.to_lowercase()));
-            let on = now == Some(if edit { "edit" } else { "read" });
-            line = line.child(Button::new(label).control_size(ControlSize::Small).variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).on_press(move |s: &mut App| know_grant(s, api::Holder::Group(group.clone()), edit)).build(k).key(key));
+            line = line.child(Button::new(label).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| know_grant(s, api::Holder::Group(group.clone()), edit)).build(k).key(key));
         }
         groups = groups.child(line);
     }
@@ -23278,6 +23278,30 @@ mod tests {
         }
         let keys = keys_drawn(s, pane);
         assert!(keys.iter().any(|k| k == "share-sensitive"), "{keys:?}");
+    }
+
+    #[test]
+    fn a_memorys_share_dialog_lists_each_named_group_once_and_no_ships_own() {
+        let mut s = sample("welcome");
+        flip(&mut s);
+        // a ship's own group has its ship, a named group of one ship of the same name has none
+        s.groups = api::parse_groups(r#"{"v":2,"groups":[
+            {"name":"public","ships":[],"ship":null},
+            {"name":"nec","ships":["~nec"],"ship":"~nec"},
+            {"name":"bus","ships":["~bus"],"ship":null},
+            {"name":"crew","ships":["~nec","~bus"],"ship":null},
+            {"name":"team","ships":["~wes"]},
+            {"name":"team/a","ships":["~wes"],"ship":null}]}"#).unwrap();
+        s.kshare = Some(kshare("/feedback/short-answers", Some(r#"{"ships":[{"ship":"~nec","mode":"read"}],"groups":[{"name":"crew","mode":"edit"}],"sensitive":0}"#)));
+        s.sharing = true;
+        fn dialog(s: &App, _: &mut Cx<App>) -> El {
+            know_share_body(s, s.kshare.as_ref().unwrap(), &Kit::neutral(true))
+        }
+        let keys = keys_drawn(s, dialog);
+        let n = |k: &str| keys.iter().filter(|x| *x == k).count();
+        assert_eq!((n("holder-grp-crew"), n("grp-crew")), (1, 0), "a group holding it is its holder row alone: {keys:?}");
+        assert_eq!((n("grp-team"), n("grp-bus")), (1, 1), "{keys:?}");
+        assert_eq!((n("grp-nec"), n("grp-public"), n("grp-team/a")), (0, 0, 0), "{keys:?}");
     }
 
     #[test]

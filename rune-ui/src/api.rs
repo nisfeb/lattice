@@ -214,6 +214,9 @@ pub struct Group {
     pub peek: Vec<String>,
     #[serde(default)]
     pub make: Vec<String>,
+    /// The ship whose own group this is (`~nec` for `nec`), and none for a group named by its owner.
+    #[serde(default)]
+    pub ship: Option<String>,
     /// The version of the save protocol the ship that listed it speaks: 2 when its list is authoritative on a save
     /// (every line not sent back is removed). It is sent back as it came, and 0 for a ship that says none.
     #[serde(default)]
