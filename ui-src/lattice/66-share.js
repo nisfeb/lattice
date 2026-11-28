@@ -388,6 +388,20 @@
   // per-group grant are the same kind of rule and read back the same way.
   // selfBase is set before permsLoaded, and nothing here runs before that.
   const pagePath = (name) => selfBase + '/page/' + name;
+  // the group list's failed first load, with a retry. A page and a memory
+  // say it the same way.
+  function permsFailed(host) {
+    host.className = 'muted';
+    host.textContent = 'could not load groups (' + permsErr + '). ';
+    const b = document.createElement('button');
+    b.textContent = 'retry';
+    b.onclick = () => {
+      permsErr = null;
+      renderGroupAccess();          // back to "loading" while it runs
+      loadPerms();
+    };
+    host.appendChild(b);
+  }
 
   function renderGroupAccess() {
     const host = $('grouplist');
@@ -400,19 +414,7 @@
       host.textContent = 'open a page to grant access.';
       return;
     }
-    if (!permsLoaded && permsErr) {
-      host.className = 'muted';
-      host.textContent = 'could not load groups (' + permsErr + '). ';
-      const b = document.createElement('button');
-      b.textContent = 'retry';
-      b.onclick = () => {
-        permsErr = null;
-        renderGroupAccess();          // back to "loading" while it runs
-        loadPerms();
-      };
-      host.appendChild(b);
-      return;
-    }
+    if (!permsLoaded && permsErr) { permsFailed(host); return; }
     if (!permsLoaded) {
       host.className = 'muted';
       host.textContent = 'loading groups…';
@@ -552,12 +554,16 @@
     host.className = '';
     for (const s of h.ships) knowRow(host, 'ship', s.ship, s.mode);
   }
-  // every group the ship has, and any the writer lists that it does not
+  // every group the ship has, and any the writer lists that it does not.
+  // A ship's own group is that ship's row above (/share-groups names its
+  // ship), and a nested group (a `/` in its name) is not granted here.
   function knowGroupRows(host) {
     const h = knowHold;
     host.className = 'muted';
     if (!h) { host.textContent = 'open a memory to grant access.'; return; }
-    const names = [...new Set([...(permsLoaded ? permGroups.map((g) => g.name) : []),
+    if (!permsLoaded && permsErr) { permsFailed(host); return; }
+    const own = permGroups.filter((g) => !g.ship && !g.name.includes('/'));
+    const names = [...new Set([...(permsLoaded ? own.map((g) => g.name) : []),
       ...h.groups.map((g) => g.name)])];
     if (!names.length) {
       host.textContent = permsLoaded ? 'no groups yet — use manage → to make one.' : 'loading groups…';

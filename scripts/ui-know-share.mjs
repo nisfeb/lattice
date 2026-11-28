@@ -170,6 +170,29 @@ const live = vm.runInNewContext('(' + cut(L + '21-tabs.js',
   { grubPath: null, mode: 'know', knowFolder: 'a', current: 'x' });
 check('a folder as share target is not a live memory document', live() === null);
 
+// ── groups: a ship's own and nested ones are not group rows (PR 537) ────
+{ // /share-groups names a ship auto-group's ship. know-shares lists it as
+  // that ship's row, so a group row of it was a second, always-None one
+  const b = boot({ shares: { ships: [{ ship: '~nec', mode: 'read' }], groups: [], sensitive: 0 }, grants: [],
+    cur: { permGroups: [{ name: 'crew', ship: null }, { name: 'nec', ship: '~nec' },
+      { name: 'a/b', ship: null }, { name: 'dev', ship: null }] } });
+  await b.t.knowShareShow();
+  const grp = b.els.grouplist.kids.map((r) => r.kids[0].textContent);
+  check('group rows leave out a ship\'s own group and nested groups',
+    JSON.stringify(grp) === '["crew","dev"]', JSON.stringify(grp));
+}
+{ // a failed first groups load: the error and a retry, as a page shows it
+  let loads = 0;
+  const b = boot({ shares: SHARES, grants: [],
+    cur: { permsLoaded: false, permsErr: '500', loadPerms() { loads++; } } });
+  await b.t.knowShareShow();
+  const host = b.els.grouplist;
+  const retry = host.kids.find((k) => k.id === 'button' && k.textContent === 'retry');
+  check('a failed groups load says so', host.textContent.startsWith('could not load groups (500)'), host.textContent);
+  if (retry) retry.onclick();
+  check('...and its retry loads them again', !!retry && loads === 1, String(loads));
+}
+
 // ── the share panel follows what is on screen (PR 537 items 4 and 5) ────
 // The real setOpen, flushNoAsk, showShare, the memory editor
 // (pickKnowFolder to setMode), selectFolder, the memory move and the know

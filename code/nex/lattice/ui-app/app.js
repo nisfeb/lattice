@@ -9182,6 +9182,18 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   };
 
   const pagePath = (name) => selfBase + '/page/' + name;
+  function permsFailed(host) {
+    host.className = 'muted';
+    host.textContent = 'could not load groups (' + permsErr + '). ';
+    const b = document.createElement('button');
+    b.textContent = 'retry';
+    b.onclick = () => {
+      permsErr = null;
+      renderGroupAccess();          // back to "loading" while it runs
+      loadPerms();
+    };
+    host.appendChild(b);
+  }
 
   function renderGroupAccess() {
     const host = $('grouplist');
@@ -9194,19 +9206,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       host.textContent = 'open a page to grant access.';
       return;
     }
-    if (!permsLoaded && permsErr) {
-      host.className = 'muted';
-      host.textContent = 'could not load groups (' + permsErr + '). ';
-      const b = document.createElement('button');
-      b.textContent = 'retry';
-      b.onclick = () => {
-        permsErr = null;
-        renderGroupAccess();          // back to "loading" while it runs
-        loadPerms();
-      };
-      host.appendChild(b);
-      return;
-    }
+    if (!permsLoaded && permsErr) { permsFailed(host); return; }
     if (!permsLoaded) {
       host.className = 'muted';
       host.textContent = 'loading groups…';
@@ -9325,7 +9325,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const h = knowHold;
     host.className = 'muted';
     if (!h) { host.textContent = 'open a memory to grant access.'; return; }
-    const names = [...new Set([...(permsLoaded ? permGroups.map((g) => g.name) : []),
+    if (!permsLoaded && permsErr) { permsFailed(host); return; }
+    const own = permGroups.filter((g) => !g.ship && !g.name.includes('/'));
+    const names = [...new Set([...(permsLoaded ? own.map((g) => g.name) : []),
       ...h.groups.map((g) => g.name)])];
     if (!names.length) {
       host.textContent = permsLoaded ? 'no groups yet — use manage → to make one.' : 'loading groups…';
