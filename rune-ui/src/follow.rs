@@ -127,7 +127,10 @@ pub fn folder_target(url: &str, our_ship: &str) -> Option<(String, String)> {
         return None;
     }
     let clean = tail.trim_matches('/');
-    if clean.is_empty() {
+    // `k/` (memories), `p/` (pages) and `t/` (a raw tree path) are mounts (`+de-urb`). The follow
+    // routes read a path as a published folder's (`+read-fold`), so a follow of one finds the wrong folder or none
+    let mount = matches!(clean.split('/').next(), Some("k" | "p" | "t"));
+    if clean.is_empty() || mount {
         return None;
     }
     Some((host.to_owned(), format!("/{clean}")))
@@ -216,6 +219,11 @@ mod tests {
         assert_eq!(folder_target("urb://~bus/notes/", "~zod"), Some(("~bus".into(), "/notes".into())));
         assert_eq!(folder_target("urb://~zod/notes/", "~zod"), None, "own ship cannot be followed");
         assert_eq!(folder_target("urb://~bus/", "~zod"), None, "root has no folder path");
+        // a mount is not a folder of published pages: a follow of it reads the path as one, and finds the wrong folder or none
+        for url in ["urb://~bus/k/a/", "urb://~bus/k/", "urb://~bus/p/notes/", "urb://~bus/t/apps/x/"] {
+            assert_eq!(folder_target(url, "~zod"), None, "{url}");
+        }
+        assert_eq!(folder_target("urb://~bus/kit/", "~zod"), Some(("~bus".into(), "/kit".into())), "a folder whose name only starts with the letter is one");
         assert!(is_following(&sample(), "~bus", "/notes/"));
         assert_eq!(
             parse_beacon(r#"{"op":"stale","host":"~bus","path":"/notes"}"#),
