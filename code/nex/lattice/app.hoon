@@ -24117,8 +24117,7 @@
   $(rels t.rels)
 ::  +unshare-folder-do: writer-only body of folder unshare for group `g`.
 ::  Removes the folder's share-grants rule directly (no self-poke) and drops
-::  what the rule granted (+ungrant:ls) from the group's weir. A memory's
-::  grant-via then forgets the folder's grant to `g`.
+::  what the rule granted (+ungrant:ls) from the group's weir.
 ++  unshare-folder-do
   |=  [sk=share-kind:ls up=@ud g=@t pax=path]
   =/  m  (fiber:fiber:nexus ,~)
@@ -24162,22 +24161,7 @@
     %^  ug-settle  g
       (~(gas in *(set road:tarball)) (weld codes idx))
     (~(gas in *(set road:tarball)) reads)
-  ?.  ?=(%know sk)  (pure:m ~)
-  ::  each memory's grant-via forgets pax's grant to g (+gv-drop:ls).
-  ::  pax's indexes are written again once one stops naming pax, so a
-  ::  sensitive memory no group's grant of pax holds leaves them
-  ::  (+sens-vias).
-  =/  ps=(list path)  (murn all |=([p=path page=?] ?.(page ~ `p)))
-  =/  gone=?  |
-  |-  ^-  form:m
-  ?~  ps  ?.(gone (pure:m ~) (write-dir-index sk up pax))
-  =/  v  (~(get by (ball-fils ball.dv i.ps)) %'grant-via')
-  =/  gv=(map path (set @t))  (sang-gv ?~(v ~ `sang.u.v))
-  =/  nv=(map path (set @t))  (gv-drop:ls gv pax g)
-  ?:  =(nv gv)  $(ps t.ps)
-  ;<  ~  bind:m
-    (put-file (rf up (weld (kind-root:ls sk) (weld pax i.ps)) %'grant-via') [/lattice %eval-data] nv)
-  $(ps t.ps, gone |(gone !(~(has by nv) pax)))
+  (pure:m ~)
 ::  +folders-granted: the folders whose index a group's peek roads list
 ::  (`dir-index`), each one a folder +share-folder-with shared with it
 ++  folders-granted
@@ -24525,7 +24509,12 @@
   =/  d  (holds-diff:ls old new)
   ?:  &(?=(~ add.d) ?=(~ del.d))  (pure:m ~)
   (share-tell-do add.d del.d)
-::  +folder-ungrant-do: writer-only helper to remove a group's folder grant.
+::  +folder-ungrant-do: writer-only helper to remove a group's folder
+::  grant. An unshare, a group delete and a ban all come here. Each
+::  memory under the folder then forgets the folder's grant to the group
+::  in its grant-via (+gv-drop:ls). The folder's indexes are written
+::  again once one stops naming the folder, so a sensitive memory that no
+::  group's grant of it holds leaves them (+sens-vias).
 ++  folder-ungrant-do
   |=  [sk=share-kind:ls up=@ud pax=path gname=@t]
   =/  m  (fiber:fiber:nexus ,~)
@@ -24534,9 +24523,25 @@
   ;<  old=(map @t @t)  bind:m  (read-share-grants sk pax)
   ?.  (~(has by old) gname)  (pure:m ~)
   =/  new=(map @t @t)  (~(del by old) gname)
-  ?^  new  (put-file r [/lattice %eval-data] new)
-  ;<  *  bind:m  (cull-soft:io r)
-  (pure:m ~)
+  ;<  ~  bind:m
+    ?^  new  (put-file r [/lattice %eval-data] new)
+    ;<  *  bind:m  (cull-soft:io r)
+    (pure:m ~)
+  ?.  ?=(%know sk)  (pure:m ~)
+  ;<  dv=view:nexus  bind:m  (peek:fio (rv up (weld (kind-root:ls sk) pax)) ~)
+  ?.  ?=([%ball *] dv)  (pure:m ~)
+  =/  ps=(list path)
+    (murn (collect-tree-of sk ball.dv ~) |=([p=path page=?] ?:(&(?=(^ p) page) `p ~)))
+  =/  gone=?  |
+  |-  ^-  form:m
+  ?~  ps  ?.(gone (pure:m ~) (write-dir-index sk up pax))
+  =/  v  (~(get by (ball-fils ball.dv i.ps)) %'grant-via')
+  =/  gv=(map path (set @t))  (sang-gv ?~(v ~ `sang.u.v))
+  =/  nv=(map path (set @t))  (gv-drop:ls gv pax gname)
+  ?:  =(nv gv)  $(ps t.ps)
+  ;<  ~  bind:m
+    (put-file (rf up (weld (kind-root:ls sk) (weld pax i.ps)) %'grant-via') [/lattice %eval-data] nv)
+  $(ps t.ps, gone |(gone !(~(has by nv) pax)))
 ::  +grant-own-do: writer-only helper to set or clear a page's own grant.
 ++  grant-own-do
   |=  [sk=share-kind:ls up=@ud pax=path gname=@t mode=@t]
