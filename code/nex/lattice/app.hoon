@@ -19248,7 +19248,9 @@
     =/  kr=(list path)
       %+  murn  peer-bases:lu
       |=(b=path (strip-prefix:lu (weld b (kind-root:ls %know)) to))
-    ?^  kr  (urb-know eyre-id key hed shp to i.kr =('/' (rear (trip u.raw))))
+    ::  a trailing / or list=1 (as for a /p address) reads the folder
+    =/  ls1=?  =('1' (~(gut by args) 'list' '0'))
+    ?^  kr  (urb-know eyre-id key hed shp to i.kr |(ls1 =('/' (rear (trip u.raw)))))
     ::  a page's address names its dir; the text is its code grub
     =/  fp=path  ?~(pr to (snoc to %code))
     ?~  fp  (send-err eyre-id 400 'empty path')
@@ -19475,8 +19477,8 @@
 ::  +urb-know: a peer's memory by its /k/ address, its body as Markdown,
 ::  or else the memory folder there, its dir-index rows each with its /k/
 ::  url. `to` is the memory's dir on the peer and `mem` its key. `dir` is
-::  a trailing slash on the address, which reads only the folder, since a
-::  key can be both a memory and a folder. The peer's weir decides what
+::  a trailing slash on the address or list=1, which reads only the
+::  folder, since a key can be both a memory and a folder. The peer's weir decides what
 ::  reads, and its index holds only what this ship may see. A sensitive
 ::  body (+sens-text:lk, as +sensitive:lk judges an entry) reads only to
 ::  the owner or a key cleared for it, and taints that key, as know-read
