@@ -89,10 +89,12 @@
         [%acl-share-folder %r7 %page 'nec' (silt ~[~nec]) 'edit' /docs &]
         [%acl-unshare-file %r8 %page ~nec /notes]
         [%acl-move-grants %page /a `/b |]
+        [%acl-share-item %r9 %know 'g' 'read' /a]
+        [%acl-unshare-item %r10 %know 'g' & /a]
     ==
   ;:  weld
     (expect-eq !>(cmd) !>(cmd2))
     (expect-eq !>(sm) !>(sm2))
-    (expect-eq !>(9) !>((lent acts)))
+    (expect-eq !>(11) !>((lent acts)))
   ==
 --

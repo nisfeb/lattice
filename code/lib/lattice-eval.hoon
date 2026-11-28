@@ -184,6 +184,12 @@
       [%acl-share-page rid=@ta sk=share-kind:ls shp=@p mode=@t pax=path]
       [%acl-share-folder rid=@ta sk=share-kind:ls gname=@t who=(set @p) mode=@t pax=path tell=?]
       [%acl-unshare-file rid=@ta sk=share-kind:ls shp=@p pax=path]
+      ::  the item at pax granted to the existing group `gname` for
+      ::  `mode`, its members told (+share-item-do)
+      [%acl-share-item rid=@ta sk=share-kind:ls gname=@t mode=@t pax=path]
+      ::  group `gname` loses the item (dir |) or the folder (dir &) at
+      ::  pax, as %acl-unshare-file takes one from a ship
+      [%acl-unshare-item rid=@ta sk=share-kind:ls gname=@t dir=? pax=path]
       [%acl-move-grants sk=share-kind:ls from=path to=(unit path) own=?]
   ==
 --

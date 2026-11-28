@@ -1717,6 +1717,12 @@
   ?:  %+  lien  u.mkp
       |=(p=path (lien intake |=(i=path =(p (scag (lent p) i)))))
     (send-err eyre-id 400 'a make grant there would reach lattice\'s request intake')
+  ::  a memory is shared from the Knowledge tab (/share-file?kind=know),
+  ::  which reads its sensitivity and grants no make road. A line here
+  ::  would do neither.
+  =/  kp=path  (weld sb /know)
+  ?:  (lien (weld u.pkp u.mkp) |=(p=path =(kp (scag (lent kp) p))))
+    (send-err eyre-id 400 'memories are shared from the Knowledge tab')
   =/  who=(set @p)  (~(gas in *(set @p)) (murn ships same))
   ;<  up=@ud  bind:m  nexus-up
   ;<  rid=@ta  bind:m  acl-rid
@@ -3551,9 +3557,9 @@
     =/  file-road=road:tarball  [%& %& (scag n p.pp) (snag n p.pp)]
     ?:  =(u.shp our)
       ;<  sn=view:nexus  bind:m  (peek:fio file-road ~)
-      (browse-file-respond eyre-id sn)
+      (browse-file-respond eyre-id ~ sn)
     ;<  ms=(unit view:nexus)  bind:m  (peek-remote-wait file-road u.shp)
-    ?:  ?=([~ %file *] ms)  (browse-file-respond eyre-id u.ms)
+    ?:  ?=([~ %file *] ms)  (browse-file-respond eyre-id `[u.shp p.pp] u.ms)
     ::  no file there. A share keeps the host's path as it was that day,
     ::  and the host's lattice moves when its kernel moves the shell: ask
     ::  where it lives now and read the same file there (+peer-moved). A
@@ -3563,7 +3569,7 @@
     ::  finds no file either
     =/  none=form:m
       ?~  ms  (send-err eyre-id 504 'unreachable or denied')
-      (browse-file-respond eyre-id u.ms)
+      (browse-file-respond eyre-id `[u.shp p.pp] u.ms)
     ;<  np=(unit path)  bind:m  (peer-moved u.shp p.pp)
     ?~  np  none
     ?:  &(?=(^ key) !(may-path:ky u.key [%ship u.shp] u.np %read))
@@ -3573,7 +3579,7 @@
       (peek-remote-wait [%& %& (scag k u.np) (snag k u.np)] u.shp)
     ?.  ?=([~ %file *] ns)  none
     ;<  ~  bind:m  (heal-share u.shp p.pp u.np)
-    (browse-file-respond eyre-id u.ns)
+    (browse-file-respond eyre-id `[u.shp u.np] u.ns)
   ::  remote-save: overwrite a file on ANOTHER ship. The editor's save button
   ::  pointed across ames. POST /remote-save?ship=~nec&path=/a/b/c, body = the
   ::  new text. The write is a %grubbery-load %make applied on THEIR side as a
@@ -3685,8 +3691,12 @@
   ::  page, and tell them. The grant goes into an auto-group named after the
   ::  ship (visible and editable in the peers panel like any other group).
   ::  The notice is best-effort and the response says whether it arrived,
-  ::  because the grant is durable either way.
+  ::  because the grant is durable either way. kind=know shares a memory
+  ::  or a memory folder instead (+share-know).
       [%'POST' %share-file]
+    =/  kind=@t  (~(gut by args) 'kind' 'page')
+    ?:  =('know' kind)  (share-know eyre-id args)
+    ?.  =('page' kind)  (send-err eyre-id 400 'kind: page or know')
     =/  name=(unit @t)  (~(get by args) 'name')
     ?~  name  (send-err eyre-id 400 'missing name')
     ?.  (valid-name u.name)  (send-err eyre-id 400 'bad name')
@@ -3706,7 +3716,7 @@
     ;<  pe=?  bind:m  (peek-exists:fio (rv up pdir))
     ?.  pe  (send-err eyre-id 404 'no such page')
     ;<  isp=?  bind:m  (peek-exists:fio (rf up pdir %code))
-    ?.  isp  (share-folder-with eyre-id u.shp mode (pax-of u.name))
+    ?.  isp  (share-folder-with eyre-id %page (ship-gname u.shp) (silt ~[u.shp]) mode (pax-of u.name))
     ;<  res=$%([%ok told=?] [%banned ~] [%refused ~])  bind:m
       (share-page-with %page u.shp mode (pax-of u.name))
     ?-  -.res
@@ -3720,7 +3730,11 @@
   ::  the ship (+unshare-folder-do): its rule goes, with every grant it made,
   ::  so a page added later stays private. A page loses the ship's grant.
   ::  Serialized through /main.sig so unshares never race saves or bans.
+  ::  kind=know unshares a memory or a memory folder (+unshare-know).
       [%'POST' %unshare-file]
+    =/  kind=@t  (~(gut by args) 'kind' 'page')
+    ?:  =('know' kind)  (unshare-know eyre-id args)
+    ?.  =('page' kind)  (send-err eyre-id 400 'kind: page or know')
     =/  name=(unit @t)  (~(get by args) 'name')
     ?~  name  (send-err eyre-id 400 'missing name')
     ?.  (valid-name u.name)  (send-err eyre-id 400 'bad name')
@@ -3733,6 +3747,10 @@
     ;<  ~  bind:m  (poke-eval [%acl-unshare-file rid %page u.shp (pax-of u.name)])
     ;<  ~  bind:m  writer-drain
     (send-ok eyre-id)
+  ::  know-shares: who a memory (dir=0) or a memory folder (dir=1) is
+  ::  shared with, and how many sensitive memories a share of it takes in
+      [%'GET' %know-shares]
+    (know-shares-json eyre-id args)
   ::  shared-with-me: the notices other ships sent us. Claims, not
   ::  capabilities. Opening one is what proves the grant is still real.
       [%'GET' %shared-with-me]
@@ -3841,7 +3859,7 @@
       ?:(dir.u.rl (rv up pdir) (rf up pdir %code))
     ?.  ex  (send-err eyre-id 404 'no such page')
     ;<  st=?(%ok %banned %refused)  bind:m
-      ?:  dir.u.rl  (share-folder-grant u.shp 'edit' rel.u.rl)
+      ?:  dir.u.rl  (share-folder-grant %page (ship-gname u.shp) (silt ~[u.shp]) 'edit' rel.u.rl)
       ;<  t=$%([%ok told=?] [%banned ~] [%refused ~])  bind:(fiber:fiber:nexus ,?(%ok %banned %refused))
         (share-page-with %page u.shp 'edit' rel.u.rl)
       (pure:(fiber:fiber:nexus ,?(%ok %banned %refused)) -.t)
@@ -9672,6 +9690,10 @@
     (apply-acl-share-folder root rid.act sk.act gname.act who.act mode.act pax.act tell.act)
       %acl-unshare-file
     (apply-acl-unshare-file root rid.act sk.act shp.act pax.act)
+      %acl-share-item
+    (apply-acl-share-item root rid.act sk.act gname.act mode.act pax.act)
+      %acl-unshare-item
+    (apply-acl-unshare-item root rid.act sk.act gname.act dir.act pax.act)
       %acl-move-grants
     (move-grants-in sk.act from.act to.act own.act)
       %dname
@@ -15280,6 +15302,19 @@
       (mole |.((sort ~(tap in ;;((set @p) (sang-noun:tarball sang.wv))) lth)))
     ~
   ;<  w=weir:nexus  bind:m  (ug-read-weir gdir)
+  ::  roads under /know are left out. The Knowledge tab shares memories,
+  ::  and a save carries those roads through untouched (+ug-keep).
+  =/  kp=path  (weld sb /know)
+  =/  nk
+    |=  rs=(set road:tarball)
+    ^-  (set road:tarball)
+    %-  ~(gas in *(set road:tarball))
+    %+  skip  ~(tap in rs)
+    |=  r=road:tarball
+    =/  l=(unit (each path path))  (road-lane:ls r)
+    ?~  l  |
+    =(kp (scag (lent kp) p.u.l))
+  =.  w  w(peek (nk peek.w), make (nk make.w), poke (nk poke.w))
   ::  a folder shared with the group whole is a line of its own, by its
   ::  path, as a folder's road was: the line a save leaves out to unshare
   ::  it (+folder-lines). Its index road is then no rule the list hides:
@@ -20106,13 +20141,30 @@
   ==
 ::  +browse-file-respond: send one foreign/own file's body as JSON. Cross-ship
 ::  content is a boom (raw noun), so clam to @t in a mule. A non-text file (or a
-::  hostile non-cord body) is a clean 415, never a crash.
+::  hostile non-cord body) is a clean 415, never a crash. `who` is the
+::  host and path of a file read from another ship, ~ for our own.
 ::
 ++  browse-file-respond
-  |=  [eyre-id=@ta sn=view:nexus]
+  |=  [eyre-id=@ta who=(unit [shp=@p pax=path]) sn=view:nexus]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ?.  ?=([%file *] sn)  (send-err eyre-id 404 'not a file')
+  ::  a memory shared with us reads as its text. It is editable only when
+  ::  its share entry here says edit (+know-editable)
+  ?:  =([/lattice %know-entry] p.sang.sn)
+    =/  bo=(unit @t)  (mole |.(-:;;([body=@t *] (sang-noun:tarball sang.sn))))
+    ?~  bo  (send-err eyre-id 415 'not text')
+    ;<  ed=?  bind:m
+      ?~  who  (pure:(fiber:fiber:nexus ,?) |)
+      (know-editable u.who)
+    %+  send-json  eyre-id
+    %-  pairs:enjs:format
+    :~  ['body' s+u.bo]
+        ['mark' s+name.p.sang.sn]
+        ['builder' s+'md']
+        ['editable' b+ed]
+        ['rev' (numb:enjs:format ud.cass.sn)]
+    ==
   ::  +grub-text, not a bare @t clam: cord bodies, /txt wains and mime grubs
   ::  are all text a remote editor can round-trip. editable mirrors
   ::  /grub-source's contract so the client can grey out what it must not save.
@@ -20131,6 +20183,26 @@
       ['editable' b+&]
       ::  the rev a save claims as its base (/remote-save ?base=)
       ['rev' (numb:enjs:format ud.cass.sn)]
+  ==
+::  +know-editable: does a share from `shp` let us edit the memory whose
+::  entry is at `pax` on it: an edit entry for that entry, or one for a
+::  folder above the memory (a folder covers the keys under it, not the
+::  memory at its own key)
+++  know-editable
+  |=  [shp=@p pax=path]
+  =/  m  (fiber:fiber:nexus ,?)
+  ^-  form:m
+  ;<  sh=shared:ls  bind:m  read-shared
+  =/  own=path  (snip pax)
+  %-  pure:m
+  %+  lien  sh
+  |=  e=entry:ls
+  ?.  &(=(shp host.e) =('edit' mode.e))  |
+  ?:  =(pax pax.e)  &
+  =/  d=path  (snip pax.e)
+  ?&  (dir-key:ls pax.e)
+      (lth (lent d) (lent own))
+      =(d (scag (lent d) own))
   ==
 ::  +send-html: a 200 text/html response.
 ::
@@ -22797,13 +22869,17 @@
   ;<  cx=?  bind:m  (peek-exists:fio (rf up (weld (kind-root:ls sk) rel) (kind-leaf:ls sk)))
   ;<  ~  bind:m  ?:(|(!dx cx) (pure:m ~) (write-dir-index sk root rel))
   $(ps t.ps)
-::  +share-folder-with: /share-file on a folder. Routed through /main.sig
-::  via +share-folder-grant so usergroup writes never race bans or saves.
+::  +ship-gname: the name of a ship's own group, the one a share with
+::  the ship grants through
+++  ship-gname  |=(s=@p ^-(@t (crip (slag 1 (scow %p s)))))
+::  +share-folder-with: /share-file on a folder of kind `sk`, for group
+::  `gname` with `who` added to it. Routed through /main.sig via
+::  +share-folder-grant so usergroup writes never race bans or saves.
 ++  share-folder-with
-  |=  [eyre-id=@ta shp=@p mode=@t pax=path]
+  |=  [eyre-id=@ta sk=share-kind:ls gname=@t who=(set @p) mode=@t pax=path]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
-  ;<  st=?(%ok %banned %refused)  bind:m  (share-folder-grant shp mode pax)
+  ;<  st=?(%ok %banned %refused)  bind:m  (share-folder-grant sk gname who mode pax)
   ?:  ?=(%banned st)  (send-err eyre-id 403 'that ship is banned, unban it first')
   ?.  ?=(%ok st)  (ug-refused eyre-id)
   %+  send-json  eyre-id
@@ -22811,13 +22887,20 @@
 ::  +share-folder-grant: serialized folder grant through /main.sig. An
 ::  approved edit ask on a folder (/access-answer) grants through here too.
 ++  share-folder-grant
-  |=  [shp=@p mode=@t pax=path]
+  |=  [sk=share-kind:ls gname=@t who=(set @p) mode=@t pax=path]
+  =/  m  (fiber:fiber:nexus ,?(%ok %banned %refused))
+  ^-  form:m
+  (acl-run |=(rid=@ta [%acl-share-folder rid sk gname who mode pax &]))
+::  +acl-run: poke the request-bound ACL action `mk` makes of a fresh
+::  request id at /main.sig and read back its outcome, %refused when it
+::  left none
+++  acl-run
+  |=  mk=$-(@ta eval-action:le)
   =/  m  (fiber:fiber:nexus ,?(%ok %banned %refused))
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
   ;<  rid=@ta  bind:m  acl-rid
-  =/  gname=@t  (crip (slag 1 (scow %p shp)))
-  ;<  ~  bind:m  (poke-eval [%acl-share-folder rid %page gname (silt ~[shp]) mode pax &])
+  ;<  ~  bind:m  (poke-eval (mk rid))
   ;<  ~  bind:m  writer-drain
   ;<  raw=(unit *)  bind:m  (acl-res-get up rid)
   =/  res=(unit $%([%ok ~] [%banned ~] [%refused ~]))
@@ -22825,6 +22908,163 @@
     (mole |.(;;($%([%ok ~] [%banned ~] [%refused ~]) u.raw)))
   ?~  res  (pure:m %refused)
   (pure:m -.u.res)
+::  +know-item: the memory (`dt` '0') or memory folder (`dt` '1') a
+::  memory share route names by its key `name`, read as /know-save reads
+::  a key, when it is there. An error to send otherwise.
+++  know-item
+  |=  [name=@t dt=@t]
+  =/  m  (fiber:fiber:nexus ,(each [key=path dir=?] [@ud @t]))
+  ^-  form:m
+  =/  ko=(unit path)  (know-key name)
+  ?~  ko  (pure:m |+[400 'bad key'])
+  ?.  |(=('0' dt) =('1' dt))  (pure:m |+[400 'dir: 0 or 1'])
+  =/  dir=?  =('1' dt)
+  ;<  up=@ud  bind:m  nexus-up
+  =/  kdir=path  (weld (kind-root:ls %know) u.ko)
+  ;<  ex=?  bind:m
+    (peek-exists:fio ?:(dir (rv up kdir) (rf up kdir entry-leaf:lk)))
+  ?.  ex  (pure:m |+[404 ?:(dir 'no such memory folder' 'no such memory')])
+  (pure:m &+[u.ko dir])
+::  +know-target: +know-item, and who a memory share route is for: a
+::  ship (`ship`), through its own group, or an existing group (`group`)
+::  with no one added to it
+++  know-target
+  |=  args=(map @t @t)
+  =/  m  (fiber:fiber:nexus ,(each [key=path dir=? gname=@t shp=(unit @p)] [@ud @t]))
+  ^-  form:m
+  ;<  it=(each [key=path dir=?] [@ud @t])  bind:m
+    (know-item (~(gut by args) 'name' '') (~(gut by args) 'dir' '0'))
+  ?:  ?=(%| -.it)  (pure:m it)
+  =/  st=(unit @t)  (~(get by args) 'ship')
+  =/  gt=(unit @t)  (~(get by args) 'group')
+  ?:  =(?=(^ st) ?=(^ gt))  (pure:m |+[400 'ship or group, one of them'])
+  ?^  st
+    =/  shp=(unit @p)  (slaw %p u.st)
+    ?~  shp  (pure:m |+[400 'bad ship'])
+    ;<  our=@p  bind:m  bowl-our
+    ?:  =(u.shp our)  (pure:m |+[400 'that is you'])
+    (pure:m &+[key.p.it dir.p.it (ship-gname u.shp) shp])
+  ?~  gt  (pure:m |+[400 'ship or group, one of them'])
+  ?.  ((sane %tas) u.gt)  (pure:m |+[400 'bad group'])
+  ;<  ub=path  bind:m  ug-dir
+  ;<  gx=?  bind:m
+    (peek-exists:fio [%& %& (snoc ub (crip (weld (trip u.gt) ".grp"))) %'who.ships'])
+  ?.  gx  (pure:m |+[404 'no such group'])
+  (pure:m &+[key.p.it dir.p.it u.gt ~])
+::  +know-sens-count: how many sensitive memories a share of the memory
+::  or folder at `key` takes in: the memory itself (1 or 0), or each
+::  memory under the folder, the one at its own key aside, as
+::  +sens-under reads each
+++  know-sens-count
+  |=  [key=path dir=?]
+  =/  m  (fiber:fiber:nexus ,@ud)
+  ^-  form:m
+  ?.  dir
+    ;<  s=?  bind:m  (item-sensitive %know key)
+    (pure:m ?:(s 1 0))
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  dv=view:nexus  bind:m  (peek:fio (rv up (weld (kind-root:ls %know) key)) ~)
+  ?.  ?=([%ball *] dv)  (pure:m 0)
+  ;<  s=(set path)  bind:m  (sens-under %know key ball.dv)
+  (pure:m ~(wyt in (~(del in s) ~)))
+::  +share-know: POST /share-file?kind=know. A memory is granted by the
+::  peek road on its entry and its mode in its own grants (+share-page-with
+::  for a ship, which tells it, and %acl-share-item for a group). A folder
+::  is granted whole (+share-folder-grant-do), the memory at its own key
+::  aside. A sensitive memory, or a folder with sensitive memories under
+::  it, is granted only when `sens` says how many (+know-sens-count), so
+::  the owner saw the count. Otherwise 409 with the count, and no grant.
+++  share-know
+  |=  [eyre-id=@ta args=(map @t @t)]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  tg=(each [key=path dir=? gname=@t shp=(unit @p)] [@ud @t])  bind:m
+    (know-target args)
+  ?:  ?=(%| -.tg)  (send-err eyre-id p.tg)
+  =/  mode=@t  (~(gut by args) 'mode' 'read')
+  ?.  |(=('read' mode) =('edit' mode))  (send-err eyre-id 400 'mode: read or edit')
+  ;<  n=@ud  bind:m  (know-sens-count key.p.tg dir.p.tg)
+  =/  said=@ud  (fall (biff (~(get by args) 'sens') (cury slaw %ud)) 0)
+  ?:  &((gth n 0) !=(n said))
+    %+  send-simple:srv  eyre-id
+    :-  [409 ['content-type' 'application/json']~]
+    :-  ~
+    %-  as-octs:mimes:html
+    %-  en:json:html
+    %-  pairs:enjs:format
+    :~  ['error' s+'confirm how many sensitive memories this shares']
+        ['sensitive' (numb:enjs:format n)]
+    ==
+  =/  who=(set @p)  ?~(shp.p.tg ~ (silt ~[u.shp.p.tg]))
+  ?:  dir.p.tg
+    (share-folder-with eyre-id %know gname.p.tg who mode key.p.tg)
+  ?~  shp.p.tg
+    ;<  st=?(%ok %banned %refused)  bind:m
+      (acl-run |=(rid=@ta [%acl-share-item rid %know gname.p.tg mode key.p.tg]))
+    ?.  ?=(%ok st)  (ug-refused eyre-id)
+    (send-json eyre-id (pairs:enjs:format ~[['ok' b+&] ['notified' b+|]]))
+  ;<  res=$%([%ok told=?] [%banned ~] [%refused ~])  bind:m
+    (share-page-with %know u.shp.p.tg mode key.p.tg)
+  ?-  -.res
+    %banned   (send-err eyre-id 403 'that ship is banned, unban it first')
+    %refused  (ug-refused eyre-id)
+      %ok
+    %+  send-json  eyre-id
+    (pairs:enjs:format ~[['ok' b+&] ['notified' b+told.res]])
+  ==
+::  +unshare-know: POST /unshare-file?kind=know. The ship's own group or
+::  the group named loses the memory or the folder, and each ship that
+::  reads less is told.
+++  unshare-know
+  |=  [eyre-id=@ta args=(map @t @t)]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  tg=(each [key=path dir=? gname=@t shp=(unit @p)] [@ud @t])  bind:m
+    (know-target args)
+  ?:  ?=(%| -.tg)  (send-err eyre-id p.tg)
+  ;<  st=?(%ok %banned %refused)  bind:m
+    (acl-run |=(rid=@ta [%acl-unshare-item rid %know gname.p.tg dir.p.tg key.p.tg]))
+  ?.  ?=(%ok st)  (ug-refused eyre-id)
+  (send-ok eyre-id)
+::  +know-shares-json: GET /know-shares. Who a memory (dir=0) or memory
+::  folder (dir=1) is shared with and for what: the memory's own grants,
+::  or the folder's `share-grants`. A ship's own group is listed as the
+::  ship, any other group by its name. `sensitive` is +know-sens-count.
+++  know-shares-json
+  |=  [eyre-id=@ta args=(map @t @t)]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  it=(each [key=path dir=?] [@ud @t])  bind:m
+    (know-item (~(gut by args) 'key' '') (~(gut by args) 'dir' '0'))
+  ?:  ?=(%| -.it)  (send-err eyre-id p.it)
+  ;<  gs=(map @t @t)  bind:m
+    ?:  dir.p.it  (read-share-grants %know key.p.it)
+    (read-own-grants %know key.p.it)
+  ;<  n=@ud  bind:m  (know-sens-count key.p.it dir.p.it)
+  =/  l=(list [g=@t md=@t])
+    (sort ~(tap by gs) |=([a=[g=@t *] b=[g=@t *]] (aor g.a g.b)))
+  =/  ship-of  |=(g=@t `(unit @p)`(slaw %p (cat 3 '~' g)))
+  %+  send-json  eyre-id
+  %-  pairs:enjs:format
+  :~  :-  'ships'
+      :-  %a
+      %+  murn  l
+      |=  [g=@t md=@t]
+      ^-  (unit json)
+      =/  s=(unit @p)  (ship-of g)
+      ?~  s  ~
+      `(pairs:enjs:format ~[['ship' s+(scot %p u.s)] ['mode' s+md]])
+    ::
+      :-  'groups'
+      :-  %a
+      %+  murn  l
+      |=  [g=@t md=@t]
+      ^-  (unit json)
+      ?^  (ship-of g)  ~
+      `(pairs:enjs:format ~[['name' s+g] ['mode' s+md]])
+    ::
+      ['sensitive' (numb:enjs:format n)]
+  ==
 ::  +share-folder-grant-do: writer-only body of a folder share for group
 ::  `gname` with members `who`. Runs inside /main.sig with no self-pokes.
 ++  share-folder-grant-do
@@ -23960,14 +24200,33 @@
   ;<  bans=banned:ls  bind:m  read-banned
   ?:  (is-banned:ls bans shp)
     (acl-res-put up rid [%banned ~])
+  (share-item-do up rid sk (ship-gname shp) (silt ~[shp]) mode pax |)
+::  +apply-acl-share-item: share one item with an existing group in
+::  /main.sig. Its members are told here, as no route sends them a notice.
+++  apply-acl-share-item
+  |=  [root=@ud rid=@ta sk=share-kind:ls gname=@t mode=@t pax=path]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  (share-item-do up rid sk gname ~ mode pax &)
+::  +share-item-do: writer-only body of a grant of the item at `pax` to
+::  group `gname`, with `who` added to it: the item's leaf road, a make
+::  road too for a page shared for edit, and the mode in its own grants.
+::  With `tell` each ship that now reads it is told (+tell-holds-do).
+++  share-item-do
+  |=  [up=@ud rid=@ta sk=share-kind:ls gname=@t who=(set @p) mode=@t pax=path tell=?]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
   =/  pdir=path  (weld (kind-root:ls sk) pax)
   ;<  sb=path  bind:m  self-base
   =/  croad=road:tarball  [%& %& (weld sb pdir) (kind-leaf:ls sk)]
-  =/  gname=@t  (crip (slag 1 (scow %p shp)))
+  ;<  h0=holds:ls  bind:m
+    ?.  tell  (pure:(fiber:fiber:nexus ,holds:ls) ~)
+    holds-now
   ;<  ok=?  bind:m
     %-  ug-merge
     :^    gname
-        (~(gas in *(set @p)) ~[shp])
+        who
       (~(gas in *(set road:tarball)) ~[croad])
     %+  kind-make  sk
     ?.  =('edit' mode)  ~
@@ -23976,6 +24235,10 @@
   ;<  own=(map @t @t)  bind:m  (read-own-grants sk pax)
   ;<  ~  bind:m
     (grant-own-do sk up pax gname (mode-max:ls mode (~(gut by own) gname '')))
+  ;<  ~  bind:m
+    ?.  tell  (pure:(fiber:fiber:nexus ,~) ~)
+    ;<  h1=holds:ls  bind:(fiber:fiber:nexus ,~)  holds-now
+    (tell-holds-do h0 h1)
   (acl-res-put up rid [%ok ~])
 ::  +apply-acl-share-folder: share one folder with a group atomically in /main.sig.
 ++  apply-acl-share-folder
@@ -23996,11 +24259,19 @@
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
   =/  pdir=path  (weld (kind-root:ls sk) pax)
-  =/  gname=@t  (crip (slag 1 (scow %p shp)))
   ;<  isp=?  bind:m  (peek-exists:fio (rf up pdir (kind-leaf:ls sk)))
+  (apply-acl-unshare-item root rid sk (ship-gname shp) !isp pax)
+::  +apply-acl-unshare-item: group `gname` loses the folder (`dir` &) or
+::  the item at `pax`, in /main.sig, and each ship that reads less is told.
+++  apply-acl-unshare-item
+  |=  [root=@ud rid=@ta sk=share-kind:ls gname=@t dir=? pax=path]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  =/  pdir=path  (weld (kind-root:ls sk) pax)
   ;<  h0=holds:ls  bind:m  holds-now
   ;<  ~  bind:m
-    ?.  isp  (unshare-folder-do sk up gname pax)
+    ?:  dir  (unshare-folder-do sk up gname pax)
     ;<  sb=path  bind:m  self-base
     ;<  ~  bind:m  (grant-own-do sk up pax gname '')
     ::  what a folder still grants the group keeps the road. A memory
