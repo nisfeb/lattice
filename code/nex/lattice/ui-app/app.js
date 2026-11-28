@@ -1549,6 +1549,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   let curRev = null;
   const isRev = (r) => typeof r === 'number';
   let curFolder = null;    // selected folder path. Right-pane ops target it
+  let knowFolder = null;
   let folderCtx = '';      // folder uploads land in (last into / open page's dir)
   let nodes = [];          // last page-tree
   let saving = false;      // a save round-trip is in flight. Never overlap them.
@@ -1840,7 +1841,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       },
       park: parkDoc,
       shows: showsLive,
-      live: () => (!grubPath && mode === 'know' ? { key: current || '' } : null),
+      live: () => (!grubPath && mode === 'know' && knowFolder === null
+        ? { key: current || '' } : null),
     },
     grub: {
       icon: 'file',
@@ -6428,15 +6430,15 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   treeList.latDel = treeDelete;
 
   async function knowShareOpen(t) {
-    if (t.kind === 'kfolder') await pickFolder(t.path); else await openIn('know', t.path);
-    if (t.kind === 'kfolder' ? curFolder !== t.path : current !== t.path) return;
+    if (t.kind === 'kfolder') await pickKnowFolder(t.path); else await openIn('know', t.path);
+    if (t.kind === 'kfolder' ? knowFolder !== t.path : current !== t.path) return;
     paneOpen('r', true);
     paneTab('r', 'page');
     const sec = $('sharesec');
     if (sec && sec.scrollIntoView) sec.scrollIntoView({ block: 'nearest' });
   }
   action({ id: 'know-share', name: 'Share memory', home: 'Right pane › Page',
-    when: () => mode === 'know' && !!current && !curFolder,
+    when: () => mode === 'know' && !!current && knowFolder === null,
     run: () => knowShareOpen({ kind: 'kmem', path: current }) });
 
   let treeMenuEl = null;
@@ -9250,7 +9252,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     }
   }
   const knowTarget = () => (mode !== 'know' ? null
-    : curFolder ? { key: '/' + curFolder.replace(/^\//, ''), dir: 1 }
+    : knowFolder ? { key: '/' + knowFolder.replace(/^\//, ''), dir: 1 }
     : current ? { key: '/' + current.replace(/^\//, ''), dir: 0 } : null);
   const knowQ = (t) => 'kind=know&name=' + encodeURIComponent(t.key) + '&dir=' + t.dir;
   const knowWarn = (t, n) => (t.dir === 0 ? 'This memory is sensitive. Share it anyway?'
@@ -12434,8 +12436,24 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     applyKnow(key, d);
     return true;
   }
+  async function pickKnowFolder(path) {
+    if (!(await docTab()) || !(await guardDirty())) return;
+    dirty = false;
+    clearTimeout(autoTimer);
+    if (mode !== 'know') setMode('know');
+    openNext();
+    exitRev();
+    knowFolder = path;
+    setOpen(null, { shown: path, readOnly: true, url: '/apps/lattice/app?view=know' });
+    src.value = '';
+    render();
+    prevBlank();
+    markCurrent();
+    showShare();
+    st('memory folder \u00b7 ' + path);
+  }
   function applyKnow(key, d) {
-    curFolder = null;                // a folder picked to share is not this memory
+    knowFolder = null;               // a folder picked to share is not this memory
     setOpen(key, { readOnly: true,
       url: '/apps/lattice/app?view=know&key=' + encodeURIComponent(key) });
     showShare();                     // the panel's holders are this memory's
@@ -12555,6 +12573,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
 
   function setMode(m) {
     mode = m;
+    knowFolder = null;
     curKind = null;
     exitGrub();                      // Save must stop pointing at an app file
     exitRev();                       // else readOnly leaks into the memory editor

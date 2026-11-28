@@ -151,6 +151,9 @@
   let curRev = null;
   const isRev = (r) => typeof r === 'number';
   let curFolder = null;    // selected folder path. Right-pane ops target it
+  // a memory folder picked to share (95-know.js). Its own state, never
+  // curFolder: page code reads that as a page folder (move, uploads, ?into=)
+  let knowFolder = null;
   let folderCtx = '';      // folder uploads land in (last into / open page's dir)
   let nodes = [];          // last page-tree
   let saving = false;      // a save round-trip is in flight. Never overlap them.

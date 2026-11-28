@@ -33,7 +33,7 @@ function boot({ shares, grants, confirms = [true, true], cur = {} }) {
   const els = {};
   const calls = [], asked = [], said = [];
   const ctx = {
-    mode: 'know', current: null, curFolder: 'a', api: '/apps/lattice', ...cur,
+    mode: 'know', current: null, knowFolder: 'a', api: '/apps/lattice', ...cur,
     $: (id) => (els[id] = els[id] || new El(id)),
     document: { createElement: (t) => new El(t) },
     permsLoaded: true, permGroups: [{ name: 'crew', peek: [], make: [] }],
@@ -102,7 +102,7 @@ const SHARES = { ships: [{ ship: '~bus', mode: 'read' }], groups: [{ name: 'crew
   check('group grant url', posts(b.calls)[0] === '/apps/lattice/share-file?kind=know&name=%2Fa&dir=1&group=crew&mode=read&sens=1', posts(b.calls)[0]);
 }
 { // a memory: its own copy, dir=0, a leading slash added
-  const b = boot({ shares: { ships: [], groups: [], sensitive: 1 }, grants: [], cur: { curFolder: null, current: 'x/y' } });
+  const b = boot({ shares: { ships: [], groups: [], sensitive: 1 }, grants: [], cur: { knowFolder: null, current: 'x/y' } });
   await b.t.knowShareShow();
   b.els.shwith = new El('shwith'); b.els.shwith.value = '~nec';
   await b.t.knowShareWith('edit');
@@ -119,4 +119,46 @@ const SHARES = { ships: [{ ship: '~bus', mode: 'read' }], groups: [{ name: 'crew
   await b.t.knowPick('ship', '~bus', 'none');
   check('None unshares', posts(b.calls)[1] === '/apps/lattice/unshare-file?kind=know&name=%2Fa&dir=1&ship=~bus', posts(b.calls)[1]);
 }
+
+// ── Share… on a memory folder, from the tree menu ───────────────────────
+// It must end in know mode with the share panel on /a (dir=1), and touch
+// nothing a page folder owns: no selectFolder, no permSave, no curFolder, no
+// folderCtx, no page ?into= address.
+const pick = cut(L + '95-know.js', /async function pickKnowFolder\([\s\S]*?\n {2}\}/, 'pickKnowFolder');
+async function folderShare(startMode) {
+  const spy = { selectFolder: 0, permSave: 0, urls: [], shown: [] };
+  const ctx = {
+    mode: startMode, current: 'x', curFolder: null, knowFolder: null, folderCtx: '',
+    dirty: true, autoTimer: 0, src: { value: 'body' }, api: '/apps/lattice',
+    docTab: async () => true, guardDirty: async () => true,
+    setMode(m) { ctx.mode = m; ctx.knowFolder = null; },
+    openNext() {}, exitRev() {}, render() {}, prevBlank() {}, markCurrent() {},
+    setOpen(n, o) { ctx.current = n; spy.urls.push(o.url); },
+    showShare() { spy.shown.push(ctx.__t.target()); },
+    selectFolder() { spy.selectFolder++; }, pickFolder() { spy.selectFolder++; },
+    permSave() { spy.permSave++; },
+    st() {}, clearTimeout() {},
+  };
+  vm.runInNewContext(pick + '\n' + src + '\nthis.__t = { pickKnowFolder, target: knowTarget };', ctx);
+  await ctx.__t.pickKnowFolder('a');
+  return { ctx, spy };
+}
+for (const start of ['pages', 'know']) {
+  const { ctx, spy } = await folderShare(start);
+  check('from ' + start + ': ends in know mode', ctx.mode === 'know', ctx.mode);
+  check('from ' + start + ': the share target is /a, dir=1',
+    JSON.stringify(spy.shown) === '[{"key":"/a","dir":1}]', JSON.stringify(spy.shown));
+  check('from ' + start + ': no page folder is selected or granted',
+    spy.selectFolder === 0 && spy.permSave === 0 && ctx.curFolder === null && ctx.folderCtx === '');
+  check('from ' + start + ': the address is not a page ?into= link',
+    spy.urls.every((u) => !u.includes('into=')), JSON.stringify(spy.urls));
+  // $('mv'), the tab path and the tab menu route on curFolder first, and it is null
+  check('from ' + start + ': move has no page folder to route to', ctx.curFolder === null);
+}
+// the memory tab keeps its identity while a folder is the share target
+const live = vm.runInNewContext('(' + cut(L + '21-tabs.js',
+  /live: \(\) => \(!grubPath && mode === 'know'[^\n]*\n[^\n]*\n/, 'the know tab live').replace(/^live: /, '').replace(/,\s*$/, '') + ')',
+  { grubPath: null, mode: 'know', knowFolder: 'a', current: 'x' });
+check('a folder as share target is not a live memory document', live() === null);
+
 check.done();

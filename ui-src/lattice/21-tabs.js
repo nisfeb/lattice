@@ -204,7 +204,8 @@
       },
       park: parkDoc,
       shows: showsLive,
-      live: () => (!grubPath && mode === 'know' ? { key: current || '' } : null),
+      live: () => (!grubPath && mode === 'know' && knowFolder === null
+        ? { key: current || '' } : null),
     },
     grub: {
       icon: 'file',

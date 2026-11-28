@@ -485,7 +485,7 @@
   // count moved: ask again with the new one, resend once, and past that show
   // the writer's own error.
   const knowTarget = () => (mode !== 'know' ? null
-    : curFolder ? { key: '/' + curFolder.replace(/^\//, ''), dir: 1 }
+    : knowFolder ? { key: '/' + knowFolder.replace(/^\//, ''), dir: 1 }
     : current ? { key: '/' + current.replace(/^\//, ''), dir: 0 } : null);
   const knowQ = (t) => 'kind=know&name=' + encodeURIComponent(t.key) + '&dir=' + t.dir;
   const knowWarn = (t, n) => (t.dir === 0 ? 'This memory is sensitive. Share it anyway?'

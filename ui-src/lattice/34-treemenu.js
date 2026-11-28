@@ -43,15 +43,15 @@
   // memory is a tab), then the right pane's Page tab, where <lat-share>
   // targets it (66-share.js)
   async function knowShareOpen(t) {
-    if (t.kind === 'kfolder') await pickFolder(t.path); else await openIn('know', t.path);
-    if (t.kind === 'kfolder' ? curFolder !== t.path : current !== t.path) return;
+    if (t.kind === 'kfolder') await pickKnowFolder(t.path); else await openIn('know', t.path);
+    if (t.kind === 'kfolder' ? knowFolder !== t.path : current !== t.path) return;
     paneOpen('r', true);
     paneTab('r', 'page');
     const sec = $('sharesec');
     if (sec && sec.scrollIntoView) sec.scrollIntoView({ block: 'nearest' });
   }
   action({ id: 'know-share', name: 'Share memory', home: 'Right pane › Page',
-    when: () => mode === 'know' && !!current && !curFolder,
+    when: () => mode === 'know' && !!current && knowFolder === null,
     run: () => knowShareOpen({ kind: 'kmem', path: current }) });
 
   let treeMenuEl = null;

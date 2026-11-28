@@ -203,10 +203,31 @@
     applyKnow(key, d);
     return true;
   }
+  // a memory folder picked to share (its tree menu's Share…). It is not a
+  // page folder: no selectFolder, no curFolder, no folderCtx. It takes a
+  // document tab and the know mode, then paints the share panel for it
+  // (66-share.js). The mode switch comes after docTab, which can open a
+  // page tab and with it the pages mode.
+  async function pickKnowFolder(path) {
+    if (!(await docTab()) || !(await guardDirty())) return;
+    dirty = false;
+    clearTimeout(autoTimer);
+    if (mode !== 'know') setMode('know');
+    openNext();
+    exitRev();
+    knowFolder = path;
+    setOpen(null, { shown: path, readOnly: true, url: '/apps/lattice/app?view=know' });
+    src.value = '';
+    render();
+    prevBlank();
+    markCurrent();
+    showShare();
+    st('memory folder \u00b7 ' + path);
+  }
   // paint a memory that is already in hand: openKnow's answer, or a tab's
   // own unsaved buffer coming back to the front (21-tabs.js)
   function applyKnow(key, d) {
-    curFolder = null;                // a folder picked to share is not this memory
+    knowFolder = null;               // a folder picked to share is not this memory
     setOpen(key, { readOnly: true,
       url: '/apps/lattice/app?view=know&key=' + encodeURIComponent(key) });
     showShare();                     // the panel's holders are this memory's
@@ -356,6 +377,7 @@
   // open that called it then paints its document.
   function setMode(m) {
     mode = m;
+    knowFolder = null;
     curKind = null;
     exitGrub();                      // Save must stop pointing at an app file
     exitRev();                       // else readOnly leaks into the memory editor
