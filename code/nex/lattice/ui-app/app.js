@@ -6402,6 +6402,11 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
 // ── src/34-treemenu.js ────────────────────────────────────────────────────
   function treeTarget(row) {
     const tk = (row && row.dataset.tk) || '';
+    if (row && row.closest && row.closest('#knowlist')) {
+      if (tk.startsWith('p:')) return { kind: 'kmem', path: tk.slice(2) };
+      if (tk.startsWith('f:')) return { kind: 'kfolder', path: tk.slice(2) };
+      return null;
+    }
     if (tk.startsWith('p:')) return { kind: 'page', path: tk.slice(2) };
     if (tk.startsWith('f:')) return { kind: 'folder', path: tk.slice(2) };
     if (tk.startsWith(SWM + '/')) {
@@ -6421,6 +6426,18 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     else deletePath(t.path, t.kind === 'folder');
   }
   treeList.latDel = treeDelete;
+
+  async function knowShareOpen(t) {
+    if (t.kind === 'kfolder') await pickFolder(t.path); else await openIn('know', t.path);
+    if (t.kind === 'kfolder' ? curFolder !== t.path : current !== t.path) return;
+    paneOpen('r', true);
+    paneTab('r', 'page');
+    const sec = $('sharesec');
+    if (sec && sec.scrollIntoView) sec.scrollIntoView({ block: 'nearest' });
+  }
+  action({ id: 'know-share', name: 'Share memory', home: 'Right pane › Page',
+    when: () => mode === 'know' && !!current && !curFolder,
+    run: () => knowShareOpen({ kind: 'kmem', path: current }) });
 
   let treeMenuEl = null;
   let treeMenuRow = null;
@@ -6451,7 +6468,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       if (id === 'del') b.classList.add('danger');
       m.append(b);
     };
-    if (t.kind === 'page') {
+    if (t.kind === 'kmem' || t.kind === 'kfolder') {
+      item('share', 'Share\u2026', () => knowShareOpen(t));
+    } else if (t.kind === 'page') {
       item('link', 'Copy link', () => copyLink(pageUrb(t.path)));
       item('mv', 'Rename / move', () => askMovePage(t.path));
       item('pdf', 'Export PDF', () => exportPagePdf(t.path));
@@ -6501,14 +6520,15 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const r = row.getBoundingClientRect();
     return [r.left + 16, r.bottom];
   };
-  treeList.addEventListener('contextmenu', (e) => {
+  function treeContext(e) {
     const row = e.target.closest('[role=treeitem]');
     if (!row || !treeTarget(row)) return;
     e.preventDefault();
     if (lpDown) { lpFired = true; clearTimeout(lpTimer); }
     const [x, y] = e.clientX || e.clientY ? [e.clientX, e.clientY] : rowSpot(row);
     treeMenu(row, x, y);
-  });
+  }
+  treeList.addEventListener('contextmenu', treeContext);
 
   function rowMore(row, name, rowName = name) {
     if (!row.hasAttribute('aria-label')) row.setAttribute('aria-label', rowName);
@@ -8864,6 +8884,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     connectedCallback() {
       this.innerHTML = `
 <div id="sharesec">
+<div id="sharetop">
 <h3>sharing</h3>
 <div class="share" id="share">
   <button data-m="private" data-action="share-private">private</button>
@@ -8874,17 +8895,21 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
 <div id="shvia" class="muted" hidden></div>
 <div class="row"><button id="shcopy" type="button" data-action="share-copylink">copy link</button></div>
 <div id="cwurl" class="muted"></div>
+</div>
 <h3>give a ship access</h3>
 <div class="row"><input id="shwith" placeholder="~ship" autocomplete="off"><button id="shread">read</button><button id="shedit">edit</button></div>
 <div id="shres" class="muted"></div>
+<div id="knowhold" hidden></div>
 <h3 class="grouphead">give a group access <a id="aclopen" data-action="aclopen" title="create and edit groups">manage &rarr;</a></h3>
 <div id="grouplist" class="muted"></div>
+<div id="senssec">
 <h3>sensitive</h3>
 <!-- only the box toggles: the words beside it are plain text, not a label
      around both, so a click on them changes nothing. They describe it. -->
 <div class="chk"><input type="checkbox" id="shsens" data-action="shsens" aria-label="Mark sensitive" aria-describedby="shsensd">
 <span id="shsensd" class="muted">mark sensitive: agents without clearance can't see or write it</span></div>
 <div id="shsensres" class="muted"></div>
+</div>
 </div>
 <div id="orrsec" hidden><h3>orrery</h3><div id="orr"></div></div>`;
       cwurl = $('cwurl');
@@ -9007,6 +9032,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
 
   function showShare(m) {
+    if (mode === 'know') { knowShareShow(); return; }
+    knowChrome(false);
     $('shres').textContent = '';
     for (const b of document.querySelectorAll('.share button'))
       b.className = b.dataset.m === m ? 'on' : '';
@@ -9074,6 +9101,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
 
   const shareWith = async (mode) => {
+    if (knowTarget()) { knowShareWith(mode); return; }
     const shp = $('shwith').value.trim();
     if (!current) { st('open a page first', false); return; }
     if (!shp) { st('enter a ship', false); return; }
@@ -9151,6 +9179,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const host = $('grouplist');
     if (!host) return;
     host.textContent = '';
+    if (mode === 'know') { knowGroupRows(host); return; }
     const target = curFolder || current;
     if (!target) {
       host.className = 'muted';
@@ -9219,6 +9248,123 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       });
       host.appendChild(row);
     }
+  }
+  const knowTarget = () => (mode !== 'know' ? null
+    : curFolder ? { key: '/' + curFolder.replace(/^\//, ''), dir: 1 }
+    : current ? { key: '/' + current.replace(/^\//, ''), dir: 0 } : null);
+  const knowQ = (t) => 'kind=know&name=' + encodeURIComponent(t.key) + '&dir=' + t.dir;
+  const knowWarn = (t, n) => (t.dir === 0 ? 'This memory is sensitive. Share it anyway?'
+    : n === 1 ? 'This folder has 1 sensitive memory. It will be shared too.'
+      : 'This folder has ' + n + ' sensitive memories. They will be shared too.');
+  function knowChrome(on) {
+    for (const id of ['sharetop', 'senssec']) { const e = $(id); if (e) e.hidden = on; }
+    const o = $('orrsec');
+    if (o && on) o.hidden = true;
+    const h = $('knowhold');
+    if (h) h.hidden = !on;
+  }
+  let knowHold = null;     // {t, ships, groups, sensitive, ready, err} for the open target
+  function knowLoad(h) {
+    h.err = false;
+    h.ready = fetch(api + '/know-shares?key=' + encodeURIComponent(h.t.key) + '&dir=' + h.t.dir)
+      .then(async (r) => {
+        if (!r.ok) throw new Error(String(r.status));
+        const j = await r.json();
+        h.ships = j.ships || [];
+        h.groups = j.groups || [];
+        h.sensitive = j.sensitive | 0;
+      })
+      .catch(() => { h.err = true; })
+      .then(() => { if (knowHold === h) { knowHoldRows(); renderGroupAccess(); } });
+    return h.ready;
+  }
+  function knowShareShow() {
+    knowChrome(true);
+    $('shres').textContent = '';
+    const t = knowTarget();
+    knowHold = t ? { t, ships: [], groups: [], sensitive: 0, ready: null, err: false } : null;
+    knowHoldRows();
+    renderGroupAccess();
+    return knowHold ? knowLoad(knowHold) : undefined;
+  }
+  function knowRow(host, kind, name, held) {
+    const row = document.createElement('div');
+    row.className = 'grow-row';
+    const nm = document.createElement('span');
+    nm.className = 'gname';
+    nm.textContent = name;
+    row.appendChild(nm);
+    for (const md of ['none', 'read', 'edit']) {
+      const b = document.createElement('button');
+      b.textContent = md === 'none' ? 'None' : md === 'read' ? 'Read' : 'Edit';
+      if (md === (held || 'none')) b.className = 'on';
+      b.onclick = () => knowPick(kind, name, md);
+      row.appendChild(b);
+    }
+    host.appendChild(row);
+  }
+  function knowHoldRows() {
+    const host = $('knowhold');
+    if (!host) return;
+    host.textContent = '';
+    const h = knowHold;
+    if (!h) { host.className = 'muted'; host.textContent = 'open a memory to grant access.'; return; }
+    if (h.err) { host.className = 'muted'; host.textContent = 'could not read who this is shared with.'; return; }
+    host.className = '';
+    for (const s of h.ships) knowRow(host, 'ship', s.ship, s.mode);
+  }
+  function knowGroupRows(host) {
+    const h = knowHold;
+    host.className = 'muted';
+    if (!h) { host.textContent = 'open a memory to grant access.'; return; }
+    const names = [...new Set([...(permsLoaded ? permGroups.map((g) => g.name) : []),
+      ...h.groups.map((g) => g.name)])];
+    if (!names.length) {
+      host.textContent = permsLoaded ? 'no groups yet — use manage → to make one.' : 'loading groups…';
+      return;
+    }
+    host.className = '';
+    for (const n of names) knowRow(host, 'group', n, (h.groups.find((g) => g.name === n) || {}).mode);
+  }
+  async function knowGrant(h, who, md) {
+    await h.ready;
+    if (h.err) { st('share failed: could not read who this is shared with', false); return false; }
+    let n = h.sensitive;
+    for (let again = false; ; again = true) {
+      if (n > 0 && !(await askConfirm(knowWarn(h.t, n), 'share'))) return false;
+      const r = await mutate(api + '/share-file?' + knowQ(h.t) + '&' + who + '&mode=' + md +
+        (n > 0 ? '&sens=' + n : ''));
+      if (r && r.status === 409 && !again) {
+        let j = null;
+        try { j = await r.clone().json(); } catch {}
+        if (j && j.sensitive > 0) { n = j.sensitive; continue; }
+      }
+      if (!r || !r.ok) { st('share failed' + await errText(r), false); return false; }
+      return true;
+    }
+  }
+  async function knowPick(kind, name, md) {
+    const h = knowHold;
+    if (!h) return;
+    const who = kind + '=' + encodeURIComponent(name);
+    let ok;
+    if (md === 'none') {
+      const r = await mutate(api + '/unshare-file?' + knowQ(h.t) + '&' + who);
+      ok = r && r.ok;
+      if (!ok) st('share failed' + await errText(r), false);
+    } else ok = await knowGrant(h, who, md);
+    if (ok) await knowLoad(h);
+    return ok;
+  }
+  async function knowShareWith(md) {
+    const h = knowHold;
+    const shp = $('shwith').value.trim();
+    if (!h) { st('open a memory first', false); return; }
+    if (!shp) { st('enter a ship', false); return; }
+    $('shres').textContent = 'granting…';
+    const ok = await knowGrant(h, 'ship=' + encodeURIComponent(shp), md);
+    $('shres').textContent = ok ? shp + ' can now ' + md + ' ' + h.t.key : '';
+    if (ok) { await knowLoad(h); loadPerms(); }
   }
   $('aclopen').onclick = () => aclOpen();
   clickAction('share-private', 'Make private', 'Right pane › Page');
@@ -12140,6 +12286,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   const chipsEl = $('chips'), knowMeta = $('knowmeta'), ktagsEl = $('ktags');
   const knowList = $('knowlist');
   treeKeys(knowList, 'Memories');
+  knowList.addEventListener('contextmenu', treeContext);     // 34-treemenu.js
   const tagSec = $('tagsec'), tagSum = $('tagsh');
   tagSec.open = localStorage.knowTagsOpen === '1';
   tagSec.addEventListener('toggle', () => { localStorage.knowTagsOpen = tagSec.open ? '1' : '0'; });
@@ -12248,6 +12395,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
         seen.add(dir);
         const row = folderRow(parts[d], d, coll.includes(dir),
           () => { knowColl.flip(dir); renderKnowTree(); }, undefined, 'f:' + dir);
+        rowMore(row, 'folder ' + dir, parts[d]);
         if (folded(dir)) row.style.display = 'none';
         knowList.appendChild(row);
       }
@@ -12259,6 +12407,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       row.textContent = parts[parts.length - 1];
       tabLink(row, 'know', key);
       treeItem(row, parts.length - 1, 'p:' + key);
+      rowMore(row, key);             // its Share… (34-treemenu.js)
       knowRows.set(key, row);
       knowList.appendChild(row);
     }
@@ -12286,8 +12435,10 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     return true;
   }
   function applyKnow(key, d) {
+    curFolder = null;                // a folder picked to share is not this memory
     setOpen(key, { readOnly: true,
       url: '/apps/lattice/app?view=know&key=' + encodeURIComponent(key) });
+    showShare();                     // the panel's holders are this memory's
     src.value = d.body;
     dirty = false;
     render(); sync();
@@ -12412,6 +12563,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     curFolder = null;
     setCtlLabels();
     setOpen(null, { url: '/apps/lattice/app' + (m === 'know' ? '?view=know' : '') });
+    if (m === 'know') showShare();
     pname.placeholder = m === 'know' ? 'memory key (e.g. user/preferences)' : 'page name (e.g. notes/todo)';
     src.value = '';
     render();

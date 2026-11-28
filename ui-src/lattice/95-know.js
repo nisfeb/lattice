@@ -35,6 +35,7 @@
   const chipsEl = $('chips'), knowMeta = $('knowmeta'), ktagsEl = $('ktags');
   const knowList = $('knowlist');
   treeKeys(knowList, 'Memories');
+  knowList.addEventListener('contextmenu', treeContext);     // 34-treemenu.js
   // folded by default and remembered, like the other layout choices
   const tagSec = $('tagsec'), tagSum = $('tagsh');
   tagSec.open = localStorage.knowTagsOpen === '1';
@@ -153,6 +154,7 @@
         seen.add(dir);
         const row = folderRow(parts[d], d, coll.includes(dir),
           () => { knowColl.flip(dir); renderKnowTree(); }, undefined, 'f:' + dir);
+        rowMore(row, 'folder ' + dir, parts[d]);
         if (folded(dir)) row.style.display = 'none';
         knowList.appendChild(row);
       }
@@ -164,6 +166,7 @@
       row.textContent = parts[parts.length - 1];
       tabLink(row, 'know', key);
       treeItem(row, parts.length - 1, 'p:' + key);
+      rowMore(row, key);             // its Share… (34-treemenu.js)
       knowRows.set(key, row);
       knowList.appendChild(row);
     }
@@ -203,8 +206,10 @@
   // paint a memory that is already in hand: openKnow's answer, or a tab's
   // own unsaved buffer coming back to the front (21-tabs.js)
   function applyKnow(key, d) {
+    curFolder = null;                // a folder picked to share is not this memory
     setOpen(key, { readOnly: true,
       url: '/apps/lattice/app?view=know&key=' + encodeURIComponent(key) });
+    showShare();                     // the panel's holders are this memory's
     src.value = d.body;
     dirty = false;
     render(); sync();
@@ -359,6 +364,7 @@
     curFolder = null;
     setCtlLabels();
     setOpen(null, { url: '/apps/lattice/app' + (m === 'know' ? '?view=know' : '') });
+    if (m === 'know') showShare();
     pname.placeholder = m === 'know' ? 'memory key (e.g. user/preferences)' : 'page name (e.g. notes/todo)';
     src.value = '';
     render();
