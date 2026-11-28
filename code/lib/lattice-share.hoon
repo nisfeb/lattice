@@ -863,7 +863,10 @@
 ::  A folder shared with a ship keeps the grant in its `share-grants`
 ::  (group to mode). A page made or moved in takes the grants of every
 ::  folder above it, and notes them (`grant-via`), so moving it out takes
-::  back exactly those and never a grant the page was given by hand.
+::  back exactly those and never a grant the page was given by hand. A
+::  memory's note keeps the groups each folder granted it to as well
+::  (folder to groups), since a folder shared with two groups at different
+::  times may have granted a sensitive memory to one of them only.
 ::
 ::  +grants-above: what the page at `rel` takes from the folders above it
 ::  (`grants`, folder to group to mode), each group at its widest mode
@@ -892,9 +895,8 @@
   %-  zing
   (turn vias |=(v=path ~(tap in ~(key by (~(gut by grants) v ~)))))
 ::  +via-grants: what an item takes from the folders that granted it
-::  (`vias`, its `grant-via`), each group at its widest mode. A folder
-::  above it that its grant-via does not name gives nothing, unlike
-::  +grants-above. A memory's folder half of its mode.
+::  (`vias`), each group at its widest mode. A folder above it that is
+::  not named gives nothing, unlike +grants-above.
 ++  via-grants
   |=  [grants=(map path (map @t @t)) vias=(list path)]
   ^-  (map @t @t)
@@ -907,6 +909,31 @@
     ?~  gs  out
     $(gs t.gs, out (~(put by out) g.i.gs (mode-max (~(gut by out) g.i.gs '') md.i.gs)))
   $(vias t.vias)
+::  +gv-grants: what the folders that granted a memory give it (`gv`, its
+::  grant-via, folder to the groups it granted it to), each group at its
+::  widest mode. It is the folder half of the memory's mode. A folder
+::  gives only the groups it granted the memory to, whatever else it
+::  shares with now.
+++  gv-grants
+  |=  [grants=(map path (map @t @t)) gv=(map path (set @t))]
+  ^-  (map @t @t)
+  %+  via-grants
+    %-  ~(urn by grants)
+    |=  [f=path gs=(map @t @t)]
+    =/  to=(set @t)  (~(gut by gv) f ~)
+    %-  ~(rep by gs)
+    |=  [[g=@t md=@t] o=(map @t @t)]
+    ?.((~(has in to) g) o (~(put by o) g md))
+  ~(tap in ~(key by gv))
+::  +vias-to: the folders in a memory's grant-via (`gv`) that granted it
+::  to group `g`
+++  vias-to
+  |=  [gv=(map path (set @t)) g=@t]
+  ^-  (list path)
+  %+  murn  ~(tap by gv)
+  |=  [f=path to=(set @t)]
+  ^-  (unit path)
+  ?.((~(has in to) g) ~ `f)
 ::  +mode-rank: how wide a grant mode is: none 0, read 1, edit 2
 ++  mode-rank
   |=  md=@t
@@ -1009,11 +1036,13 @@
 ::  listed (`dirs`, pax and its subfolders) goes, less what another
 ::  folder sharing with `g` covers.
 ::
-::  A memory (`sk` %know) takes only what the folders its grant-via names
-::  still give (+via-grants). A folder above that shares with `g` and is
-::  not named there never granted it: a sensitive memory saved after that
-::  folder was shared is in no folder's grant until one confirms it. A
-::  page takes what every folder above it gives (+grants-above).
+::  A memory (`sk` %know) takes only what the folders that granted it to
+::  `g` still give (+via-grants), so its `vias` are those (+vias-to). A
+::  folder above that shares with `g` and did not grant it to `g` gives
+::  nothing. A sensitive memory saved after that folder was shared with
+::  `g` is in no grant of it to `g`, even when the folder later granted it
+::  to another group. A page takes what every folder above it gives
+::  (+grants-above).
 ++  ungrant
   |=  $:  sk=share-kind  grants=(map path (map @t @t))  g=@t  pax=path
           pages=(list [rel=path vias=(list path) own=(map @t @t)])

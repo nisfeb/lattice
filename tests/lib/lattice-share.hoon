@@ -599,6 +599,20 @@
     %+  expect-eq  !>([~[[/a/b/s 'read']] `(list path)`~])
     !>((ungrant:ls %know grants 'nec' /a/b own ~[/a/b]))
   ==
+::  a folder counts only for the groups it granted a memory to. /a/b/s
+::  was saved sensitive after /a shared with nec, then /a granted it to
+::  h and /a/b to nec. Unsharing /a/b from nec takes it, though /a
+::  still shares with nec. A page keeps /a's grant to nec.
+++  test-ungrant-know-group
+  =/  grants=(map path (map @t @t))
+    (my ~[[/a (my ~[['nec' 'read'] ['h' 'read']])] [/a/b (my ~[['nec' 'read']])]])
+  =/  gv=(map path (set @t))  (my ~[[/a (silt ~['h'])] [/a/b (silt ~['nec'])]])
+  ;:  weld
+    %+  expect-eq  !>([~[[/a/b/s '']] `(list path)`~])
+    !>((ungrant:ls %know grants 'nec' /a/b ~[[/a/b/s (vias-to:ls gv 'nec') ~]] ~[/a/b]))
+    %+  expect-eq  !>([~[[/a/b/s 'read']] `(list path)`~])
+    !>((ungrant:ls %page grants 'nec' /a/b ~[[/a/b/s ~[/a/b /a] ~]] ~[/a/b]))
+  ==
 ::  a ship's own group is named after the ship and holds it alone
 ++  test-ship-group
   ;:  weld
@@ -1395,5 +1409,23 @@
     (expect-eq !>((my ~[['~zod' 'edit'] ['~nec' 'edit']])) !>((via-grants:ls grants ~[/a /c])))
     (expect-eq !>((my ~[['~zod' 'edit'] ['~nec' 'edit']])) !>((via-grants:ls grants ~[/c /a])))
     (expect-eq !>(*(map @t @t)) !>((via-grants:ls grants ~[/gone])))
+  ==
+::  a memory's grant-via keeps the groups each folder granted it to. /a
+::  shared edit with ~zod before /a/m was saved sensitive, then granted
+::  it to ~nec. /a/b granted it read to ~zod. ~zod reads and cannot
+::  edit. Folder by folder, a page's list counts /a's edit for ~zod.
+++  test-gv-grants
+  =/  grants=(map path (map @t @t))
+    (my ~[[/a (my ~[['~zod' 'edit'] ['~nec' 'read']])] [/a/b (my ~[['~zod' 'read']])]])
+  =/  gv=(map path (set @t))  (my ~[[/a (silt ~['~nec'])] [/a/b (silt ~['~zod'])]])
+  ;:  weld
+    %+  expect-eq  !>((my ~[['~zod' 'read'] ['~nec' 'read']]))
+    !>((gv-grants:ls grants gv))
+    %+  expect-eq  !>((my ~[['~zod' 'edit'] ['~nec' 'read']]))
+    !>((via-grants:ls grants ~[/a /a/b]))
+    (expect-eq !>(*(map @t @t)) !>((gv-grants:ls grants ~)))
+    (expect-eq !>(~[/a/b]) !>((vias-to:ls gv '~zod')))
+    (expect-eq !>(~[/a]) !>((vias-to:ls gv '~nec')))
+    (expect-eq !>(`(list path)`~) !>((vias-to:ls gv '~bus')))
   ==
 --

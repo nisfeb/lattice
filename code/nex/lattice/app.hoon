@@ -23216,7 +23216,7 @@
   ::  title and all: the index is read by every ship the folder is
   ::  shared with
   ;<  sens=(set path)  bind:m  (sens-under sk pax ball.dv)
-  =/  vm=(map path (list path))  (sens-vias ball.dv sens)
+  =/  vm=(map path (list path))  (sens-vias sk ball.dv sens)
   ::  a sensitive memory an index does list is marked, so a peer can keep
   ::  its key from an uncleared agent key (+marked-cord:ls). A page index
   ::  marks nothing, so its bytes are +titles-cord:ls.
@@ -23604,10 +23604,7 @@
   |-  ^-  form:m
   ?~  ps  (pure:m (flop out))
   =/  fils  (ball-fils bl i.ps)
-  =/  vias=(list path)
-    =/  v  (~(get by fils) %'grant-via')
-    ?~  v  ~
-    (fall (mole |.(;;((list path) (sang-noun:tarball sang.u.v)))) ~)
+  =/  vias=(list path)  (fils-vias sk fils `g)
   ::  what its folders give it in g, each folder's share-grants read once
   =|  via=@t
   |-  ^-  form:m
@@ -23689,25 +23686,43 @@
   =.  md  (mode-max:ls md (~(gut by gs) g ''))
   ?~  dir  (pure:m md)
   $(dir (snip `path`dir))
-::  +read-via-grants: what the item at rel takes from the folders its
-::  `grant-via` names, group to widest mode (+via-grants:ls). A memory's
-::  folder half of its mode: a folder above it that did not grant it
-::  gives nothing.
+::  +read-via-grants: what the memory at rel takes from the folders that
+::  granted it, group to widest mode (+gv-grants:ls). A folder above it
+::  gives a group nothing unless it granted the memory to that group.
 ++  read-via-grants
-  |=  [sk=share-kind:ls rel=path]
+  |=  rel=path
   =/  m  (fiber:fiber:nexus ,(map @t @t))
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
-  ;<  v=view:nexus  bind:m  (peek:fio (rf up (weld (kind-root:ls sk) rel) %'grant-via') ~)
-  =/  vias=(list path)
-    ?.  ?=([%file *] v)  ~
-    (fall (mole |.(;;((list path) (sang-noun:tarball sang.v)))) ~)
-  =/  vs=(list path)  vias
+  ;<  v=view:nexus  bind:m  (peek:fio (rf up (weld (kind-root:ls %know) rel) %'grant-via') ~)
+  =/  gv=(map path (set @t))  (sang-gv ?.(?=([%file *] v) ~ `sang.v))
+  =/  vs=(list path)  ~(tap in ~(key by gv))
   =|  grants=(map path (map @t @t))
   |-  ^-  form:m
-  ?~  vs  (pure:m (via-grants:ls grants vias))
-  ;<  gs=(map @t @t)  bind:m  (read-share-grants sk i.vs)
+  ?~  vs  (pure:m (gv-grants:ls grants gv))
+  ;<  gs=(map @t @t)  bind:m  (read-share-grants %know i.vs)
   $(vs t.vs, grants (~(put by grants) i.vs gs))
+::  +sang-gv: a memory's `grant-via` grub: each folder that granted it,
+::  with the groups it granted it to
+++  sang-gv
+  |=  s=(unit sang:tarball)
+  ^-  (map path (set @t))
+  ?~  s  ~
+  (fall (mole |.(;;((map path (set @t)) (sang-noun:tarball u.s)))) ~)
+::  +fils-vias: the folders that granted the item whose grubs are `fils`
+::  (`grant-via`), with `g` only those that granted it to group g. A
+::  memory's note keeps the groups each folder granted it to (+sang-gv).
+::  A page's names the folders alone, and each counts for every group
+::  it shares with.
+++  fils-vias
+  |=  [sk=share-kind:ls fils=(map @ta [=sang:tarball gain=? bang=(unit tang)]) g=(unit @t)]
+  ^-  (list path)
+  =/  v  (~(get by fils) %'grant-via')
+  ?:  ?=(%page sk)
+    ?~  v  ~
+    (fall (mole |.(;;((list path) (sang-noun:tarball sang.u.v)))) ~)
+  =/  gv=(map path (set @t))  (sang-gv ?~(v ~ `sang.u.v))
+  ?~(g ~(tap in ~(key by gv)) (vias-to:ls gv u.g))
 ::  +tree-flags: the `sensitive` flags in a folder's ball, by rel ('~'
 ::  the folder itself). A flag that will not read counts as set, as
 ::  +item-sensitive fails closed.
@@ -23729,7 +23744,7 @@
   =/  m  (fiber:fiber:nexus ,(set path))
   ^-  form:m
   ;<  sens=(set path)  bind:m  (sens-under sk pax bl)
-  (pure:m (held-out:ls sk at-share sens (via-at (sens-vias bl sens) pax)))
+  (pure:m (held-out:ls sk at-share sens (via-at (sens-vias sk bl sens) pax)))
 ::  +sens-under: the items under the folder at `pax` (`bl` its ball) that
 ::  are sensitive, by rel. A page by a flag in the tree (+sens-at:ls) or
 ::  one at or above the folder (+item-sensitive). A memory by itself
@@ -23761,17 +23776,17 @@
   =/  d=(unit know-entry:lk)  (decode-entry sang.u.e)
   |(?=(~ d) (sensitive:lk u.d))
 ::  +sens-vias: each item of `sens` (rel in the folder whose ball is
-::  `bl`) with the folders its `grant-via` names, those with one only
+::  `bl`) with the folders its `grant-via` names, those with one only.
+::  A folder counts whichever group it granted the item to, since an
+::  index is one file, read by every group that holds it.
 ++  sens-vias
-  |=  [bl=ball:tarball sens=(set path)]
+  |=  [sk=share-kind:ls bl=ball:tarball sens=(set path)]
   ^-  (map path (list path))
   %-  ~(gas by *(map path (list path)))
   %+  murn  ~(tap in sens)
   |=  p=path
   ^-  (unit [path (list path)])
-  =/  v  (~(get by (ball-fils bl p)) %'grant-via')
-  ?~  v  ~
-  =/  vs=(list path)  (fall (mole |.(;;((list path) (sang-noun:tarball sang.u.v)))) ~)
+  =/  vs=(list path)  (fils-vias sk (ball-fils bl p) ~)
   ?~(vs ~ `[p vs])
 ::  +via-at: the items of `vm` (+sens-vias) a grant made at the folder
 ::  `at` or at a folder above it
@@ -23827,10 +23842,7 @@
     ?~  ps  (pure:m ~)
     =/  rel=path  (weld pax i.ps)
     =/  fils  (ball-fils ball.dv i.ps)
-    =/  g  (~(get by fils) %'grant-via')
-    =/  vias=(list path)
-      ?~  g  ~
-      (fall (mole |.(;;((list path) (sang-noun:tarball sang.u.g)))) ~)
+    =/  vias=(list path)  (fils-vias sk fils ~)
     ?~  vias  $(ps t.ps)
     =/  code=(set road:tarball)  (silt ~[`road:tarball`[%& %& :(weld sb (kind-root:ls sk) rel) (kind-leaf:ls sk)]])
     ;<  grants=(map path (map @t @t))  bind:m
@@ -23930,8 +23942,9 @@
   $(ps t.ps)
 ::  +folder-grant-do: the folder at `pax` notes its grant to group `g`
 ::  (`share-grants`), and each page under it the folder granted
-::  (`grant-via`), which a move out takes back. An item the grant leaves
-::  out (+tree-sens, `at-share` as there) notes nothing.
+::  (`grant-via`, a memory's with `g`), which a move out takes back. An
+::  item the grant leaves out (+tree-sens, `at-share` as there) notes
+::  nothing.
 ++  folder-grant-do
   |=  [sk=share-kind:ls at-share=? pax=path g=@t mode=@t]
   =/  m  (fiber:fiber:nexus ,~)
@@ -23953,16 +23966,22 @@
     |=([p=path page=?] ?:(&(?=(^ p) page !(~(has in sens) p)) `p ~))
   |-  ^-  form:m
   ?~  rels  (pure:m ~)
-  ;<  ~  bind:m  (add-grant-via sk (weld pax i.rels) pax)
+  ;<  ~  bind:m  (add-grant-via sk (weld pax i.rels) pax (silt ~[g]))
   $(rels t.rels)
-::  +add-grant-via: note on the page at rel that the folder `dir` granted it
+::  +add-grant-via: note on the page at rel that the folder `dir` granted
+::  it. A memory's note keeps the groups `gs` it granted it to as well.
 ++  add-grant-via
-  |=  [sk=share-kind:ls rel=path dir=path]
+  |=  [sk=share-kind:ls rel=path dir=path gs=(set @t)]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
   =/  r=road:tarball  (rf up (weld (kind-root:ls sk) rel) %'grant-via')
   ;<  v=view:nexus  bind:m  (peek:fio r ~)
+  ?:  ?=(%know sk)
+    =/  gv=(map path (set @t))  (sang-gv ?.(?=([%file *] v) ~ `sang.v))
+    =/  to=(set @t)  (~(uni in (~(gut by gv) dir ~)) gs)
+    ?:  =(`to (~(get by gv) dir))  (pure:m ~)
+    (put-file r [/lattice %eval-data] (~(put by gv) dir to))
   =/  had=(list path)
     ?.  ?=([%file *] v)  ~
     (fall (mole |.(;;((list path) (sang-noun:tarball sang.v)))) ~)
@@ -24014,7 +24033,7 @@
   =.  top  (~(gas by top) (turn ~(tap by gs) |=([g=@t md=@t] [g dir md])))
   ;<  ~  bind:m
     ?:  =(~ gs)  (pure:m ~)
-    ;<  ~  bind:m  (add-grant-via sk rel dir)
+    ;<  ~  bind:m  (add-grant-via sk rel dir ~(key by gs))
     ::  grant dir-index roads on any intermediate subfolders between dir and pdir
     =/  sub-ixs=(list road:tarball)
       %+  turn  (gulf (lent dir) (lent pdir))
@@ -24069,10 +24088,7 @@
   |-  ^-  form:m
   ?~  rels  (pure:m ~)
   =/  fils  (ball-fils bl i.rels)
-  =/  g  (~(get by fils) %'grant-via')
-  =/  vias=(list path)
-    ?~  g  ~
-    (fall (mole |.(;;((list path) (sang-noun:tarball sang.u.g)))) ~)
+  =/  vias=(list path)  (fils-vias sk fils ~)
   =/  code=road:tarball  [%& %& :(weld sb (kind-root:ls sk) pax i.rels) (kind-leaf:ls sk)]
   ;<  grants=(map path (map @t @t))  bind:m
     =/  n  (fiber:fiber:nexus ,(map path (map @t @t)))
@@ -24110,17 +24126,12 @@
   ?.  ?=([%ball *] dv)  (pure:m ~)
   =/  all=(list [p=path page=?])
     (skip (collect-tree-of sk ball.dv ~) |=([p=path page=?] ?=(~ p)))
-  =/  vias
-    |=  p=path
-    ^-  (list path)
-    =/  v  (~(get by (ball-fils ball.dv p)) %'grant-via')
-    ?~  v  ~
-    (fall (mole |.(;;((list path) (sang-noun:tarball sang.u.v)))) ~)
   =/  pages=(list [rel=path vias=(list path) own=(map @t @t)])
     %+  murn  all
     |=  [p=path page=?]
     ?.  page  ~
-    `[(weld pax p) (vias p) (fils-own (ball-fils ball.dv p))]
+    =/  fils  (ball-fils ball.dv p)
+    `[(weld pax p) (fils-vias sk fils `g) (fils-own fils)]
   =/  subs=(list path)  ~(tap in (folder-subs:ls all))
   =/  dirs=(list path)  [pax (turn subs |=(p=path (weld pax p)))]
   =/  below=(map path (map @t @t))
@@ -24320,7 +24331,7 @@
   |-  ^-  form:m
   ?^  keys
     ;<  own=(map @t @t)  bind:m  (read-own-grants %know i.keys)
-    ;<  fold=(map @t @t)  bind:m  (read-via-grants %know i.keys)
+    ;<  fold=(map @t @t)  bind:m  (read-via-grants i.keys)
     $(keys t.keys, kown (~(put by kown) i.keys own), kfold (~(put by kfold) i.keys fold))
   ::  the memories group `g` (`w` its weir) may edit, by entry path
   =/  know-edit
@@ -24486,7 +24497,7 @@
     %+  turn  (ug-groups ball.u.vw)
     |=([g=@t ws=(set @p) w=weir:nexus] [g ws (~(has in peek.w) er)])
   ;<  own=(map @t @t)  bind:m  (read-own-grants %know key)
-  ;<  fold=(map @t @t)  bind:m  (read-via-grants %know key)
+  ;<  fold=(map @t @t)  bind:m  (read-via-grants key)
   (pure:m (know-edit-ok:ls who gs own fold))
 ::  +tell-holds-do: writer-only version of +tell-holds. Sends share notices
 ::  directly via +share-tell-do without poking /main.sig.
@@ -24758,7 +24769,7 @@
       ?-    sk
           %page  (folders-mode sk gname pax)
           %know
-        ;<  vg=(map @t @t)  bind:n  (read-via-grants sk pax)
+        ;<  vg=(map @t @t)  bind:n  (read-via-grants pax)
         (pure:n (~(gut by vg) gname ''))
       ==
     =/  r=(set road:tarball)  (silt ~[`road:tarball`[%& %& (weld sb pdir) (kind-leaf:ls sk)]])
