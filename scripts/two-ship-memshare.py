@@ -459,43 +459,57 @@ def main():
     check("edit lands: A's know-read has the new body", aread('e1') == new1, aread('e1'))
 
     # ── report: old revisions, from B ──
-    # Report-only, never a failure. B has no history route for A's grubs, so
-    # it asks /browse-file for the first revision of the entry with the rev
-    # the history routes take (know-read-at, page-source-at), and calls the
-    # old revisions readable only when the OLD body comes back. The same
-    # probe runs on a shared page B edited, for comparison.
-    def old_rev_report(label, path, old_rev, old_text):
-        try:
-            hits = []
-            for param in ('rev', 'case'):
-                st, txt = b('GET', f'/apps/lattice/browse-file?ship={q(ship_a)}&path={q(path)}&{param}={old_rev}')
-                hits.append(st == 200 and old_text in txt)
-            word = 'readable' if any(hits) else 'closed'
-        except Exception as e:
-            word = f'closed ({e})'
+    # Report-only, never a failure. B has no peer route that takes a
+    # revision: page-history, know-read-at and page-source-at are the
+    # owner's, and /browse-file reads only ship and path (it always peeks
+    # the latest). So the probe passes the rev and case anyway and says
+    # "readable" only if the OLD body really comes back; otherwise it says
+    # what it saw, no peer route takes a revision. It says "unknown" when
+    # the probe never got going (no old rev, or B's edit did not land).
+    def old_rev_report(label, path, old_rev, old_text, edited):
+        if old_rev is None:
+            word = 'unknown (no rev to ask for)'
+        elif not edited:
+            word = "unknown (B's edit did not land)"
+        else:
+            try:
+                hits = []
+                for param in ('rev', 'case'):
+                    st, txt = b('GET', f'/apps/lattice/browse-file?ship={q(ship_a)}&path={q(path)}&{param}={old_rev}')
+                    hits.append(st == 200 and old_text in txt)
+                word = ('readable' if any(hits) else
+                        'unreachable from a peer: /browse-file takes no revision')
+            except Exception as e:
+                word = f'unknown ({e})'
         print(f'report: old revisions {word} ({label})')
 
+    old_rev_report('memory', entry('e1'), old_e1_rev, 'memshare e1 body', landed(st, j))
+    pg = f'{NS}/pg'
     try:
-        old_rev_report('memory', entry('e1'), old_e1_rev, 'memshare e1 body')
         pg_old = f'memshare pg original {NS}'
-        st, txt = lat('POST', f'page-save?name={q(NS + "/pg")}&type=md&new=1', pg_old)
-        pcode = f'{sb}/page/{NS}/pg/code'
-        st2, txt2 = lat('POST', f'share-file?name={q(NS + "/pg")}&{WHO}&mode=edit')
-        pj = {}
+        lat('POST', f'page-save?name={q(pg)}&type=md&new=1', pg_old)
+        pcode = f'{sb}/page/{pg}/code'
+        lat('POST', f'share-file?name={q(pg)}&{WHO}&mode=edit')
+        pj, arrived = {}, False
         for _ in range(60):
             st3, txt3 = b('GET', f'/apps/lattice/browse-file?ship={q(ship_a)}&path={q(pcode)}')
             pj = js(txt3) or {}
             if st3 == 200 and pg_old in txt3:
+                arrived = True
                 break
             time.sleep(2)
-        pg_rev = pj.get('rev')
-        st4, txt4 = b('POST', f'/apps/lattice/remote-save?ship={q(ship_a)}&path={q(pcode)}&base={pg_rev}',
-                      f'memshare pg edited by B {WORD}')
-        old_rev_report('page', pcode, pg_rev, pg_old)
-        lat('POST', f'unshare-file?name={q(NS + "/pg")}&{WHO}')
-        lat('POST', f'page-del?name={q(NS + "/pg")}')
-    except Exception as e:
-        print(f'report: old revisions closed (page probe broke: {e})')
+        if not arrived:
+            print('report: old revisions unknown (page never arrived) (page)')
+        else:
+            pg_rev = pj.get('rev')
+            st4, txt4 = b('POST', f'/apps/lattice/remote-save?ship={q(ship_a)}&path={q(pcode)}&base={pg_rev}',
+                          f'memshare pg edited by B {WORD}')
+            old_rev_report('page', pcode, pg_rev, pg_old, landed(st4, js(txt4) or {}))
+    except Exception as ex:
+        print(f'report: old revisions unknown (page probe broke: {ex}) (page)')
+    finally:
+        lat('POST', f'unshare-file?name={q(pg)}&{WHO}')
+        lat('POST', f'page-del?name={q(pg)}')
 
     def found():
         st, txt = lat('GET', f'know-search?q={WORD}')
