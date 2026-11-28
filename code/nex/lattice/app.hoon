@@ -24826,6 +24826,10 @@
       (refuse "a peer save: the key does not parse: {(trip kt)}")
     ?:  (gth (met 3 body.act) body-cap)
       (refuse "a peer save: the body is over the cap: {(trip kt)}")
+    ::  as %save refuses: an empty body would leave a sensitive memory
+    ::  only the front matter +raise-sens:lk puts on it
+    ?:  =('' body.act)
+      (refuse "a peer save: the body is empty: {(trip kt)}")
     ;<  old=(unit (unit know-entry:lk))  bind:m
       (read-entry-sens (entry-road up vbase key.act))
     ?~  old  (refuse "a peer save: there is no such note: {(trip kt)}")
