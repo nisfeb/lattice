@@ -282,8 +282,9 @@
   // Writes through the same usergroups as the peers panel (an auto-group named
   // after the ship), then notifies them. The response says whether the notice
   // arrived. The grant is durable either way.
-  const shareWith = async (mode) => {
-    if (knowTarget()) { knowShareWith(mode); return; }
+  // `md` and not `mode`, which would hide the global the know check reads
+  const shareWith = async (md) => {
+    if (mode === 'know') { knowShareWith(md); return; }
     const shp = $('shwith').value.trim();
     if (!current) { st('open a page first', false); return; }
     if (!shp) { st('enter a ship', false); return; }
@@ -297,14 +298,14 @@
     const page = current;
     $('shres').textContent = 'granting…';
     const r = await mutate(api + '/share-file?name=' + encodeURIComponent(page) +
-      '&ship=' + encodeURIComponent(shp) + '&mode=' + mode);
+      '&ship=' + encodeURIComponent(shp) + '&mode=' + md);
     if (!r || !r.ok) {
       $('shres').textContent = '';
       st('share failed' + await errText(r), false);
       return;
     }
     const j = await r.json();
-    $('shres').textContent = shp + ' can now ' + mode + ' ' + page +
+    $('shres').textContent = shp + ' can now ' + md + ' ' + page +
       (j.notified ? ' — notified.' : j.folder ? ', and they are told of the folder.'
         : ' — could not notify (offline?); the grant holds.');
     loadPerms();          // the peers panel shows the auto-group

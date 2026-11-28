@@ -13,6 +13,7 @@ const L = 'ui-src/lattice/';
 // knowGroupRows, runs with it
 const src = cut(L + '66-share.js',
   /const pagePath = [\s\S]*?\/\/ ── know share: end[^\n]*/, 'the know share section');
+const shareWith = cut(L + '66-share.js', /const shareWith = async \([\s\S]*?\n {2}\};/, 'shareWith');
 const check = makeCheck();
 
 function El(id) {
@@ -48,7 +49,7 @@ function boot({ shares, grants, confirms = [true, true], cur = {} }) {
     loadPerms() {},
     ...cur,
   };
-  vm.runInNewContext(src + '\nthis.__t = { knowShareShow, knowShareWith, knowPick };', ctx);
+  vm.runInNewContext(src + '\n' + shareWith + '\nthis.__t = { knowShareShow, knowShareWith, knowPick, shareWith };', ctx);
   return { ctx, els, calls, asked, said, t: ctx.__t };
 }
 const posts = (c) => c.filter((x) => x[0] === 'POST').map((x) => x[1]);
@@ -199,6 +200,26 @@ check('a folder as share target is not a live memory document', live() === null)
   const retry = deep(host, (k) => k.id === 'button' && k.textContent === 'retry');
   if (retry) retry.onclick();
   check('...and its retry loads them again', !!retry && loads === 1, String(loads));
+}
+
+// ── the share row's ship field (PR 537) ─────────────────────────────────
+{ // the know mode with nothing open: no request, and it asks for a memory
+  const b = boot({ shares: SHARES, grants: [], cur: { knowFolder: null } });
+  await b.t.knowShareShow();
+  b.els.shwith = new El('shwith'); b.els.shwith.value = '~nec';
+  await b.t.shareWith('read');
+  check('sharing with nothing open in the know mode asks for a memory',
+    JSON.stringify(b.said) === '[["open a memory first",false]]' && posts(b.calls).length === 0,
+    JSON.stringify(b.said));
+}
+{ // a page shares as before
+  const b = boot({ shares: SHARES, grants: [], cur: { mode: 'pages', knowFolder: null, current: 'p' } });
+  b.els.shwith = new El('shwith'); b.els.shwith.value = '~nec';
+  await b.t.shareWith('edit');
+  check('a page grant is unchanged',
+    posts(b.calls)[0] === '/apps/lattice/share-file?name=p&ship=~nec&mode=edit', posts(b.calls)[0]);
+  check('...and names who can now edit it',
+    b.els.shres.textContent.startsWith('~nec can now edit p'), b.els.shres.textContent);
 }
 
 // ── the share panel follows what is on screen (PR 537 items 4 and 5) ────

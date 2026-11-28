@@ -9108,22 +9108,22 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     };
   }
 
-  const shareWith = async (mode) => {
-    if (knowTarget()) { knowShareWith(mode); return; }
+  const shareWith = async (md) => {
+    if (mode === 'know') { knowShareWith(md); return; }
     const shp = $('shwith').value.trim();
     if (!current) { st('open a page first', false); return; }
     if (!shp) { st('enter a ship', false); return; }
     const page = current;
     $('shres').textContent = 'granting…';
     const r = await mutate(api + '/share-file?name=' + encodeURIComponent(page) +
-      '&ship=' + encodeURIComponent(shp) + '&mode=' + mode);
+      '&ship=' + encodeURIComponent(shp) + '&mode=' + md);
     if (!r || !r.ok) {
       $('shres').textContent = '';
       st('share failed' + await errText(r), false);
       return;
     }
     const j = await r.json();
-    $('shres').textContent = shp + ' can now ' + mode + ' ' + page +
+    $('shres').textContent = shp + ' can now ' + md + ' ' + page +
       (j.notified ? ' — notified.' : j.folder ? ', and they are told of the folder.'
         : ' — could not notify (offline?); the grant holds.');
     loadPerms();          // the peers panel shows the auto-group
