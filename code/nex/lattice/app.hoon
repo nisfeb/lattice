@@ -16345,6 +16345,7 @@
     ?~  fs  (pure:n ~)
     ;<  ~  bind:n  (folder-ungrant-do sk.i.fs up f.i.fs i.gs)
     $(fs t.fs)
+  ;<  ~  bind:m  (know-own-cull up sb peek.old i.gs)
   $(gs t.gs, hit +(hit))
 ::  +ban-road: where the banlist lives.
 ++  ban-road  |=(up=@ud ^-(road:tarball (rf up / %banned)))
@@ -24385,6 +24386,20 @@
   =/  kr  (kind-rel:ls sb path.p.p.r)
   ?.  ?=([~ %know ^] kr)  ~
   `rel.u.kr
+::  +know-own-cull: drop group `gname`'s own grant on each memory whose
+::  entry road is in `rs`, the peek of the group just gone. An own grant
+::  is a memory's edit authority, so a group made again by that name
+::  must not inherit it. A page's own grants stay: its edit is a make
+::  road, which went with the group.
+++  know-own-cull
+  |=  [up=@ud sb=path rs=(set road:tarball) gname=@t]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  =/  ks=(list path)  (murn ~(tap in rs) |=(r=road:tarball (entry-key sb r)))
+  |-  ^-  form:m
+  ?~  ks  (pure:m ~)
+  ;<  ~  bind:m  (grant-own-do %know up i.ks gname '')
+  $(ks t.ks)
 ::  +know-may-edit: may `who` edit the memory at `key`? Edit is in the
 ::  records, never the weir: a group that holds `who` and peeks the
 ::  entry, with an own grant of edit or one from a folder its grant-via
@@ -24566,6 +24581,7 @@
     ?~  fs  (pure:m ~)
     ;<  ~  bind:m  (folder-ungrant-do sk.i.fs up f.i.fs gname)
     $(fs t.fs)
+  ;<  ~  bind:m  (know-own-cull up sb peek.old gname)
   ;<  h1=holds:ls  bind:m  holds-now
   ;<  ~  bind:m  (tell-holds-do h0 h1)
   (acl-res-put up rid [%ok ~])
@@ -24589,7 +24605,8 @@
   (share-item-do up rid sk gname ~ mode pax & sens)
 ::  +share-item-do: writer-only body of a grant of the item at `pax` to
 ::  group `gname`, with `who` added to it: the item's leaf road, a make
-::  road too for a page shared for edit, and the mode in its own grants.
+::  road too for a page shared for edit, and the mode in its own grants
+::  (a memory's set to `mode`, a page's raised to it).
 ::  With `tell` each ship that now reads it is told (+tell-holds-do).
 ::  A sensitive memory the owner did not confirm (+sens-held) is not
 ::  granted.
@@ -24615,8 +24632,13 @@
     (~(gas in *(set road:tarball)) ~[croad])
   ?.  ok  (acl-res-put up rid [%refused ~])
   ;<  own=(map @t @t)  bind:m  (read-own-grants sk pax)
+  ::  A memory's own grant is its edit authority, so a share for read
+  ::  sets it to read. A page keeps the higher mode, as its make road
+  ::  stays until an unshare.
   ;<  ~  bind:m
-    (grant-own-do sk up pax gname (mode-max:ls mode (~(gut by own) gname '')))
+    %:  grant-own-do  sk  up  pax  gname
+      ?:(?=(%know sk) mode (mode-max:ls mode (~(gut by own) gname '')))
+    ==
   ;<  ~  bind:m
     ?.  tell  (pure:(fiber:fiber:nexus ,~) ~)
     ;<  h1=holds:ls  bind:(fiber:fiber:nexus ,~)  holds-now
