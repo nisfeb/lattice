@@ -1817,3 +1817,67 @@ fn a_plain_memory_is_granted_at_once_with_no_count_and_taken_back() {
     assert_eq!((sent[0].1["dir"].as_str(), sent[0].1["mode"].as_str()), ("0", "edit"));
     assert_eq!((sent[1].1["kind"].as_str(), sent[1].1["ship"].as_str(), sent[1].1["name"].as_str()), ("know", "~nec", "/rune/fact"));
 }
+
+fn notice(place: &str) -> Notice {
+    Notice { id: "0v1".into(), kind: "share".into(), host: "~bus".into(), place: place.into(), read: true, ..Notice::default() }
+}
+
+#[test]
+fn a_notice_of_a_memory_opens_it_and_one_of_a_memory_folder_only_unfolds_its_row() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("notes/a", "md", "a\n");
+    ship.st().shared = vec![know_row("/x/know/vault/a/b/entry", "/a/b", false, "edit"), know_row("/x/know/vault/a/dir-index", "/a", true, "read")];
+    ship.st().fold_rows = vec![("/a/c".into(), "/a/c".into())];
+    let mut r = Run::new(&ship);
+    shared_loaded(&mut r, 2);
+    let (mem, dir) = (r.s.shared[0].clone(), r.s.shared[1].clone());
+    // the notice names a path alone, and is classed by it
+    assert_eq!(notice("/x/know/vault/a/b/entry").opens(), api::Opens::Shared(swm::from_path("~bus", "/x/know/vault/a/b/entry")));
+    assert!(matches!(notice("/x/know/vault/a/dir-index").opens(), api::Opens::KnowDir(sh) if sh.dir && sh.rel == "/a"));
+    assert!(!matches!(notice("/x/page/know/vault/a/dir-index").opens(), api::Opens::KnowDir(_)));
+    // a folder notice never reads the index. Its row is shown open
+    assert!(!r.s.files.is_expanded(&swm::row_id(&dir)));
+    open_notice(&mut r.s, &notice("/x/know/vault/a/dir-index"));
+    r.secs(0.3);
+    assert!(ship.st().browsed.is_empty(), "{:?}", ship.st().browsed);
+    assert!(r.s.files.is_expanded(&swm::row_id(&dir)) && r.s.remote.is_none());
+    // a memory opens as one of shared with me does, with the grant of its row, and cannot be asked for
+    open_notice(&mut r.s, &notice("/x/know/vault/a/b/entry"));
+    r.until("the memory", |s| s.remote.is_some() && s.open.is_some());
+    assert_eq!(ship.st().browsed, ["/x/know/vault/a/b/entry"]);
+    let sh = r.s.remote.clone().unwrap();
+    assert!(sh.know() && sh.editable() && sh.rel == mem.rel);
+    // a page of that name stays a page, and is opened as it was
+    assert!(matches!(notice("/x/page/know/vault/a/entry/code").opens(), api::Opens::Shared(sh) if !sh.know()));
+}
+
+#[test]
+fn a_late_answer_for_one_memory_does_not_touch_the_dialog_of_another() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("notes/a", "md", "a\n");
+    ship.st().k_sens = 0;
+    let mut r = Run::new(&ship);
+    flip(&mut r.s);
+    // the grant on /a is out when its dialog is closed and one is opened on /b
+    ask_know_share(&mut r.s, "/b".into(), true);
+    r.until("the holders", |s| s.kshare.as_ref().is_some_and(|k| k.info.is_some()));
+    let late = Op::Know("/a".into(), true, KDone::Sens(KAsk { who: api::Holder::Ship("~nec".into()), edit: true, sens: 9, again: true }));
+    applied(&mut r.s, late);
+    let k = r.s.kshare.as_ref().unwrap();
+    assert!(k.ask.is_none(), "the other dialog is asked nothing");
+    assert_eq!(k.info.as_ref().map(|i| i.sensitive), Some(0));
+    // and a grant that landed is told by its own key, with nothing read again for this dialog
+    let before = ship.st().k_calls.len();
+    applied(&mut r.s, Op::Know("/a".into(), true, KDone::Granted(api::Holder::Ship("~nec".into()), false)));
+    r.secs(0.2);
+    assert!(r.s.note.contains("/a") && !r.s.note.contains("/b"), "{:?}", r.s.note);
+    assert_eq!(ship.st().k_calls.len(), before);
+    // one for this dialog's own memory is taken
+    applied(&mut r.s, Op::Know("/b".into(), true, KDone::Sens(KAsk { who: api::Holder::Ship("~nec".into()), edit: false, sens: 4, again: true })));
+    assert_eq!(r.s.kshare.as_ref().and_then(|k| k.ask.as_ref()).map(|a| a.sens), Some(4));
+    // a dialog closed since has nothing to take it
+    r.s.kshare = None;
+    applied(&mut r.s, Op::Know("/b".into(), true, KDone::Ungranted(api::Holder::Ship("~nec".into()))));
+}

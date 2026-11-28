@@ -91,6 +91,23 @@ pub fn at<'a, 'b>(list: &'a [Shared], id: &'b str) -> Option<(&'a Shared, Option
     list.iter().find(|sh| entry.strip_prefix(sh.host.as_str()).and_then(|r| r.strip_prefix('/')) == Some(sh.path.as_str())).map(|sh| (sh, page))
 }
 
+/// A row as a notice names it, by path alone: a notice carries no `kind`. A path with `/know/vault/` and no
+/// `/page/` before it, ending in `/entry` or `/dir-index`, is a memory or a folder of them, and is read as the
+/// ship's own `kind` would. Any other path is a page, as it was.
+pub fn from_path(host: &str, path: &str) -> Shared {
+    let page = Shared { host: host.to_owned(), path: path.to_owned(), mode: "read".into(), ..Shared::default() };
+    let Some((_, rest)) = path.split_once("/know/vault/").filter(|(b, _)| !format!("{b}/").contains("/page/")) else { return page };
+    let (key, dir) = match (rest.strip_suffix("/dir-index"), rest.strip_suffix("/entry")) {
+        (Some(k), _) => (k, true),
+        (_, Some(k)) => (k, false),
+        _ => return page,
+    };
+    if key.is_empty() || key.starts_with('/') {
+        return page;
+    }
+    Shared { kind: "know".into(), rel: format!("/{key}"), dir, ..page }
+}
+
 /// A shared folder's place on its host, as the ship is asked for its pages: `/trip`.
 /// A folder of memories is its key.
 pub fn folder(sh: &Shared) -> Option<&str> {
@@ -206,5 +223,19 @@ mod tests {
         let mem = know_in(&know, "/a/b").unwrap();
         assert_eq!((mem.path.as_str(), mem.rel.as_str(), mem.mode.as_str(), mem.dir, mem.name()), ("/x/know/vault/a/b/entry", "/a/b", "edit", false, "a/b"));
         assert_eq!(know_in(&old, "/a/b"), None);
+    }
+
+    #[test]
+    fn a_notice_path_is_a_memory_only_when_nothing_of_a_page_comes_before_the_vault() {
+        let e = from_path("~bus", "/x/know/vault/a/b/entry");
+        assert_eq!((e.kind.as_str(), e.rel.as_str(), e.dir, e.mode.as_str(), name(&e)), ("know", "/a/b", false, "read", "a/b".to_owned()));
+        let d = from_path("~bus", "/x/know/vault/a/dir-index");
+        assert_eq!((d.kind.as_str(), d.rel.as_str(), d.dir, name(&d)), ("know", "/a", true, "a/".to_owned()));
+        // a page that happens to be named so is still a page
+        for path in ["/x/page/know/vault/a/entry/code", "/x/page/q/know/vault/a/entry", "/x/page/know/vault/a/dir-index", "/x/know/vault/entry", "/x/know/vault/a/code"] {
+            let p = from_path("~bus", path);
+            assert!(!p.know() && p.rel.is_empty() && p.path == path, "{path}");
+        }
+        assert_eq!(name(&from_path("~bus", "/x/page/know/vault/a/dir-index")), "know/vault/a/");
     }
 }

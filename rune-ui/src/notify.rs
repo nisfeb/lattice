@@ -39,11 +39,17 @@ pub fn share(stamp: &str) -> Option<Share> {
     if word("op") != Some("add") {
         return None;
     }
-    let kind = if crate::swm::is_dir_at(path) { "A folder" } else { "A page" };
+    // a memory is told by its key, and never by the path it is kept at
+    let sh = crate::swm::from_path(host, path);
+    let body = if sh.know() {
+        format!("{} ({}), in shared with me", if sh.dir { "A memory folder" } else { "A memory" }, sh.name())
+    } else {
+        format!("{}, in shared with me", if crate::swm::is_dir_at(path) { "A folder" } else { "A page" })
+    };
     Some(Share {
         key: format!("{host} {path} {}", word("t").unwrap_or_default()),
-        title: text(&format!("{host} shared {} with you", crate::swm::name_at(path)), TITLE_MAX),
-        body: format!("{kind}, in shared with me"),
+        title: text(&format!("{host} shared {} with you", if sh.know() { crate::swm::name(&sh) } else { crate::swm::name_at(path) }), TITLE_MAX),
+        body,
     })
 }
 
@@ -154,6 +160,18 @@ mod tests {
             assert_eq!(share(&stamp(op, "/lattice/page/notes/plan/code")), None, "{op} raises none");
         }
         assert_eq!((share(""), share("42"), share(r#"{"op":"add","host":"~zod"}"#)), (None, None, None));
+    }
+
+    #[test]
+    fn a_memory_share_is_told_by_its_key_and_never_by_its_path() {
+        let stamp = |path: &str| format!(r#"{{"t":"~2026.11.19..10.00.00","op":"add","host":"~bus","path":"{path}"}}"#);
+        let one = share(&stamp("/x/know/vault/a/b/entry")).unwrap();
+        assert_eq!((one.title.as_str(), one.body.as_str()), ("~bus shared a/b with you", "A memory (a/b), in shared with me"));
+        let dir = share(&stamp("/x/know/vault/a/dir-index")).unwrap();
+        assert_eq!((dir.title.as_str(), dir.body.as_str()), ("~bus shared a/ with you", "A memory folder (a), in shared with me"));
+        assert!(!one.title.contains("vault") && !one.body.contains("vault") && !dir.body.contains("vault"));
+        let page = share(&stamp("/x/page/know/vault/a/entry/code")).unwrap();
+        assert_eq!(page.body, "A page, in shared with me");
     }
 
     #[test]

@@ -599,8 +599,10 @@ fn board_name(name: &str) -> bool {
 pub enum Opens {
     /// A page of this ship.
     Page(String),
-    /// A page another ship shared: its host and whole path.
+    /// A page another ship shared: its host and whole path. Or one memory.
     Shared(Shared),
+    /// A folder of memories another ship shared: its row in shared with me, which is unfolded. Its index is no document.
+    KnowDir(Shared),
     /// The Access screen, where an ask is answered.
     Access,
     /// A forum thread: the board's key as the forum screen has it (its name, or `~host/name` for
@@ -616,7 +618,7 @@ impl Notice {
     /// The line that says what it is about, in the web client's words.
     pub fn label(&self) -> String {
         let title = if self.title.is_empty() { String::new() } else { format!(": {}", self.title) };
-        let shared = || Shared { host: self.host.clone(), path: self.place.clone(), ..Shared::default() }.name().to_owned();
+        let shared = || crate::swm::from_path(&self.host, &self.place).name().to_owned();
         match self.kind.as_str() {
             "comment" => format!("comment on {}", self.place),
             "ask" => format!("asks to edit {}", self.title),
@@ -635,9 +637,14 @@ impl Notice {
         match self.kind.as_str() {
             "comment" => Opens::Page(self.place.clone()),
             "ask" => Opens::Access,
+            // a memory is classed by its path, as the notice has no kind: one opens as a shared memory, and a folder of them unfolds
+            "share" | "reshare" | "asked" if crate::swm::from_path(&self.host, &self.place).know() => {
+                let sh = crate::swm::from_path(&self.host, &self.place);
+                if sh.dir { Opens::KnowDir(sh) } else { Opens::Shared(sh) }
+            }
             // a folder shared whole is read at its address, as the web does: its index is no page
             "share" | "reshare" | "asked" if crate::swm::address(&self.host, &self.place).is_some() => Opens::Address(crate::swm::address(&self.host, &self.place).unwrap_or_default()),
-            "share" | "reshare" | "asked" if !self.place.ends_with('/') => Opens::Shared(Shared { host: self.host.clone(), path: self.place.clone(), mode: "read".into(), ..Shared::default() }),
+            "share" | "reshare" | "asked" if !self.place.ends_with('/') => Opens::Shared(crate::swm::from_path(&self.host, &self.place)),
             // a reply on a board of this ship's, or on another's: as the web goes to `/forum/<where>/<post>` and `/forum-remote/<host>/...`
             "reply" | "remote" if board_name(&self.place) => {
                 let key = if self.kind == "remote" { format!("{}/{}", self.host, self.place) } else { self.place.clone() };

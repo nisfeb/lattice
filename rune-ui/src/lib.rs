@@ -680,7 +680,8 @@ enum Op {
     /// A group was written or deleted: what to say about it.
     Grouped(String),
     /// A memory or a folder of memories was granted, taken back, or the grant needs the owner's yes first.
-    Know(KDone),
+    /// The memory or folder it was for (its key and whether a folder), so a late answer is not taken for another dialog's.
+    Know(String, bool, KDone),
 }
 
 /// The share dialog of a memory or a folder of memories: its key (with the leading slash), whether it is a
@@ -3594,14 +3595,15 @@ fn applied(s: &mut App, op: Op) {
             load_shared(s);
             return;
         }
-        Op::Know(done) => {
-            let key = s.kshare.as_ref().map(|k| k.key.clone()).unwrap_or_default();
+        Op::Know(key, dir, done) => {
+            // an answer for a dialog since closed, or turned to another memory, changes nothing of that one
+            let here = s.kshare.as_ref().is_some_and(|k| k.key == key && k.dir == dir);
             match done {
                 KDone::Granted(who, edit) => s.note = format!("{} can now {} {key}", who.name(), if edit { "edit" } else { "read" }),
                 KDone::Ungranted(who) => s.note = format!("{} no longer reads {key}", who.name()),
                 // the ship counts other sensitive memories than were shown: the owner is asked once more, with the new count
                 KDone::Sens(ask) => {
-                    if let Some(ks) = s.kshare.as_mut() {
+                    if let Some(ks) = s.kshare.as_mut().filter(|_| here) {
                         if let Some(info) = ks.info.as_mut() {
                             info.sensitive = ask.sens;
                         }
@@ -3610,7 +3612,9 @@ fn applied(s: &mut App, op: Op) {
                     return;
                 }
             }
-            load_kshare(s);
+            if here {
+                load_kshare(s);
+            }
             return;
         }
         Op::Ungranted(n, ship) => {
@@ -16235,7 +16239,23 @@ fn mark_read(s: &mut App, id: Option<String>) {
 fn open_notice(s: &mut App, n: &Notice) {
     match n.opens() {
         Opens::Page(p) => open_comment_page(s, &p),
+        // a memory opens as one in shared with me does, and a folder of them is no document: its row is shown
+        Opens::Shared(sh) if sh.know() => {
+            match s.shared.iter().find(|x| x.host == sh.host && x.path == sh.path) {
+                Some(row) => open_shared(s, &swm::row_id(row)),
+                None => open_remote(s, sh),
+            }
+        }
         Opens::Shared(sh) => open_remote(s, sh),
+        Opens::KnowDir(sh) => {
+            go_shared(s);
+            if let Some(row) = s.shared.iter().find(|x| x.host == sh.host && x.path == sh.path) {
+                let id = swm::row_id(row);
+                s.files.set_expanded(&swm::host_id(&sh.host), true);
+                s.files.set_expanded(&id, true);
+                s.files.select(&id);
+            }
+        }
         Opens::Access => {
             s.access = true;
             s.inbox = false;
@@ -16937,10 +16957,10 @@ fn know_send(s: &mut App, who: api::Holder, edit: bool, sens: u32, again: bool) 
     let (key, dir) = (ks.key.clone(), ks.dir);
     s.op_req.request((c, key, dir, who), move |(c, key, dir, who)| {
         Ok(match c.know_grant(&key, dir, &who, edit, sens)? {
-            api::KnowGrant::Done => Op::Know(KDone::Granted(who, edit)),
+            api::KnowGrant::Done => Op::Know(key, dir, KDone::Granted(who, edit)),
             // a second miss is an error to show, not a loop
             api::KnowGrant::Sens(_) if again => return Err("409: the sensitive memories under it changed again. Try once more".into()),
-            api::KnowGrant::Sens(n) => Op::Know(KDone::Sens(KAsk { who, edit, sens: n, again: true })),
+            api::KnowGrant::Sens(n) => Op::Know(key, dir, KDone::Sens(KAsk { who, edit, sens: n, again: true })),
         })
     });
 }
@@ -16950,7 +16970,7 @@ fn know_ungrant(s: &mut App, who: api::Holder) {
     let (Some(c), Some(ks)) = (s.conn.clone(), &s.kshare) else { return };
     s.op_req.request((c, ks.key.clone(), ks.dir, who), |(c, key, dir, who)| {
         c.know_ungrant(&key, dir, &who)?;
-        Ok(Op::Know(KDone::Ungranted(who)))
+        Ok(Op::Know(key, dir, KDone::Ungranted(who)))
     });
 }
 
