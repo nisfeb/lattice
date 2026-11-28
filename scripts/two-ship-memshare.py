@@ -995,6 +995,7 @@ def main():
     lat('POST', f'share-group-del?name={G}')
     lat('POST', f'share-group-del?name={G2}')
     lat('POST', 'share-group-del?name=dev')
+    lat('POST', f'share-group-del?name={H}')
     for k in ('one', 'two', 'a', 'a/b', 'c', 'c/d', 'f/p', 'f/s1', 'f/s2', 's',
               'f/x/dir-index', 'f/x/entry', 'f/x/sensitive', 'one2',
               'one-moved', 'f/s3', 'f/s4', 'f/p2', 'f/p3', 'g/p', 'h',

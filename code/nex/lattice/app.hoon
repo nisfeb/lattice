@@ -24117,7 +24117,9 @@
   $(rels t.rels)
 ::  +unshare-folder-do: writer-only body of folder unshare for group `g`.
 ::  Removes the folder's share-grants rule directly (no self-poke) and drops
-::  what the rule granted (+ungrant:ls) from the group's weir.
+::  what the rule granted (+ungrant:ls) from the group's weir. Its
+::  +folder-ungrant-do call also drops the folder's grant-via entry for
+::  the group from each memory under it.
 ++  unshare-folder-do
   |=  [sk=share-kind:ls up=@ud g=@t pax=path]
   =/  m  (fiber:fiber:nexus ,~)
