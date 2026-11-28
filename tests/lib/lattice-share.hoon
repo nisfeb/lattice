@@ -1309,6 +1309,16 @@
     (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])`~) !>((notice-kind:ls /apps/lattice/know/vault/entry)))
     (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])`~) !>((notice-kind:ls /apps/lattice/know/vault/dir-index)))
   ==
+++  test-know-index
+  ;:  weld
+    (expect-eq !>(&) !>((know-index:ls /apps/lattice/know/vault/a/dir-index)))
+    (expect-eq !>(&) !>((know-index:ls /apps/page/x/know/vault/a/dir-index)))
+    (expect-eq !>(&) !>((know-index:ls /apps/lattice/page/know/vault/x/dir-index)))
+    (expect-eq !>(|) !>((know-index:ls /apps/lattice/know/vault/a/entry)))
+    (expect-eq !>(|) !>((know-index:ls /apps/lattice/page/a/dir-index)))
+    (expect-eq !>(|) !>((know-index:ls /apps/lattice/know/trash-vault/a/dir-index)))
+    (expect-eq !>(|) !>((know-index:ls ~)))
+  ==
 ++  test-held-out
   ;:  weld
     (expect-eq !>((silt `(list path)`~[/a])) !>((held-out:ls %page & (silt `(list path)`~[/a]) ~)))

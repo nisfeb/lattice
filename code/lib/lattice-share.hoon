@@ -413,6 +413,16 @@
   ?:  =((kind-leaf i.ks) (rear tail))  `[i.ks rel |]
   ?:  =(%'dir-index' (rear tail))  `[i.ks rel &]
   ~
+::  +know-index: is `p`, a path on a host whose base we do not know, a
+::  memory folder's dir-index? Any /know/vault in it counts.
+::  ponytail: a page named with know/vault in it counts too, so a key
+::  reading its index sees fewer rows. It fails closed, and a check that
+::  no /page comes first would fail open for a base holding a `page`.
+++  know-index
+  |=  p=path
+  ^-  ?
+  ?~  p  |
+  &(=(%'dir-index' (rear p)) ?=(^ (find (kind-root %know) p)))
 ::  +held-out: the items a folder grant or index leaves out of `sens`,
 ::  the sensitive ones. Pages never share a sensitive page. A memory
 ::  does when a grant names it (`via`), so a folder share holds out

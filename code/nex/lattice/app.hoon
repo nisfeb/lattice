@@ -2300,7 +2300,7 @@
   =/  base=(unit @ud)  (rush (~(gut by args) 'base' '') dim:ag)
   ;<  t0=@da  bind:m  bowl-now
   ;<  r=(each [old=@ud new=@ud] [code=@ud msg=@t])  bind:m
-    (remote-save-at u.shp p.pp (req-body req) base)
+    (remote-save-at key u.shp p.pp (req-body req) base)
   ;<  t1=@da  bind:m  bowl-now
   ::  a read that ran out its deadline found the host offline: one
   ::  timeout is the whole cost, with no probe of each layout after it
@@ -2320,7 +2320,7 @@
   ?:  &(?=(^ key) !(may-path:ky u.key [%ship u.shp] u.np %write))
     (remote-save-respond eyre-id r)
   ;<  r=(each [old=@ud new=@ud] [code=@ud msg=@t])  bind:m
-    (remote-save-at u.shp u.np (req-body req) base)
+    (remote-save-at key u.shp u.np (req-body req) base)
   (remote-save-respond eyre-id r)
 ::  +remote-save-respond: /remote-save's answer, naming the outcome the
 ::  write really had, so the editor never reads a host's silence as its
@@ -2357,13 +2357,14 @@
   :~  ['ok' b+=(%202 code.p.r)]  ['outcome' s+out]  ['error' s+msg.p.r]  ==
 ::  +remote-save-at: /remote-save's write of body at pax on shp. A
 ::  memory's entry goes through the host's writer (+know-remote-save),
-::  any other grub is made in place (+remote-write).
+::  any other grub is made in place (+remote-write). `key` is the agent
+::  key saving, ~ for the owner.
 ++  remote-save-at
-  |=  [shp=@p pax=path body=@t base=(unit @ud)]
+  |=  [key=(unit key-row:ky) shp=@p pax=path body=@t base=(unit @ud)]
   =/  m  (fiber:fiber:nexus ,(each [old=@ud new=@ud] [code=@ud msg=@t]))
   ^-  form:m
   =/  nk  (notice-kind:ls pax)
-  ?:  ?=([~ %know * %|] nk)  (know-remote-save shp pax body base)
+  ?:  ?=([~ %know * %|] nk)  (know-remote-save key shp pax body base)
   (remote-write shp pax body base ~s10)
 ::  +know-remote-save: our save of a memory shp shares with us. We may
 ::  not make grubs in its vault: its /know.sig takes the body and its
@@ -2373,9 +2374,11 @@
 ::  revision shows or ~s10 runs out. A new body that is ours, or ours
 ::  with the sensitive mark the host keeps (+raise-sens:lk), landed.
 ::  Any other is a conflict. No new revision is a 202: the host took
-::  the poke and its writer refused it, or has not run yet.
+::  the poke and its writer refused it, or has not run yet. A key not
+::  cleared for sensitive reads (+know-cleared) is refused a memory whose
+::  body is sensitive, before the no-op check could confirm a guess.
 ++  know-remote-save
-  |=  [shp=@p pax=path body=@t base=(unit @ud)]
+  |=  [key=(unit key-row:ky) shp=@p pax=path body=@t base=(unit @ud)]
   =/  m  (fiber:fiber:nexus ,(each [old=@ud new=@ud] [code=@ud msg=@t]))
   ^-  form:m
   =/  nk  (notice-kind:ls pax)
@@ -2388,6 +2391,8 @@
   =/  ud0=@ud  ud.cass.u.ms
   =/  cur  (mole |.(;;([body=@t updated=@da *] (sang-noun:tarball sang.u.ms))))
   ?~  cur  (pure:m |+[415 'not a memory entry'])
+  ?:  &((sens-text:lk body.u.cur) !(know-cleared key))
+    (pure:m |+[403 'that memory is not available to this agent key'])
   =/  ours  |=(t=@t |(=(t body) =(t (raise-sens:lk body))))
   ::  no-op save, before the base check, as in +remote-write: most often
   ::  our own save that answered late
@@ -3630,9 +3635,9 @@
     =/  file-road=road:tarball  [%& %& (scag n p.pp) (snag n p.pp)]
     ?:  =(u.shp our)
       ;<  sn=view:nexus  bind:m  (peek:fio file-road ~)
-      (browse-file-respond eyre-id ~ sn)
+      (browse-file-respond eyre-id key ~ sn)
     ;<  ms=(unit view:nexus)  bind:m  (peek-remote-wait file-road u.shp)
-    ?:  ?=([~ %file *] ms)  (browse-file-respond eyre-id `[u.shp p.pp] u.ms)
+    ?:  ?=([~ %file *] ms)  (browse-file-respond eyre-id key `[u.shp p.pp] u.ms)
     ::  no file there. A share keeps the host's path as it was that day,
     ::  and the host's lattice moves when its kernel moves the shell: ask
     ::  where it lives now and read the same file there (+peer-moved). A
@@ -3642,7 +3647,7 @@
     ::  finds no file either
     =/  none=form:m
       ?~  ms  (send-err eyre-id 504 'unreachable or denied')
-      (browse-file-respond eyre-id `[u.shp p.pp] u.ms)
+      (browse-file-respond eyre-id key `[u.shp p.pp] u.ms)
     ;<  np=(unit path)  bind:m  (peer-moved u.shp p.pp)
     ?~  np  none
     ?:  &(?=(^ key) !(may-path:ky u.key [%ship u.shp] u.np %read))
@@ -3652,7 +3657,7 @@
       (peek-remote-wait [%& %& (scag k u.np) (snag k u.np)] u.shp)
     ?.  ?=([~ %file *] ns)  none
     ;<  ~  bind:m  (heal-share u.shp p.pp u.np)
-    (browse-file-respond eyre-id `[u.shp u.np] u.ns)
+    (browse-file-respond eyre-id key `[u.shp u.np] u.ns)
   ::  remote-save: overwrite a file on ANOTHER ship. The editor's save button
   ::  pointed across ames. POST /remote-save?ship=~nec&path=/a/b/c, body = the
   ::  new text. The write is a %grubbery-load %make applied on THEIR side as a
@@ -19486,9 +19491,8 @@
     ?.  =([/lattice %know-entry] p.sang.u.fv)  ~
     (mole |.(-:;;([body=@t *] (sang-noun:tarball sang.u.fv))))
   ?^  bo
-    =/  sen=?  (sens-text:lk u.bo)
-    ?:  &(sen ?=(^ key) !sensitive.scope.u.key)  (send-err eyre-id 404 nope)
-    ;<  ~  bind:m  (taint-if key sen)
+    ;<  ok=?  bind:m  (know-key-body key u.bo)
+    ?.  ok  (send-err eyre-id 404 nope)
     %+  send-json  eyre-id
     %-  pairs:enjs:format
     %+  weld  hed
@@ -19502,9 +19506,7 @@
     ==
   ;<  gix=(unit (map @t title-row:ls))  bind:m  (peer-dir-index %know shp mem)
   ?~  gix  (send-err eyre-id 404 nope)
-  =/  gr=(map @t title-row:ls)
-    ?:  |(?=(~ key) sensitive.scope.u.key)  u.gix
-    (know-plain:ls u.gix)
+  =/  gr=(map @t title-row:ls)  (know-key-rows key u.gix)
   =/  ks=(list [rel=path when=@da])
     %+  sort  (titles-keys:ls gr)
     |=([a=[rel=path *] b=[rel=path *]] (aor (spat rel.a) (spat rel.b)))
@@ -19523,6 +19525,31 @@
   %+  weld  hed
   ^-  (list [@t json])
   ~[['kind' s+'folder'] ['path' s+(spat mem)] ['entries' a+(turn ks ent)]]
+::  +know-cleared: may `key` see a sensitive memory of a peer? The owner
+::  (no key) and a key cleared for sensitive reads may.
+++  know-cleared
+  |=  key=(unit key-row:ky)
+  ^-  ?
+  |(?=(~ key) sensitive.scope.u.key)
+::  +know-key-body: may `key` read a peer's memory whose body is `bo`? A
+::  sensitive body (+sens-text:lk) reads only to a cleared key, and
+::  taints it, as know-read does. +urb-know and /browse-file both ask.
+++  know-key-body
+  |=  [key=(unit key-row:ky) bo=@t]
+  =/  m  (fiber:fiber:nexus ,?)
+  ^-  form:m
+  =/  sen=?  (sens-text:lk bo)
+  ?:  &(sen !(know-cleared key))  (pure:m |)
+  ;<  ~  bind:m  (taint-if key sen)
+  (pure:m &)
+::  +know-key-rows: the rows of a peer's memory folder index `key` may
+::  see. An uncleared key sees only those +know-plain:ls keeps, so a
+::  sensitive memory's key, marked on the peer's index, stays hidden.
+++  know-key-rows
+  |=  [key=(unit key-row:ky) rows=(map @t title-row:ls)]
+  ^-  (map @t title-row:ls)
+  ?:  (know-cleared key)  rows
+  (know-plain:ls rows)
 ::  +urb-own-page: our own page by its urb:// address, published or not,
 ::  through the key's page scope and sensitive gate (page-source's rules)
 ++  urb-own-page
@@ -20484,10 +20511,13 @@
 ::  +browse-file-respond: send one foreign/own file's body as JSON. Cross-ship
 ::  content is a boom (raw noun), so clam to @t in a mule. A non-text file (or a
 ::  hostile non-cord body) is a clean 415, never a crash. `who` is the
-::  host and path of a file read from another ship, ~ for our own.
+::  host and path of a file read from another ship, ~ for our own. `key`
+::  is the agent key reading, ~ for the owner. A key meets +urb-know's
+::  rule: no sensitive memory unless cleared, and a memory folder's index
+::  without its marked rows.
 ::
 ++  browse-file-respond
-  |=  [eyre-id=@ta who=(unit [shp=@p pax=path]) sn=view:nexus]
+  |=  [eyre-id=@ta key=(unit key-row:ky) who=(unit [shp=@p pax=path]) sn=view:nexus]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ?.  ?=([%file *] sn)  (send-err eyre-id 404 'not a file')
@@ -20496,6 +20526,8 @@
   ?:  =([/lattice %know-entry] p.sang.sn)
     =/  bo=(unit @t)  (mole |.(-:;;([body=@t *] (sang-noun:tarball sang.sn))))
     ?~  bo  (send-err eyre-id 415 'not text')
+    ;<  ok=?  bind:m  (know-key-body key u.bo)
+    ?.  ok  (send-err eyre-id 404 'not found')
     ;<  ed=?  bind:m
       ?~  who  (pure:(fiber:fiber:nexus ,?) |)
       (know-editable u.who)
@@ -20517,9 +20549,15 @@
   =/  un=(unit [builder=@tas body=@t])
     ?.  =([/lattice %page] p.sang.sn)  ~
     (unwrap-content u.txt)
+  ::  a peer's memory folder index, re-encoded with only the rows the key
+  ::  may see. One past +peer-titles-max reads as no rows at all.
+  =/  bod=@t
+    ?.  &(?=(^ who) (know-index:ls pax.u.who) !(know-cleared key))
+      ?~(un u.txt body.u.un)
+    (titles-cord:ls (know-key-rows key (peer-titles:ls u.txt)))
   %+  send-json  eyre-id
   %-  pairs:enjs:format
-  :~  ['body' s+?~(un u.txt body.u.un)]
+  :~  ['body' s+bod]
       ['mark' s+name.p.sang.sn]
       ['builder' ?~(un ~ s+builder.u.un)]
       ['editable' b+&]
