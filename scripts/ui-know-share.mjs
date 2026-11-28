@@ -1,8 +1,11 @@
 #!/usr/bin/env node
 // Unit tests for sharing a memory or a memory folder from the web Knowledge
-// tab (the know branch of <lat-share>, ui-src/lattice/66-share.js). The
-// section between its two marker comments runs in a vm with a stub DOM, a
-// stub fetch and a stub confirm, so this needs no browser and no ship.
+// tab (the know branch of <lat-share>, ui-src/lattice/66-share.js).
+// 66-share.js from pagePath to the know share end marker runs in a vm with
+// shareWith, a stub DOM, a stub fetch and a stub confirm, so this needs no
+// browser and no ship. The page group code comes along because
+// renderGroupAccess's know branch is knowGroupRows. panel() at the end runs
+// the real setOpen, the memory editor and the roads that move the target.
 //
 // Usage:  node scripts/ui-know-share.mjs
 import vm from 'vm';
@@ -276,6 +279,8 @@ function panel() {
   b.t.applyKnow('x', { body: 'b' });
   check('...and opening a memory unlocks it', b.ctx.src.readOnly === false && b.ctx.knowFolder === null);
   await b.t.pickKnowFolder('a');
+  // stands in for the New memory road, openIn to showTab, which clears
+  // readOnly too (21-tabs.js). This harness has no tabs.
   b.t.setMode('know');
   check('...and so does a new memory', b.ctx.src.readOnly === false && b.ctx.knowFolder === null);
 }

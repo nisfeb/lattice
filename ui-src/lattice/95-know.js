@@ -218,8 +218,8 @@
     // setOpen keeps the folder as the know target and paints its panel
     setOpen(null, { shown: path, readOnly: true, url: '/apps/lattice/app?view=know', folder: path });
     src.value = '';
-    // nothing to type into, as a page folder (selectFolder). Opening a
-    // memory or a new one unlocks it again (exitRev, showTab).
+    // nothing to type into: a memory folder has no text. Opening a memory
+    // or a new one unlocks it again (exitRev, showTab).
     src.readOnly = true;
     render();
     prevBlank();
