@@ -21,7 +21,9 @@ and /remote-save as on urb_read. A share lowered to read, or a share for
 read after a ban or a group delete, leaves B unable to edit. B cannot
 save a memory empty. A group named like a ship lists as a group.
 Unsharing a folder inside a shared folder takes back a sensitive memory
-only the inner folder granted. urb_read with list=1 reads the folder at
+only the inner folder granted, and its index stops listing it. A folder
+that granted a memory to one group gives it to no other group, for read,
+edit or after a hand unshare. urb_read with list=1 reads the folder at
 a key that is a memory too.
 
 Seeds memories under memshare-<pid>/ and deletes them at the end.
@@ -874,6 +876,12 @@ def main():
     check('ship-like group: know-shares lists dev under groups',
           st == 200 and (j or {}).get('groups') == [{'name': 'dev', 'mode': 'read'}]
           and (j or {}).get('ships') == [], f'{st} {j}')
+    # /share-groups marks B's own group with its ship, and dev with none
+    by = {g.get('name'): g for g in js(lat('GET', 'share-groups')[1]) or []}
+    check('ship-like group: share-groups gives ship for B\'s group and null for dev',
+          (by.get(ship_b[1:]) or {}).get('ship') == ship_b
+          and 'ship' in (by.get('dev') or {}) and by['dev']['ship'] is None,
+          {n: g.get('ship', 'absent') for n, g in by.items()})
 
     # ── nested unshare ── A memory under two shared folders keeps only what
     # the folders that granted it give. nf is shared with B. nf/b/s, saved
@@ -897,6 +905,51 @@ def main():
           secs=60)
     until('nested unshare: B still reads nf/b/q', lambda: reads('nf/b/q', 'memshare nf b q'))
     until('nested unshare: B still reads nf/p', lambda: reads('nf/p', 'memshare nf p'))
+
+    # B still holds nf/b's index through nf. Once no grant of nf/b/s is
+    # left, that index stops listing it.
+    def nf_index():
+        st, j, txt = bread(f'{sb}/know/vault/{NS}/nf/b/dir-index')
+        body = (j or {}).get('body') or ''
+        if st != 200 or f'/{NS}/nf/b/q\t' not in body:
+            return f'{st} {txt[:200]}'
+        return True if f'/{NS}/nf/b/s\t' not in body else body[:300]
+    until('nested unshare: nf/b/dir-index stops listing nf/b/s', nf_index, secs=60)
+
+    # ── two groups ── A folder gives a memory only to the groups it granted
+    # it to. ng is shared with B for edit. ng/b/s, saved sensitive after,
+    # is then granted by ng's share with group H, its count confirmed: H
+    # gets it and B does not. ng/b is shared with B for read, its count
+    # confirmed. B may read ng/b/s and may not edit it, and loses it when
+    # ng/b is unshared. A hand share of it to B goes with its hand unshare.
+    H = f'mi{os.getpid()}'
+    st, txt = lat('POST', f'share-group-save?name={H}', json.dumps({'ships': ['~nec'], 'peek': [], 'make': [], 'v': 2}))
+    check('two groups: H made', st == 200, f'{st} {txt[:200]}')
+    save('ng/p', 'memshare ng p')
+    st, txt = share('ng', 1, WHO, mode='edit')
+    check('two groups: ng shared with B for edit', st == 200, f'{st} {txt[:200]}')
+    until('two groups: B reads ng/p', lambda: reads('ng/p', 'memshare ng p'))
+    save('ng/b/s', SEN + 'ng b s')
+    save('ng/b/q', 'memshare ng b q')
+    until('two groups: B reads ng/b/q', lambda: reads('ng/b/q', 'memshare ng b q'))
+    st, txt = share('ng', 1, f'group={H}', sens=1)
+    check('two groups: ng shared with H, its count confirmed', st == 200, f'{st} {txt[:200]}')
+    check_closed("two groups: H's share gives B nothing", entry('ng/b/s'))
+    st, txt = share('ng/b', 1, WHO, sens=1)
+    check('two groups: ng/b shared with B for read', st == 200, f'{st} {txt[:200]}')
+    until('two groups: B reads ng/b/s', lambda: reads('ng/b/s', 'ng b s'))
+    refused_save('ng/b/s', 'two groups')
+    st, txt = share('ng/b', 1, WHO, verb='unshare-file')
+    check('two groups: ng/b unshared', st == 200, f'{st} {txt[:200]}')
+    until('two groups: B cannot read ng/b/s', gone('ng/b/s'), secs=60)
+    until('two groups: B still reads ng/b/q', lambda: reads('ng/b/q', 'memshare ng b q'))
+    until('two groups: B still reads ng/p', lambda: reads('ng/p', 'memshare ng p'))
+    st, txt = share('ng/b/s', 0, WHO, sens=1)
+    check('two groups: ng/b/s shared with B by hand', st == 200, f'{st} {txt[:200]}')
+    until('two groups: B reads ng/b/s by hand', lambda: reads('ng/b/s', 'ng b s'))
+    st, txt = share('ng/b/s', 0, WHO, verb='unshare-file')
+    check('two groups: the hand share undone', st == 200, f'{st} {txt[:200]}')
+    until('two groups: B loses ng/b/s with its hand share', gone('ng/b/s'), secs=60)
 
     # ── list=1 ── dl is a memory and a folder. Its address reads the memory,
     # and with list=1 the folder, as a trailing / does and as for a /p address.
@@ -922,17 +975,20 @@ def main():
         lat('POST', f'key-revoke?id={q(kid)}')
     share('one2', 0, f'group={G}', verb='unshare-file')
     for k, d in (('a', 0), ('c', 1), ('f', 1), ('s', 0), ('one-moved', 0), ('e1', 0), ('e2', 0), ('r1', 0),
-                 ('f4', 1), ('ks', 0), ('lo', 0), ('bn', 0), ('nf', 1), ('dl', 0), ('dl', 1)):
+                 ('f4', 1), ('ks', 0), ('lo', 0), ('bn', 0), ('nf', 1), ('dl', 0), ('dl', 1), ('ng', 1)):
         share(k, d, WHO, verb='unshare-file')
     share('gv', 0, 'group=dev', verb='unshare-file')
+    share('ng', 1, f'group={H}', verb='unshare-file')
     lat('POST', f'share-group-del?name={G}')
     lat('POST', f'share-group-del?name={G2}')
     lat('POST', 'share-group-del?name=dev')
+    lat('POST', f'share-group-del?name={H}')
     for k in ('one', 'two', 'a', 'a/b', 'c', 'c/d', 'f/p', 'f/s1', 'f/s2', 's',
               'f/x/dir-index', 'f/x/entry', 'f/x/sensitive', 'one2',
               'one-moved', 'f/s3', 'f/s4', 'f/p2', 'f/p3', 'g/p', 'h',
               'e1', 'e2', 'r1', 'settle', 'f4/p', 'f4/s1', 'f4/s2', 'f4/s3', 'f4/p2',
-              'ks', 'lo', 'bn', 'gd', 'gv', 'nf/p', 'nf/b/s', 'nf/b/q', 'dl', 'dl/x'):
+              'ks', 'lo', 'bn', 'gd', 'gv', 'nf/p', 'nf/b/s', 'nf/b/q', 'dl', 'dl/x',
+              'ng/p', 'ng/b/s', 'ng/b/q'):
         lat('POST', f'know-delete?key={q(NS + "/" + k)}')
 
     print(f'{len(fails)} failure(s)' if fails else 'all ok')
