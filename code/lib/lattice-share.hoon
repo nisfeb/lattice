@@ -997,8 +997,14 @@
 ::  'read'), unless it is edit and nothing changes. Each folder index it
 ::  listed (`dirs`, pax and its subfolders) goes, less what another
 ::  folder sharing with `g` covers.
+::
+::  A memory (`sk` %know) takes only what the folders its grant-via names
+::  still give (+via-grants). A folder above that shares with `g` and is
+::  not named there never granted it: a sensitive memory saved after that
+::  folder was shared is in no folder's grant until one confirms it. A
+::  page takes what every folder above it gives (+grants-above).
 ++  ungrant
-  |=  $:  grants=(map path (map @t @t))  g=@t  pax=path
+  |=  $:  sk=share-kind  grants=(map path (map @t @t))  g=@t  pax=path
           pages=(list [rel=path vias=(list path) own=(map @t @t)])
           dirs=(list path)
       ==
@@ -1023,7 +1029,8 @@
   ?~  (find ~[pax] vias)  ~
   =/  md=@t
     %+  mode-max  (~(gut by own) g '')
-    (~(gut by (grants-above rest rel)) g '')
+    %+  ~(gut by ?:(?=(%know sk) (via-grants rest vias) (grants-above rest rel)))
+    g  ''
   ?:  =('edit' md)  ~
   `[rel md]
 ::

@@ -536,7 +536,7 @@
         [/f/sub/b ~[/f/sub /f] ~]
     ==
   %+  expect-eq  !>([~[[/f/a ''] [/f/sub/b '']] ~[/f /f/sub]])
-  !>((ungrant:ls g 'nec' /f pages ~[/f /f/sub]))
+  !>((ungrant:ls %page g 'nec' /f pages ~[/f /f/sub]))
 ::  what another folder still sharing with the group gives stays, at
 ::  that folder's mode
 ++  test-ungrant-covered
@@ -547,14 +547,14 @@
   ;:  weld
     ::  /f/sub shares with nec too: its page and index stay
     %+  expect-eq  !>([~[[/f/a '']] ~[/f]])
-    !>((ungrant:ls grants-fg 'nec' /f pages ~[/f /f/sub]))
+    !>((ungrant:ls %page grants-fg 'nec' /f pages ~[/f /f/sub]))
     ::  a folder above sharing with nec for read leaves /f/a read
     =/  up  (~(put by grants-fg) / (~(gas by *(map @t @t)) ~[['nec' 'read']]))
     %+  expect-eq  !>([~[[/f/a 'read']] `(list path)`~])
-    !>((ungrant:ls up 'nec' /f pages ~[/f /f/sub]))
+    !>((ungrant:ls %page up 'nec' /f pages ~[/f /f/sub]))
     ::  a group the folder never shared with takes nothing
     %+  expect-eq  !>([~[[/f/a ''] [/f/sub/b '']] ~[/f /f/sub]])
-    !>((ungrant:ls grants-fg 'zod' /f pages ~[/f /f/sub]))
+    !>((ungrant:ls %page grants-fg 'zod' /f pages ~[/f /f/sub]))
   ==
 ::  a page's own grant stays at its own mode: read under an edit folder
 ::  share is left read, edit under a read share is left alone, and
@@ -570,9 +570,34 @@
     ==
   ;:  weld
     %+  expect-eq  !>([~[[/f/a 'read'] [/f/c '']] ~[/f]])
-    !>((ungrant:ls ed 'nec' /f pages ~[/f]))
+    !>((ungrant:ls %page ed 'nec' /f pages ~[/f]))
     %+  expect-eq  !>([~[[/f/a 'read'] [/f/c '']] ~[/f]])
-    !>((ungrant:ls grants-fg 'nec' /f pages ~[/f]))
+    !>((ungrant:ls %page grants-fg 'nec' /f pages ~[/f]))
+  ==
+::  a memory keeps only what the folders its grant-via names still give.
+::  /a/b/s was saved sensitive after /a shared with nec, so only /a/b
+::  granted it, and it goes though /a still shares. /a/b/q, granted by
+::  /a too, stays read. A page keeps what every folder above gives.
+++  test-ungrant-know
+  =/  grants=(map path (map @t @t))
+    %-  my
+    :~  [/a (my ~[['nec' 'read']])]
+        [/a/b (my ~[['nec' 'read']])]
+    ==
+  =/  pages=(list [rel=path vias=(list path) own=(map @t @t)])
+    :~  [/a/b/s ~[/a/b] ~]
+        [/a/b/q ~[/a/b /a] ~]
+    ==
+  ;:  weld
+    %+  expect-eq  !>([~[[/a/b/s ''] [/a/b/q 'read']] `(list path)`~])
+    !>((ungrant:ls %know grants 'nec' /a/b pages ~[/a/b]))
+    %+  expect-eq  !>([~[[/a/b/s 'read'] [/a/b/q 'read']] `(list path)`~])
+    !>((ungrant:ls %page grants 'nec' /a/b pages ~[/a/b]))
+    ::  its own grant still counts
+    =/  own=(list [rel=path vias=(list path) own=(map @t @t)])
+      ~[[/a/b/s ~[/a/b] (my ~[['nec' 'read']])]]
+    %+  expect-eq  !>([~[[/a/b/s 'read']] `(list path)`~])
+    !>((ungrant:ls %know grants 'nec' /a/b own ~[/a/b]))
   ==
 ::  a page's own grant as a folder starts to share it
 ++  test-own-infer

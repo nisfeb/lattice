@@ -24110,7 +24110,7 @@
     =/  dd=path  (snip `path`d)
     ;<  gs=(map @t @t)  bind:n  (read-share-grants sk dd)
     $(d dd, acc (~(put by acc) dd gs))
-  =/  [pg=(list [rel=path md=@t]) dr=(list path)]  (ungrant:ls grants g pax pages dirs)
+  =/  [pg=(list [rel=path md=@t]) dr=(list path)]  (ungrant:ls sk grants g pax pages dirs)
   ;<  ~  bind:m  (folder-ungrant-do sk up pax g)
   =/  code  |=(r=path `road:tarball`[%& %& :(weld sb (kind-root:ls sk) r) (kind-leaf:ls sk)])
   =/  codes=(list road:tarball)
