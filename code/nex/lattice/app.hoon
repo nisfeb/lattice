@@ -2374,9 +2374,10 @@
 ::  revision shows or ~s10 runs out. A new body that is ours, or ours
 ::  with the sensitive mark the host keeps (+raise-sens:lk), landed.
 ::  Any other is a conflict. No new revision is a 202: the host took
-::  the poke and its writer refused it, or has not run yet. A key not
-::  cleared for sensitive reads (+know-cleared) is refused a memory whose
-::  body is sensitive, before the no-op check could confirm a guess.
+::  the poke and its writer refused it, or has not run yet. A memory
+::  whose body is sensitive meets +know-key-body first, before the no-op
+::  check could confirm a guess: a key not cleared for sensitive reads is
+::  refused, and a cleared one has read the body, so it is tainted.
 ++  know-remote-save
   |=  [key=(unit key-row:ky) shp=@p pax=path body=@t base=(unit @ud)]
   =/  m  (fiber:fiber:nexus ,(each [old=@ud new=@ud] [code=@ud msg=@t]))
@@ -2391,8 +2392,8 @@
   =/  ud0=@ud  ud.cass.u.ms
   =/  cur  (mole |.(;;([body=@t updated=@da *] (sang-noun:tarball sang.u.ms))))
   ?~  cur  (pure:m |+[415 'not a memory entry'])
-  ?:  &((sens-text:lk body.u.cur) !(know-cleared key))
-    (pure:m |+[403 'that memory is not available to this agent key'])
+  ;<  ok=?  bind:m  (know-key-body key body.u.cur)
+  ?.  ok  (pure:m |+[403 'that memory is not available to this agent key'])
   =/  ours  |=(t=@t |(=(t body) =(t (raise-sens:lk body))))
   ::  no-op save, before the base check, as in +remote-write: most often
   ::  our own save that answered late
