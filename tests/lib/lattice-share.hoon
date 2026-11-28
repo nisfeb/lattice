@@ -419,6 +419,24 @@
     (expect-eq !>(title-cap:ls) !>((met 3 title:(~(got by got) '/b'))))
     (expect-eq !>(~) !>((peer-titles:ls (cat 3 '/c\0914\09T\0a' big))))
   ==
+::  a %know index marks a sensitive memory's line with one more field. An
+::  uncleared key's reader keeps the unmarked row and drops the marked one
+::  and any row whose title is not its key. No mark leaves the bytes of
+::  +titles-cord.
+++  test-know-marked-rows
+  =/  rows=(map @t title-row:ls)
+    (~(gas by *(map @t title-row:ls)) ~[['/n/p' 5 '/n/p'] ['/n/s' 6 '/n/s']])
+  =/  c=@t  (marked-cord:ls rows (sy ~['/n/s']))
+  =/  got=(map @t title-row:ls)  (peer-titles:ls c)
+  =/  odd=(map @t title-row:ls)  (peer-titles:ls '/n/q\097\09other')
+  ;:  weld
+    (expect-eq !>('/n/p\095\09/n/p\0a/n/s\096\09/n/s\09sensitive') !>(c))
+    (expect-eq !>(`title-row:ls`[6 '/n/s sensitive']) !>((~(got by got) '/n/s')))
+    %+  expect-eq  !>((~(gas by *(map @t title-row:ls)) ~[['/n/p' 5 '/n/p']]))
+    !>((know-plain:ls got))
+    (expect-eq !>(~) !>((know-plain:ls odd)))
+    (expect-eq !>((titles-cord:ls rows)) !>((marked-cord:ls rows ~)))
+  ==
 ::  the reader's policy for a peer's page loads nothing from another
 ::  host, and the outside toggle opens https images alone
 ++  test-peer-csp

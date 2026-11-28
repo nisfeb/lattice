@@ -686,12 +686,32 @@
 ++  titles-cord
   |=  rows=(map @t title-row)
   ^-  @t
+  (marked-cord rows ~)
+::  +marked-cord: +titles-cord, with one more field on the line of each
+::  key in `sens`: a tab and +sens-mark. Only a %know folder's dir-index
+::  marks a row, a sensitive memory's. +titles-rows reads the field as
+::  part of the title, so a reader that knows no mark still parses it.
+++  sens-mark  'sensitive'
+++  marked-cord
+  |=  [rows=(map @t title-row) sens=(set @t)]
+  ^-  @t
   =/  l=(list [k=@t r=title-row])
     (sort ~(tap by rows) |=([a=[k=@t *] b=[k=@t *]] (aor k.a k.b)))
   %-  of-wain:format
   %+  turn  l
   |=  [k=@t r=title-row]
-  (crip :(weld (trip k) "\09" ((d-co:co 1) when.r) "\09" (trip (title-clean title.r))))
+  =/  m=tape  ?.((~(has in sens) k) ~ (weld "\09" (trip sens-mark)))
+  %-  crip
+  :(weld (trip k) "\09" ((d-co:co 1) when.r) "\09" (trip (title-clean title.r)) m)
+::  +know-plain: the rows of a peer's %know dir-index an uncleared key may
+::  see. A memory's title is its key, so a row whose title is anything
+::  else is dropped: a marked row (+marked-cord), or one this reader does
+::  not know.
+++  know-plain
+  |=  rows=(map @t title-row)
+  ^-  (map @t title-row)
+  %-  ~(gas by *(map @t title-row))
+  (skim ~(tap by rows) |=([k=@t r=title-row] =(k title.r)))
 ::  +titles-rows: +titles-cord read back; a line that will not read is
 ::  dropped
 ++  titles-rows

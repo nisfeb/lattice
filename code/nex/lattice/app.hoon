@@ -19466,10 +19466,9 @@
 ::  reads, and its index holds only what this ship may see. A sensitive
 ::  body (+sens-text:lk, as +sensitive:lk judges an entry) reads only to
 ::  the owner or a key cleared for it, and taints that key, as know-read
-::  does. An entry that will not decode shows no text at all.
-::  ponytail: index rows carry no sensitive mark, so the folder names a
-::  sensitive memory's key to an uncleared key, never its text. A mark on
-::  the dir-index row is the upgrade, not a peek per row.
+::  does. An entry that will not decode shows no text at all. The folder
+::  lists to an uncleared key only the rows +know-plain:ls keeps, so a
+::  sensitive memory's key, marked on the peer's index, stays hidden.
 ++  urb-know
   |=  $:  eyre-id=@ta  key=(unit key-row:ky)  hed=(list [@t json])
           shp=@p  to=path  mem=path  dir=?
@@ -19502,8 +19501,11 @@
     ==
   ;<  gix=(unit (map @t title-row:ls))  bind:m  (peer-dir-index %know shp mem)
   ?~  gix  (send-err eyre-id 404 nope)
+  =/  gr=(map @t title-row:ls)
+    ?:  |(?=(~ key) sensitive.scope.u.key)  u.gix
+    (know-plain:ls u.gix)
   =/  ks=(list [rel=path when=@da])
-    %+  sort  (titles-keys:ls u.gix)
+    %+  sort  (titles-keys:ls gr)
     |=([a=[rel=path *] b=[rel=path *]] (aor (spat rel.a) (spat rel.b)))
   =/  ent
     |=  [rel=path when=@da]
@@ -23166,6 +23168,12 @@
   ::  shared with
   ;<  sens=(set path)  bind:m  (sens-under sk pax ball.dv)
   =/  vm=(map path (list path))  (sens-vias ball.dv sens)
+  ::  a sensitive memory an index does list is marked, so a peer can keep
+  ::  its key from an uncleared agent key (+marked-cord:ls). A page index
+  ::  marks nothing, so its bytes are +titles-cord:ls.
+  =/  mk=(set @t)
+    ?:  ?=(%page sk)  ~
+    (~(run in sens) |=(r=path (spat (weld pax r))))
   =/  pages=(list [pax=path when=@da code=@t])  (recent-walk-of sk ball.dv wave.dv ~)
   =/  dirs=(list path)
     :-  `path`~
@@ -23193,7 +23201,7 @@
     `[(spat (weld pax r)) (unix-s:ls when) (title-clean:ls ttl)]
   ;<  ~  bind:m  (tree-yield done 8)
   ;<  ~  bind:m
-    (put-file (rf up (weld (kind-root:ls sk) (weld pax d)) %'dir-index') [/ %noun] (titles-cord:ls rows))
+    (put-file (rf up (weld (kind-root:ls sk) (weld pax d)) %'dir-index') [/ %noun] (marked-cord:ls rows mk))
   $(dirs t.dirs, done +(done))
 ::  +dir-index-do: write dir-index for each folder (no code grub) among the
 ::  absolute paths `ps` of a grant, under `pre` (our /page). Writer-only.

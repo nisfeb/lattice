@@ -576,8 +576,8 @@ def main():
 
     # ── sensitive gate ── An agent key on B reads A's shared memories by its
     # web scope. A sensitive one reads only to a cleared key, which it taints.
-    # The folder still names sensitive keys to an uncleared key: its index
-    # rows carry no sensitive mark. Only the body is refused.
+    # A's index marks a sensitive memory's row, so the folder lists it to a
+    # cleared key only.
     def bkey(name, sens):
         st, txt = b('POST', '/apps/lattice/key-mint', json.dumps({
             'name': name, 'by': f'two-ship-{name}-{os.getpid()}',
@@ -606,11 +606,16 @@ def main():
         check('sensitive gate: an uncleared key cannot read a sensitive memory',
               st == 404 and 'f4 s1' not in txt, f'{st} {txt[:300]}')
         check('sensitive gate: the uncleared key is not tainted', not tainted(ukid), 'tainted')
+        plain = {f'urb://{ship_a}/k/{NS}/f4/{k}' for k in ('p', 'p2')}
+        sens = {f'urb://{ship_a}/k/{NS}/f4/{k}' for k in ('s1', 's2')}
         st, j, txt = kread(f'urb://{ship_a}/k/{NS}/f4/', utok)
         urls = {e.get('url') for e in j.get('entries') or []}
-        want = {f'urb://{ship_a}/k/{NS}/f4/{k}' for k in ('s1', 's2')}
-        check('sensitive gate: the folder still names f4/s1 and f4/s2 to it',
-              st == 200 and want <= urls, f'{st} {txt[:300]}')
+        check('sensitive gate: the folder lists only plain memories to an uncleared key',
+              st == 200 and urls == plain, f'{st} {txt[:300]}')
+        st, j, txt = kread(f'urb://{ship_a}/k/{NS}/f4/', ctok)
+        urls = {e.get('url') for e in j.get('entries') or []}
+        check('sensitive gate: the folder lists every memory to a cleared key',
+              st == 200 and urls == plain | sens, f'{st} {txt[:300]}')
         st, j, txt = kread(f'urb://{ship_a}/k/{NS}/f4/s1', ctok)
         check('sensitive gate: a cleared key reads a sensitive memory',
               st == 200 and 'f4 s1' in (j.get('body') or ''), f'{st} {txt[:300]}')
