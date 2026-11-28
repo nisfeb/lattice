@@ -39,4 +39,9 @@
       [%took host=@p pax=path]           ::  own: the host granted edit
       [%answer who=@p pax=path ok=?]     ::  own: we decided an ask
   ==
+::  +$  know-edit: what /know.sig takes, a receiver's save of a shared
+::  memory. base is the entry's updated as the receiver read it. Who
+::  sent it comes from the poke transport, never from this payload.
+::
++$  know-edit  [%0 pax=path body=@t base=@da]
 --

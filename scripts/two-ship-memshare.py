@@ -390,16 +390,113 @@ def main():
     got = {r.get('key') for r in (js(txt) or {}).get('items') or [] if (r.get('key') or '').startswith(f'/{NS}/')}
     check('vault walks unchanged: know-all', got == want, f'{st} extra {got - want} missing {want - got}')
 
+    # ── part 3: a receiver's edit goes through the owner's writer ──
+    # B saves through its /remote-save with the rev its browse-file gave.
+    # A save that should not land answers after B's wait for a new rev, and
+    # settle() then puts an owner save behind it in A's writer, so a late
+    # landing would show before A's body is checked.
+    WORD = 'zorbq' + ''.join(chr(97 + int(c)) for c in str(os.getpid()))
+
+    def aread(k):
+        st, txt = lat('GET', f'know-read?key={q(NS + "/" + k)}')
+        return (js(txt) or {}).get('body') if st == 200 else f'{st} {txt[:200]}'
+
+    def brev(k):
+        st, j, txt = bread(entry(k))
+        return (j or {}).get('rev') if st == 200 else None
+
+    def rsave(k, body, rev):
+        st, txt = b('POST', f'/apps/lattice/remote-save?ship={q(ship_a)}&path={q(entry(k))}&base={rev}', body)
+        return st, js(txt) or {}, txt
+
+    def landed(st, j):
+        return st == 200 and j.get('outcome') == 'landed'
+
+    def settle(tag):
+        body = f'memshare settle {tag}'
+        save('settle', body)
+        until(f'part 3: settled after {tag}', lambda: True if aread('settle') == body else aread('settle'))
+
+    def rec(k):
+        st, txt = a('GET', f'/grubbery/api/peek{sb}/know/vault/{NS}/{k}/')
+        return st == 200 and 'sensitive' in ((js(txt) or {}).get('files') or [])
+
+    save('e1', 'memshare e1 body')
+    save('r1', 'memshare r1 body')
+    save('e2', SEN + 'e2')
+    st, txt = share('e1', 0, WHO, mode='edit')
+    check('part 3: e1 shared with B for edit', st == 200, f'{st} {txt[:200]}')
+    st, txt = share('r1', 0, WHO)
+    check('part 3: r1 shared with B for read', st == 200, f'{st} {txt[:200]}')
+    st, txt = share('e2', 0, WHO, mode='edit', sens=1)
+    check('part 3: e2 shared with B for edit', st == 200, f'{st} {txt[:200]}')
+    until('part 3: B reads e1', lambda: reads('e1', 'memshare e1 body'))
+    until('part 3: B reads r1', lambda: reads('r1', 'memshare r1 body'))
+    until('part 3: B reads e2', lambda: reads('e2', 'e2'))
+
+    # ── edit lands ──
+    new1 = f'memshare e1 edited by B {WORD}'
+    st, j, txt = rsave('e1', new1, brev('e1'))
+    check('edit lands', landed(st, j), f'{st} {txt[:200]}')
+    check("edit lands: A's know-read has the new body", aread('e1') == new1, aread('e1'))
+
+    def found():
+        st, txt = lat('GET', f'know-search?q={WORD}')
+        keys = [r.get('key') for r in (js(txt) or {}).get('results') or []]
+        return True if f'/{NS}/e1' in keys else f'{st} {txt[:200]}'
+    until("edit lands: A's search finds the new word", found)
+
+    # ── stale is 409 ──
+    old = brev('e1')
+    mine = 'memshare e1 changed by A'
+    save('e1', mine)
+    until('stale is 409: A changed e1', lambda: True if aread('e1') == mine else aread('e1'))
+    st, j, txt = rsave('e1', 'memshare e1 stale from B', old)
+    check('stale is 409', st == 409, f'{st} {txt[:200]}')
+    check("stale is 409: A's body is A's", aread('e1') == mine, aread('e1'))
+
+    # ── read cannot edit ──
+    st, j, txt = rsave('r1', 'memshare r1 from B', brev('r1'))
+    check('read cannot edit', not landed(st, j), f'{st} {txt[:200]}')
+    settle('read cannot edit')
+    check("read cannot edit: A's body is unchanged", aread('r1') == 'memshare r1 body', aread('r1'))
+
+    # ── edit keeps sensitive ──
+    plain = 'memshare e2 plain from B'
+    st, j, txt = rsave('e2', plain, brev('e2'))
+    check('edit keeps sensitive: landed', landed(st, j), f'{st} {txt[:200]}')
+    body2 = aread('e2')
+    check("edit keeps sensitive: A's e2 is still sensitive",
+          plain in body2 and body2.startswith('---') and 'sensitive: yes' in body2, body2)
+    check("edit keeps sensitive: A's e2 has its record", rec('e2'), 'no sensitive record on e2')
+
+    # ── oversize refused ──
+    st, j, txt = rsave('e1', 'x' * 1048577, brev('e1'))
+    check('oversize refused', not landed(st, j), f'{st} {txt[:200]}')
+    settle('oversize refused')
+    check("oversize refused: A's body is unchanged", aread('e1') == mine, str(aread('e1'))[:200])
+
+    # ── banned cannot edit ── (last: a ban takes away every grant B had)
+    rev = brev('e1')
+    st, txt = lat('POST', f'ban?ship={q(ship_b)}')
+    check('banned cannot edit: ban answers 200', st == 200, f'{st} {txt[:200]}')
+    st, j, txt = rsave('e1', 'memshare e1 from banned B', rev)
+    lat('POST', f'unban?ship={q(ship_b)}')
+    check('banned cannot edit', not landed(st, j), f'{st} {txt[:200]}')
+    settle('banned cannot edit')
+    check("banned cannot edit: A's body is unchanged", aread('e1') == mine, aread('e1'))
+
     # ── clean up ──
     if kid:
         lat('POST', f'key-revoke?id={q(kid)}')
     share('one2', 0, f'group={G}', verb='unshare-file')
-    for k, d in (('a', 0), ('c', 1), ('f', 1), ('s', 0), ('one-moved', 0)):
+    for k, d in (('a', 0), ('c', 1), ('f', 1), ('s', 0), ('one-moved', 0), ('e1', 0), ('e2', 0), ('r1', 0)):
         share(k, d, WHO, verb='unshare-file')
     lat('POST', f'share-group-del?name={G}')
     for k in ('one', 'two', 'a', 'a/b', 'c', 'c/d', 'f/p', 'f/s1', 'f/s2', 's',
               'f/x/dir-index', 'f/x/entry', 'f/x/sensitive', 'one2',
-              'one-moved', 'f/s3', 'f/s4', 'f/p2', 'f/p3', 'g/p', 'h'):
+              'one-moved', 'f/s3', 'f/s4', 'f/p2', 'f/p3', 'g/p', 'h',
+              'e1', 'e2', 'r1', 'settle'):
         lat('POST', f'know-delete?key={q(NS + "/" + k)}')
 
     print(f'{len(fails)} failure(s)' if fails else 'all ok')

@@ -12,11 +12,14 @@
   =/  tc2=term-cache:lk  tc
   =/  act=know-action:kt  [%save '/a' 'hello']
   =/  act2=know-action:lk  act
+  =/  ps=know-action:kt  [%peer-save /a 'hello' ~2026.1.1 ~nec]
+  =/  ps2=know-action:lk  ps
   ;:  weld
     (expect-eq !>(e) !>(e2))
     (expect-eq !>(ix) !>(ix2))
     (expect-eq !>(tc) !>(tc2))
     (expect-eq !>(act) !>(act2))
+    (expect-eq !>(ps) !>(ps2))
   ==
 ++  test-comment-types-reexport
   =/  c=comment:ct  [~zod ~2026.1.1 'hi']
@@ -39,12 +42,15 @@
   =/  fa2=fold-action:ls  fa
   =/  ak=ask:st  [%ask /apps/lattice/page/a/code 'please']
   =/  ak2=ask:ls  ak
+  =/  ke=know-edit:st  [%0 /apps/lattice/know/vault/a/entry 'hi' ~2026.1.1]
+  =/  ke2=know-edit:ls  ke
   ;:  weld
     (expect-eq !>(~[e]) !>(sh))
     (expect-eq !>(bn) !>(bn2))
     (expect-eq !>(ac) !>(ac2))
     (expect-eq !>(fa) !>(fa2))
     (expect-eq !>(ak) !>(ak2))
+    (expect-eq !>(ke) !>(ke2))
     (expect-eq !>(&) !>((is-banned:ls bn2 ~nec)))
   ==
 ++  test-skills-types-reexport

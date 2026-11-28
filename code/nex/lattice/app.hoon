@@ -531,6 +531,11 @@
         ::  are owner-only: a remote src is never our, so +apply-forum refuses
         ::  them. Refusals ride this same road back to the poster as a note.
             [%fall %& [/ %'forum.sig'] [[/ %sig] ~]]
+        ::  /know.sig: the inbox for a receiver's save of a memory shared
+        ::  with it for edit (+apply-know-edit). /public carries a poke road
+        ::  for it (+send-public-how), and the sender comes from the
+        ::  transport. It only pokes the writer, which checks the grant.
+            [%fall %& [/ %'know.sig'] [[/ %sig] ~]]
         ::  /forum-sweep.sig: the forum prune timer. Behn-woken on a six-hour
         ::  grid; deletes through the one writer (+forum-sweep).
             [%fall %& [/ %'forum-sweep.sig'] [[/ %sig] ~]]
@@ -781,6 +786,14 @@
         ;<  [=from:fiber:nexus =sage:tarball]  bind:m  take-poke-from:io
         ;<  now=@da  bind:m  bowl-now
         ;<  ~  bind:m  (apply-forum-notice from sage now)
+        $
+      ::  /know.sig: a receiver's save of a shared memory, handed to the
+      ::  writer (+apply-know-edit). Same take-poke loop as /comments.sig.
+          [~ %'know.sig']
+        ;<  ~  bind:m  (rise-later prod "lattice /know.sig" "")
+        |-
+        ;<  [=from:fiber:nexus =sage:tarball]  bind:m  take-poke-from:io
+        ;<  ~  bind:m  (apply-know-edit from sage)
         $
       ::  /forum-sweep.sig: the forum prune timer (see +forum-sweep-loop).
           [~ %'forum-sweep.sig']
@@ -2287,7 +2300,7 @@
   =/  base=(unit @ud)  (rush (~(gut by args) 'base' '') dim:ag)
   ;<  t0=@da  bind:m  bowl-now
   ;<  r=(each [old=@ud new=@ud] [code=@ud msg=@t])  bind:m
-    (remote-write u.shp p.pp (req-body req) base ~s10)
+    (remote-save-at u.shp p.pp (req-body req) base)
   ;<  t1=@da  bind:m  bowl-now
   ::  a read that ran out its deadline found the host offline: one
   ::  timeout is the whole cost, with no probe of each layout after it
@@ -2307,7 +2320,7 @@
   ?:  &(?=(^ key) !(may-path:ky u.key [%ship u.shp] u.np %write))
     (remote-save-respond eyre-id r)
   ;<  r=(each [old=@ud new=@ud] [code=@ud msg=@t])  bind:m
-    (remote-write u.shp u.np (req-body req) base ~s10)
+    (remote-save-at u.shp u.np (req-body req) base)
   (remote-save-respond eyre-id r)
 ::  +remote-save-respond: /remote-save's answer, naming the outcome the
 ::  write really had, so the editor never reads a host's silence as its
@@ -2342,6 +2355,66 @@
   %-  en:json:html
   %-  pairs:enjs:format
   :~  ['ok' b+=(%202 code.p.r)]  ['outcome' s+out]  ['error' s+msg.p.r]  ==
+::  +remote-save-at: /remote-save's write of body at pax on shp. A
+::  memory's entry goes through the host's writer (+know-remote-save),
+::  any other grub is made in place (+remote-write).
+++  remote-save-at
+  |=  [shp=@p pax=path body=@t base=(unit @ud)]
+  =/  m  (fiber:fiber:nexus ,(each [old=@ud new=@ud] [code=@ud msg=@t]))
+  ^-  form:m
+  =/  nk  (notice-kind:ls pax)
+  ?:  ?=([~ %know * %|] nk)  (know-remote-save shp pax body base)
+  (remote-write shp pax body base ~s10)
+::  +know-remote-save: our save of a memory shp shares with us. We may
+::  not make grubs in its vault: its /know.sig takes the body and its
+::  writer saves it, after checking our grant, the cap and the base
+::  (%peer-save in +apply). So this peeks the entry, sends the body with
+::  the entry's updated as the base, and peeks again until a new
+::  revision shows or ~s10 runs out. A new body that is ours, or ours
+::  with the sensitive mark the host keeps (+raise-sens:lk), landed.
+::  Any other is a conflict. No new revision is a 202: the host took
+::  the poke and its writer refused it, or has not run yet.
+++  know-remote-save
+  |=  [shp=@p pax=path body=@t base=(unit @ud)]
+  =/  m  (fiber:fiber:nexus ,(each [old=@ud new=@ud] [code=@ud msg=@t]))
+  ^-  form:m
+  =/  nk  (notice-kind:ls pax)
+  ?.  ?=([~ %know * %|] nk)  (pure:m |+[400 'not a memory'])
+  =/  wait=@dr  ~s10
+  =/  er=road:tarball  [%& %& (snip pax) (rear pax)]
+  ;<  ms=(unit view:nexus)  bind:m  (peek-remote-quiet er shp wait)
+  ?~  ms  (pure:m |+[504 (crip "{(scow %p shp)} did not answer, or denies the read: not saved")])
+  ?.  ?=([%file *] u.ms)  (pure:m |+[404 'no such file on that ship'])
+  =/  ud0=@ud  ud.cass.u.ms
+  =/  cur  (mole |.(;;([body=@t updated=@da *] (sang-noun:tarball sang.u.ms))))
+  ?~  cur  (pure:m |+[415 'not a memory entry'])
+  =/  ours  |=(t=@t |(=(t body) =(t (raise-sens:lk body))))
+  ::  no-op save, before the base check, as in +remote-write: most often
+  ::  our own save that answered late
+  ?:  (ours body.u.cur)  (pure:m &+[ud0 ud0])
+  ?:  &(?=(^ base) !=(u.base ud0))  (pure:m |+[409 'conflict'])
+  ::  the host's base is what comes before its vault in pax
+  =/  hb=path
+    (scag (sub (lent pax) :(add (lent (kind-root:ls %know)) (lent rel.u.nk) 1)) pax)
+  =/  req=load:remo:nexus
+    :-  [/know-edit %& hb %'know.sig']
+    [%poke [/lattice %know-edit] `know-edit:ls`[%0 pax body updated.u.cur]]
+  ;<  ack=(unit (unit tang))  bind:m  (remote-load-ack shp req wait)
+  ?~  ack  (pure:m |+[504 (unacked-msg shp)])
+  ?^  u.ack  (pure:m |+[502 'remote rejected the write'])
+  ;<  now=@da  bind:m  bowl-now
+  =/  until=@da  (add now wait)
+  |-  ^-  form:m
+  ;<  t=@da  bind:m  bowl-now
+  ?:  (gte t until)
+    (pure:m |+[202 'the host took the save, and no new revision showed in time'])
+  ;<  vs=(unit view:nexus)  bind:m  (peek-remote-quiet er shp (sub until t))
+  ?.  &(?=([~ %file *] vs) (gth ud.cass.u.vs ud0))
+    ;<  ~  bind:m  (sleep-draining (div ~s1 2))
+    $
+  =/  nb  (mole |.(;;([body=@t *] (sang-noun:tarball sang.u.vs))))
+  ?.  &(?=(^ nb) (ours body.u.nb))  (pure:m |+[409 'conflict'])
+  (pure:m &+[ud0 ud.cass.u.vs])
 ::  +remote-write: the write behind /remote-save and a save through a link
 ::  (+link-write): put `body` in the grub at pax on shp, an EXISTING one,
 ::  and answer its [old new] revs. `base`, when set, is the rev the writer
@@ -7363,6 +7436,9 @@
     ::  different axes, so one case cannot name key.act for both
       ?(%del %restore)  ~[key.act]
       ?(%save %key-save %tag %untag %import %import-trashed)  ~[key.act]
+    ::  its key is a path already, and +apply refused any that does not
+    ::  come back from +know-key as itself
+      %peer-save  ~[(spat key.act)]
     ==
   |=(t=@t (bind (know-key t) |=(p=path [p imp])))
 ::  +decode-entry: a stored entry grub as a know-entry, ~ when it will not
@@ -16146,6 +16222,30 @@
   ;<  bans=banned:ls  bind:m  read-banned
   ?:  (is-banned:ls bans u.src)  (pure:m ~)
   (apply-comment root u.src now u.na)
+::  +apply-know-edit: a receiver's save of a memory we share, poked by
+::  another ship over /know.sig. Who sent it comes from the transport.
+::  The path must name a memory's entry under our base. The writer
+::  checks the grant, the base and the cap (%peer-save in +apply), so
+::  nothing reaches the vault but through it. Refusals are silent, as
+::  in +apply-comment-notice.
+::
+++  apply-know-edit
+  |=  [=from:fiber:nexus =sage:tarball]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  =/  src=(unit @p)  (get-poke-src:io from)
+  ?~  src  (pure:m ~)
+  ?.  =([/lattice %know-edit] p.sage)  (pure:m ~)
+  =/  ke=(unit know-edit:ls)  (mole |.(;;(know-edit:ls q.q.sage)))
+  ?~  ke  (pure:m ~)
+  ;<  bans=banned:ls  bind:m  read-banned
+  ?:  (is-banned:ls bans u.src)  (pure:m ~)
+  ;<  sb=path  bind:m  self-base
+  =/  kr  (kind-rel:ls sb pax.u.ke)
+  ?.  ?=([~ %know *] kr)  (pure:m ~)
+  =/  key=(unit path)  (code-page:ls %know rel.u.kr)
+  ?~  key  (pure:m ~)
+  (poke-know [%peer-save u.key body.u.ke base.u.ke u.src])
 ++  strip-ship-from-groups
   |=  who=@p
   =/  m  (fiber:fiber:nexus ,(unit @ud))
@@ -22412,7 +22512,7 @@
   =/  ent=json
     %-  pairs:enjs:format
     :~  ['make' a+~]
-        ['poke' (arr ~['/shares.sig' '/comments.sig' '/forum.sig' '/access.sig'])]
+        ['poke' (arr ~['/shares.sig' '/comments.sig' '/forum.sig' '/access.sig' '/know.sig'])]
         ['peek' (arr ['/pub/' (weld peeks bpeeks)])]
     ==
   ::  into public-how.json, which /groups.sig, the one writer of
@@ -24555,6 +24655,27 @@
     =/  r  (key-save-check:lk old sensitive.scope.u.kr (tainted:ky u.kr now) body.act)
     ?:  ?=(%| -.r)  (refuse "a key save at {(spud u.ko)}: {p.r}")
     (apply root now [%save key.act p.r])
+  ::  a receiver's save, from /know.sig (+apply-know-edit). who came from
+  ::  the transport. Checked here against the entry it replaces: the
+  ::  cap, the receiver's edit grant and the base it read. A sensitive
+  ::  memory stays sensitive, whatever front matter the body has. Then
+  ::  it is a %save. Each refusal is skip and log, like a bad key.
+      %peer-save
+    =/  kt=@t  (spat key.act)
+    ?.  =(`key.act (know-key kt))
+      (refuse "a peer save: the key does not parse: {(trip kt)}")
+    ?:  (gth (met 3 body.act) body-cap)
+      (refuse "a peer save: the body is over the cap: {(trip kt)}")
+    ;<  old=(unit (unit know-entry:lk))  bind:m
+      (read-entry-sens (entry-road up vbase key.act))
+    ?~  old  (refuse "a peer save: there is no such note: {(trip kt)}")
+    ?~  u.old  (refuse "a peer save: the note will not decode: {(trip kt)}")
+    ;<  ok=?  bind:m  (know-may-edit who.act key.act)
+    ?.  ok  (refuse "a peer save: {<who.act>} may not edit {(trip kt)}")
+    ?.  =(base.act updated.u.u.old)
+      (refuse "a peer save: the base is stale at {(trip kt)}")
+    ;<  sen=?  bind:m  (item-sensitive %know key.act)
+    (apply root now [%save kt ?:(sen (raise-sens:lk body.act) body.act)])
   ::
       %save
     ::  guard the key parse: a bad imported key (space, uppercase, no leading /)
