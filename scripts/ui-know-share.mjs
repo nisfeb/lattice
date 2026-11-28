@@ -126,8 +126,10 @@ const SHARES = { ships: [{ ship: '~bus', mode: 'read' }], groups: [{ name: 'crew
 // folderCtx, no page ?into= address.
 const pick = cut(L + '95-know.js', /async function pickKnowFolder\([\s\S]*?\n {2}\}/, 'pickKnowFolder');
 async function folderShare(startMode) {
-  const spy = { selectFolder: 0, permSave: 0, urls: [], shown: [] };
+  const spy = { selectFolder: 0, permSave: 0, urls: [], shown: [], tags: null };
+  const kupd = { textContent: 'updated yesterday' };
   const ctx = {
+    renderKnowTags(t) { spy.tags = t; }, $: (id) => (id === 'kupd' ? kupd : null), kupd,
     mode: startMode, current: 'x', curFolder: null, knowFolder: null, folderCtx: '',
     dirty: true, autoTimer: 0, src: { value: 'body' }, api: '/apps/lattice',
     docTab: async () => true, guardDirty: async () => true,
@@ -154,6 +156,8 @@ for (const start of ['pages', 'know']) {
     spy.urls.every((u) => !u.includes('into=')), JSON.stringify(spy.urls));
   // $('mv'), the tab path and the tab menu route on curFolder first, and it is null
   check('from ' + start + ': move has no page folder to route to', ctx.curFolder === null);
+  check('from ' + start + ': the last memory\'s tags and date are cleared',
+    JSON.stringify(spy.tags) === '[]' && ctx.kupd.textContent === '', JSON.stringify(spy.tags) + ' ' + ctx.kupd.textContent);
 }
 // the memory tab keeps its identity while a folder is the share target
 const live = vm.runInNewContext('(' + cut(L + '21-tabs.js',

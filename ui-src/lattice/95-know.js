@@ -222,6 +222,9 @@
     prevBlank();
     markCurrent();
     showShare();
+    // the last memory's tags and date are not the folder's
+    renderKnowTags([]);
+    $('kupd').textContent = '';
     st('memory folder \u00b7 ' + path);
   }
   // paint a memory that is already in hand: openKnow's answer, or a tab's

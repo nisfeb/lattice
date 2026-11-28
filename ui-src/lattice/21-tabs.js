@@ -211,7 +211,9 @@
       icon: 'file',
       label: (t) => {
         const pg = /\/page\/(.+)\/code$/.exec(t.key);
-        const n = pg ? pg[1] : t.key.split('/').pop();
+        // another ship's memory reads by its key, as 40-grub.js names it
+        const kn = t.ship && knowOf(t.key);
+        const n = pg ? pg[1] : kn ? kn.key : t.key.split('/').pop();
         return t.ship ? t.ship + ': ' + n : n;
       },
       open: async (t) => {

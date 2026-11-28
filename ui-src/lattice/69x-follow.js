@@ -107,11 +107,12 @@
     };
     return ix;
   }
-  // one page of a folder `rel` on `host`, by its title, bold while new
-  function foldPage(host, rel, p, depth, key, open) {
+  // one page of a folder `rel` on `host`, by its title, bold while new. A
+  // memory row of a shared memory folder (`know`) links its /k address.
+  function foldPage(host, rel, p, depth, key, open, know) {
     const a = document.createElement('a');
     a.className = 'pg swm folpg' + (p.new ? ' new' : '');
-    a.href = api + '?url=' + encodeURIComponent(foldUrl(host, p.key));
+    a.href = api + '?url=' + encodeURIComponent(know ? knowUrb({ host, rel: p.key }) : foldUrl(host, p.key));
     a.title = host + p.key + (p.new ? ' (new)' : '');
     const nm = document.createElement('span');
     nm.className = 'swn';

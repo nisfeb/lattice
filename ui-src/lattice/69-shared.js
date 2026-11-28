@@ -203,7 +203,7 @@
     const lim = swmShown.get(okey) || SWM_ROWS;
     for (const p of pages.slice(0, lim))
       foldPage(host, rel, p, 3, okey, () => (know ? openIn('grub', knowGrub(it.path, p.key), { ship: host })
-        : f && f.ok ? openFoldPage(f, p) : browseIn(swmRead(host, p.key))));
+        : f && f.ok ? openFoldPage(f, p) : browseIn(swmRead(host, p.key))), know);
     if (pages.length > lim) moreRow(okey, pages.length - lim, 3);
   }
   // appended by renderTree, after the pages

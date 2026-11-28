@@ -1848,7 +1848,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       icon: 'file',
       label: (t) => {
         const pg = /\/page\/(.+)\/code$/.exec(t.key);
-        const n = pg ? pg[1] : t.key.split('/').pop();
+        const kn = t.ship && knowOf(t.key);
+        const n = pg ? pg[1] : kn ? kn.key : t.key.split('/').pop();
         return t.ship ? t.ship + ': ' + n : n;
       },
       open: async (t) => {
@@ -9583,7 +9584,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const lim = swmShown.get(okey) || SWM_ROWS;
     for (const p of pages.slice(0, lim))
       foldPage(host, rel, p, 3, okey, () => (know ? openIn('grub', knowGrub(it.path, p.key), { ship: host })
-        : f && f.ok ? openFoldPage(f, p) : browseIn(swmRead(host, p.key))));
+        : f && f.ok ? openFoldPage(f, p) : browseIn(swmRead(host, p.key))), know);
     if (pages.length > lim) moreRow(okey, pages.length - lim, 3);
   }
   function renderShared(coll) {
@@ -9814,10 +9815,10 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     };
     return ix;
   }
-  function foldPage(host, rel, p, depth, key, open) {
+  function foldPage(host, rel, p, depth, key, open, know) {
     const a = document.createElement('a');
     a.className = 'pg swm folpg' + (p.new ? ' new' : '');
-    a.href = api + '?url=' + encodeURIComponent(foldUrl(host, p.key));
+    a.href = api + '?url=' + encodeURIComponent(know ? knowUrb({ host, rel: p.key }) : foldUrl(host, p.key));
     a.title = host + p.key + (p.new ? ' (new)' : '');
     const nm = document.createElement('span');
     nm.className = 'swn';
@@ -12481,6 +12482,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     prevBlank();
     markCurrent();
     showShare();
+    renderKnowTags([]);
+    $('kupd').textContent = '';
     st('memory folder \u00b7 ' + path);
   }
   function applyKnow(key, d) {
