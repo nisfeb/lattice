@@ -23002,6 +23002,25 @@
   =.  md  (mode-max:ls md (~(gut by gs) g ''))
   ?~  dir  (pure:m md)
   $(dir (snip `path`dir))
+::  +read-via-grants: what the item at rel takes from the folders its
+::  `grant-via` names, group to widest mode (+via-grants:ls). A memory's
+::  folder half of its mode: a folder above it that did not grant it
+::  gives nothing.
+++  read-via-grants
+  |=  [sk=share-kind:ls rel=path]
+  =/  m  (fiber:fiber:nexus ,(map @t @t))
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  v=view:nexus  bind:m  (peek:fio (rf up (weld (kind-root:ls sk) rel) %'grant-via') ~)
+  =/  vias=(list path)
+    ?.  ?=([%file *] v)  ~
+    (fall (mole |.(;;((list path) (sang-noun:tarball sang.v)))) ~)
+  =/  vs=(list path)  vias
+  =|  grants=(map path (map @t @t))
+  |-  ^-  form:m
+  ?~  vs  (pure:m (via-grants:ls grants vias))
+  ;<  gs=(map @t @t)  bind:m  (read-share-grants sk i.vs)
+  $(vs t.vs, grants (~(put by grants) i.vs gs))
 ::  +tree-flags: the `sensitive` flags in a folder's ball, by rel ('~'
 ::  the folder itself). A flag that will not read counts as set, as
 ::  +item-sensitive fails closed.
@@ -23585,7 +23604,8 @@
 ::  the difference. Soft, as +move-grants-in: an install that refused the
 ::  usergroup road holds nothing here, and tells nothing. A memory's
 ::  edit is in its records, not the weir (+know-may-edit): its entry
-::  road is edit for a group when its own grant or its folders' is.
+::  road is edit for a group when its own grant is, or the grant of a
+::  folder its grant-via names (+read-via-grants).
 ++  holds-now
   =/  m  (fiber:fiber:nexus ,holds:ls)
   ^-  form:m
@@ -23596,10 +23616,11 @@
   ?.  ?=([~ %ball *] vw)  (pure:m ~)
   =/  ours  |=(p=path ?=(^ (kind-rel:ls sb p)))
   =/  gs=(list [g=@t who=(set @p) w=weir:nexus])  (ug-groups ball.u.vw)
-  ::  each memory a group peeks, its own grants and its folders' share
-  ::  grants, each read once
-  ::  ponytail: one own-grants read per memory held, on each grant. A
-  ::  deep read of the vault if a big memory share makes grants slow.
+  ::  each memory a group peeks, its own grants and what the folders its
+  ::  grant-via names give it (+read-via-grants)
+  ::  ponytail: an own-grants and a grant-via read per memory held, on
+  ::  each grant. A deep read of the vault if a big memory share makes
+  ::  grants slow.
   =/  keys=(list path)
     %~  tap  in
     %-  ~(gas in *(set path))
@@ -23608,18 +23629,12 @@
     |=  [* * w=weir:nexus]
     (murn ~(tap in peek.w) |=(r=road:tarball (entry-key sb r)))
   =|  kown=(map path (map @t @t))
-  =|  fsg=(map path (map @t @t))
+  =|  kfold=(map path (map @t @t))
   |-  ^-  form:m
   ?^  keys
     ;<  own=(map @t @t)  bind:m  (read-own-grants %know i.keys)
-    =/  ds=(list path)
-      (turn (gulf 0 (dec (lent i.keys))) |=(n=@ud (scag n `path`i.keys)))
-    |-  ^-  form:m
-    ?^  ds
-      ?:  (~(has by fsg) i.ds)  $(ds t.ds)
-      ;<  gm=(map @t @t)  bind:m  (read-share-grants %know i.ds)
-      $(ds t.ds, fsg (~(put by fsg) i.ds gm))
-    ^$(keys t.keys, kown (~(put by kown) i.keys own))
+    ;<  fold=(map @t @t)  bind:m  (read-via-grants %know i.keys)
+    $(keys t.keys, kown (~(put by kown) i.keys own), kfold (~(put by kfold) i.keys fold))
   ::  the memories group `g` (`w` its weir) may edit, by entry path
   =/  know-edit
     |=  [g=@t w=weir:nexus]
@@ -23632,7 +23647,7 @@
     ?~  k  ~
     ?.  ?=([%& %& *] r)  ~
     =/  own=@t  (~(gut by (~(gut by kown) u.k ~)) g '')
-    =/  fold=@t  (~(gut by (grants-above:ls fsg u.k)) g '')
+    =/  fold=@t  (~(gut by (~(gut by kfold) u.k ~)) g '')
     ?.  =('edit' (mode-max:ls own fold))  ~
     `(snoc path.p.p.r name.p.p.r)
   ::  each folder road's pages, read once however many groups name it
@@ -23754,7 +23769,8 @@
   `rel.u.kr
 ::  +know-may-edit: may `who` edit the memory at `key`? Edit is in the
 ::  records, never the weir: a group that holds `who` and peeks the
-::  entry, with an own or folder grant of edit (+know-edit-ok:ls).
+::  entry, with an own grant of edit or one from a folder its grant-via
+::  names (+read-via-grants, +know-edit-ok:ls).
 ++  know-may-edit
   |=  [who=@p key=path]
   =/  m  (fiber:fiber:nexus ,?)
@@ -23769,15 +23785,7 @@
     %+  turn  (ug-groups ball.u.vw)
     |=([g=@t ws=(set @p) w=weir:nexus] [g ws (~(has in peek.w) er)])
   ;<  own=(map @t @t)  bind:m  (read-own-grants %know key)
-  ;<  fold=(map @t @t)  bind:m
-    =/  n  (fiber:fiber:nexus ,(map @t @t))
-    =/  l  gs
-    =|  acc=(map @t @t)
-    |-  ^-  form:n
-    ?~  l  (pure:n acc)
-    ?.  &(held.i.l (~(has in ships.i.l) who))  $(l t.l)
-    ;<  md=@t  bind:n  (folders-mode %know g.i.l key)
-    $(l t.l, acc (~(put by acc) g.i.l md))
+  ;<  fold=(map @t @t)  bind:m  (read-via-grants %know key)
   (pure:m (know-edit-ok:ls who gs own fold))
 ::  +tell-holds-do: writer-only version of +tell-holds. Sends share notices
 ::  directly via +share-tell-do without poking /main.sig.
@@ -23995,7 +24003,17 @@
     ?.  isp  (unshare-folder-do sk up gname pax)
     ;<  sb=path  bind:m  self-base
     ;<  ~  bind:m  (grant-own-do sk up pax gname '')
-    ;<  fm=@t  bind:m  (folders-mode sk gname pax)
+    ::  what a folder still grants the group keeps the road. A memory
+    ::  counts only the folders its grant-via names (+read-via-grants),
+    ::  so a hand-shared sensitive memory goes when its hand grant does.
+    ;<  fm=@t  bind:m
+      =/  n  (fiber:fiber:nexus ,@t)
+      ?-    sk
+          %page  (folders-mode sk gname pax)
+          %know
+        ;<  vg=(map @t @t)  bind:n  (read-via-grants sk pax)
+        (pure:n (~(gut by vg) gname ''))
+      ==
     =/  r=(set road:tarball)  (silt ~[`road:tarball`[%& %& (weld sb pdir) (kind-leaf:ls sk)]])
     ;<  *  bind:m
       ?:  =('edit' fm)  (pure:(fiber:fiber:nexus ,?) &)

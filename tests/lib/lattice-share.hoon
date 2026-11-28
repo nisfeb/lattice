@@ -1307,4 +1307,28 @@
     (expect-eq !>(|) !>((know-edit-ok:ls ~nec gs ~ (my ~[['off' 'edit']]))))
     (expect-eq !>(|) !>((know-edit-ok:ls ~wes gs ~ (my ~[['fr' 'edit']]))))
   ==
+::  a memory's folder half comes from the folders its grant-via names.
+::  /a shared edit with ~zod. /a/m hand-granted read to ~zod, with no
+::  grant-via (culled when it turned sensitive, or saved sensitive after
+::  the share): /a still gives edit by +grants-above, and nothing here.
+++  test-via-grants
+  =/  grants=(map path (map @t @t))
+    %-  my
+    :~  [/a (my ~[['~zod' 'edit']])]
+        [/a/b (my ~[['~nec' 'read']])]
+        [/c (my ~[['~zod' 'read'] ['~nec' 'edit']])]
+    ==
+  =/  gs=(list [g=@t ships=(set @p) held=?])  ~[['~zod' (silt ~[~zod]) &]]
+  =/  own=(map @t @t)  (my ~[['~zod' 'read']])
+  ;:  weld
+    (expect-eq !>((my ~[['~zod' 'edit']])) !>((grants-above:ls grants /a/m)))
+    (expect-eq !>(*(map @t @t)) !>((via-grants:ls grants ~)))
+    (expect-eq !>(&) !>((know-edit-ok:ls ~zod gs own (grants-above:ls grants /a/m))))
+    (expect-eq !>(|) !>((know-edit-ok:ls ~zod gs own (via-grants:ls grants ~))))
+    (expect-eq !>((my ~[['~zod' 'edit']])) !>((via-grants:ls grants ~[/a])))
+    (expect-eq !>((my ~[['~nec' 'read']])) !>((via-grants:ls grants ~[/a/b])))
+    (expect-eq !>((my ~[['~zod' 'edit'] ['~nec' 'edit']])) !>((via-grants:ls grants ~[/a /c])))
+    (expect-eq !>((my ~[['~zod' 'edit'] ['~nec' 'edit']])) !>((via-grants:ls grants ~[/c /a])))
+    (expect-eq !>(*(map @t @t)) !>((via-grants:ls grants ~[/gone])))
+  ==
 --

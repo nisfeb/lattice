@@ -850,6 +850,22 @@
   %-  ~(gas in *(set @t))
   %-  zing
   (turn vias |=(v=path ~(tap in ~(key by (~(gut by grants) v ~)))))
+::  +via-grants: what an item takes from the folders that granted it
+::  (`vias`, its `grant-via`), each group at its widest mode. A folder
+::  above it that its grant-via does not name gives nothing, unlike
+::  +grants-above. A memory's folder half of its mode.
+++  via-grants
+  |=  [grants=(map path (map @t @t)) vias=(list path)]
+  ^-  (map @t @t)
+  =|  out=(map @t @t)
+  |-  ^-  (map @t @t)
+  ?~  vias  out
+  =/  gs=(list [g=@t md=@t])  ~(tap by (~(gut by grants) i.vias ~))
+  =.  out
+    |-  ^-  (map @t @t)
+    ?~  gs  out
+    $(gs t.gs, out (~(put by out) g.i.gs (mode-max (~(gut by out) g.i.gs '') md.i.gs)))
+  $(vias t.vias)
 ::  +mode-rank: how wide a grant mode is: none 0, read 1, edit 2
 ++  mode-rank
   |=  md=@t
