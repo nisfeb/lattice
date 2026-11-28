@@ -24318,9 +24318,9 @@
 ::  Read before and after a grant or a revoke, so +tell-holds tells just
 ::  the difference. Soft, as +move-grants-in: an install that refused the
 ::  usergroup road holds nothing here, and tells nothing. A memory's
-::  edit is in its records, not the weir (+know-may-edit): its entry
+::  edit is in its records, not the weir (+know-may-edit). Its entry
 ::  road is edit for a group when its own grant is, or the grant of a
-::  folder its grant-via names (+read-via-grants).
+::  folder that granted it to that group (+read-via-grants).
 ++  holds-now
   =/  m  (fiber:fiber:nexus ,holds:ls)
   ^-  form:m
@@ -24331,8 +24331,8 @@
   ?.  ?=([~ %ball *] vw)  (pure:m ~)
   =/  ours  |=(p=path ?=(^ (kind-rel:ls sb p)))
   =/  gs=(list [g=@t who=(set @p) w=weir:nexus])  (ug-groups ball.u.vw)
-  ::  each memory a group peeks, its own grants and what the folders its
-  ::  grant-via names give it (+read-via-grants)
+  ::  each memory a group peeks, its own grants and what each folder
+  ::  that granted it gives the groups it granted it to (+read-via-grants)
   ::  ponytail: an own-grants and a grant-via read per memory held, on
   ::  each grant. A deep read of the vault if a big memory share makes
   ::  grants slow.
@@ -24497,9 +24497,9 @@
   ;<  ~  bind:m  (grant-own-do %know up i.ks gname '')
   $(ks t.ks)
 ::  +know-may-edit: may `who` edit the memory at `key`? Edit is in the
-::  records, never the weir: a group that holds `who` and peeks the
-::  entry, with an own grant of edit or one from a folder its grant-via
-::  names (+read-via-grants, +know-edit-ok:ls).
+::  records, never the weir. Some group holds `who` and peeks the
+::  entry, with an own grant of edit or an edit grant from a folder that
+::  granted it to that group (+read-via-grants, +know-edit-ok:ls).
 ++  know-may-edit
   |=  [who=@p key=path]
   =/  m  (fiber:fiber:nexus ,?)
@@ -24778,9 +24778,11 @@
     ?:  dir  (unshare-folder-do sk up gname pax)
     ;<  sb=path  bind:m  self-base
     ;<  ~  bind:m  (grant-own-do sk up pax gname '')
-    ::  what a folder still grants the group keeps the road. A memory
-    ::  counts only the folders its grant-via names (+read-via-grants),
-    ::  so a hand-shared sensitive memory goes when its hand grant does.
+    ::  what a folder still grants the group keeps the road. A page
+    ::  counts every folder above it that shares with the group
+    ::  (+folders-mode). A memory counts only a folder that granted it to
+    ::  the group (+read-via-grants), so a hand-shared sensitive memory
+    ::  goes when its hand grant does.
     ;<  fm=@t  bind:m
       =/  n  (fiber:fiber:nexus ,@t)
       ?-    sk
