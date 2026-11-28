@@ -83,6 +83,8 @@ struct Stub {
     fold_rows: Vec<(String, String)>,
     /// Whether a save to another ship's file is answered as one its host took and did not confirm (`+know-remote-save`).
     r_unsure: bool,
+    /// Whether a read of another ship's file says this ship may not write it back (`+know-editable`).
+    b_locked: bool,
 }
 
 struct Ship {
@@ -198,7 +200,7 @@ fn answer(st: &Mutex<Stub>, method: &str, route: &str, q: &BTreeMap<String, Stri
         ("GET", "browse-file") => {
             let mut s = lock();
             s.browsed.push(get("path"));
-            (200, json!({"body": format!("# {}\n", get("path")), "mark": "", "builder": "md", "editable": true, "rev": 5}).to_string())
+            (200, json!({"body": format!("# {}\n", get("path")), "mark": "", "builder": "md", "editable": !s.b_locked, "rev": 5}).to_string())
         }
         ("GET", "know-shares") => {
             let mut s = lock();
@@ -1713,6 +1715,24 @@ fn a_save_to_a_shared_memory_its_host_did_not_confirm_keeps_the_editor_open() {
     save(&mut r.s);
     r.until("the save", |s| !s.editing);
     assert_eq!((r.s.note.as_str(), r.s.open.as_ref().map(|p| p.rev)), ("saved", Some(6)));
+}
+
+#[test]
+fn a_memory_its_share_here_no_longer_lets_this_ship_edit_opens_read_only() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("notes/a", "md", "a\n");
+    // the row was listed to edit, and the share has since been made read
+    ship.st().shared = vec![know_row("/x/know/vault/a/b/entry", "/a/b", false, "edit")];
+    ship.st().b_locked = true;
+    let mut r = Run::new(&ship);
+    load_shared(&mut r.s);
+    r.until("shared with me", |s| s.shared.len() == 1 && !s.shared_req.is_pending());
+    let id = swm::row_id(&r.s.shared[0]);
+    open_shared(&mut r.s, &id);
+    r.until("the memory", |s| s.remote.is_some() && s.open.is_some());
+    assert!(r.s.remote.as_ref().is_some_and(|sh| sh.know() && !sh.editable()));
+    assert!(!usable(&r.s, "edit"));
 }
 
 /// Confirms a prompt to ask for edit access, as when the button was pressed.

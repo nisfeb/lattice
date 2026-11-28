@@ -502,6 +502,9 @@ struct Browsed {
     body: String,
     #[serde(default)]
     builder: Option<String>,
+    /// Whether this ship may write it back: false for a memory whose share here does not say edit. A ship that says nothing is taken at the share's word.
+    #[serde(default)]
+    editable: Option<bool>,
     #[serde(default)]
     rev: u64,
 }
@@ -4422,12 +4425,16 @@ impl Conn {
 
     /// Reads a shared page from its host, through this ship. The page's
     /// name is `~host/name`, and its kind is the host's, or text when the
-    /// host's file is not a lattice page.
-    pub fn browse(&self, sh: &Shared) -> Result<Page, String> {
+    /// host's file is not a lattice page. It comes with `sh` as the ship
+    /// has the share now: read only when the ship says it cannot be edited.
+    pub fn browse(&self, sh: &Shared) -> Result<(Shared, Page), String> {
         // the ship waits on the host, and asks it once more where its lattice lives when the first try fails
         let raw = self.call_in(90, "GET", &format!("browse-file?ship={}&path={}", enc(&sh.host), enc(&sh.path)), None)?;
         let b: Browsed = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        Ok(Page { name: format!("{}/{}", sh.host, sh.name()), body: b.body, kind: b.builder.unwrap_or_else(|| "text".into()), rev: b.rev })
+        // ponytail: a memory whose share no longer says edit (`+know-editable`) is made read only, never the other way.
+        // A memory listed to read under a folder shared to edit stays read only here
+        let mode = if b.editable == Some(false) { "read".into() } else { sh.mode.clone() };
+        Ok((Shared { mode, ..sh.clone() }, Page { name: format!("{}/{}", sh.host, sh.name()), body: b.body, kind: b.builder.unwrap_or_else(|| "text".into()), rev: b.rev }))
     }
 
     /// Writes a shared page back to its host over `base`, and answers the new rev. A write the host
@@ -4690,7 +4697,7 @@ impl Conn {
 
     /// Lets a ship or a group read or edit a memory or a folder of them.
     /// `sens` is the count of sensitive memories the owner was shown: a
-    /// ship that finds another answers 409 with the count, and that is `Err(KnowGrant::Sens)`.
+    /// ship that finds another answers 409 with the count, and that is `Ok(KnowGrant::Sens)`.
     pub fn know_grant(&self, key: &str, dir: bool, who: &Holder, edit: bool, sens: u32) -> Result<KnowGrant, String> {
         let q = format!("share-file?kind=know&name={}&dir={}&mode={}&{}{}", enc(key), u8::from(dir), if edit { "edit" } else { "read" }, who.query(), if sens > 0 { format!("&sens={sens}") } else { String::new() });
         match self.call_in(120, "POST", &q, Some("")) {

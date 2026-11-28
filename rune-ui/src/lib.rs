@@ -691,6 +691,8 @@ struct KShare {
     dir: bool,
     info: Option<api::KnowShares>,
     ask: Option<KAsk>,
+    /// Why the ship could not say who holds it, until it is asked again.
+    err: Option<String>,
 }
 
 /// A grant held back until the owner has seen how many sensitive memories it carries.
@@ -9832,7 +9834,11 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     ks.info = Some(info);
                 }
             }
-            Err(e) => s.note = format!("shares: {e}"),
+            // the newest ask is the open dialog's: flip and a new dialog drop any before it
+            Err(e) => match s.kshare.as_mut() {
+                Some(ks) => ks.err = Some(e),
+                None => s.note = format!("shares: {e}"),
+            },
         }
     }
     if let Some(r) = s.bans_req.take() {
@@ -15249,7 +15255,7 @@ fn open_remote(s: &mut App, sh: Shared) {
         Some(c) => {
             s.note = format!("reading {} from {}", sh.name(), sh.host);
             s.remote_from = Some(front(s));
-            s.remote_req.request((c, sh), |(c, sh)| c.browse(&sh).map(|p| (sh, p)));
+            s.remote_req.request((c, sh), |(c, sh)| c.browse(&sh));
         }
         // sample pages: a page as its host would answer
         None => {
@@ -15869,6 +15875,8 @@ fn urb_got_with(s: &mut App, url: String, got: api::Urb, meta: Option<AnonPageMe
             if !comments.is_empty() {
                 s.note = format!("{} comment{} on this page, in the Comments pane", comments.len(), if comments.len() == 1 { "" } else { "s" });
             }
+            // a `/k` address names a memory, so its star and bookmark keep that address
+            let rel = url.split_once("://").and_then(|(_, r)| r.split_once("/k/")).filter(|(h, _)| *h == ship).map(|(_, k)| format!("/{}", k.trim_end_matches('/')));
             // the thread is kept for the pane, and what was sent to it from here stays said until the thread shows it
             let sent = s.thread.take().filter(|t| t.url == url).and_then(|t| t.sent);
             let m = meta.unwrap_or_default();
@@ -15889,10 +15897,11 @@ fn urb_got_with(s: &mut App, url: String, got: api::Urb, meta: Option<AnonPageMe
                 sent,
             };
             settle_sent(&mut thread, &current_actor(s));
-            s.thread = Some(thread);
+            // a memory has no comments, and so no Comments tab
+            if rel.is_none() {
+                s.thread = Some(thread);
+            }
             let note = std::mem::take(&mut s.note);
-            // a `/k` address names a memory, so its star and bookmark keep that address
-            let rel = url.split_once("://").and_then(|(_, r)| r.split_once("/k/")).filter(|(h, _)| *h == ship).map(|(_, k)| format!("/{}", k.trim_end_matches('/')));
             let sh = match rel {
                 Some(rel) => Shared { kind: "know".into(), rel, ..Shared::default() },
                 None => Shared::default(),
@@ -16942,7 +16951,7 @@ fn know_confirm(dir: bool, sensitive: u32) -> Option<String> {
 
 /// Opens the share dialog on a memory or a folder of memories, by its key.
 fn ask_know_share(s: &mut App, key: String, dir: bool) {
-    s.kshare = Some(KShare { key, dir, info: None, ask: None });
+    s.kshare = Some(KShare { key, dir, info: None, ask: None, err: None });
     s.sharing = true;
     load_groups(s);
     load_kshare(s);
@@ -16950,9 +16959,10 @@ fn ask_know_share(s: &mut App, key: String, dir: bool) {
 
 /// Asks the ship who holds the memory or folder of the share dialog, and how many sensitive memories are in it.
 fn load_kshare(s: &mut App) {
-    if let (Some(c), Some(ks)) = (s.conn.clone(), &s.kshare) {
-        s.kshare_req.request((c, ks.key.clone(), ks.dir), |(c, key, dir)| c.know_shares(&key, dir).map(|i| (key, dir, i)));
-    }
+    let (Some(c), Some(ks)) = (s.conn.clone(), s.kshare.as_mut()) else { return };
+    ks.err = None;
+    let (key, dir) = (ks.key.clone(), ks.dir);
+    s.kshare_req.request((c, key, dir), |(c, key, dir)| c.know_shares(&key, dir).map(|i| (key, dir, i)));
 }
 
 /// Lets a ship or a group read or edit the memory or folder of the dialog, after the owner has seen
@@ -17069,7 +17079,18 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
         groups = groups.child(line);
     }
     body = body.child(groups);
-    if s.op_req.is_pending() || (s.conn.is_some() && ks.info.is_none()) {
+    if let Some(e) = &ks.err {
+        body = body.child(
+            row()
+                .key("kshare-err")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(text(format!("Could not read who holds it: {e}")).font(k.ty.small).color(c.danger.icon).wrap().grow(1.0).min_w(0.0))
+                .child(Button::new("Try again").control_size(ControlSize::Small).on_press(load_kshare).build(k).key("kshare-retry")),
+        );
+    }
+    if s.op_req.is_pending() || (s.conn.is_some() && ks.info.is_none() && ks.err.is_none()) {
         body = body.child(Spinner::new().build(k));
     }
     body.into()
@@ -23248,7 +23269,7 @@ mod tests {
     }
 
     fn kshare(key: &str, info: Option<&str>) -> KShare {
-        KShare { key: key.into(), dir: false, info: info.map(|j| serde_json::from_str(j).unwrap()), ask: None }
+        KShare { key: key.into(), dir: false, info: info.map(|j| serde_json::from_str(j).unwrap()), ask: None, err: None }
     }
 
     #[test]
@@ -23306,6 +23327,37 @@ mod tests {
         assert_eq!((n("holder-grp-crew"), n("grp-crew")), (1, 0), "a group holding it is its holder row alone: {keys:?}");
         assert_eq!((n("grp-team"), n("grp-bus")), (1, 1), "{keys:?}");
         assert_eq!((n("grp-nec"), n("grp-public"), n("grp-team/a")), (0, 0, 0), "{keys:?}");
+    }
+
+    #[test]
+    fn a_memorys_holders_that_cannot_be_read_are_said_with_a_way_to_ask_again() {
+        let mut s = sample("welcome");
+        flip(&mut s);
+        s.kshare = Some(kshare("/feedback/short-answers", None));
+        s.sharing = true;
+        s.kshare_req.request((), |()| Err("500: the ship fell over".into()));
+        let mut tx = Tx::default();
+        for _ in 0..400 {
+            poll(&mut s, 0.0, &mut tx);
+            if s.kshare.as_ref().is_some_and(|k| k.err.is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(s.kshare.as_ref().and_then(|k| k.err.as_deref()), Some("500: the ship fell over"));
+        fn dialog(s: &App, _: &mut Cx<App>) -> El {
+            know_share_body(s, s.kshare.as_ref().unwrap(), &Kit::neutral(true))
+        }
+        let mut again = sample("welcome");
+        again.kshare = s.kshare.take();
+        let keys = keys_drawn(again, dialog);
+        assert!(keys.iter().any(|k| k == "kshare-retry"), "{keys:?}");
+        // asking again clears what was said while the ship is asked
+        s.kshare = Some(KShare { err: Some("500: the ship fell over".into()), ..kshare("/feedback/short-answers", None) });
+        s.conn = Some(Conn { url: "http://127.0.0.1:1".into(), cookie: String::new() });
+        load_kshare(&mut s);
+        assert!(s.kshare.as_ref().is_some_and(|k| k.err.is_none()));
+        s.kshare_req.cancel();
     }
 
     #[test]
@@ -23697,8 +23749,10 @@ mod tests {
         let sh = s.remote.clone().expect("the memory is showing");
         assert!(sh.know());
         assert_eq!(mark_url(&sh), "urb://~nec/k/a/b");
+        assert!(s.thread.is_none(), "a memory has no comments");
         urb_got(&mut s, "urb://~nec/notes/a".into(), page("notes/a"));
         assert_eq!(mark_url(&s.remote.clone().unwrap()), "urb://~nec/notes/a");
+        assert!(thread_here(&s).is_some(), "a page has its thread");
     }
 
     #[test]
