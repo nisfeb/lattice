@@ -15880,7 +15880,13 @@ fn urb_got_with(s: &mut App, url: String, got: api::Urb, meta: Option<AnonPageMe
             settle_sent(&mut thread, &current_actor(s));
             s.thread = Some(thread);
             let note = std::mem::take(&mut s.note);
-            show_remote(s, Shared { host: ship, path, mode: "published".into(), ..Shared::default() }, Page { name, body, kind, rev: 0 });
+            // a `/k` address names a memory, so its star and bookmark keep that address
+            let rel = url.split_once("://").and_then(|(_, r)| r.split_once("/k/")).filter(|(h, _)| *h == ship).map(|(_, k)| format!("/{}", k.trim_end_matches('/')));
+            let sh = match rel {
+                Some(rel) => Shared { kind: "know".into(), rel, ..Shared::default() },
+                None => Shared::default(),
+            };
+            show_remote(s, Shared { host: ship, path, mode: "published".into(), ..sh }, Page { name, body, kind, rev: 0 });
             s.note = note;
             if let Some(own_path) = own_browsed_path(s) {
                 load_orrery_up(s);
@@ -23599,6 +23605,18 @@ mod tests {
         assert_eq!(mark_url(&page), "urb://~bus/plans");
         assert_eq!(mark_url(&mem), "urb://~bus/k/a/b");
         assert_eq!(mark_url(&fold), "urb://~bus/k/a/");
+    }
+
+    #[test]
+    fn a_memory_read_at_its_k_address_is_starred_there() {
+        let mut s = sample("welcome");
+        let page = |path: &str| api::Urb::Page { ship: "~nec".into(), path: path.into(), kind: "md".into(), body: "x".into(), comments: Vec::new(), comments_open: None, comet: None };
+        urb_got(&mut s, "urb://~nec/k/a/b".into(), page("/a/b"));
+        let sh = s.remote.clone().expect("the memory is showing");
+        assert!(sh.know());
+        assert_eq!(mark_url(&sh), "urb://~nec/k/a/b");
+        urb_got(&mut s, "urb://~nec/notes/a".into(), page("notes/a"));
+        assert_eq!(mark_url(&s.remote.clone().unwrap()), "urb://~nec/notes/a");
     }
 
     #[test]
