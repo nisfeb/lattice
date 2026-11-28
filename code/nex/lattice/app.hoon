@@ -1856,7 +1856,7 @@
     =/  was=(unit @t)  (~(get by sg) gname)
     ?:  &(=(`md was) (~(has in peek.nw) ix))  $(fs t.fs)
     ?:  &(=(`'edit' was) =('read' md) (~(has in peek.nw) ix))
-      ;<  ~  bind:m  (folder-grant-do %page i.fs gname md)
+      ;<  ~  bind:m  (folder-grant-do %page | i.fs gname md)
       $(fs t.fs)
     ;<  *  bind:m  (share-folder-grant-do %page root gname ~ md i.fs |)
     $(fs t.fs)
@@ -3730,7 +3730,7 @@
     ;<  pe=?  bind:m  (peek-exists:fio (rv up pdir))
     ?.  pe  (send-err eyre-id 404 'no such page')
     ;<  rid=@ta  bind:m  acl-rid
-    ;<  ~  bind:m  (poke-eval [%acl-unshare-file rid u.shp (pax-of u.name)])
+    ;<  ~  bind:m  (poke-eval [%acl-unshare-file rid %page u.shp (pax-of u.name)])
     ;<  ~  bind:m  writer-drain
     (send-ok eyre-id)
   ::  shared-with-me: the notices other ships sent us. Claims, not
@@ -5026,7 +5026,7 @@
         (peek:fio (rv up (weld /page (pax-of u.name))) ~)
       ?.  ?=([%ball *] dv)  (pure:(fiber:fiber:nexus ,(list path)) ~)
       ;<  sn=(set path)  bind:(fiber:fiber:nexus ,(list path))
-        (tree-sens %page (pax-of u.name) ball.dv)
+        (tree-sens %page | (pax-of u.name) ball.dv)
       (pure:(fiber:fiber:nexus ,(list path)) (sort ~(tap in sn) aor))
     ;<  ~  bind:m  (poke-eval [%share-tree (pax-of u.name) u.mode])
     %+  send-json  eyre-id
@@ -9548,7 +9548,7 @@
       %folder-grant
     ::  noted on the folder, and on each page under it as a grant the
     ::  folder made (`grant-via`), which a move out takes back
-    (folder-grant-do %page pax.act gname.act mode.act)
+    (folder-grant-do %page | pax.act gname.act mode.act)
       %folder-ungrant
     (folder-ungrant-do %page up pax.act gname.act)
       %share-tell
@@ -9588,7 +9588,7 @@
     ::  share of its own (+tree-sens). Taking a tree down takes it too.
     ;<  sens=(set path)  bind:m
       ?:  ?=(%private mode.act)  (pure:(fiber:fiber:nexus ,(set path)) ~)
-      (tree-sens %page pax.act ball.dn)
+      (tree-sens %page | pax.act ball.dn)
     =/  rels=(list path)
       %+  murn  (collect-tree ball.dn ~)
       |=([pax=path page=?] ?:(&(page !(~(has in sens) pax)) `pax ~))
@@ -9667,14 +9667,13 @@
       %acl-group-del
     (apply-acl-group-del root rid.act gname.act)
       %acl-share-page
-    (apply-acl-share-page root rid.act shp.act mode.act pax.act)
+    (apply-acl-share-page root rid.act sk.act shp.act mode.act pax.act)
       %acl-share-folder
-    (apply-acl-share-folder root rid.act gname.act who.act mode.act pax.act tell.act)
+    (apply-acl-share-folder root rid.act sk.act gname.act who.act mode.act pax.act tell.act)
       %acl-unshare-file
-    (apply-acl-unshare-file root rid.act shp.act pax.act)
+    (apply-acl-unshare-file root rid.act sk.act shp.act pax.act)
       %acl-move-grants
-    =/  sk=share-kind:ls  %page
-    (move-grants-in sk from.act to.act own.act)
+    (move-grants-in sk.act from.act to.act own.act)
       %dname
     ::  the display name sits beside a page's %code or a folder's flags, as
     ::  a %name grub. '' clears it: the name typed at a rename was a valid
@@ -10089,25 +10088,40 @@
 ++  tainted-shared-msg
   ^-  @t
   'this key read sensitive content in the last 12 hours, and that page is published or shared with a ship, so it cannot write there until then'
-::  +item-sensitive: is the item `rel` of kind `sk` marked sensitive? The
-::  nearest `sensitive` flag grub AT or ABOVE it in the kind's root wins.
-::  Absent everywhere = |. A folder mark makes every item under it
-::  sensitive; an item can carry its own mark too.
+::  +item-sensitive: is the item `rel` of kind `sk` marked sensitive? For
+::  a page, the nearest `sensitive` flag grub AT or ABOVE it in the kind's
+::  root wins. Absent everywhere = |. A folder mark makes every item under
+::  it sensitive. An item can carry its own mark too. A memory is
+::  sensitive by itself alone (+sens-plan:lk): its own record is there,
+::  or its entry is sensitive or will not decode. No entry is |.
 ::
 ++  item-sensitive
   |=  [sk=share-kind:ls rel=path]
   =/  m  (fiber:fiber:nexus ,?)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
-  |-  ^-  form:m
-  =/  fdir=path  (weld (kind-root:ls sk) rel)
-  ;<  seen=view:nexus  bind:m  (peek:fio (rf up fdir %sensitive) ~)
-  ?:  ?=([%file *] seen)
-    ::  a present marker that will not parse fails CLOSED (treat as sensitive):
-    ::  this gates a default-deny feature, so an unreadable flag must not open.
-    (pure:m (fall (mole |.(;;(? (sang-noun:tarball sang.seen)))) %.y))
-  ?~  rel  (pure:m %.n)
-  $(rel (snip `path`rel))
+  ?-    sk
+      %know
+    =/  kdir=path  (weld (kind-root:ls sk) rel)
+    ;<  e=(unit (unit know-entry:lk))  bind:m
+      (read-entry-sens (entry-road up (kind-root:ls sk) rel))
+    ?~  e  (pure:m |)
+    ?~  u.e  (pure:m &)
+    ?:  (sensitive:lk u.u.e)  (pure:m &)
+    (peek-exists:fio (rf up kdir sens-leaf:lk))
+  ::
+      %page
+    |-  ^-  form:m
+    =/  fdir=path  (weld (kind-root:ls sk) rel)
+    ;<  seen=view:nexus  bind:m  (peek:fio (rf up fdir %sensitive) ~)
+    ?:  ?=([%file *] seen)
+      ::  a present marker that will not parse fails CLOSED (treat as
+      ::  sensitive): this gates a default-deny feature, so an unreadable
+      ::  flag must not open.
+      (pure:m (fall (mole |.(;;(? (sang-noun:tarball sang.seen)))) %.y))
+    ?~  rel  (pure:m %.n)
+    $(rel (snip `path`rel))
+  ==
 ::  +page-sensitive: is `page` marked sensitive? The nearest `sensitive` flag
 ::  grub AT or ABOVE it in /page wins. Absent everywhere = |. A folder mark
 ::  makes every page under it sensitive; a page can carry its own mark too.
@@ -10243,7 +10257,8 @@
   |=([pax=path when=@da code=@t] [pax (preview-of code)])
 ::  +recent-walk-of: every item of kind `sk` as [path mtime leaf-text]
 ::  straight from a deep-peek ball+wave, no per-item darts (same technique
-::  as +tree-walk/+dump-walk). Paths are relative to the kind's root.
+::  as +tree-walk/+dump-walk). Paths are relative to the kind's root. A
+::  memory's entry is no text, so its text is ''.
 ++  recent-walk-of
   |=  [sk=share-kind:ls b=ball:tarball w=wave:nexus rel=path]
   ^-  (list [pax=path when=@da code=@t])
@@ -10259,7 +10274,11 @@
   =/  cd  (~(got by fils) (kind-leaf:ls sk))
   =/  cs=cass:clay  (fall (~(get by wfil) (kind-leaf:ls sk)) *cass:clay)
   :_  kids
-  [rel da.cs ?-(sk %page (fall (mole |.(;;(@t (sang-noun:tarball sang.cd)))) ''))]
+  :+  rel  da.cs
+  ?-  sk
+    %page  (fall (mole |.(;;(@t (sang-noun:tarball sang.cd)))) '')
+    %know  ''
+  ==
 ::  +recent-walk: every page's [path mtime code] straight from a deep-peek
 ::  ball+wave, no per-page darts (same technique as +tree-walk/+dump-walk).
 ++  recent-walk
@@ -11151,7 +11170,7 @@
       `[pax (sham (fils-code (ball-fils bl pax)))]
     ;<  ~  bind:m  (poke-eval [%del-from from to seen])
     ;<  ~  bind:m  (record-move from to)
-    ;<  ~  bind:m  (poke-eval [%acl-move-grants from `to |])
+    ;<  ~  bind:m  (poke-eval [%acl-move-grants %page from `to |])
     ;<  ~  bind:m  writer-drain
     (pure:m `count)
   =/  pf  (ball-fils bl i.rels)
@@ -11189,6 +11208,11 @@
       %share  %'share-via'  %'grant-via'  %'own-grants'
       %'forms-cfg'  %'forms-use'  %'fodt.cache'  %'render.json'
   ==
+::  +know-own-grubs: the grubs in a memory's key dir that are the memory's
+::  alone (+page-own-grubs). The rest belong to the keys under it.
+++  know-own-grubs
+  ^-  (list @ta)
+  ~[%entry %sensitive %'grant-via' %'own-grants']
 ::  +carried-grubs: a page's or folder's own state that goes with it on a
 ::  move, by grub name and mark. The rest is carried by the move's own
 ::  actions (code, name, share, sensitive mark, grants, links) or remade
@@ -13314,7 +13338,7 @@
   ::  a name still there is a page that left what was under it: the
   ::  grants on that page's own grubs go, and the rest stay
   ;<  left=?  bind:m  (peek-exists:fio (rv up (weld /page pax)))
-  ;<  ~  bind:m  (poke-eval [%acl-move-grants pax ~ left])
+  ;<  ~  bind:m  (poke-eval [%acl-move-grants %page pax ~ left])
   ;<  ~  bind:m  writer-drain
   (pure:m ~)
 ::  +page-gone-kept: how many pages are under a name whose page was
@@ -13403,7 +13427,7 @@
   ?~  todo  (pure:m (flop done))
   ;<  ex=?  bind:m  (peek-exists:fio (rv up (weld /page i.todo)))
   ?:  ex  (pure:m (flop done))
-  ;<  ~  bind:m  (poke-eval [%acl-move-grants i.todo ~ |])
+  ;<  ~  bind:m  (poke-eval [%acl-move-grants %page i.todo ~ |])
   ;<  ~  bind:m  writer-drain
   $(todo t.todo, done [i.todo done])
 ::  +prune-husks-in: %prune-husks, in the writer: +prune-husks's check
@@ -14890,7 +14914,7 @@
     ::  nothing there yet, or a page: the road stays
     ?.  ?=([%ball *] fv)  $(ds t.ds)
     ?:  (~(has by (ball-fils ball.fv ~)) %code)  $(ds t.ds)
-    ;<  fs=(set path)  bind:m  (tree-sens %page frel ball.fv)
+    ;<  fs=(set path)  bind:m  (tree-sens %page | frel ball.fv)
     =/  all=(list [p=path page=?])  (collect-tree ball.fv ~)
     =/  rs  (folder-roads:ls d.i.ds all fs ed.i.ds)
     =/  dr=road:tarball  [%& %| d.i.ds]
@@ -14910,7 +14934,7 @@
   ;<  sg=(map @t @t)  bind:m  (read-share-grants %page f.i.did)
   =/  md=@t  ?:(|(ed.i.did =(`'edit' (~(get by sg) gname))) 'edit' 'read')
   %-  (say 2 ~[leaf+"lattice: {(trip gname)} held a road on the whole folder {(spud f.i.did)}, now its pages and indexes"])
-  ;<  ~  bind:m  (folder-grant-do %page f.i.did gname md)
+  ;<  ~  bind:m  (folder-grant-do %page | f.i.did gname md)
   ;<  ~  bind:m  (write-dir-index %page root f.i.did)
   $(did t.did)
 ::  +fix-folder-grants: a folder shared with a ship is two writes, the
@@ -14921,6 +14945,8 @@
 ::  group's weir with no note for that group (+grant-orphans:ls) gets its
 ::  note, at the mode the weir grants, and a later unshare takes it all.
 ::  Soft, as +narrow-page-grants.
+::  ponytail: pages only, so a memory folder share cut off by a crash
+::  before its notices went out is fixed by sharing it again.
 ++  fix-folder-grants
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
@@ -14975,7 +15001,7 @@
   |-  ^-  form:m
   ?~  l  (pure:m ~)
   %-  (say 2 ~[leaf+"lattice: folder grant to {(trip g.i.l)} on {(spud f.i.l)} had no note, noted"])
-  ;<  ~  bind:m  (folder-grant-do %page f.i.l g.i.l md.i.l)
+  ;<  ~  bind:m  (folder-grant-do %page | f.i.l g.i.l md.i.l)
   $(l t.l)
 ::  +ug-dirfold-paths: the roads a UI can render (absolute dir folds), plus a
 ::  count of the ones it can't. The count matters. The editor must SAY it is
@@ -15172,7 +15198,7 @@
       [%& %| *]  &(!own =(old (scag n p.p.r)))
         [%& %& *]
       ?.  own  =(old (scag n path.p.p.r))
-      &(=(old path.p.p.r) (lien ?-(sk %page page-own-grubs) |=(g=@ta =(g name.p.p.r))))
+      &(=(old path.p.p.r) (lien ?-(sk %page page-own-grubs, %know know-own-grubs) |=(g=@ta =(g name.p.p.r))))
     ==
   =/  re
     |=  rs=(set road:tarball)
@@ -22692,16 +22718,17 @@
   =/  c=(unit @t)  (mole |.(;;(@t (sang-noun:tarball sang.u.ms))))
   ?~  c  (pure:m ~)
   (pure:m `(peer-titles:ls u.c))
-::  +item-title: the title an index gives an item of kind `sk`, from its
-::  leaf grub's text. For a page, the title of its unwrapped body, '' when
-::  it will not unwrap.
+::  +item-title: the title an index gives the item `rel` of kind `sk`,
+::  from its leaf grub's text. For a page, the title of its unwrapped
+::  body, '' when it will not unwrap. For a memory, its key.
 ++  item-title
-  |=  [sk=share-kind:ls text=@t]
+  |=  [sk=share-kind:ls rel=path text=@t]
   ^-  @t
   ?-    sk
       %page
     =/  un=(unit [builder=@tas body=@t])  (unwrap-content text)
     ?~(un '' (page-title-of body.u.un ''))
+      %know  (spat rel)
   ==
 ::  +write-dir-index: a granted folder's index, for the ships and groups it
 ::  is shared with: in the folder and each folder under it, a `dir-index`
@@ -22710,22 +22737,23 @@
 ::  grant names it (+share-folder-with). Rewritten on each grant.
 ++  write-dir-index
   |=  [sk=share-kind:ls root=@ud pax=path]
-  (write-dir-index-in sk root pax &)
+  (write-dir-index-in sk | root pax &)
 ::  +write-dir-index-in: +write-dir-index, or with all=| the folder's own
-::  index alone, not those of the folders under it (+grant-new)
+::  index alone, not those of the folders under it (+grant-new).
+::  `at-share` as +tree-sens.
 ++  write-dir-index-in
-  |=  [sk=share-kind:ls root=@ud pax=path all=?]
+  |=  [sk=share-kind:ls at-share=? root=@ud pax=path all=?]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
   ;<  dv=view:nexus  bind:m  (peek:fio (rv up (weld (kind-root:ls sk) pax)) ~)
   ?.  ?=([%ball *] dv)  (pure:m ~)
-  ::  a sensitive page is in no index, title and all: the index is read by
-  ::  every ship the folder is shared with
-  ;<  sens=(set path)  bind:m  (tree-sens sk pax ball.dv)
-  =/  pages=(list [pax=path when=@da code=@t])
-    %+  skip  (recent-walk-of sk ball.dv wave.dv ~)
-    |=([r=path *] (~(has in sens) r))
+  ::  a sensitive item a grant leaves out (+held-out:ls) is in no index,
+  ::  title and all: the index is read by every ship the folder is
+  ::  shared with
+  ;<  sens=(set path)  bind:m  (sens-under sk pax ball.dv)
+  =/  vm=(map path (list path))  (sens-vias ball.dv sens)
+  =/  pages=(list [pax=path when=@da code=@t])  (recent-walk-of sk ball.dv wave.dv ~)
   =/  dirs=(list path)
     :-  `path`~
     ?.  all  ~
@@ -22734,13 +22762,21 @@
   |-  ^-  form:m
   ?~  dirs  (pure:m ~)
   =/  d=path  i.dirs
+  ::  ponytail: the index at folder D lists a sensitive memory only when
+  ::  its grant-via names D or a folder above D. With nested shares made
+  ::  at different times, an inner folder's index can show a sensitive
+  ::  memory's key to the inner folder's groups when only the outer share
+  ::  included it. The body stays unreadable to them. Listing one only
+  ::  when each group holding D's index holds the memory would close it.
+  =/  out=(set path)  (held-out:ls sk at-share sens (via-at vm (weld pax d)))
   =/  rows=(map @t title-row:ls)
     %-  ~(gas by *(map @t title-row:ls))
     %+  murn  pages
     |=  [r=path when=@da code=@t]
     ^-  (unit [@t title-row:ls])
     ?.  &((gth (lent r) (lent d)) =(d (scag (lent d) r)))  ~
-    =/  ttl=@t  (item-title sk code)
+    ?:  (~(has in out) r)  ~
+    =/  ttl=@t  (item-title sk (weld pax r) code)
     `[(spat (weld pax r)) (unix-s:ls when) (title-clean:ls ttl)]
   ;<  ~  bind:m  (tree-yield done 8)
   ;<  ~  bind:m
@@ -22781,7 +22817,7 @@
   ;<  up=@ud  bind:m  nexus-up
   ;<  rid=@ta  bind:m  acl-rid
   =/  gname=@t  (crip (slag 1 (scow %p shp)))
-  ;<  ~  bind:m  (poke-eval [%acl-share-folder rid gname (silt ~[shp]) mode pax &])
+  ;<  ~  bind:m  (poke-eval [%acl-share-folder rid %page gname (silt ~[shp]) mode pax &])
   ;<  ~  bind:m  writer-drain
   ;<  raw=(unit *)  bind:m  (acl-res-get up rid)
   =/  res=(unit $%([%ok ~] [%banned ~] [%refused ~]))
@@ -22797,7 +22833,7 @@
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
   ;<  sb=path  bind:m  self-base
-  ;<  ~  bind:m  (write-dir-index sk root pax)
+  ;<  ~  bind:m  (write-dir-index-in sk & root pax &)
   ;<  dv=view:nexus  bind:m  (peek:fio (rv up (weld (kind-root:ls sk) pax)) ~)
   =/  all=(list [p=path page=?])
     ?.  ?=([%ball *] dv)  ~
@@ -22805,7 +22841,7 @@
   =/  at  |=(r=path :(weld sb (kind-root:ls sk) pax r))
   ;<  sens=(set path)  bind:m
     ?.  ?=([%ball *] dv)  (pure:(fiber:fiber:nexus ,(set path)) ~)
-    (tree-sens sk pax ball.dv)
+    (tree-sens sk & pax ball.dv)
   =/  codes=(set road:tarball)
     %-  silt
     %+  murn  all
@@ -22826,10 +22862,10 @@
     %:  ug-merge  gname
       who
       (~(uni in codes) idx)
-      ?.(=('edit' mode) ~ codes)
+      (kind-make sk ?.(=('edit' mode) ~ codes))
     ==
   ?.  ok  (pure:m |)
-  ;<  ~  bind:m  (folder-grant-do sk pax gname mode)
+  ;<  ~  bind:m  (folder-grant-do sk & pax gname mode)
   ;<  ~  bind:m
     =/  n  (fiber:fiber:nexus ,~)
     |-  ^-  form:n
@@ -22849,7 +22885,7 @@
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
   ;<  rid=@ta  bind:m  acl-rid
-  ;<  ~  bind:m  (poke-eval ?-(sk %page [%acl-share-page rid shp mode pax]))
+  ;<  ~  bind:m  (poke-eval [%acl-share-page rid sk shp mode pax])
   ;<  ~  bind:m  writer-drain
   ;<  raw=(unit *)  bind:m  (acl-res-get up rid)
   =/  res=(unit $%([%ok ~] [%banned ~] [%refused ~]))
@@ -22894,7 +22930,15 @@
     ;<  gs=(map @t @t)  bind:m  (read-share-grants sk i.vias)
     $(vias t.vias, sg (~(put by sg) i.vias gs), via (mode-max:ls via (~(gut by gs) g '')))
   =/  had=@t  (~(gut by (fils-own fils)) g '')
-  =/  md=@t  (own-infer:ls had (road-mode wr [%& %& (at i.ps) (kind-leaf:ls sk)]) via)
+  ::  a memory's weir road is read only (no make road under /know), so
+  ::  what it holds is its note, while the group still peeks it
+  =/  r=road:tarball  [%& %& (at i.ps) (kind-leaf:ls sk)]
+  =/  held=@t
+    ?-  sk
+      %page  (road-mode wr r)
+      %know  ?:((~(has in peek.wr) r) had '')
+    ==
+  =/  md=@t  (own-infer:ls had held via)
   ^$(ps t.ps, out ?:(=(had md) out [[i.ps md] out]))
 ::  +modes-in: a stored group-to-mode map (share-grants, own-grants) as
 ::  it is read: a mode other than read or edit is no grant
@@ -22971,21 +23015,74 @@
   =/  f  (~(get by (ball-fils bl p)) %sensitive)
   ?~  f  ~
   `[p (fall (mole |.(;;(? (sang-noun:tarball sang.u.f)))) &)]
-::  +tree-sens: the pages under the folder at `pax` (`bl` its ball) that
-::  are sensitive, by rel: by a flag in the tree (+sens-at:ls) or one at or
-::  above the folder (+item-sensitive)
+::  +tree-sens: the items under the folder at `pax` (`bl` its ball) that a
+::  grant of it leaves out, by rel (+held-out:ls). `at-share` is & only
+::  for the folder share itself (+share-folder-grant-do).
 ++  tree-sens
+  |=  [sk=share-kind:ls at-share=? pax=path bl=ball:tarball]
+  =/  m  (fiber:fiber:nexus ,(set path))
+  ^-  form:m
+  ;<  sens=(set path)  bind:m  (sens-under sk pax bl)
+  (pure:m (held-out:ls sk at-share sens (via-at (sens-vias bl sens) pax)))
+::  +sens-under: the items under the folder at `pax` (`bl` its ball) that
+::  are sensitive, by rel. A page by a flag in the tree (+sens-at:ls) or
+::  one at or above the folder (+item-sensitive). A memory by itself
+::  alone (+know-fils-sens).
+++  sens-under
   |=  [sk=share-kind:ls pax=path bl=ball:tarball]
   =/  m  (fiber:fiber:nexus ,(set path))
   ^-  form:m
-  ;<  base=?  bind:m  (item-sensitive sk pax)
-  =/  fl=(map path ?)  (tree-flags sk bl)
-  %-  pure:m
-  %-  ~(gas in *(set path))
-  %+  murn  (collect-tree-of sk bl ~)
-  |=  [p=path page=?]
-  ?.  &(page (sens-at:ls fl base p))  ~
+  =/  items=(list path)
+    (murn (collect-tree-of sk bl ~) |=([p=path page=?] ?:(page `p ~)))
+  ?-    sk
+      %know
+    (pure:m (silt (skim items |=(p=path (know-fils-sens (ball-fils bl p))))))
+  ::
+      %page
+    ;<  base=?  bind:m  (item-sensitive sk pax)
+    =/  fl=(map path ?)  (tree-flags sk bl)
+    (pure:m (silt (skim items |=(p=path (sens-at:ls fl base p)))))
+  ==
+::  +know-fils-sens: is the memory whose key dir holds `fils` sensitive,
+::  as +item-sensitive reads it: its own record, or an entry that is
+::  sensitive or will not decode. No entry is |.
+++  know-fils-sens
+  |=  fils=(map @ta [=sang:tarball gain=? bang=(unit tang)])
+  ^-  ?
+  =/  e  (~(get by fils) entry-leaf:lk)
+  ?~  e  |
+  ?:  (~(has by fils) sens-leaf:lk)  &
+  =/  d=(unit know-entry:lk)  (decode-entry sang.u.e)
+  |(?=(~ d) (sensitive:lk u.d))
+::  +sens-vias: each item of `sens` (rel in the folder whose ball is
+::  `bl`) with the folders its `grant-via` names, those with one only
+++  sens-vias
+  |=  [bl=ball:tarball sens=(set path)]
+  ^-  (map path (list path))
+  %-  ~(gas by *(map path (list path)))
+  %+  murn  ~(tap in sens)
+  |=  p=path
+  ^-  (unit [path (list path)])
+  =/  v  (~(get by (ball-fils bl p)) %'grant-via')
+  ?~  v  ~
+  =/  vs=(list path)  (fall (mole |.(;;((list path) (sang-noun:tarball sang.u.v)))) ~)
+  ?~(vs ~ `[p vs])
+::  +via-at: the items of `vm` (+sens-vias) a grant made at the folder
+::  `at` or at a folder above it
+++  via-at
+  |=  [vm=(map path (list path)) at=path]
+  ^-  (set path)
+  %-  silt
+  %+  murn  ~(tap by vm)
+  |=  [p=path vs=(list path)]
+  ?.  (lien vs |=(f=path =(f (scag (lent f) at))))  ~
   `p
+::  +kind-make: the make roads a grant of kind `sk` gives. A memory is
+::  never edited through a weir, so it gives none.
+++  kind-make
+  |=  [sk=share-kind:ls rs=(set road:tarball)]
+  ^-  (set road:tarball)
+  ?-(sk %page rs, %know ~)
 ::  +sens-revoke: the folder or page at `pax` was just marked sensitive.
 ::  Each sensitive page under it loses every grant that is not its own:
 ::  what a folder shared with a ship gave it (`grant-via`), and what a
@@ -22995,7 +23092,9 @@
 ::  each folder's index, and the folder's note), less the sensitive
 ::  pages. Grants noted as the page's own (`own-grants`) stay. The
 ::  indexes are written again without the sensitive pages, and each ship
-::  that lost a page is told (+share-tell-do).
+::  that lost a page is told (+share-tell-do). A memory's mark is its own
+::  and covers no key under it, so for a memory at `pax` only it loses
+::  its folder grants, whatever folder made them.
 ++  sens-revoke
   |=  [sk=share-kind:ls root=@ud pax=path]
   =/  m  (fiber:fiber:nexus ,~)
@@ -23004,7 +23103,14 @@
   ;<  sb=path  bind:m  self-base
   ;<  dv=view:nexus  bind:m  (peek:fio (rv up (weld (kind-root:ls sk) pax)) ~)
   ?.  ?=([%ball *] dv)  (pure:m ~)
-  ;<  sens=(set path)  bind:m  (tree-sens sk pax ball.dv)
+  ;<  sens=(set path)  bind:m
+    =/  n  (fiber:fiber:nexus ,(set path))
+    ?-    sk
+        %page  (tree-sens sk | pax ball.dv)
+        %know
+      ;<  s=?  bind:n  (item-sensitive sk pax)
+      (pure:n ?:(s (silt ~[`path`~]) ~))
+    ==
   ?:  =(~ sens)  (pure:m ~)
   ;<  h0=holds:ls  bind:m  holds-now
   ::  folder grants to ships (+revoke-folder-grants, but only these pages,
@@ -23077,7 +23183,7 @@
     ;<  *  bind:m  (ug-drop gname (silt ~[dr]))
     ;<  fv=view:nexus  bind:m  (peek:fio (rv up (weld (kind-root:ls sk) frel)) ~)
     ?.  ?=([%ball *] fv)  $(over t.over)
-    ;<  fs=(set path)  bind:m  (tree-sens sk frel ball.fv)
+    ;<  fs=(set path)  bind:m  (tree-sens sk | frel ball.fv)
     =/  all=(list [p=path page=?])
       (skip (collect-tree-of sk ball.fv ~) |=([p=path page=?] ?=(~ p)))
     =/  at  |=(r=path :(weld pre frel r))
@@ -23090,8 +23196,8 @@
       ^-  (list road:tarball)
       :-  [%& %& (at ~) %'dir-index']
       (turn ~(tap in (folder-subs:ls all)) |=(p=path `road:tarball`[%& %& (at p) %'dir-index']))
-    ;<  *  bind:m  (ug-merge gname ~ (~(uni in codes) idx) ?.(ed.i.over ~ codes))
-    ;<  ~  bind:m  (folder-grant-do sk frel gname ?:(ed.i.over 'edit' 'read'))
+    ;<  *  bind:m  (ug-merge gname ~ (~(uni in codes) idx) (kind-make sk ?.(ed.i.over ~ codes)))
+    ;<  ~  bind:m  (folder-grant-do sk | frel gname ?:(ed.i.over 'edit' 'read'))
     ;<  ~  bind:m  (write-dir-index sk root frel)
     $(over t.over)
   ::  the indexes above and below no longer list them
@@ -23118,10 +23224,10 @@
   $(ps t.ps)
 ::  +folder-grant-do: the folder at `pax` notes its grant to group `g`
 ::  (`share-grants`), and each page under it the folder granted
-::  (`grant-via`), which a move out takes back. A sensitive page is never
-::  granted by a folder (+share-folder-with), so it notes nothing.
+::  (`grant-via`), which a move out takes back. An item the grant leaves
+::  out (+tree-sens, `at-share` as there) notes nothing.
 ++  folder-grant-do
-  |=  [sk=share-kind:ls pax=path g=@t mode=@t]
+  |=  [sk=share-kind:ls at-share=? pax=path g=@t mode=@t]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ?.  (mode-ok:ls mode)  (pure:m ~)
@@ -23135,7 +23241,7 @@
     (~(put by old) g mode)
   ;<  dv=view:nexus  bind:m  (peek:fio (rv up fdir) ~)
   ?.  ?=([%ball *] dv)  (pure:m ~)
-  ;<  sens=(set path)  bind:m  (tree-sens sk pax ball.dv)
+  ;<  sens=(set path)  bind:m  (tree-sens sk at-share pax ball.dv)
   =/  rels=(list path)
     %+  murn  (collect-tree-of sk ball.dv ~)
     |=([p=path page=?] ?:(&(?=(^ p) page !(~(has in sens) p)) `p ~))
@@ -23213,7 +23319,7 @@
     ?~  l  (pure:m ~)
     ;<  *  bind:m
       %:  ug-merge  g.i.l  ~  pk
-        ?.(=('edit' md.i.l) ~ (silt ~[code]))
+        (kind-make sk ?.(=('edit' md.i.l) ~ (silt ~[code])))
       ==
     $(l t.l)
   ?^  dir  $(dir (snip `path`dir))
@@ -23231,7 +23337,7 @@
   =/  todo=(list path)  (index-ups:ls pdir ixs)
   |-  ^-  form:m
   ?^  todo
-    ;<  ~  bind:m  (write-dir-index-in sk root i.todo |)
+    ;<  ~  bind:m  (write-dir-index-in sk | root i.todo |)
     $(todo t.todo)
   ::  its ships list the folder whole (%dir), so the page needs no notice
   ::  of its own. Once the indexes list it, they are told the highest
@@ -23477,7 +23583,9 @@
 ::  the pages under it are not told one by one (+holds-trim:ls).
 ::  Read before and after a grant or a revoke, so +tell-holds tells just
 ::  the difference. Soft, as +move-grants-in: an install that refused the
-::  usergroup road holds nothing here, and tells nothing.
+::  usergroup road holds nothing here, and tells nothing. A memory's
+::  edit is in its records, not the weir (+know-may-edit): its entry
+::  road is edit for a group when its own grant or its folders' is.
 ++  holds-now
   =/  m  (fiber:fiber:nexus ,holds:ls)
   ^-  form:m
@@ -23487,21 +23595,46 @@
   ;<  vw=(unit view:nexus)  bind:m  (peek-soft:io [%& %| ub] ~)
   ?.  ?=([~ %ball *] vw)  (pure:m ~)
   =/  ours  |=(p=path ?=(^ (kind-rel:ls sb p)))
-  =/  gs=(list [g=@t who=(set @p) w=weir:nexus])
-    %+  murn  (all-groups / ball.u.vw)
-    |=  [rel=path gb=ball:tarball]
-    ^-  (unit [@t (set @p) weir:nexus])
-    =/  nm=tape  ?~(rel "" (trip (rear rel)))
-    =/  g=@t  (crip (scag (sub (max 4 (lent nm)) 4) nm))
-    =/  fils  ?~(fil.gb ~ contents.u.fil.gb)
-    =/  ws  (~(get by fils) %'who.ships')
-    =/  hw  (~(get by fils) %'how.weir')
-    ?~  ws  ~
-    ?~  hw  ~
-    =/  who  (mole |.(;;((set @p) (sang-noun:tarball sang.u.ws))))
-    =/  w  (mole |.(;;(weir:nexus (sang-noun:tarball sang.u.hw))))
-    ?.  &(?=([~ ^] who) ?=(^ w))  ~
-    `[g u.who u.w]
+  =/  gs=(list [g=@t who=(set @p) w=weir:nexus])  (ug-groups ball.u.vw)
+  ::  each memory a group peeks, its own grants and its folders' share
+  ::  grants, each read once
+  ::  ponytail: one own-grants read per memory held, on each grant. A
+  ::  deep read of the vault if a big memory share makes grants slow.
+  =/  keys=(list path)
+    %~  tap  in
+    %-  ~(gas in *(set path))
+    %-  zing
+    %+  turn  gs
+    |=  [* * w=weir:nexus]
+    (murn ~(tap in peek.w) |=(r=road:tarball (entry-key sb r)))
+  =|  kown=(map path (map @t @t))
+  =|  fsg=(map path (map @t @t))
+  |-  ^-  form:m
+  ?^  keys
+    ;<  own=(map @t @t)  bind:m  (read-own-grants %know i.keys)
+    =/  ds=(list path)
+      (turn (gulf 0 (dec (lent i.keys))) |=(n=@ud (scag n `path`i.keys)))
+    |-  ^-  form:m
+    ?^  ds
+      ?:  (~(has by fsg) i.ds)  $(ds t.ds)
+      ;<  gm=(map @t @t)  bind:m  (read-share-grants %know i.ds)
+      $(ds t.ds, fsg (~(put by fsg) i.ds gm))
+    ^$(keys t.keys, kown (~(put by kown) i.keys own))
+  ::  the memories group `g` (`w` its weir) may edit, by entry path
+  =/  know-edit
+    |=  [g=@t w=weir:nexus]
+    ^-  (set path)
+    %-  ~(gas in *(set path))
+    %+  murn  ~(tap in peek.w)
+    |=  r=road:tarball
+    ^-  (unit path)
+    =/  k=(unit path)  (entry-key sb r)
+    ?~  k  ~
+    ?.  ?=([%& %& *] r)  ~
+    =/  own=@t  (~(gut by (~(gut by kown) u.k ~)) g '')
+    =/  fold=@t  (~(gut by (grants-above:ls fsg u.k)) g '')
+    ?.  =('edit' (mode-max:ls own fold))  ~
+    `(snoc path.p.p.r name.p.p.r)
   ::  each folder road's pages, read once however many groups name it
   =/  dirs=(list path)
     %~  tap  in
@@ -23588,7 +23721,64 @@
   %-  pure:m
   %-  holds-of:ls
   %+  turn  gs
-  |=([g=@t who=(set @p) w=weir:nexus] [who (pages peek.w) (pages make.w) (whole g w)])
+  |=  [g=@t who=(set @p) w=weir:nexus]
+  [who (pages peek.w) (~(uni in (pages make.w)) (know-edit g w)) (whole g w)]
+::  +ug-groups: each group in a usergroups ball with ships and a weir,
+::  by name
+++  ug-groups
+  |=  ug=ball:tarball
+  ^-  (list [g=@t who=(set @p) w=weir:nexus])
+  %+  murn  (all-groups / ug)
+  |=  [rel=path gb=ball:tarball]
+  ^-  (unit [@t (set @p) weir:nexus])
+  =/  nm=tape  ?~(rel "" (trip (rear rel)))
+  =/  g=@t  (crip (scag (sub (max 4 (lent nm)) 4) nm))
+  =/  fils  ?~(fil.gb ~ contents.u.fil.gb)
+  =/  ws  (~(get by fils) %'who.ships')
+  =/  hw  (~(get by fils) %'how.weir')
+  ?~  ws  ~
+  ?~  hw  ~
+  =/  who  (mole |.(;;((set @p) (sang-noun:tarball sang.u.ws))))
+  =/  w  (mole |.(;;(weir:nexus (sang-noun:tarball sang.u.hw))))
+  ?.  &(?=([~ ^] who) ?=(^ w))  ~
+  `[g u.who u.w]
+::  +entry-key: the key of the memory whose entry road is `r`, ~ for any
+::  other road
+++  entry-key
+  |=  [sb=path r=road:tarball]
+  ^-  (unit path)
+  ?.  ?=([%& %& *] r)  ~
+  ?.  =((kind-leaf:ls %know) name.p.p.r)  ~
+  =/  kr  (kind-rel:ls sb path.p.p.r)
+  ?.  ?=([~ %know ^] kr)  ~
+  `rel.u.kr
+::  +know-may-edit: may `who` edit the memory at `key`? Edit is in the
+::  records, never the weir: a group that holds `who` and peeks the
+::  entry, with an own or folder grant of edit (+know-edit-ok:ls).
+++  know-may-edit
+  |=  [who=@p key=path]
+  =/  m  (fiber:fiber:nexus ,?)
+  ^-  form:m
+  ;<  sb=path  bind:m  self-base
+  ;<  ub=path  bind:m  ug-dir
+  ;<  vw=(unit view:nexus)  bind:m  (peek-soft:io [%& %| ub] ~)
+  ?.  ?=([~ %ball *] vw)  (pure:m |)
+  =/  er=road:tarball
+    [%& %& :(weld sb (kind-root:ls %know) key) (kind-leaf:ls %know)]
+  =/  gs=(list [g=@t ships=(set @p) held=?])
+    %+  turn  (ug-groups ball.u.vw)
+    |=([g=@t ws=(set @p) w=weir:nexus] [g ws (~(has in peek.w) er)])
+  ;<  own=(map @t @t)  bind:m  (read-own-grants %know key)
+  ;<  fold=(map @t @t)  bind:m
+    =/  n  (fiber:fiber:nexus ,(map @t @t))
+    =/  l  gs
+    =|  acc=(map @t @t)
+    |-  ^-  form:n
+    ?~  l  (pure:n acc)
+    ?.  &(held.i.l (~(has in ships.i.l) who))  $(l t.l)
+    ;<  md=@t  bind:n  (folders-mode %know g.i.l key)
+    $(l t.l, acc (~(put by acc) g.i.l md))
+  (pure:m (know-edit-ok:ls who gs own fold))
 ::  +tell-holds-do: writer-only version of +tell-holds. Sends share notices
 ::  directly via +share-tell-do without poking /main.sig.
 ++  tell-holds-do
@@ -23755,10 +23945,9 @@
   (acl-res-put up rid [%ok ~])
 ::  +apply-acl-share-page: share one page with a ship atomically in /main.sig.
 ++  apply-acl-share-page
-  |=  [root=@ud rid=@ta shp=@p mode=@t pax=path]
+  |=  [root=@ud rid=@ta sk=share-kind:ls shp=@p mode=@t pax=path]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
-  =/  sk=share-kind:ls  %page
   ;<  up=@ud  bind:m  nexus-up
   ;<  bans=banned:ls  bind:m  read-banned
   ?:  (is-banned:ls bans shp)
@@ -23772,6 +23961,7 @@
     :^    gname
         (~(gas in *(set @p)) ~[shp])
       (~(gas in *(set road:tarball)) ~[croad])
+    %+  kind-make  sk
     ?.  =('edit' mode)  ~
     (~(gas in *(set road:tarball)) ~[croad])
   ?.  ok  (acl-res-put up rid [%refused ~])
@@ -23781,10 +23971,9 @@
   (acl-res-put up rid [%ok ~])
 ::  +apply-acl-share-folder: share one folder with a group atomically in /main.sig.
 ++  apply-acl-share-folder
-  |=  [root=@ud rid=@ta gname=@t who=(set @p) mode=@t pax=path tell=?]
+  |=  [root=@ud rid=@ta sk=share-kind:ls gname=@t who=(set @p) mode=@t pax=path tell=?]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
-  =/  sk=share-kind:ls  %page
   ;<  up=@ud  bind:m  nexus-up
   ;<  bans=banned:ls  bind:m  read-banned
   ?:  (lien ~(tap in who) |=(w=@p (is-banned:ls bans w)))
@@ -23794,10 +23983,9 @@
   (acl-res-put up rid [%ok ~])
 ::  +apply-acl-unshare-file: unshare a page or folder from a ship in /main.sig.
 ++  apply-acl-unshare-file
-  |=  [root=@ud rid=@ta shp=@p pax=path]
+  |=  [root=@ud rid=@ta sk=share-kind:ls shp=@p pax=path]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
-  =/  sk=share-kind:ls  %page
   ;<  up=@ud  bind:m  nexus-up
   =/  pdir=path  (weld (kind-root:ls sk) pax)
   =/  gname=@t  (crip (slag 1 (scow %p shp)))

@@ -17,6 +17,7 @@
 /<  *   /lib/lattice-eval-types.hoon
 /<  ft  /lib/lattice-forum-types.hoon
 /<  ll  /lib/lattice-link.hoon
+/<  ls  /lib/lattice-share.hoon
 |%
 ::  +$  eval-action: page writes poked at the writer fiber (main.sig).
 ::
@@ -180,9 +181,9 @@
       [%acl-forum-member rid=@ta nom=@ta who=@p add=?]
       [%acl-group-save rid=@ta gname=@t who=(set @p) pkp=(list path) mkp=(list path) v2=?]
       [%acl-group-del rid=@ta gname=@t]
-      [%acl-share-page rid=@ta shp=@p mode=@t pax=path]
-      [%acl-share-folder rid=@ta gname=@t who=(set @p) mode=@t pax=path tell=?]
-      [%acl-unshare-file rid=@ta shp=@p pax=path]
-      [%acl-move-grants from=path to=(unit path) own=?]
+      [%acl-share-page rid=@ta sk=share-kind:ls shp=@p mode=@t pax=path]
+      [%acl-share-folder rid=@ta sk=share-kind:ls gname=@t who=(set @p) mode=@t pax=path tell=?]
+      [%acl-unshare-file rid=@ta sk=share-kind:ls shp=@p pax=path]
+      [%acl-move-grants sk=share-kind:ls from=path to=(unit path) own=?]
   ==
 --

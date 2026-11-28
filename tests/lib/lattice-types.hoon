@@ -85,10 +85,10 @@
         [%acl-forum-member %r3 %board ~nec &]
         [%acl-group-save %r4 'g' (silt ~[~nec]) ~[/apps/a] ~ &]
         [%acl-group-del %r5 'g']
-        [%acl-share-page %r6 ~nec 'read' /notes]
-        [%acl-share-folder %r7 'nec' (silt ~[~nec]) 'edit' /docs &]
-        [%acl-unshare-file %r8 ~nec /notes]
-        [%acl-move-grants /a `/b |]
+        [%acl-share-page %r6 %page ~nec 'read' /notes]
+        [%acl-share-folder %r7 %page 'nec' (silt ~[~nec]) 'edit' /docs &]
+        [%acl-unshare-file %r8 %page ~nec /notes]
+        [%acl-move-grants %page /a `/b |]
     ==
   ;:  weld
     (expect-eq !>(cmd) !>(cmd2))
