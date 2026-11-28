@@ -2890,7 +2890,7 @@
         ;<  gix=(unit (map @t title-row:ls))  bind:m
           ?:  |(=(ship.u.ref our) ?=(~ rel.u.ref))
             (pure:(fiber:fiber:nexus ,(unit (map @t title-row:ls))) ~)
-          (peer-dir-index ship.u.ref rel.u.ref)
+          (peer-dir-index %page ship.u.ref rel.u.ref)
         =/  grows=(list dir-row:ls)
           ?~(gix ~ (dir-rows:ls (titles-keys:ls u.gix) rel.u.ref by-date))
         ?^  grows
@@ -3827,18 +3827,25 @@
     (know-shares-json eyre-id args)
   ::  shared-with-me: the notices other ships sent us. Claims, not
   ::  capabilities. Opening one is what proves the grant is still real.
+  ::  A row whose path names a page or a memory also says which (kind),
+  ::  its page name or key (rel) and whether it is a folder (dir).
       [%'GET' %shared-with-me]
     ;<  sh=shared:ls  bind:m  read-shared
     %+  send-json  eyre-id
     :-  %a
     %+  turn  sh
     |=  e=entry:ls
+    =/  nk=(unit [sk=share-kind:ls rel=path dir=?])  (notice-kind:ls pax.e)
     %-  pairs:enjs:format
-    :~  ['host' s+(scot %p host.e)]
-        ['path' s+(spat pax.e)]
-        ['mode' s+mode.e]
-        ['when' s+(scot %da when.e)]
-    ==
+    %+  weld
+      :~  ['host' s+(scot %p host.e)]
+          ['path' s+(spat pax.e)]
+          ['mode' s+mode.e]
+          ['when' s+(scot %da when.e)]
+      ==
+    ^-  (list [@t json])
+    ?~  nk  ~
+    ~[['kind' s+sk.u.nk] ['rel' s+(spat rel.u.nk)] ['dir' b+dir.u.nk]]
       [%'POST' %shared-with-me-del]
     =/  hp-t=(unit @t)  (~(get by args) 'host')
     ?~  hp-t  (send-err eyre-id 400 'missing host')
@@ -3947,11 +3954,17 @@
     ;<  fs=(list fold:ls)  bind:m  read-folds
     (send-json eyre-id a+(turn fs fold-json))
   ::  folder-pages: a peer's folder read now (+read-fold), its pages by
-  ::  key, for a folder entry in shared with me. Nothing is kept.
+  ::  key, for a folder entry in shared with me. Nothing is kept. kind=know
+  ::  reads a memory folder's dir-index instead, each key a memory key.
+  ::  That index holds only what we may see, so nothing filters it again.
       [%'GET' %folder-pages]
     =/  fa  (fold-args args)
     ?:  ?=(%| -.fa)  (send-err eyre-id 400 p.fa)
-    ;<  rows=(unit (map @t title-row:ls))  bind:m  (read-fold p.fa)
+    =/  kt=@t  (~(gut by args) 'kind' 'page')
+    ?.  ?=(?(%page %know) kt)  (send-err eyre-id 400 'bad kind')
+    ;<  rows=(unit (map @t title-row:ls))  bind:m
+      ?:  ?=(%page kt)  (read-fold p.fa)
+      (peer-dir-index %know p.fa)
     ?~  rows  (send-err eyre-id 404 'the folder does not read')
     %+  send-json  eyre-id
     :-  %a
@@ -15983,7 +15996,7 @@
   =/  m  (fiber:fiber:nexus ,(unit (map @t title-row:ls)))
   ^-  form:m
   ?~  rel  (pure:m ~)
-  ;<  gix=(unit (map @t title-row:ls))  bind:m  (peer-dir-index shp rel)
+  ;<  gix=(unit (map @t title-row:ls))  bind:m  (peer-dir-index %page shp rel)
   ?^  gix  (pure:m gix)
   ;<  tits=(map @t title-row:ls)  bind:m  (read-titles-any shp)
   =/  pub=(map @t title-row:ls)  (fold-under:ls tits rel)
@@ -19162,10 +19175,12 @@
 ::  urb_read). The same reads, in the same order, as the reader's %pub
 ::  branch: a folder with pages published under it, a published page or a
 ::  folder's index, a page the peer shared with this ship (its weir is the
-::  ACL), a folder it shared (its dir-index). A forum address reads the
-::  board or thread the host lets this ship read. Our own unpublished page
-::  reads through the key's page scope, like page-source. list=1 lists
-::  what is published under the address (the ship's root when bare).
+::  ACL), a folder it shared (its dir-index). A /k/ address reads a
+::  memory or memory folder the peer shared with this ship (+urb-know). A
+::  forum address reads the board or thread the host lets this ship read.
+::  Our own unpublished page reads through the key's page scope, like
+::  page-source. list=1 lists what is published under the address (the
+::  ship's root when bare).
 ::  Errors name the cause: 504 the ship does not answer, 404 nothing there
 ::  for this ship, 403 the key's scope.
 ::
@@ -19218,6 +19233,8 @@
     =/  to=path  (unfold-base:lu u.pb pax)
     ?:  &(?=(^ key) !(may-path:ky u.key [%ship shp] to %read))
       (send-err eyre-id 403 'outside this key\'s scope')
+    =/  kr=(unit path)  (strip-prefix:lu know-prefix:lu pax)
+    ?^  kr  (urb-know eyre-id hed shp to u.kr =('/' (rear (trip u.raw))))
     ::  a page's address names its dir; the text is its code grub
     =/  fp=path  ?~(pr to (snoc to %code))
     ?~  fp  (send-err eyre-id 400 'empty path')
@@ -19266,7 +19283,7 @@
       ;<  gix=(unit (map @t title-row:ls))  bind:m
         ?:  |(?=(^ rows) own ?=(~ dir) !wide)
           (pure:(fiber:fiber:nexus ,(unit (map @t title-row:ls))) ~)
-        (peer-dir-index shp dir)
+        (peer-dir-index %page shp dir)
       =?  rows  ?=(^ gix)  (dir-rows:ls (titles-keys:ls u.gix) dir |)
       ?~  rows  (send-err eyre-id 404 'nothing published or shared with this ship there')
       (urb-send-folder eyre-id hed shp dir rows gix)
@@ -19324,7 +19341,7 @@
     ;<  gix=(unit (map @t title-row:ls))  bind:m
       ?:  |(own ?=(~ rel) !wide)
         (pure:(fiber:fiber:nexus ,(unit (map @t title-row:ls))) ~)
-      (peer-dir-index shp rel)
+      (peer-dir-index %page shp rel)
     =/  grows=(list dir-row:ls)
       ?~(gix ~ (dir-rows:ls (titles-keys:ls u.gix) rel |))
     ?^  grows  (urb-send-folder eyre-id hed shp rel grows gix)
@@ -19441,6 +19458,57 @@
   %+  weld  hed
   ^-  (list [@t json])
   ~[['kind' s+'folder'] ['path' s+(spat dir)] ['entries' a+(turn rows ent)]]
+::  +urb-know: a peer's memory by its /k/ address, its body as Markdown,
+::  or else the memory folder there, its dir-index rows each with its /k/
+::  url. `to` is the key's dir on the peer. `dir` is a trailing slash on
+::  the address, which reads only the folder, since a key can be both a
+::  memory and a folder. The peer's weir decides what reads, and its
+::  index holds only what this ship may see.
+++  urb-know
+  |=  [eyre-id=@ta hed=(list [@t json]) shp=@p to=path key=path dir=?]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  =/  nope  'not found, or not shared with this ship'
+  ?~  key  (send-err eyre-id 404 nope)
+  ;<  fv=(unit view:nexus)  bind:m
+    ?:  dir  (pure:(fiber:fiber:nexus ,(unit view:nexus)) ~)
+    (peek-remote-wait-in [%& %& to (kind-leaf:ls %know)] shp ~s8)
+  =/  bo=(unit @t)
+    ?.  ?=([~ %file *] fv)  ~
+    ?.  =([/lattice %know-entry] p.sang.u.fv)  ~
+    (mole |.(-:;;([body=@t *] (sang-noun:tarball sang.u.fv))))
+  ?^  bo
+    %+  send-json  eyre-id
+    %-  pairs:enjs:format
+    %+  weld  hed
+    ^-  (list [@t json])
+    :~  ['kind' s+'page']
+        ['shared' b+&]
+        ['path' s+(spat key)]
+        ['mode' s+'md']
+        ['body' s+u.bo]
+        ['size' (numb:enjs:format (met 3 u.bo))]
+    ==
+  ;<  gix=(unit (map @t title-row:ls))  bind:m  (peer-dir-index %know shp key)
+  ?~  gix  (send-err eyre-id 404 nope)
+  =/  ks=(list [rel=path when=@da])
+    %+  sort  (titles-keys:ls u.gix)
+    |=([a=[rel=path *] b=[rel=path *]] (aor (spat rel.a) (spat rel.b)))
+  =/  ent
+    |=  [rel=path when=@da]
+    ^-  json
+    %-  pairs:enjs:format
+    :~  ['name' s+(spat rel)]
+        ['url' s+(en-urb:lu shp (weld know-prefix:lu rel))]
+        ['folder' b+|]
+        ['title' s+(spat rel)]
+        ['when' s+(scot %da when)]
+    ==
+  %+  send-json  eyre-id
+  %-  pairs:enjs:format
+  %+  weld  hed
+  ^-  (list [@t json])
+  ~[['kind' s+'folder'] ['path' s+(spat key)] ['entries' a+(turn ks ent)]]
 ::  +urb-own-page: our own page by its urb:// address, published or not,
 ::  through the key's page scope and sensitive gate (page-source's rules)
 ++  urb-own-page
@@ -23036,16 +23104,18 @@
   ?.  ?=([~ %file *] ms)  (pure:m ~)
   =/  c=(unit @t)  (mole |.(;;(@t (sang-noun:tarball sang.u.ms))))
   (pure:m ?~(c ~ (peer-titles:ls u.c)))
-::  +peer-dir-index: the dir-index of a folder on `shp` (+write-dir-index),
-::  ~ when its weir does not let us read it or it has none
+::  +peer-dir-index: the dir-index of a folder of kind `sk` on `shp`
+::  (+write-dir-index), ~ when its weir does not let us read it or it has
+::  none
 ++  peer-dir-index
-  |=  [shp=@p rel=path]
+  |=  [sk=share-kind:ls shp=@p rel=path]
   =/  m  (fiber:fiber:nexus ,(unit (map @t title-row:ls)))
   ^-  form:m
   ;<  base=(unit path)  bind:m  (peer-base-cached shp)
   ?~  base  (pure:m ~)
   ;<  ms=(unit view:nexus)  bind:m
-    (peek-remote-wait-in [%& %& :(weld u.base /page rel) %'dir-index'] shp ~s8)
+    =/  dir=path  :(weld u.base (kind-root:ls sk) rel)
+    (peek-remote-wait-in [%& %& dir %'dir-index'] shp ~s8)
   ?.  ?=([~ %file *] ms)  (pure:m ~)
   =/  c=(unit @t)  (mole |.(;;(@t (sang-noun:tarball sang.u.ms))))
   ?~  c  (pure:m ~)

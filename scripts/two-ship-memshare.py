@@ -12,6 +12,12 @@ or a record. A group grant works, and the group editor neither shows nor
 takes /know lines. No weir on A holds a make road under /know. An agent
 key cannot share. An unshare closes the entry again.
 
+Later parts: the writer keeps grants in step with saves, moves, deletes
+and restores, and B's edits land through A's writer. B's shared with me
+lists each memory and memory folder with its kind, key and whether it is
+a folder, /folder-pages?kind=know and urb_read read them, and a ban
+clears the list.
+
 Seeds memories under memshare-<pid>/ and deletes them at the end.
 gate.mjs runs it with --two-ship. Exits non-zero on any failure.
 """
@@ -507,17 +513,87 @@ def main():
     settle('banned cannot edit')
     check("banned cannot edit: A's body is unchanged", aread('e1') == mine, aread('e1'))
 
+    # ── part 4: the receiver lists, opens and reads memories ──
+    # The ban in part 3 took every grant B had, and a move or a delete
+    # tells B nothing, so B's list still names keys from parts 1-3. Those
+    # rows go first. one (moved to one-moved in part 2) is shared again.
+    # A fresh folder f4 stands in for f, which shared again now would take
+    # in f/s3: f4/p, f4/s1 and f4/s2 at share time, f4/s3 sensitive after.
+    def swm():
+        st, txt = b('GET', '/apps/lattice/shared-with-me')
+        rows = js(txt)
+        return [e for e in rows if e.get('host') == ship_a and f'/know/vault/{NS}/' in (e.get('path') or '')] \
+            if isinstance(rows, list) else []
+
+    for e in swm():
+        b('POST', f'/apps/lattice/shared-with-me-del?host={q(ship_a)}&path={q(e["path"])}')
+    save('f4/p', 'memshare plain f4 p')
+    save('f4/s1', SEN + 'f4 s1')
+    save('f4/s2', SEN + 'f4 s2')
+    until('part 4: f4 seeded', lambda: True if lat('GET', f'know-read?key={q(NS + "/f4/s2")}')[0] == 200
+          else lat('GET', f'know-read?key={q(NS + "/f4/s2")}')[0])
+    st, txt = share('one-moved', 0, WHO)
+    check('part 4: one-moved shared with B again', st == 200, f'{st} {txt[:200]}')
+    st, txt = share('f4', 1, WHO, sens=2)
+    check('part 4: f4 shared with B', st == 200, f'{st} {txt[:200]}')
+    save('f4/s3', SEN + 'f4 s3')
+    save('f4/p2', 'memshare plain f4 p2')
+    until('part 4: B reads f4/p2', lambda: reads('f4/p2', 'plain f4 p2'))
+
+    # ── listed ──
+    def row(k):
+        return next((e for e in swm() if e.get('rel') == f'/{NS}/{k}'), None)
+
+    def listed():
+        m, f = row('one-moved'), row('f4')
+        ok = (m and m.get('kind') == 'know' and m.get('dir') is False
+              and f and f.get('kind') == 'know' and f.get('dir') is True)
+        return True if ok else f'one-moved {m} f4 {f} of {swm()}'
+    until('listed', listed, secs=60)
+
+    # ── folder rows ── (s1 and s2 were there at share time, s3 came later)
+    f4 = {f'/{NS}/f4/{k}' for k in ('p', 's1', 's2', 'p2')}
+    st, txt = b('GET', f'/apps/lattice/folder-pages?host={q(ship_a)}&path={q("/" + NS + "/f4")}&kind=know')
+    got = {r.get('key') for r in js(txt)} if isinstance(js(txt), list) else None
+    check('folder rows', got == f4, f'{st} {txt[:300]}')
+
+    # ── urb_read ──
+    def uread(u):
+        st, txt = b('GET', f'/apps/lattice/urb-read?url={q(u, safe="")}')
+        return st, js(txt) or {}, txt
+    st, j, txt = uread(f'urb://{ship_a}/k/{NS}/one-moved')
+    check('urb_read memory', st == 200 and j.get('mode') == 'md' and 'memshare one body' in (j.get('body') or ''),
+          f'{st} {txt[:300]}')
+    st, j, txt = uread(f'urb://{ship_a}/k/{NS}/f4/')
+    urls = {e.get('url') for e in j.get('entries') or []}
+    check('urb_read folder', st == 200 and j.get('kind') == 'folder'
+          and urls == {f'urb://{ship_a}/k{k}' for k in f4}, f'{st} {txt[:300]}')
+    st, j, txt = uread(f'urb://{ship_a}/k/{NS}/f4/s1')
+    check("urb_read folder: a row's address reads its memory", st == 200 and 'f4 s1' in (j.get('body') or ''),
+          f'{st} {txt[:300]}')
+    st, j, txt = uread(f'urb://{ship_a}/k/{NS}/two')
+    check('urb_read: a memory never shared answers 404', st == 404, f'{st} {txt[:300]}')
+
+    # ── ban clears ──
+    check('ban clears: B lists rows from A before the ban', bool(swm()), 'no rows')
+    st, txt = lat('POST', f'ban?ship={q(ship_b)}')
+    check('ban clears: ban answers 200', st == 200, f'{st} {txt[:200]}')
+    until('ban clears', lambda: True if not swm() else [e.get('path') for e in swm()], secs=60)
+    st, txt = lat('POST', f'unban?ship={q(ship_b)}')
+    check('ban clears: unban answers 200', st == 200, f'{st} {txt[:200]}')
+
     # ── clean up ──
     if kid:
         lat('POST', f'key-revoke?id={q(kid)}')
     share('one2', 0, f'group={G}', verb='unshare-file')
-    for k, d in (('a', 0), ('c', 1), ('f', 1), ('s', 0), ('one-moved', 0), ('e1', 0), ('e2', 0), ('r1', 0)):
+    for k, d in (('a', 0), ('c', 1), ('f', 1), ('s', 0), ('one-moved', 0), ('e1', 0), ('e2', 0), ('r1', 0),
+                 ('f4', 1)):
         share(k, d, WHO, verb='unshare-file')
     lat('POST', f'share-group-del?name={G}')
     for k in ('one', 'two', 'a', 'a/b', 'c', 'c/d', 'f/p', 'f/s1', 'f/s2', 's',
               'f/x/dir-index', 'f/x/entry', 'f/x/sensitive', 'one2',
               'one-moved', 'f/s3', 'f/s4', 'f/p2', 'f/p3', 'g/p', 'h',
-              'e1', 'e2', 'r1', 'settle'):
+              'e1', 'e2', 'r1', 'settle', 'f4/p', 'f4/s1', 'f4/s2', 'f4/s3', 'f4/p2'):
         lat('POST', f'know-delete?key={q(NS + "/" + k)}')
 
     print(f'{len(fails)} failure(s)' if fails else 'all ok')
