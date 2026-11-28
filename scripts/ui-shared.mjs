@@ -17,6 +17,8 @@ const src = cut(L + '20-state.js', /const collStore = [\s\S]*?\n {2}const paneCo
   + cut(L + '30-tree.js', /const SYSF = \{[\s\S]*?\n {2}\};/, 'SYSF') + '\n'
   + cut(L + '30-tree.js', /function sysFlair\([\s\S]*?\n {2}\}/, 'sysFlair') + '\n'
   + cut(L + '21-tabs.js', /const tabLink = [\s\S]*?\n {2}\};/, 'tabLink') + '\n'
+  + cut(L + '30-tree.js', /function linkFrom\([\s\S]*?\n {2}\}/, 'linkFrom') + '\n'
+  + cut(L + '66-share.js', /const swmUrb = .*/, 'swmUrb') + '\n'
   + read(L + '69-shared.js');
 const check = makeCheck();
 
@@ -122,6 +124,7 @@ const items = [
     { host: '~nec', path: KB + '/page/x/dir-index', mode: 'read', kind: 'know', rel: '/page/x', dir: true },
   ];
   const b = boot(kitems);
+  const ev = (n) => vm.runInContext(n, b.ctx);
   const row = b.pages().find((r) => r.textContent.startsWith('/a/b'));
   check('a memory row is named by its key', !!row && row.textContent === '/a/bedit\u00d7', JSON.stringify(b.rows()));
   check('a memory row has no Move into my pages button',
@@ -132,6 +135,16 @@ const items = [
     JSON.stringify(b.opened) === JSON.stringify([['grub', KB + '/a/b/entry', '~nec']]), JSON.stringify(b.opened));
   check('a memory folder is a folder row named by its key, not a page folder',
     b.rows().some((r) => r.startsWith('fold ') && r.includes('/page/x/')), JSON.stringify(b.rows()));
+
+  check('Copy link on a memory is urb://host/k<key>, a folder with a trailing slash',
+    ev('swmUrb')(kitems[0]) === 'urb://~nec/k/a/b' && ev('swmUrb')(kitems[1]) === 'urb://~nec/k/page/x/',
+    ev('swmUrb')(kitems[0]) + ' ' + ev('swmUrb')(kitems[1]));
+  check('a page row\'s link is unchanged',
+    ev('swmUrb')({ host: '~nec', path: D + '/page/site/logging/code', mode: 'edit' }) === 'urb://~nec/site/logging',
+    ev('swmUrb')({ host: '~nec', path: D + '/page/site/logging/code', mode: 'edit' }));
+  check('the toast and inbox name a memory by its key',
+    ev('sharedName')(KB + '/a/b/entry') === '/a/b' && ev('sharedName')(KB + '/page/x/dir-index') === '/page/x/',
+    ev('sharedName')(KB + '/a/b/entry'));
 
   //  its folder-pages read says kind=know; each memory opens by its key
   const urls = [], got = [], grubs = [];

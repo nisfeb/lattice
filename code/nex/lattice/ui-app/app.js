@@ -7743,7 +7743,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     curFolder = null;
     prevBlank();
     const pg = /\/page\/(.+)\/code$/.exec(p);
-    setOpen(null, { shown: grubShip ? grubShip + ': ' + (pg ? pg[1] : p) : p, readOnly: true,
+    const kn = knowOf(p);
+    setOpen(null, { shown: grubShip ? grubShip + ': ' + (pg ? pg[1] : kn ? kn.key : p) : p, readOnly: true,
       url: '/apps/lattice/app?grub=' + encodeURIComponent(p) +
         (grubShip ? '&ship=' + encodeURIComponent(grubShip) : '') });
   }
@@ -8945,7 +8946,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const lk = linkOf(name);
     return lk ? 'urb://' + linkFrom(lk) : urbUrl(name);
   };
-  const swmUrb = (it) => 'urb://' + linkFrom(it);
+  const swmUrb = (it) => (it.kind === 'know' ? knowUrb(it) : 'urb://' + linkFrom(it));
   const grubUrb = () => {
     const m = grubShip && /\/page\/(.+)\/code$/.exec(grubPath || '');
     return m ? 'urb://' + grubShip + '/' + m[1] : null;
@@ -9434,9 +9435,15 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   });
 
 // ── src/69-shared.js ──────────────────────────────────────────────────────
-  const swmDir = (p) => /\/page\/.+\/dir-index$/.test(p);
+  const knowOf = (p) => {
+    const m = /\/know\/vault(\/.+)\/(entry|dir-index)$/.exec(p);
+    return m ? { key: m[1], dir: m[2] === 'dir-index' } : null;
+  };
+  const swmDir = (p) => !knowOf(p) && /\/page\/.+\/dir-index$/.test(p);
   const swmRel = (p) => '/' + /\/page\/(.+)\/dir-index$/.exec(p)[1];
   const sharedName = (p) => {
+    const k = knowOf(p);
+    if (k) return k.key + (k.dir ? '/' : '');
     if (swmDir(p)) return swmRel(p).slice(1) + '/';
     const m = /\/page\/(.+)\/code$/.exec(p);
     return m ? m[1] : p.replace(/^\/+/, '');
@@ -9444,6 +9451,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   const isKnow = (it) => it.kind === 'know';
   const itDir = (it) => (isKnow(it) ? !!it.dir : swmDir(it.path));
   const itName = (it) => (isKnow(it) ? it.rel + (it.dir ? '/' : '') : sharedName(it.path));
+  const knowUrb = (it) => 'urb://' + it.host + '/k' + it.rel + (it.dir ? '/' : '');
   const knowGrub = (path, key) => path.slice(0, path.indexOf('/know/vault')) + '/know/vault' + key + '/entry';
   const swmRead = (host, rel) => api + '?url=' + encodeURIComponent('urb://' + host + rel);
   async function loadShared(bg = false) {

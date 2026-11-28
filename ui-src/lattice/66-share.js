@@ -90,7 +90,7 @@
     const lk = linkOf(name);
     return lk ? 'urb://' + linkFrom(lk) : urbUrl(name);
   };
-  const swmUrb = (it) => 'urb://' + linkFrom(it);
+  const swmUrb = (it) => (it.kind === 'know' ? knowUrb(it) : 'urb://' + linkFrom(it));
   // a grub open from another ship is a shared page when it is a page's code
   const grubUrb = () => {
     const m = grubShip && /\/page\/(.+)\/code$/.exec(grubPath || '');

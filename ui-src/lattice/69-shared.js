@@ -9,9 +9,17 @@
   // base is wherever lattice is installed there, so only the tail is read.
   // A folder shared whole is one entry naming its index grub,
   // <their base>/page/<folder>/dir-index, and reads as <folder>/.
-  const swmDir = (p) => /\/page\/.+\/dir-index$/.test(p);
+  // a memory path, <base>/know/vault/<key>/entry or .../dir-index: its key
+  // (leading slash) and whether it is a folder, else null
+  const knowOf = (p) => {
+    const m = /\/know\/vault(\/.+)\/(entry|dir-index)$/.exec(p);
+    return m ? { key: m[1], dir: m[2] === 'dir-index' } : null;
+  };
+  const swmDir = (p) => !knowOf(p) && /\/page\/.+\/dir-index$/.test(p);
   const swmRel = (p) => '/' + /\/page\/(.+)\/dir-index$/.exec(p)[1];
   const sharedName = (p) => {
+    const k = knowOf(p);
+    if (k) return k.key + (k.dir ? '/' : '');
     if (swmDir(p)) return swmRel(p).slice(1) + '/';
     const m = /\/page\/(.+)\/code$/.exec(p);
     return m ? m[1] : p.replace(/^\/+/, '');
@@ -25,6 +33,9 @@
   const isKnow = (it) => it.kind === 'know';
   const itDir = (it) => (isKnow(it) ? !!it.dir : swmDir(it.path));
   const itName = (it) => (isKnow(it) ? it.rel + (it.dir ? '/' : '') : sharedName(it.path));
+  // a memory's address, as urb_read decodes it: /k<key>, a folder with a
+  // trailing slash (a key can be both)
+  const knowUrb = (it) => 'urb://' + it.host + '/k' + it.rel + (it.dir ? '/' : '');
   const knowGrub = (path, key) => path.slice(0, path.indexOf('/know/vault')) + '/know/vault' + key + '/entry';
   // the reader on urb://<host><rel>, a folder's index with a trailing /
   const swmRead = (host, rel) => api + '?url=' + encodeURIComponent('urb://' + host + rel);
