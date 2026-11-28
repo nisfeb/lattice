@@ -16224,10 +16224,11 @@
   (apply-comment root u.src now u.na)
 ::  +apply-know-edit: a receiver's save of a memory we share, poked by
 ::  another ship over /know.sig. Who sent it comes from the transport.
-::  The path must name a memory's entry under our base. The writer
-::  checks the grant, the base and the cap (%peer-save in +apply), so
-::  nothing reaches the vault but through it. Refusals are silent, as
-::  in +apply-comment-notice.
+::  The path must name a memory's entry under our base, and the sender
+::  must hold edit on it. The writer checks the grant again, with the
+::  base and the cap (%peer-save in +apply), so nothing reaches the
+::  vault but through it. Refusals are silent, as in
+::  +apply-comment-notice.
 ::
 ++  apply-know-edit
   |=  [=from:fiber:nexus =sage:tarball]
@@ -16245,6 +16246,12 @@
   ?.  ?=([~ %know *] kr)  (pure:m ~)
   =/  key=(unit path)  (code-page:ls %know rel.u.kr)
   ?~  key  (pure:m ~)
+  ::  a sender with no edit grant stops here, before the writer: every
+  ::  writer poke syncs the terms cache and bumps /beacon/know, so any
+  ::  ship could otherwise make every open reader refetch. The writer
+  ::  checks again, against the entry it replaces.
+  ;<  ok=?  bind:m  (know-may-edit u.src u.key)
+  ?.  ok  (pure:m ~)
   (poke-know [%peer-save u.key body.u.ke base.u.ke u.src])
 ++  strip-ship-from-groups
   |=  who=@p

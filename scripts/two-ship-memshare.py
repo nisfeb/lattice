@@ -421,6 +421,17 @@ def main():
         st, txt = a('GET', f'/grubbery/api/peek{sb}/know/vault/{NS}/{k}/')
         return st == 200 and 'sensitive' in ((js(txt) or {}).get('files') or [])
 
+    # A's writer records each refusal as the 'refused' row of faults.json.
+    # No new peer save row across a refused save means the save never
+    # reached the writer. A new row naming the cap means the writer
+    # refused it.
+    def refused():
+        st, txt = a('GET', f'/grubbery/api/peek{sb}/faults.json')
+        return ((js(txt) or {}).get('refused') or {}) if st == 200 else {}
+
+    def unverified(st, j):
+        return st == 202 and j.get('outcome') == 'unverified'
+
     save('e1', 'memshare e1 body')
     save('r1', 'memshare r1 body')
     save('e2', SEN + 'e2')
@@ -456,10 +467,15 @@ def main():
     check("stale is 409: A's body is A's", aread('e1') == mine, aread('e1'))
 
     # ── read cannot edit ──
+    was = refused()
     st, j, txt = rsave('r1', 'memshare r1 from B', brev('r1'))
-    check('read cannot edit', not landed(st, j), f'{st} {txt[:200]}')
+    check('read cannot edit: unverified', unverified(st, j), f'{st} {txt[:200]}')
     settle('read cannot edit')
     check("read cannot edit: A's body is unchanged", aread('r1') == 'memshare r1 body', aread('r1'))
+    # main.sig also refuses stray poke-acks, so only a peer save row counts
+    now = refused()
+    check("read cannot edit: A's writer never saw it",
+          now == was or 'peer save' not in (now.get('what') or ''), f'{was} then {now}')
 
     # ── edit keeps sensitive ──
     plain = 'memshare e2 plain from B'
@@ -472,9 +488,10 @@ def main():
 
     # ── oversize refused ──
     st, j, txt = rsave('e1', 'x' * 1048577, brev('e1'))
-    check('oversize refused', not landed(st, j), f'{st} {txt[:200]}')
+    check('oversize refused: unverified', unverified(st, j), f'{st} {txt[:200]}')
     settle('oversize refused')
     check("oversize refused: A's body is unchanged", aread('e1') == mine, str(aread('e1'))[:200])
+    check("oversize refused: A's writer refused it", 'over the cap' in (refused().get('what') or ''), refused())
 
     # ── banned cannot edit ── (last: a ban takes away every grant B had)
     rev = brev('e1')
@@ -482,7 +499,11 @@ def main():
     check('banned cannot edit: ban answers 200', st == 200, f'{st} {txt[:200]}')
     st, j, txt = rsave('e1', 'memshare e1 from banned B', rev)
     lat('POST', f'unban?ship={q(ship_b)}')
-    check('banned cannot edit', not landed(st, j), f'{st} {txt[:200]}')
+    # Both answers come only from B's peek of e1, before any poke: A
+    # answers a denied peek with no file (404), or not at all (504).
+    err = j.get('error') or ''
+    denied = (st == 404 and 'no such file' in err) or (st == 504 and 'denies the read' in err)
+    check('banned cannot edit: B cannot read it', denied, f'{st} {txt[:200]}')
     settle('banned cannot edit')
     check("banned cannot edit: A's body is unchanged", aread('e1') == mine, aread('e1'))
 
