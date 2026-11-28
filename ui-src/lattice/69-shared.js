@@ -11,8 +11,12 @@
   // <their base>/page/<folder>/dir-index, and reads as <folder>/.
   // a memory path, <base>/know/vault/<key>/entry or .../dir-index: its key
   // (leading slash) and whether it is a folder, else null
+  // A base never holds /page/, so a page whose own name has know/vault in
+  // it (<base>/page/notes/know/vault/x/dir-index) is still a page.
   const knowOf = (p) => {
-    const m = /\/know\/vault(\/.+)\/(entry|dir-index)$/.exec(p);
+    const i = String(p).indexOf('/know/vault/');
+    if (i < 0 || p.slice(0, i).includes('/page/')) return null;
+    const m = /^\/know\/vault(\/.+)\/(entry|dir-index)$/.exec(p.slice(i));
     return m ? { key: m[1], dir: m[2] === 'dir-index' } : null;
   };
   const swmDir = (p) => !knowOf(p) && /\/page\/.+\/dir-index$/.test(p);
@@ -84,12 +88,23 @@
     const t = toastEl = document.createElement('a');
     t.className = 'swtoast';
     t.setAttribute('role', 'status');
+    const kd = knowOf(j.path);
     t.href = swmDir(j.path) ? swmRead(j.host, swmRel(j.path) + '/')
+      : kd && kd.dir ? '#'
       : '/apps/lattice/app?grub=' + encodeURIComponent(j.path) + '&ship=' + encodeURIComponent(j.host);
     t.textContent = j.host + ' shared ' + sharedName(j.path) + ' with you';
     t.title = 'open it';
+    // a memory folder has no page to open: its row, unfolded
+    if (kd && kd.dir) t.onclick = (e) => { e.preventDefault(); revealSwmDir(j.host, j.path); };
     document.body.appendChild(t);
     setTimeout(() => t.remove(), 8000);
+  }
+  // Shared with me, in the Files pane, with this host's folder unfolded
+  function revealSwmDir(host, path) {
+    const open = SWM + '/' + host + '/' + path + ' +';
+    paneColl.set([...paneColl.get().filter((k) => k !== SWM && k !== SWM + '/' + host), open]);
+    paneTab('l', 'files');
+    renderTree();
   }
   // the x at a row's end (the follow list's too, 69x-follow.js)
   function rmX(title, fn) {
@@ -187,7 +202,7 @@
     }
     const lim = swmShown.get(okey) || SWM_ROWS;
     for (const p of pages.slice(0, lim))
-      foldPage(host, rel, p, 3, okey, () => (know ? openGrub(knowGrub(it.path, p.key), host)
+      foldPage(host, rel, p, 3, okey, () => (know ? openIn('grub', knowGrub(it.path, p.key), { ship: host })
         : f && f.ok ? openFoldPage(f, p) : browseIn(swmRead(host, p.key))));
     if (pages.length > lim) moreRow(okey, pages.length - lim, 3);
   }
@@ -225,13 +240,16 @@
         const x = rmX('remove from this list (their grant is untouched)', () => removeShared(it));
         a.append(nm, md, x);
         rowMore(a, itName(it) + ' from ' + host);   // its Remove from list (34-treemenu.js)
-        a.draggable = true;
-        a.ondragstart = (e) => {
-          swmDrag = it;
-          e.dataTransfer.effectAllowed = 'move';
-          e.dataTransfer.setData(SWM_DRAG, it.host + ' ' + it.path);
-        };
-        a.ondragend = () => { swmDrag = null; };
+        // only a page drags into my pages: a memory is not a page
+        if (!isKnow(it)) {
+          a.draggable = true;
+          a.ondragstart = (e) => {
+            swmDrag = it;
+            e.dataTransfer.effectAllowed = 'move';
+            e.dataTransfer.setData(SWM_DRAG, it.host + ' ' + it.path);
+          };
+          a.ondragend = () => { swmDrag = null; };
+        }
         treeItem(a, 2, SWM + '/' + host + '/' + it.path);
         // a grub tab; openGrub (by way of enterGrub) sets the address
         tabLink(a, 'grub', it.path, { ship: host });

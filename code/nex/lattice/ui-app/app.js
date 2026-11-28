@@ -9436,7 +9436,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
 
 // ── src/69-shared.js ──────────────────────────────────────────────────────
   const knowOf = (p) => {
-    const m = /\/know\/vault(\/.+)\/(entry|dir-index)$/.exec(p);
+    const i = String(p).indexOf('/know/vault/');
+    if (i < 0 || p.slice(0, i).includes('/page/')) return null;
+    const m = /^\/know\/vault(\/.+)\/(entry|dir-index)$/.exec(p.slice(i));
     return m ? { key: m[1], dir: m[2] === 'dir-index' } : null;
   };
   const swmDir = (p) => !knowOf(p) && /\/page\/.+\/dir-index$/.test(p);
@@ -9485,12 +9487,21 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const t = toastEl = document.createElement('a');
     t.className = 'swtoast';
     t.setAttribute('role', 'status');
+    const kd = knowOf(j.path);
     t.href = swmDir(j.path) ? swmRead(j.host, swmRel(j.path) + '/')
+      : kd && kd.dir ? '#'
       : '/apps/lattice/app?grub=' + encodeURIComponent(j.path) + '&ship=' + encodeURIComponent(j.host);
     t.textContent = j.host + ' shared ' + sharedName(j.path) + ' with you';
     t.title = 'open it';
+    if (kd && kd.dir) t.onclick = (e) => { e.preventDefault(); revealSwmDir(j.host, j.path); };
     document.body.appendChild(t);
     setTimeout(() => t.remove(), 8000);
+  }
+  function revealSwmDir(host, path) {
+    const open = SWM + '/' + host + '/' + path + ' +';
+    paneColl.set([...paneColl.get().filter((k) => k !== SWM && k !== SWM + '/' + host), open]);
+    paneTab('l', 'files');
+    renderTree();
   }
   function rmX(title, fn) {
     const x = document.createElement('span');
@@ -9571,7 +9582,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     }
     const lim = swmShown.get(okey) || SWM_ROWS;
     for (const p of pages.slice(0, lim))
-      foldPage(host, rel, p, 3, okey, () => (know ? openGrub(knowGrub(it.path, p.key), host)
+      foldPage(host, rel, p, 3, okey, () => (know ? openIn('grub', knowGrub(it.path, p.key), { ship: host })
         : f && f.ok ? openFoldPage(f, p) : browseIn(swmRead(host, p.key))));
     if (pages.length > lim) moreRow(okey, pages.length - lim, 3);
   }
@@ -9607,13 +9618,15 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
         const x = rmX('remove from this list (their grant is untouched)', () => removeShared(it));
         a.append(nm, md, x);
         rowMore(a, itName(it) + ' from ' + host);   // its Remove from list (34-treemenu.js)
-        a.draggable = true;
-        a.ondragstart = (e) => {
-          swmDrag = it;
-          e.dataTransfer.effectAllowed = 'move';
-          e.dataTransfer.setData(SWM_DRAG, it.host + ' ' + it.path);
-        };
-        a.ondragend = () => { swmDrag = null; };
+        if (!isKnow(it)) {
+          a.draggable = true;
+          a.ondragstart = (e) => {
+            swmDrag = it;
+            e.dataTransfer.effectAllowed = 'move';
+            e.dataTransfer.setData(SWM_DRAG, it.host + ' ' + it.path);
+          };
+          a.ondragend = () => { swmDrag = null; };
+        }
         treeItem(a, 2, SWM + '/' + host + '/' + it.path);
         tabLink(a, 'grub', it.path, { ship: host });
         if (isKnow(it)) { treeList.appendChild(a); a.style.marginLeft = '28px'; continue; }
@@ -10942,6 +10955,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (a.kind === 'ask') return toolOpen('access');
     if (a.kind === 'unshare') return null;
     if (swmDir(a.where)) return browseIn(swmRead(a.host, swmRel(a.where) + '/'));
+    const kd = knowOf(a.where);
+    if (kd && kd.dir) return revealSwmDir(a.host, a.where);
     return openIn('grub', a.where, { ev: e, ship: a.host });
   }
 
@@ -10957,7 +10972,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
   function shareNotify(j) {
     const title = j.host + ' shared ' + sharedName(j.path) + ' with you';
-    const body = swmDir(j.path) ? 'A folder, in shared with me' : 'A page, in shared with me';
+    const kd = knowOf(j.path);
+    const body = (kd ? (kd.dir ? 'A memory folder' : 'A memory') : swmDir(j.path) ? 'A folder' : 'A page') + ', in shared with me';
     const key = j.host + ' ' + j.path + ' ' + (j.t || '');
     const desk = window.__TAURI__ && window.__TAURI__.core;
     if (desk) {

@@ -146,12 +146,33 @@ const items = [
     ev('sharedName')(KB + '/a/b/entry') === '/a/b' && ev('sharedName')(KB + '/page/x/dir-index') === '/page/x/',
     ev('sharedName')(KB + '/a/b/entry'));
 
+  check('a memory row does not drag into my pages',
+    !!row && !row.draggable && !row.ondragstart, JSON.stringify(row && row.draggable));
+  const pg = '/apps/lattice/page/notes/know/vault/x/dir-index';
+  check('a page folder whose name holds know/vault stays a page folder',
+    ev('swmDir')(pg) && ev('sharedName')(pg) === 'notes/know/vault/x/',
+    ev('sharedName')(pg));
+  {
+    const els = [];
+    const tb = boot(kitems, [], { paneTab() {} });
+    tb.ctx.document.body = { appendChild: (e) => els.push(e) };
+    tb.ctx.setTimeout = () => 0;
+    tb.ctx.shareToast({ host: '~nec', path: KB + '/page/x/dir-index' });
+    const el = els[0];
+    check('a memory folder notice does not open the dir-index, it unfolds its row',
+      !!el && !/dir-index/.test(el.href) && typeof el.onclick === 'function', JSON.stringify(el && el.href));
+    el.onclick({ preventDefault() {} });
+    check('...and that row is open',
+      tb.rows().some((r) => r.startsWith('fold ') && r.includes('/page/x/')) && !tb.rows().some((r) => r.includes('▸/page/x/')),
+      JSON.stringify(tb.rows()));
+  }
+
   //  its folder-pages read says kind=know; each memory opens by its key
   const urls = [], got = [], grubs = [];
   const k = boot(kitems, [' shared/~nec/' + KB + '/page/x/dir-index +'], {
     fetch: async (u) => { urls.push(u); return { ok: true, json: async () => [{ key: '/page/x/m1', title: '/page/x/m1\tsensitive', when: 1 }] }; },
     foldPage: (host, rel, p, depth, key, open) => got.push({ host, rel, p, open }),
-    openGrub: (p, h) => grubs.push([p, h]), browseIn: (u) => grubs.push(['browse', u]),
+    openIn: (kind, p, o) => grubs.push([kind, p, o.ship]), browseIn: (u) => grubs.push(['browse', u]),
   });
   k.ctx.renderTree();
   await new Promise((r) => setTimeout(r, 5));
@@ -161,7 +182,7 @@ const items = [
     got.length === 1 && got[0].p.title === '/page/x/m1', JSON.stringify(got));
   if (got[0]) got[0].open();
   check('a memory in a folder opens by base + /know/vault + key + /entry',
-    JSON.stringify(grubs) === JSON.stringify([['/apps/lattice/know/vault/page/x/m1/entry', '~nec']]), JSON.stringify(grubs));
+    JSON.stringify(grubs) === JSON.stringify([['grub', '/apps/lattice/know/vault/page/x/m1/entry', '~nec']]), JSON.stringify(grubs));
 }
 
 {

@@ -147,6 +147,8 @@
     if (a.kind === 'ask') return toolOpen('access');
     if (a.kind === 'unshare') return null;
     if (swmDir(a.where)) return browseIn(swmRead(a.host, swmRel(a.where) + '/'));
+    const kd = knowOf(a.where);
+    if (kd && kd.dir) return revealSwmDir(a.host, a.where);
     return openIn('grub', a.where, { ev: e, ship: a.host });
   }
 
@@ -169,7 +171,8 @@
   }
   function shareNotify(j) {
     const title = j.host + ' shared ' + sharedName(j.path) + ' with you';
-    const body = swmDir(j.path) ? 'A folder, in shared with me' : 'A page, in shared with me';
+    const kd = knowOf(j.path);
+    const body = (kd ? (kd.dir ? 'A memory folder' : 'A memory') : swmDir(j.path) ? 'A folder' : 'A page') + ', in shared with me';
     const key = j.host + ' ' + j.path + ' ' + (j.t || '');
     const desk = window.__TAURI__ && window.__TAURI__.core;
     if (desk) {
