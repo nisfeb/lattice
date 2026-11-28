@@ -682,6 +682,20 @@ def main():
         check('sensitive gate: a cleared key reads a sensitive memory',
               st == 200 and 'f4 s1' in (j.get('body') or ''), f'{st} {txt[:300]}')
         until('sensitive gate: the cleared key is tainted', lambda: tainted(ckid) or 'not tainted', secs=30)
+        # the /t/ address in A's physical desk-base form names the same
+        # memories as /k, so it answers as /k does
+        tk = f'urb://{ship_a}/t{sb}/know/vault/{NS}/f4'
+        st, j, txt = kread(tk + '/p', utok)
+        check('desk-base: an uncleared key reads a plain memory',
+              st == 200 and 'plain f4 p' in (j.get('body') or ''), f'{st} {txt[:300]}')
+        for u in ('s1', 's1/entry'):
+            st, j, txt = kread(f'{tk}/{u}', utok)
+            check(f'desk-base: {u} gives an uncleared key no sensitive body',
+                  st == 404 and 'f4 s1' not in txt, f'{st} {txt[:300]}')
+        st, j, txt = kread(tk + '/dir-index', utok)
+        leak = [s for s in (f'/{NS}/f4/s1', f'/{NS}/f4/s2', 'f4 s1', 'f4 s2') if s in txt]
+        check('desk-base: dir-index gives an uncleared key no sensitive row',
+              st == 404 and not leak, f'{st} {leak} {txt[:300]}')
 
     # ── keyed reads and saves ── /browse-file and /remote-save are the other
     # routes B's keys reach A's memories by, and they keep the same rule. An
