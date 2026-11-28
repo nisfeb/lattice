@@ -25671,7 +25671,7 @@
   $(culls t.culls)
 ::  +sens-version: bump to make +migrate-know-sens run again on upgrade.
 ::
-++  sens-version  1
+++  sens-version  2
 ::  +sens-walk: the vault ball's entries and records, by key. An entry that
 ::  will not decode, boomed or not, is ~ (it counts as sensitive). A boomed
 ::  `sensitive` file counts as a record, as +sens-sync's probe sees it.
