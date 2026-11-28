@@ -934,6 +934,13 @@
   |=  [f=path to=(set @t)]
   ^-  (unit path)
   ?.((~(has in to) g) ~ `f)
+::  +gv-drop: a memory's grant-via once the folder `f` stops granting it
+::  to group `g`. The folder goes when no group is left.
+++  gv-drop
+  |=  [gv=(map path (set @t)) f=path g=@t]
+  ^-  (map path (set @t))
+  =/  to=(set @t)  (~(del in (~(gut by gv) f ~)) g)
+  ?~(to (~(del by gv) f) (~(put by gv) f to))
 ::  +mode-rank: how wide a grant mode is: none 0, read 1, edit 2
 ++  mode-rank
   |=  md=@t

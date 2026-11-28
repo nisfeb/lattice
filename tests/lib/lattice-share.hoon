@@ -1428,4 +1428,16 @@
     (expect-eq !>(~[/a]) !>((vias-to:ls gv '~nec')))
     (expect-eq !>(`(list path)`~) !>((vias-to:ls gv '~bus')))
   ==
+::  an unshare drops the folder's grant to the group, and the folder
+::  once it names no group
+++  test-gv-drop
+  =/  gv=(map path (set @t))  (my ~[[/a (silt ~['h' 'nec'])] [/a/b (silt ~['nec'])]])
+  ;:  weld
+    %+  expect-eq  !>((my ~[[/a (silt ~['h' 'nec'])]]))
+    !>((gv-drop:ls gv /a/b 'nec'))
+    %+  expect-eq  !>((my ~[[/a (silt ~['h'])] [/a/b (silt ~['nec'])]]))
+    !>((gv-drop:ls gv /a 'nec'))
+    (expect-eq !>(gv) !>((gv-drop:ls gv /a/b 'h')))
+    (expect-eq !>(gv) !>((gv-drop:ls gv /c 'nec')))
+  ==
 --
