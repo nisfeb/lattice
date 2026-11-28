@@ -452,10 +452,50 @@ def main():
     until('part 3: B reads e2', lambda: reads('e2', 'e2'))
 
     # ── edit lands ──
+    old_e1_rev = brev('e1')
     new1 = f'memshare e1 edited by B {WORD}'
     st, j, txt = rsave('e1', new1, brev('e1'))
     check('edit lands', landed(st, j), f'{st} {txt[:200]}')
     check("edit lands: A's know-read has the new body", aread('e1') == new1, aread('e1'))
+
+    # ── report: old revisions, from B ──
+    # Report-only, never a failure. B has no history route for A's grubs, so
+    # it asks /browse-file for the first revision of the entry with the rev
+    # the history routes take (know-read-at, page-source-at), and calls the
+    # old revisions readable only when the OLD body comes back. The same
+    # probe runs on a shared page B edited, for comparison.
+    def old_rev_report(label, path, old_rev, old_text):
+        try:
+            hits = []
+            for param in ('rev', 'case'):
+                st, txt = b('GET', f'/apps/lattice/browse-file?ship={q(ship_a)}&path={q(path)}&{param}={old_rev}')
+                hits.append(st == 200 and old_text in txt)
+            word = 'readable' if any(hits) else 'closed'
+        except Exception as e:
+            word = f'closed ({e})'
+        print(f'report: old revisions {word} ({label})')
+
+    try:
+        old_rev_report('memory', entry('e1'), old_e1_rev, 'memshare e1 body')
+        pg_old = f'memshare pg original {NS}'
+        st, txt = lat('POST', f'page-save?name={q(NS + "/pg")}&type=md&new=1', pg_old)
+        pcode = f'{sb}/page/{NS}/pg/code'
+        st2, txt2 = lat('POST', f'share-file?name={q(NS + "/pg")}&{WHO}&mode=edit')
+        pj = {}
+        for _ in range(60):
+            st3, txt3 = b('GET', f'/apps/lattice/browse-file?ship={q(ship_a)}&path={q(pcode)}')
+            pj = js(txt3) or {}
+            if st3 == 200 and pg_old in txt3:
+                break
+            time.sleep(2)
+        pg_rev = pj.get('rev')
+        st4, txt4 = b('POST', f'/apps/lattice/remote-save?ship={q(ship_a)}&path={q(pcode)}&base={pg_rev}',
+                      f'memshare pg edited by B {WORD}')
+        old_rev_report('page', pcode, pg_rev, pg_old)
+        lat('POST', f'unshare-file?name={q(NS + "/pg")}&{WHO}')
+        lat('POST', f'page-del?name={q(NS + "/pg")}')
+    except Exception as e:
+        print(f'report: old revisions closed (page probe broke: {e})')
 
     def found():
         st, txt = lat('GET', f'know-search?q={WORD}')
