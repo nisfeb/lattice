@@ -7729,7 +7729,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     curKind = mk;
     render();
     refreshPreview();
-    st(!d.editable ? 'read-only — ' + blot + ' has no text form'
+    st(!d.editable ? (grubShip ? 'on ' + grubShip + ': read-only' : 'read-only — ' + blot + ' has no text form')
        : grubShip ? 'on ' + grubShip + ': saves need its permission'
        : 'grub ' + blot + ', no autosave here: Ctrl+S to save');
     return true;

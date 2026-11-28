@@ -72,7 +72,8 @@
     // the pane follows too: a Read tab opened this grub in place, and
     // nothing else repaints it, so it kept the page that was there before
     refreshPreview();
-    st(!d.editable ? 'read-only — ' + blot + ' has no text form'
+    // a remote file not editable is a memory shared for read (browse-file)
+    st(!d.editable ? (grubShip ? 'on ' + grubShip + ': read-only' : 'read-only — ' + blot + ' has no text form')
        : grubShip ? 'on ' + grubShip + ': saves need its permission'
        : 'grub ' + blot + ', no autosave here: Ctrl+S to save');
     return true;
