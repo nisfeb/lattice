@@ -133,6 +133,7 @@ def main():
     save('f/p', 'memshare plain p')
     save('f/s1', SEN + 's1')
     save('f/s2', SEN + 's2')
+    save('s', SEN + 'lone sensitive')
     for r in ('dir-index', 'entry', 'sensitive'):
         save(f'f/x/{r}', f'memshare record-named {r}')
     save('one2', 'memshare one2 body')
@@ -193,6 +194,19 @@ def main():
           f'{st} {j}')
     check_closed('sens count: f/s1/sensitive closed', f'{sb}/know/vault/{NS}/f/s1/sensitive')
 
+    # ── sensitive memory ──
+    st, j = shares('s', 0)
+    check('sensitive memory: know-shares says 1', st == 200 and j and j.get('sensitive') == 1, f'{st} {j}')
+    st, txt = share('s', 0, WHO)
+    check('sensitive memory: no sens answers 409 with 1', st == 409 and (js(txt) or {}).get('sensitive') == 1,
+          f'{st} {txt[:200]}')
+    st, j = shares('s', 0)
+    check('sensitive memory: 409 granted nothing', st == 200 and j and j.get('ships') == [], f'{st} {j}')
+    check_closed('sensitive memory: 409 left s closed', entry('s'))
+    st, txt = share('s', 0, WHO, sens=1)
+    check('sensitive memory: sens=1 answers 200', st == 200, f'{st} {txt[:200]}')
+    until('sensitive memory: B reads s', lambda: reads('s', 'lone sensitive'))
+
     # ── record-named keys ──
     for r in ('dir-index', 'entry', 'sensitive'):
         until(f'record-named keys: B reads f/x/{r}', lambda r=r: reads(f'f/x/{r}', f'record-named {r}'))
@@ -214,6 +228,11 @@ def main():
     st, j = shares('one2', 0)
     check('group grant: know-shares lists the group',
           st == 200 and j and {'name': G, 'mode': 'read'} in (j.get('groups') or []), f'{st} {j}')
+    st, txt = share('s', 0, f'group={G}')
+    check('group grant: a sensitive memory answers 409 with 1',
+          st == 409 and (js(txt) or {}).get('sensitive') == 1, f'{st} {txt[:200]}')
+    st, j = shares('s', 0)
+    check('group grant: the 409 granted the group nothing', st == 200 and j and j.get('groups') == [], f'{st} {j}')
 
     # ── no make road ──
     st, txt = share('one', 0, WHO, mode='edit')
@@ -274,10 +293,10 @@ def main():
 
     # ── clean up ──
     share('one2', 0, f'group={G}', verb='unshare-file')
-    for k, d in (('a', 0), ('c', 1), ('f', 1)):
+    for k, d in (('a', 0), ('c', 1), ('f', 1), ('s', 0)):
         share(k, d, WHO, verb='unshare-file')
     lat('POST', f'share-group-del?name={G}')
-    for k in ('one', 'two', 'a', 'a/b', 'c', 'c/d', 'f/p', 'f/s1', 'f/s2',
+    for k in ('one', 'two', 'a', 'a/b', 'c', 'c/d', 'f/p', 'f/s1', 'f/s2', 's',
               'f/x/dir-index', 'f/x/entry', 'f/x/sensitive', 'one2'):
         lat('POST', f'know-delete?key={q(NS + "/" + k)}')
 

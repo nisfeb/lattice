@@ -3716,10 +3716,11 @@
     ;<  pe=?  bind:m  (peek-exists:fio (rv up pdir))
     ?.  pe  (send-err eyre-id 404 'no such page')
     ;<  isp=?  bind:m  (peek-exists:fio (rf up pdir %code))
-    ?.  isp  (share-folder-with eyre-id %page (ship-gname u.shp) (silt ~[u.shp]) mode (pax-of u.name))
-    ;<  res=$%([%ok told=?] [%banned ~] [%refused ~])  bind:m
-      (share-page-with %page u.shp mode (pax-of u.name))
+    ?.  isp  (share-folder-with eyre-id %page (ship-gname u.shp) (silt ~[u.shp]) mode (pax-of u.name) 0)
+    ;<  res=share-out  bind:m
+      (share-page-with %page u.shp mode (pax-of u.name) 0)
     ?-  -.res
+      %sens     (send-sens eyre-id n.res)
       %banned   (send-err eyre-id 403 'that ship is banned, unban it first')
       %refused  (ug-refused eyre-id)
         %ok
@@ -3858,11 +3859,11 @@
       %-  peek-exists:fio
       ?:(dir.u.rl (rv up pdir) (rf up pdir %code))
     ?.  ex  (send-err eyre-id 404 'no such page')
-    ;<  st=?(%ok %banned %refused)  bind:m
-      ?:  dir.u.rl  (share-folder-grant %page (ship-gname u.shp) (silt ~[u.shp]) 'edit' rel.u.rl)
-      ;<  t=$%([%ok told=?] [%banned ~] [%refused ~])  bind:(fiber:fiber:nexus ,?(%ok %banned %refused))
-        (share-page-with %page u.shp 'edit' rel.u.rl)
-      (pure:(fiber:fiber:nexus ,?(%ok %banned %refused)) -.t)
+    ;<  st=acl-out  bind:m
+      ?:  dir.u.rl  (share-folder-grant %page (ship-gname u.shp) (silt ~[u.shp]) 'edit' rel.u.rl 0)
+      ;<  t=share-out  bind:(fiber:fiber:nexus ,acl-out)
+        (share-page-with %page u.shp 'edit' rel.u.rl 0)
+      (pure:(fiber:fiber:nexus ,acl-out) ?:(?=(%sens -.t) t -.t))
     ?:  ?=(%banned st)  (send-err eyre-id 403 'that ship is banned, unban it first')
     ?.  ?=(%ok st)  (ug-refused eyre-id)
     ;<  ~  bind:m  (tell &)
@@ -9685,13 +9686,13 @@
       %acl-group-del
     (apply-acl-group-del root rid.act gname.act)
       %acl-share-page
-    (apply-acl-share-page root rid.act sk.act shp.act mode.act pax.act)
+    (apply-acl-share-page root rid.act sk.act shp.act mode.act pax.act sens.act)
       %acl-share-folder
-    (apply-acl-share-folder root rid.act sk.act gname.act who.act mode.act pax.act tell.act)
+    (apply-acl-share-folder root rid.act sk.act gname.act who.act mode.act pax.act tell.act sens.act)
       %acl-unshare-file
     (apply-acl-unshare-file root rid.act sk.act shp.act pax.act)
       %acl-share-item
-    (apply-acl-share-item root rid.act sk.act gname.act mode.act pax.act)
+    (apply-acl-share-item root rid.act sk.act gname.act mode.act pax.act sens.act)
       %acl-unshare-item
     (apply-acl-unshare-item root rid.act sk.act gname.act dir.act pax.act)
       %acl-move-grants
@@ -22876,10 +22877,11 @@
 ::  `gname` with `who` added to it. Routed through /main.sig via
 ::  +share-folder-grant so usergroup writes never race bans or saves.
 ++  share-folder-with
-  |=  [eyre-id=@ta sk=share-kind:ls gname=@t who=(set @p) mode=@t pax=path]
+  |=  [eyre-id=@ta sk=share-kind:ls gname=@t who=(set @p) mode=@t pax=path sens=@ud]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
-  ;<  st=?(%ok %banned %refused)  bind:m  (share-folder-grant sk gname who mode pax)
+  ;<  st=acl-out  bind:m  (share-folder-grant sk gname who mode pax sens)
+  ?^  st  (send-sens eyre-id n.st)
   ?:  ?=(%banned st)  (send-err eyre-id 403 'that ship is banned, unban it first')
   ?.  ?=(%ok st)  (ug-refused eyre-id)
   %+  send-json  eyre-id
@@ -22887,27 +22889,62 @@
 ::  +share-folder-grant: serialized folder grant through /main.sig. An
 ::  approved edit ask on a folder (/access-answer) grants through here too.
 ++  share-folder-grant
-  |=  [sk=share-kind:ls gname=@t who=(set @p) mode=@t pax=path]
-  =/  m  (fiber:fiber:nexus ,?(%ok %banned %refused))
+  |=  [sk=share-kind:ls gname=@t who=(set @p) mode=@t pax=path sens=@ud]
+  =/  m  (fiber:fiber:nexus ,acl-out)
   ^-  form:m
-  (acl-run |=(rid=@ta [%acl-share-folder rid sk gname who mode pax &]))
+  (acl-run |=(rid=@ta [%acl-share-folder rid sk gname who mode pax & sens]))
+::  +acl-out: what a request-bound ACL action did, or for a memory share
+::  the count of sensitive memories the owner has yet to confirm
++$  acl-out  $@(?(%ok %banned %refused) [%sens n=@ud])
+::  +share-out: +acl-out for +share-page-with, which says whether the
+::  ship heard of the grant
++$  share-out  $%([%ok told=?] [%banned ~] [%refused ~] [%sens n=@ud])
 ::  +acl-run: poke the request-bound ACL action `mk` makes of a fresh
 ::  request id at /main.sig and read back its outcome, %refused when it
 ::  left none
 ++  acl-run
   |=  mk=$-(@ta eval-action:le)
-  =/  m  (fiber:fiber:nexus ,?(%ok %banned %refused))
+  =/  m  (fiber:fiber:nexus ,acl-out)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
   ;<  rid=@ta  bind:m  acl-rid
   ;<  ~  bind:m  (poke-eval (mk rid))
   ;<  ~  bind:m  writer-drain
   ;<  raw=(unit *)  bind:m  (acl-res-get up rid)
-  =/  res=(unit $%([%ok ~] [%banned ~] [%refused ~]))
+  =/  res=(unit $%([%ok ~] [%banned ~] [%refused ~] [%sens n=@ud]))
     ?~  raw  ~
-    (mole |.(;;($%([%ok ~] [%banned ~] [%refused ~]) u.raw)))
+    (mole |.(;;($%([%ok ~] [%banned ~] [%refused ~] [%sens n=@ud]) u.raw)))
   ?~  res  (pure:m %refused)
+  ?:  ?=(%sens -.u.res)  (pure:m u.res)
   (pure:m -.u.res)
+::  +sens-held: in the writer, before a %know grant, the count of the
+::  sensitive memories it takes in (+know-sens-count) when that is above
+::  0 and not `said`, the count the owner confirmed. Taken here, after
+::  every save queued ahead of the grant, so none lands a sensitive
+::  memory the owner did not count. ~ for a page, whose sensitive pages
+::  a grant leaves out (+tree-sens).
+++  sens-held
+  |=  [sk=share-kind:ls pax=path dir=? said=@ud]
+  =/  m  (fiber:fiber:nexus ,(unit @ud))
+  ^-  form:m
+  ?:  ?=(%page sk)  (pure:m ~)
+  ;<  n=@ud  bind:m  (know-sens-count pax dir)
+  (pure:m ?:(|(=(0 n) =(n said)) ~ `n))
+::  +send-sens: 409 for a memory share that takes in `n` sensitive
+::  memories when the owner confirmed another count
+++  send-sens
+  |=  [eyre-id=@ta n=@ud]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  %+  send-simple:srv  eyre-id
+  :-  [409 ['content-type' 'application/json']~]
+  :-  ~
+  %-  as-octs:mimes:html
+  %-  en:json:html
+  %-  pairs:enjs:format
+  :~  ['error' s+'confirm how many sensitive memories this shares']
+      ['sensitive' (numb:enjs:format n)]
+  ==
 ::  +know-item: the memory (`dt` '0') or memory folder (`dt` '1') a
 ::  memory share route names by its key `name`, read as /know-save reads
 ::  a key, when it is there. An error to send otherwise.
@@ -22972,8 +23009,9 @@
 ::  for a ship, which tells it, and %acl-share-item for a group). A folder
 ::  is granted whole (+share-folder-grant-do), the memory at its own key
 ::  aside. A sensitive memory, or a folder with sensitive memories under
-::  it, is granted only when `sens` says how many (+know-sens-count), so
-::  the owner saw the count. Otherwise 409 with the count, and no grant.
+::  it, is granted only when `sens` says how many, so the owner saw the
+::  count. The writer counts as it grants (+sens-held). Otherwise 409
+::  with the count, and no grant.
 ++  share-know
   |=  [eyre-id=@ta args=(map @t @t)]
   =/  m  (fiber:fiber:nexus ,~)
@@ -22983,29 +23021,20 @@
   ?:  ?=(%| -.tg)  (send-err eyre-id p.tg)
   =/  mode=@t  (~(gut by args) 'mode' 'read')
   ?.  |(=('read' mode) =('edit' mode))  (send-err eyre-id 400 'mode: read or edit')
-  ;<  n=@ud  bind:m  (know-sens-count key.p.tg dir.p.tg)
   =/  said=@ud  (fall (biff (~(get by args) 'sens') (cury slaw %ud)) 0)
-  ?:  &((gth n 0) !=(n said))
-    %+  send-simple:srv  eyre-id
-    :-  [409 ['content-type' 'application/json']~]
-    :-  ~
-    %-  as-octs:mimes:html
-    %-  en:json:html
-    %-  pairs:enjs:format
-    :~  ['error' s+'confirm how many sensitive memories this shares']
-        ['sensitive' (numb:enjs:format n)]
-    ==
   =/  who=(set @p)  ?~(shp.p.tg ~ (silt ~[u.shp.p.tg]))
   ?:  dir.p.tg
-    (share-folder-with eyre-id %know gname.p.tg who mode key.p.tg)
+    (share-folder-with eyre-id %know gname.p.tg who mode key.p.tg said)
   ?~  shp.p.tg
-    ;<  st=?(%ok %banned %refused)  bind:m
-      (acl-run |=(rid=@ta [%acl-share-item rid %know gname.p.tg mode key.p.tg]))
+    ;<  st=acl-out  bind:m
+      (acl-run |=(rid=@ta [%acl-share-item rid %know gname.p.tg mode key.p.tg said]))
+    ?^  st  (send-sens eyre-id n.st)
     ?.  ?=(%ok st)  (ug-refused eyre-id)
     (send-json eyre-id (pairs:enjs:format ~[['ok' b+&] ['notified' b+|]]))
-  ;<  res=$%([%ok told=?] [%banned ~] [%refused ~])  bind:m
-    (share-page-with %know u.shp.p.tg mode key.p.tg)
+  ;<  res=share-out  bind:m
+    (share-page-with %know u.shp.p.tg mode key.p.tg said)
   ?-  -.res
+    %sens     (send-sens eyre-id n.res)
     %banned   (send-err eyre-id 403 'that ship is banned, unban it first')
     %refused  (ug-refused eyre-id)
       %ok
@@ -23022,7 +23051,7 @@
   ;<  tg=(each [key=path dir=? gname=@t shp=(unit @p)] [@ud @t])  bind:m
     (know-target args)
   ?:  ?=(%| -.tg)  (send-err eyre-id p.tg)
-  ;<  st=?(%ok %banned %refused)  bind:m
+  ;<  st=acl-out  bind:m
     (acl-run |=(rid=@ta [%acl-unshare-item rid %know gname.p.tg dir.p.tg key.p.tg]))
   ?.  ?=(%ok st)  (ug-refused eyre-id)
   (send-ok eyre-id)
@@ -23120,18 +23149,19 @@
 ::  runs serialized in /main.sig; best-effort remote notice runs here in the
 ::  HTTP fiber so /main.sig never blocks on a remote ship.
 ++  share-page-with
-  |=  [sk=share-kind:ls shp=@p mode=@t pax=path]
-  =/  m  (fiber:fiber:nexus ,$%([%ok told=?] [%banned ~] [%refused ~]))
+  |=  [sk=share-kind:ls shp=@p mode=@t pax=path sens=@ud]
+  =/  m  (fiber:fiber:nexus ,share-out)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
   ;<  rid=@ta  bind:m  acl-rid
-  ;<  ~  bind:m  (poke-eval [%acl-share-page rid sk shp mode pax])
+  ;<  ~  bind:m  (poke-eval [%acl-share-page rid sk shp mode pax sens])
   ;<  ~  bind:m  writer-drain
   ;<  raw=(unit *)  bind:m  (acl-res-get up rid)
-  =/  res=(unit $%([%ok ~] [%banned ~] [%refused ~]))
+  =/  res=(unit $%([%ok ~] [%banned ~] [%refused ~] [%sens n=@ud]))
     ?~  raw  ~
-    (mole |.(;;($%([%ok ~] [%banned ~] [%refused ~]) u.raw)))
+    (mole |.(;;($%([%ok ~] [%banned ~] [%refused ~] [%sens n=@ud]) u.raw)))
   ?~  res  (pure:m [%refused ~])
+  ?:  ?=(%sens -.u.res)  (pure:m u.res)
   ?:  ?=(%banned -.u.res)  (pure:m [%banned ~])
   ?:  ?=(%refused -.u.res)  (pure:m [%refused ~])
   ;<  sb=path  bind:m  self-base
@@ -24193,30 +24223,34 @@
   (acl-res-put up rid [%ok ~])
 ::  +apply-acl-share-page: share one page with a ship atomically in /main.sig.
 ++  apply-acl-share-page
-  |=  [root=@ud rid=@ta sk=share-kind:ls shp=@p mode=@t pax=path]
+  |=  [root=@ud rid=@ta sk=share-kind:ls shp=@p mode=@t pax=path sens=@ud]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
   ;<  bans=banned:ls  bind:m  read-banned
   ?:  (is-banned:ls bans shp)
     (acl-res-put up rid [%banned ~])
-  (share-item-do up rid sk (ship-gname shp) (silt ~[shp]) mode pax |)
+  (share-item-do up rid sk (ship-gname shp) (silt ~[shp]) mode pax | sens)
 ::  +apply-acl-share-item: share one item with an existing group in
 ::  /main.sig. Its members are told here, as no route sends them a notice.
 ++  apply-acl-share-item
-  |=  [root=@ud rid=@ta sk=share-kind:ls gname=@t mode=@t pax=path]
+  |=  [root=@ud rid=@ta sk=share-kind:ls gname=@t mode=@t pax=path sens=@ud]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
-  (share-item-do up rid sk gname ~ mode pax &)
+  (share-item-do up rid sk gname ~ mode pax & sens)
 ::  +share-item-do: writer-only body of a grant of the item at `pax` to
 ::  group `gname`, with `who` added to it: the item's leaf road, a make
 ::  road too for a page shared for edit, and the mode in its own grants.
 ::  With `tell` each ship that now reads it is told (+tell-holds-do).
+::  A sensitive memory the owner did not confirm (+sens-held) is not
+::  granted.
 ++  share-item-do
-  |=  [up=@ud rid=@ta sk=share-kind:ls gname=@t who=(set @p) mode=@t pax=path tell=?]
+  |=  [up=@ud rid=@ta sk=share-kind:ls gname=@t who=(set @p) mode=@t pax=path tell=? sens=@ud]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
+  ;<  held=(unit @ud)  bind:m  (sens-held sk pax | sens)
+  ?^  held  (acl-res-put up rid [%sens u.held])
   =/  pdir=path  (weld (kind-root:ls sk) pax)
   ;<  sb=path  bind:m  self-base
   =/  croad=road:tarball  [%& %& (weld sb pdir) (kind-leaf:ls sk)]
@@ -24241,14 +24275,18 @@
     (tell-holds-do h0 h1)
   (acl-res-put up rid [%ok ~])
 ::  +apply-acl-share-folder: share one folder with a group atomically in /main.sig.
+::  A folder of memories with sensitive ones under it that the owner did
+::  not confirm (+sens-held) is not granted.
 ++  apply-acl-share-folder
-  |=  [root=@ud rid=@ta sk=share-kind:ls gname=@t who=(set @p) mode=@t pax=path tell=?]
+  |=  [root=@ud rid=@ta sk=share-kind:ls gname=@t who=(set @p) mode=@t pax=path tell=? sens=@ud]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
   ;<  bans=banned:ls  bind:m  read-banned
   ?:  (lien ~(tap in who) |=(w=@p (is-banned:ls bans w)))
     (acl-res-put up rid [%banned ~])
+  ;<  held=(unit @ud)  bind:m  (sens-held sk pax & sens)
+  ?^  held  (acl-res-put up rid [%sens u.held])
   ;<  ok=?  bind:m  (share-folder-grant-do sk root gname who mode pax tell)
   ?.  ok  (acl-res-put up rid [%refused ~])
   (acl-res-put up rid [%ok ~])
