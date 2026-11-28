@@ -8809,8 +8809,10 @@ fn write(s: &mut App) {
             (s.save_for, s.save_half) = (Some(p.name.clone()), own.then_some(memory));
             s.save_req.request((c, p), move |(c, mut p)| {
                 if let Some(sh) = &remote {
-                    // an unconfirmed write keeps the rev it was based on
-                    p.rev = c.remote_save(sh, &p.body, base)?.unwrap_or(base);
+                    // ponytail: a write the host did not confirm is an error, and the next Save claims the same base. Had
+                    // it landed, that Save is refused as a conflict. Reading the host's rev first, as the web client does
+                    // (`grubUnsure`), would spare it
+                    p.rev = c.remote_save(sh, &p.body, base)?;
                 } else if memory {
                     c.know_save(&format!("/{}", p.name), &p.body)?;
                 } else {
@@ -10562,11 +10564,13 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             }
             Err(e) => {
                 s.save_again = false;
+                // a write another ship took and did not confirm may have landed: it is not said to be lost
+                let said = e.strip_prefix("202: ").map_or_else(|| format!("not saved: {e}"), str::to_owned);
                 if std::mem::take(&mut s.autosaving) {
                     s.auto_held = true;
-                    s.note = format!("not saved: {e}. Autosave waits until you press Save");
+                    s.note = format!("{said}. Autosave waits until you press Save");
                 } else {
-                    s.note = format!("not saved: {e}");
+                    s.note = said;
                 }
             }
         }

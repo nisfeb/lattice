@@ -81,6 +81,8 @@ struct Stub {
     folded: Vec<BTreeMap<String, String>>,
     /// A shared folder's pages, as `folder-pages` answers: the key and the title.
     fold_rows: Vec<(String, String)>,
+    /// Whether a save to another ship's file is answered as one its host took and did not confirm (`+know-remote-save`).
+    r_unsure: bool,
 }
 
 struct Ship {
@@ -221,6 +223,13 @@ fn answer(st: &Mutex<Stub>, method: &str, route: &str, q: &BTreeMap<String, Stri
             let slow = lock().urb_slow;
             wait(slow);
             (200, json!({"kind": "page", "ship": "~sampel-palnet", "path": "/notes/plan", "mode": "md", "body": "# The plan\n", "comments": []}).to_string())
+        }
+        ("POST", "remote-save") => {
+            if lock().r_unsure {
+                return (202, json!({"ok": true, "outcome": "unverified", "error": format!("{} did not confirm the write", get("ship"))}).to_string());
+            }
+            let rev = get("base").parse::<u64>().unwrap_or(0) + 1;
+            (200, json!({"ok": true, "outcome": "landed", "rev": rev, "prev-rev": rev - 1}).to_string())
         }
         ("POST", "know-save") => {
             let mut s = lock();
@@ -1676,6 +1685,34 @@ fn a_memory_shared_with_me_is_named_by_its_key_and_opens_as_a_shared_memory() {
     assert!(r.s.prompt.is_none());
     s_ask(&mut r.s, mem);
     assert!(r.s.asks.sent.is_empty() && r.s.prompt.is_none());
+}
+
+#[test]
+fn a_save_to_a_shared_memory_its_host_did_not_confirm_keeps_the_editor_open() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("notes/a", "md", "a\n");
+    ship.st().shared = vec![know_row("/x/know/vault/a/b/entry", "/a/b", false, "edit")];
+    let mut r = Run::new(&ship);
+    load_shared(&mut r.s);
+    r.until("shared with me", |s| s.shared.len() == 1 && !s.shared_req.is_pending());
+    let id = swm::row_id(&r.s.shared[0]);
+    open_shared(&mut r.s, &id);
+    r.until("the memory", |s| s.remote.is_some() && s.open.is_some());
+    start_edit(&mut r.s);
+    r.typ("more");
+    // the host acked the poke and no new revision showed: it may have dropped the write
+    ship.st().r_unsure = true;
+    save(&mut r.s);
+    r.settle();
+    assert!(r.s.editing, "the editor stays open on what was typed");
+    assert!(r.s.note.contains("~bus") && r.s.note.contains("did not confirm") && !r.s.note.starts_with("saved"), "{:?}", r.s.note);
+    assert_eq!(r.s.open.as_ref().map(|p| p.rev), Some(5), "the revision it was read at stays its base");
+    // the same save confirmed is one
+    ship.st().r_unsure = false;
+    save(&mut r.s);
+    r.until("the save", |s| !s.editing);
+    assert_eq!((r.s.note.as_str(), r.s.open.as_ref().map(|p| p.rev)), ("saved", Some(6)));
 }
 
 /// Confirms a prompt to ask for edit access, as when the button was pressed.

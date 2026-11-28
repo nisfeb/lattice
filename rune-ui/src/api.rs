@@ -4430,12 +4430,16 @@ impl Conn {
         Ok(Page { name: format!("{}/{}", sh.host, sh.name()), body: b.body, kind: b.builder.unwrap_or_else(|| "text".into()), rev: b.rev })
     }
 
-    /// Writes a shared page back to its host over `base`. Answers the new
-    /// rev, or `None` when the host took the write but did not confirm it.
-    pub fn remote_save(&self, sh: &Shared, body: &str, base: u64) -> Result<Option<u64>, String> {
+    /// Writes a shared page back to its host over `base`, and answers the new rev. A write the host
+    /// took and did not confirm (a 202, `+know-remote-save`) may have been dropped: it is an error
+    /// that starts `202: `, as the web client does not call it saved either (`saveGrub`).
+    pub fn remote_save(&self, sh: &Shared, body: &str, base: u64) -> Result<u64, String> {
         let q = format!("remote-save?ship={}&path={}&base={base}", enc(&sh.host), enc(&sh.path));
         let r: RemoteSaved = serde_json::from_str(&self.call_in(120, "POST", &q, Some(body))?).map_err(|e| e.to_string())?;
-        Ok((r.outcome == "landed").then_some(r.rev))
+        match r.outcome.as_str() {
+            "landed" => Ok(r.rev),
+            _ => Err(format!("202: sent, but {} took it and did not confirm it. Open it again to check", sh.host)),
+        }
     }
 
     /// Whether a page or folder is marked sensitive itself. A page under a
@@ -5564,6 +5568,23 @@ mod tests {
         assert_eq!((ok.outcome.as_str(), ok.rev), ("landed", 8));
         let unsure: RemoteSaved = serde_json::from_str(r#"{"ok":true,"outcome":"unverified","error":"~nec did not acknowledge"}"#).unwrap();
         assert_eq!((unsure.outcome.as_str(), unsure.rev), ("unverified", 0));
+    }
+
+    #[test]
+    fn a_remote_save_the_host_took_and_did_not_confirm_is_not_a_save() {
+        let (url, _) = serve(|a| {
+            if a.path.contains("unsure") {
+                answer("202 Accepted", "", br#"{"ok":true,"outcome":"unverified","error":"~nec did not acknowledge"}"#)
+            } else {
+                ok(r#"{"ok":true,"outcome":"landed","rev":8,"prev-rev":7}"#)
+            }
+        });
+        let c = conn(&url, "~zod");
+        let sh = |path: &str| Shared { host: "~nec".into(), path: path.into(), mode: "edit".into(), ..Shared::default() };
+        assert_eq!(c.remote_save(&sh("/x/know/vault/a/entry"), "text", 7), Ok(8));
+        let e = c.remote_save(&sh("/x/know/vault/unsure/entry"), "text", 7).unwrap_err();
+        assert!(e.starts_with("202: ") && e.contains("~nec") && e.contains("did not confirm"), "{e}");
+        assert!(!gone(&e), "the host answered: nothing waits to be sent again");
     }
 
     #[test]
