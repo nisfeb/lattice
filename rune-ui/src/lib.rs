@@ -2367,6 +2367,9 @@ fn flip(s: &mut App) {
     s.trail.clear();
     s.trail_at = 0;
     s.folder = None;
+    // the share dialog was of something in the half left, a memory's with the holders it was reading
+    (s.sharing, s.kshare) = (false, None);
+    s.kshare_req.cancel();
     s.query = TextEdit::new("");
     refilter(s);
     s.inspector = s.inspector.clone().collapsed();
@@ -7765,6 +7768,10 @@ fn pane_tab(s: &mut App, tab: rpane::Tab) {
     save_prefs(s);
     s.old = None;
     if tab == Tab::Page {
+        // the tab is the page's sharing. A memory's dialog left behind closes, and does not turn into the page's
+        if s.kshare.take().is_some() {
+            s.sharing = false;
+        }
         // who it is shared with, and the groups there are to share it with
         load_groups(s);
         load_sens(s);
@@ -17037,9 +17044,9 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
             .w_full()
             .gap(6.0)
             .center_y()
-            .child(TextInput::new(&s.grant_to).placeholder("~sampel-palnet").on_edit(|s: &mut App| &mut s.grant_to).on_submit(|s: &mut App, _| grant(s, false)).build(k).grow(1.0).min_w(0.0).key("grant-ship"))
-            .child(Button::new("Can read").control_size(ControlSize::Small).on_press(|s: &mut App| grant(s, false)).build(k).key("grant-read"))
-            .child(Button::new("Can edit").control_size(ControlSize::Small).on_press(|s: &mut App| grant(s, true)).build(k).key("grant-edit")),
+            .child(TextInput::new(&s.grant_to).placeholder("~sampel-palnet").on_edit(|s: &mut App| &mut s.grant_to).on_submit(|s: &mut App, _| know_grant_typed(s, false)).build(k).grow(1.0).min_w(0.0).key("grant-ship"))
+            .child(Button::new("Can read").control_size(ControlSize::Small).on_press(|s: &mut App| know_grant_typed(s, false)).build(k).key("grant-read"))
+            .child(Button::new("Can edit").control_size(ControlSize::Small).on_press(|s: &mut App| know_grant_typed(s, true)).build(k).key("grant-edit")),
     );
     body = body.child(ships).child(Divider::horizontal().build(k));
     // the groups holding it, then every group, to give it to
@@ -17064,19 +17071,20 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
     body.into()
 }
 
+/// Lets the ship typed in a memory's share dialog read or edit the memory or folder.
+fn know_grant_typed(s: &mut App, edit: bool) {
+    match (s.conn.is_some(), api::ship_name(&s.grant_to.text)) {
+        (false, _) => s.note = "sample pages cannot be shared".into(),
+        (_, None) => s.note = "enter a ship's name, like ~sampel-palnet".into(),
+        (_, Some(ship)) => {
+            s.grant_to = TextEdit::new("");
+            know_grant(s, api::Holder::Ship(ship), edit);
+        }
+    }
+}
+
 /// Lets the ship typed in the share dialog read or edit the page or folder.
 fn grant(s: &mut App, edit: bool) {
-    if s.kshare.is_some() {
-        match (s.conn.is_some(), api::ship_name(&s.grant_to.text)) {
-            (false, _) => s.note = "sample pages cannot be shared".into(),
-            (_, None) => s.note = "enter a ship's name, like ~sampel-palnet".into(),
-            (_, Some(ship)) => {
-                s.grant_to = TextEdit::new("");
-                know_grant(s, api::Holder::Ship(ship), edit);
-            }
-        }
-        return;
-    }
     let (Some(c), Some((name, _))) = (s.conn.clone(), share_target(s)) else {
         s.note = "sample pages cannot be shared".into();
         return;
@@ -17123,21 +17131,23 @@ fn share_now(s: &mut App, mode: &'static str) {
 }
 
 /// The share dialog: who may read the open page, and where from.
-/// The share dialog, for a folder: a page's sharing is in the right pane.
+/// The share dialog, for a folder or a memory: a page's sharing is in the right pane.
 fn share_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
     if !s.sharing {
         return;
     }
-    if let Some((name, body)) = share_body(s, k) {
+    // a memory's sharing is drawn here alone: the page tab of the right pane is a page's
+    let shown = match &s.kshare {
+        Some(ks) => Some((ks.key.clone(), know_share_body(s, ks, k))),
+        None => share_body(s, k),
+    };
+    if let Some((name, body)) = shown {
         Dialog::new("share", format!("Share {name}")).open(true).width(460.0).fit().on_close(|s: &mut App| (s.sharing, s.kshare) = (false, None)).child(body).build(k, layer);
     }
 }
 
 /// Who reads the open page or the folder showing, and the ways to change it: its name, and the controls.
 fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
-    if let Some(ks) = &s.kshare {
-        return Some((ks.key.clone(), know_share_body(s, ks, k)));
-    }
     let (name, folder) = share_target(s)?;
     let p = &Page { name, ..Page::default() };
     let c = &k.c;
@@ -23224,6 +23234,50 @@ mod tests {
         s2.group_share = vec![0.65, 0.35];
         keep_split(&mut s2);
         assert_eq!(s2.prefs.split_shares, vec![0.65, 0.35]);
+    }
+
+    /// The keys of everything `view` draws for `s`.
+    fn keys_drawn(s: App, view: fn(&App, &mut Cx<App>) -> El) -> Vec<String> {
+        let mut rt = rune::Runtime::new(s, view, (500.0, 1600.0), rune::Env::default());
+        rt.frame(0.0);
+        rt.elements().iter().filter_map(|e| e.key.clone()).collect()
+    }
+
+    fn kshare(key: &str, info: Option<&str>) -> KShare {
+        KShare { key: key.into(), dir: false, info: info.map(|j| serde_json::from_str(j).unwrap()), ask: None }
+    }
+
+    #[test]
+    fn a_memory_share_left_open_does_not_take_over_the_page_pane_or_its_grant() {
+        let mut s = sample("welcome");
+        flip(&mut s);
+        open_page(&mut s, "feedback/short-answers");
+        // the memory's dialog is open, its holders still being read, when the mode is flipped
+        s.kshare = Some(kshare("/feedback/short-answers", None));
+        s.sharing = true;
+        s.kshare_req.request((), |()| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Err("late".into())
+        });
+        flip(&mut s);
+        assert!(s.kshare.is_none() && !s.sharing && !s.kshare_req.is_pending(), "the memory's dialog goes with its mode");
+        // one left by any other road goes when the page tab comes to the front
+        open_page(&mut s, "welcome");
+        s.kshare = Some(kshare("/feedback/short-answers", Some(r#"{"sensitive":1}"#)));
+        pane_tab(&mut s, rpane::Tab::Page);
+        assert!(s.kshare.is_none());
+        // and were one there still, the page tab is the page's sharing, and its grant is the page's
+        s.kshare = Some(kshare("/feedback/short-answers", Some(r#"{"sensitive":1}"#)));
+        s.conn = Some(Conn { url: "http://127.0.0.1:1".into(), cookie: String::new() });
+        s.grant_to = TextEdit::new("~nec");
+        grant(&mut s, false);
+        assert!(s.kshare.as_ref().is_some_and(|k| k.ask.is_none()), "the sensitive memory is not asked about: the grant is the page's");
+        s.conn = None;
+        fn pane(s: &App, _: &mut Cx<App>) -> El {
+            right_pane(s, &Kit::neutral(true))
+        }
+        let keys = keys_drawn(s, pane);
+        assert!(keys.iter().any(|k| k == "share-sensitive"), "{keys:?}");
     }
 
     #[test]

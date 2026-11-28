@@ -1742,7 +1742,7 @@ fn a_folder_of_memories_is_granted_after_the_owner_has_seen_what_is_sensitive_in
     ask_know_share(&mut r.s, "/a".into(), true);
     r.until("the holders", |s| s.kshare.as_ref().is_some_and(|k| k.info.is_some()));
     r.s.grant_to = TextEdit::new("~nec");
-    grant(&mut r.s, false);
+    know_grant_typed(&mut r.s, false);
     r.tick();
     // nothing is sent before the yes, and the yes says what it is
     let calls = |ship: &Ship| ship.st().k_calls.iter().filter(|c| c.0 == "share-file").cloned().collect::<Vec<_>>();
