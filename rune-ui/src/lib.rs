@@ -17611,8 +17611,13 @@ fn mark_change(s: &mut App, change: marks::Change) {
     }
 }
 
-/// The address another ship's page is kept under as a bookmark.
+/// The address another ship's page is kept under as a bookmark. A memory's
+/// is its `/k` address, with a trailing `/` for a folder, which the ship's
+/// urb_read opens as a memory or a folder of memories.
 fn mark_url(sh: &Shared) -> String {
+    if sh.know() {
+        return format!("urb://{}/k{}{}", sh.host, sh.rel, if sh.dir { "/" } else { "" });
+    }
     format!("urb://{}/{}", sh.host, sh.name())
 }
 
@@ -23584,6 +23589,16 @@ mod tests {
         // a page opened from the folder takes over
         open_page(&mut s, "notes/today");
         assert_eq!(share_target(&s), Some(("notes/today".to_owned(), false)));
+    }
+
+    #[test]
+    fn a_memory_is_bookmarked_at_its_k_address() {
+        let page = Shared { host: "~bus".into(), path: "/x/page/plans/code".into(), ..Shared::default() };
+        let mem = Shared { host: "~bus".into(), path: "/x/know/vault/a/b/entry".into(), kind: "know".into(), rel: "/a/b".into(), ..Shared::default() };
+        let fold = Shared { dir: true, path: "/x/know/vault/a".into(), rel: "/a".into(), ..mem.clone() };
+        assert_eq!(mark_url(&page), "urb://~bus/plans");
+        assert_eq!(mark_url(&mem), "urb://~bus/k/a/b");
+        assert_eq!(mark_url(&fold), "urb://~bus/k/a/");
     }
 
     #[test]
