@@ -642,6 +642,8 @@
     selectFolder(path);
   }
   function selectFolder(path) {
+    // a page folder is pages work: the memory editor and its panel go
+    if (mode === 'know') setMode('pages');
     openNext();
     curFolder = path;
     curKind = null;

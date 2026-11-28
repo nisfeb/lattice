@@ -9,8 +9,10 @@ import vm from 'vm';
 import { makeCheck, read, cut } from './lib/check.mjs';
 
 const L = 'ui-src/lattice/';
+// from pagePath on: the real renderGroupAccess, whose know branch is
+// knowGroupRows, runs with it
 const src = cut(L + '66-share.js',
-  /\/\/ ── know share: begin[\s\S]*?\/\/ ── know share: end[^\n]*/, 'the know share section');
+  /const pagePath = [\s\S]*?\/\/ ── know share: end[^\n]*/, 'the know share section');
 const check = makeCheck();
 
 function El(id) {
@@ -33,7 +35,7 @@ function boot({ shares, grants, confirms = [true, true], cur = {} }) {
   const els = {};
   const calls = [], asked = [], said = [];
   const ctx = {
-    mode: 'know', current: null, knowFolder: 'a', api: '/apps/lattice', ...cur,
+    mode: 'know', current: null, knowFolder: 'a', api: '/apps/lattice',
     $: (id) => (els[id] = els[id] || new El(id)),
     document: { createElement: (t) => new El(t) },
     permsLoaded: true, permGroups: [{ name: 'crew', peek: [], make: [] }],
@@ -44,8 +46,7 @@ function boot({ shares, grants, confirms = [true, true], cur = {} }) {
     fetch: async (u) => { calls.push(['GET', u]); return json(200, shares); },
     mutate: async (u) => { calls.push(['POST', u]); return grants.length ? grants.shift() : json(200, {}); },
     loadPerms() {},
-    // the real one is the page's too; its know branch is this
-    renderGroupAccess() { const h = ctx.$('grouplist'); h.textContent = ''; ctx.knowGroupRows(h); },
+    ...cur,
   };
   vm.runInNewContext(src + '\nthis.__t = { knowShareShow, knowShareWith, knowPick };', ctx);
   return { ctx, els, calls, asked, said, t: ctx.__t };
@@ -125,6 +126,8 @@ const SHARES = { ships: [{ ship: '~bus', mode: 'read' }], groups: [{ name: 'crew
 // nothing a page folder owns: no selectFolder, no permSave, no curFolder, no
 // folderCtx, no page ?into= address.
 const pick = cut(L + '95-know.js', /async function pickKnowFolder\([\s\S]*?\n {2}\}/, 'pickKnowFolder');
+// the real setOpen: what is open, set in one place (20-state.js)
+const setOpen = cut(L + '20-state.js', /function setOpen\([\s\S]*?\n {2}\}/, 'setOpen');
 async function folderShare(startMode) {
   const spy = { selectFolder: 0, permSave: 0, urls: [], shown: [], tags: null };
   const kupd = { textContent: 'updated yesterday' };
@@ -135,13 +138,15 @@ async function folderShare(startMode) {
     docTab: async () => true, guardDirty: async () => true,
     setMode(m) { ctx.mode = m; ctx.knowFolder = null; },
     openNext() {}, exitRev() {}, render() {}, prevBlank() {}, markCurrent() {},
-    setOpen(n, o) { ctx.current = n; spy.urls.push(o.url); },
+    pname: { dispatchEvent() {} }, pkind: { options: [] }, Event: function () {},
+    history: { replaceState: (a, b, u) => spy.urls.push(u) },
+    tabFollow() {}, editLock() {}, grubPath: null,
     showShare() { spy.shown.push(ctx.__t.target()); },
     selectFolder() { spy.selectFolder++; }, pickFolder() { spy.selectFolder++; },
     permSave() { spy.permSave++; },
     st() {}, clearTimeout() {},
   };
-  vm.runInNewContext(pick + '\n' + src + '\nthis.__t = { pickKnowFolder, target: knowTarget };', ctx);
+  vm.runInNewContext(pick + '\n' + setOpen + '\n' + src + '\nthis.__t = { pickKnowFolder, target: knowTarget };', ctx);
   await ctx.__t.pickKnowFolder('a');
   return { ctx, spy };
 }
@@ -164,5 +169,114 @@ const live = vm.runInNewContext('(' + cut(L + '21-tabs.js',
   /live: \(\) => \(!grubPath && mode === 'know'[^\n]*\n[^\n]*\n/, 'the know tab live').replace(/^live: /, '').replace(/,\s*$/, '') + ')',
   { grubPath: null, mode: 'know', knowFolder: 'a', current: 'x' });
 check('a folder as share target is not a live memory document', live() === null);
+
+// ── the share panel follows what is on screen (PR 537 items 4 and 5) ────
+// The real setOpen, flushNoAsk, showShare, the memory editor
+// (pickKnowFolder to setMode), selectFolder, the memory move and the know
+// tab's restore run together, so each road is the app's own.
+const flush = cut(L + '20-state.js', /async function flushNoAsk\(\) \{[\s\S]*?\n {2}\}/, 'flushNoAsk');
+const show = cut(L + '66-share.js', /function showShare\(m\) \{[\s\S]*?\n {2}\}/, 'showShare');
+const know = cut(L + '95-know.js',
+  /async function pickKnowFolder\([\s\S]*?\n {2}function setMode\(m\) \{[\s\S]*?\n {2}\}/, 'the memory editor');
+const select = cut(L + '30-tree.js', /function selectFolder\(path\) \{[\s\S]*?\n {2}\}/, 'selectFolder');
+const mv = cut(L + '77-history.js', /\$\('mv'\)\.onclick = async \(\) => \{[\s\S]*?\n {2}\};/, 'the move handler');
+const restore = cut(L + '21-tabs.js',
+  /restore: \(t, s\) => \{\n {8}if \(mode !== 'know'\) setMode\('know'\);[\s\S]*?\n {6}\},/, 'the know tab restore')
+  .replace(/^restore: /, 'const knowRestore = ').replace(/,$/, ';');
+function panel() {
+  const els = {}, writes = [];
+  const ctx = {
+    mode: 'know', current: null, knowFolder: null, curFolder: null, curKind: null, curRev: null,
+    deletedHere: null, grubPath: null, folderCtx: '', viewingRev: null, saving: false, dirty: false,
+    autoTimer: 0, knowGen: 0, knowKeys: [], knowAt: 0, treeAt: 0, nodes: [], selfBase: '/b',
+    api: '/apps/lattice', permsLoaded: true, permsErr: null, permGroups: [],
+    $: (id) => (els[id] = els[id] || new El(id)),
+    document: { createElement: (t) => new El(t), querySelectorAll: () => [] },
+    Event: function () {}, history: { replaceState() {} },
+    pname: { value: '', readOnly: false, dispatchEvent() {} }, pkind: { options: [] },
+    src: { value: '', readOnly: false },
+    ws: { classList: { toggle() {} } }, knowMeta: {}, ktagsEl: new El('ktags'), cerr: {}, cwurl: new El('cwurl'),
+    fetch: async () => json(200, { ships: [], groups: [], sensitive: 0 }),
+    mutate: async () => json(200, {}),
+    shipWrite: async (u) => { writes.push(u); return { r: json(200, {}) }; },
+    askDanger: async () => true, askName: async () => 'y', realName: (t) => ({ name: t }),
+    docTab: async () => true, guardDirty: async () => true, validName: () => true,
+    nameable: () => false, knowFresh: () => true, revFresh: () => true, knowEntry: () => null,
+    autosaveOn: () => true, writerSync: () => true, waitSave: async () => {}, pageCount: () => 0,
+    errText: async () => '', exitRev() { ctx.src.readOnly = false; },
+  };
+  for (const f of ['st', 'clearTimeout', 'tabFollow', 'editLock', 'exitGrub', 'openNext', 'render',
+    'prevBlank', 'markCurrent', 'setCtlLabels', 'loadKnow', 'loadTree', 'sync', 'paintLocal',
+    'resetPanels', 'drawersClose', 'queueSave', 'tabLanded', 'flushPending', 'renderKnowChips',
+    'renderKnowTree', 'recentsDrop', 'paintShareCopy', 'paintVia', 'orreryShow', 'refreshSensitive',
+    'loadPerms', 'permSave', 'tabsRemap', 'save']) ctx[f] = () => {};
+  vm.runInNewContext([setOpen, flush, show, src, know, select, mv, restore].join('\n') +
+    '\nthis.__t = { hold: () => knowHold, pickKnowFolder, applyKnow, saveKnow, deleteKnow,'
+    + ' setMode, selectFolder, flushNoAsk, knowRestore };', ctx);
+  // the share panel's memory target, a folder with a trailing slash
+  const at = () => { const h = ctx.__t.hold(); return h ? h.t.key + (h.t.dir ? '/' : '') : null; };
+  return { ctx, els, writes, at, t: ctx.__t };
+}
+{
+  const b = panel();
+  await b.t.pickKnowFolder('a');
+  check('a picked memory folder locks the editor', b.ctx.src.readOnly === true, String(b.ctx.src.readOnly));
+  b.t.applyKnow('x', { body: 'b' });
+  check('...and opening a memory unlocks it', b.ctx.src.readOnly === false && b.ctx.knowFolder === null);
+  await b.t.pickKnowFolder('a');
+  b.t.setMode('know');
+  check('...and so does a new memory', b.ctx.src.readOnly === false && b.ctx.knowFolder === null);
+}
+for (const [road, go] of [['Ctrl+S', (b) => b.t.saveKnow()], ['a flush on the way off', (b) => b.t.flushNoAsk()]]) {
+  const b = panel();
+  await b.t.pickKnowFolder('a');
+  b.ctx.src.value = 'typed';
+  b.ctx.dirty = true;
+  await go(b);
+  check(road + ' with a memory folder picked writes no memory', b.writes.length === 0, JSON.stringify(b.writes));
+}
+{
+  const b = panel();
+  await b.t.pickKnowFolder('a');
+  b.t.selectFolder('p');
+  check('a page folder picked in the know mode leaves it', b.ctx.mode === 'pages', b.ctx.mode);
+  check('...with no memory target and the memory rows hidden',
+    b.at() === null && b.ctx.knowFolder === null && b.els.knowhold.hidden === true,
+    b.at() + ' ' + b.ctx.knowFolder + ' ' + b.els.knowhold.hidden);
+}
+{
+  const b = panel();
+  b.t.applyKnow('x', { body: 'b' });
+  b.t.setMode('pages');
+  check('the pages mode drops the memory target and hides its rows',
+    b.at() === null && b.els.knowhold.hidden === true, b.at() + ' ' + b.els.knowhold.hidden);
+}
+{
+  const b = panel();
+  b.t.setMode('know');
+  b.ctx.pname.value = 'n';
+  b.ctx.src.value = 'body';
+  await b.t.saveKnow(true);
+  check('a new memory, once saved, is the share target', b.at() === '/n', b.at());
+}
+{
+  const b = panel();
+  b.t.applyKnow('x', { body: 'b' });
+  await b.t.deleteKnow();
+  check('a deleted memory is no longer the share target', b.at() === null, b.at());
+}
+{
+  const b = panel();
+  b.t.applyKnow('x', { body: 'b' });
+  await b.els.mv.onclick();
+  check('a moved memory is the share target by its new key', b.at() === '/y', b.at());
+}
+{
+  const b = panel();
+  await b.t.pickKnowFolder('a');
+  b.t.knowRestore({ key: '' }, { shown: '', body: '' });
+  check('a blank memory tab drops the picked folder as share target',
+    b.ctx.knowFolder === null && b.at() === null, b.ctx.knowFolder + ' ' + b.at());
+}
 
 check.done();

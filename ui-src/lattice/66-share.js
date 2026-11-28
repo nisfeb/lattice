@@ -191,6 +191,7 @@
     // own holders and none of the page modes (know share, below)
     if (mode === 'know') { knowShareShow(); return; }
     knowChrome(false);
+    knowHold = null;         // no memory target outside the know mode
     // the grant result names "this page", so it MUST NOT outlive the page it
     // was about. Every target change (page open, new file, folder select,
     // beacon sync) routes through here. A fuzz run caught it claiming

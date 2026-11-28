@@ -1532,8 +1532,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     while (saving && Date.now() - t0 < 35000)
       await (saveFlight || new Promise((r) => setTimeout(r, 50)));
   }
-  function setOpen(name, { shown, readOnly = false, kind, url } = {}) {
+  function setOpen(name, { shown, readOnly = false, kind, url, folder = null } = {}) {
     current = name;
+    knowFolder = folder;             // before tabFollow, which reads it
     deletedHere = null;              // another document, or this one renamed
     if (name === null) curRev = null;   // a new buffer claims no page's rev
     pname.value = shown === undefined ? (name || '') : shown;
@@ -1543,6 +1544,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     pname.dispatchEvent(new Event('input'));
     tabFollow();
     editLock(mode !== 'know' && !grubPath ? name : null);   // 36-editlock.js
+    if (mode === 'know') showShare();
   }
   let viewingRev = null;   // non-null: a read-only historical revision is shown
   let curKind = null;      // the OPEN page's server kind; 'index' has no select
@@ -6267,6 +6269,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     selectFolder(path);
   }
   function selectFolder(path) {
+    if (mode === 'know') setMode('pages');
     openNext();
     curFolder = path;
     curKind = null;
@@ -9038,6 +9041,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   function showShare(m) {
     if (mode === 'know') { knowShareShow(); return; }
     knowChrome(false);
+    knowHold = null;         // no memory target outside the know mode
     $('shres').textContent = '';
     for (const b of document.querySelectorAll('.share button'))
       b.className = b.dataset.m === m ? 'on' : '';
@@ -12475,22 +12479,19 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (mode !== 'know') setMode('know');
     openNext();
     exitRev();
-    knowFolder = path;
-    setOpen(null, { shown: path, readOnly: true, url: '/apps/lattice/app?view=know' });
+    setOpen(null, { shown: path, readOnly: true, url: '/apps/lattice/app?view=know', folder: path });
     src.value = '';
+    src.readOnly = true;
     render();
     prevBlank();
     markCurrent();
-    showShare();
     renderKnowTags([]);
     $('kupd').textContent = '';
     st('memory folder \u00b7 ' + path);
   }
   function applyKnow(key, d) {
-    knowFolder = null;               // a folder picked to share is not this memory
     setOpen(key, { readOnly: true,
       url: '/apps/lattice/app?view=know&key=' + encodeURIComponent(key) });
-    showShare();                     // the panel's holders are this memory's
     src.value = d.body;
     dirty = false;
     render(); sync();
@@ -12539,9 +12540,10 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   };
 
   const knowField = () => pname.value.trim().replace(/^\/+|\/+$/g, '');
-  const knowHere = (key) => mode === 'know' && !grubPath &&
+  const knowHere = (key) => mode === 'know' && !grubPath && !knowFolder &&
     (current === key || (current === null && knowField() === key));
   async function saveKnow(create) {
+    if (knowFolder) { st('a memory folder: open a memory to edit', false); return; }
     const key = knowField();
     if (!key) { st('key required', false); return; }
     if (!validName(key)) {
@@ -12564,9 +12566,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const r = w.r;
     const claim = () => {
       if (!knowHere(key)) { tabLanded('know', key, sent); return; }
-      current = key;
-      tabFollow();             // a new memory's tab is named now (21-tabs.js)
-      pname.readOnly = true;
+      if (current !== key) setOpen(key, { readOnly: true });
       if (src.value === sent) dirty = false;
     };
     if (w.gone) {
@@ -12607,7 +12607,6 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
 
   function setMode(m) {
     mode = m;
-    knowFolder = null;
     curKind = null;
     exitGrub();                      // Save must stop pointing at an app file
     exitRev();                       // else readOnly leaks into the memory editor
@@ -12616,7 +12615,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     curFolder = null;
     setCtlLabels();
     setOpen(null, { url: '/apps/lattice/app' + (m === 'know' ? '?view=know' : '') });
-    if (m === 'know') showShare();
+    if (m !== 'know') showShare();
     pname.placeholder = m === 'know' ? 'memory key (e.g. user/preferences)' : 'page name (e.g. notes/todo)';
     src.value = '';
     render();
