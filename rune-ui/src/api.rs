@@ -74,6 +74,62 @@ struct Items<T> {
     items: Vec<T>,
 }
 
+/// Who a memory is shared with: a ship or a group.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Holder {
+    Ship(String),
+    Group(String),
+}
+
+impl Holder {
+    pub fn name(&self) -> &str {
+        match self {
+            Holder::Ship(n) | Holder::Group(n) => n,
+        }
+    }
+
+    fn query(&self) -> String {
+        match self {
+            Holder::Ship(n) => format!("ship={}", enc(n)),
+            Holder::Group(n) => format!("group={}", enc(n)),
+        }
+    }
+}
+
+/// One ship or group holding a memory, and how.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct KnowHolder {
+    #[serde(default, alias = "ship")]
+    pub name: String,
+    #[serde(default)]
+    pub mode: String,
+}
+
+/// Who holds a memory or a folder of memories, and the sensitive memories a grant would carry.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct KnowShares {
+    #[serde(default)]
+    pub ships: Vec<KnowHolder>,
+    #[serde(default)]
+    pub groups: Vec<KnowHolder>,
+    #[serde(default)]
+    pub sensitive: u32,
+}
+
+/// How a grant of a memory came out.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KnowGrant {
+    Done,
+    /// The ship counts this many sensitive memories now, not the number sent.
+    Sens(u32),
+}
+
+#[derive(Deserialize)]
+struct Conflict {
+    #[serde(default)]
+    sensitive: Option<u32>,
+}
+
 /// A page of a folder another ship shared: its place on that ship, and its title.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct FoldPage {
@@ -403,12 +459,31 @@ pub struct Shared {
     pub mode: String,
     #[serde(default)]
     pub when: String,
+    /// What the ship classed the row as: `page` or `know` (a memory or a
+    /// memory folder). Empty from a ship that does not say, and that is a page.
+    #[serde(default)]
+    pub kind: String,
+    /// A memory's key on its host, with its leading slash. Empty for a page.
+    #[serde(default)]
+    pub rel: String,
+    /// Whether a memory row is a folder of memories.
+    #[serde(default)]
+    pub dir: bool,
 }
 
 impl Shared {
+    /// Whether this is a memory or a folder of memories, as the ship classed it.
+    pub fn know(&self) -> bool {
+        self.kind == "know"
+    }
+
     /// The page's name on its host: the path after `/page/`, without the
     /// `/code` a page's text sits under. The whole path when it has no such part.
+    /// A memory's is its key, with no leading slash.
     pub fn name(&self) -> &str {
+        if self.know() {
+            return self.rel.trim_matches('/');
+        }
         let rel = self.path.split_once("/page/").map_or(self.path.as_str(), |(_, r)| r);
         rel.strip_suffix("/code").unwrap_or(rel)
     }
@@ -562,7 +637,7 @@ impl Notice {
             "ask" => Opens::Access,
             // a folder shared whole is read at its address, as the web does: its index is no page
             "share" | "reshare" | "asked" if crate::swm::address(&self.host, &self.place).is_some() => Opens::Address(crate::swm::address(&self.host, &self.place).unwrap_or_default()),
-            "share" | "reshare" | "asked" if !self.place.ends_with('/') => Opens::Shared(Shared { host: self.host.clone(), path: self.place.clone(), mode: "read".into(), when: String::new() }),
+            "share" | "reshare" | "asked" if !self.place.ends_with('/') => Opens::Shared(Shared { host: self.host.clone(), path: self.place.clone(), mode: "read".into(), ..Shared::default() }),
             // a reply on a board of this ship's, or on another's: as the web goes to `/forum/<where>/<post>` and `/forum-remote/<host>/...`
             "reply" | "remote" if board_name(&self.place) => {
                 let key = if self.kind == "remote" { format!("{}/{}", self.host, self.place) } else { self.place.clone() };
@@ -4319,8 +4394,10 @@ impl Conn {
     }
 
     /// The pages of a folder another ship shared whole, read from that ship now.
-    pub fn folder_pages(&self, host: &str, folder: &str) -> Result<Vec<FoldPage>, String> {
-        serde_json::from_str(&self.call_in(60, "GET", &format!("folder-pages?host={}&path={}", enc(host), enc(folder)), None)?).map_err(|e| e.to_string())
+    /// A folder of memories is asked for with `know`, by its key.
+    pub fn folder_pages(&self, host: &str, folder: &str, know: bool) -> Result<Vec<FoldPage>, String> {
+        let kind = if know { "&kind=know" } else { "" };
+        serde_json::from_str(&self.call_in(60, "GET", &format!("folder-pages?host={}&path={}{kind}", enc(host), enc(folder)), None)?).map_err(|e| e.to_string())
     }
 
     /// Moves a link back to shared with me, and drops it from the tree.
@@ -4589,6 +4666,32 @@ impl Conn {
         // the ship tries to tell the other ship before it answers: about 30 s when that ship is not reachable
         let g: Granted = serde_json::from_str(&self.call_in(120, "POST", &q, Some(""))?).map_err(|e| e.to_string())?;
         Ok(g.notified)
+    }
+
+    /// Who holds a memory or a folder of memories, and how many sensitive
+    /// memories a grant of it would carry. `key` has its leading slash.
+    pub fn know_shares(&self, key: &str, dir: bool) -> Result<KnowShares, String> {
+        serde_json::from_str(&self.call("GET", &format!("know-shares?key={}&dir={}", enc(key), u8::from(dir)), None)?).map_err(|e| e.to_string())
+    }
+
+    /// Lets a ship or a group read or edit a memory or a folder of them.
+    /// `sens` is the count of sensitive memories the owner was shown: a
+    /// ship that finds another answers 409 with the count, and that is `Err(KnowGrant::Sens)`.
+    pub fn know_grant(&self, key: &str, dir: bool, who: &Holder, edit: bool, sens: u32) -> Result<KnowGrant, String> {
+        let q = format!("share-file?kind=know&name={}&dir={}&mode={}&{}{}", enc(key), u8::from(dir), if edit { "edit" } else { "read" }, who.query(), if sens > 0 { format!("&sens={sens}") } else { String::new() });
+        match self.call_in(120, "POST", &q, Some("")) {
+            Ok(_) => Ok(KnowGrant::Done),
+            Err(e) if e.starts_with("409") => match e.split_once(' ').and_then(|(_, b)| serde_json::from_str::<Conflict>(b).ok()).and_then(|c| c.sensitive) {
+                Some(n) => Ok(KnowGrant::Sens(n)),
+                None => Err(e),
+            },
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Takes back what `know_grant` gave.
+    pub fn know_ungrant(&self, key: &str, dir: bool, who: &Holder) -> Result<(), String> {
+        self.call_in(120, "POST", &format!("unshare-file?kind=know&name={}&dir={}&{}", enc(key), u8::from(dir), who.query()), Some("")).map(drop)
     }
 
     /// Takes back what `grant` gave.
@@ -6883,7 +6986,7 @@ mod tests {
         assert!(c.share_dir("no-such-folder-here", "shared").unwrap_err().starts_with("404"));
         // nothing is shared with a ship alone, and a ship that is not there is not read
         assert!(c.shared().unwrap().is_empty());
-        let far = Shared { host: "~nec".into(), path: format!("{}/page/x/code", c.base().unwrap()), mode: "edit".into(), when: String::new() };
+        let far = Shared { host: "~nec".into(), path: format!("{}/page/x/code", c.base().unwrap()), mode: "edit".into(), ..Shared::default() };
         assert!(c.browse(&far).unwrap_err().starts_with("504"), "an unreachable host is a 504, not a page");
         assert!(c.remote_save(&far, "text", 0).is_err(), "and a save to it is an error, not a success");
         // a banned ship is listed, cannot be granted anything, and is let back by an unban

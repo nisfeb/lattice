@@ -39,10 +39,10 @@ pub fn share(stamp: &str) -> Option<Share> {
     if word("op") != Some("add") {
         return None;
     }
-    let kind = if crate::swm::is_dir(path) { "A folder" } else { "A page" };
+    let kind = if crate::swm::is_dir_at(path) { "A folder" } else { "A page" };
     Some(Share {
         key: format!("{host} {path} {}", word("t").unwrap_or_default()),
-        title: text(&format!("{host} shared {} with you", crate::swm::name(path)), TITLE_MAX),
+        title: text(&format!("{host} shared {} with you", crate::swm::name_at(path)), TITLE_MAX),
         body: format!("{kind}, in shared with me"),
     })
 }
