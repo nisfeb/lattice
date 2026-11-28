@@ -184,6 +184,17 @@
   ?:  =(~ bans)  ships
   %-  ~(gas in *(set @p))
   (skip ~(tap in ships) |=(s=@p (is-banned bans s)))
+::  +ship-group: the ship whose own group `g` is, given its members
+::  `who`. A share with one ship makes a group named after it (no sig)
+::  that holds it alone. A name that parses as a ship is not enough: the
+::  owner may name a group `dev` and put other ships in it.
+++  ship-group
+  |=  [g=@t who=(set @p)]
+  ^-  (unit @p)
+  =/  s=(unit @p)  (slaw %p (cat 3 '~' g))
+  ?~  s  ~
+  ?.  =(who (silt ~[u.s]))  ~
+  s
 ::  +ban-groups: the auto-groups a ban takes away whole. +share-file and a
 ::  folder share name a ship's group after it (`<ship>.grp`, no sig), and a
 ::  later share merges into that group. A ban that only took the ship out

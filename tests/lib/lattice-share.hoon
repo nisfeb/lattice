@@ -599,6 +599,18 @@
     %+  expect-eq  !>([~[[/a/b/s 'read']] `(list path)`~])
     !>((ungrant:ls %know grants 'nec' /a/b own ~[/a/b]))
   ==
+::  a ship's own group is named after the ship and holds it alone
+++  test-ship-group
+  ;:  weld
+    (expect-eq !>(`(unit @p)``~nec) !>((ship-group:ls 'nec' (silt ~[~nec]))))
+    %+  expect-eq  !>(`(unit @p)``~sampel-palnet)
+    !>((ship-group:ls 'sampel-palnet' (silt ~[~sampel-palnet])))
+    ::  a group named like a galaxy that holds other ships is a group
+    (expect-eq !>(*(unit @p)) !>((ship-group:ls 'dev' (silt ~[~wep]))))
+    (expect-eq !>(*(unit @p)) !>((ship-group:ls 'dev' (silt ~[~dev ~wep]))))
+    (expect-eq !>(*(unit @p)) !>((ship-group:ls 'dev' ~)))
+    (expect-eq !>(*(unit @p)) !>((ship-group:ls 'friends' (silt ~[~nec]))))
+  ==
 ::  a page's own grant as a folder starts to share it
 ++  test-own-infer
   ;:  weld

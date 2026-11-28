@@ -15578,11 +15578,14 @@
   =/  po  (ug-dirfold-paths ~ poke.w)
   =/  ix=(list @t)  (turn pk.fo |=(t=@t (crip (weld (trip t) "/dir-index"))))
   =/  less  |=([a=(list @t) b=(list @t)] (skip a |=(t=@t ?=(^ (find ~[t] b)))))
+  =/  sg=(unit @p)  (ship-group:ls base (silt ships))
   =/  gj=json
     %-  pairs:enjs:format
     :~  ['name' s+base]
         ['v' (numb:enjs:format 2)]
         ['ships' a+(turn ships |=(s=@p s+(scot %p s)))]
+        ::  the ship whose own group this is (+ship-group:ls), else null
+        ['ship' ?~(sg ~ s+(scot %p u.sg))]
         ['peek' a+(turn :(weld (less pk.fo ps.pk) ix ps.pk) |=(t=@t s+t))]
         ['make' a+(turn (weld (less mk.fo ps.mk) ps.mk) |=(t=@t s+t))]
         ['poke' a+(turn ps.po |=(t=@t s+t))]
@@ -23265,6 +23268,24 @@
 ::  +ship-gname: the name of a ship's own group, the one a share with
 ::  the ship grants through
 ++  ship-gname  |=(s=@p ^-(@t (crip (slag 1 (scow %p s)))))
+::  +ship-groups: which of the groups named `gs` is a ship's own
+::  (+ship-group:ls, by its members), to that ship
+++  ship-groups
+  |=  gs=(list @t)
+  =/  m  (fiber:fiber:nexus ,(map @t @p))
+  ^-  form:m
+  ;<  ub=path  bind:m  ug-dir
+  =|  out=(map @t @p)
+  |-  ^-  form:m
+  ?~  gs  (pure:m out)
+  ?~  (slaw %p (cat 3 '~' i.gs))  $(gs t.gs)
+  =/  gdir=path  (snoc ub (crip (weld (trip i.gs) ".grp")))
+  ;<  wv=(unit view:nexus)  bind:m  (peek-soft:io [%& %& gdir %'who.ships'] ~)
+  =/  who=(set @p)
+    ?.  ?=([~ %file *] wv)  ~
+    (fall (mole |.(;;((set @p) (sang-noun:tarball sang.u.wv)))) ~)
+  =/  s=(unit @p)  (ship-group:ls i.gs who)
+  $(gs t.gs, out ?~(s out (~(put by out) i.gs u.s)))
 ::  +share-folder-with: /share-file on a folder of kind `sk`, for group
 ::  `gname` with `who` added to it. Routed through /main.sig via
 ::  +share-folder-grant so usergroup writes never race bans or saves.
@@ -23449,8 +23470,9 @@
   (send-ok eyre-id)
 ::  +know-shares-json: GET /know-shares. Who a memory (dir=0) or memory
 ::  folder (dir=1) is shared with and for what: the memory's own grants,
-::  or the folder's `share-grants`. A ship's own group is listed as the
-::  ship, any other group by its name. `sensitive` is +know-sens-count.
+::  or the folder's `share-grants`. A ship's own group (+ship-groups) is
+::  listed as the ship, any other group by its name, even one named like
+::  a ship. `sensitive` is +know-sens-count.
 ++  know-shares-json
   |=  [eyre-id=@ta args=(map @t @t)]
   =/  m  (fiber:fiber:nexus ,~)
@@ -23464,7 +23486,8 @@
   ;<  n=@ud  bind:m  (know-sens-count key.p.it dir.p.it)
   =/  l=(list [g=@t md=@t])
     (sort ~(tap by gs) |=([a=[g=@t *] b=[g=@t *]] (aor g.a g.b)))
-  =/  ship-of  |=(g=@t `(unit @p)`(slaw %p (cat 3 '~' g)))
+  ;<  sg=(map @t @p)  bind:m  (ship-groups (turn l head))
+  =/  ship-of  |=(g=@t (~(get by sg) g))
   %+  send-json  eyre-id
   %-  pairs:enjs:format
   :~  :-  'ships'
