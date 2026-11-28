@@ -19478,13 +19478,14 @@
 ::  or else the memory folder there, its dir-index rows each with its /k/
 ::  url. `to` is the memory's dir on the peer and `mem` its key. `dir` is
 ::  a trailing slash on the address or list=1, which reads only the
-::  folder, since a key can be both a memory and a folder. The peer's weir decides what
-::  reads, and its index holds only what this ship may see. A sensitive
-::  body (+sens-text:lk, as +sensitive:lk judges an entry) reads only to
-::  the owner or a key cleared for it, and taints that key, as know-read
-::  does. An entry that will not decode shows no text at all. The folder
-::  lists to an uncleared key only the rows +know-plain:ls keeps, so a
-::  sensitive memory's key, marked on the peer's index, stays hidden.
+::  folder, since a key can be both a memory and a folder. The peer's
+::  weir decides what reads, and its index holds only what this ship may
+::  see. A sensitive body (+sens-text:lk, as +sensitive:lk judges an
+::  entry) reads only to the owner or a key cleared for it, and taints
+::  that key, as know-read does. An entry that will not decode shows no
+::  text at all. The folder lists to an uncleared key only the rows
+::  +know-plain:ls keeps, so a sensitive memory's key, marked on the
+::  peer's index, stays hidden.
 ++  urb-know
   |=  $:  eyre-id=@ta  key=(unit key-row:ky)  hed=(list [@t json])
           shp=@p  to=path  mem=path  dir=?
