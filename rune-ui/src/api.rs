@@ -74,6 +74,62 @@ struct Items<T> {
     items: Vec<T>,
 }
 
+/// Who a memory is shared with: a ship or a group.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Holder {
+    Ship(String),
+    Group(String),
+}
+
+impl Holder {
+    pub fn name(&self) -> &str {
+        match self {
+            Holder::Ship(n) | Holder::Group(n) => n,
+        }
+    }
+
+    fn query(&self) -> String {
+        match self {
+            Holder::Ship(n) => format!("ship={}", enc(n)),
+            Holder::Group(n) => format!("group={}", enc(n)),
+        }
+    }
+}
+
+/// One ship or group holding a memory, and how.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct KnowHolder {
+    #[serde(default, alias = "ship")]
+    pub name: String,
+    #[serde(default)]
+    pub mode: String,
+}
+
+/// Who holds a memory or a folder of memories, and the sensitive memories a grant would carry.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct KnowShares {
+    #[serde(default)]
+    pub ships: Vec<KnowHolder>,
+    #[serde(default)]
+    pub groups: Vec<KnowHolder>,
+    #[serde(default)]
+    pub sensitive: u32,
+}
+
+/// How a grant of a memory came out.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KnowGrant {
+    Done,
+    /// The ship counts this many sensitive memories now, not the number sent.
+    Sens(u32),
+}
+
+#[derive(Deserialize)]
+struct Conflict {
+    #[serde(default)]
+    sensitive: Option<u32>,
+}
+
 /// A page of a folder another ship shared: its place on that ship, and its title.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct FoldPage {
@@ -158,6 +214,9 @@ pub struct Group {
     pub peek: Vec<String>,
     #[serde(default)]
     pub make: Vec<String>,
+    /// The ship whose own group this is (`~nec` for `nec`), and none for a group named by its owner.
+    #[serde(default)]
+    pub ship: Option<String>,
     /// The version of the save protocol the ship that listed it speaks: 2 when its list is authoritative on a save
     /// (every line not sent back is removed). It is sent back as it came, and 0 for a ship that says none.
     #[serde(default)]
@@ -403,12 +462,31 @@ pub struct Shared {
     pub mode: String,
     #[serde(default)]
     pub when: String,
+    /// What the ship classed the row as: `page` or `know` (a memory or a
+    /// memory folder). Empty from a ship that does not say, and that is a page.
+    #[serde(default)]
+    pub kind: String,
+    /// A memory's key on its host, with its leading slash. Empty for a page.
+    #[serde(default)]
+    pub rel: String,
+    /// Whether a memory row is a folder of memories.
+    #[serde(default)]
+    pub dir: bool,
 }
 
 impl Shared {
+    /// Whether this is a memory or a folder of memories, as the ship classed it.
+    pub fn know(&self) -> bool {
+        self.kind == "know"
+    }
+
     /// The page's name on its host: the path after `/page/`, without the
     /// `/code` a page's text sits under. The whole path when it has no such part.
+    /// A memory's is its key, with no leading slash.
     pub fn name(&self) -> &str {
+        if self.know() {
+            return self.rel.trim_matches('/');
+        }
         let rel = self.path.split_once("/page/").map_or(self.path.as_str(), |(_, r)| r);
         rel.strip_suffix("/code").unwrap_or(rel)
     }
@@ -424,6 +502,9 @@ struct Browsed {
     body: String,
     #[serde(default)]
     builder: Option<String>,
+    /// Whether this ship may write it back: false for a memory whose share here does not say edit. A ship that says nothing is taken at the share's word.
+    #[serde(default)]
+    editable: Option<bool>,
     #[serde(default)]
     rev: u64,
 }
@@ -524,8 +605,10 @@ fn board_name(name: &str) -> bool {
 pub enum Opens {
     /// A page of this ship.
     Page(String),
-    /// A page another ship shared: its host and whole path.
+    /// A page another ship shared: its host and whole path. Or one memory.
     Shared(Shared),
+    /// A folder of memories another ship shared: its row in shared with me, which is unfolded. Its index is no document.
+    KnowDir(Shared),
     /// The Access screen, where an ask is answered.
     Access,
     /// A forum thread: the board's key as the forum screen has it (its name, or `~host/name` for
@@ -541,7 +624,7 @@ impl Notice {
     /// The line that says what it is about, in the web client's words.
     pub fn label(&self) -> String {
         let title = if self.title.is_empty() { String::new() } else { format!(": {}", self.title) };
-        let shared = || Shared { host: self.host.clone(), path: self.place.clone(), ..Shared::default() }.name().to_owned();
+        let shared = || crate::swm::from_path(&self.host, &self.place).name().to_owned();
         match self.kind.as_str() {
             "comment" => format!("comment on {}", self.place),
             "ask" => format!("asks to edit {}", self.title),
@@ -560,9 +643,14 @@ impl Notice {
         match self.kind.as_str() {
             "comment" => Opens::Page(self.place.clone()),
             "ask" => Opens::Access,
+            // a memory is classed by its path, as the notice has no kind: one opens as a shared memory, and a folder of them unfolds
+            "share" | "reshare" | "asked" if crate::swm::from_path(&self.host, &self.place).know() => {
+                let sh = crate::swm::from_path(&self.host, &self.place);
+                if sh.dir { Opens::KnowDir(sh) } else { Opens::Shared(sh) }
+            }
             // a folder shared whole is read at its address, as the web does: its index is no page
             "share" | "reshare" | "asked" if crate::swm::address(&self.host, &self.place).is_some() => Opens::Address(crate::swm::address(&self.host, &self.place).unwrap_or_default()),
-            "share" | "reshare" | "asked" if !self.place.ends_with('/') => Opens::Shared(Shared { host: self.host.clone(), path: self.place.clone(), mode: "read".into(), when: String::new() }),
+            "share" | "reshare" | "asked" if !self.place.ends_with('/') => Opens::Shared(crate::swm::from_path(&self.host, &self.place)),
             // a reply on a board of this ship's, or on another's: as the web goes to `/forum/<where>/<post>` and `/forum-remote/<host>/...`
             "reply" | "remote" if board_name(&self.place) => {
                 let key = if self.kind == "remote" { format!("{}/{}", self.host, self.place) } else { self.place.clone() };
@@ -4319,8 +4407,10 @@ impl Conn {
     }
 
     /// The pages of a folder another ship shared whole, read from that ship now.
-    pub fn folder_pages(&self, host: &str, folder: &str) -> Result<Vec<FoldPage>, String> {
-        serde_json::from_str(&self.call_in(60, "GET", &format!("folder-pages?host={}&path={}", enc(host), enc(folder)), None)?).map_err(|e| e.to_string())
+    /// A folder of memories is asked for with `know`, by its key.
+    pub fn folder_pages(&self, host: &str, folder: &str, know: bool) -> Result<Vec<FoldPage>, String> {
+        let kind = if know { "&kind=know" } else { "" };
+        serde_json::from_str(&self.call_in(60, "GET", &format!("folder-pages?host={}&path={}{kind}", enc(host), enc(folder)), None)?).map_err(|e| e.to_string())
     }
 
     /// Moves a link back to shared with me, and drops it from the tree.
@@ -4335,20 +4425,28 @@ impl Conn {
 
     /// Reads a shared page from its host, through this ship. The page's
     /// name is `~host/name`, and its kind is the host's, or text when the
-    /// host's file is not a lattice page.
-    pub fn browse(&self, sh: &Shared) -> Result<Page, String> {
+    /// host's file is not a lattice page. It comes with `sh` as the ship
+    /// has the share now: read only when the ship says it cannot be edited.
+    pub fn browse(&self, sh: &Shared) -> Result<(Shared, Page), String> {
         // the ship waits on the host, and asks it once more where its lattice lives when the first try fails
         let raw = self.call_in(90, "GET", &format!("browse-file?ship={}&path={}", enc(&sh.host), enc(&sh.path)), None)?;
         let b: Browsed = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        Ok(Page { name: format!("{}/{}", sh.host, sh.name()), body: b.body, kind: b.builder.unwrap_or_else(|| "text".into()), rev: b.rev })
+        // ponytail: a memory whose share no longer says edit (`+know-editable`) is made read only, never the other way.
+        // A memory listed to read under a folder shared to edit stays read only here
+        let mode = if b.editable == Some(false) { "read".into() } else { sh.mode.clone() };
+        Ok((Shared { mode, ..sh.clone() }, Page { name: format!("{}/{}", sh.host, sh.name()), body: b.body, kind: b.builder.unwrap_or_else(|| "text".into()), rev: b.rev }))
     }
 
-    /// Writes a shared page back to its host over `base`. Answers the new
-    /// rev, or `None` when the host took the write but did not confirm it.
-    pub fn remote_save(&self, sh: &Shared, body: &str, base: u64) -> Result<Option<u64>, String> {
+    /// Writes a shared page back to its host over `base`, and answers the new rev. A write the host
+    /// took and did not confirm (a 202, `+know-remote-save`) may have been dropped: it is an error
+    /// that starts `202: `, as the web client does not call it saved either (`saveGrub`).
+    pub fn remote_save(&self, sh: &Shared, body: &str, base: u64) -> Result<u64, String> {
         let q = format!("remote-save?ship={}&path={}&base={base}", enc(&sh.host), enc(&sh.path));
         let r: RemoteSaved = serde_json::from_str(&self.call_in(120, "POST", &q, Some(body))?).map_err(|e| e.to_string())?;
-        Ok((r.outcome == "landed").then_some(r.rev))
+        match r.outcome.as_str() {
+            "landed" => Ok(r.rev),
+            _ => Err(format!("202: sent, but {} took it and did not confirm it. Open it again to check", sh.host)),
+        }
     }
 
     /// Whether a page or folder is marked sensitive itself. A page under a
@@ -4589,6 +4687,32 @@ impl Conn {
         // the ship tries to tell the other ship before it answers: about 30 s when that ship is not reachable
         let g: Granted = serde_json::from_str(&self.call_in(120, "POST", &q, Some(""))?).map_err(|e| e.to_string())?;
         Ok(g.notified)
+    }
+
+    /// Who holds a memory or a folder of memories, and how many sensitive
+    /// memories a grant of it would carry. `key` has its leading slash.
+    pub fn know_shares(&self, key: &str, dir: bool) -> Result<KnowShares, String> {
+        serde_json::from_str(&self.call("GET", &format!("know-shares?key={}&dir={}", enc(key), u8::from(dir)), None)?).map_err(|e| e.to_string())
+    }
+
+    /// Lets a ship or a group read or edit a memory or a folder of them.
+    /// `sens` is the count of sensitive memories the owner was shown: a
+    /// ship that finds another answers 409 with the count, and that is `Ok(KnowGrant::Sens)`.
+    pub fn know_grant(&self, key: &str, dir: bool, who: &Holder, edit: bool, sens: u32) -> Result<KnowGrant, String> {
+        let q = format!("share-file?kind=know&name={}&dir={}&mode={}&{}{}", enc(key), u8::from(dir), if edit { "edit" } else { "read" }, who.query(), if sens > 0 { format!("&sens={sens}") } else { String::new() });
+        match self.call_in(120, "POST", &q, Some("")) {
+            Ok(_) => Ok(KnowGrant::Done),
+            Err(e) if e.starts_with("409") => match e.split_once(' ').and_then(|(_, b)| serde_json::from_str::<Conflict>(b).ok()).and_then(|c| c.sensitive) {
+                Some(n) => Ok(KnowGrant::Sens(n)),
+                None => Err(e),
+            },
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Takes back what `know_grant` gave.
+    pub fn know_ungrant(&self, key: &str, dir: bool, who: &Holder) -> Result<(), String> {
+        self.call_in(120, "POST", &format!("unshare-file?kind=know&name={}&dir={}&{}", enc(key), u8::from(dir), who.query()), Some("")).map(drop)
     }
 
     /// Takes back what `grant` gave.
@@ -5451,6 +5575,23 @@ mod tests {
         assert_eq!((ok.outcome.as_str(), ok.rev), ("landed", 8));
         let unsure: RemoteSaved = serde_json::from_str(r#"{"ok":true,"outcome":"unverified","error":"~nec did not acknowledge"}"#).unwrap();
         assert_eq!((unsure.outcome.as_str(), unsure.rev), ("unverified", 0));
+    }
+
+    #[test]
+    fn a_remote_save_the_host_took_and_did_not_confirm_is_not_a_save() {
+        let (url, _) = serve(|a| {
+            if a.path.contains("unsure") {
+                answer("202 Accepted", "", br#"{"ok":true,"outcome":"unverified","error":"~nec did not acknowledge"}"#)
+            } else {
+                ok(r#"{"ok":true,"outcome":"landed","rev":8,"prev-rev":7}"#)
+            }
+        });
+        let c = conn(&url, "~zod");
+        let sh = |path: &str| Shared { host: "~nec".into(), path: path.into(), mode: "edit".into(), ..Shared::default() };
+        assert_eq!(c.remote_save(&sh("/x/know/vault/a/entry"), "text", 7), Ok(8));
+        let e = c.remote_save(&sh("/x/know/vault/unsure/entry"), "text", 7).unwrap_err();
+        assert!(e.starts_with("202: ") && e.contains("~nec") && e.contains("did not confirm"), "{e}");
+        assert!(!gone(&e), "the host answered: nothing waits to be sent again");
     }
 
     #[test]
@@ -6883,7 +7024,7 @@ mod tests {
         assert!(c.share_dir("no-such-folder-here", "shared").unwrap_err().starts_with("404"));
         // nothing is shared with a ship alone, and a ship that is not there is not read
         assert!(c.shared().unwrap().is_empty());
-        let far = Shared { host: "~nec".into(), path: format!("{}/page/x/code", c.base().unwrap()), mode: "edit".into(), when: String::new() };
+        let far = Shared { host: "~nec".into(), path: format!("{}/page/x/code", c.base().unwrap()), mode: "edit".into(), ..Shared::default() };
         assert!(c.browse(&far).unwrap_err().starts_with("504"), "an unreachable host is a 504, not a page");
         assert!(c.remote_save(&far, "text", 0).is_err(), "and a save to it is an error, not a success");
         // a banned ship is listed, cannot be granted anything, and is let back by an unban

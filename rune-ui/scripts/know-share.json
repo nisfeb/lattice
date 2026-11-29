@@ -1,0 +1,11 @@
+{"events": [
+  {"t": 2.0, "type": "tap", "key": "half-memory"},
+  {"t": 2.8, "type": "tap", "key": "rune"},
+  {"t": 3.5, "type": "tap", "key": "rune/fact"},
+  {"t": 4.3, "type": "key", "name": "p", "cmd": true},
+  {"t": 4.8, "type": "type", "text": "share"},
+  {"t": 5.2, "type": "key", "name": "Enter"},
+  {"t": 5.8, "type": "tap", "key": "grant-ship"},
+  {"t": 6.1, "type": "type", "text": "~nec"},
+  {"t": 6.5, "type": "tap", "key": "grant-read"}
+]}

@@ -419,6 +419,24 @@
     (expect-eq !>(title-cap:ls) !>((met 3 title:(~(got by got) '/b'))))
     (expect-eq !>(~) !>((peer-titles:ls (cat 3 '/c\0914\09T\0a' big))))
   ==
+::  a %know index marks a sensitive memory's line with one more field. An
+::  uncleared key's reader keeps the unmarked row and drops the marked one
+::  and any row whose title is not its key. No mark leaves the bytes of
+::  +titles-cord.
+++  test-know-marked-rows
+  =/  rows=(map @t title-row:ls)
+    (~(gas by *(map @t title-row:ls)) ~[['/n/p' 5 '/n/p'] ['/n/s' 6 '/n/s']])
+  =/  c=@t  (marked-cord:ls rows (sy ~['/n/s']))
+  =/  got=(map @t title-row:ls)  (peer-titles:ls c)
+  =/  odd=(map @t title-row:ls)  (peer-titles:ls '/n/q\097\09other')
+  ;:  weld
+    (expect-eq !>('/n/p\095\09/n/p\0a/n/s\096\09/n/s\09sensitive') !>(c))
+    (expect-eq !>(`title-row:ls`[6 '/n/s sensitive']) !>((~(got by got) '/n/s')))
+    %+  expect-eq  !>((~(gas by *(map @t title-row:ls)) ~[['/n/p' 5 '/n/p']]))
+    !>((know-plain:ls got))
+    (expect-eq !>(~) !>((know-plain:ls odd)))
+    (expect-eq !>((titles-cord:ls rows)) !>((marked-cord:ls rows ~)))
+  ==
 ::  the reader's policy for a peer's page loads nothing from another
 ::  host, and the outside toggle opens https images alone
 ++  test-peer-csp
@@ -518,7 +536,7 @@
         [/f/sub/b ~[/f/sub /f] ~]
     ==
   %+  expect-eq  !>([~[[/f/a ''] [/f/sub/b '']] ~[/f /f/sub]])
-  !>((ungrant:ls g 'nec' /f pages ~[/f /f/sub]))
+  !>((ungrant:ls %page g 'nec' /f pages ~[/f /f/sub]))
 ::  what another folder still sharing with the group gives stays, at
 ::  that folder's mode
 ++  test-ungrant-covered
@@ -529,14 +547,14 @@
   ;:  weld
     ::  /f/sub shares with nec too: its page and index stay
     %+  expect-eq  !>([~[[/f/a '']] ~[/f]])
-    !>((ungrant:ls grants-fg 'nec' /f pages ~[/f /f/sub]))
+    !>((ungrant:ls %page grants-fg 'nec' /f pages ~[/f /f/sub]))
     ::  a folder above sharing with nec for read leaves /f/a read
     =/  up  (~(put by grants-fg) / (~(gas by *(map @t @t)) ~[['nec' 'read']]))
     %+  expect-eq  !>([~[[/f/a 'read']] `(list path)`~])
-    !>((ungrant:ls up 'nec' /f pages ~[/f /f/sub]))
+    !>((ungrant:ls %page up 'nec' /f pages ~[/f /f/sub]))
     ::  a group the folder never shared with takes nothing
     %+  expect-eq  !>([~[[/f/a ''] [/f/sub/b '']] ~[/f /f/sub]])
-    !>((ungrant:ls grants-fg 'zod' /f pages ~[/f /f/sub]))
+    !>((ungrant:ls %page grants-fg 'zod' /f pages ~[/f /f/sub]))
   ==
 ::  a page's own grant stays at its own mode: read under an edit folder
 ::  share is left read, edit under a read share is left alone, and
@@ -552,9 +570,60 @@
     ==
   ;:  weld
     %+  expect-eq  !>([~[[/f/a 'read'] [/f/c '']] ~[/f]])
-    !>((ungrant:ls ed 'nec' /f pages ~[/f]))
+    !>((ungrant:ls %page ed 'nec' /f pages ~[/f]))
     %+  expect-eq  !>([~[[/f/a 'read'] [/f/c '']] ~[/f]])
-    !>((ungrant:ls grants-fg 'nec' /f pages ~[/f]))
+    !>((ungrant:ls %page grants-fg 'nec' /f pages ~[/f]))
+  ==
+::  a memory keeps only what the folders its grant-via names still give.
+::  /a/b/s was saved sensitive after /a shared with nec, so only /a/b
+::  granted it, and it goes though /a still shares. /a/b/q, granted by
+::  /a too, stays read. A page keeps what every folder above gives.
+++  test-ungrant-know
+  =/  grants=(map path (map @t @t))
+    %-  my
+    :~  [/a (my ~[['nec' 'read']])]
+        [/a/b (my ~[['nec' 'read']])]
+    ==
+  =/  pages=(list [rel=path vias=(list path) own=(map @t @t)])
+    :~  [/a/b/s ~[/a/b] ~]
+        [/a/b/q ~[/a/b /a] ~]
+    ==
+  ;:  weld
+    %+  expect-eq  !>([~[[/a/b/s ''] [/a/b/q 'read']] `(list path)`~])
+    !>((ungrant:ls %know grants 'nec' /a/b pages ~[/a/b]))
+    %+  expect-eq  !>([~[[/a/b/s 'read'] [/a/b/q 'read']] `(list path)`~])
+    !>((ungrant:ls %page grants 'nec' /a/b pages ~[/a/b]))
+    ::  its own grant still counts
+    =/  own=(list [rel=path vias=(list path) own=(map @t @t)])
+      ~[[/a/b/s ~[/a/b] (my ~[['nec' 'read']])]]
+    %+  expect-eq  !>([~[[/a/b/s 'read']] `(list path)`~])
+    !>((ungrant:ls %know grants 'nec' /a/b own ~[/a/b]))
+  ==
+::  a folder counts only for the groups it granted a memory to. /a/b/s
+::  was saved sensitive after /a shared with nec, then /a granted it to
+::  h and /a/b to nec. Unsharing /a/b from nec takes it, though /a
+::  still shares with nec. A page keeps /a's grant to nec.
+++  test-ungrant-know-group
+  =/  grants=(map path (map @t @t))
+    (my ~[[/a (my ~[['nec' 'read'] ['h' 'read']])] [/a/b (my ~[['nec' 'read']])]])
+  =/  gv=(map path (set @t))  (my ~[[/a (silt ~['h'])] [/a/b (silt ~['nec'])]])
+  ;:  weld
+    %+  expect-eq  !>([~[[/a/b/s '']] `(list path)`~])
+    !>((ungrant:ls %know grants 'nec' /a/b ~[[/a/b/s (vias-to:ls gv 'nec') ~]] ~[/a/b]))
+    %+  expect-eq  !>([~[[/a/b/s 'read']] `(list path)`~])
+    !>((ungrant:ls %page grants 'nec' /a/b ~[[/a/b/s ~[/a/b /a] ~]] ~[/a/b]))
+  ==
+::  a ship's own group is named after the ship and holds it alone
+++  test-ship-group
+  ;:  weld
+    (expect-eq !>(`(unit @p)``~nec) !>((ship-group:ls 'nec' (silt ~[~nec]))))
+    %+  expect-eq  !>(`(unit @p)``~sampel-palnet)
+    !>((ship-group:ls 'sampel-palnet' (silt ~[~sampel-palnet])))
+    ::  a group named like a galaxy that holds other ships is a group
+    (expect-eq !>(*(unit @p)) !>((ship-group:ls 'dev' (silt ~[~wep]))))
+    (expect-eq !>(*(unit @p)) !>((ship-group:ls 'dev' (silt ~[~dev ~wep]))))
+    (expect-eq !>(*(unit @p)) !>((ship-group:ls 'dev' ~)))
+    (expect-eq !>(*(unit @p)) !>((ship-group:ls 'friends' (silt ~[~nec]))))
   ==
 ::  a page's own grant as a folder starts to share it
 ++  test-own-infer
@@ -1189,12 +1258,30 @@
 ::  +code-page: a path to a page's code grub names the page
 ++  test-code-page
   ;:  weld
-    (expect-eq !>(`/reports/article) !>((code-page:ls /reports/article/code)))
-    (expect-eq !>(`/a) !>((code-page:ls /a/code)))
+    (expect-eq !>(`/reports/article) !>((code-page:ls %page /reports/article/code)))
+    (expect-eq !>(`/a) !>((code-page:ls %page /a/code)))
     ::  the page itself, a bare code, and any other grub name nothing
-    (expect-eq !>(~) !>((code-page:ls /reports/article)))
-    (expect-eq !>(~) !>((code-page:ls /code)))
-    (expect-eq !>(~) !>((code-page:ls /reports/article/data)))
+    (expect-eq !>(~) !>((code-page:ls %page /reports/article)))
+    (expect-eq !>(~) !>((code-page:ls %page /code)))
+    (expect-eq !>(~) !>((code-page:ls %page /reports/article/data)))
+  ==
+++  test-kind-page
+  ;:  weld
+    (expect-eq !>(`path`/page) !>((kind-root:ls %page)))
+    (expect-eq !>(`@ta`%code) !>((kind-leaf:ls %page)))
+    (expect-eq !>(`(list share-kind:ls)`~[%page %know]) !>(kinds:ls))
+    (expect-eq !>(`path`/apps/x/page/notes/a/code) !>((item-path:ls %page /apps/x /notes/a)))
+  ==
+++  test-kind-rel
+  ;:  weld
+    (expect-eq !>(`(unit [share-kind:ls path])``[%page /a/code]) !>((kind-rel:ls /apps/x /apps/x/page/a/code)))
+    ::  the root itself is ours, as the prefix test in +holds-now had it
+    (expect-eq !>(`(unit [share-kind:ls path])``[%page ~]) !>((kind-rel:ls /apps/x /apps/x/page)))
+    ::  by segment, never by text
+    (expect-eq !>(`(unit [share-kind:ls path])`~) !>((kind-rel:ls /apps/x /apps/x/pages/a)))
+    (expect-eq !>(`(unit [share-kind:ls path])`~) !>((kind-rel:ls /apps/x /apps/x/page-x/a)))
+    (expect-eq !>(`(unit [share-kind:ls path])`~) !>((kind-rel:ls /apps/x /apps/y/page/a)))
+    (expect-eq !>(`(unit [share-kind:ls path])``[%know /a/entry]) !>((kind-rel:ls /apps/x /apps/x/know/vault/a/entry)))
   ==
 ::  +folder-roads excludes root page [~ &] and grants dir-index to dual-role subfolders
 ++  test-folder-roads-dual-role
@@ -1246,5 +1333,111 @@
   ;:  weld
     (expect-eq !>(279) !>((met 3 cut)))
     (expect-eq !>(pad) !>(cut))
+  ==
+++  test-know-kind
+  ;:  weld
+    (expect-eq !>(`path`/know/vault) !>((kind-root:ls %know)))
+    (expect-eq !>(`@ta`%entry) !>((kind-leaf:ls %know)))
+    (expect-eq !>(`path`/apps/lattice/know/vault/a/b/entry) !>((item-path:ls %know /apps/lattice /a/b)))
+    (expect-eq !>(`(unit [share-kind:ls path])``[%know /a/b/entry]) !>((kind-rel:ls /apps/lattice /apps/lattice/know/vault/a/b/entry)))
+    (expect-eq !>(`(unit path)``/a/b) !>((code-page:ls %know /a/b/entry)))
+    (expect-eq !>(`(unit [share-kind:ls path])`~) !>((kind-rel:ls /apps/lattice /apps/lattice/know/trash-vault/a/entry)))
+    (expect-eq !>(`(unit [share-kind:ls path])`~) !>((kind-rel:ls /apps/lattice /apps/lattice/know/terms)))
+    (expect-eq !>(`(unit [share-kind:ls path])`~) !>((kind-rel:ls /apps/x /apps)))
+    (expect-eq !>(`(unit [share-kind:ls path])``[%know /a/entry]) !>((kind-rel:ls ~ /know/vault/a/entry)))
+  ==
+++  test-notice-kind
+  ;:  weld
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])``[%page /a |]) !>((notice-kind:ls /apps/lattice/page/a/code)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])``[%page /a &]) !>((notice-kind:ls /apps/lattice/page/a/dir-index)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])``[%know /a/b |]) !>((notice-kind:ls /apps/lattice/know/vault/a/b/entry)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])``[%know /a &]) !>((notice-kind:ls /apps/lattice/know/vault/a/dir-index)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])``[%page /know/vault/x &]) !>((notice-kind:ls /apps/lattice/page/know/vault/x/dir-index)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])``[%know /page/x &]) !>((notice-kind:ls /apps/lattice/know/vault/page/x/dir-index)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])``[%know /x/dir-index |]) !>((notice-kind:ls /apps/lattice/know/vault/x/dir-index/entry)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])`~) !>((notice-kind:ls /apps/lattice/page/a/entry)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])`~) !>((notice-kind:ls /apps/lattice/know/trash-vault/a/entry)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])`~) !>((notice-kind:ls /apps/lattice/know/vault/entry)))
+    (expect-eq !>(`(unit [sk=share-kind:ls rel=path dir=?])`~) !>((notice-kind:ls /apps/lattice/know/vault/dir-index)))
+  ==
+++  test-know-index
+  ;:  weld
+    (expect-eq !>(&) !>((know-index:ls /apps/lattice/know/vault/a/dir-index)))
+    (expect-eq !>(&) !>((know-index:ls /apps/page/x/know/vault/a/dir-index)))
+    (expect-eq !>(&) !>((know-index:ls /apps/lattice/page/know/vault/x/dir-index)))
+    (expect-eq !>(|) !>((know-index:ls /apps/lattice/know/vault/a/entry)))
+    (expect-eq !>(|) !>((know-index:ls /apps/lattice/page/a/dir-index)))
+    (expect-eq !>(|) !>((know-index:ls /apps/lattice/know/trash-vault/a/dir-index)))
+    (expect-eq !>(|) !>((know-index:ls ~)))
+  ==
+++  test-held-out
+  ;:  weld
+    (expect-eq !>((silt `(list path)`~[/a])) !>((held-out:ls %page & (silt `(list path)`~[/a]) ~)))
+    (expect-eq !>(*(set path)) !>((held-out:ls %know & (silt `(list path)`~[/a]) ~)))
+    (expect-eq !>((silt `(list path)`~[/a])) !>((held-out:ls %know | (silt `(list path)`~[/a /b]) (silt `(list path)`~[/b]))))
+  ==
+++  test-know-edit-ok
+  =/  gs=(list [g=@t ships=(set @p) held=?])
+    ~[['~zod' (silt ~[~zod]) &] ['fr' (silt ~[~nec ~bud]) &] ['off' (silt ~[~nec]) |]]
+  ;:  weld
+    (expect-eq !>(&) !>((know-edit-ok:ls ~nec gs ~ (my ~[['fr' 'edit']]))))
+    (expect-eq !>(&) !>((know-edit-ok:ls ~zod gs (my ~[['~zod' 'edit']]) ~)))
+    (expect-eq !>(|) !>((know-edit-ok:ls ~nec gs ~ (my ~[['fr' 'read']]))))
+    (expect-eq !>(|) !>((know-edit-ok:ls ~nec gs ~ (my ~[['off' 'edit']]))))
+    (expect-eq !>(|) !>((know-edit-ok:ls ~wes gs ~ (my ~[['fr' 'edit']]))))
+  ==
+::  a memory's folder half comes from the folders its grant-via names.
+::  /a shared edit with ~zod. /a/m hand-granted read to ~zod, with no
+::  grant-via (culled when it turned sensitive, or saved sensitive after
+::  the share): /a still gives edit by +grants-above, and nothing here.
+++  test-via-grants
+  =/  grants=(map path (map @t @t))
+    %-  my
+    :~  [/a (my ~[['~zod' 'edit']])]
+        [/a/b (my ~[['~nec' 'read']])]
+        [/c (my ~[['~zod' 'read'] ['~nec' 'edit']])]
+    ==
+  =/  gs=(list [g=@t ships=(set @p) held=?])  ~[['~zod' (silt ~[~zod]) &]]
+  =/  own=(map @t @t)  (my ~[['~zod' 'read']])
+  ;:  weld
+    (expect-eq !>((my ~[['~zod' 'edit']])) !>((grants-above:ls grants /a/m)))
+    (expect-eq !>(*(map @t @t)) !>((via-grants:ls grants ~)))
+    (expect-eq !>(&) !>((know-edit-ok:ls ~zod gs own (grants-above:ls grants /a/m))))
+    (expect-eq !>(|) !>((know-edit-ok:ls ~zod gs own (via-grants:ls grants ~))))
+    (expect-eq !>((my ~[['~zod' 'edit']])) !>((via-grants:ls grants ~[/a])))
+    (expect-eq !>((my ~[['~nec' 'read']])) !>((via-grants:ls grants ~[/a/b])))
+    (expect-eq !>((my ~[['~zod' 'edit'] ['~nec' 'edit']])) !>((via-grants:ls grants ~[/a /c])))
+    (expect-eq !>((my ~[['~zod' 'edit'] ['~nec' 'edit']])) !>((via-grants:ls grants ~[/c /a])))
+    (expect-eq !>(*(map @t @t)) !>((via-grants:ls grants ~[/gone])))
+  ==
+::  a memory's grant-via keeps the groups each folder granted it to. /a
+::  shared edit with ~zod before /a/m was saved sensitive, then granted
+::  it to ~nec. /a/b granted it read to ~zod. ~zod reads and cannot
+::  edit. Folder by folder, a page's list counts /a's edit for ~zod.
+++  test-gv-grants
+  =/  grants=(map path (map @t @t))
+    (my ~[[/a (my ~[['~zod' 'edit'] ['~nec' 'read']])] [/a/b (my ~[['~zod' 'read']])]])
+  =/  gv=(map path (set @t))  (my ~[[/a (silt ~['~nec'])] [/a/b (silt ~['~zod'])]])
+  ;:  weld
+    %+  expect-eq  !>((my ~[['~zod' 'read'] ['~nec' 'read']]))
+    !>((gv-grants:ls grants gv))
+    %+  expect-eq  !>((my ~[['~zod' 'edit'] ['~nec' 'read']]))
+    !>((via-grants:ls grants ~[/a /a/b]))
+    (expect-eq !>(*(map @t @t)) !>((gv-grants:ls grants ~)))
+    (expect-eq !>(~[/a/b]) !>((vias-to:ls gv '~zod')))
+    (expect-eq !>(~[/a]) !>((vias-to:ls gv '~nec')))
+    (expect-eq !>(`(list path)`~) !>((vias-to:ls gv '~bus')))
+  ==
+::  an unshare drops the folder's grant to the group, and the folder
+::  once it names no group
+++  test-gv-drop
+  =/  gv=(map path (set @t))  (my ~[[/a (silt ~['h' 'nec'])] [/a/b (silt ~['nec'])]])
+  ;:  weld
+    %+  expect-eq  !>((my ~[[/a (silt ~['h' 'nec'])]]))
+    !>((gv-drop:ls gv /a/b 'nec'))
+    %+  expect-eq  !>((my ~[[/a (silt ~['h'])] [/a/b (silt ~['nec'])]]))
+    !>((gv-drop:ls gv /a 'nec'))
+    (expect-eq !>(gv) !>((gv-drop:ls gv /a/b 'h')))
+    (expect-eq !>(gv) !>((gv-drop:ls gv /c 'nec')))
   ==
 --

@@ -17,6 +17,7 @@
 /<  *   /lib/lattice-eval-types.hoon
 /<  ft  /lib/lattice-forum-types.hoon
 /<  ll  /lib/lattice-link.hoon
+/<  ls  /lib/lattice-share.hoon
 |%
 ::  +$  eval-action: page writes poked at the writer fiber (main.sig).
 ::
@@ -175,14 +176,24 @@
       ::  routed through /main.sig so HTTP handlers never race each other or
       ::  writer revocations (+sens-revoke, +grant-new, +revoke-folder-grants).
       ::  Each request-bound action stores its outcome in /acl-res under rid.
+      ::  `sens` in a share is the count of sensitive memories the owner
+      ::  confirmed. A %know share whose count, taken again in the writer,
+      ::  is above 0 and not `sens` grants nothing and stores [%sens n].
+      ::  A page share passes 0 and is not counted.
       [%acl-ban rid=@ta who=@p]
       [%acl-unban rid=@ta who=@p]
       [%acl-forum-member rid=@ta nom=@ta who=@p add=?]
       [%acl-group-save rid=@ta gname=@t who=(set @p) pkp=(list path) mkp=(list path) v2=?]
       [%acl-group-del rid=@ta gname=@t]
-      [%acl-share-page rid=@ta shp=@p mode=@t pax=path]
-      [%acl-share-folder rid=@ta gname=@t who=(set @p) mode=@t pax=path tell=?]
-      [%acl-unshare-file rid=@ta shp=@p pax=path]
-      [%acl-move-grants from=path to=(unit path) own=?]
+      [%acl-share-page rid=@ta sk=share-kind:ls shp=@p mode=@t pax=path sens=@ud]
+      [%acl-share-folder rid=@ta sk=share-kind:ls gname=@t who=(set @p) mode=@t pax=path tell=? sens=@ud]
+      [%acl-unshare-file rid=@ta sk=share-kind:ls shp=@p pax=path]
+      ::  the item at pax granted to the existing group `gname` for
+      ::  `mode`, its members told (+share-item-do)
+      [%acl-share-item rid=@ta sk=share-kind:ls gname=@t mode=@t pax=path sens=@ud]
+      ::  group `gname` loses the item (dir |) or the folder (dir &) at
+      ::  pax, as %acl-unshare-file takes one from a ship
+      [%acl-unshare-item rid=@ta sk=share-kind:ls gname=@t dir=? pax=path]
+      [%acl-move-grants sk=share-kind:ls from=path to=(unit path) own=?]
   ==
 --

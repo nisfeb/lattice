@@ -679,6 +679,37 @@ enum Op {
     Ungranted(String, String),
     /// A group was written or deleted: what to say about it.
     Grouped(String),
+    /// A memory or a folder of memories was granted, taken back, or the grant needs the owner's yes first.
+    /// The memory or folder it was for (its key and whether a folder), so a late answer is not taken for another dialog's.
+    Know(String, bool, KDone),
+}
+
+/// The share dialog of a memory or a folder of memories: its key (with the leading slash), whether it is a
+/// folder, who holds it once the ship has said, and a grant waiting on the owner's yes.
+struct KShare {
+    key: String,
+    dir: bool,
+    info: Option<api::KnowShares>,
+    ask: Option<KAsk>,
+    /// Why the ship could not say who holds it, until it is asked again.
+    err: Option<String>,
+}
+
+/// A grant held back until the owner has seen how many sensitive memories it carries.
+#[derive(Clone)]
+struct KAsk {
+    who: api::Holder,
+    edit: bool,
+    sens: u32,
+    /// The count was asked for once already and the ship found another.
+    again: bool,
+}
+
+enum KDone {
+    Granted(api::Holder, bool),
+    Ungranted(api::Holder),
+    /// The ship counts other sensitive memories than were confirmed: the new count to confirm.
+    Sens(KAsk),
 }
 
 /// App-wide services and window state that survive ship switches and sign-out.
@@ -873,6 +904,9 @@ struct ShipSession {
     /// Each folder's own share setting.
     dshares: HashMap<String, String>,
     sharing: bool,
+    /// What the share dialog is about when it is a memory or a folder of memories, and who holds it.
+    kshare: Option<KShare>,
+    kshare_req: Latest<Result<(String, bool, api::KnowShares), String>>,
     /// The right pane's tab that was asked for last.
     pane: rpane::Tab,
     /// The heading last jumped to from the outline while reading, marked in the page.
@@ -1350,6 +1384,8 @@ impl Default for ShipSession {
             shares: HashMap::new(),
             dshares: HashMap::new(),
             sharing: false,
+            kshare: None,
+            kshare_req: Latest::default(),
             // the pane opens on the page's outgoing links, which cost no request
             pane: rpane::Tab::Out,
             outline_at: None,
@@ -1666,6 +1702,7 @@ impl ShipSession {
         self.held_req.cancel();
         self.comets_req.cancel();
         self.sens_req.cancel();
+        self.kshare_req.cancel();
         self.groups_req.cancel();
         self.old_groups_req.cancel();
         self.base_req.cancel();
@@ -1776,7 +1813,7 @@ fn shared_shut(s: &App) -> Vec<(String, bool)> {
     let mut ids = vec![swm::ROOT.to_owned(), follow::ROOT.to_owned()];
     for (h, entries) in swm::hosts(&s.shared) {
         ids.push(swm::host_id(h));
-        ids.extend(entries.into_iter().filter(|sh| swm::is_dir(&sh.path)).map(swm::row_id));
+        ids.extend(entries.into_iter().filter(|sh| swm::is_dir(sh)).map(swm::row_id));
     }
     for f in &s.following {
         ids.push(follow::dir_id(f));
@@ -1801,12 +1838,14 @@ fn graft_shared(s: &mut App, was: &[(String, bool)]) {
         m.insert(Some(swm::ROOT), hid.clone(), node(host, &hid, true));
         for sh in entries {
             let id = swm::row_id(sh);
-            let dir = swm::is_dir(&sh.path);
-            m.insert(Some(hid.as_str()), id.clone(), node(&swm::name(&sh.path), &id, dir));
+            let dir = swm::is_dir(sh);
+            m.insert(Some(hid.as_str()), id.clone(), node(&swm::name(sh), &id, dir));
             if dir {
                 for p in folds.get(&id).map_or(&[][..], Vec::as_slice) {
                     let pid = swm::page_id(sh, &p.key);
-                    m.insert(Some(id.as_str()), pid.clone(), node(&swm::page_label(&p.key, &p.title), &pid, false));
+                    // a memory is shown by its key: its title may carry the owner's sensitive mark
+                    let label = if sh.know() { p.key.trim_start_matches('/').to_owned() } else { swm::page_label(&p.key, &p.title) };
+                    m.insert(Some(id.as_str()), pid.clone(), node(&label, &pid, false));
                 }
                 m.set_expanded(&id, open(&id, false));
             }
@@ -2192,15 +2231,27 @@ fn explorer_view(s: &App, k: &Kit) -> El {
 /// another off the window's thread. A folder that does not read has no pages under it.
 // ponytail: every folder is read when the list lands, a dozen at most. Read one when it is first opened if lists grow long
 fn load_folds(s: &mut App) {
-    let dirs: Vec<(String, String, String)> = s.shared.iter().filter_map(|sh| swm::folder(&sh.path).map(|f| (swm::row_id(sh), sh.host.clone(), f.to_owned()))).take(12).collect();
+    let dirs: Vec<(String, String, String, bool)> = s.shared.iter().filter_map(|sh| swm::folder(sh).map(|f| (swm::row_id(sh), sh.host.clone(), f.to_owned(), sh.know()))).take(12).collect();
     let Some(c) = s.conn.clone().filter(|_| !dirs.is_empty()) else { return };
-    s.folds_req.request((c, dirs), |(c, dirs)| dirs.into_iter().filter_map(|(id, host, folder)| c.folder_pages(&host, &folder).ok().map(|pages| (id, pages))).collect());
+    s.folds_req.request((c, dirs), |(c, dirs)| dirs.into_iter().filter_map(|(id, host, folder, know)| c.folder_pages(&host, &folder, know).ok().map(|pages| (id, pages))).collect());
 }
 
 /// A row of shared with me, pressed: a page is read from its host, and a
 /// folder, or a page of one, at its address. The folder itself and a ship's only fold.
 fn open_shared(s: &mut App, id: &str) {
     let Some((sh, page)) = swm::at(&s.shared, id).map(|(sh, page)| (sh.clone(), page.map(str::to_owned))) else { return };
+    if sh.know() {
+        // a memory, or one in a shared folder, opens as a shared memory does, with the same guard on unsaved text.
+        // The folder itself only folds: its index holds every key and the owner's marks, and is no document
+        let mem = match page.as_deref() {
+            Some(key) => swm::know_in(&sh, key),
+            None => (!sh.dir).then_some(sh),
+        };
+        if let Some(mem) = mem {
+            open_remote(s, mem);
+        }
+        return;
+    }
     match swm::row_address(&sh, page.as_deref()) {
         Some(url) => urb_go(s, Some(url)),
         None => open_remote(s, sh),
@@ -2213,7 +2264,7 @@ fn forget_shared(s: &mut App, sh: Shared) {
     match s.conn.clone() {
         Some(c) => s.op_req.request((c, sh), |(c, sh)| {
             c.shared_forget(&sh)?;
-            Ok(Op::Forgot(format!("removed {} from shared with me. Nothing was deleted: it is {}'s", swm::name(&sh.path), sh.host)))
+            Ok(Op::Forgot(format!("removed {} from shared with me. Nothing was deleted: it is {}'s", swm::name(&sh), sh.host)))
         }),
         None => {
             s.shared.retain(|x| *x != sh);
@@ -2281,9 +2332,9 @@ fn browse_sample(s: &mut App) {
         s.files.expand_all();
         s.note = "sample pages, kept only while the window is open".into();
         // a page another ship shared, to open from the list
-        s.shared = vec![Shared { host: "~sampel-palnet".into(), path: "/apps/shell/desks/lattice.desk/desk/data/lattice.lattice_app/page/plans/trip/code".into(), mode: "edit".into(), when: "~2026.11.16..18.5.0".into() }];
+        s.shared = vec![Shared { host: "~sampel-palnet".into(), path: "/apps/shell/desks/lattice.desk/desk/data/lattice.lattice_app/page/plans/trip/code".into(), mode: "edit".into(), when: "~2026.11.16..18.5.0".into(), ..Shared::default() }];
         // and one shared read-only, whose host can be asked for more
-        s.shared.push(Shared { host: "~sampel-palnet".into(), path: "/apps/shell/desks/lattice.desk/desk/data/lattice.lattice_app/page/plans/budget/code".into(), mode: "read".into(), when: "~2026.11.16..8.0.0".into() });
+        s.shared.push(Shared { host: "~sampel-palnet".into(), path: "/apps/shell/desks/lattice.desk/desk/data/lattice.lattice_app/page/plans/budget/code".into(), mode: "read".into(), when: "~2026.11.16..8.0.0".into(), ..Shared::default() });
         redraw_tree(s, true);
         s.held = vec![Comment { page: "welcome".into(), id: "0v1.sample".into(), author: "~doznec-salfun-naptul-habrys--todlux-mosmep-linsub-binzod".into(), when: "~2026.11.17..9.30.0".into(), body: "Held until you say yes.".into() }];
         s.notices = vec![
@@ -2318,6 +2369,9 @@ fn flip(s: &mut App) {
     s.trail.clear();
     s.trail_at = 0;
     s.folder = None;
+    // the share dialog was of something in the half left, a memory's with the holders it was reading
+    (s.sharing, s.kshare) = (false, None);
+    s.kshare_req.cancel();
     s.query = TextEdit::new("");
     refilter(s);
     s.inspector = s.inspector.clone().collapsed();
@@ -2637,6 +2691,12 @@ fn confirm(s: &mut App) {
         Some(p) => p,
         None => return,
     };
+    if let Prompt::Ask(sh, _) = &p {
+        // a memory cannot be asked for: its host is not asked for edit access
+        if sh.know() {
+            return;
+        }
+    }
     if let Prompt::Ask(sh, t) = &p {
         let (sh, note) = (sh.clone(), t.text.clone());
         match s.conn.clone() {
@@ -3100,7 +3160,7 @@ fn confirm(s: &mut App) {
                     Op::Deleted(n) if page => c.delete(n)?,
                     Op::Deleted(n) => c.delete_tree(n)?,
                     Op::Shared(n, mode) => c.share(n, mode)?,
-                    Op::MoveTimedOut(..) | Op::Cored(..) | Op::Restored(..) | Op::Tagged(..) | Op::Granted(..) | Op::Ungranted(..) | Op::Grouped(..) | Op::SharedDir(..) | Op::Sensed(..) | Op::Commented(..) | Op::Posted(..) | Op::SentRemote(..) | Op::Asked(..) | Op::Templated(..) | Op::Uploaded(..) | Op::Said(..) | Op::Wrote(..) | Op::Tokened(..) | Op::MapIn(..) | Op::Marks(..) | Op::Linked(..) | Op::Unlinked(..) | Op::Forgot(..) => {}
+                    Op::MoveTimedOut(..) | Op::Cored(..) | Op::Restored(..) | Op::Tagged(..) | Op::Granted(..) | Op::Ungranted(..) | Op::Grouped(..) | Op::SharedDir(..) | Op::Sensed(..) | Op::Commented(..) | Op::Posted(..) | Op::SentRemote(..) | Op::Asked(..) | Op::Templated(..) | Op::Uploaded(..) | Op::Said(..) | Op::Wrote(..) | Op::Tokened(..) | Op::MapIn(..) | Op::Marks(..) | Op::Linked(..) | Op::Unlinked(..) | Op::Forgot(..) | Op::Know(..) => {}
                 }
                 Ok(op)
             });
@@ -3540,6 +3600,28 @@ fn applied(s: &mut App, op: Op) {
             load_shared(s);
             return;
         }
+        Op::Know(key, dir, done) => {
+            // an answer for a dialog since closed, or turned to another memory, changes nothing of that one
+            let here = s.kshare.as_ref().is_some_and(|k| k.key == key && k.dir == dir);
+            match done {
+                KDone::Granted(who, edit) => s.note = format!("{} can now {} {key}", who.name(), if edit { "edit" } else { "read" }),
+                KDone::Ungranted(who) => s.note = format!("{} no longer reads {key}", who.name()),
+                // the ship counts other sensitive memories than were shown: the owner is asked once more, with the new count
+                KDone::Sens(ask) => {
+                    if let Some(ks) = s.kshare.as_mut().filter(|_| here) {
+                        if let Some(info) = ks.info.as_mut() {
+                            info.sensitive = ask.sens;
+                        }
+                        ks.ask = Some(ask);
+                    }
+                    return;
+                }
+            }
+            if here {
+                load_kshare(s);
+            }
+            return;
+        }
         Op::Ungranted(n, ship) => {
             s.note = format!("{ship} no longer reads {n}");
             load_groups(s);
@@ -3670,6 +3752,7 @@ fn setup_session(s: &mut App, waker: Waker) {
     s.base_req.set_waker(waker.clone());
     s.bans_req.set_waker(waker.clone());
     s.sens_req.set_waker(waker.clone());
+    s.kshare_req.set_waker(waker.clone());
     s.comments_req.set_waker(waker.clone());
     s.comments_on_req.set_waker(waker.clone());
     s.held_req.set_waker(waker.clone());
@@ -7687,6 +7770,10 @@ fn pane_tab(s: &mut App, tab: rpane::Tab) {
     save_prefs(s);
     s.old = None;
     if tab == Tab::Page {
+        // the tab is the page's sharing. A memory's dialog left behind closes, and does not turn into the page's
+        if s.kshare.take().is_some() {
+            s.sharing = false;
+        }
         // who it is shared with, and the groups there are to share it with
         load_groups(s);
         load_sens(s);
@@ -8724,8 +8811,10 @@ fn write(s: &mut App) {
             (s.save_for, s.save_half) = (Some(p.name.clone()), own.then_some(memory));
             s.save_req.request((c, p), move |(c, mut p)| {
                 if let Some(sh) = &remote {
-                    // an unconfirmed write keeps the rev it was based on
-                    p.rev = c.remote_save(sh, &p.body, base)?.unwrap_or(base);
+                    // ponytail: a write the host did not confirm is an error, and the next Save claims the same base. Had
+                    // it landed, that Save is refused as a conflict. Reading the host's rev first, as the web client does
+                    // (`grubUnsure`), would spare it
+                    p.rev = c.remote_save(sh, &p.body, base)?;
                 } else if memory {
                     c.know_save(&format!("/{}", p.name), &p.body)?;
                 } else {
@@ -9736,6 +9825,22 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             Err(e) => s.note = format!("sensitive: {e}"),
         }
     }
+    if let Some(r) = s.kshare_req.take() {
+        changed = true;
+        match r {
+            Ok((key, dir, info)) => {
+                // an answer for a dialog that has since been closed or turned to another is dropped
+                if let Some(ks) = s.kshare.as_mut().filter(|ks| ks.key == key && ks.dir == dir) {
+                    ks.info = Some(info);
+                }
+            }
+            // the newest ask is the open dialog's: flip and a new dialog drop any before it
+            Err(e) => match s.kshare.as_mut() {
+                Some(ks) => ks.err = Some(e),
+                None => s.note = format!("shares: {e}"),
+            },
+        }
+    }
     if let Some(r) = s.bans_req.take() {
         changed = true;
         match r {
@@ -10465,11 +10570,13 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             }
             Err(e) => {
                 s.save_again = false;
+                // a write another ship took and did not confirm may have landed: it is not said to be lost
+                let said = e.strip_prefix("202: ").map_or_else(|| format!("not saved: {e}"), str::to_owned);
                 if std::mem::take(&mut s.autosaving) {
                     s.auto_held = true;
-                    s.note = format!("not saved: {e}. Autosave waits until you press Save");
+                    s.note = format!("{said}. Autosave waits until you press Save");
                 } else {
-                    s.note = format!("not saved: {e}");
+                    s.note = said;
                 }
             }
         }
@@ -14400,6 +14507,14 @@ fn next_theme(s: &mut App) {
 }
 
 fn open_share(s: &mut App) {
+    // a memory's sharing is a dialog, of its holders and the grants
+    if s.memory {
+        if let Some(name) = s.open.as_ref().map(|p| p.name.clone()) {
+            ask_know_share(s, format!("/{}", name.trim_start_matches('/')), false);
+        }
+        return;
+    }
+    s.kshare = None;
     // a page's sharing is the right pane's Page tab. A folder has no pane, so its sharing is a dialog
     if s.open.is_some() && !s.memory && s.remote.is_none() {
         s.sharing = false;
@@ -14479,7 +14594,7 @@ fn usable(s: &App, id: &str) -> bool {
         // a link made from a page shared to read is read only
         "edit" => page && s.remote.as_ref().is_none_or(Shared::editable) && (s.memory || s.remote.is_some() || s.open.as_ref().and_then(|p| s.links.get(&p.name)).is_none_or(|l| l.mode != "read")),
         // a page open from shared with me goes into the tree as a link, and a link goes back
-        "link-in" => page && !s.editing && s.remote.as_ref().is_some_and(|r| !swm::is_dir(&r.path) && s.shared.contains(r)),
+        "link-in" => page && !s.editing && s.remote.as_ref().is_some_and(|r| !r.know() && !swm::is_dir(r) && s.shared.contains(r)),
         "link-back" => own && !s.memory && !s.editing && s.open.as_ref().is_some_and(|p| s.links.contains_key(&p.name)),
         "delete" => own,
         "download" | "copy-name" | "wrap" => page,
@@ -14493,7 +14608,9 @@ fn usable(s: &App, id: &str) -> bool {
         "tex" => own && !s.memory && s.open.as_ref().is_some_and(|p| p.kind == "tex"),
         // a sheet, a document and a map are files of their own shape: their kind is not one to type over
         "kind" => own && !s.memory && !s.editing && s.open.as_ref().is_some_and(|p| PAGE_KINDS.contains(&p.kind.as_str()) && s.links.get(&p.name).is_none()),
-        "rename" | "share" | "links" | "comments" | "history" => own && !s.memory,
+        // a memory is shared too, with the one open: the memory mode with nothing open has no page to share
+        "share" => own,
+        "rename" | "links" | "comments" | "history" => own && !s.memory,
         "find" => page && find_where(s) != FindIn::Nothing,
         "reload" | "map-token" | "explorer" | "open-grub" => s.conn.is_some(),
         "skills" => s.conn.is_some() || s.sample,
@@ -15034,7 +15151,7 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         Prompt::Kind(t) => ("This page's kind", field(t, "md, gmi, html, text, js, css, tex, geojson or scad"), "Change", ButtonVariant::Contrast),
         Prompt::MarkMove(_, t) => ("Move this bookmark to a folder", field(t, "A folder, or nothing for none"), "Move", ButtonVariant::Contrast),
         Prompt::LinkIn(_, t) => ("Move into my pages as", field(t, "a name, as notes/plan"), "Move", ButtonVariant::Contrast),
-        Prompt::Forget(sh) => ("Remove from shared with me?", text(format!("{} from {}. Nothing is deleted: it is {}'s, and their grant to you stays. It comes back here if they share it again.", swm::name(&sh.path), sh.host, sh.host)).key("swm-forget-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Remove", ButtonVariant::Danger),
+        Prompt::Forget(sh) => ("Remove from shared with me?", text(format!("{} from {}. Nothing is deleted: it is {}'s, and their grant to you stays. It comes back here if they share it again.", swm::name(&sh), sh.host, sh.host)).key("swm-forget-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Remove", ButtonVariant::Danger),
         Prompt::MarkDrop(_, shown) => ("Remove this bookmark?", text(shown.clone()).key("mark-drop-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Remove", ButtonVariant::Danger),
         Prompt::Param(_, _, t) => ("Set this parameter", field(t, "A value"), "Set", ButtonVariant::Contrast),
         Prompt::Token(t) => ("The ship's Mapbox token", field(t, "pk... to set it, or nothing to clear it"), "Set", ButtonVariant::Contrast),
@@ -15138,7 +15255,7 @@ fn open_remote(s: &mut App, sh: Shared) {
         Some(c) => {
             s.note = format!("reading {} from {}", sh.name(), sh.host);
             s.remote_from = Some(front(s));
-            s.remote_req.request((c, sh), |(c, sh)| c.browse(&sh).map(|p| (sh, p)));
+            s.remote_req.request((c, sh), |(c, sh)| c.browse(&sh));
         }
         // sample pages: a page as its host would answer
         None => {
@@ -15182,7 +15299,8 @@ fn ask_link_in(s: &mut App) {
 
 /// Asks where in the tree a page shared with this ship goes.
 fn ask_link_for(s: &mut App, sh: Shared) {
-    if !leave_edit(s) {
+    // a memory has no place in the tree of pages
+    if sh.know() || !leave_edit(s) {
         return;
     }
     let mut t = TextEdit::new(swm::leaf(&sh.path).as_str());
@@ -15206,7 +15324,7 @@ fn link_in(s: &mut App, sh: Shared, to: String) {
         s.note = "sample pages have no ship to keep a link".into();
         return;
     };
-    s.note = format!("moving {} into {to}", swm::name(&sh.path));
+    s.note = format!("moving {} into {to}", swm::name(&sh));
     s.op_req.request((c, sh, to), |(c, sh, to)| c.link_make(&sh, &to).map(|()| Op::Linked(to, sh.host)));
 }
 
@@ -15757,6 +15875,8 @@ fn urb_got_with(s: &mut App, url: String, got: api::Urb, meta: Option<AnonPageMe
             if !comments.is_empty() {
                 s.note = format!("{} comment{} on this page, in the Comments pane", comments.len(), if comments.len() == 1 { "" } else { "s" });
             }
+            // a `/k` address names a memory, so its star and bookmark keep that address
+            let rel = url.split_once("://").and_then(|(_, r)| r.split_once("/k/")).filter(|(h, _)| *h == ship).map(|(_, k)| format!("/{}", k.trim_end_matches('/')));
             // the thread is kept for the pane, and what was sent to it from here stays said until the thread shows it
             let sent = s.thread.take().filter(|t| t.url == url).and_then(|t| t.sent);
             let m = meta.unwrap_or_default();
@@ -15777,9 +15897,16 @@ fn urb_got_with(s: &mut App, url: String, got: api::Urb, meta: Option<AnonPageMe
                 sent,
             };
             settle_sent(&mut thread, &current_actor(s));
-            s.thread = Some(thread);
+            // a memory has no comments, and so no Comments tab
+            if rel.is_none() {
+                s.thread = Some(thread);
+            }
             let note = std::mem::take(&mut s.note);
-            show_remote(s, Shared { host: ship, path, mode: "published".into(), when: String::new() }, Page { name, body, kind, rev: 0 });
+            let sh = match rel {
+                Some(rel) => Shared { kind: "know".into(), rel, ..Shared::default() },
+                None => Shared::default(),
+            };
+            show_remote(s, Shared { host: ship, path, mode: "published".into(), ..sh }, Page { name, body, kind, rev: 0 });
             s.note = note;
             if let Some(own_path) = own_browsed_path(s) {
                 load_orrery_up(s);
@@ -16138,7 +16265,23 @@ fn mark_read(s: &mut App, id: Option<String>) {
 fn open_notice(s: &mut App, n: &Notice) {
     match n.opens() {
         Opens::Page(p) => open_comment_page(s, &p),
+        // a memory opens as one in shared with me does, and a folder of them is no document: its row is shown
+        Opens::Shared(sh) if sh.know() => {
+            match s.shared.iter().find(|x| x.host == sh.host && x.path == sh.path) {
+                Some(row) => open_shared(s, &swm::row_id(row)),
+                None => open_remote(s, sh),
+            }
+        }
         Opens::Shared(sh) => open_remote(s, sh),
+        Opens::KnowDir(sh) => {
+            go_shared(s);
+            if let Some(row) = s.shared.iter().find(|x| x.host == sh.host && x.path == sh.path) {
+                let id = swm::row_id(row);
+                s.files.set_expanded(&swm::host_id(&sh.host), true);
+                s.files.set_expanded(&id, true);
+                s.files.select(&id);
+            }
+        }
         Opens::Access => {
             s.access = true;
             s.inbox = false;
@@ -16796,6 +16939,175 @@ fn share_target(s: &App) -> Option<(String, bool)> {
     }
 }
 
+/// The sentence the owner is shown before a memory or a folder of memories with sensitive ones is shared.
+fn know_confirm(dir: bool, sensitive: u32) -> Option<String> {
+    match (dir, sensitive) {
+        (_, 0) => None,
+        (true, 1) => Some("This folder has 1 sensitive memory. It will be shared too.".into()),
+        (true, n) => Some(format!("This folder has {n} sensitive memories. They will be shared too.")),
+        (false, _) => Some("This memory is sensitive. Share it anyway?".into()),
+    }
+}
+
+/// Opens the share dialog on a memory or a folder of memories, by its key.
+fn ask_know_share(s: &mut App, key: String, dir: bool) {
+    s.kshare = Some(KShare { key, dir, info: None, ask: None, err: None });
+    s.sharing = true;
+    load_groups(s);
+    load_kshare(s);
+}
+
+/// Asks the ship who holds the memory or folder of the share dialog, and how many sensitive memories are in it.
+fn load_kshare(s: &mut App) {
+    let (Some(c), Some(ks)) = (s.conn.clone(), s.kshare.as_mut()) else { return };
+    ks.err = None;
+    let (key, dir) = (ks.key.clone(), ks.dir);
+    s.kshare_req.request((c, key, dir), |(c, key, dir)| c.know_shares(&key, dir).map(|i| (key, dir, i)));
+}
+
+/// Lets a ship or a group read or edit the memory or folder of the dialog, after the owner has seen
+/// what is sensitive in it when anything is.
+fn know_grant(s: &mut App, who: api::Holder, edit: bool) {
+    let Some(ks) = &mut s.kshare else { return };
+    let n = ks.info.as_ref().map_or(0, |i| i.sensitive);
+    if know_confirm(ks.dir, n).is_some() {
+        ks.ask = Some(KAsk { who, edit, sens: n, again: false });
+        return;
+    }
+    know_send(s, who, edit, 0, false);
+}
+
+/// Sends a grant with the count of sensitive memories the owner confirmed. A second count is asked for once.
+fn know_send(s: &mut App, who: api::Holder, edit: bool, sens: u32, again: bool) {
+    let (Some(c), Some(ks)) = (s.conn.clone(), &mut s.kshare) else { return };
+    ks.ask = None;
+    let (key, dir) = (ks.key.clone(), ks.dir);
+    s.op_req.request((c, key, dir, who), move |(c, key, dir, who)| {
+        Ok(match c.know_grant(&key, dir, &who, edit, sens)? {
+            api::KnowGrant::Done => Op::Know(key, dir, KDone::Granted(who, edit)),
+            // a second miss is an error to show, not a loop
+            api::KnowGrant::Sens(_) if again => return Err("409: the sensitive memories under it changed again. Try once more".into()),
+            api::KnowGrant::Sens(n) => Op::Know(key, dir, KDone::Sens(KAsk { who, edit, sens: n, again: true })),
+        })
+    });
+}
+
+/// Takes back what a ship or a group was given of the memory or folder of the dialog.
+fn know_ungrant(s: &mut App, who: api::Holder) {
+    let (Some(c), Some(ks)) = (s.conn.clone(), &s.kshare) else { return };
+    s.op_req.request((c, ks.key.clone(), ks.dir, who), |(c, key, dir, who)| {
+        c.know_ungrant(&key, dir, &who)?;
+        Ok(Op::Know(key, dir, KDone::Ungranted(who)))
+    });
+}
+
+/// The share dialog of a memory or a folder of them: who holds it, and the grants. No publishing, no address
+/// and no sensitive switch: a memory is shared with named ships and groups only.
+fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
+    let c = &k.c;
+    let mut body = col().w_full().gap(8.0);
+    if let Some(ask) = &ks.ask {
+        // the owner's yes, before anything is sent. Cancel drops the grant
+        let sure = ask.clone();
+        body = body.child(
+            col()
+                .key("know-ask")
+                .w_full()
+                .gap(6.0)
+                .px(12.0)
+                .py(8.0)
+                .radius(k.radius.md)
+                .border(1.0, c.text_accent)
+                .child(text(know_confirm(ks.dir, ask.sens).unwrap_or_default()).font(k.ty.ui).color(c.text_base).wrap())
+                .child(
+                    row()
+                        .gap(6.0)
+                        .child(Button::new("Share").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(move |s: &mut App| know_send(s, sure.who.clone(), sure.edit, sure.sens, sure.again)).build(k).key("know-confirm"))
+                        .child(Button::new("Cancel").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| {
+                            if let Some(ks) = &mut s.kshare {
+                                ks.ask = None;
+                            }
+                        }).build(k).key("know-cancel")),
+                ),
+        );
+    }
+    // a holder's row: its mode, a button to change it, and one to take it back. Changing is a grant, so it is confirmed like one
+    let holder = |who: api::Holder, mode: &str, key: String| {
+        let edit = mode == "edit";
+        let (flip, gone) = (who.clone(), who.clone());
+        row()
+            .key(key)
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(text(who.name().to_owned()).font(k.ty.mono).color(c.text_base))
+            .child(text(if edit { "can edit" } else { "can read" }).font(k.ty.small).color(c.text_muted).grow(1.0).min_w(0.0).truncate())
+            .child(Button::new(if edit { "Make read" } else { "Make edit" }).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| know_grant(s, flip.clone(), !edit)).build(k).key(format!("holder-mode-{}", who.name())))
+            .child(Button::new("Remove").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| know_ungrant(s, gone.clone())).build(k).key(format!("ungrant-{}", who.name())))
+    };
+    let held = ks.info.as_ref();
+    let mut ships = col().key("share-ships").w_full().gap(4.0).child(text("Ships").font(k.ty.small_medium).color(c.text_muted));
+    for h in held.map_or(&[][..], |i| i.ships.as_slice()) {
+        ships = ships.child(holder(api::Holder::Ship(h.name.clone()), &h.mode, format!("reader-{}", h.name)));
+    }
+    if held.is_none_or(|i| i.ships.is_empty()) {
+        ships = ships.child(text(if ks.dir { "Let a ship into every memory in this folder." } else { "No ship is let in by name." }).font(k.ty.small).color(c.text_faint));
+    }
+    ships = ships.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(TextInput::new(&s.grant_to).placeholder("~sampel-palnet").on_edit(|s: &mut App| &mut s.grant_to).on_submit(|s: &mut App, _| know_grant_typed(s, false)).build(k).grow(1.0).min_w(0.0).key("grant-ship"))
+            .child(Button::new("Can read").control_size(ControlSize::Small).on_press(|s: &mut App| know_grant_typed(s, false)).build(k).key("grant-read"))
+            .child(Button::new("Can edit").control_size(ControlSize::Small).on_press(|s: &mut App| know_grant_typed(s, true)).build(k).key("grant-edit")),
+    );
+    body = body.child(ships).child(Divider::horizontal().build(k));
+    // the groups holding it, then every group, to give it to
+    let mut groups = col().key("share-groups").w_full().gap(4.0).child(text("Groups").font(k.ty.small_medium).color(c.text_muted));
+    for h in held.map_or(&[][..], |i| i.groups.as_slice()) {
+        groups = groups.child(holder(api::Holder::Group(h.name.clone()), &h.mode, format!("holder-grp-{}", h.name)));
+    }
+    // a ship's own group is that ship, under Ships. A group in a group cannot be granted a memory, and one holding it has its row above
+    let holds = |name: &str| held.is_some_and(|i| i.groups.iter().any(|h| h.name == name));
+    for g in s.groups.iter().filter(|g| g.name != "public" && g.ship.is_none() && !g.name.contains('/') && !holds(&g.name)) {
+        let mut line = row().key(format!("grp-{}", g.name)).w_full().gap(6.0).center_y().child(text(g.name.clone()).font(k.ty.ui).color(c.text_base).grow(1.0).min_w(0.0).truncate());
+        for (label, edit) in [("Read", false), ("Edit", true)] {
+            let (group, key) = (g.name.clone(), format!("grp-{}-{}", g.name, label.to_lowercase()));
+            line = line.child(Button::new(label).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| know_grant(s, api::Holder::Group(group.clone()), edit)).build(k).key(key));
+        }
+        groups = groups.child(line);
+    }
+    body = body.child(groups);
+    if let Some(e) = &ks.err {
+        body = body.child(
+            row()
+                .key("kshare-err")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(text(format!("Could not read who holds it: {e}")).font(k.ty.small).color(c.danger.icon).wrap().grow(1.0).min_w(0.0))
+                .child(Button::new("Try again").control_size(ControlSize::Small).on_press(load_kshare).build(k).key("kshare-retry")),
+        );
+    }
+    if s.op_req.is_pending() || (s.conn.is_some() && ks.info.is_none() && ks.err.is_none()) {
+        body = body.child(Spinner::new().build(k));
+    }
+    body.into()
+}
+
+/// Lets the ship typed in a memory's share dialog read or edit the memory or folder.
+fn know_grant_typed(s: &mut App, edit: bool) {
+    match (s.conn.is_some(), api::ship_name(&s.grant_to.text)) {
+        (false, _) => s.note = "sample pages cannot be shared".into(),
+        (_, None) => s.note = "enter a ship's name, like ~sampel-palnet".into(),
+        (_, Some(ship)) => {
+            s.grant_to = TextEdit::new("");
+            know_grant(s, api::Holder::Ship(ship), edit);
+        }
+    }
+}
+
 /// Lets the ship typed in the share dialog read or edit the page or folder.
 fn grant(s: &mut App, edit: bool) {
     let (Some(c), Some((name, _))) = (s.conn.clone(), share_target(s)) else {
@@ -16844,13 +17156,18 @@ fn share_now(s: &mut App, mode: &'static str) {
 }
 
 /// The share dialog: who may read the open page, and where from.
-/// The share dialog, for a folder: a page's sharing is in the right pane.
+/// The share dialog, for a folder or a memory: a page's sharing is in the right pane.
 fn share_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
     if !s.sharing {
         return;
     }
-    if let Some((name, body)) = share_body(s, k) {
-        Dialog::new("share", format!("Share {name}")).open(true).width(460.0).fit().on_close(|s: &mut App| s.sharing = false).child(body).build(k, layer);
+    // a memory's sharing is drawn here alone: the page tab of the right pane is a page's
+    let shown = match &s.kshare {
+        Some(ks) => Some((ks.key.clone(), know_share_body(s, ks, k))),
+        None => share_body(s, k),
+    };
+    if let Some((name, body)) = shown {
+        Dialog::new("share", format!("Share {name}")).open(true).width(460.0).fit().on_close(|s: &mut App| (s.sharing, s.kshare) = (false, None)).child(body).build(k, layer);
     }
 }
 
@@ -17026,7 +17343,11 @@ fn ask_new(s: &mut App) {
 }
 
 /// What a tree row's menu offers: its command and its words. A folder has no one file to download.
-fn tree_menu_items(dir: bool) -> Vec<(&'static str, &'static str)> {
+fn tree_menu_items(dir: bool, memory: bool) -> Vec<(&'static str, &'static str)> {
+    // a memory's "folder" is only the first part of some keys: there is nothing of that name to rename or delete, but it can be shared
+    if dir && memory {
+        return vec![("share", "Share")];
+    }
     let mut out = vec![("rename", "Rename"), ("move", "Move")];
     if !dir {
         out.push(("download", "Download"));
@@ -17066,6 +17387,7 @@ fn tree_menu_run(s: &mut App, path: &str, id: &str, tx: &mut Tx) {
             }
         }
         "download" => tree_download(s, path, tx),
+        "share" if s.memory => ask_know_share(s, format!("/{path}"), true),
         _ => {}
     }
 }
@@ -17108,7 +17430,7 @@ fn tree_download(s: &mut App, path: &str, tx: &mut Tx) {
 fn tree_menu_view(s: &App, k: &Kit, side: El, layer: &mut Vec<El>) -> El {
     let dir = s.tree_menu.as_ref().is_some_and(|(p, _)| s.files.get(p).is_none_or(|n| n.dir));
     let mut menu = rune_kit::context_menu("tree-menu", side, s.tree_menu.as_ref().map(|m| m.1)).on_close(|s: &mut App| s.tree_menu = None);
-    for (id, label) in tree_menu_items(dir) {
+    for (id, label) in tree_menu_items(dir, s.memory) {
         menu = menu.item(MenuItem::new(label).danger(id == "delete").on_select_tx(move |s: &mut App, tx| {
             if let Some((path, _)) = s.tree_menu.clone() {
                 tree_menu_run(s, &path, id, tx);
@@ -17330,8 +17652,13 @@ fn mark_change(s: &mut App, change: marks::Change) {
     }
 }
 
-/// The address another ship's page is kept under as a bookmark.
+/// The address another ship's page is kept under as a bookmark. A memory's
+/// is its `/k` address, with a trailing `/` for a folder, which the ship's
+/// urb_read opens as a memory or a folder of memories.
 fn mark_url(sh: &Shared) -> String {
+    if sh.know() {
+        return format!("urb://{}/k{}{}", sh.host, sh.rel, if sh.dir { "/" } else { "" });
+    }
     format!("urb://{}/{}", sh.host, sh.name())
 }
 
@@ -17773,10 +18100,6 @@ fn sidebar(s: &App, k: &Kit) -> El {
                     let (at, mid, page) = (n.path.clone(), n.path.clone(), !n.dir);
                     let sheet = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_secondary_press(move |s: &mut App, p, _| {
                         s.files.select(&at);
-                        // a memory's "folder" is only the first part of some keys: there is nothing of that name to rename or delete
-                        if s.memory && !page {
-                            return;
-                        }
                         s.tree_menu = Some((at.clone(), p));
                     });
                     // a middle click on a page opens it in a new tab, as a browser opens a link
@@ -17812,7 +18135,7 @@ fn sidebar(s: &App, k: &Kit) -> El {
                 let small = |glyph: &'static str, name: &str, key: String| text(glyph).key(key).role("button").label(name.to_owned()).help(name.to_owned()).color(muted).px(4.0).radius(4.0).hover(hover);
                 let (a, b) = (sh.clone(), sh.clone());
                 let item = item.badge(sh.mode.clone());
-                let item = if swm::is_dir(&sh.path) { item } else { item.trailing(small("\u{2197}", "Move into my pages", format!("swm-move:{}", n.path)).on_press(move |s: &mut App| ask_link_for(s, a.clone()))) };
+                let item = if swm::is_dir(&sh) || sh.know() { item } else { item.trailing(small("\u{2197}", "Move into my pages", format!("swm-move:{}", n.path)).on_press(move |s: &mut App| ask_link_for(s, a.clone()))) };
                 item.trailing(small("\u{d7}", "Remove from this list. Their grant is untouched", format!("swm-forget:{}", n.path)).on_press(move |s: &mut App| s.prompt = Some(Prompt::Forget(b.clone()))))
             }
         })
@@ -19137,6 +19460,7 @@ fn folder_view(dir: &str, s: &App, k: &Kit) -> El {
     if !s.memory {
         let shared = s.dshares.get(dir).is_some();
         acts = acts.child(Button::new(if shared { "Shared" } else { "Share" }).variant(ButtonVariant::Ghost).on_press(|s: &mut App| {
+            s.kshare = None;
             s.sharing = true;
             load_groups(s);
             load_sens(s);
@@ -21807,7 +22131,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         let kept = s.marks.as_deref().is_some_and(|m| marks::has(m, &mark_url(sh)));
         trailing = trailing.child(Button::new(if kept { "Bookmarked" } else { "Bookmark" }).control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).help(if kept { "Drop the bookmark of this page" } else { "Keep this page as a bookmark" }).on_press(star).build(&k).key("star"));
         // a page read by its address was published, not shared with this ship: there is no edit to ask for
-        if !sh.editable() && sh.mode != "published" {
+        if !sh.editable() && sh.mode != "published" && !sh.know() {
             // read only: the host can be asked for more
             let (to, asked) = (sh.clone(), s.asks.sent.iter().any(|a| a.ship == sh.host && a.path == sh.path));
             trailing = trailing.child(Button::new(if asked { "Ask again" } else { "Ask to edit" }).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help(if asked { "You asked already. Asking again replaces that request" } else { "Ask its ship to let you edit it" }).on_press(move |s: &mut App| {
@@ -22353,8 +22677,8 @@ mod tests {
 
     #[test]
     fn a_tree_row_menu_fits_the_row_and_marks_the_part_to_change() {
-        assert_eq!(tree_menu_items(false).iter().map(|i| i.0).collect::<Vec<_>>(), ["rename", "move", "download", "delete"]);
-        assert_eq!(tree_menu_items(true).iter().map(|i| i.0).collect::<Vec<_>>(), ["rename", "move", "delete"]);
+        assert_eq!(tree_menu_items(false, false).iter().map(|i| i.0).collect::<Vec<_>>(), ["rename", "move", "download", "delete"]);
+        assert_eq!(tree_menu_items(true, false).iter().map(|i| i.0).collect::<Vec<_>>(), ["rename", "move", "delete"]);
         assert_eq!(tree_menu_edit("notes/plans/today", false).selected(), "today");
         assert_eq!(tree_menu_edit("notes/plans/today", true).selected(), "notes/plans");
         assert_eq!(tree_menu_edit("today", false).selected(), "today");
@@ -22937,6 +23261,105 @@ mod tests {
         assert_eq!(s2.prefs.split_shares, vec![0.65, 0.35]);
     }
 
+    /// The keys of everything `view` draws for `s`.
+    fn keys_drawn(s: App, view: fn(&App, &mut Cx<App>) -> El) -> Vec<String> {
+        let mut rt = rune::Runtime::new(s, view, (500.0, 1600.0), rune::Env::default());
+        rt.frame(0.0);
+        rt.elements().iter().filter_map(|e| e.key.clone()).collect()
+    }
+
+    fn kshare(key: &str, info: Option<&str>) -> KShare {
+        KShare { key: key.into(), dir: false, info: info.map(|j| serde_json::from_str(j).unwrap()), ask: None, err: None }
+    }
+
+    #[test]
+    fn a_memory_share_left_open_does_not_take_over_the_page_pane_or_its_grant() {
+        let mut s = sample("welcome");
+        flip(&mut s);
+        open_page(&mut s, "feedback/short-answers");
+        // the memory's dialog is open, its holders still being read, when the mode is flipped
+        s.kshare = Some(kshare("/feedback/short-answers", None));
+        s.sharing = true;
+        s.kshare_req.request((), |()| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Err("late".into())
+        });
+        flip(&mut s);
+        assert!(s.kshare.is_none() && !s.sharing && !s.kshare_req.is_pending(), "the memory's dialog goes with its mode");
+        // one left by any other road goes when the page tab comes to the front
+        open_page(&mut s, "welcome");
+        s.kshare = Some(kshare("/feedback/short-answers", Some(r#"{"sensitive":1}"#)));
+        pane_tab(&mut s, rpane::Tab::Page);
+        assert!(s.kshare.is_none());
+        // and were one there still, the page tab is the page's sharing, and its grant is the page's
+        s.kshare = Some(kshare("/feedback/short-answers", Some(r#"{"sensitive":1}"#)));
+        s.conn = Some(Conn { url: "http://127.0.0.1:1".into(), cookie: String::new() });
+        s.grant_to = TextEdit::new("~nec");
+        grant(&mut s, false);
+        assert!(s.kshare.as_ref().is_some_and(|k| k.ask.is_none()), "the sensitive memory is not asked about: the grant is the page's");
+        s.conn = None;
+        fn pane(s: &App, _: &mut Cx<App>) -> El {
+            right_pane(s, &Kit::neutral(true))
+        }
+        let keys = keys_drawn(s, pane);
+        assert!(keys.iter().any(|k| k == "share-sensitive"), "{keys:?}");
+    }
+
+    #[test]
+    fn a_memorys_share_dialog_lists_each_named_group_once_and_no_ships_own() {
+        let mut s = sample("welcome");
+        flip(&mut s);
+        // a ship's own group has its ship, a named group of one ship of the same name has none
+        s.groups = api::parse_groups(r#"{"v":2,"groups":[
+            {"name":"public","ships":[],"ship":null},
+            {"name":"nec","ships":["~nec"],"ship":"~nec"},
+            {"name":"bus","ships":["~bus"],"ship":null},
+            {"name":"crew","ships":["~nec","~bus"],"ship":null},
+            {"name":"team","ships":["~wes"]},
+            {"name":"team/a","ships":["~wes"],"ship":null}]}"#).unwrap();
+        s.kshare = Some(kshare("/feedback/short-answers", Some(r#"{"ships":[{"ship":"~nec","mode":"read"}],"groups":[{"name":"crew","mode":"edit"}],"sensitive":0}"#)));
+        s.sharing = true;
+        fn dialog(s: &App, _: &mut Cx<App>) -> El {
+            know_share_body(s, s.kshare.as_ref().unwrap(), &Kit::neutral(true))
+        }
+        let keys = keys_drawn(s, dialog);
+        let n = |k: &str| keys.iter().filter(|x| *x == k).count();
+        assert_eq!((n("holder-grp-crew"), n("grp-crew")), (1, 0), "a group holding it is its holder row alone: {keys:?}");
+        assert_eq!((n("grp-team"), n("grp-bus")), (1, 1), "{keys:?}");
+        assert_eq!((n("grp-nec"), n("grp-public"), n("grp-team/a")), (0, 0, 0), "{keys:?}");
+    }
+
+    #[test]
+    fn a_memorys_holders_that_cannot_be_read_are_said_with_a_way_to_ask_again() {
+        let mut s = sample("welcome");
+        flip(&mut s);
+        s.kshare = Some(kshare("/feedback/short-answers", None));
+        s.sharing = true;
+        s.kshare_req.request((), |()| Err("500: the ship fell over".into()));
+        let mut tx = Tx::default();
+        for _ in 0..400 {
+            poll(&mut s, 0.0, &mut tx);
+            if s.kshare.as_ref().is_some_and(|k| k.err.is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(s.kshare.as_ref().and_then(|k| k.err.as_deref()), Some("500: the ship fell over"));
+        fn dialog(s: &App, _: &mut Cx<App>) -> El {
+            know_share_body(s, s.kshare.as_ref().unwrap(), &Kit::neutral(true))
+        }
+        let mut again = sample("welcome");
+        again.kshare = s.kshare.take();
+        let keys = keys_drawn(again, dialog);
+        assert!(keys.iter().any(|k| k == "kshare-retry"), "{keys:?}");
+        // asking again clears what was said while the ship is asked
+        s.kshare = Some(KShare { err: Some("500: the ship fell over".into()), ..kshare("/feedback/short-answers", None) });
+        s.conn = Some(Conn { url: "http://127.0.0.1:1".into(), cookie: String::new() });
+        load_kshare(&mut s);
+        assert!(s.kshare.as_ref().is_some_and(|k| k.err.is_none()));
+        s.kshare_req.cancel();
+    }
+
     #[test]
     fn a_memory_is_renamed_with_its_text_and_its_tags() {
         let mut s = sample("welcome");
@@ -23309,9 +23732,33 @@ mod tests {
     }
 
     #[test]
+    fn a_memory_is_bookmarked_at_its_k_address() {
+        let page = Shared { host: "~bus".into(), path: "/x/page/plans/code".into(), ..Shared::default() };
+        let mem = Shared { host: "~bus".into(), path: "/x/know/vault/a/b/entry".into(), kind: "know".into(), rel: "/a/b".into(), ..Shared::default() };
+        let fold = Shared { dir: true, path: "/x/know/vault/a".into(), rel: "/a".into(), ..mem.clone() };
+        assert_eq!(mark_url(&page), "urb://~bus/plans");
+        assert_eq!(mark_url(&mem), "urb://~bus/k/a/b");
+        assert_eq!(mark_url(&fold), "urb://~bus/k/a/");
+    }
+
+    #[test]
+    fn a_memory_read_at_its_k_address_is_starred_there() {
+        let mut s = sample("welcome");
+        let page = |path: &str| api::Urb::Page { ship: "~nec".into(), path: path.into(), kind: "md".into(), body: "x".into(), comments: Vec::new(), comments_open: None, comet: None };
+        urb_got(&mut s, "urb://~nec/k/a/b".into(), page("/a/b"));
+        let sh = s.remote.clone().expect("the memory is showing");
+        assert!(sh.know());
+        assert_eq!(mark_url(&sh), "urb://~nec/k/a/b");
+        assert!(s.thread.is_none(), "a memory has no comments");
+        urb_got(&mut s, "urb://~nec/notes/a".into(), page("notes/a"));
+        assert_eq!(mark_url(&s.remote.clone().unwrap()), "urb://~nec/notes/a");
+        assert!(thread_here(&s).is_some(), "a page has its thread");
+    }
+
+    #[test]
     fn an_ask_for_edit_is_noted_as_sent_with_its_note_cut() {
         let mut s = sample("welcome");
-        let sh = Shared { host: "~bus".into(), path: "/x/page/plans/code".into(), mode: "read".into(), when: String::new() };
+        let sh = Shared { host: "~bus".into(), path: "/x/page/plans/code".into(), mode: "read".into(), ..Shared::default() };
         s.prompt = Some(Prompt::Ask(sh, TextEdit::new(format!("  {}  ", "n".repeat(300)))));
         confirm(&mut s);
         assert!(s.prompt.is_none());

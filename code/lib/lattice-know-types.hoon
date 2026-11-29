@@ -20,6 +20,9 @@
   ::  be stale by now, so the writer checks again against the entry it
   ::  is about to replace (+apply in the app).
       [%key-save key=@t body=@t kid=@t]
+  ::  a receiver's save, from /know.sig. who is the poke's sender. The
+  ::  writer checks the grant, the base and the cap itself.
+      [%peer-save key=path body=@t base=@da who=@p]
       [%del key=@t]
       [%restore key=@t]
       [%move from=@t to=@t]

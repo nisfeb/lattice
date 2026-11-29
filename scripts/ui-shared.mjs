@@ -17,12 +17,16 @@ const src = cut(L + '20-state.js', /const collStore = [\s\S]*?\n {2}const paneCo
   + cut(L + '30-tree.js', /const SYSF = \{[\s\S]*?\n {2}\};/, 'SYSF') + '\n'
   + cut(L + '30-tree.js', /function sysFlair\([\s\S]*?\n {2}\}/, 'sysFlair') + '\n'
   + cut(L + '21-tabs.js', /const tabLink = [\s\S]*?\n {2}\};/, 'tabLink') + '\n'
+  + cut(L + '30-tree.js', /function linkFrom\([\s\S]*?\n {2}\}/, 'linkFrom') + '\n'
+  + cut(L + '66-share.js', /const swmUrb = .*/, 'swmUrb') + '\n'
   + read(L + '69-shared.js');
 const check = makeCheck();
 
 function El(tag) {
   this.tag = tag; this.kids = []; this.style = {}; this.className = ''; this.text = '';
   this.dataset = {}; this.attrs = {};
+  const cl = new Set();
+  this.classList = { add: (c) => cl.add(c), contains: (c) => cl.has(c) };
 }
 El.prototype.setAttribute = function (k, v) { this.attrs[k] = String(v); };
 Object.defineProperty(El.prototype, 'textContent', {
@@ -35,7 +39,7 @@ El.prototype.append = function (...k) {
 El.prototype.appendChild = function (k) { this.kids.push(k); };
 
 const D = '/apps/shell.shell/desks/lattice.desk/desk/data/lattice.lattice_app';
-function boot(items, coll = []) {
+function boot(items, coll = [], extra = {}) {
   const treeList = new El('div'), opened = [];
   const localStorage = { appColl: JSON.stringify(coll) };
   const ctx = {
@@ -53,6 +57,8 @@ function boot(items, coll = []) {
     document: { createElement: (t) => new El(t), createTextNode: (t) => ({ textContent: t }), addEventListener() {}, hidden: false },
     // the refocus refetch (69-shared.js) listens on the window
     window: { addEventListener() {} },
+    folds: [], foldIx: () => new El('a'), foldBadge: (t) => ({ textContent: t }),
+    ...extra,
   };
   vm.runInNewContext(src, ctx);
   ctx.renderShared(coll);
@@ -106,6 +112,115 @@ const items = [
       && mv.dataset.action === 'swm-move' && mv.title === 'Move into my pages'
       && mv.attrs['aria-label'] === mv.title,
     JSON.stringify(row && { draggable: row.draggable, mv: mv && mv.title }));
+}
+
+{
+  //  memories shared by key (share kinds, step 3): kind 'know' is decided
+  //  before the page regexes, so a folder whose key starts with page/ is
+  //  still a memory folder
+  const KB = '/apps/lattice/know/vault';
+  const kitems = [
+    { host: '~nec', path: KB + '/a/b/entry', mode: 'edit', kind: 'know', rel: '/a/b', dir: false },
+    { host: '~nec', path: KB + '/page/x/dir-index', mode: 'read', kind: 'know', rel: '/page/x', dir: true },
+  ];
+  const b = boot(kitems);
+  const ev = (n) => vm.runInContext(n, b.ctx);
+  const row = b.pages().find((r) => r.textContent.startsWith('/a/b'));
+  check('a memory row is named by its key', !!row && row.textContent === '/a/bedit\u00d7', JSON.stringify(b.rows()));
+  check('a memory row has no Move into my pages button',
+    !b.treeList.kids.some((r) => r.className === 'swrow'), JSON.stringify(b.rows()));
+  if (row) row.onclick({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 0));
+  check('a memory row opens its entry grub on its ship',
+    JSON.stringify(b.opened) === JSON.stringify([['grub', KB + '/a/b/entry', '~nec']]), JSON.stringify(b.opened));
+  check('a memory folder is a folder row named by its key, not a page folder',
+    b.rows().some((r) => r.startsWith('fold ') && r.includes('/page/x/')), JSON.stringify(b.rows()));
+
+  check('Copy link on a memory is urb://host/k<key>, a folder with a trailing slash',
+    ev('swmUrb')(kitems[0]) === 'urb://~nec/k/a/b' && ev('swmUrb')(kitems[1]) === 'urb://~nec/k/page/x/',
+    ev('swmUrb')(kitems[0]) + ' ' + ev('swmUrb')(kitems[1]));
+  check('a page row\'s link is unchanged',
+    ev('swmUrb')({ host: '~nec', path: D + '/page/site/logging/code', mode: 'edit' }) === 'urb://~nec/site/logging',
+    ev('swmUrb')({ host: '~nec', path: D + '/page/site/logging/code', mode: 'edit' }));
+  check('the toast and inbox name a memory by its key',
+    ev('sharedName')(KB + '/a/b/entry') === '/a/b' && ev('sharedName')(KB + '/page/x/dir-index') === '/page/x/',
+    ev('sharedName')(KB + '/a/b/entry'));
+
+  check('a memory row does not drag into my pages',
+    !!row && !row.draggable && !row.ondragstart, JSON.stringify(row && row.draggable));
+  const pg = '/apps/lattice/page/notes/know/vault/x/dir-index';
+  check('a page folder whose name holds know/vault stays a page folder',
+    ev('swmDir')(pg) && ev('sharedName')(pg) === 'notes/know/vault/x/',
+    ev('sharedName')(pg));
+  {
+    const els = [];
+    const tb = boot(kitems, [], { paneTab() {}, paneOpen() {} });
+    tb.ctx.document.body = { appendChild: (e) => els.push(e) };
+    tb.ctx.setTimeout = () => 0;
+    tb.ctx.shareToast({ host: '~nec', path: KB + '/page/x/dir-index' });
+    const el = els[0];
+    check('a memory folder notice does not open the dir-index, it unfolds its row',
+      !!el && !/dir-index/.test(el.href) && typeof el.onclick === 'function', JSON.stringify(el && el.href));
+    el.onclick({ preventDefault() {} });
+    check('...and that row is open',
+      tb.rows().some((r) => r.startsWith('fold ') && r.includes('/page/x/')) && !tb.rows().some((r) => r.includes('▸/page/x/')),
+      JSON.stringify(tb.rows()));
+  }
+
+  //  its folder-pages read says kind=know; each memory opens by its key
+  const urls = [], got = [], grubs = [];
+  const k = boot(kitems, [' shared/~nec/' + KB + '/page/x/dir-index +'], {
+    fetch: async (u) => { urls.push(u); return { ok: true, json: async () => [{ key: '/page/x/m1', title: '/page/x/m1\tsensitive', when: 1 }] }; },
+    foldPage: (host, rel, p, depth, key, open) => got.push({ host, rel, p, open }),
+    openIn: (kind, p, o) => grubs.push([kind, p, o.ship]), browseIn: (u) => grubs.push(['browse', u]),
+  });
+  k.ctx.renderTree();
+  await new Promise((r) => setTimeout(r, 5));
+  check('a memory folder reads folder-pages with kind=know and its key as path',
+    urls.length === 1 && /kind=know/.test(urls[0]) && /path=%2Fpage%2Fx(&|$)/.test(urls[0]), JSON.stringify(urls));
+  check('its rows show the key, never the raw title',
+    got.length === 1 && got[0].p.title === '/page/x/m1', JSON.stringify(got));
+  if (got[0]) got[0].open();
+  check('a memory in a folder opens by base + /know/vault + key + /entry',
+    JSON.stringify(grubs) === JSON.stringify([['grub', '/apps/lattice/know/vault/page/x/m1/entry', '~nec']]), JSON.stringify(grubs));
+
+  //  the real row (69x-follow.js): a new tab of it opens the same grub as
+  //  a click, not the reader on its /k address (a 504, PR 537)
+  const opened = [];
+  const f = boot(kitems, [' shared/~nec/' + KB + '/page/x/dir-index +'], {
+    fetch: async () => ({ ok: true, json: async () => [{ key: '/page/x/m1', title: '/page/x/m1', when: 1 }] }),
+    openIn: (kind, p, o) => opened.push([kind, p, o.ship]), browseIn: (u) => opened.push(['browse', u]),
+    foldUrl: (h, k) => 'urb://' + h + k,
+  });
+  vm.runInContext(cut(L + '69x-follow.js', /function foldPage\([\s\S]*?\n {2}\}/, 'foldPage'), f.ctx);
+  f.ctx.renderTree();
+  await new Promise((r) => setTimeout(r, 5));
+  const m1 = f.pages().find((r) => r.className.includes('folpg'));
+  const g = KB + '/page/x/m1/entry';
+  check('a memory in a folder links its grub, for a new tab',
+    !!m1 && m1.href === '/apps/lattice/app?grub=' + encodeURIComponent(g) + '&ship=~nec', m1 && m1.href);
+  if (m1) m1.onclick({ ctrlKey: true, preventDefault() {} });
+  check('...a ctrl-click is left to the browser', opened.length === 0, JSON.stringify(opened));
+  if (m1) m1.onclick({ preventDefault() {} });
+  check('...and a click still opens it in place',
+    JSON.stringify(opened) === JSON.stringify([['grub', g, '~nec']]), JSON.stringify(opened));
+
+  //  the toast's unfold, twice, into a left pane that was shut
+  const opens = [];
+  const r = boot(kitems, [], { paneTab() {}, paneOpen: (s, o) => opens.push([s, o]) });
+  r.ctx.revealSwmDir('~nec', KB + '/page/x/dir-index');
+  r.ctx.revealSwmDir('~nec', KB + '/page/x/dir-index');
+  const keys = JSON.parse(r.ctx.localStorage.appColl);
+  check('revealing a memory folder twice opens it once',
+    keys.filter((k) => k === ' shared/~nec/' + KB + '/page/x/dir-index +').length === 1, JSON.stringify(keys));
+  check('...and opens the left pane', opens.some((o) => o[0] === 'l' && o[1] === true), JSON.stringify(opens));
+
+  //  a memory's key has its own leading slash
+  const asked = [];
+  const d = boot(kitems, [], { askDanger: async (w) => { asked.push(w); return false; } });
+  await d.ctx.removeShared(kitems[0]);
+  check('removing a memory names it ~host/key, one slash',
+    !!asked[0] && asked[0].startsWith('remove ~nec/a/b from'), asked[0]);
 }
 
 {

@@ -12,6 +12,12 @@
   // folders are not anything to delete, so they get no menu.
   function treeTarget(row) {
     const tk = (row && row.dataset.tk) || '';
+    // the Knowledge tree keys its rows the same way, and shares them
+    if (row && row.closest && row.closest('#knowlist')) {
+      if (tk.startsWith('p:')) return { kind: 'kmem', path: tk.slice(2) };
+      if (tk.startsWith('f:')) return { kind: 'kfolder', path: tk.slice(2) };
+      return null;
+    }
     if (tk.startsWith('p:')) return { kind: 'page', path: tk.slice(2) };
     if (tk.startsWith('f:')) return { kind: 'folder', path: tk.slice(2) };
     if (tk.startsWith(SWM + '/')) {
@@ -32,6 +38,21 @@
     else deletePath(t.path, t.kind === 'folder');
   }
   treeList.latDel = treeDelete;
+
+  // Share… on a memory or a memory folder: open it (a folder is picked, a
+  // memory is a tab), then the right pane's Page tab, where <lat-share>
+  // targets it (66-share.js)
+  async function knowShareOpen(t) {
+    if (t.kind === 'kfolder') await pickKnowFolder(t.path); else await openIn('know', t.path);
+    if (t.kind === 'kfolder' ? knowFolder !== t.path : current !== t.path) return;
+    paneOpen('r', true);
+    paneTab('r', 'page');
+    const sec = $('sharesec');
+    if (sec && sec.scrollIntoView) sec.scrollIntoView({ block: 'nearest' });
+  }
+  action({ id: 'know-share', name: 'Share memory', home: 'Right pane › Page',
+    when: () => mode === 'know' && !!current && knowFolder === null,
+    run: () => knowShareOpen({ kind: 'kmem', path: current }) });
 
   let treeMenuEl = null;
   let treeMenuRow = null;
@@ -65,7 +86,9 @@
       if (id === 'del') b.classList.add('danger');
       m.append(b);
     };
-    if (t.kind === 'page') {
+    if (t.kind === 'kmem' || t.kind === 'kfolder') {
+      item('share', 'Share\u2026', () => knowShareOpen(t));
+    } else if (t.kind === 'page') {
       item('link', 'Copy link', () => copyLink(pageUrb(t.path)));
       item('mv', 'Rename / move', () => askMovePage(t.path));
       item('pdf', 'Export PDF', () => exportPagePdf(t.path));
@@ -84,8 +107,8 @@
       item('del', 'Delete', () => treeDelete(row));
     } else {
       item('link', 'Copy link', () => copyLink(swmUrb(t.it)));
-      if (!swmDir(t.it.path)) item('in', 'Move into my pages', () => askMoveIn(t.it));
-      if (t.it.mode === 'read') item('ask', 'Request edit access', () => askEdit(t.it.host, t.it.path));
+      if (!itDir(t.it) && t.it.kind !== 'know') item('in', 'Move into my pages', () => askMoveIn(t.it));
+      if (t.it.mode === 'read' && t.it.kind !== 'know') item('ask', 'Request edit access', () => askEdit(t.it.host, t.it.path));
       item('del', 'Remove from list', () => treeDelete(row));
     }
     m.onkeydown = (e) => {
@@ -119,7 +142,8 @@
     const r = row.getBoundingClientRect();
     return [r.left + 16, r.bottom];
   };
-  treeList.addEventListener('contextmenu', (e) => {
+  //  the Knowledge tree's rows open the same menu (95-know.js listens too)
+  function treeContext(e) {
     const row = e.target.closest('[role=treeitem]');
     if (!row || !treeTarget(row)) return;
     e.preventDefault();
@@ -128,7 +152,8 @@
     if (lpDown) { lpFired = true; clearTimeout(lpTimer); }
     const [x, y] = e.clientX || e.clientY ? [e.clientX, e.clientY] : rowSpot(row);
     treeMenu(row, x, y);
-  });
+  }
+  treeList.addEventListener('contextmenu', treeContext);
 
   // ── the row's ⋯ button ──────────────────────────────────────────────────
   // The menu, where a user can see it: faint at the row's right end, shown

@@ -4,6 +4,7 @@
     connectedCallback() {
       this.innerHTML = `
 <div id="sharesec">
+<div id="sharetop">
 <h3>sharing</h3>
 <div class="share" id="share">
   <button data-m="private" data-action="share-private">private</button>
@@ -14,17 +15,21 @@
 <div id="shvia" class="muted" hidden></div>
 <div class="row"><button id="shcopy" type="button" data-action="share-copylink">copy link</button></div>
 <div id="cwurl" class="muted"></div>
+</div>
 <h3>give a ship access</h3>
 <div class="row"><input id="shwith" placeholder="~ship" autocomplete="off"><button id="shread">read</button><button id="shedit">edit</button></div>
 <div id="shres" class="muted"></div>
+<div id="knowhold" hidden></div>
 <h3 class="grouphead">give a group access <a id="aclopen" data-action="aclopen" title="create and edit groups">manage &rarr;</a></h3>
 <div id="grouplist" class="muted"></div>
+<div id="senssec">
 <h3>sensitive</h3>
 <!-- only the box toggles: the words beside it are plain text, not a label
      around both, so a click on them changes nothing. They describe it. -->
 <div class="chk"><input type="checkbox" id="shsens" data-action="shsens" aria-label="Mark sensitive" aria-describedby="shsensd">
 <span id="shsensd" class="muted">mark sensitive: agents without clearance can't see or write it</span></div>
 <div id="shsensres" class="muted"></div>
+</div>
 </div>
 <div id="orrsec" hidden><h3>orrery</h3><div id="orr"></div></div>`;
       cwurl = $('cwurl');
@@ -85,7 +90,7 @@
     const lk = linkOf(name);
     return lk ? 'urb://' + linkFrom(lk) : urbUrl(name);
   };
-  const swmUrb = (it) => 'urb://' + linkFrom(it);
+  const swmUrb = (it) => (it.kind === 'know' ? knowUrb(it) : 'urb://' + linkFrom(it));
   // a grub open from another ship is a shared page when it is a page's code
   const grubUrb = () => {
     const m = grubShip && /\/page\/(.+)\/code$/.exec(grubPath || '');
@@ -182,6 +187,11 @@
   }
 
   function showShare(m) {
+    // a memory or a memory folder shares through the same panel, with its
+    // own holders and none of the page modes (know share, below)
+    if (mode === 'know') { knowShareShow(); return; }
+    knowChrome(false);
+    knowHold = null;         // no memory target outside the know mode
     // the grant result names "this page", so it MUST NOT outlive the page it
     // was about. Every target change (page open, new file, folder select,
     // beacon sync) routes through here. A fuzz run caught it claiming
@@ -272,7 +282,9 @@
   // Writes through the same usergroups as the peers panel (an auto-group named
   // after the ship), then notifies them. The response says whether the notice
   // arrived. The grant is durable either way.
-  const shareWith = async (mode) => {
+  // `md` and not `mode`, which would hide the global the know check reads
+  const shareWith = async (md) => {
+    if (mode === 'know') { knowShareWith(md); return; }
     const shp = $('shwith').value.trim();
     if (!current) { st('open a page first', false); return; }
     if (!shp) { st('enter a ship', false); return; }
@@ -286,14 +298,14 @@
     const page = current;
     $('shres').textContent = 'granting…';
     const r = await mutate(api + '/share-file?name=' + encodeURIComponent(page) +
-      '&ship=' + encodeURIComponent(shp) + '&mode=' + mode);
+      '&ship=' + encodeURIComponent(shp) + '&mode=' + md);
     if (!r || !r.ok) {
       $('shres').textContent = '';
       st('share failed' + await errText(r), false);
       return;
     }
     const j = await r.json();
-    $('shres').textContent = shp + ' can now ' + mode + ' ' + page +
+    $('shres').textContent = shp + ' can now ' + md + ' ' + page +
       (j.notified ? ' — notified.' : j.folder ? ', and they are told of the folder.'
         : ' — could not notify (offline?); the grant holds.');
     loadPerms();          // the peers panel shows the auto-group
@@ -377,30 +389,33 @@
   // per-group grant are the same kind of rule and read back the same way.
   // selfBase is set before permsLoaded, and nothing here runs before that.
   const pagePath = (name) => selfBase + '/page/' + name;
+  // the group list's failed first load, with a retry. A page and a memory
+  // say it the same way.
+  function permsFailed(host) {
+    host.className = 'muted';
+    host.textContent = 'could not load groups (' + permsErr + '). ';
+    const b = document.createElement('button');
+    b.textContent = 'retry';
+    b.onclick = () => {
+      permsErr = null;
+      renderGroupAccess();          // back to "loading" while it runs
+      loadPerms();
+    };
+    host.appendChild(b);
+  }
 
   function renderGroupAccess() {
     const host = $('grouplist');
     if (!host) return;
     host.textContent = '';
+    if (mode === 'know') { knowGroupRows(host); return; }
     const target = curFolder || current;
     if (!target) {
       host.className = 'muted';
       host.textContent = 'open a page to grant access.';
       return;
     }
-    if (!permsLoaded && permsErr) {
-      host.className = 'muted';
-      host.textContent = 'could not load groups (' + permsErr + '). ';
-      const b = document.createElement('button');
-      b.textContent = 'retry';
-      b.onclick = () => {
-        permsErr = null;
-        renderGroupAccess();          // back to "loading" while it runs
-        loadPerms();
-      };
-      host.appendChild(b);
-      return;
-    }
+    if (!permsLoaded && permsErr) { permsFailed(host); return; }
     if (!permsLoaded) {
       host.className = 'muted';
       host.textContent = 'loading groups…';
@@ -459,6 +474,151 @@
       host.appendChild(row);
     }
   }
+  // ── know share: begin ────────────────────────────────────────────────────
+  // A memory, or a memory folder, shares through the same panel. What is
+  // shared is one key, sent as spat text with a leading slash, and `dir`
+  // says whether it is the memory (0) or the folder under it (1): a key can
+  // be both. There are no page modes, no address and no sensitive box here
+  // (a memory's own flag is its tags, and the writer counts them). Holders
+  // are listed from know-shares and granted through share-file?kind=know,
+  // for a ship or a group, each None, Read or Edit.
+  //
+  // The writer counts the sensitive memories a grant would reach and
+  // refuses (409) unless `sens` says the same number. So the grant sends the
+  // count it showed, and asks first when it is above 0. A 409 means the
+  // count moved: ask again with the new one, resend once, and past that show
+  // the writer's own error.
+  const knowTarget = () => (mode !== 'know' ? null
+    : knowFolder ? { key: '/' + knowFolder.replace(/^\//, ''), dir: 1 }
+    : current ? { key: '/' + current.replace(/^\//, ''), dir: 0 } : null);
+  const knowQ = (t) => 'kind=know&name=' + encodeURIComponent(t.key) + '&dir=' + t.dir;
+  const knowWarn = (t, n) => (t.dir === 0 ? 'This memory is sensitive. Share it anyway?'
+    : n === 1 ? 'This folder has 1 sensitive memory. It will be shared too.'
+      : 'This folder has ' + n + ' sensitive memories. They will be shared too.');
+  // the page-only parts of the panel, hidden for a memory and back for a page
+  function knowChrome(on) {
+    for (const id of ['sharetop', 'senssec']) { const e = $(id); if (e) e.hidden = on; }
+    const o = $('orrsec');
+    if (o && on) o.hidden = true;
+    const h = $('knowhold');
+    if (h) h.hidden = !on;
+  }
+  let knowHold = null;     // {t, ships, groups, sensitive, ready, err} for the open target
+  // fills `h` from know-shares and repaints, unless the target moved on
+  function knowLoad(h) {
+    h.err = false;
+    h.ready = fetch(api + '/know-shares?key=' + encodeURIComponent(h.t.key) + '&dir=' + h.t.dir)
+      .then(async (r) => {
+        if (!r.ok) throw new Error(String(r.status));
+        const j = await r.json();
+        h.ships = j.ships || [];
+        h.groups = j.groups || [];
+        h.sensitive = j.sensitive | 0;
+      })
+      .catch(() => { h.err = true; })
+      .then(() => { if (knowHold === h) { knowHoldRows(); renderGroupAccess(); } });
+    return h.ready;
+  }
+  function knowShareShow() {
+    knowChrome(true);
+    $('shres').textContent = '';
+    const t = knowTarget();
+    knowHold = t ? { t, ships: [], groups: [], sensitive: 0, ready: null, err: false } : null;
+    knowHoldRows();
+    renderGroupAccess();
+    return knowHold ? knowLoad(knowHold) : undefined;
+  }
+  // a holder's row: its name, and None, Read, Edit with the held one lit
+  function knowRow(host, kind, name, held) {
+    const row = document.createElement('div');
+    row.className = 'grow-row';
+    const nm = document.createElement('span');
+    nm.className = 'gname';
+    nm.textContent = name;
+    row.appendChild(nm);
+    for (const md of ['none', 'read', 'edit']) {
+      const b = document.createElement('button');
+      b.textContent = md === 'none' ? 'None' : md === 'read' ? 'Read' : 'Edit';
+      if (md === (held || 'none')) b.className = 'on';
+      b.onclick = () => knowPick(kind, name, md);
+      row.appendChild(b);
+    }
+    host.appendChild(row);
+  }
+  function knowHoldRows() {
+    const host = $('knowhold');
+    if (!host) return;
+    host.textContent = '';
+    const h = knowHold;
+    if (!h) { host.className = 'muted'; host.textContent = 'open a memory to grant access.'; return; }
+    if (h.err) { host.className = 'muted'; host.textContent = 'could not read who this is shared with.'; return; }
+    host.className = '';
+    for (const s of h.ships) knowRow(host, 'ship', s.ship, s.mode);
+  }
+  // every group the ship has, and any the writer lists that it does not.
+  // A ship's own group is that ship's row above (/share-groups names its
+  // ship), and a nested group (a `/` in its name) is not granted here.
+  function knowGroupRows(host) {
+    const h = knowHold;
+    host.className = 'muted';
+    if (!h) { host.textContent = 'open a memory to grant access.'; return; }
+    const failed = !permsLoaded && permsErr;
+    const own = permGroups.filter((g) => !g.ship && !g.name.includes('/'));
+    const names = [...new Set([...(permsLoaded ? own.map((g) => g.name) : []),
+      ...h.groups.map((g) => g.name)])];
+    if (!names.length && !failed) {
+      host.textContent = permsLoaded ? 'no groups yet — use manage → to make one.' : 'loading groups…';
+      return;
+    }
+    host.className = '';
+    for (const n of names) knowRow(host, 'group', n, (h.groups.find((g) => g.name === n) || {}).mode);
+    // the groups holding it still show, with the error and retry below
+    if (failed) permsFailed(host.appendChild(document.createElement('div')));
+  }
+  // one grant, confirmed when it would share sensitive memories. true when
+  // it landed; the reason is on the status line when not
+  async function knowGrant(h, who, md) {
+    await h.ready;
+    if (h.err) { st('share failed: could not read who this is shared with', false); return false; }
+    let n = h.sensitive;
+    for (let again = false; ; again = true) {
+      if (n > 0 && !(await askConfirm(knowWarn(h.t, n), 'share'))) return false;
+      const r = await mutate(api + '/share-file?' + knowQ(h.t) + '&' + who + '&mode=' + md +
+        (n > 0 ? '&sens=' + n : ''));
+      if (r && r.status === 409 && !again) {
+        let j = null;
+        try { j = await r.clone().json(); } catch {}
+        if (j && j.sensitive > 0) { n = j.sensitive; continue; }
+      }
+      if (!r || !r.ok) { st('share failed' + await errText(r), false); return false; }
+      return true;
+    }
+  }
+  // a row's pick. The target is read now: it can change while this runs
+  async function knowPick(kind, name, md) {
+    const h = knowHold;
+    if (!h) return;
+    const who = kind + '=' + encodeURIComponent(name);
+    let ok;
+    if (md === 'none') {
+      const r = await mutate(api + '/unshare-file?' + knowQ(h.t) + '&' + who);
+      ok = r && r.ok;
+      if (!ok) st('share failed' + await errText(r), false);
+    } else ok = await knowGrant(h, who, md);
+    if (ok) await knowLoad(h);
+    return ok;
+  }
+  async function knowShareWith(md) {
+    const h = knowHold;
+    const shp = $('shwith').value.trim();
+    if (!h) { st('open a memory first', false); return; }
+    if (!shp) { st('enter a ship', false); return; }
+    $('shres').textContent = 'granting…';
+    const ok = await knowGrant(h, 'ship=' + encodeURIComponent(shp), md);
+    $('shres').textContent = ok ? shp + ' can now ' + md + ' ' + h.t.key : '';
+    if (ok) { await knowLoad(h); loadPerms(); }
+  }
+  // ── know share: end ──────────────────────────────────────────────────────
   $('aclopen').onclick = () => aclOpen();
   // the panel's palette actions. Going public still asks (askPublish),
   // since the action is the button's own click.

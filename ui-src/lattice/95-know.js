@@ -35,6 +35,7 @@
   const chipsEl = $('chips'), knowMeta = $('knowmeta'), ktagsEl = $('ktags');
   const knowList = $('knowlist');
   treeKeys(knowList, 'Memories');
+  knowList.addEventListener('contextmenu', treeContext);     // 34-treemenu.js
   // folded by default and remembered, like the other layout choices
   const tagSec = $('tagsec'), tagSum = $('tagsh');
   tagSec.open = localStorage.knowTagsOpen === '1';
@@ -153,6 +154,7 @@
         seen.add(dir);
         const row = folderRow(parts[d], d, coll.includes(dir),
           () => { knowColl.flip(dir); renderKnowTree(); }, undefined, 'f:' + dir);
+        rowMore(row, 'folder ' + dir, parts[d]);
         if (folded(dir)) row.style.display = 'none';
         knowList.appendChild(row);
       }
@@ -164,6 +166,7 @@
       row.textContent = parts[parts.length - 1];
       tabLink(row, 'know', key);
       treeItem(row, parts.length - 1, 'p:' + key);
+      rowMore(row, key);             // its Share… (34-treemenu.js)
       knowRows.set(key, row);
       knowList.appendChild(row);
     }
@@ -200,9 +203,36 @@
     applyKnow(key, d);
     return true;
   }
+  // a memory folder picked to share (its tree menu's Share…). It is not a
+  // page folder: no selectFolder, no curFolder, no folderCtx. It takes a
+  // document tab and the know mode, then paints the share panel for it
+  // (66-share.js). The mode switch comes after docTab, which can open a
+  // page tab and with it the pages mode.
+  async function pickKnowFolder(path) {
+    if (!(await docTab()) || !(await guardDirty())) return;
+    dirty = false;
+    clearTimeout(autoTimer);
+    if (mode !== 'know') setMode('know');
+    openNext();
+    exitRev();
+    // setOpen keeps the folder as the know target and paints its panel
+    setOpen(null, { shown: path, readOnly: true, url: '/apps/lattice/app?view=know', folder: path });
+    src.value = '';
+    // nothing to type into: a memory folder has no text. Opening a memory
+    // or a new one unlocks it again (exitRev, showTab).
+    src.readOnly = true;
+    render();
+    prevBlank();
+    markCurrent();
+    // the last memory's tags and date are not the folder's
+    renderKnowTags([]);
+    $('kupd').textContent = '';
+    st('memory folder \u00b7 ' + path);
+  }
   // paint a memory that is already in hand: openKnow's answer, or a tab's
   // own unsaved buffer coming back to the front (21-tabs.js)
   function applyKnow(key, d) {
+    // setOpen drops a folder picked to share and points the panel here
     setOpen(key, { readOnly: true,
       url: '/apps/lattice/app?view=know&key=' + encodeURIComponent(key) });
     src.value = d.body;
@@ -257,11 +287,16 @@
   const knowField = () => pname.value.trim().replace(/^\/+|\/+$/g, '');
   //  the editor still shows memory `key`: its own, or the new one the name
   //  field names (the rule save() keeps for a page create, 35-pages.js)
-  const knowHere = (key) => mode === 'know' && !grubPath &&
+  //  A memory folder picked to share is never it, though its path fills the
+  //  name field.
+  const knowHere = (key) => mode === 'know' && !grubPath && !knowFolder &&
     (current === key || (current === null && knowField() === key));
   // `create`: New memory writes the key before anything is typed, so an
   // empty body is sent as a newline (as a new page is) rather than refused
   async function saveKnow(create) {
+    // a memory folder picked to share fills the name field with its path.
+    // That is no memory, and a save would make or overwrite one there.
+    if (knowFolder) { st('a memory folder: open a memory to edit', false); return; }
     const key = knowField();
     if (!key) { st('key required', false); return; }
     if (!validName(key)) {
@@ -291,11 +326,11 @@
     //  the editor may have moved during the round trip (a page opened, New
     //  memory again). Only the memory still shown takes the key and its
     //  tab, never whatever is in front now.
+    //  A new memory goes through setOpen, which names its tab and points the
+    //  share panel at it. A save of the memory already open repaints nothing.
     const claim = () => {
       if (!knowHere(key)) { tabLanded('know', key, sent); return; }
-      current = key;
-      tabFollow();             // a new memory's tab is named now (21-tabs.js)
-      pname.readOnly = true;
+      if (current !== key) setOpen(key, { readOnly: true });
       if (src.value === sent) dirty = false;
     };
     if (w.gone) {
@@ -358,7 +393,10 @@
     knowMeta.hidden = m !== 'know';
     curFolder = null;
     setCtlLabels();
+    // setOpen drops a picked memory folder, and in know mode paints the
+    // panel. The pages panel paints here, which also hides the memory one.
     setOpen(null, { url: '/apps/lattice/app' + (m === 'know' ? '?view=know' : '') });
+    if (m !== 'know') showShare();
     pname.placeholder = m === 'know' ? 'memory key (e.g. user/preferences)' : 'page name (e.g. notes/todo)';
     src.value = '';
     render();

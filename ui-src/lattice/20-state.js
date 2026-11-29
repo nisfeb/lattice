@@ -131,8 +131,14 @@
   // event, so this ends by dispatching 'input' on the field: the desktop
   // and phone labels (96-deskmenu.js, 97-mobar.js) repaint on it. Then the
   // active document tab learns what it now shows (tabFollow, 21-tabs.js).
-  function setOpen(name, { shown, readOnly = false, kind, url } = {}) {
+  // `folder` is a memory folder picked to share (pickKnowFolder, 95-know.js),
+  // and no other call names one, so every other road lets it go. In know
+  // mode the share panel then follows what is open (showShare, 66-share.js):
+  // a memory opened, made, renamed or deleted, or a blank memory tab. None
+  // of them leaves it on the memory or folder before.
+  function setOpen(name, { shown, readOnly = false, kind, url, folder = null } = {}) {
     current = name;
+    knowFolder = folder;             // before tabFollow, which reads it
     deletedHere = null;              // another document, or this one renamed
     if (name === null) curRev = null;   // a new buffer claims no page's rev
     pname.value = shown === undefined ? (name || '') : shown;
@@ -142,6 +148,7 @@
     pname.dispatchEvent(new Event('input'));
     tabFollow();
     editLock(mode !== 'know' && !grubPath ? name : null);   // 36-editlock.js
+    if (mode === 'know') showShare();
   }
   let viewingRev = null;   // non-null: a read-only historical revision is shown
   let curKind = null;      // the OPEN page's server kind; 'index' has no select
@@ -151,6 +158,9 @@
   let curRev = null;
   const isRev = (r) => typeof r === 'number';
   let curFolder = null;    // selected folder path. Right-pane ops target it
+  // a memory folder picked to share (95-know.js). Its own state, never
+  // curFolder: page code reads that as a page folder (move, uploads, ?into=)
+  let knowFolder = null;
   let folderCtx = '';      // folder uploads land in (last into / open page's dir)
   let nodes = [];          // last page-tree
   let saving = false;      // a save round-trip is in flight. Never overlap them.

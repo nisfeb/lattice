@@ -184,6 +184,17 @@
   ?:  =(~ bans)  ships
   %-  ~(gas in *(set @p))
   (skip ~(tap in ships) |=(s=@p (is-banned bans s)))
+::  +ship-group: the ship whose own group `g` is, given its members
+::  `who`. A share with one ship makes a group named after it (no sig)
+::  that holds it alone. A name that parses as a ship is not enough: the
+::  owner may name a group `dev` and put other ships in it.
+++  ship-group
+  |=  [g=@t who=(set @p)]
+  ^-  (unit @p)
+  =/  s=(unit @p)  (slaw %p (cat 3 '~' g))
+  ?~  s  ~
+  ?.  =(who (silt ~[u.s]))  ~
+  s
 ::  +ban-groups: the auto-groups a ban takes away whole. +share-file and a
 ::  folder share name a ship's group after it (`<ship>.grp`, no sig), and a
 ::  later share merges into that group. A ban that only took the ship out
@@ -343,15 +354,113 @@
   =/  d  (mole |.(;;([%& %| p=path] r)))
   ?^  d  `[%| p.u.d]
   ~
-::  +code-page: the page a path to its code grub names, ~ for any other
-::  path. `rel` is under /page: /a/b/code names the page /a/b.
+::  ==  share kinds  ==
+::  A share kind is a family of shareable items under the app's root:
+::  where its items live and what their leaf grub is called. Pages are
+::  pages and memories. A new kind goes in +kinds, +kind-root and
+::  +kind-leaf here too, and in KIND_ROOTS in scripts/onload-check.py,
+::  which holds a list of roots, one per kind.
++$  share-kind  ?(%page %know)
+::  +kinds: every share kind, in the order +kind-rel tries them.
+++  kinds  ^-((list share-kind) ~[%page %know])
+::  +kind-root: the path under the app's root that a kind's items sit in
+++  kind-root
+  |=  sk=share-kind
+  ^-  path
+  ?-(sk %page /page, %know /know/vault)
+::  +kind-leaf: the name of a kind's leaf grub, the one a notice names
+++  kind-leaf
+  |=  sk=share-kind
+  ^-  @ta
+  ?-(sk %page %code, %know %entry)
+::  +item-path: the notice path of the item `rel` of kind `sk` under `sb`
+++  item-path
+  |=  [sk=share-kind sb=path rel=path]
+  ^-  path
+  :(weld sb (kind-root sk) rel /[(kind-leaf sk)])
+::  +kind-rel: the kind a path under `sb` belongs to and the path within
+::  that kind's root. The root itself is the kind's, with rel ~. By path
+::  segment, never by text. ~ for a path in no kind.
+++  kind-rel
+  |=  [sb=path p=path]
+  ^-  (unit [sk=share-kind rel=path])
+  =/  ks=(list share-kind)  kinds
+  |-
+  ?~  ks  ~
+  =/  pre=path  (weld sb (kind-root i.ks))
+  ?:  =(pre (scag (lent pre) p))
+    `[i.ks (slag (lent pre) p)]
+  $(ks t.ks)
+::  +code-page: the item a path to its leaf grub names, ~ for any other
+::  path. `rel` is under the kind's root: for pages, /a/b/code names the
+::  page /a/b.
 ++  code-page
-  |=  rel=path
+  |=  [sk=share-kind rel=path]
   ^-  (unit path)
   ?~  rel  ~
-  ?.  =(%code (rear rel))  ~
+  ?.  =((kind-leaf sk) (rear rel))  ~
   =/  pg=path  (snip `path`rel)
   ?~(pg ~ `pg)
+::  +notice-kind: the kind of a notice path from any host, whose base we
+::  do not know, with the item it names and whether that is a folder.
+::  The leftmost position where a kind's root starts wins. The last
+::  segment must be the kind's leaf (an item) or `dir-index` (a folder)
+::  and the item path between root and last segment must not be empty.
+++  notice-kind
+  |=  pax=path
+  ^-  (unit [sk=share-kind rel=path dir=?])
+  |-  ^-  (unit [sk=share-kind rel=path dir=?])
+  ?:  =(~ pax)  ~
+  =/  ks=(list share-kind)
+    %+  skim  kinds
+    |=  k=share-kind
+    =((kind-root k) (scag (lent (kind-root k)) pax))
+  ?~  ks  $(pax (slag 1 pax))
+  =/  root=path  (kind-root i.ks)
+  =/  tail=path  (slag (lent root) pax)
+  ?~  tail  ~
+  =/  rel=path  (snip `path`tail)
+  ?~  rel  ~
+  ?:  =((kind-leaf i.ks) (rear tail))  `[i.ks rel |]
+  ?:  =(%'dir-index' (rear tail))  `[i.ks rel &]
+  ~
+::  +know-index: is `p`, a path on a host whose base we do not know, a
+::  memory folder's dir-index? Any /know/vault in it counts.
+::  ponytail: a page named with know/vault in it counts too, so a key
+::  reading its index sees fewer rows. It fails closed, and a check that
+::  no /page comes first would fail open for a base holding a `page`.
+++  know-index
+  |=  p=path
+  ^-  ?
+  ?~  p  |
+  &(=(%'dir-index' (rear p)) ?=(^ (find (kind-root %know) p)))
+::  +held-out: the items a folder grant or index leaves out of `sens`,
+::  the sensitive ones. Pages never share a sensitive page. A memory
+::  does when a grant names it (`via`), so a folder share holds out
+::  none and a later sync holds out those not named.
+++  held-out
+  |=  [sk=share-kind at-share=? sens=(set path) via=(set path)]
+  ^-  (set path)
+  ?-  sk
+    %page  sens
+    %know  ?:(at-share ~ (~(dif in sens) via))
+  ==
+::  +know-edit-ok: may `who` edit a memory? Some group `g` holds them,
+::  its weir peeks the entry (`held`), and the wider of the entry's own
+::  grant and its folder's in `g` is edit.
+++  know-edit-ok
+  |=  $:  who=@p
+          gs=(list [g=@t ships=(set @p) held=?])
+          own=(map @t @t)
+          fold=(map @t @t)
+      ==
+  ^-  ?
+  %+  lien  gs
+  |=  [g=@t ships=(set @p) held=?]
+  ?&  held
+      (~(has in ships) who)
+      =('edit' (mode-max (~(gut by own) g '') (~(gut by fold) g '')))
+  ==
 ::  +road-text: an absolute road as an app's groups.json names it,
 ::  relative to `sb`, the app's root: a directory ends in /, a file does
 ::  not (the shell's +app-parse-road). ~ for a road outside `sb`, or a
@@ -598,12 +707,32 @@
 ++  titles-cord
   |=  rows=(map @t title-row)
   ^-  @t
+  (marked-cord rows ~)
+::  +marked-cord: +titles-cord, with one more field on the line of each
+::  key in `sens`: a tab and +sens-mark. Only a %know folder's dir-index
+::  marks a row, a sensitive memory's. +titles-rows reads the field as
+::  part of the title, so a reader that knows no mark still parses it.
+++  sens-mark  'sensitive'
+++  marked-cord
+  |=  [rows=(map @t title-row) sens=(set @t)]
+  ^-  @t
   =/  l=(list [k=@t r=title-row])
     (sort ~(tap by rows) |=([a=[k=@t *] b=[k=@t *]] (aor k.a k.b)))
   %-  of-wain:format
   %+  turn  l
   |=  [k=@t r=title-row]
-  (crip :(weld (trip k) "\09" ((d-co:co 1) when.r) "\09" (trip (title-clean title.r))))
+  =/  m=tape  ?.((~(has in sens) k) ~ (weld "\09" (trip sens-mark)))
+  %-  crip
+  :(weld (trip k) "\09" ((d-co:co 1) when.r) "\09" (trip (title-clean title.r)) m)
+::  +know-plain: the rows of a peer's %know dir-index an uncleared key may
+::  see. A memory's title is its key, so a row whose title is anything
+::  else is dropped: a marked row (+marked-cord), or one this reader does
+::  not know.
+++  know-plain
+  |=  rows=(map @t title-row)
+  ^-  (map @t title-row)
+  %-  ~(gas by *(map @t title-row))
+  (skim ~(tap by rows) |=([k=@t r=title-row] =(k title.r)))
 ::  +titles-rows: +titles-cord read back; a line that will not read is
 ::  dropped
 ++  titles-rows
@@ -734,7 +863,10 @@
 ::  A folder shared with a ship keeps the grant in its `share-grants`
 ::  (group to mode). A page made or moved in takes the grants of every
 ::  folder above it, and notes them (`grant-via`), so moving it out takes
-::  back exactly those and never a grant the page was given by hand.
+::  back exactly those and never a grant the page was given by hand. A
+::  memory's note keeps the groups each folder granted it to as well
+::  (folder to groups), since a folder shared with two groups at different
+::  times may have granted a sensitive memory to one of them only.
 ::
 ::  +grants-above: what the page at `rel` takes from the folders above it
 ::  (`grants`, folder to group to mode), each group at its widest mode
@@ -762,6 +894,53 @@
   %-  ~(gas in *(set @t))
   %-  zing
   (turn vias |=(v=path ~(tap in ~(key by (~(gut by grants) v ~)))))
+::  +via-grants: what an item takes from the folders that granted it
+::  (`vias`), each group at its widest mode. A folder above it that is
+::  not named gives nothing, unlike +grants-above.
+++  via-grants
+  |=  [grants=(map path (map @t @t)) vias=(list path)]
+  ^-  (map @t @t)
+  =|  out=(map @t @t)
+  |-  ^-  (map @t @t)
+  ?~  vias  out
+  =/  gs=(list [g=@t md=@t])  ~(tap by (~(gut by grants) i.vias ~))
+  =.  out
+    |-  ^-  (map @t @t)
+    ?~  gs  out
+    $(gs t.gs, out (~(put by out) g.i.gs (mode-max (~(gut by out) g.i.gs '') md.i.gs)))
+  $(vias t.vias)
+::  +gv-grants: what the folders that granted a memory give it (`gv`, its
+::  grant-via, folder to the groups it granted it to), each group at its
+::  widest mode. It is the folder half of the memory's mode. A folder
+::  gives only the groups it granted the memory to, whatever else it
+::  shares with now.
+++  gv-grants
+  |=  [grants=(map path (map @t @t)) gv=(map path (set @t))]
+  ^-  (map @t @t)
+  %+  via-grants
+    %-  ~(urn by grants)
+    |=  [f=path gs=(map @t @t)]
+    =/  to=(set @t)  (~(gut by gv) f ~)
+    %-  ~(rep by gs)
+    |=  [[g=@t md=@t] o=(map @t @t)]
+    ?.((~(has in to) g) o (~(put by o) g md))
+  ~(tap in ~(key by gv))
+::  +vias-to: the folders in a memory's grant-via (`gv`) that granted it
+::  to group `g`
+++  vias-to
+  |=  [gv=(map path (set @t)) g=@t]
+  ^-  (list path)
+  %+  murn  ~(tap by gv)
+  |=  [f=path to=(set @t)]
+  ^-  (unit path)
+  ?.((~(has in to) g) ~ `f)
+::  +gv-drop: a memory's grant-via once the folder `f` stops granting it
+::  to group `g`. The folder goes when no group is left.
+++  gv-drop
+  |=  [gv=(map path (set @t)) f=path g=@t]
+  ^-  (map path (set @t))
+  =/  to=(set @t)  (~(del in (~(gut by gv) f ~)) g)
+  ?~(to (~(del by gv) f) (~(put by gv) f to))
 ::  +mode-rank: how wide a grant mode is: none 0, read 1, edit 2
 ++  mode-rank
   |=  md=@t
@@ -863,8 +1042,16 @@
 ::  'read'), unless it is edit and nothing changes. Each folder index it
 ::  listed (`dirs`, pax and its subfolders) goes, less what another
 ::  folder sharing with `g` covers.
+::
+::  A memory (`sk` %know) takes only what the folders that granted it to
+::  `g` still give (+via-grants), so its `vias` are those (+vias-to). A
+::  folder above that shares with `g` and did not grant it to `g` gives
+::  nothing. A sensitive memory saved after that folder was shared with
+::  `g` is in no grant of it to `g`, even when the folder later granted it
+::  to another group. A page takes what every folder above it gives
+::  (+grants-above).
 ++  ungrant
-  |=  $:  grants=(map path (map @t @t))  g=@t  pax=path
+  |=  $:  sk=share-kind  grants=(map path (map @t @t))  g=@t  pax=path
           pages=(list [rel=path vias=(list path) own=(map @t @t)])
           dirs=(list path)
       ==
@@ -889,7 +1076,8 @@
   ?~  (find ~[pax] vias)  ~
   =/  md=@t
     %+  mode-max  (~(gut by own) g '')
-    (~(gut by (grants-above rest rel)) g '')
+    %+  ~(gut by ?:(?=(%know sk) (via-grants rest vias) (grants-above rest rel)))
+    g  ''
   ?:  =('edit' md)  ~
   `[rel md]
 ::

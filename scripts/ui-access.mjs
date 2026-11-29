@@ -12,7 +12,7 @@ import vm from 'vm';
 import { makeCheck, read, cut } from './lib/check.mjs';
 
 const L = 'ui-src/lattice/';
-const src = cut(L + '69-shared.js', /const swmDir = [\s\S]*?\n {2}const swmRead = .*/, 'swm helpers') + '\n'
+const src = cut(L + '69-shared.js', /const knowOf = [\s\S]*?\n {2}const swmRead = .*/, 'swm helpers') + '\n'
   + cut(L + '73-comments.js', /function ibCard\([\s\S]*?\n {2}\}/, 'ibCard') + '\n'
   + cut(L + '73-comments.js', /const ibButton = [\s\S]*?\n {2}\};/, 'ibButton') + '\n'
   + cut(L + '73-comments.js', /const actLabel = [\s\S]*?\n {2}\};/, 'actLabel') + '\n'

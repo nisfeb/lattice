@@ -72,7 +72,8 @@
     // the pane follows too: a Read tab opened this grub in place, and
     // nothing else repaints it, so it kept the page that was there before
     refreshPreview();
-    st(!d.editable ? 'read-only — ' + blot + ' has no text form'
+    // a remote file not editable is a memory shared for read (browse-file)
+    st(!d.editable ? (grubShip ? 'on ' + grubShip + ': read-only' : 'read-only — ' + blot + ' has no text form')
        : grubShip ? 'on ' + grubShip + ': saves need its permission'
        : 'grub ' + blot + ', no autosave here: Ctrl+S to save');
     return true;
@@ -101,7 +102,8 @@
     // a shared lattice page reads as "~ship: its/name", not its whole ball
     // path; the name field is only a label here (Save goes by grubPath)
     const pg = /\/page\/(.+)\/code$/.exec(p);
-    setOpen(null, { shown: grubShip ? grubShip + ': ' + (pg ? pg[1] : p) : p, readOnly: true,
+    const kn = knowOf(p);
+    setOpen(null, { shown: grubShip ? grubShip + ': ' + (pg ? pg[1] : kn ? kn.key : p) : p, readOnly: true,
       url: '/apps/lattice/app?grub=' + encodeURIComponent(p) +
         (grubShip ? '&ship=' + encodeURIComponent(grubShip) : '') });
   }

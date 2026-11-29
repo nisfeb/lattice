@@ -68,6 +68,23 @@ struct Stub {
     source_fail: u16,
     /// The last body a group was saved with.
     group_saves: Vec<serde_json::Value>,
+    /// What other ships shared with this one (`shared-with-me`), as the ship's rows read.
+    shared: Vec<serde_json::Value>,
+    /// Who holds the memory asked about, as `know-shares` lists them, and the sensitive count it answers.
+    k_ships: Vec<(String, String)>,
+    k_groups: Vec<(String, String)>,
+    k_sens: u32,
+    /// Each grant and each take-back of a memory the ship was asked for, as the query came: the route, then its parts.
+    k_calls: Vec<(String, BTreeMap<String, String>)>,
+    /// The path of each read of another ship's file (`browse-file`), and each folder asked for its pages with its query.
+    browsed: Vec<String>,
+    folded: Vec<BTreeMap<String, String>>,
+    /// A shared folder's pages, as `folder-pages` answers: the key and the title.
+    fold_rows: Vec<(String, String)>,
+    /// Whether a save to another ship's file is answered as one its host took and did not confirm (`+know-remote-save`).
+    r_unsure: bool,
+    /// Whether a read of another ship's file says this ship may not write it back (`+know-editable`).
+    b_locked: bool,
 }
 
 struct Ship {
@@ -174,6 +191,32 @@ fn answer(st: &Mutex<Stub>, method: &str, route: &str, q: &BTreeMap<String, Stri
             s.groups.insert(get("name"), (ships, peek, make));
             ok
         }
+        ("GET", "shared-with-me") => (200, json!(lock().shared).to_string()),
+        ("GET", "folder-pages") => {
+            let mut s = lock();
+            s.folded.push(q.clone());
+            (200, json!(s.fold_rows.iter().map(|(k, t)| json!({"key": k, "title": t, "when": ""})).collect::<Vec<_>>()).to_string())
+        }
+        ("GET", "browse-file") => {
+            let mut s = lock();
+            s.browsed.push(get("path"));
+            (200, json!({"body": format!("# {}\n", get("path")), "mark": "", "builder": "md", "editable": !s.b_locked, "rev": 5}).to_string())
+        }
+        ("GET", "know-shares") => {
+            let mut s = lock();
+            s.k_calls.push(("know-shares".into(), q.clone()));
+            (200, json!({"ships": s.k_ships.iter().map(|(n, m)| json!({"ship": n, "mode": m})).collect::<Vec<_>>(), "groups": s.k_groups.iter().map(|(n, m)| json!({"name": n, "mode": m})).collect::<Vec<_>>(), "sensitive": s.k_sens}).to_string())
+        }
+        ("POST", "share-file") | ("POST", "unshare-file") if get("kind") == "know" => {
+            let mut s = lock();
+            s.k_calls.push((route.into(), q.clone()));
+            // a grant is refused with the count the ship has when the owner confirmed another
+            let seen: u32 = q.get("sens").and_then(|n| n.parse().ok()).unwrap_or(0);
+            if route == "share-file" && s.k_sens > 0 && seen != s.k_sens {
+                return (409, json!({"error": "sensitive memories", "sensitive": s.k_sens}).to_string());
+            }
+            ok
+        }
         ("GET", "know-all") => {
             let s = lock();
             (200, json!({"items": s.knows.iter().map(|(k, v)| json!({"key": k, "body": v})).collect::<Vec<_>>()}).to_string())
@@ -182,6 +225,13 @@ fn answer(st: &Mutex<Stub>, method: &str, route: &str, q: &BTreeMap<String, Stri
             let slow = lock().urb_slow;
             wait(slow);
             (200, json!({"kind": "page", "ship": "~sampel-palnet", "path": "/notes/plan", "mode": "md", "body": "# The plan\n", "comments": []}).to_string())
+        }
+        ("POST", "remote-save") => {
+            if lock().r_unsure {
+                return (202, json!({"ok": true, "outcome": "unverified", "error": format!("{} did not confirm the write", get("ship"))}).to_string());
+            }
+            let rev = get("base").parse::<u64>().unwrap_or(0) + 1;
+            (200, json!({"ok": true, "outcome": "landed", "rev": rev, "prev-rev": rev - 1}).to_string())
         }
         ("POST", "know-save") => {
             let mut s = lock();
@@ -1572,4 +1622,319 @@ fn a_group_is_saved_with_every_line_it_keeps_and_the_ship_that_says_so_takes_the
     c.group_save(&Group { peek: vec![], make: vec![], ..old }).unwrap();
     assert!(ship.st().group_saves.last().unwrap().get("v").is_none());
     assert_eq!(held("team").len(), 4, "the ship keeps the folders an old client leaves out");
+}
+
+/// A row of shared with me as the ship classes a memory.
+fn know_row(path: &str, rel: &str, dir: bool, mode: &str) -> serde_json::Value {
+    serde_json::json!({"host": "~bus", "path": path, "mode": mode, "when": "", "kind": "know", "rel": rel, "dir": dir})
+}
+
+fn shared_loaded(r: &mut Run, rows: usize) {
+    load_shared(&mut r.s);
+    r.until("shared with me and the folders in it", move |s| s.shared.len() == rows && !s.shared_req.is_pending() && !s.folds_req.is_pending() && !s.folds.is_empty());
+}
+
+#[test]
+fn a_memory_shared_with_me_is_named_by_its_key_and_opens_as_a_shared_memory() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("notes/a", "md", "a\n");
+    ship.st().shared = vec![
+        know_row("/x/know/vault/a/b/entry", "/a/b", false, "edit"),
+        know_row("/x/know/vault/a/dir-index", "/a", true, "read"),
+        serde_json::json!({"host": "~bus", "path": "/x/page/plans/trip/code", "mode": "read", "when": "", "kind": "page"}),
+        serde_json::json!({"host": "~bus", "path": "/x/page/plans/old/dir-index", "mode": "read", "when": ""}),
+    ];
+    // the owner marks a memory sensitive in its title: it is never shown
+    ship.st().fold_rows = vec![("/a/c".into(), "/a/c\tsensitive".into()), ("/a/d".into(), "/a/d sensitive".into())];
+    let mut r = Run::new(&ship);
+    shared_loaded(&mut r, 4);
+    let list = r.s.shared.clone();
+    assert_eq!((swm::name(&list[0]), swm::name(&list[1])), ("a/b".to_owned(), "a/".to_owned()), "a memory is its key, and a folder of them has a slash");
+    assert_eq!((swm::name(&list[2]), swm::name(&list[3])), ("plans/trip".to_owned(), "plans/old/".to_owned()), "a page row, with or without a kind, is as it was");
+    assert!(swm::is_dir(&list[1]) && !swm::is_dir(&list[0]));
+    // the folder is asked for its memories, by key
+    let asked = ship.st().folded.clone();
+    assert!(asked.iter().any(|q| q.get("kind").map(String::as_str) == Some("know") && q.get("path").map(String::as_str) == Some("/a")), "{asked:?}");
+    assert!(asked.iter().any(|q| !q.contains_key("kind") && q.get("path").map(String::as_str) == Some("/plans/old")), "{asked:?}");
+    // its memories are listed by key, with nothing of the title
+    let dir_id = swm::row_id(&list[1]);
+    let labels: Vec<String> = ["/a/c", "/a/d"].iter().map(|k| r.s.files.get(&swm::page_id(&list[1], k)).expect("a row for the memory").name.clone()).collect();
+    assert_eq!(labels, ["a/c", "a/d"]);
+    assert!(r.s.files.get(&dir_id).is_some_and(|n| n.dir));
+    // a memory opens read through the ship, as Markdown, and edits when the grant does
+    open_shared(&mut r.s, &swm::row_id(&list[0]));
+    r.until("the memory", |s| s.remote.is_some() && s.open.is_some());
+    assert_eq!(ship.st().browsed, ["/x/know/vault/a/b/entry"]);
+    let p = r.s.open.clone().unwrap();
+    assert_eq!((p.name.as_str(), p.kind.as_str()), ("~bus/a/b", "md"));
+    assert!(r.s.remote.as_ref().is_some_and(|sh| sh.know() && sh.editable()));
+    // one in a shared folder opens by the same road, at its own place on the host, with the folder's grant
+    open_shared(&mut r.s, &swm::page_id(&list[1], "/a/c"));
+    r.until("the memory of the folder", |s| s.open.as_ref().is_some_and(|p| p.name == "~bus/a/c"));
+    assert_eq!(ship.st().browsed.last().map(String::as_str), Some("/x/know/vault/a/c/entry"));
+    assert!(r.s.remote.as_ref().is_some_and(|sh| sh.know() && !sh.editable()), "the folder was shared to read");
+    // the folder's index is no document: pressing the row only folds it
+    let before = ship.st().browsed.len();
+    open_shared(&mut r.s, &dir_id);
+    r.secs(0.3);
+    assert_eq!(ship.st().browsed.len(), before, "{:?}", ship.st().browsed);
+    assert!(r.s.remote.as_ref().is_some_and(|sh| sh.rel == "/a/c"));
+    // a memory is never moved among the pages, and its host is never asked to let it be edited
+    assert!(!usable(&r.s, "link-in"));
+    let mem = list[0].clone();
+    ask_link_for(&mut r.s, mem.clone());
+    assert!(r.s.prompt.is_none());
+    s_ask(&mut r.s, mem);
+    assert!(r.s.asks.sent.is_empty() && r.s.prompt.is_none());
+}
+
+#[test]
+fn a_save_to_a_shared_memory_its_host_did_not_confirm_keeps_the_editor_open() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("notes/a", "md", "a\n");
+    ship.st().shared = vec![know_row("/x/know/vault/a/b/entry", "/a/b", false, "edit")];
+    let mut r = Run::new(&ship);
+    load_shared(&mut r.s);
+    r.until("shared with me", |s| s.shared.len() == 1 && !s.shared_req.is_pending());
+    let id = swm::row_id(&r.s.shared[0]);
+    open_shared(&mut r.s, &id);
+    r.until("the memory", |s| s.remote.is_some() && s.open.is_some());
+    start_edit(&mut r.s);
+    r.typ("more");
+    // the host acked the poke and no new revision showed: it may have dropped the write
+    ship.st().r_unsure = true;
+    save(&mut r.s);
+    r.settle();
+    assert!(r.s.editing, "the editor stays open on what was typed");
+    assert!(r.s.note.contains("~bus") && r.s.note.contains("did not confirm") && !r.s.note.starts_with("saved"), "{:?}", r.s.note);
+    assert_eq!(r.s.open.as_ref().map(|p| p.rev), Some(5), "the revision it was read at stays its base");
+    // the same save confirmed is one
+    ship.st().r_unsure = false;
+    save(&mut r.s);
+    r.until("the save", |s| !s.editing);
+    assert_eq!((r.s.note.as_str(), r.s.open.as_ref().map(|p| p.rev)), ("saved", Some(6)));
+}
+
+#[test]
+fn a_memory_its_share_here_no_longer_lets_this_ship_edit_opens_read_only() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("notes/a", "md", "a\n");
+    // the row was listed to edit, and the share has since been made read
+    ship.st().shared = vec![know_row("/x/know/vault/a/b/entry", "/a/b", false, "edit")];
+    ship.st().b_locked = true;
+    let mut r = Run::new(&ship);
+    load_shared(&mut r.s);
+    r.until("shared with me", |s| s.shared.len() == 1 && !s.shared_req.is_pending());
+    let id = swm::row_id(&r.s.shared[0]);
+    open_shared(&mut r.s, &id);
+    r.until("the memory", |s| s.remote.is_some() && s.open.is_some());
+    assert!(r.s.remote.as_ref().is_some_and(|sh| sh.know() && !sh.editable()));
+    assert!(!usable(&r.s, "edit"));
+}
+
+/// Confirms a prompt to ask for edit access, as when the button was pressed.
+fn s_ask(s: &mut App, sh: Shared) {
+    s.prompt = Some(Prompt::Ask(sh, TextEdit::new("please")));
+    confirm(s);
+}
+
+#[test]
+fn a_page_shared_with_me_is_opened_and_moved_as_before() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("notes/a", "md", "a\n");
+    ship.st().shared = vec![serde_json::json!({"host": "~bus", "path": "/x/page/plans/trip/code", "mode": "read", "when": "", "kind": "page", "rel": "/plans/trip", "dir": false})];
+    let mut r = Run::new(&ship);
+    load_shared(&mut r.s);
+    r.until("shared with me", |s| s.shared.len() == 1 && !s.shared_req.is_pending());
+    let sh = r.s.shared[0].clone();
+    assert_eq!(swm::name(&sh), "plans/trip");
+    open_shared(&mut r.s, &swm::row_id(&sh));
+    r.until("the page", |s| s.remote.is_some() && s.open.is_some());
+    assert!(usable(&r.s, "link-in"));
+    ask_link_for(&mut r.s, sh);
+    assert!(matches!(r.s.prompt, Some(Prompt::LinkIn(..))));
+}
+
+#[test]
+fn share_is_enabled_on_an_open_memory_and_not_on_nothing() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("notes/a", "md", "a\n");
+    ship.st().k_ships = vec![("~nec".into(), "read".into())];
+    ship.st().k_groups = vec![("crew".into(), "edit".into())];
+    let mut r = Run::new(&ship);
+    load_know(&mut r.s);
+    r.until("the memories", |s| !s.know_req.is_pending() && !s.other.1.is_empty());
+    flip(&mut r.s);
+    assert!(r.s.memory && !usable(&r.s, "share"), "nothing is open");
+    open_page(&mut r.s, "rune/fact");
+    r.tick();
+    assert!(usable(&r.s, "share"));
+    // its dialog lists who holds it, by what the ship says of this memory
+    open_share(&mut r.s);
+    r.until("the holders", |s| s.kshare.as_ref().is_some_and(|k| k.info.is_some()));
+    let k = r.s.kshare.as_ref().unwrap();
+    assert_eq!((k.key.as_str(), k.dir), ("/rune/fact", false));
+    let asked = ship.st().k_calls.iter().find(|c| c.0 == "know-shares").cloned().unwrap().1;
+    assert_eq!((asked["key"].as_str(), asked["dir"].as_str()), ("/rune/fact", "0"));
+    let info = k.info.clone().unwrap();
+    assert_eq!((info.ships[0].name.as_str(), info.ships[0].mode.as_str(), info.groups[0].name.as_str()), ("~nec", "read", "crew"));
+    // a page is not shared by this road
+    flip(&mut r.s);
+    assert!(!r.s.memory && !usable(&r.s, "share"));
+}
+
+#[test]
+fn a_folder_of_memories_is_granted_after_the_owner_has_seen_what_is_sensitive_in_it() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("notes/a", "md", "a\n");
+    ship.st().k_sens = 2;
+    let mut r = Run::new(&ship);
+    flip(&mut r.s);
+    ask_know_share(&mut r.s, "/a".into(), true);
+    r.until("the holders", |s| s.kshare.as_ref().is_some_and(|k| k.info.is_some()));
+    r.s.grant_to = TextEdit::new("~nec");
+    know_grant_typed(&mut r.s, false);
+    r.tick();
+    // nothing is sent before the yes, and the yes says what it is
+    let calls = |ship: &Ship| ship.st().k_calls.iter().filter(|c| c.0 == "share-file").cloned().collect::<Vec<_>>();
+    assert!(calls(&ship).is_empty());
+    let ask = r.s.kshare.as_ref().and_then(|k| k.ask.clone()).expect("the owner is asked");
+    assert_eq!((ask.sens, ask.edit, ask.who.clone()), (2, false, api::Holder::Ship("~nec".into())));
+    assert_eq!(know_confirm(true, 2).as_deref(), Some("This folder has 2 sensitive memories. They will be shared too."));
+    know_send(&mut r.s, ask.who, ask.edit, ask.sens, ask.again);
+    r.settle();
+    let sent = calls(&ship);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let q = &sent[0].1;
+    assert_eq!((q["kind"].as_str(), q["name"].as_str(), q["dir"].as_str(), q["mode"].as_str(), q["ship"].as_str(), q["sens"].as_str()), ("know", "/a", "1", "read", "~nec", "2"));
+    assert!(r.s.note.contains("~nec can now read /a"), "{:?}", r.s.note);
+}
+
+#[test]
+fn a_count_the_ship_finds_changed_is_confirmed_again_and_sent_once() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("notes/a", "md", "a\n");
+    ship.st().k_sens = 1;
+    let mut r = Run::new(&ship);
+    flip(&mut r.s);
+    ask_know_share(&mut r.s, "/a".into(), true);
+    r.until("the holders", |s| s.kshare.as_ref().is_some_and(|k| k.info.is_some()));
+    assert_eq!(know_confirm(true, 1).as_deref(), Some("This folder has 1 sensitive memory. It will be shared too."));
+    // a memory is marked sensitive on the ship after the owner was shown the count
+    ship.st().k_sens = 3;
+    know_grant(&mut r.s, api::Holder::Group("crew".into()), true);
+    let ask = r.s.kshare.as_ref().and_then(|k| k.ask.clone()).expect("asked");
+    assert_eq!(ask.sens, 1);
+    know_send(&mut r.s, ask.who, ask.edit, ask.sens, ask.again);
+    r.until("the new count", |s| s.kshare.as_ref().is_some_and(|k| k.ask.is_some()));
+    let again = r.s.kshare.as_ref().and_then(|k| k.ask.clone()).unwrap();
+    assert_eq!((again.sens, again.again), (3, true));
+    assert_eq!(ship.st().k_calls.iter().filter(|c| c.0 == "share-file").count(), 1);
+    // the second yes goes with the new count and lands
+    know_send(&mut r.s, again.who, again.edit, again.sens, again.again);
+    r.settle();
+    let sent: Vec<_> = ship.st().k_calls.iter().filter(|c| c.0 == "share-file").cloned().collect();
+    assert_eq!((sent.len(), sent[1].1["sens"].as_str(), sent[1].1["group"].as_str(), sent[1].1["mode"].as_str()), (2, "3", "crew", "edit"));
+    // a count that changes again is an error, and not a third ask
+    ship.st().k_sens = 4;
+    know_send(&mut r.s, api::Holder::Group("crew".into()), true, 3, true);
+    r.settle();
+    assert!(r.s.kshare.as_ref().is_some_and(|k| k.ask.is_none()));
+    assert!(r.s.note.contains("changed again"), "{:?}", r.s.note);
+    assert_eq!(ship.st().k_calls.iter().filter(|c| c.0 == "share-file").count(), 3);
+}
+
+#[test]
+fn a_plain_memory_is_granted_at_once_with_no_count_and_taken_back() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("notes/a", "md", "a\n");
+    ship.st().k_ships = vec![("~nec".into(), "read".into())];
+    let mut r = Run::new(&ship);
+    flip(&mut r.s);
+    ask_know_share(&mut r.s, "/rune/fact".into(), false);
+    r.until("the holders", |s| s.kshare.as_ref().is_some_and(|k| k.info.is_some()));
+    assert_eq!(know_confirm(false, 0), None);
+    assert_eq!(know_confirm(false, 1).as_deref(), Some("This memory is sensitive. Share it anyway?"));
+    // changing a holder's mode is a grant
+    know_grant(&mut r.s, api::Holder::Ship("~nec".into()), true);
+    r.settle();
+    know_ungrant(&mut r.s, api::Holder::Ship("~nec".into()));
+    r.settle();
+    let sent: Vec<_> = ship.st().k_calls.iter().filter(|c| c.0 != "know-shares").cloned().collect();
+    assert_eq!(sent.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["share-file", "unshare-file"]);
+    assert!(!sent[0].1.contains_key("sens"), "{:?}", sent[0].1);
+    assert_eq!((sent[0].1["dir"].as_str(), sent[0].1["mode"].as_str()), ("0", "edit"));
+    assert_eq!((sent[1].1["kind"].as_str(), sent[1].1["ship"].as_str(), sent[1].1["name"].as_str()), ("know", "~nec", "/rune/fact"));
+}
+
+fn notice(place: &str) -> Notice {
+    Notice { id: "0v1".into(), kind: "share".into(), host: "~bus".into(), place: place.into(), read: true, ..Notice::default() }
+}
+
+#[test]
+fn a_notice_of_a_memory_opens_it_and_one_of_a_memory_folder_only_unfolds_its_row() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("notes/a", "md", "a\n");
+    ship.st().shared = vec![know_row("/x/know/vault/a/b/entry", "/a/b", false, "edit"), know_row("/x/know/vault/a/dir-index", "/a", true, "read")];
+    ship.st().fold_rows = vec![("/a/c".into(), "/a/c".into())];
+    let mut r = Run::new(&ship);
+    shared_loaded(&mut r, 2);
+    let (mem, dir) = (r.s.shared[0].clone(), r.s.shared[1].clone());
+    // the notice names a path alone, and is classed by it
+    assert_eq!(notice("/x/know/vault/a/b/entry").opens(), api::Opens::Shared(swm::from_path("~bus", "/x/know/vault/a/b/entry")));
+    assert!(matches!(notice("/x/know/vault/a/dir-index").opens(), api::Opens::KnowDir(sh) if sh.dir && sh.rel == "/a"));
+    assert!(!matches!(notice("/x/page/know/vault/a/dir-index").opens(), api::Opens::KnowDir(_)));
+    // a folder notice never reads the index. Its row is shown open
+    assert!(!r.s.files.is_expanded(&swm::row_id(&dir)));
+    open_notice(&mut r.s, &notice("/x/know/vault/a/dir-index"));
+    r.secs(0.3);
+    assert!(ship.st().browsed.is_empty(), "{:?}", ship.st().browsed);
+    assert!(r.s.files.is_expanded(&swm::row_id(&dir)) && r.s.remote.is_none());
+    // a memory opens as one of shared with me does, with the grant of its row, and cannot be asked for
+    open_notice(&mut r.s, &notice("/x/know/vault/a/b/entry"));
+    r.until("the memory", |s| s.remote.is_some() && s.open.is_some());
+    assert_eq!(ship.st().browsed, ["/x/know/vault/a/b/entry"]);
+    let sh = r.s.remote.clone().unwrap();
+    assert!(sh.know() && sh.editable() && sh.rel == mem.rel);
+    // a page of that name stays a page, and is opened as it was
+    assert!(matches!(notice("/x/page/know/vault/a/entry/code").opens(), api::Opens::Shared(sh) if !sh.know()));
+}
+
+#[test]
+fn a_late_answer_for_one_memory_does_not_touch_the_dialog_of_another() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("notes/a", "md", "a\n");
+    ship.st().k_sens = 0;
+    let mut r = Run::new(&ship);
+    flip(&mut r.s);
+    // the grant on /a is out when its dialog is closed and one is opened on /b
+    ask_know_share(&mut r.s, "/b".into(), true);
+    r.until("the holders", |s| s.kshare.as_ref().is_some_and(|k| k.info.is_some()));
+    let late = Op::Know("/a".into(), true, KDone::Sens(KAsk { who: api::Holder::Ship("~nec".into()), edit: true, sens: 9, again: true }));
+    applied(&mut r.s, late);
+    let k = r.s.kshare.as_ref().unwrap();
+    assert!(k.ask.is_none(), "the other dialog is asked nothing");
+    assert_eq!(k.info.as_ref().map(|i| i.sensitive), Some(0));
+    // and a grant that landed is told by its own key, with nothing read again for this dialog
+    let before = ship.st().k_calls.len();
+    applied(&mut r.s, Op::Know("/a".into(), true, KDone::Granted(api::Holder::Ship("~nec".into()), false)));
+    r.secs(0.2);
+    assert!(r.s.note.contains("/a") && !r.s.note.contains("/b"), "{:?}", r.s.note);
+    assert_eq!(ship.st().k_calls.len(), before);
+    // one for this dialog's own memory is taken
+    applied(&mut r.s, Op::Know("/b".into(), true, KDone::Sens(KAsk { who: api::Holder::Ship("~nec".into()), edit: false, sens: 4, again: true })));
+    assert_eq!(r.s.kshare.as_ref().and_then(|k| k.ask.as_ref()).map(|a| a.sens), Some(4));
+    // a dialog closed since has nothing to take it
+    r.s.kshare = None;
+    applied(&mut r.s, Op::Know("/b".into(), true, KDone::Ungranted(api::Holder::Ship("~nec".into()))));
 }
