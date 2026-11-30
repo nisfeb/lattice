@@ -23965,10 +23965,12 @@
   =/  rels=(list path)
     %+  murn  (collect-tree-of sk ball.dv ~)
     |=([p=path page=?] ?:(&(?=(^ p) page !(~(has in sens) p)) `p ~))
+  =|  done=@ud
   |-  ^-  form:m
   ?~  rels  (pure:m ~)
+  ;<  ~  bind:m  (tree-yield done 10)
   ;<  ~  bind:m  (add-grant-via sk (weld pax i.rels) pax (silt ~[g]))
-  $(rels t.rels)
+  $(rels t.rels, done +(done))
 ::  +add-grant-via: note on the page at rel that the folder `dir` granted
 ::  it. A memory's note keeps the groups `gs` it granted it to as well.
 ++  add-grant-via
@@ -24331,11 +24333,13 @@
     (murn ~(tap in peek.w) |=(r=road:tarball (entry-key sb r)))
   =|  kown=(map path (map @t @t))
   =|  kfold=(map path (map @t @t))
+  =|  done=@ud
   |-  ^-  form:m
   ?^  keys
+    ;<  ~  bind:m  (tree-yield done 25)
     ;<  own=(map @t @t)  bind:m  (read-own-grants %know i.keys)
     ;<  fold=(map @t @t)  bind:m  (read-via-grants i.keys)
-    $(keys t.keys, kown (~(put by kown) i.keys own), kfold (~(put by kfold) i.keys fold))
+    $(keys t.keys, done +(done), kown (~(put by kown) i.keys own), kfold (~(put by kfold) i.keys fold))
   ::  the memories group `g` (`w` its weir) may edit, by entry path
   =/  know-edit
     |=  [g=@t w=weir:nexus]
@@ -24478,10 +24482,12 @@
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   =/  ks=(list path)  (murn ~(tap in rs) |=(r=road:tarball (entry-key sb r)))
+  =|  done=@ud
   |-  ^-  form:m
   ?~  ks  (pure:m ~)
+  ;<  ~  bind:m  (tree-yield done 10)
   ;<  ~  bind:m  (grant-own-do %know up i.ks gname '')
-  $(ks t.ks)
+  $(ks t.ks, done +(done))
 ::  +know-may-edit: may `who` edit the memory at `key`? Edit is in the
 ::  records, never the weir. Some group holds `who` and peeks the
 ::  entry, with an own grant of edit or an edit grant from a folder that
@@ -24535,15 +24541,17 @@
   =/  ps=(list path)
     (murn (collect-tree-of sk ball.dv ~) |=([p=path page=?] ?:(&(?=(^ p) page) `p ~)))
   =/  gone=?  |
+  =|  done=@ud
   |-  ^-  form:m
   ?~  ps  ?.(gone (pure:m ~) (write-dir-index sk up pax))
   =/  v  (~(get by (ball-fils ball.dv i.ps)) %'grant-via')
   =/  gv=(map path (set @t))  (sang-gv ?~(v ~ `sang.u.v))
   =/  nv=(map path (set @t))  (gv-drop:ls gv pax gname)
   ?:  =(nv gv)  $(ps t.ps)
+  ;<  ~  bind:m  (tree-yield done 10)
   ;<  ~  bind:m
     (put-file (rf up (weld (kind-root:ls sk) (weld pax i.ps)) %'grant-via') [/lattice %eval-data] nv)
-  $(ps t.ps, gone |(gone !(~(has by nv) pax)))
+  $(ps t.ps, done +(done), gone |(gone !(~(has by nv) pax)))
 ::  +grant-own-do: writer-only helper to set or clear a page's own grant.
 ++  grant-own-do
   |=  [sk=share-kind:ls up=@ud pax=path gname=@t mode=@t]
