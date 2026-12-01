@@ -3844,8 +3844,8 @@ impl Conn {
             Ok(Some(v)) => Some(v),
             Ok(None) => self.scry("groups/v2/groups")?,
             Err(v3_err) => match self.scry("groups/v2/groups") {
-                Ok(v) => v,
-                Err(_) => return Err(v3_err),
+                Ok(Some(v)) => Some(v),
+                Ok(None) | Err(_) => return Err(v3_err),
             },
         };
         Ok(got.as_ref().map_or_else(crate::tlon::GroupsIndex::default, crate::tlon::GroupsIndex::from_json))

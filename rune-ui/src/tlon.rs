@@ -740,14 +740,15 @@ pub fn open_desktop(r: &TlonRef, ship_url: Option<&str>, index: &GroupsIndex) ->
 
 #[cfg(target_os = "linux")]
 fn desktop_launch(url: &str) -> Result<(), String> {
-    std::process::Command::new("xdg-open")
+    let ok = std::process::Command::new("xdg-open")
         .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("could not launch xdg-open: {e}"))
+        .status()
+        .map_err(|e| format!("could not launch xdg-open: {e}"))?
+        .success();
+    if ok { Ok(()) } else { Err(format!("xdg-open failed for {url}")) }
 }
 
 #[cfg(target_os = "macos")]
