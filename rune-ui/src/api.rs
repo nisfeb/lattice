@@ -1519,7 +1519,7 @@ pub mod web {
             }
         }
         x.send_with_opt_str(body).map_err(|_| "the ship could not be reached".to_owned())?;
-        let final_url = x.response_url().unwrap_or_default();
+        let final_url = x.response_url();
         Ok((x.status().map_err(js)?, x.response_text().map_err(js)?.unwrap_or_default(), final_url))
     }
 
