@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use crate::calc::{Ctx, Engine, Rg, Unsupported, V, approx_floor, compare, to_num, to_str};
+use crate::calc::{Ctx, Engine, Rg, Unsupported, V, approx_floor, compare, to_num_on, to_str};
 use crate::formula::Node;
 
 type R = Result<V, Unsupported>;
@@ -81,7 +81,7 @@ fn numbers(e: &mut Engine, args: &[V], text_as_zero: bool) -> Result<Result<Vec<
             V::Missing => {}
             // a text argument is an error here, even "3": only cells are skipped
             V::Str(_) => return Ok(Err(err(VALUE))),
-            other => match to_num(other) {
+            other => match to_num_on(other, e.null_date()) {
                 V::Num(n) => out.push(n),
                 bad => return Ok(Err(bad)),
             },
@@ -207,57 +207,67 @@ fn criterion(e: &mut Engine, c: &V) -> Box<dyn Fn(&V) -> bool> {
     })
 }
 
-/// The cells of a range and, beside each, the cell at the same place in another range.
-/// The rectangle is walked whole, held to what the sheet has in it.
-fn pairs(e: &mut Engine, test: Rg, other: Option<Rg>, f: &mut dyn FnMut(V, V)) -> Result<(), Unsupported> {
-    if !test.single_sheet() || other.is_some_and(|o| !o.single_sheet()) {
-        return Err(Unsupported);
-    }
-    let (rows, cols) = e.used(test.s);
-    let r2 = test.r2.min(rows.saturating_sub(1).max(test.r1));
-    let c2 = test.c2.min(cols.saturating_sub(1).max(test.c1));
-    // as a range is walked elsewhere: more cells than a formula may walk, and it keeps what it had
-    if (r2 - test.r1 + 1).saturating_mul(c2 - test.c1 + 1) > WALK_MOST {
-        return Err(Unsupported);
-    }
-    for r in test.r1..=r2 {
-        for c in test.c1..=c2 {
-            if e.leaving() {
-                return Err(Unsupported);
-            }
-            let v = e.value((test.s, r, c));
-            let w = match other {
-                Some(o) => e.value((o.s, o.r1 + (r - test.r1), o.c1 + (c - test.c1))),
-                None => v.clone(),
-            };
-            f(v, w);
-        }
-    }
-    Ok(())
-}
-
 /// The most cells one test of a range may walk.
 const WALK_MOST: usize = 5_000_000;
 
-/// SUMIFS and COUNTIFS: every row and column of the first test range where every test holds.
-fn ifs(e: &mut Engine, sum: Option<&V>, tests: &[V], step: impl Fn(f64, &V) -> f64) -> V {
-    let mut checks = Vec::new();
-    for pair in tests.chunks(2) {
-        let [V::Range(g), c] = pair else { return if pair.len() == 2 { err(VALUE) } else { break } };
-        checks.push((*g, criterion(e, c)));
+/// SUMIFS and COUNTIFS: every row and column where every criterion holds.
+fn ifs(e: &mut Engine, sum_arg: Option<&V>, tests: &[V], is_sum: bool) -> R {
+    if tests.is_empty() || tests.len() % 2 != 0 {
+        return Ok(err(ARG));
     }
-    let Some((f, _)) = checks.first() else { return err(ARG) };
-    let f = *f;
-    let (rows, cols) = e.used(f.s);
-    let mut acc = 0.0;
-    if f.rows().min(rows.saturating_sub(f.r1)).saturating_mul(f.cols().min(cols.saturating_sub(f.c1))) > WALK_MOST {
-        return err(ILLEGAL);
+    let sum_rg = if is_sum {
+        match sum_arg {
+            Some(V::Range(g)) => {
+                if !g.single_sheet() {
+                    return Err(Unsupported);
+                }
+                Some(*g)
+            }
+            _ => return Ok(err(VALUE)),
+        }
+    } else {
+        None
+    };
+    let mut checks = Vec::with_capacity(tests.len() / 2);
+    for pair in tests.chunks_exact(2) {
+        let V::Range(g) = &pair[0] else { return Ok(err(VALUE)) };
+        let g = *g;
+        if !g.single_sheet() {
+            return Err(Unsupported);
+        }
+        checks.push((g, criterion(e, &pair[1])));
     }
-    for i in 0..f.rows().min(rows.saturating_sub(f.r1)) {
-        for j in 0..f.cols().min(cols.saturating_sub(f.c1)) {
-            // read all it may: the formula is left stale, whatever is handed back
+    let f = checks[0].0;
+    if sum_rg.is_some_and(|sr| sr.rows() != f.rows() || sr.cols() != f.cols())
+        || checks.iter().any(|(g, _)| g.rows() != f.rows() || g.cols() != f.cols())
+    {
+        return Ok(err(VALUE));
+    }
+    let all_match_blank = checks.iter().all(|(_, ok)| ok(&V::Blank));
+    let (mut walk_r, mut walk_c) = if all_match_blank { (0usize, 0usize) } else { (f.rows(), f.cols()) };
+    if all_match_blank {
+        for g in checks.iter().map(|(g, _)| *g).chain(sum_rg) {
+            let (ur, uc) = e.used(g.s);
+            walk_r = walk_r.max(ur.saturating_sub(g.r1).min(f.rows()));
+            walk_c = walk_c.max(uc.saturating_sub(g.c1).min(f.cols()));
+        }
+    } else {
+        for (g, ok) in &checks {
+            if !ok(&V::Blank) {
+                let (ur, uc) = e.used(g.s);
+                walk_r = walk_r.min(ur.saturating_sub(g.r1));
+                walk_c = walk_c.min(uc.saturating_sub(g.c1));
+            }
+        }
+    }
+    if walk_r.saturating_mul(walk_c) > WALK_MOST {
+        return Err(Unsupported);
+    }
+    let (mut ns, mut hits, mut bad) = (Vec::new(), 0.0f64, None);
+    for i in 0..walk_r {
+        for j in 0..walk_c {
             if e.leaving() {
-                return err(ILLEGAL);
+                return Err(Unsupported);
             }
             let mut all = true;
             for (g, ok) in &checks {
@@ -267,15 +277,31 @@ fn ifs(e: &mut Engine, sum: Option<&V>, tests: &[V], step: impl Fn(f64, &V) -> f
                 }
             }
             if all {
-                let w = match sum {
-                    Some(V::Range(g)) => e.value((g.s, g.r1 + i, g.c1 + j)),
-                    _ => V::Blank,
-                };
-                acc = step(acc, &w);
+                if let Some(sr) = sum_rg {
+                    match e.value((sr.s, sr.r1 + i, sr.c1 + j)) {
+                        V::Err(code) => {
+                            if bad.is_none() {
+                                bad = Some(V::Err(code));
+                            }
+                        }
+                        V::Num(x) => ns.push(x),
+                        V::Bool(b) => ns.push(f64::from(b)),
+                        _ => {}
+                    }
+                } else {
+                    hits += 1.0;
+                }
             }
         }
     }
-    V::Num(acc)
+    if is_sum {
+        Ok(bad.unwrap_or_else(|| V::Num(ksum(&ns))))
+    } else {
+        if all_match_blank {
+            hits += f.rows() as f64 * f.cols() as f64 - walk_r as f64 * walk_c as f64;
+        }
+        Ok(V::Num(hits))
+    }
 }
 
 /// Rounded as Calc rounds: half away from nothing (`r`), away from it (`u`) or towards it
@@ -591,7 +617,7 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
     macro_rules! num1 {
         ($f:expr) => {{
             let v = scalar(e, &arg(0));
-            match to_num(&v) {
+            match to_num_on(&v, e.null_date()) {
                 V::Num(n) => {
                     let f: fn(f64) -> V = $f;
                     f(n)
@@ -603,7 +629,8 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
     macro_rules! num2 {
         ($y:expr, $f:expr) => {{
             let (x, y) = (scalar(e, &arg(0)), scalar(e, &$y));
-            match (to_num(&x), to_num(&y)) {
+            let nd = e.null_date();
+            match (to_num_on(&x, nd), to_num_on(&y, nd)) {
                 (V::Num(x), V::Num(y)) => {
                     let f: fn(f64, f64) -> V = $f;
                     f(x, y)
@@ -637,7 +664,8 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
             Some(V::Range(g)) => {
                 let mut full = 0usize;
                 e.each(*g, &mut |v| full += usize::from(v != V::Str(String::new())))?;
-                n(g.rows() as f64 * g.cols() as f64 - full as f64)
+                let sheets = (g.s2 - g.s + 1) as f64;
+                n(sheets * g.rows() as f64 * g.cols() as f64 - full as f64)
             }
             _ => err(VALUE),
         },
@@ -669,7 +697,7 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
             Err(bad) => bad,
         })?,
         "LARGE" | "SMALL" => {
-            let k = to_num(&scalar(e, &arg(1)));
+            let k = to_num_on(&scalar(e, &arg(1)), e.null_date());
             let large = name == "LARGE";
             stat(e, &a[..a.len().min(1)], |mut ns| match k {
                 V::Num(k) => {
@@ -686,8 +714,9 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
             })?
         }
         "RANK" => {
-            let V::Num(v) = to_num(&scalar(e, &arg(0))) else { return Ok(to_num(&scalar(e, &arg(0)))) };
-            let asc = a.get(2).is_some_and(|x| *x != V::Missing) && to_num(&scalar(e, &arg(2))) != V::Num(0.0);
+            let v0 = to_num_on(&scalar(e, &arg(0)), e.null_date());
+            let V::Num(v) = v0 else { return Ok(v0) };
+            let asc = a.get(2).is_some_and(|x| *x != V::Missing) && to_num_on(&scalar(e, &arg(2)), e.null_date()) != V::Num(0.0);
             stat(e, a.get(1..a.len().min(2)).unwrap_or(&[]), |ns| if ns.contains(&v) { n(1.0 + ns.iter().filter(|x| if asc { **x < v } else { **x > v }).count() as f64) } else { err(VALUE) })?
         }
         "SUMIF" | "COUNTIF" | "AVERAGEIF" => {
@@ -697,32 +726,61 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
                 Some(V::Range(g)) if name != "COUNTIF" => Some(*g),
                 _ => None,
             };
-            let (mut ns, mut hits, mut bad) = (Vec::new(), 0usize, None);
-            let walked = pairs(e, *test, other, &mut |v, w| {
-                if ok(&v) {
-                    hits += 1;
-                    match w {
-                        V::Err(_) if name == "SUMIF" => bad = Some(w),
-                        V::Num(x) => ns.push(x),
-                        V::Bool(b) => ns.push(f64::from(b)),
-                        _ => {}
+            if !test.single_sheet() || other.is_some_and(|o| !o.single_sheet()) {
+                return Err(Unsupported);
+            }
+            let blank_ok = ok(&V::Blank);
+            let (tr, tc) = e.used(test.s);
+            let mut walk_r = tr.saturating_sub(test.r1).min(test.rows());
+            let mut walk_c = tc.saturating_sub(test.c1).min(test.cols());
+            if blank_ok {
+                if let Some(o) = other {
+                    let (or, oc) = e.used(o.s);
+                    walk_r = walk_r.max(or.saturating_sub(o.r1).min(test.rows()));
+                    walk_c = walk_c.max(oc.saturating_sub(o.c1).min(test.cols()));
+                }
+            }
+            if walk_r.saturating_mul(walk_c) > WALK_MOST {
+                return Err(Unsupported);
+            }
+            let (mut ns, mut hits, mut bad) = (Vec::new(), 0.0f64, None);
+            for i in 0..walk_r {
+                for j in 0..walk_c {
+                    if e.leaving() {
+                        return Err(Unsupported);
+                    }
+                    let v = e.value((test.s, test.r1 + i, test.c1 + j));
+                    let w = match other {
+                        Some(o) => e.value((o.s, o.r1 + i, o.c1 + j)),
+                        None => v.clone(),
+                    };
+                    if ok(&v) {
+                        hits += 1.0;
+                        match w {
+                            V::Err(_) if name == "SUMIF" => {
+                                if bad.is_none() {
+                                    bad = Some(w);
+                                }
+                            }
+                            V::Num(x) => ns.push(x),
+                            V::Bool(b) => ns.push(f64::from(b)),
+                            _ => {}
+                        }
                     }
                 }
-            });
-            walked?;
+            }
+            if blank_ok {
+                hits += test.rows() as f64 * test.cols() as f64 - walk_r as f64 * walk_c as f64;
+            }
             match name {
-                "COUNTIF" => n(hits as f64),
+                "COUNTIF" => n(hits),
                 "SUMIF" => bad.unwrap_or_else(|| n(ksum(&ns))),
                 _ if ns.is_empty() => err(DIV0),
                 _ => n(ksum(&ns) / ns.len() as f64),
             }
         }
-        "SUMIFS" => ifs(e, a.first(), a.get(1..).unwrap_or(&[]), |acc, w| match w {
-            V::Num(x) => acc + x,
-            V::Bool(b) => acc + f64::from(*b),
-            _ => acc,
-        }),
-        "COUNTIFS" => ifs(e, None, a, |acc, _| acc + 1.0),
+        "SUMIFS" => ifs(e, a.first(), a.get(1..).unwrap_or(&[]), true)?,
+        "COUNTIFS" => ifs(e, None, a, false)?,
         "SUMPRODUCT" => {
             let gs: Vec<Rg> = a.iter().filter_map(|x| if let V::Range(g) = x { Some(*g) } else { None }).collect();
             let Some(f) = gs.first().copied().filter(|_| gs.len() == a.len()) else { return Ok(err(VALUE)) };
@@ -768,7 +826,7 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
         "EXP" => num1!(|x| fin(x.exp())),
         "LN" => num1!(|x| if x <= 0.0 { err(ILLEGAL) } else { V::Num(x.ln()) }),
         "LOG10" => num1!(|x| if x <= 0.0 { err(ILLEGAL) } else { V::Num(x.log10()) }),
-        "LOG" => num2!(or(1, 10.0), |x, b| if x <= 0.0 || b <= 0.0 { err(ILLEGAL) } else { V::Num(x.ln() / b.ln()) }),
+        "LOG" => num2!(or(1, 10.0), |x, b| if x <= 0.0 || b <= 0.0 { err(ILLEGAL) } else if b == 1.0 { err(DIV0) } else { V::Num(x.ln() / b.ln()) }),
         "PI" => n(std::f64::consts::PI),
         "SIN" => num1!(|x| V::Num(x.sin())),
         "COS" => num1!(|x| V::Num(x.cos())),
@@ -787,11 +845,12 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
         // past 170 it is more than a number can hold, and is not counted up to
         "FACT" => num1!(|x| if x < 0.0 { err(ARG) } else if x > 170.0 { fin(f64::INFINITY) } else { fin((2..=x.floor() as u64).fold(1.0, |f, i| f * i as f64)) }),
         "CEILING" | "FLOOR" => {
+            let nd = e.null_date();
             // a third argument that is not nought rounds a negative number by its size: away from nought for CEILING
-            let by_size = a.get(2).is_some_and(|x| !matches!(x, V::Missing | V::Blank)) && to_num(&scalar(e, &arg(2))) != V::Num(0.0);
-            let x = to_num(&scalar(e, &arg(0)));
+            let by_size = a.get(2).is_some_and(|x| !matches!(x, V::Missing | V::Blank)) && to_num_on(&scalar(e, &arg(2)), nd) != V::Num(0.0);
+            let x = to_num_on(&scalar(e, &arg(0)), nd);
             // with no step given it is one, of the number's own sign
-            let s = to_num(&scalar(e, &or(1, if matches!(x, V::Num(x) if x < 0.0) { -1.0 } else { 1.0 })));
+            let s = to_num_on(&scalar(e, &or(1, if matches!(x, V::Num(x) if x < 0.0) { -1.0 } else { 1.0 })), nd);
             match (x, s) {
                 (V::Num(x), V::Num(s)) if x == 0.0 || s == 0.0 => V::Num(0.0),
                 // a number and a step of unlike signs: Calc's error for an argument it cannot take
@@ -807,27 +866,55 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
         }
         "MROUND" => num2!(arg(1), |x, s| V::Num(if s == 0.0 { 0.0 } else { round(x / s, 0.0, b'r') * s })),
         "GCD" => stat(e, a, |ns| {
-            n(ns.iter().map(|x| x.abs().floor()).fold(0.0, |mut x, mut y| {
-                while y != 0.0 {
-                    (x, y) = (y, x % y);
+            let mut acc = 0.0f64;
+            for x in ns {
+                if !x.is_finite() {
+                    return err("#NUM!");
                 }
-                x
-            }))
+                let mut y = x.abs().floor();
+                let mut a = acc;
+                while y != 0.0 {
+                    let r = a % y;
+                    if !r.is_finite() {
+                        return err("#NUM!");
+                    }
+                    (a, y) = (y, r);
+                }
+                acc = a;
+            }
+            fin(acc)
         })?,
         "LCM" => stat(e, a, |ns| {
-            n(ns.iter().map(|x| x.abs().floor()).fold(1.0, |x, y| {
-                if x == 0.0 || y == 0.0 {
-                    return 0.0;
+            let mut acc = 1.0f64;
+            for x in ns {
+                if !x.is_finite() {
+                    return err("#NUM!");
                 }
-                let (mut g, mut h) = (x, y);
+                let y = x.abs().floor();
+                if acc == 0.0 || y == 0.0 {
+                    acc = 0.0;
+                    continue;
+                }
+                let (mut g, mut h) = (acc, y);
                 while h != 0.0 {
-                    (g, h) = (h, g % h);
+                    let r = g % h;
+                    if !r.is_finite() {
+                        return err("#NUM!");
+                    }
+                    (g, h) = (h, r);
                 }
-                x / g * y
-            }))
+                acc = acc / g * y;
+                if !acc.is_finite() {
+                    return err("#NUM!");
+                }
+            }
+            fin(acc)
         })?,
         "RAND" => n(random()),
-        "RANDBETWEEN" => num2!(arg(1), |lo, hi| V::Num((lo + random() * (hi - lo + 1.0)).floor())),
+        "RANDBETWEEN" => num2!(arg(1), |lo, hi| {
+            let (lo, hi) = (lo.ceil(), hi.floor());
+            if lo > hi { err(ILLEGAL) } else { fin((lo + random() * (hi - lo + 1.0)).floor().min(hi)) }
+        }),
 
         // logic
         "TRUE" => V::Bool(true),
@@ -893,7 +980,7 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
         },
         "LEFT" | "RIGHT" => {
             let s = scalar(e, &arg(0));
-            let k = if a.get(1).is_none_or(|x| *x == V::Missing) { V::Num(1.0) } else { to_num(&scalar(e, &arg(1))) };
+            let k = if a.get(1).is_none_or(|x| *x == V::Missing) { V::Num(1.0) } else { to_num_on(&scalar(e, &arg(1)), e.null_date()) };
             match (first_err(&[&s, &k]), k) {
                 (Some(bad), _) => bad,
                 (None, V::Num(k)) if k < 0.0 => err(ARG),
@@ -906,7 +993,8 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
             }
         }
         "MID" => {
-            let (s, st, k) = (scalar(e, &arg(0)), to_num(&scalar(e, &arg(1))), to_num(&scalar(e, &arg(2))));
+            let nd = e.null_date();
+            let (s, st, k) = (scalar(e, &arg(0)), to_num_on(&scalar(e, &arg(1)), nd), to_num_on(&scalar(e, &arg(2)), nd));
             match (first_err(&[&s, &st, &k]), st, k) {
                 (Some(bad), ..) => bad,
                 (None, V::Num(st), V::Num(k)) if st < 1.0 || k < 0.0 => err(ARG),
@@ -949,7 +1037,7 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
             parts.iter().find(|v| is_err(v)).cloned().unwrap_or_else(|| V::Str(parts.iter().map(to_str).filter(|s| !skip || !s.is_empty()).collect::<Vec<_>>().join(&to_str(&d))))
         }
         "REPT" => {
-            let (s, k) = (scalar(e, &arg(0)), to_num(&scalar(e, &arg(1))));
+            let (s, k) = (scalar(e, &arg(0)), to_num_on(&scalar(e, &arg(1)), e.null_date()));
             match (first_err(&[&s, &k]), k) {
                 (Some(bad), _) => bad,
                 (None, V::Num(k)) => {
@@ -965,7 +1053,7 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
         }
         "FIND" | "SEARCH" => {
             let (needle, hay) = (scalar(e, &arg(0)), scalar(e, &arg(1)));
-            let st = if a.get(2).is_none_or(|x| *x == V::Missing) { V::Num(1.0) } else { to_num(&scalar(e, &arg(2))) };
+            let st = if a.get(2).is_none_or(|x| *x == V::Missing) { V::Num(1.0) } else { to_num_on(&scalar(e, &arg(2)), e.null_date()) };
             match (first_err(&[&needle, &hay, &st]), st) {
                 (Some(bad), _) => bad,
                 (None, V::Num(st)) if st < 1.0 => err(VALUE),
@@ -1004,7 +1092,7 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
             let k = if a.get(3).is_none_or(|x| *x == V::Missing) {
                 None
             } else {
-                match to_num(&scalar(e, &arg(3))) {
+                match to_num_on(&scalar(e, &arg(3)), e.null_date()) {
                     V::Num(k) if k < 1.0 => return Ok(err(ILLEGAL)),
                     V::Num(k) => Some(k.floor()),
                     bad => return Ok(bad),
@@ -1016,19 +1104,24 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
             // counted as JavaScript counts, in UTF-16 units
             let Some(k) = k else { return Ok(V::Str(s.replace(&f, &t))) };
             let (su, fu) = (units(&s), units(&f));
-            let mut at: f64 = -1.0;
+            let mut from_idx = 0usize;
+            let mut at = 0usize;
             let mut i = 0.0;
             while i < k {
-                match index_of(&su, &fu, (at + 1.0) as usize) {
-                    Some(hit) => at = hit as f64,
+                match index_of(&su, &fu, from_idx) {
+                    Some(hit) => {
+                        at = hit;
+                        from_idx = hit + fu.len();
+                    }
                     None => return Ok(V::Str(s)),
                 }
                 i += 1.0;
             }
-            V::Str(text_of(&slice(&su, 0.0, at)) + &t + &text_of(&slice(&su, at + fu.len() as f64, f64::INFINITY)))
+            V::Str(text_of(&su[..at]) + &t + &text_of(&su[at + fu.len()..]))
         }
         "REPLACE" => {
-            let (s, st, k, w) = (scalar(e, &arg(0)), to_num(&scalar(e, &arg(1))), to_num(&scalar(e, &arg(2))), scalar(e, &arg(3)));
+            let nd = e.null_date();
+            let (s, st, k, w) = (scalar(e, &arg(0)), to_num_on(&scalar(e, &arg(1)), nd), to_num_on(&scalar(e, &arg(2)), nd), scalar(e, &arg(3)));
             match (first_err(&[&s, &st, &k, &w]), st, k) {
                 (Some(bad), ..) => bad,
                 // the first character is 1, and a count is not below nought
@@ -1042,6 +1135,7 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
             }
         }
         "VALUE" => {
+            let nd = e.null_date();
             let v = scalar(e, &arg(0));
             let got = match &v {
                 // a comma groups the figures before the point in threes, the first group of any length: 1234,567
@@ -1052,9 +1146,9 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
                     let whole = &body[..body.find(['.', 'e', 'E']).unwrap_or(body.len())];
                     let mut groups = whole.split(',');
                     let grouped = groups.next().is_some_and(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit())) && groups.all(|g| g.len() == 3);
-                    if (whole.contains(',') && !grouped) || body[whole.len()..].contains(',') { err(VALUE) } else { to_num(&V::Str(s.replace(',', ""))) }
+                    if (whole.contains(',') && !grouped) || body[whole.len()..].contains(',') { err(VALUE) } else { to_num_on(&V::Str(s.replace(',', "")), nd) }
                 }
-                other => to_num(other),
+                other => to_num_on(other, nd),
             };
             // text that is no number is Calc's own error for it
             if got == err(VALUE) { err(ILLEGAL) } else { got }
@@ -1067,12 +1161,14 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
             if !g.single_sheet() {
                 return Err(Unsupported);
             }
+            let nd = e.null_date();
             let down = name == "VLOOKUP";
-            let V::Num(at) = to_num(&scalar(e, &arg(2))) else { return Ok(to_num(&scalar(e, &arg(2)))) };
+            let at_v = to_num_on(&scalar(e, &arg(2)), nd);
+            let V::Num(at) = at_v else { return Ok(at_v) };
             if at < 1.0 || at > if down { g.cols() } else { g.rows() } as f64 {
                 return Ok(err(ILLEGAL));
             }
-            let exact = a.get(3).is_some_and(|x| *x != V::Missing) && to_num(&scalar(e, &arg(3))) == V::Num(0.0);
+            let exact = a.get(3).is_some_and(|x| *x != V::Missing) && to_num_on(&scalar(e, &arg(3)), nd) == V::Num(0.0);
             let vec = line(e, g, down);
             match lookup(e, &arg(0), &vec, exact) {
                 Err(bad) => bad,
@@ -1082,14 +1178,29 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
         }
         "MATCH" => {
             let Some(V::Range(g)) = a.get(1).copied_range().filter(|g| matches!(g, V::Range(g) if g.rows() == 1 || g.cols() == 1)) else { return Ok(err(NA)) };
-            let how = if a.get(2).is_none_or(|x| *x == V::Missing) { V::Num(1.0) } else { to_num(&scalar(e, &arg(2))) };
+            if !g.single_sheet() {
+                return Err(Unsupported);
+            }
+            let how = if a.get(2).is_none_or(|x| *x == V::Missing) { V::Num(1.0) } else { to_num_on(&scalar(e, &arg(2)), e.null_date()) };
             let V::Num(how) = how else { return Ok(how) };
             let vec = line(e, g, g.cols() == 1);
             if how < 0.0 {
                 // sorted downwards: the last entry not less than what is looked for
                 let needle = scalar(e, &arg(0));
-                let hit = vec.iter().take_while(|v| kind(v) != 0 && kind(v) == kind(&needle) && compare(v, &needle) >= 0).count();
-                return Ok(if hit == 0 { err(NA) } else { n(hit as f64) });
+                if is_err(&needle) {
+                    return Ok(needle);
+                }
+                let mut hit = None;
+                for (i, v) in vec.iter().enumerate() {
+                    if kind(v) == 0 || kind(v) != kind(&needle) {
+                        continue;
+                    }
+                    if compare(v, &needle) >= 0 { hit = Some(i) } else { break }
+                }
+                return Ok(match hit {
+                    Some(i) => n(i as f64 + 1.0),
+                    None => err(NA),
+                });
             }
             match lookup(e, &arg(0), &vec, how == 0.0) {
                 Ok(i) => n(i as f64 + 1.0),
@@ -1101,9 +1212,10 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
             if !g.single_sheet() {
                 return Err(Unsupported);
             }
+            let nd = e.null_date();
             let given = |i: usize| a.get(i).is_some_and(|x| *x != V::Missing);
-            let r = if given(1) { to_num(&scalar(e, &arg(1))) } else { V::Num(0.0) };
-            let c = if given(2) { to_num(&scalar(e, &arg(2))) } else { V::Num(0.0) };
+            let r = if given(1) { to_num_on(&scalar(e, &arg(1)), nd) } else { V::Num(0.0) };
+            let c = if given(2) { to_num_on(&scalar(e, &arg(2)), nd) } else { V::Num(0.0) };
             let (V::Num(mut r), V::Num(mut c)) = (r.clone(), c.clone()) else { return Ok(if is_err(&r) { r } else { c }) };
             // one number into a single row is a column of it
             if g.rows() == 1 && !given(2) && r > 0.0 {
@@ -1127,7 +1239,7 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
             }
             e.value((g.s, g.r1 + r.floor() as usize - 1, g.c1 + c.floor() as usize - 1))
         }
-        "CHOOSE" => match to_num(&scalar(e, &arg(0))) {
+        "CHOOSE" => match to_num_on(&scalar(e, &arg(0)), e.null_date()) {
             V::Num(k) if k < 1.0 || k >= a.len() as f64 => err(ILLEGAL),
             // a range chosen is handed on whole, for a function round this one to take
             V::Num(k) => match arg(k.floor() as usize) {
@@ -1148,9 +1260,13 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
 
         // dates and times
         // with one of the three left off the end there is no date to make, as on the web
-        "DATE" | "TIME" if a.len() < 3 => a.iter().map(|x| to_num(&scalar(e, x))).find(is_err).unwrap_or_else(|| err("#NUM!")),
+        "DATE" | "TIME" if a.len() < 3 => {
+            let nd = e.null_date();
+            a.iter().map(|x| to_num_on(&scalar(e, x), nd)).find(is_err).unwrap_or_else(|| err("#NUM!"))
+        }
         "DATE" | "TIME" => {
-            let v: Vec<V> = (0..3).map(|i| to_num(&scalar(e, &arg(i)))).collect();
+            let nd = e.null_date();
+            let v: Vec<V> = (0..3).map(|i| to_num_on(&scalar(e, &arg(i)), nd)).collect();
             match (&v[0], &v[1], &v[2]) {
                 (V::Num(x), V::Num(y), V::Num(z)) if name == "DATE" => {
                     // a year, a month or a day past any calendar makes no date
@@ -1164,7 +1280,7 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
                 _ => v.into_iter().find(is_err).unwrap_or_else(|| err(VALUE)),
             }
         }
-        "YEAR" | "MONTH" | "DAY" => match to_num(&scalar(e, &arg(0))) {
+        "YEAR" | "MONTH" | "DAY" => match to_num_on(&scalar(e, &arg(0)), e.null_date()) {
             V::Num(x) if !is_day(e, x) => err("#NUM!"),
             V::Num(x) => {
                 let (y, m, d) = date_of(e, x);
@@ -1180,29 +1296,40 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
         "MINUTE" => num1!(|x| V::Num(clock(x).1)),
         "SECOND" => num1!(|x| V::Num(clock(x).2)),
         "WEEKDAY" => {
-            let (x, how) = (to_num(&scalar(e, &arg(0))), if a.get(1).is_none_or(|v| *v == V::Missing) { V::Num(1.0) } else { to_num(&scalar(e, &arg(1))) });
+            let nd = e.null_date();
+            let (x, how) = (
+                to_num_on(&scalar(e, &arg(0)), nd),
+                if a.get(1).is_none_or(|v| *v == V::Missing) { V::Num(1.0) } else { to_num_on(&scalar(e, &arg(1)), nd) },
+            );
             match (x, how) {
                 (V::Num(x), V::Num(how)) => {
+                    if !is_day(e, x) {
+                        return Ok(err("#NUM!"));
+                    }
+                    let mode = how.trunc();
                     // 0 is Sunday. The first day of 1970 was a Thursday
                     let d = (((x + 1e-9).floor() + e.null_date()) + 4.0).rem_euclid(7.0);
                     // 11 to 17 count from 1 on a Monday, a Tuesday and so on to a Sunday
-                    let from = how.trunc() - 11.0;
-                    n(if how == 2.0 {
-                        (d + 6.0) % 7.0 + 1.0
-                    } else if how == 3.0 {
-                        (d + 6.0) % 7.0
-                    } else if (0.0..=6.0).contains(&from) {
-                        (d - 1.0 - from).rem_euclid(7.0) + 1.0
+                    if mode == 1.0 {
+                        n(d + 1.0)
+                    } else if mode == 2.0 {
+                        n((d + 6.0) % 7.0 + 1.0)
+                    } else if mode == 3.0 {
+                        n((d + 6.0) % 7.0)
+                    } else if (11.0..=17.0).contains(&mode) {
+                        let from = mode - 11.0;
+                        n((d - 1.0 - from).rem_euclid(7.0) + 1.0)
                     } else {
-                        d + 1.0
-                    })
+                        err(ILLEGAL)
+                    }
                 }
                 (V::Num(_), bad) | (bad, _) => bad,
             }
         }
         "DAYS" => num2!(arg(1), |end, start| V::Num(end - start)),
         "EDATE" | "EOMONTH" => {
-            let (x, m) = (to_num(&scalar(e, &arg(0))), to_num(&scalar(e, &arg(1))));
+            let nd = e.null_date();
+            let (x, m) = (to_num_on(&scalar(e, &arg(0)), nd), to_num_on(&scalar(e, &arg(1)), nd));
             match (x, m) {
                 (V::Num(x), V::Num(m)) if !is_day(e, x) || m.abs() > 1e9 => err("#NUM!"),
                 (V::Num(x), V::Num(m)) => {

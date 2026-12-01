@@ -121,9 +121,9 @@ pub fn new_skill_template(name: &str) -> String {
 
 /// Starter body for a newly created auxiliary file inside a skill.
 pub fn new_file_template(path: &str) -> String {
-    if path.to_ascii_lowercase().ends_with(".md") {
-        let leaf = path.rsplit('/').next().unwrap_or(path);
-        let stem = leaf.strip_suffix(".md").or_else(|| leaf.strip_suffix(".MD")).unwrap_or(leaf);
+    let leaf = path.rsplit('/').next().unwrap_or(path);
+    if leaf.len() >= 3 && leaf.as_bytes()[leaf.len() - 3..].eq_ignore_ascii_case(b".md") {
+        let stem = &leaf[..leaf.len() - 3];
         format!("# {stem}\n")
     } else {
         "\n".to_owned()
@@ -235,5 +235,14 @@ mod tests {
         assert_eq!(grub_kind("/js", "/apps/x/foo"), "js");
         assert_eq!(grub_kind("/mime", "/apps/x/style.css"), "css");
         assert_eq!(grub_kind("/unknown", "/apps/x/thing"), "hoon");
+    }
+
+    #[test]
+    fn new_file_template_strips_md_case_insensitively() {
+        assert_eq!(new_file_template("reference/notes.md"), "# notes\n");
+        assert_eq!(new_file_template("reference/Guide.MD"), "# Guide\n");
+        assert_eq!(new_file_template("reference/Draft.Md"), "# Draft\n");
+        assert_eq!(new_file_template("reference/Mix.mD"), "# Mix\n");
+        assert_eq!(new_file_template("config.yaml"), "\n");
     }
 }

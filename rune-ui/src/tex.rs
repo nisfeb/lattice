@@ -9,21 +9,26 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::odf::{attrs, tag_end};
+use crate::odf::tag_end;
 
 /// The name of the page a conversion writes: beside its source.
 pub fn out_name(name: &str) -> String {
     format!("{name}-web")
 }
 
-/// A pandoc that runs: on the path, then where installs put it.
+/// A pandoc that runs: on the path, then where installs put it. Cached for the process lifetime.
 pub fn locate() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let fixed: &[&str] = if cfg!(target_os = "macos") { &["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin"] } else { &["/usr/local/bin", "/usr/bin", "/bin", "/snap/bin"] };
-    std::iter::once(PathBuf::from("pandoc"))
-        .chain(fixed.iter().map(|d| PathBuf::from(d).join("pandoc")))
-        .chain(home.iter().flat_map(|h| [h.join(".local/bin/pandoc"), h.join("bin/pandoc")]))
-        .find(|p| Command::new(p).arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()))
+    static FOUND: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let fixed: &[&str] = if cfg!(target_os = "macos") { &["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin"] } else { &["/usr/local/bin", "/usr/bin", "/bin", "/snap/bin"] };
+            std::iter::once(PathBuf::from("pandoc"))
+                .chain(fixed.iter().map(|d| PathBuf::from(d).join("pandoc")))
+                .chain(home.iter().flat_map(|h| [h.join(".local/bin/pandoc"), h.join("bin/pandoc")]))
+                .find(|p| Command::new(p).arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()))
+        })
+        .clone()
 }
 
 /// The most pandoc may write of a document, and of what it says went
@@ -60,14 +65,19 @@ pub fn convert(exe: &std::path::Path, src: &str) -> Result<String, String> {
     let err = std::thread::spawn(move || read_most(cerr, MOST_ERR));
     let until = Instant::now() + Duration::from_secs(10);
     let status = loop {
-        match child.try_wait().map_err(|e| format!("pandoc failed: {e}"))? {
-            Some(s) => break s,
-            None if Instant::now() >= until => {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() >= until => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err("pandoc took more than ten seconds".into());
             }
-            None => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("pandoc failed: {e}"));
+            }
         }
     };
     let _ = feed.join();
@@ -167,6 +177,50 @@ fn leads_off(raw: &str) -> (bool, Option<String>) {
     (scheme.is_some() || v.starts_with("//"), scheme)
 }
 
+/// Parses attributes of an opening HTML tag: quoted `name="val"` / `name='val'` pairs and
+/// valueless HTML5 boolean attributes (`open`, `download`, `reversed`). Stops at unquoted
+/// `name=value` attributes or malformed quotes so ambiguous markup does not pass.
+fn html_attrs(tag: &str) -> Vec<(&str, Option<std::ops::Range<usize>>)> {
+    let b = tag.as_bytes();
+    let mut out = Vec::new();
+    let mut i = tag.find(|c: char| c.is_whitespace()).unwrap_or(tag.len());
+    while i < b.len() {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/' || b[i] == b'>') {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let start = i;
+        while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'=' | b'/' | b'>') {
+            i += 1;
+        }
+        let name = &tag[start..i];
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if b.get(i) == Some(&b'=') {
+            i += 1;
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let Some(&q) = b.get(i).filter(|q| **q == b'"' || **q == b'\'') else {
+                // An unquoted attribute value ends what is read of the tag.
+                break;
+            };
+            let from = i + 1;
+            let Some(len) = tag[from..].find(q as char) else {
+                break;
+            };
+            i = from + len + 1;
+            out.push((name, Some(from..from + len)));
+        } else {
+            out.push((name, None));
+        }
+    }
+    out
+}
+
 /// pandoc's output made safe to keep as an html page of the owner's own,
 /// which runs as the owner. The source may be a peer's, and pandoc copies
 /// `\href` and `\includegraphics` targets through as written. Links keep
@@ -237,20 +291,31 @@ pub fn clean(html: &str) -> String {
         }
         out.push('<');
         out.push_str(&name);
-        for (a, range) in attrs(tag) {
+        for (a, range) in html_attrs(tag) {
             let n = a.to_ascii_lowercase();
+            let valid_name = !n.is_empty()
+                && !n.starts_with("on")
+                && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-');
+            if !valid_name {
+                continue;
+            }
+            let link = n == "href" || n == "xlink:href";
+            let loads = LOADS.contains(&n.as_str());
+            let Some(range) = range else {
+                if n != "style" && !link && !loads && !n.ends_with("srcset") {
+                    out.push(' ');
+                    out.push_str(&n);
+                }
+                continue;
+            };
             let raw = &tag[range];
             let read = read_refs(raw);
             let ways = guesses(&read);
-            let link = n == "href" || n == "xlink:href";
-            let loads = LOADS.contains(&n.as_str());
             let off = |v: &str| {
                 let (absolute, scheme) = leads_off(v);
                 absolute && !(link && matches!(scheme.as_deref(), Some("http" | "https" | "mailto")))
             };
-            let bad = n.starts_with("on")
-                || !n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-')
-                || (link || loads) && ways.iter().any(|v| off(v))
+            let bad = (link || loads) && ways.iter().any(|v| off(v))
                 // each picture of a set is an address of its own
                 || n.ends_with("srcset") && ways.iter().any(|v| v.split(',').any(|one| leads_off(one.trim_start().split(char::is_whitespace).next().unwrap_or("")).0))
                 || n == "style" && read.contains(['(', '\\', '@', UNKNOWN]);
@@ -454,5 +519,14 @@ mod tests {
         for tag in ["textarea", "title", "noscript", "xmp", "noembed", "noframes", "plaintext", "template"] {
             assert_eq!(clean(&format!("a<{tag}><script>1</script></{tag}>b")), "ab", "{tag}");
         }
+    }
+
+    #[test]
+    fn clean_rejects_empty_attr_names_and_keeps_safe_boolean_attrs() {
+        assert_eq!(clean("<p =\"bad\" class=\"k\">x</p>"), "<p class=\"k\">x</p>");
+        assert_eq!(clean("<details open class=\"d\"><summary>S</summary></details>"), "<details open class=\"d\"><summary>S</summary></details>");
+        assert_eq!(clean("<ol reversed start=\"3\"><li>a</li></ol>"), "<ol reversed start=\"3\"><li>a</li></ol>");
+        assert_eq!(clean("<a download href=\"https://x.org/f\">f</a>"), "<a download href=\"https://x.org/f\">f</a>");
+        assert_eq!(clean("<p onclick open class=\"k\">x</p>"), "<p open class=\"k\">x</p>");
     }
 }

@@ -265,17 +265,35 @@ struct Comment {
     body: String,
 }
 
+/// Fallback lifetime cap for pending host requests in case a caller hangs indefinitely.
+const MAX_PENDING: Duration = Duration::from_secs(300);
+
+/// Tracks whether the waiting caller is still alive (has not timed out or dropped its receiver).
+struct Live(Arc<()>);
+
+impl Live {
+    fn is_gone(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
+    }
+}
+
+fn live_pair() -> (Arc<()>, Live) {
+    let hold = Arc::new(());
+    let live = Live(Arc::clone(&hold));
+    (hold, live)
+}
+
 /// what callers hand the host's thread
 enum Job {
-    Read(String, Answer),
+    Read(String, Answer, Live),
     Expire(String),
     Pages(String, Sender<Option<Vec<String>>>),
-    Comment(Comment, Said),
-    OpenList(String, &'static str, List, Cord),
-    Thread(String, &'static str, String, Cord),
-    DirIndex(String, &'static str, String, Cord),
-    ForumWrite(String, ForumWrite, Said),
-    Board(BoardAsk, Told),
+    Comment(Comment, Said, Live),
+    OpenList(String, &'static str, List, Cord, Live),
+    Thread(String, &'static str, String, Cord, Live),
+    DirIndex(String, &'static str, String, Cord, Live),
+    ForumWrite(String, ForumWrite, Said, Live),
+    Board(BoardAsk, Told, Live),
     Close,
 }
 
@@ -300,6 +318,18 @@ struct Inner {
     run: Option<Running>,
     /// Waiters notified once the host thread has exited and closed its store.
     close_waiters: Vec<Sender<()>>,
+    /// True while an identity export or import holds the store closed.
+    moving: bool,
+}
+
+struct MoveGuard {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl Drop for MoveGuard {
+    fn drop(&mut self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).moving = false;
+    }
 }
 
 /// Ensures `Inner` leaves `Closing`/`Booting`/`Ready` for `Off` and notifies any
@@ -340,7 +370,7 @@ impl Engine {
     /// own), so a check can read a fake ship. A release build does not read it.
     pub fn new(dir: PathBuf) -> Engine {
         let fake = cfg!(debug_assertions).then(|| std::env::var("LATTICE_ENGINE_FAKE").ok()).flatten().filter(|f| !f.is_empty());
-        Engine { dir, fake, inner: Arc::new(Mutex::new(Inner { status: Status::Off, failed_at: None, step: "", run: None, close_waiters: Vec::new() })) }
+        Engine { dir, fake, inner: Arc::new(Mutex::new(Inner { status: Status::Off, failed_at: None, step: "", run: None, close_waiters: Vec::new(), moving: false })) }
     }
 
     pub fn status(&self) -> Status {
@@ -361,10 +391,10 @@ impl Engine {
         }
     }
 
-    /// Starts the host's thread unless it runs, is starting, or is still closing.
+    /// Starts the host's thread unless it runs, is starting, is closing, or an identity move is in progress.
     pub fn start(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(g.status, Status::Booting | Status::Ready { .. } | Status::Closing) {
+        if g.moving || matches!(g.status, Status::Booting | Status::Ready { .. } | Status::Closing) {
             return;
         }
         if matches!(g.status, Status::Failed(_)) && g.failed_at.is_some_and(|t| t.elapsed() < RETRY_AFTER) {
@@ -405,16 +435,20 @@ impl Engine {
     pub fn read(&self, url: &str, budget: Duration) -> Result<NativePage, ReadError> {
         self.start();
         let (tx, rx) = channel();
+        let (_hold, live) = live_pair();
         {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Status::Failed(m) = &g.status {
                 return Err(boot_error(m));
             }
+            if g.moving {
+                return Err(ReadError::Failed("the anonymous identity is being moved".into()));
+            }
             if g.status == Status::Closing {
                 return Err(ReadError::Failed("the reader is closing".into()));
             }
             let Some(run) = &g.run else { return Err(ReadError::Failed("the reader stopped".into())) };
-            if run.jobs.send(Job::Read(url.to_string(), tx)).is_err() {
+            if run.jobs.send(Job::Read(url.to_string(), tx, live)).is_err() {
                 return Err(ReadError::Failed("the reader stopped".into()));
             }
             if let Some(w) = &run.waker {
@@ -436,6 +470,9 @@ impl Engine {
                 let e = boot_error(m);
                 return asks.iter().map(|_| Err(e.clone())).collect();
             }
+            if g.moving {
+                return asks.iter().map(|_| Err(ReadError::Failed("the anonymous identity is being moved".into()))).collect();
+            }
             if g.status == Status::Closing {
                 return asks.iter().map(|_| Err(ReadError::Failed("the reader is closing".into()))).collect();
             }
@@ -444,8 +481,9 @@ impl Engine {
             };
             for a in asks {
                 let (tx, rx) = channel();
-                let _ = run.jobs.send(Job::Board(a, tx));
-                rxs.push(rx);
+                let (hold, live) = live_pair();
+                let _ = run.jobs.send(Job::Board(a, tx, live));
+                rxs.push((rx, hold));
             }
             if let Some(w) = &run.waker {
                 let _ = w.send(Event::Wake);
@@ -453,7 +491,7 @@ impl Engine {
         }
         let began = Instant::now();
         let mut ready_at: Option<Instant> = None;
-        rxs.into_iter().map(|rx| self.wait_read_from(rx, budget, began, &mut ready_at)).collect()
+        rxs.into_iter().map(|(rx, _hold)| self.wait_read_from(rx, budget, began, &mut ready_at)).collect()
     }
 
     fn wait_read<T>(&self, rx: Receiver<Result<T, ReadError>>, budget: Duration) -> Result<T, ReadError> {
@@ -516,7 +554,7 @@ impl Engine {
 
     /// Published pages of `ship` with their times and titles (`/pub/titles`).
     pub fn titles(&self, ship: &str, budget: Duration) -> Option<Vec<PageTitle>> {
-        self.peek_bases(budget, |base, tx| Job::OpenList(ship.into(), base, List::Titles, tx)).map(|c| page_titles(&c))
+        self.peek_bases(budget, |base, tx, live| Job::OpenList(ship.into(), base, List::Titles, tx, live)).map(|c| page_titles(&c))
     }
 
     /// Granted folder's `dir-index` under `/page/<folder>`.
@@ -529,13 +567,14 @@ impl Engine {
                 return DirIndex::Silent;
             }
             let (tx, rx) = channel();
+            let (_hold, live) = live_pair();
             {
                 let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if !matches!(g.status, Status::Ready { .. }) {
                     return DirIndex::Silent;
                 }
                 let Some(run) = g.run.as_ref() else { return DirIndex::Silent };
-                if run.jobs.send(Job::DirIndex(ship.into(), base, folder.clone(), tx)).is_err() {
+                if run.jobs.send(Job::DirIndex(ship.into(), base, folder.clone(), tx, live)).is_err() {
                     return DirIndex::Silent;
                 }
                 if let Some(w) = &run.waker {
@@ -561,14 +600,16 @@ impl Engine {
             }
             let (tx, rx) = channel();
             let (ctx, crx) = channel();
+            let (_hold, live) = live_pair();
+            let (_chold, clive) = live_pair();
             {
                 let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if !matches!(g.status, Status::Ready { .. }) {
                     return None;
                 }
                 let run = g.run.as_ref()?;
-                run.jobs.send(Job::OpenList(ship.into(), base, List::Comments, tx)).ok()?;
-                run.jobs.send(Job::OpenList(ship.into(), base, List::Comets, ctx)).ok()?;
+                run.jobs.send(Job::OpenList(ship.into(), base, List::Comments, tx, live)).ok()?;
+                run.jobs.send(Job::OpenList(ship.into(), base, List::Comets, ctx, clive)).ok()?;
                 if let Some(w) = &run.waker {
                     let _ = w.send(Event::Wake);
                 }
@@ -592,18 +633,18 @@ impl Engine {
 
     /// Pages of `ship` with a public comment list (`/pub/threads`).
     pub fn threads(&self, ship: &str, budget: Duration) -> Option<Vec<String>> {
-        self.peek_bases(budget, |base, tx| Job::OpenList(ship.into(), base, List::Threads, tx)).map(|c| open_names(&c))
+        self.peek_bases(budget, |base, tx, live| Job::OpenList(ship.into(), base, List::Threads, tx, live)).map(|c| open_names(&c))
     }
 
     /// Public comment list for `page` of `ship` (`/pub/thread/<page>/list`).
     pub fn thread(&self, ship: &str, page: &str, budget: Duration) -> Option<Vec<PubComment>> {
         let page = thread_page(page)?;
-        self.peek_bases(budget, |base, tx| Job::Thread(ship.into(), base, page.clone(), tx)).map(|c| thread_list(&c))
+        self.peek_bases(budget, |base, tx, live| Job::Thread(ship.into(), base, page.clone(), tx, live)).map(|c| thread_list(&c))
     }
 
     /// Forum boards on `host` that accept comet posts (`/pub/forum-comets`).
     pub fn forum_open(&self, host: &str, budget: Duration) -> Option<Vec<String>> {
-        self.peek_bases(budget, |base, tx| Job::OpenList(host.into(), base, List::ForumComets, tx)).map(|c| open_names(&c))
+        self.peek_bases(budget, |base, tx, live| Job::OpenList(host.into(), base, List::ForumComets, tx, live)).map(|c| open_names(&c))
     }
 
     /// Comment on a published page as the reader identity (`%comment-action` poked to `comments.sig`).
@@ -626,13 +667,14 @@ impl Engine {
 
     fn comment_at(&self, c: Comment, budget: Duration) -> Result<(), CommentError> {
         let (tx, rx) = channel();
+        let (_hold, live) = live_pair();
         {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(g.status, Status::Ready { .. }) {
                 return Err(CommentError::Failed("the reader isn't ready yet".into()));
             }
             let Some(run) = &g.run else { return Err(CommentError::Failed("the reader stopped".into())) };
-            if run.jobs.send(Job::Comment(c, tx)).is_err() {
+            if run.jobs.send(Job::Comment(c, tx, live)).is_err() {
                 return Err(CommentError::Failed("the reader stopped".into()));
             }
             if let Some(w) = &run.waker {
@@ -649,13 +691,14 @@ impl Engine {
     /// Post or reply on a lattice forum board as the reader identity.
     pub fn forum_write(&self, host: &str, w: ForumWrite, budget: Duration) -> Result<(), CommentError> {
         let (tx, rx) = channel();
+        let (_hold, live) = live_pair();
         {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(g.status, Status::Ready { .. }) {
                 return Err(CommentError::Failed("the reader isn't ready yet".into()));
             }
             let Some(run) = &g.run else { return Err(CommentError::Failed("the reader stopped".into())) };
-            if run.jobs.send(Job::ForumWrite(host.into(), w, tx)).is_err() {
+            if run.jobs.send(Job::ForumWrite(host.into(), w, tx, live)).is_err() {
                 return Err(CommentError::Failed("the reader stopped".into()));
             }
             if let Some(w) = &run.waker {
@@ -669,7 +712,7 @@ impl Engine {
         }
     }
 
-    fn peek_bases(&self, budget: Duration, job: impl Fn(&'static str, Cord) -> Job) -> Option<String> {
+    fn peek_bases(&self, budget: Duration, job: impl Fn(&'static str, Cord, Live) -> Job) -> Option<String> {
         let start = Instant::now();
         for base in PEER_BASES {
             let left = budget.saturating_sub(start.elapsed());
@@ -677,13 +720,14 @@ impl Engine {
                 return None;
             }
             let (tx, rx) = channel();
+            let (_hold, live) = live_pair();
             {
                 let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if !matches!(g.status, Status::Ready { .. }) {
                     return None;
                 }
                 let run = g.run.as_ref()?;
-                run.jobs.send(job(base, tx)).ok()?;
+                run.jobs.send(job(base, tx, live)).ok()?;
                 if let Some(w) = &run.waker {
                     let _ = w.send(Event::Wake);
                 }
@@ -771,27 +815,36 @@ impl Engine {
 
     /// Closed for a move of the identity: refused while a start is in progress (it may be mining
     /// or opening the store) and for a fake ship. True when it was running, to start it again after.
-    fn close_for_move(&self) -> Result<bool, String> {
+    fn close_for_move(&self) -> Result<(bool, MoveGuard), String> {
         if self.fake.is_some() {
             return Err("a fake test identity cannot be moved".into());
         }
-        let was = match self.status() {
-            Status::Booting => return Err("The anonymous identity is still starting. Try again in a moment.".into()),
-            Status::Closing => return Err("The anonymous identity is still closing. Try again in a moment.".into()),
-            Status::Ready { .. } => true,
-            _ => false,
+        let (was, guard) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.moving {
+                return Err("The anonymous identity is already being moved. Try again in a moment.".into());
+            }
+            let was = match g.status {
+                Status::Booting => return Err("The anonymous identity is still starting. Try again in a moment.".into()),
+                Status::Closing => return Err("The anonymous identity is still closing. Try again in a moment.".into()),
+                Status::Ready { .. } => true,
+                _ => false,
+            };
+            g.moving = true;
+            (was, MoveGuard { inner: self.inner.clone() })
         };
         if !self.close_wait(Duration::from_secs(5)) {
             return Err("The anonymous identity did not stop in time. Try again in a moment.".into());
         }
-        Ok(was)
+        Ok((was, guard))
     }
 
     /// The identity, for an export file: the engine closed first, so the store is copied whole,
     /// and started again after if it ran.
     pub fn export_identity(&self) -> Result<crate::cometid::Identity, String> {
-        let was = self.close_for_move()?;
+        let (was, guard) = self.close_for_move()?;
         let got = crate::cometid::read_dir(&self.dir, comet_of_keyfile);
+        drop(guard);
         if was {
             self.start();
         }
@@ -806,22 +859,25 @@ impl Engine {
         if comet_of_keyfile(&id.keyfile).as_deref() != Some(id.ship.as_str()) {
             return Err("That identity file does not hold an anonymous identity.".into());
         }
-        let was = self.close_for_move()?;
-        let aside = crate::cometid::install(&self.dir, id)?;
-        {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.failed_at = None;
-            if matches!(g.status, Status::Failed(_)) {
-                g.status = Status::Off;
+        let (was, guard) = self.close_for_move()?;
+        let res = crate::cometid::install(&self.dir, id);
+        if let Ok(aside) = &res {
+            {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.failed_at = None;
+                if matches!(g.status, Status::Failed(_)) {
+                    g.status = Status::Off;
+                }
+            }
+            if let Some(a) = aside {
+                log_line(&format!("identity replaced by {}, the old one kept in {}", id.ship, a.display()));
             }
         }
-        if let Some(a) = &aside {
-            log_line(&format!("identity replaced by {}, the old one kept in {}", id.ship, a.display()));
-        }
+        drop(guard);
         if was {
             self.start();
         }
-        Ok(aside)
+        res
     }
 }
 
@@ -833,10 +889,21 @@ pub fn comet_of_keyfile(text: &str) -> Option<String> {
 }
 
 fn make_dir(dir: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     // an existing folder made looser by hand is tightened again
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("{}: {e}", dir.display()))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    Ok(())
 }
 
 /// The engine's own words go to stderr when `LATTICE_LOG` is set, as the desktop app's do.
@@ -934,11 +1001,15 @@ fn host_thread(dir: &Path, fake: Option<&str>, inner: &Arc<Mutex<Inner>>, jobs: 
         }
         g.status = Status::Ready { our };
     }
-    let mut pending: Vec<(u64, Wait, Instant)> = Vec::new();
+    let mut pending: Vec<(u64, Wait, Instant, Live)> = Vec::new();
     loop {
         loop {
             match jobs.try_recv() {
-                Ok(Job::Read(url, tx)) => pending.push((submit_read(&mut host, url.clone()), Wait::Read(tx, url), Instant::now())),
+                Ok(Job::Read(url, tx, live)) => {
+                    if !live.is_gone() {
+                        pending.push((submit_read(&mut host, url.clone()), Wait::Read(tx, url), Instant::now(), live));
+                    }
+                }
                 Ok(Job::Pages(ship, tx)) => {
                     let _ = tx.send(host.core().cached_revs(&ship).map(|l| l.into_iter().map(|(k, _)| k).collect()));
                 }
@@ -946,26 +1017,38 @@ fn host_thread(dir: &Path, fake: Option<&str>, inner: &Arc<Mutex<Inner>>, jobs: 
                     log_line(&format!("expire the revision list of {ship}"));
                     host.core().expire_revs(&ship);
                 }
-                Ok(Job::Comment(c, tx)) => {
-                    log_line(&format!("comment to {} on {} at {}", c.ship, c.page, c.base));
-                    pending.push((submit_comment(&mut host, c), Wait::Comment(tx, "comment"), Instant::now()));
+                Ok(Job::Comment(c, tx, live)) => {
+                    if !live.is_gone() {
+                        log_line(&format!("comment to {} on {} at {}", c.ship, c.page, c.base));
+                        pending.push((submit_comment(&mut host, c), Wait::Comment(tx, "comment"), Instant::now(), live));
+                    }
                 }
-                Ok(Job::OpenList(ship, base, list, tx)) => {
-                    pending.push((submit_open_list(&mut host, ship, base, list), Wait::OpenList(tx), Instant::now()));
+                Ok(Job::OpenList(ship, base, list, tx, live)) => {
+                    if !live.is_gone() {
+                        pending.push((submit_open_list(&mut host, ship, base, list), Wait::OpenList(tx), Instant::now(), live));
+                    }
                 }
-                Ok(Job::Thread(ship, base, page, tx)) => {
-                    pending.push((submit_thread(&mut host, ship, base, &page), Wait::OpenList(tx), Instant::now()));
+                Ok(Job::Thread(ship, base, page, tx, live)) => {
+                    if !live.is_gone() {
+                        pending.push((submit_thread(&mut host, ship, base, &page), Wait::OpenList(tx), Instant::now(), live));
+                    }
                 }
-                Ok(Job::DirIndex(ship, base, folder, tx)) => {
-                    pending.push((submit_dir_index(&mut host, ship, base, &folder), Wait::OpenList(tx), Instant::now()));
+                Ok(Job::DirIndex(ship, base, folder, tx, live)) => {
+                    if !live.is_gone() {
+                        pending.push((submit_dir_index(&mut host, ship, base, &folder), Wait::OpenList(tx), Instant::now(), live));
+                    }
                 }
-                Ok(Job::ForumWrite(to, w, tx)) => {
-                    log_line(&format!("forum write to {to}"));
-                    pending.push((submit_forum_write(&mut host, to, w), Wait::Comment(tx, "forum write"), Instant::now()));
+                Ok(Job::ForumWrite(to, w, tx, live)) => {
+                    if !live.is_gone() {
+                        log_line(&format!("forum write to {to}"));
+                        pending.push((submit_forum_write(&mut host, to, w), Wait::Comment(tx, "forum write"), Instant::now(), live));
+                    }
                 }
-                Ok(Job::Board(a, tx)) => {
-                    log_line(&format!("board read {a:?}"));
-                    pending.push((submit_board(&mut host, a), Wait::Board(tx), Instant::now()));
+                Ok(Job::Board(a, tx, live)) => {
+                    if !live.is_gone() {
+                        log_line(&format!("board read {a:?}"));
+                        pending.push((submit_board(&mut host, a), Wait::Board(tx), Instant::now(), live));
+                    }
                 }
                 Ok(Job::Close) => {
                     let _ = host.close();
@@ -980,7 +1063,7 @@ fn host_thread(dir: &Path, fake: Option<&str>, inner: &Arc<Mutex<Inner>>, jobs: 
                 }
             }
         }
-        pending.retain(|(id, wait, at)| match host.take(*id) {
+        pending.retain(|(id, wait, at, live)| match host.take(*id) {
             Some(r) => {
                 match wait {
                     Wait::Read(tx, url) => {
@@ -1005,7 +1088,7 @@ fn host_thread(dir: &Path, fake: Option<&str>, inner: &Arc<Mutex<Inner>>, jobs: 
                 }
                 false
             }
-            None => true,
+            None => !live.is_gone() && at.elapsed() < MAX_PENDING,
         });
         host.turn();
     }
@@ -1058,8 +1141,14 @@ fn set_aside(dir: &Path, what: Damage) -> Result<(), String> {
     let names: Vec<String> = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
     let gone = |n: &str| match what {
         Damage::Port => n.ends_with(".db.port"),
-        // with the identity goes what was said of it: that it was exported, and which posts were its own. Left behind, the new one made in its place would be said to have been exported
-        Damage::Identity => n == "comet.key" || n == "exported" || n == "my-posts.json" || [".db", ".db-wal", ".db-shm", ".db.port"].iter().any(|x| n.ends_with(x)),
+        // with the identity goes what was said of it: that it was exported, unclaimed, and which posts were its own. Left behind, the new one made in its place would inherit them
+        Damage::Identity => {
+            n == "comet.key"
+                || n == "unclaimed"
+                || n == "exported"
+                || n == "my-posts.json"
+                || [".db", ".db-wal", ".db-shm", ".db-journal", ".db.lock", ".db.port"].iter().any(|x| n.ends_with(x))
+        }
         Damage::None => false,
     };
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
@@ -1069,7 +1158,7 @@ fn set_aside(dir: &Path, what: Damage) -> Result<(), String> {
         if what == Damage::Port && std::fs::read_to_string(dir.join(n)).is_ok_and(|t| t.trim().parse::<u16>().is_ok()) {
             continue;
         }
-        std::fs::create_dir_all(&aside).map_err(|e| format!("{}: {e}", aside.display()))?;
+        make_dir(&aside)?;
         std::fs::rename(dir.join(n), aside.join(n)).map_err(|e| format!("{n}: {e}"))?;
     }
     Ok(())
@@ -1727,7 +1816,7 @@ mod tests {
     }
 
     fn engine_at(dir: PathBuf, fake: Option<&str>, status: Status) -> Engine {
-        Engine { dir, fake: fake.map(str::to_string), inner: Arc::new(Mutex::new(Inner { status, failed_at: None, step: "", run: None, close_waiters: Vec::new() })) }
+        Engine { dir, fake: fake.map(str::to_string), inner: Arc::new(Mutex::new(Inner { status, failed_at: None, step: "", run: None, close_waiters: Vec::new(), moving: false })) }
     }
 
     #[test]
@@ -1903,7 +1992,7 @@ mod tests {
     #[test]
     fn an_engine_not_asked_makes_nothing() {
         let d = std::env::temp_dir().join(format!("lattice-rune-engine-{}", std::process::id()));
-        let e = Engine { dir: d.clone(), fake: None, inner: Arc::new(Mutex::new(Inner { status: Status::Off, failed_at: None, step: "", run: None, close_waiters: Vec::new() })) };
+        let e = Engine { dir: d.clone(), fake: None, inner: Arc::new(Mutex::new(Inner { status: Status::Off, failed_at: None, step: "", run: None, close_waiters: Vec::new(), moving: false })) };
         assert_eq!((e.status(), e.step(), e.our()), (Status::Off, "", None));
         e.close();
         assert!(!d.exists(), "no folder, no key and no thread until a read");
@@ -1934,6 +2023,7 @@ mod tests {
             step: "Joining",
             run: Some(Running { jobs: jobs_tx, waker: None }),
             close_waiters: Vec::new(),
+            moving: false,
         }));
         let e = Engine { dir: d.clone(), fake: None, inner: inner.clone() };
 
@@ -1965,6 +2055,50 @@ mod tests {
         assert!(waiter.join().unwrap(), "close_wait wakes once old thread exits");
         assert_eq!(e.status(), Status::Off);
         assert!(e.close(), "close on Off returns true immediately");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn moving_flag_blocks_concurrent_start_and_set_aside_includes_extra_sqlite_files() {
+        let d = temp("move-lock");
+        let e = engine_at(d.clone(), None, Status::Off);
+        {
+            e.inner.lock().unwrap().moving = true;
+        }
+        e.start();
+        assert_eq!(e.status(), Status::Off, "start must not launch while moving is true");
+        assert!(e.export_identity().unwrap_err().contains("already being moved"));
+        {
+            e.inner.lock().unwrap().moving = false;
+        }
+
+        // Verify Live sentinel detects dropped caller.
+        let (hold, live) = live_pair();
+        assert!(!live.is_gone());
+        drop(hold);
+        assert!(live.is_gone());
+
+        // Verify set_aside moves .db-journal, .db.lock, and unclaimed into 0700 damaged-*.
+        for n in ["comet.key", "unclaimed", "a.db-journal", "a.db.lock", "keep.txt"] {
+            std::fs::write(d.join(n), "x").unwrap();
+        }
+        set_aside(&d, Damage::Identity).unwrap();
+        let aside = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .find(|n| n.starts_with("damaged-"))
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(d.join(&aside)).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        for n in ["comet.key", "unclaimed", "a.db-journal", "a.db.lock"] {
+            assert!(d.join(&aside).join(n).exists(), "{n} should be set aside");
+            assert!(!d.join(n).exists(), "{n} should be moved out");
+        }
+        assert!(d.join("keep.txt").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

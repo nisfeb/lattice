@@ -66,9 +66,14 @@ pub fn flavor(appimage: Option<&str>, appdir: Option<&str>, exe: Option<&Path>, 
     if ours || trusting { Flavor::AppImage(image) } else { Flavor::ReleasePage }
 }
 
+/// The name a release's AppImage goes by for `arch`, as `dist.sh` names it.
+fn file_name_for(version: &str, arch: &str) -> String {
+    format!("lattice-rune-{version}-{arch}.AppImage")
+}
+
 /// The name a release's AppImage goes by for this machine, as `dist.sh` names it.
 pub fn file_name(version: &str) -> String {
-    format!("lattice-rune-{version}-{}.AppImage", std::env::consts::ARCH)
+    file_name_for(version, std::env::consts::ARCH)
 }
 
 /// The name a release goes by in the manifest for this machine.
@@ -130,7 +135,8 @@ pub fn offer(manifest: &str, current: &str, flavor: &Flavor, platform: &str, any
             let p = &v["platforms"][format!("{platform}-appimage")];
             // the file is this version's, by name: the list is not signed, and without this an older
             // release's file, or the desktop app's, signed by the same key, could be named as the new one
-            let name = file_name(&version);
+            let arch = platform.split_once('-').map(|(_, a)| a).filter(|a| !a.is_empty()).unwrap_or(std::env::consts::ARCH);
+            let name = file_name_for(&version, arch);
             match (p["url"].as_str(), p["signature"].as_str()) {
                 (Some(url), Some(sig)) if anywhere => Some((url.to_owned(), sig.to_owned(), None)),
                 (Some(url), Some(sig)) if from_releases(url) && url.ends_with(&format!("/{name}")) => Some((url.to_owned(), sig.to_owned(), Some(name))),
@@ -218,7 +224,7 @@ pub fn fetch(url: &str, signature: &str, pubkey: &str, named: Option<&str>, seen
         return Err("the file is larger than any release".into());
     }
     let mut reader = res.into_reader().take(MOST + 1);
-    let (mut bytes, mut buf) = (Vec::with_capacity(total.unwrap_or(0) as usize), vec![0u8; 1 << 16]);
+    let (mut bytes, mut buf) = (Vec::with_capacity(total.unwrap_or(0).min(4 * 1024 * 1024) as usize), vec![0u8; 1 << 16]);
     loop {
         let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
@@ -452,5 +458,23 @@ mod tests {
     fn this_machine_has_a_name() {
         let p = platform();
         assert!(p.starts_with("linux-") || p.starts_with("darwin-") || p.starts_with("windows-"), "{p}");
+    }
+
+    #[test]
+    fn offer_derives_expected_filename_from_platform_arch() {
+        let image = Flavor::AppImage("/a/lattice-rune.AppImage".into());
+        let arm_manifest = r#"{"version":"2.0.0","notes":"","platforms":{"linux-aarch64-appimage":{"url":"https://github.com/nisfeb/lattice/releases/download/v2.0.0/lattice-rune-2.0.0-aarch64.AppImage","signature":"sig"}}}"#;
+        let o = offer(arm_manifest, "1.0.0", &image, "linux-aarch64", false).unwrap().unwrap();
+        assert_eq!(
+            o.file,
+            Some((
+                "https://github.com/nisfeb/lattice/releases/download/v2.0.0/lattice-rune-2.0.0-aarch64.AppImage".to_owned(),
+                "sig".to_owned(),
+                Some("lattice-rune-2.0.0-aarch64.AppImage".to_owned()),
+            ))
+        );
+        // Mismatched arch filename is rejected even when platform key matches.
+        let wrong_arch = arm_manifest.replace("aarch64.AppImage", "x86_64.AppImage");
+        assert_eq!(offer(&wrong_arch, "1.0.0", &image, "linux-aarch64", false).unwrap().unwrap().file, None);
     }
 }

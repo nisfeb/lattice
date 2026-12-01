@@ -307,6 +307,50 @@ impl Part {
     }
 }
 
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(a) = rest.find('&') {
+        out.push_str(&rest[..a]);
+        let end = rest[a..].find(';').filter(|&e| e <= 10);
+        let name = end.map(|e| &rest[a + 1..a + e]);
+        let ch = match name {
+            Some("amp") => Some('&'),
+            Some("lt") => Some('<'),
+            Some("gt") => Some('>'),
+            Some("quot") => Some('"'),
+            Some("apos") => Some('\''),
+            Some(n) => n
+                .strip_prefix("#x")
+                .or_else(|| n.strip_prefix("#X"))
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| n.strip_prefix('#').and_then(|d| d.parse().ok()))
+                .and_then(char::from_u32),
+            None => None,
+        };
+        match (ch, end) {
+            (Some(c), Some(e)) => {
+                out.push(c);
+                rest = &rest[a + e + 1..];
+            }
+            _ => {
+                out.push('&');
+                rest = &rest[a + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn esc_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 /// Reads `Basic/` macro libraries from the package into `<office:script>` XML
 /// (matching `ui-src/writer/odt.js`), recording consumed zip entries in `used`.
 fn read_basic(
@@ -314,13 +358,6 @@ fn read_basic(
     used: &mut HashSet<String>,
     take: &mut dyn FnMut(&Entry) -> Result<String, String>,
 ) -> Result<String, String> {
-    let esc_attr = |s: &str| {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-            .replace('\'', "&apos;")
-    };
     let mut read_part = |name: &str| -> Result<Option<(String, El)>, String> {
         let Some((_, e)) = ents.iter().find(|(n, _)| n == name) else { return Ok(None) };
         if used.contains(name) {
@@ -338,20 +375,22 @@ fn read_basic(
     let lc_close = lc_src[..lc_el.end].rfind("</").unwrap_or(lc_el.end);
     let mut libs = String::new();
     for lib in elements(&lc_src, lc_el.open_end, lc_close).map_err(|e| format!("Basic/script-lc.xml: {e}"))? {
-        let Some(name) = attr(&lc_src, &lib, "library:name") else { continue };
+        let Some(raw_name) = attr(&lc_src, &lib, "library:name") else { continue };
+        let name = unescape(raw_name);
         if name.is_empty() || attr(&lc_src, &lib, "library:link") == Some("true") {
             continue;
         }
         let lb_path = format!("Basic/{name}/script-lb.xml");
         let Some((lb_src, lb_el)) = read_part(&lb_path)? else { continue };
         if lb_el.open_end == lb_el.end {
-            libs.push_str(&format!("<ooo:library-embedded ooo:name=\"{}\"></ooo:library-embedded>", esc_attr(name)));
+            libs.push_str(&format!("<ooo:library-embedded ooo:name=\"{}\"></ooo:library-embedded>", esc_attr(&name)));
             continue;
         }
         let lb_close = lb_src[..lb_el.end].rfind("</").unwrap_or(lb_el.end);
         let mut mods = String::new();
         for m in elements(&lb_src, lb_el.open_end, lb_close).map_err(|e| format!("{lb_path}: {e}"))? {
-            let Some(mn) = attr(&lb_src, &m, "library:name") else { continue };
+            let Some(raw_mn) = attr(&lb_src, &m, "library:name") else { continue };
+            let mn = unescape(raw_mn);
             if mn.is_empty() {
                 continue;
             }
@@ -365,10 +404,10 @@ fn read_basic(
             };
             mods.push_str(&format!(
                 "<ooo:module ooo:name=\"{}\"><ooo:source-code>{code}</ooo:source-code></ooo:module>",
-                esc_attr(mn)
+                esc_attr(&mn)
             ));
         }
-        libs.push_str(&format!("<ooo:library-embedded ooo:name=\"{}\">{mods}</ooo:library-embedded>", esc_attr(name)));
+        libs.push_str(&format!("<ooo:library-embedded ooo:name=\"{}\">{mods}</ooo:library-embedded>", esc_attr(&name)));
     }
     if libs.is_empty() {
         return Ok(String::new());
@@ -415,7 +454,7 @@ pub fn import(b: &[u8], ext: &str) -> Result<Flat, String> {
         let tag = &p.src[p.root.start..p.root.open_end];
         for (k, v) in attrs(tag) {
             if k.starts_with("xmlns:") && seen.insert(k.to_owned()) {
-                head.push_str(&format!(" {k}=\"{}\"", &tag[v]));
+                head.push_str(&format!(" {k}=\"{}\"", esc_attr(&unescape(&tag[v]))));
             }
         }
     }
@@ -423,7 +462,7 @@ pub fn import(b: &[u8], ext: &str) -> Result<Flat, String> {
         head.push_str(" xmlns:script=\"urn:oasis:names:tc:opendocument:xmlns:script:1.0\"");
     }
     if let Some(ver) = attr(&c.src, &c.root, "office:version") {
-        head.push_str(&format!(" office:version=\"{ver}\""));
+        head.push_str(&format!(" office:version=\"{}\"", esc_attr(&unescape(ver))));
     }
     head.push_str(&format!(" office:mimetype=\"{mime}\">\n "));
 
@@ -668,5 +707,15 @@ End Sub</script:module>"#;
             out,
             r#"<!-- x > <a xlink:href="../stay"/> --><?pi x > <a xlink:href="../stay"/> ?><![CDATA[<a xlink:href="../stay"/>]]><a xlink:href="go"/>"#
         );
+    }
+
+    #[test]
+    fn import_escapes_single_quoted_root_attrs_with_quotes_and_ampersands() {
+        let content = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office='urn:o&amp;"q"' xmlns:text='urn:t' office:version='1.3"x'><office:body><office:text><text:p>ok</text:p></office:text></office:body></office:document-content>"#;
+        let z = zip(&[("mimetype", ODT), ("content.xml", content)], false);
+        let flat = import(&z, "odt").expect("single-quoted attrs with quotes must fold cleanly");
+        assert!(flat.text.contains("xmlns:office=\"urn:o&amp;&quot;q&quot;\""), "{}", flat.text);
+        assert!(flat.text.contains("office:version=\"1.3&quot;x\""), "{}", flat.text);
     }
 }

@@ -19,17 +19,39 @@ pub const MAX_TRIS: usize = 1_000_000;
 /// Maximum size in bytes of an exported STL or 3MF file read back from OpenSCAD.
 const MAX_OUT: u64 = 64 << 20;
 
-/// An openscad that runs: the one `LATTICE_OPENSCAD` names, then on the path, then where installs put it.
+/// An openscad that runs: the one `LATTICE_OPENSCAD` names, then on the path, then where installs put it. Cached for the process lifetime.
 pub fn locate() -> Option<PathBuf> {
-    let named = std::env::var_os("LATTICE_OPENSCAD").map(PathBuf::from);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let fixed: &[&str] = if cfg!(target_os = "macos") { &["/Applications/OpenSCAD.app/Contents/MacOS/OpenSCAD", "/opt/homebrew/bin/openscad", "/usr/local/bin/openscad"] } else { &["/usr/local/bin/openscad", "/usr/bin/openscad", "/snap/bin/openscad", "/var/lib/flatpak/exports/bin/org.openscad.OpenSCAD"] };
-    named
-        .into_iter()
-        .chain(std::iter::once(PathBuf::from("openscad")))
-        .chain(fixed.iter().map(PathBuf::from))
-        .chain(home.iter().flat_map(|h| [h.join(".local/bin/openscad"), h.join("bin/openscad")]))
-        .find(|p| Command::new(p).arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()))
+    static FOUND: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            let named = std::env::var_os("LATTICE_OPENSCAD").map(PathBuf::from);
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let fixed: &[&str] = if cfg!(target_os = "macos") { &["/Applications/OpenSCAD.app/Contents/MacOS/OpenSCAD", "/opt/homebrew/bin/openscad", "/usr/local/bin/openscad"] } else { &["/usr/local/bin/openscad", "/usr/bin/openscad", "/snap/bin/openscad", "/var/lib/flatpak/exports/bin/org.openscad.OpenSCAD"] };
+            named
+                .into_iter()
+                .chain(std::iter::once(PathBuf::from("openscad")))
+                .chain(fixed.iter().map(PathBuf::from))
+                .chain(home.iter().flat_map(|h| [h.join(".local/bin/openscad"), h.join("bin/openscad")]))
+                .find(|p| Command::new(p).arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()))
+        })
+        .clone()
+}
+
+fn kill_and_reap(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        if pid > 0 {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            unsafe {
+                kill(-pid, 9);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// What a run of openscad gave: what it said, the file it wrote when it wrote one, and how long it took.
@@ -77,22 +99,30 @@ pub fn run(exe: &Path, files: &[(String, String)], main: &str, defs: &[String], 
     for d in defs {
         cmd.args(["-D", d]);
     }
-    let mut child = match cmd.current_dir(&dir.0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+    cmd.current_dir(&dir.0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return fail(format!("could not run openscad: {e}")),
     };
     // each pipe on a thread of its own, so a full one cannot stop the other. What is said is kept to a megabyte
     let pipe = |mut r: Box<dyn Read + Send>| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut v = Vec::new();
             let _ = r.by_ref().take(1 << 20).read_to_end(&mut v);
             let _ = std::io::copy(&mut r, &mut std::io::sink());
-            v
-        })
+            let _ = tx.send(v);
+        });
+        rx
     };
     let (so, se) = (child.stdout.take().map(|p| pipe(Box::new(p))), child.stderr.take().map(|p| pipe(Box::new(p))));
     let until = t0 + timeout;
-    let (mut timed_out, mut ok) = (false, false);
+    let (mut timed_out, mut ok, mut wait_err) = (false, false, false);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -100,16 +130,24 @@ pub fn run(exe: &Path, files: &[(String, String)], main: &str, defs: &[String], 
                 break;
             }
             Ok(None) if Instant::now() >= until => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_reap(&mut child);
                 timed_out = true;
                 break;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(15)),
-            Err(_) => break,
+            Err(_) => {
+                kill_and_reap(&mut child);
+                wait_err = true;
+                break;
+            }
         }
     }
-    let said: Vec<u8> = [so, se].into_iter().flatten().flat_map(|t| t.join().unwrap_or_default()).collect();
+    let wait_pipes = if timed_out || wait_err { Duration::from_millis(200) } else { Duration::from_secs(5) };
+    let said: Vec<u8> = [so, se]
+        .into_iter()
+        .flatten()
+        .flat_map(|rx| rx.recv_timeout(wait_pipes).unwrap_or_default())
+        .collect();
     // the folder is this run's own: a line that names a file reads from /w/, as on the web
     let here = dir.0.to_string_lossy().into_owned();
     let mut log: Vec<String> = String::from_utf8_lossy(&said).lines().map(|l| l.replace(&here, "")).collect();
@@ -314,6 +352,9 @@ pub fn export(name: &str, text: &str, read: impl FnMut(&str) -> Option<String>, 
     let exe = locate().ok_or("making this file needs OpenSCAD, which is not installed on this machine. It is at openscad.org")?;
     let (main, files, notes) = crate::scad::collect(name, text, read);
     let ran = run(&exe, &files, &main, &[], ext, TIMEOUT);
+    if ran.timed_out {
+        return Err(format!("could not make the {}: stopped after {} s", ext.to_uppercase(), TIMEOUT.as_secs()));
+    }
     let (lines, _) = console(&ran.log, &notes);
     let why = lines.iter().find(|(l, _)| *l == Level::Error).map_or(String::new(), |(_, s)| format!(": {s}"));
     ran.data.filter(|d| ran.ok && !d.is_empty()).ok_or_else(|| format!("could not make the {}{why}", ext.to_uppercase()))
@@ -459,5 +500,21 @@ mod tests {
         assert_eq!(console_line("ERROR: Parser error in line 7: unexpected token", main), None);
         assert_eq!(console_line("ECHO: \"online 3 items\"", main), None);
         assert_eq!(console_line("WARNING: something on line 0", main), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_process_group_and_does_not_hang_on_grandchild_pipes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::current_exe().unwrap().parent().unwrap().join(format!("lattice-scad-timeout-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("fake-slow-openscad");
+        std::fs::write(&exe, "#!/bin/sh\nsleep 30 &\nwait\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let t0 = Instant::now();
+        let ran = run(&exe, &[("/w/a.scad".into(), "cube(1);".into())], "/w/a.scad", &[], "stl", Duration::from_millis(150));
+        assert!(ran.timed_out && !ran.ok && ran.data.is_none());
+        assert!(t0.elapsed() < Duration::from_secs(3), "timed-out run must not hang on grandchild pipes: {:?}", t0.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

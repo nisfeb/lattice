@@ -61,21 +61,52 @@ fn why_not(rel: &str) -> String {
     format!("{rel} (not a kind of page)")
 }
 
+enum ReadFail {
+    TooLarge,
+    NotFile,
+    Io(std::io::Error),
+}
+
+fn read_bounded(path: &Path) -> Result<Vec<u8>, ReadFail> {
+    use std::io::Read;
+    // Check metadata before opening so a FIFO or device node is never opened.
+    let m = std::fs::metadata(path).map_err(ReadFail::Io)?;
+    if !m.is_file() {
+        return Err(ReadFail::NotFile);
+    }
+    if m.len() > MAX_BYTES {
+        return Err(ReadFail::TooLarge);
+    }
+    let f = std::fs::File::open(path).map_err(ReadFail::Io)?;
+    let fm = f.metadata().map_err(ReadFail::Io)?;
+    if !fm.is_file() {
+        return Err(ReadFail::NotFile);
+    }
+    let mut out = Vec::with_capacity(fm.len().min(MAX_BYTES) as usize);
+    f.take(MAX_BYTES + 1).read_to_end(&mut out).map_err(ReadFail::Io)?;
+    if out.len() as u64 > MAX_BYTES {
+        return Err(ReadFail::TooLarge);
+    }
+    Ok(out)
+}
+
 /// Reads one file into the plan. A file too large, or not text, is left out.
 fn take(plan: &mut Plan, path: &Path, rel: &str, dir: &str) {
     let Some((name, kind)) = page_name(rel, dir) else {
         plan.skipped.push(why_not(rel));
         return;
     };
-    match std::fs::metadata(path) {
-        Ok(m) if m.len() > MAX_BYTES => return plan.skipped.push(format!("{rel} (larger than 4 MB)")),
-        Err(e) => return plan.skipped.push(format!("{rel} ({e})")),
-        Ok(_) => {}
-    }
+    let bytes = match read_bounded(path) {
+        Ok(b) => b,
+        Err(ReadFail::TooLarge) => return plan.skipped.push(format!("{rel} (larger than 4 MB)")),
+        Err(ReadFail::NotFile) => return plan.skipped.push(format!("{rel} (not a regular file)")),
+        Err(ReadFail::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData => return plan.skipped.push(format!("{rel} (not text)")),
+        Err(ReadFail::Io(e)) => return plan.skipped.push(format!("{rel} ({e})")),
+    };
     let ext = rel.rsplit_once('.').map_or("", |p| p.1).to_ascii_lowercase();
     // a package is unpacked into the one flat document a page holds
     if ext == "odt" || ext == "ods" {
-        match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| crate::odf::import(&b, &ext)) {
+        match crate::odf::import(&bytes, &ext) {
             Ok(flat) => {
                 if !flat.note.is_empty() {
                     plan.skipped.push(format!("{rel} came in, but {}", flat.note));
@@ -87,7 +118,7 @@ fn take(plan: &mut Plan, path: &Path, rel: &str, dir: &str) {
         return;
     }
     let csv = ext == "csv";
-    match std::fs::read_to_string(path) {
+    match String::from_utf8(bytes) {
         Ok(text) if csv => match crate::sheet::from_csv(&text) {
             Ok(body) => plan.items.push(Item { name, kind, body }),
             Err(e) => plan.skipped.push(format!("{rel} ({e})")),
@@ -97,18 +128,19 @@ fn take(plan: &mut Plan, path: &Path, rel: &str, dir: &str) {
     }
 }
 
-/// The pages a picked file or folder makes, under `dir`. A folder keeps
-/// its own name as the first part, as a dropped folder does on the web.
-/// Hidden files and folders are passed over.
-pub fn read(path: &Path, dir: &str) -> Plan {
+fn read_limited(path: &Path, dir: &str, limit: usize) -> (Plan, bool) {
     let mut plan = Plan::default();
+    let mut hit = false;
     let top = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if !path.is_dir() {
+        if limit == 0 {
+            return (plan, true);
+        }
         take(&mut plan, path, &top, dir);
-        return plan;
+        return (plan, false);
     }
     let mut stack = vec![(path.to_path_buf(), top)];
-    while let Some((at, rel)) = stack.pop() {
+    'walk: while let Some((at, rel)) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&at) else { continue };
         let mut entries: Vec<_> = entries.flatten().collect();
         entries.sort_by_key(std::fs::DirEntry::file_name);
@@ -122,9 +154,9 @@ pub fn read(path: &Path, dir: &str) -> Plan {
             match e.file_type() {
                 Ok(t) if t.is_dir() => stack.push((e.path(), rel)),
                 Ok(t) if t.is_file() => {
-                    if plan.items.len() + plan.skipped.len() >= MAX_FILES {
-                        plan.skipped.push(format!("everything after the first {MAX_FILES} files"));
-                        return plan;
+                    if plan.items.len() + plan.skipped.len() >= limit {
+                        hit = true;
+                        break 'walk;
                     }
                     take(&mut plan, &e.path(), &rel, dir);
                 }
@@ -133,13 +165,25 @@ pub fn read(path: &Path, dir: &str) -> Plan {
         }
     }
     plan.items.sort_by(|a, b| a.name.cmp(&b.name));
+    (plan, hit)
+}
+
+/// The pages a picked file or folder makes, under `dir`. A folder keeps
+/// its own name as the first part, as a dropped folder does on the web.
+/// Hidden files and folders are passed over.
+pub fn read(path: &Path, dir: &str) -> Plan {
+    let (mut plan, hit) = read_limited(path, dir, MAX_FILES);
+    if hit {
+        plan.skipped.push(format!("everything after the first {MAX_FILES} files"));
+    }
     plan
 }
 
 /// The file name a page is downloaded under: its last name and its
 /// kind as an extension, as the web client names it. A memory is Markdown.
 pub fn download_name(page: &str, kind: &str, memory: bool) -> String {
-    let leaf = page.rsplit('/').next().unwrap_or(page);
+    let trimmed = page.trim().trim_matches('/');
+    let leaf = trimmed.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("page");
     let ext = match (memory, kind) {
         (true, _) => "md",
         (_, "text") => "txt",
@@ -153,7 +197,12 @@ pub fn download_name(page: &str, kind: &str, memory: bool) -> String {
 pub fn read_all(paths: &[std::path::PathBuf], dir: &str) -> Plan {
     let mut all = Plan::default();
     for p in paths {
-        let Plan { items, skipped } = read(p, dir);
+        let used = all.items.len() + all.skipped.len();
+        if used >= MAX_FILES {
+            all.skipped.push(format!("everything after the first {MAX_FILES} files"));
+            break;
+        }
+        let (Plan { items, skipped }, hit) = read_limited(p, dir, MAX_FILES - used);
         // two files that come to one name: the first is the page, the second is said
         for i in items {
             if all.items.iter().any(|x| x.name == i.name) {
@@ -163,6 +212,10 @@ pub fn read_all(paths: &[std::path::PathBuf], dir: &str) -> Plan {
             }
         }
         all.skipped.extend(skipped);
+        if hit {
+            all.skipped.push(format!("everything after the first {MAX_FILES} files"));
+            break;
+        }
     }
     all
 }
@@ -231,5 +284,21 @@ mod tests {
         let none = read(&top.join("gone.md"), "");
         assert!(none.items.is_empty() && none.skipped.len() == 1);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn download_name_guards_empty_and_trailing_slash_and_read_preserves_io_errors() {
+        assert_eq!(download_name("", "md", false), "page.md");
+        assert_eq!(download_name("/", "text", false), "page.txt");
+        assert_eq!(download_name("notes/", "md", false), "notes.md");
+
+        let root = std::env::temp_dir().join(format!("lattice-rune-upload-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let missing = read(&root.join("missing.md"), "");
+        assert!(missing.items.is_empty());
+        assert_eq!(missing.skipped.len(), 1);
+        assert!(!missing.skipped[0].contains("(not text)"), "missing file should report I/O error, not (not text): {:?}", missing.skipped);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

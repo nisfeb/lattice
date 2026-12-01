@@ -6,12 +6,20 @@
 //! library goes by the style flags alone, takes the upright and the
 //! slanted face for the same face, and may draw everything slanted.
 
-/// Where a table of a font file is: its offset, when the file has it.
-fn table(font: &[u8], tag: &[u8; 4]) -> Option<usize> {
+/// Where a table of a font file is: its `(offset, length)`, validated to lie within `font`.
+fn table(font: &[u8], tag: &[u8; 4]) -> Option<(usize, usize)> {
     let n = u16::from_be_bytes(font.get(4..6)?.try_into().ok()?) as usize;
     (0..n).find_map(|i| {
-        let rec = font.get(12 + 16 * i..28 + 16 * i)?;
-        (&rec[..4] == tag).then(|| u32::from_be_bytes(rec[8..12].try_into().expect("four bytes")) as usize)
+        let start = 12usize.checked_add(16usize.checked_mul(i)?)?;
+        let end = start.checked_add(16)?;
+        let rec = font.get(start..end)?;
+        if &rec[..4] != tag {
+            return None;
+        }
+        let off = u32::from_be_bytes(rec[8..12].try_into().ok()?) as usize;
+        let len = u32::from_be_bytes(rec[12..16].try_into().ok()?) as usize;
+        let table_end = off.checked_add(len)?;
+        (table_end <= font.len()).then_some((off, len))
     })
 }
 
@@ -23,19 +31,36 @@ pub fn mend(font: &mut [u8]) -> bool {
     if font.get(..4) == Some(b"ttcf") {
         return false;
     }
-    let (Some(os2), Some(post)) = (table(font, b"OS/2"), table(font, b"post")) else { return false };
-    let (Some(angle), Some(flags)) = (font.get(post + 4..post + 8), font.get(os2 + 62..os2 + 64)) else { return false };
+    let (Some((os2, os2_len)), Some((post, post_len))) = (table(font, b"OS/2"), table(font, b"post")) else {
+        return false;
+    };
+    if os2_len < 64 || post_len < 8 {
+        return false;
+    }
+    let (Some(angle_start), Some(angle_end)) = (post.checked_add(4), post.checked_add(8)) else {
+        return false;
+    };
+    let (Some(flags_start), Some(flags_end)) = (os2.checked_add(62), os2.checked_add(64)) else {
+        return false;
+    };
+    let (Some(angle), Some(flags)) = (font.get(angle_start..angle_end), font.get(flags_start..flags_end)) else {
+        return false;
+    };
     let slanted = angle != [0, 0, 0, 0];
     let flags = u16::from_be_bytes([flags[0], flags[1]]);
     // bit 0 is italic, bit 9 oblique, bit 6 regular
     if !slanted || flags & 0x201 != 0 {
         return false;
     }
-    font[os2 + 62..os2 + 64].copy_from_slice(&((flags | 1) & !0x40).to_be_bytes());
+    font[flags_start..flags_end].copy_from_slice(&((flags | 1) & !0x40).to_be_bytes());
     // and the older flag beside it, in the head table
-    if let Some(mac) = table(font, b"head").filter(|h| h + 46 <= font.len()).map(|h| h + 44) {
-        let was = u16::from_be_bytes([font[mac], font[mac + 1]]);
-        font[mac..mac + 2].copy_from_slice(&(was | 2).to_be_bytes());
+    if let Some((head, head_len)) = table(font, b"head")
+        && head_len >= 46
+        && let (Some(mac_start), Some(mac_end)) = (head.checked_add(44), head.checked_add(46))
+        && mac_end <= font.len()
+    {
+        let was = u16::from_be_bytes([font[mac_start], font[mac_start + 1]]);
+        font[mac_start..mac_end].copy_from_slice(&(was | 2).to_be_bytes());
     }
     true
 }
@@ -45,19 +70,37 @@ pub fn mend(font: &mut [u8]) -> bool {
 /// ask, or the family is not installed: Rune then looks for it itself.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn of_family(family: &str) -> Vec<Vec<u8>> {
-    // a name with fontconfig's own marks in it is not asked for
-    if family.is_empty() || family.contains([':', ',', '-', '\\']) {
+    // Reject fontconfig pattern syntax marks while allowing hyphens in family names.
+    if family.is_empty() || family.contains([':', ',', '\\', '\0']) {
         return Vec::new();
     }
-    let Ok(out) = std::process::Command::new("fc-list").arg(format!(":family={family}")).arg("file").output() else { return Vec::new() };
-    let mut paths: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split(": ").next().map(|p| p.trim().trim_end_matches(':').to_owned())).filter(|p| !p.is_empty()).collect();
+    let Ok(out) = std::process::Command::new("fc-list")
+        .arg("--format=%{file}\n")
+        .arg(format!(":family={family}"))
+        .output()
+    else {
+        return Vec::new();
+    };
+    let mut paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
     paths.sort();
     paths.dedup();
     // a family is a handful of faces: more than that, or a very large file, is not a text family to load whole
-    paths.into_iter().take(24).filter_map(|p| std::fs::read(p).ok()).filter(|b| b.len() < 16 << 20).map(|mut b| {
-        mend(&mut b);
-        b
-    }).collect()
+    paths
+        .into_iter()
+        .take(24)
+        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() < (16 << 20)))
+        .filter_map(|p| std::fs::read(p).ok())
+        .filter(|b| b.len() < (16 << 20))
+        .map(|mut b| {
+            mend(&mut b);
+            b
+        })
+        .collect()
 }
 
 /// Where the fonts fetched from a ship are kept: beside the app's own
@@ -115,12 +158,23 @@ pub fn missing_at(dir: &std::path::Path, ids: &[String]) -> Vec<String> {
 /// Keeps a face fetched from a ship, when it is the file its id says.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn keep_at(dir: &std::path::Path, id: &str, bytes: &[u8]) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     if !is_face(id, bytes) {
         return Err("not the file its name says".into());
     }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let (tmp, to) = (dir.join(format!("{id}.part")), face_path(dir, id));
-    std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &to)).map_err(|e| e.to_string())
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let (tmp, to) = (dir.join(format!("{id}.{}.{n}.part", std::process::id())), face_path(dir, id));
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Err(e) = std::fs::rename(&tmp, &to) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -148,7 +202,7 @@ mod tests {
     }
 
     fn flags(f: &[u8]) -> (u16, u16) {
-        let (o, h) = (table(f, b"OS/2").unwrap(), table(f, b"head").unwrap());
+        let ((o, _), (h, _)) = (table(f, b"OS/2").unwrap(), table(f, b"head").unwrap());
         (u16::from_be_bytes([f[o + 62], f[o + 63]]), u16::from_be_bytes([f[h + 44], f[h + 45]]))
     }
 
@@ -176,6 +230,15 @@ mod tests {
         let mut short = font(0b1100_0000, 0, -16 << 16);
         short.truncate(70);
         assert!(!mend(&mut short), "a file cut short is not read past its end");
+        // A table directory claiming an OS/2 length shorter than 64 bytes must not patch adjacent bytes.
+        let mut short_os2 = font(0b1100_0000, 0, -16 << 16);
+        short_os2[24..28].copy_from_slice(&32u32.to_be_bytes());
+        let before = short_os2.clone();
+        assert!(!mend(&mut short_os2) && short_os2 == before);
+        // Overflowing table offset near u32::MAX must not panic or patch.
+        let mut huge_off = font(0b1100_0000, 0, -16 << 16);
+        huge_off[20..24].copy_from_slice(&(u32::MAX - 4).to_be_bytes());
+        assert!(!mend(&mut huge_off));
     }
 
     #[cfg(unix)]

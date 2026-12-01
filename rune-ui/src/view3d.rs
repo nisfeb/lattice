@@ -53,7 +53,9 @@ impl Cam {
 
     /// Steps nearer (`dy` below nothing) or further, as the web client's wheel does.
     pub fn zoom(&mut self, dy: f32) {
-        self.r = (self.r * (dy * 0.0015).exp()).max(0.1);
+        if !dy.is_nan() {
+            self.r = (self.r * (dy * 0.0015).exp()).clamp(0.1, 1e6);
+        }
     }
 
     fn eye(&self) -> [f32; 3] {
@@ -92,13 +94,37 @@ fn plate(m: &Mesh) -> Vec<([f32; 3], [f32; 3], [f32; 4])> {
     let mut out = Vec::new();
     // a part near the largest number there is makes the plate's own size overflow: no more lines than a plate has
     let n = if (half / step).is_finite() { ((half / step).round() as i32).clamp(0, 200) } else { 0 };
+    let axis = half / 2.0;
+    let eps = step * 0.001;
     for i in -n..=n {
         let at = i as f32 * step;
-        out.push(([cx + at, cy - half, 0.0], [cx + at, cy + half, 0.0], grey));
-        out.push(([cx - half, cy + at, 0.0], [cx + half, cy + at, 0.0], grey));
+        let x = cx + at;
+        if x.abs() < eps {
+            // Omit the overlapping segment where the green Y axis sits (`[0, axis]`).
+            if cy - half < 0.0 {
+                out.push(([0.0, cy - half, 0.0], [0.0, 0.0f32.min(cy + half), 0.0], grey));
+            }
+            if cy + half > axis {
+                out.push(([0.0, axis.max(cy - half), 0.0], [0.0, cy + half, 0.0], grey));
+            }
+        } else {
+            out.push(([x, cy - half, 0.0], [x, cy + half, 0.0], grey));
+        }
+        let y = cy + at;
+        if y.abs() < eps {
+            // Omit the overlapping segment where the red X axis sits (`[0, axis]`).
+            if cx - half < 0.0 {
+                out.push(([cx - half, 0.0, 0.0], [0.0f32.min(cx + half), 0.0, 0.0], grey));
+            }
+            if cx + half > axis {
+                out.push(([axis.max(cx - half), 0.0, 0.0], [cx + half, 0.0, 0.0], grey));
+            }
+        } else {
+            out.push(([cx - half, y, 0.0], [cx + half, y, 0.0], grey));
+        }
     }
-    out.push(([0.0; 3], [half / 2.0, 0.0, 0.0], [0.85, 0.25, 0.2, 0.9]));
-    out.push(([0.0; 3], [0.0, half / 2.0, 0.0], [0.25, 0.65, 0.3, 0.9]));
+    out.push(([0.0; 3], [axis, 0.0, 0.0], [0.85, 0.25, 0.2, 0.9]));
+    out.push(([0.0; 3], [0.0, axis, 0.0], [0.25, 0.65, 0.3, 0.9]));
     out
 }
 
@@ -252,37 +278,8 @@ fn draw(m: &Mesh, cam: &Cam, w: usize, h: usize) -> Vec<u8> {
     let lens = Lens::new(cam, w, h);
     let (view, screen) = (|p: [f32; 3]| lens.view(p), |v: [f32; 3]| lens.screen(v));
     let (near, wf, hf) = (lens.near, lens.wf, lens.hf);
-    // the plate first, then the part over it
-    for (a, b, col) in plate(m) {
-        let (mut a, mut b) = (view(a), view(b));
-        // a line that passes behind the camera is cut where it does
-        if -a[2] < near && -b[2] < near {
-            continue;
-        }
-        for (p, q) in [(0, 1), (1, 0)] {
-            let (pv, qv) = if p == 0 { (a, b) } else { (b, a) };
-            if -pv[2] < near {
-                let t = (-near - pv[2]) / (qv[2] - pv[2]);
-                let cut = [pv[0] + (qv[0] - pv[0]) * t, pv[1] + (qv[1] - pv[1]) * t, -near];
-                if p == 0 { a = cut } else { b = cut }
-            }
-            let _ = q;
-        }
-        let (sa, sb) = (screen(a), screen(b));
-        let steps = (sb[0] - sa[0]).abs().max((sb[1] - sa[1]).abs()).ceil().clamp(1.0, 16_384.0) as usize;
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let (sx, sy, d) = (sa[0] + (sb[0] - sa[0]) * t, sa[1] + (sb[1] - sa[1]) * t, sa[2] + (sb[2] - sa[2]) * t);
-            if sx < 0.0 || sy < 0.0 || sx >= wf || sy >= hf {
-                continue;
-            }
-            let at = sy as usize * w + sx as usize;
-            if d > depth[at] {
-                depth[at] = d;
-                px[at * 4..at * 4 + 4].copy_from_slice(&[(col[0] * 255.0) as u8, (col[1] * 255.0) as u8, (col[2] * 255.0) as u8, (col[3] * 255.0) as u8]);
-            }
-        }
-    }
+    // Draw opaque mesh triangles first so translucent plate lines blend over submerged geometry
+    // without punching depth holes through faces below `z = 0`.
     let base = [0.93f32, 0.72, 0.2];
     let (light, fill) = (unit([0.4, 0.6, 1.0]), unit([-0.5, -0.3, 0.4]));
     for t in m.pos.chunks_exact(9) {
@@ -313,6 +310,46 @@ fn draw(m: &Mesh, cam: &Cam, w: usize, h: usize) -> Vec<u8> {
                 if dz > depth[at] {
                     depth[at] = dz;
                     px[at * 4..at * 4 + 4].copy_from_slice(&[ink[0], ink[1], ink[2], 255]);
+                }
+            }
+        }
+    }
+    // Draw translucent build-plate grid and axes after opaque geometry without writing depth.
+    for (a, b, col) in plate(m) {
+        let (mut a, mut b) = (view(a), view(b));
+        // a line that passes behind the camera is cut where it does
+        if -a[2] < near && -b[2] < near {
+            continue;
+        }
+        for (p, q) in [(0, 1), (1, 0)] {
+            let (pv, qv) = if p == 0 { (a, b) } else { (b, a) };
+            if -pv[2] < near {
+                let t = (-near - pv[2]) / (qv[2] - pv[2]);
+                let cut = [pv[0] + (qv[0] - pv[0]) * t, pv[1] + (qv[1] - pv[1]) * t, -near];
+                if p == 0 { a = cut } else { b = cut }
+            }
+            let _ = q;
+        }
+        let (sa, sb) = (screen(a), screen(b));
+        let steps = (sb[0] - sa[0]).abs().max((sb[1] - sa[1]).abs()).ceil().clamp(1.0, 16_384.0) as usize;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let (sx, sy, d) = (sa[0] + (sb[0] - sa[0]) * t, sa[1] + (sb[1] - sa[1]) * t, sa[2] + (sb[2] - sa[2]) * t);
+            if !(sx >= 0.0 && sy >= 0.0 && sx < wf && sy < hf) || !d.is_finite() {
+                continue;
+            }
+            let at = sy as usize * w + sx as usize;
+            // Depth bias avoids Z-fighting and silhouette bleed against coplanar geometry resting on `z = 0`.
+            if d > depth[at] * 1.02 {
+                let p = &mut px[at * 4..at * 4 + 4];
+                if p[3] == 255 {
+                    let sa = col[3];
+                    let inv = 1.0 - sa;
+                    p[0] = (col[0] * 255.0 * sa + f32::from(p[0]) * inv).round().clamp(0.0, 255.0) as u8;
+                    p[1] = (col[1] * 255.0 * sa + f32::from(p[1]) * inv).round().clamp(0.0, 255.0) as u8;
+                    p[2] = (col[2] * 255.0 * sa + f32::from(p[2]) * inv).round().clamp(0.0, 255.0) as u8;
+                } else {
+                    p.copy_from_slice(&[(col[0] * 255.0) as u8, (col[1] * 255.0) as u8, (col[2] * 255.0) as u8, (col[3] * 255.0) as u8]);
                 }
             }
         }
@@ -490,5 +527,34 @@ mod tests {
         }
         // nothing to draw, or no picture to draw in, is no work
         assert_eq!((coarse(&m, &near, 0, 0), coarse(&Mesh { tris: 0, pos: Vec::new(), min: [0.0; 3], max: [0.0; 3] }, &near, w, h)), (1, 1));
+    }
+
+    #[test]
+    fn zoom_clamps_upper_bound_and_plate_does_not_punch_holes_below_z0() {
+        let mut cam = Cam::default();
+        cam.zoom(1e9);
+        assert!(cam.r.is_finite() && cam.r <= 1e6);
+        cam.zoom(f32::NAN);
+        assert!(cam.r.is_finite());
+
+        // A box sitting below z = 0: translucent grid lines above it must blend without turning solid pixels transparent.
+        let mut below = cube(20.0, 20.0, 10.0);
+        for v in below.pos.chunks_exact_mut(3) {
+            v[0] -= 10.0;
+            v[1] -= 10.0;
+            v[2] -= 15.0;
+        }
+        below.min = [-10.0, -10.0, -15.0];
+        below.max = [10.0, 10.0, -5.0];
+        let mut cam = Cam::default();
+        cam.fit(&below);
+        let (w, h) = (160, 120);
+        let px = render(&below, &cam, w, h);
+        // Every pixel inside the central patch of the submerged box must remain fully opaque.
+        for y in (h / 2 - 8)..=(h / 2 + 8) {
+            for x in (w / 2 - 8)..=(w / 2 + 8) {
+                assert_eq!(at(&px, w, x, y)[3], 255, "grid punched hole at ({x}, {y})");
+            }
+        }
     }
 }

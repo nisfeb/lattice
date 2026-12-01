@@ -118,7 +118,7 @@ pub fn normalize_path(typed: &str) -> Result<String, String> {
 
 /// Builds clickable breadcrumbs from an `/apps/lattice/x/<ship>/<seg1>/<seg2>...` path.
 pub fn crumbs_of(x_path: &str) -> Vec<Crumb> {
-    let clean = x_path.split('?').next().unwrap_or(x_path);
+    let clean = x_path.split(['?', '#']).next().unwrap_or(x_path);
     let Some(rest) = clean.strip_prefix("/apps/lattice/x/") else {
         return Vec::new();
     };
@@ -143,8 +143,10 @@ pub fn resolve_href(dir_path: &str, href: &str) -> String {
     if let Some(rest) = href.strip_prefix('/') {
         return format!("/{rest}");
     }
-    let clean = dir_path.split('?').next().unwrap_or(dir_path);
-    let base = if clean.ends_with('/') {
+    let clean = dir_path.split(['?', '#']).next().unwrap_or(dir_path);
+    let base = if clean == "/apps/lattice/x" {
+        "/apps/lattice/x/".to_owned()
+    } else if clean.ends_with('/') {
         clean.to_owned()
     } else {
         match clean.rfind('/') {
@@ -215,7 +217,16 @@ fn extract_canon(html: &str) -> String {
 
 /// Extracts inner HTML of the first `<pre>...</pre>` block, decoded.
 fn extract_pre(html: &str) -> Option<String> {
-    let start = html.find("<pre")?;
+    let b = html.as_bytes();
+    let mut from = 0;
+    let start = loop {
+        let rel = html[from..].find("<pre")?;
+        let at = from + rel;
+        if b.get(at + 4).is_some_and(|c| *c == b'>' || c.is_ascii_whitespace()) {
+            break at;
+        }
+        from = at + 4;
+    };
     let after_open = html[start..].find('>')? + start + 1;
     let end = html[after_open..].find("</pre>")? + after_open;
     Some(unescape_html(&html[after_open..end]))
@@ -260,7 +271,7 @@ fn extract_tree(dir_path: &str, html: &str) -> Option<Vec<DirEntry>> {
 
 /// Parses an HTTP response from `GET /apps/lattice/x/...` into a native `View`.
 pub fn parse_response(x_path: &str, status: u16, html: &str) -> View {
-    let x_path = x_path.split('?').next().unwrap_or(x_path).to_owned();
+    let x_path = x_path.split(['?', '#']).next().unwrap_or(x_path).to_owned();
     let canon = extract_canon(html);
     let crumbs = crumbs_of(&x_path);
     if status == 403 {
@@ -276,16 +287,18 @@ pub fn parse_response(x_path: &str, status: u16, html: &str) -> View {
         return View::Dir { x_path, canon, crumbs, entries, truncated };
     }
     let has_raw = html.contains("href=\"?data\"") || html.contains("src=\"?data\"");
-    if let Some(pre) = extract_pre(html) {
-        return View::File {
-            x_path,
-            canon,
-            crumbs,
-            body: pre,
-            is_doc: false,
-            note: String::new(),
-            has_raw,
-        };
+    if !html.contains("<main") {
+        if let Some(pre) = extract_pre(html) {
+            return View::File {
+                x_path,
+                canon,
+                crumbs,
+                body: pre,
+                is_doc: false,
+                note: String::new(),
+                has_raw,
+            };
+        }
     }
     // Strip the explorer's outer chrome (<main>...</main> if present) and render as document markdown.
     let main_html = html
@@ -369,5 +382,23 @@ mod tests {
             View::Refused { pages_href, .. } => assert_eq!(pages_href, "/apps/lattice/x/~zod/apps/page/"),
             other => panic!("expected Refused, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rendered_main_with_pre_is_not_truncated_and_root_and_fragments_resolve() {
+        let doc_html = r#"<input name="url" value="urb://~zod/p/doc"><main class="page"><h1>Guide</h1><p>Intro</p><pre><code>fn main() {}</code></pre><p>Outro</p></main>"#;
+        match parse_response("/apps/lattice/x/~zod/p/doc#sec", 200, doc_html) {
+            View::File { x_path, body, is_doc, crumbs, .. } => {
+                assert_eq!(x_path, "/apps/lattice/x/~zod/p/doc");
+                assert!(is_doc);
+                assert!(body.contains("# Guide") && body.contains("fn main() {}") && body.contains("Outro"), "{body}");
+                assert_eq!(crumbs.last().unwrap().label, "doc");
+            }
+            other => panic!("expected doc File, got {other:?}"),
+        }
+        assert_eq!(resolve_href("/apps/lattice/x", "~zod/"), "/apps/lattice/x/~zod/");
+        assert_eq!(resolve_href("/apps/lattice/x#top", "~zod/"), "/apps/lattice/x/~zod/");
+        assert_eq!(resolve_href("/apps/lattice/x/~zod/page/#sec", "meta"), "/apps/lattice/x/~zod/page/meta");
+        assert_eq!(crumbs_of("/apps/lattice/x/~zod/page#sec").last().unwrap().href, "/apps/lattice/x/~zod/page");
     }
 }

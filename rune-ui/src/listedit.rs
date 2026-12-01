@@ -23,14 +23,28 @@ fn leading_ws_width(line: &str) -> usize {
 }
 
 fn in_fence(prefix: &str) -> bool {
-    let mut count = 0usize;
-    for line in prefix.split('\n') {
-        let trimmed = line.trim_start_matches([' ', '\t']);
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            count += 1;
+    let mut open: Option<(u8, usize)> = None;
+    for raw in prefix.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let b = line.as_bytes();
+        let indent = b.iter().take_while(|&&c| c == b' ').count();
+        if indent > 3 {
+            continue;
+        }
+        let rest = &b[indent..];
+        if let Some((ch, min_len)) = open {
+            let len = rest.iter().take_while(|&&c| c == ch).count();
+            if len >= min_len && rest[len..].iter().all(|&c| c == b' ' || c == b'\t') {
+                open = None;
+            }
+        } else if let Some(&ch @ (b'`' | b'~')) = rest.first() {
+            let len = rest.iter().take_while(|&&c| c == ch).count();
+            if len >= 3 && (ch != b'`' || !rest[len..].contains(&b'`')) {
+                open = Some((ch, len));
+            }
         }
     }
-    count % 2 == 1
+    open.is_some()
 }
 
 #[derive(Clone, Debug)]
@@ -437,5 +451,21 @@ mod tests {
         tab("1. a\n 2. b|", "1. a\n2. b|", -1, "md");
         tab("1. a\n\t2. b|", "1. a\n2. b|", -1, "md");
         tab("[- a\n- b]", "[  - a\n  - b]", 1, "md");
+    }
+
+    #[test]
+    fn fence_tracking_matches_char_and_length() {
+        // tilde line inside a backtick fence does not close the backtick fence
+        press("```\n~~~\n- still fenced|", "```\n~~~\n- still fenced|", "md");
+        // backtick line inside a tilde fence does not close the tilde fence
+        press("~~~\n```\n- still fenced|", "~~~\n```\n- still fenced|", "md");
+        // 3 backticks do not close a 4-backtick opener
+        press("````md\n```\n- still fenced|", "````md\n```\n- still fenced|", "md");
+        // 4 backticks close a 4-backtick opener
+        press("````md\n```\n````\n- one|", "````md\n```\n````\n- one\n- |", "md");
+        // a closing line with trailing non-whitespace does not close
+        press("```\n```notclose\n- still fenced|", "```\n```notclose\n- still fenced|", "md");
+        // tab indentation also stays disabled inside mismatched/longer fences
+        tab("````\n```\n- x|", "````\n```\n- x|", 1, "md");
     }
 }

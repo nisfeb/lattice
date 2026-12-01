@@ -49,7 +49,7 @@ pub fn share(stamp: &str) -> Option<Share> {
     Some(Share {
         key: format!("{host} {path} {}", word("t").unwrap_or_default()),
         title: text(&format!("{host} shared {} with you", if sh.know() { crate::swm::name(&sh) } else { crate::swm::name_at(path) }), TITLE_MAX),
-        body,
+        body: text(&body, BODY_MAX),
     })
 }
 
@@ -76,10 +76,9 @@ fn notifiers(title: &str, body: &str) -> Vec<Run> {
     let (title, body) = (text(title, TITLE_MAX), text(body, BODY_MAX));
     // ponytail: the Mac and Windows notifiers are written and were never run. Checked when the app is tried there
     if cfg!(target_os = "macos") {
-        // the words are arguments to the script, never part of it, and are given as they are: `system attribute` spoils any letter that is not ASCII. One that starts with a dash would be read as an option, so it is given a space first
-        let word = |w: String| if w.starts_with('-') { format!(" {w}") } else { w };
+        // the words are arguments to the script, never part of it, and are given as they are: `system attribute` spoils any letter that is not ASCII. `--` ends osascript's options so a leading dash is never read as a flag.
         let mut args: Vec<String> = ["on run argv", "display notification (item 2 of argv) with title (item 1 of argv)", "end run"].iter().flat_map(|l| ["-e".to_owned(), (*l).to_owned()]).collect();
-        args.extend([word(title), word(body)]);
+        args.extend(["--".to_owned(), title, body]);
         vec![("osascript", args, Vec::new())]
     } else if cfg!(windows) {
         // a toast, with the words read from the environment
@@ -91,16 +90,32 @@ fn notifiers(title: &str, body: &str) -> Vec<Run> {
             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('lattice').Show([Windows.UI.Notifications.ToastNotification]::new($x))";
         vec![("powershell", ["-NoProfile", "-NonInteractive", "-Command", script].map(str::to_owned).to_vec(), vec![("LATTICE_NOTE_TITLE", title), ("LATTICE_NOTE_BODY", body)])]
     } else {
+        let escaped_body = escape_pango(&body);
         // a leading dash in the words is not an option: they come after `--`
-        let send = ["--app-name=lattice", "--icon=lattice-rune", "--", &title, &body].map(str::to_owned).to_vec();
+        let send = ["--app-name=lattice", "--icon=lattice-rune", "--", &title, &escaped_body].map(str::to_owned).to_vec();
         // the same call over the session bus, where there is no notify-send. Its last argument is -1, which is an option unless it follows `--`
         let bus = ["call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications", "--method", "org.freedesktop.Notifications.Notify", "--", "lattice", "0", "lattice-rune"]
             .map(str::to_owned)
             .into_iter()
-            .chain([gvariant(&title), gvariant(&body), "[]".to_owned(), "{}".to_owned(), "-1".to_owned()])
+            .chain([gvariant(&title), gvariant(&escaped_body), "[]".to_owned(), "{}".to_owned(), "-1".to_owned()])
             .collect();
         vec![("notify-send", send, Vec::new()), ("gdbus", bus, Vec::new())]
     }
+}
+
+/// Escapes Pango/XML markup characters for FreeDesktop notification bodies.
+#[cfg(not(target_arch = "wasm32"))]
+fn escape_pango(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// A text as `gdbus` reads a string argument: quoted, with its quotes and backslashes escaped.
@@ -109,7 +124,53 @@ fn gvariant(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Raises a system notification, on a thread of its own: the first of
+#[cfg(not(target_arch = "wasm32"))]
+struct NotifyJob {
+    all: Vec<Run>,
+    test: Option<String>,
+    said: [String; 2],
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn dispatch(job: NotifyJob) {
+    if let Some(p) = job.test {
+        let _ = std::process::Command::new(p).args(job.said).status();
+        return;
+    }
+    for (program, args, env) in job.all {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args).envs(env).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            // no console window flashed up for it
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        if cmd.status().is_ok_and(|s| s.success()) {
+            return;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn notify_tx() -> Option<&'static std::sync::mpsc::SyncSender<NotifyJob>> {
+    static TX: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<NotifyJob>>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<NotifyJob>(32);
+        std::thread::Builder::new()
+            .name("notify".to_owned())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    dispatch(job);
+                }
+            })
+            .ok()?;
+        Some(tx)
+    })
+    .as_ref()
+}
+
+/// Raises a system notification on a single background worker: the first of
 /// this system's notifiers that runs. One that cannot be raised is not
 /// said, since the app's own line says the same thing. A debug build
 /// runs the program `LATTICE_NOTIFIER` names in their place, with the
@@ -119,28 +180,14 @@ pub fn show(title: &str, body: &str) {
     let _ = (title, body);
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let all = notifiers(title, body);
-        let test = if cfg!(debug_assertions) { std::env::var("LATTICE_NOTIFIER").ok().filter(|p| !p.is_empty()) } else { None };
-        let said = [text(title, TITLE_MAX), text(body, BODY_MAX)];
-        std::thread::spawn(move || {
-            if let Some(p) = test {
-                let _ = std::process::Command::new(p).args(said).status();
-                return;
-            }
-            for (program, args, env) in all {
-                let mut cmd = std::process::Command::new(program);
-                cmd.args(args).envs(env).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-                #[cfg(windows)]
-                {
-                    // no console window flashed up for it
-                    use std::os::windows::process::CommandExt;
-                    cmd.creation_flags(0x0800_0000);
-                }
-                if cmd.status().is_ok_and(|s| s.success()) {
-                    return;
-                }
-            }
-        });
+        let job = NotifyJob {
+            all: notifiers(title, body),
+            test: if cfg!(debug_assertions) { std::env::var("LATTICE_NOTIFIER").ok().filter(|p| !p.is_empty()) } else { None },
+            said: [text(title, TITLE_MAX), text(body, BODY_MAX)],
+        };
+        if let Some(tx) = notify_tx() {
+            let _ = tx.try_send(job);
+        }
     }
 }
 
@@ -206,6 +253,18 @@ mod tests {
             assert_eq!(*program, "gdbus");
             let dashes = args.iter().position(|a| a == "--").unwrap();
             assert_eq!((args.len(), args.last().map(String::as_str)), (dashes + 9, Some("-1")), "the eight arguments of Notify follow `--`");
+        }
+    }
+
+    #[test]
+    fn share_sanitizes_body_and_linux_escapes_pango() {
+        let stamp = r#"{"t":"~2026.11.19..10.00.00","op":"add","host":"~bus","path":"/x/know/vault/a/\u202ebad\nname/entry"}"#;
+        let s = share(stamp).unwrap();
+        assert!(!s.body.contains('\n') && !s.body.contains('\u{202e}'), "{:?}", s.body);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let all = notifiers("title", "<b>hi</b> & <a href='x'>go</a>");
+            assert_eq!(all[0].1.last().map(String::as_str), Some("&lt;b&gt;hi&lt;/b&gt; &amp; &lt;a href='x'&gt;go&lt;/a&gt;"));
         }
     }
 }

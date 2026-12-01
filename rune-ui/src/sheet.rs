@@ -83,23 +83,30 @@ pub fn parse(src: &str) -> Vec<Sheet> {
     let mut cell: Option<(String, usize)> = None;
     // inside a paragraph of the cell, and inside a note on it (not shown)
     let (mut para, mut note) = (false, 0usize);
+    // in a full ODF document, collect only direct <table:table> sheets inside <office:spreadsheet>
+    let (mut in_doc, mut in_spreadsheet, mut table_depth) = (false, 0usize, 0usize);
     let mut i = 0;
     while let Some(lt) = src[i..].find('<') {
         let at = i + lt;
-        if para && note == 0 {
+        if para && note == 0 && table_depth == 1 {
             if let Some((text, _)) = &mut cell {
                 unescape(&src[i..at], text);
             }
         }
-        // a comment is not shown, and a CDATA section is text as it stands: neither is a tag, whatever is inside it
+        // a comment or processing instruction is not shown, and a CDATA section is text as it stands
         if src[at..].starts_with("<!--") {
-            let Some(end) = src[at..].find("-->") else { break };
-            i = at + end + 3;
+            let Some(end) = src[at + 4..].find("-->") else { break };
+            i = at + 4 + end + 3;
+            continue;
+        }
+        if src[at..].starts_with("<?") {
+            let Some(end) = src[at + 2..].find("?>") else { break };
+            i = at + 2 + end + 2;
             continue;
         }
         if let Some(raw) = src[at..].strip_prefix("<![CDATA[") {
             let Some(end) = raw.find("]]>") else { break };
-            if para && note == 0 {
+            if para && note == 0 && table_depth == 1 {
                 if let Some((text, _)) = &mut cell {
                     text.push_str(&raw[..end]);
                 }
@@ -107,31 +114,50 @@ pub fn parse(src: &str) -> Vec<Sheet> {
             i = at + 9 + end + 3;
             continue;
         }
-        let Some(gt) = src[at..].find('>') else { break };
-        let tag = &src[at + 1..at + gt];
-        i = at + gt + 1;
+        let Some(end) = crate::odf::tag_end(src, at) else { break };
+        let tag = &src[at + 1..end - 1];
+        i = end;
         let closing = tag.starts_with('/');
-        let empty = tag.ends_with('/');
+        let empty = !closing && tag.ends_with('/');
         let name = tag.trim_start_matches('/').split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
         match (name, closing) {
-            ("table:table", false) => sheets.push(Sheet { name: attr(tag, "table:name").unwrap_or_default(), rows: Vec::new() }),
-            ("table:table-row", false) => {
+            ("office:document" | "office:document-content", false) => in_doc = true,
+            ("office:spreadsheet", false) if !empty => in_spreadsheet += 1,
+            ("office:spreadsheet", true) => in_spreadsheet = in_spreadsheet.saturating_sub(1),
+            ("table:table", false) if !in_doc || in_spreadsheet > 0 => {
+                if table_depth == 0 {
+                    sheets.push(Sheet { name: attr(tag, "table:name").unwrap_or_default(), rows: Vec::new() });
+                }
+                if !empty {
+                    table_depth += 1;
+                }
+            }
+            ("table:table", true) if table_depth > 0 => {
+                if table_depth == 1 {
+                    end_cell(&mut row, &mut cell);
+                    end_row(&mut sheets, &mut row);
+                    para = false;
+                    note = 0;
+                }
+                table_depth -= 1;
+            }
+            ("table:table-row", false) if table_depth == 1 && note == 0 => {
                 row = Some((Vec::new(), repeat(tag, "table:number-rows-repeated")));
                 if empty {
                     end_row(&mut sheets, &mut row);
                 }
             }
-            ("table:table-row", true) => end_row(&mut sheets, &mut row),
-            ("table:table-cell" | "table:covered-table-cell", false) => {
+            ("table:table-row", true) if table_depth == 1 && note == 0 => end_row(&mut sheets, &mut row),
+            ("table:table-cell" | "table:covered-table-cell", false) if table_depth == 1 && note == 0 => {
                 cell = Some((String::new(), repeat(tag, "table:number-columns-repeated")));
                 if empty {
                     end_cell(&mut row, &mut cell);
                 }
             }
-            ("table:table-cell" | "table:covered-table-cell", true) => end_cell(&mut row, &mut cell),
-            ("office:annotation", false) if !empty => note += 1,
-            ("office:annotation", true) => note = note.saturating_sub(1),
-            ("text:p", false) if note == 0 => {
+            ("table:table-cell" | "table:covered-table-cell", true) if table_depth == 1 && note == 0 => end_cell(&mut row, &mut cell),
+            ("office:annotation", false) if table_depth == 1 && !empty => note += 1,
+            ("office:annotation", true) if table_depth == 1 => note = note.saturating_sub(1),
+            ("text:p", false) if table_depth == 1 && note == 0 => {
                 if let Some((text, _)) = &mut cell {
                     if !text.is_empty() {
                         text.push('\n');
@@ -139,13 +165,13 @@ pub fn parse(src: &str) -> Vec<Sheet> {
                     para = !empty;
                 }
             }
-            ("text:p", true) => para = false,
-            ("text:s", false) if para && note == 0 => {
+            ("text:p", true) if table_depth == 1 && note == 0 => para = false,
+            ("text:s", false) if table_depth == 1 && para && note == 0 => {
                 if let Some((text, _)) = &mut cell {
                     text.push_str(&" ".repeat(repeat(tag, "text:c").min(1000)));
                 }
             }
-            ("text:line-break", false) | ("text:tab", false) if para && note == 0 => {
+            ("text:line-break", false) | ("text:tab", false) if table_depth == 1 && para && note == 0 => {
                 if let Some((text, _)) = &mut cell {
                     text.push(if name == "text:tab" { '\t' } else { '\n' });
                 }
@@ -562,13 +588,20 @@ fn cell_xml(src: &str, old: Option<&El>, pad: &str, v: &Put, care: Care, calcext
     let tag = old.map_or("", |o| &src[o.start..o.open_end]);
     let had = attrs(tag);
     let raw = |k: &str| had.iter().find(|(n, _)| *n == k).map(|(_, at)| &tag[at.clone()]);
+    let decoded = |k: &str| {
+        raw(k).map(|s| {
+            let mut out = String::new();
+            unescape(s, &mut out);
+            out
+        })
+    };
     let mut a = String::new();
     // the style the write gives it, else the one it had
-    if let Some(st) = v.st.as_deref().or(raw("table:style-name")) {
-        a.push_str(&format!(" table:style-name=\"{st}\""));
+    if let Some(st) = v.st.as_deref().map(str::to_owned).or_else(|| decoded("table:style-name")) {
+        a.push_str(&format!(" table:style-name=\"{}\"", esc_attr(&st)));
     }
-    if let Some(val) = raw("table:content-validation-name") {
-        a.push_str(&format!(" table:content-validation-name=\"{val}\""));
+    if let Some(val) = decoded("table:content-validation-name") {
+        a.push_str(&format!(" table:content-validation-name=\"{}\"", esc_attr(&val)));
     }
     if let Some(f) = &v.f {
         a.push_str(&format!(" table:formula=\"{}\"", esc_attr(f)));
@@ -592,7 +625,8 @@ fn cell_xml(src: &str, old: Option<&El>, pad: &str, v: &Put, care: Care, calcext
             (vt, _) => {
                 // money is in the currency the cell had, or dollars
                 if vt == "currency" {
-                    a.push_str(&format!(" office:currency=\"{}\"", raw("office:currency").unwrap_or("USD")));
+                    let cur = decoded("office:currency").unwrap_or_else(|| "USD".to_owned());
+                    a.push_str(&format!(" office:currency=\"{}\"", esc_attr(&cur)));
                 }
                 a.push_str(&format!(" office:value=\"{}\"", num_attr(n)));
             }
@@ -603,7 +637,9 @@ fn cell_xml(src: &str, old: Option<&El>, pad: &str, v: &Put, care: Care, calcext
         }
     }
     for (k, at) in had.iter().filter(|(k, _)| !VALUE_ATTRS.contains(k) && *k != "table:content-validation-name" && (care == Care::Result || !MATRIX_ATTRS.contains(k))) {
-        a.push_str(&format!(" {k}=\"{}\"", &tag[at.clone()]));
+        let mut val = String::new();
+        unescape(&tag[at.clone()], &mut val);
+        a.push_str(&format!(" {k}=\"{}\"", esc_attr(&val)));
     }
     // what the cell held that is not its text: a note, a picture
     let keep: String = match old {
@@ -785,7 +821,7 @@ pub fn book(src: &str) -> Result<Book, String> {
                 let err = get("calcext:value-type").as_deref() == Some("error");
                 // ponytail: a cell's text is read by the grid's own reader, one cell at a time. A reader of its own if a large sheet is slow to change
                 let text = if cell.open_end == cell.end { String::new() } else { parse(&format!("<table:table><table:table-row><table:table-cell>{}</table:table-row></table:table>", &src[cell.open_end..cell.end])).first().and_then(|s| s.rows.first()?.first().cloned()).unwrap_or_default() };
-                let num = |k: &str| get(k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|n| !n.is_nan());
+                let num = |k: &str| get(k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|n| n.is_finite());
                 let v = match vt.as_str() {
                     "" => None,
                     "string" => Some(Val::Str(get("office:string-value").filter(|_| !err).unwrap_or_else(|| text.clone()))),
@@ -1014,8 +1050,7 @@ pub fn put_cells(src: &str, sheet: usize, edits: &std::collections::BTreeMap<usi
     let last = rows.last();
     let sep = last.map_or(String::new(), |l| gap(src, l.start));
     let style = last.and_then(|l| {
-        let tag = &src[l.start..l.open_end];
-        attrs(tag).into_iter().find(|(k, _)| *k == "table:style-name").map(|(_, at)| format!(" table:style-name=\"{}\"", &tag[at]))
+        attr(&src[l.start + 1..l.open_end], "table:style-name").map(|s| format!(" table:style-name=\"{}\"", esc_attr(&s)))
     });
     let style = style.unwrap_or_default();
     let mut new = String::new();
@@ -1277,20 +1312,20 @@ pub fn from_csv(src: &str) -> Result<String, String> {
                     }
                     _ => {
                         out.push_str("     <table:table-cell office:value-type=\"string\" calcext:value-type=\"string\">");
-                        for (i, line) in v.split('\n').enumerate() {
-                            out.push_str(if i == 0 { "<text:p>" } else { "</text:p><text:p>" });
-                            escape(line.trim_end_matches('\r'), &mut out);
+                        let normalized = v.replace("\r\n", "\n").replace('\r', "");
+                        for p in paragraphs(&normalized) {
+                            out.push_str(&p);
                         }
-                        out.push_str("</text:p></table:table-cell>\n");
+                        out.push_str("</table:table-cell>\n");
                     }
                 }
             } else {
                 out.push_str("     <table:table-cell office:value-type=\"string\" calcext:value-type=\"string\">");
-                for (i, line) in v.split('\n').enumerate() {
-                    out.push_str(if i == 0 { "<text:p>" } else { "</text:p><text:p>" });
-                    escape(line.trim_end_matches('\r'), &mut out);
+                let normalized = v.replace("\r\n", "\n").replace('\r', "");
+                for p in paragraphs(&normalized) {
+                    out.push_str(&p);
                 }
-                out.push_str("</text:p></table:table-cell>\n");
+                out.push_str("</table:table-cell>\n");
             }
         }
         if row.is_empty() {
@@ -1992,5 +2027,37 @@ mod tests {
  </office:spreadsheet></office:body>
 </office:document>"#;
         assert_eq!(export_csv(crafted, 0).unwrap(), "'=cmd,\"'=HYPERLINK(\"\"x\"\")\",-5\r\n");
+    }
+
+    #[test]
+    fn parse_ignores_tables_outside_spreadsheet_handles_gt_in_attrs_and_csv_preserves_spaces() {
+        let doc = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:o" xmlns:table="urn:t" xmlns:text="urn:x">
+ <office:master-styles><table:table table:name="Master"><table:table-row><table:table-cell><text:p>hdr</text:p></table:table-cell></table:table-row></table:table></office:master-styles>
+ <office:body><office:spreadsheet>
+  <table:table table:name="Real">
+   <table:table-row>
+    <table:table-cell table:formula="of:=IF([.A1]>1;2;3)" table:number-columns-repeated="2" office:value-type="float" office:value="inf"><text:p>2</text:p></table:table-cell>
+    <table:table-cell table:style-name='st&amp;"1"' table:custom='a"b'><text:p>ok</text:p></table:table-cell>
+   </table:table-row>
+  </table:table>
+ </office:spreadsheet></office:body>
+</office:document>"#;
+        let shown = parse(doc);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].name, "Real");
+        assert_eq!(shown[0].rows[0], vec!["2", "2", "ok"]);
+        // Non-finite office:value ("inf") must not enter the model as f64::INFINITY.
+        let model = book(doc).unwrap();
+        assert_eq!(model.at(0, 0, 0).unwrap().v, Some(Val::Num(0.0)));
+        // Rewriting a cell with single-quoted attrs containing quotes and ampersands stays well-formed.
+        let edited = set_cell(doc, 0, 0, 2, "next").unwrap();
+        assert!(elements(&edited, 0, edited.len()).is_ok(), "{edited}");
+        assert!(edited.contains("table:style-name=\"st&amp;&quot;1&quot;\""), "{edited}");
+        assert!(edited.contains("table:custom=\"a&quot;b\""), "{edited}");
+        // CSV string cells preserve leading/consecutive spaces and tabs via ODF text:s / text:tab.
+        let fods = from_csv("\"  a  b\tc\"\n").unwrap();
+        assert!(fods.contains("<text:s") && fods.contains("<text:tab/>"), "{fods}");
+        assert_eq!(parse(&fods)[0].rows[0][0], "  a  b\tc");
     }
 }

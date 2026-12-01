@@ -2376,8 +2376,18 @@ fn flip(s: &mut App) {
     if !leave_edit(s) {
         return;
     }
+    if !s.memory {
+        park_tab(s);
+    }
     remote_cancel(s);
     clear_wave2_screens(s);
+    s.settings = None;
+    s.forum = None;
+    (s.access, s.inbox, s.shared_open, s.exploring) = (false, false, false, false);
+    s.find = None;
+    s.scrub = None;
+    s.page_err = None;
+    s.page_req.cancel();
     s.session.cancel_drawings();
     flip_quiet(s);
     s.open = None;
@@ -2392,8 +2402,13 @@ fn flip(s: &mut App) {
     s.query = TextEdit::new("");
     refilter(s);
     s.inspector = s.inspector.clone().collapsed();
-    sync_map(s);
-    sync_sheet(s);
+    if !s.memory && s.tab < s.tabs.len() {
+        let front = s.tab;
+        load_tab(s, front);
+    } else {
+        sync_map(s);
+        sync_sheet(s);
+    }
 }
 
 /// The swap alone, for work on the half that is not showing.
@@ -3038,9 +3053,17 @@ fn confirm(s: &mut App) {
     }
     if let Prompt::Link(t) = &p {
         let url = t.text.trim();
-        if !url.is_empty() && !url.contains(char::is_whitespace) {
-            s.edit.set_link(Some(url));
+        if url.is_empty() || url.contains(char::is_whitespace) {
+            s.note = "enter a link URL with no spaces".into();
+            s.prompt = Some(p);
+            return;
         }
+        if s.edit.anchor == s.edit.focus && s.edit.active_link().is_none() {
+            s.note = "select text to link first".into();
+            s.edit.focused = true;
+            return;
+        }
+        s.edit.set_link(Some(url));
         s.edit.focused = true;
         return;
     }
@@ -5161,9 +5184,17 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit) -> El {
                         .help("Remove this table row")
                         .on_press(|s: &mut App| {
                             writer_mutate(s, |doc, cur| {
-                                let Some(writer::BlockPath::TableCell { path, row, .. }) = cur else { return (false, None) };
+                                let Some(writer::BlockPath::TableCell { path, row, col, .. }) = cur else { return (false, None) };
                                 let ti = writer::top_index(path);
-                                (doc.table_del_row(ti, *row), Some(writer::BlockPath::Top(ti)))
+                                let ok = doc.table_del_row(ti, *row);
+                                let next = if ok {
+                                    let row_idx = (*row).saturating_sub(1);
+                                    let cand = writer::BlockPath::TableCell { path: path.clone(), row: row_idx, col: *col, block: 0 };
+                                    if doc.block_at(&cand).is_some() { cand } else { writer::BlockPath::Top(ti) }
+                                } else {
+                                    writer::BlockPath::Top(ti)
+                                };
+                                (ok, Some(next))
                             });
                         })
                         .build(k)
@@ -5435,6 +5466,12 @@ fn pick_cell(s: &mut App, r: usize, c: usize) {
 
 /// Picks a cell, or extends the selection rectangle from the anchor when `extend` (Shift) is held.
 fn pick_cell_ex(s: &mut App, r: usize, c: usize, extend: bool) {
+    if !extend
+        && s.sheet.as_ref().is_some_and(|v| v.cursor.is_some() && v.cursor != Some((r, c)) && v.entry.text != v.entry_was)
+        && page_changes(s)
+    {
+        commit_cell_in_place(s);
+    }
     let sess = &mut s.session;
     let Some(v) = &mut sess.sheet else { return };
     if extend && v.cursor.is_some() {
@@ -5450,37 +5487,48 @@ fn pick_cell_ex(s: &mut App, r: usize, c: usize, extend: bool) {
     v.entry.focused = true;
 }
 
-/// Puts what was typed into the picked cell and saves the page, then
-/// picks the cell below, as a spreadsheet does.
-fn commit_cell(s: &mut App) {
-    let (Some(p), Some(v)) = (s.open.clone(), &s.sheet) else { return };
-    let Some((r, c)) = v.cursor else { return };
+/// Commits the active cell edit in place without moving the cursor.
+fn commit_cell_in_place(s: &mut App) -> bool {
+    let (Some(p), Some(v)) = (s.open.clone(), &s.sheet) else { return false };
+    let Some((r, c)) = v.cursor else { return false };
     if !page_changes(s) || v.name != p.name {
         s.note = "this spreadsheet is not changed here".into();
-        return;
+        return false;
     }
     // left as it was: nothing is written, and a formula is not typed over itself
     if v.entry.text == v.entry_was {
-        pick_cell(s, r + 1, c);
-        return;
+        return true;
     }
     // the value or the formula goes in, and every formula that reads the cell is worked out again
     // what an earlier change left unworked is told to this one: the engine is made anew at each change, and would else work a formula out from a cell it once knew to be stale and say it was done
     let stale: Vec<(usize, usize, usize)> = v.stale.iter().copied().collect();
     match guarded(|| calc::enter_knowing(&p.body, v.at, r, c, &v.entry.text, &stale)) {
-        Err(why) => s.note = format!("not changed: {why}"),
+        Err(why) => {
+            s.note = format!("not changed: {why}");
+            false
+        }
         Ok(got) => {
             if let Some(v) = &mut s.sheet {
                 got.done.iter().for_each(|k| {
                     v.stale.remove(k);
                 });
                 v.stale.extend(got.stale);
+                v.entry_was = v.entry.text.clone();
             }
             if got.body != p.body {
                 save_body(s, p, got.body);
             }
-            pick_cell(s, r + 1, c);
+            true
         }
+    }
+}
+
+/// Puts what was typed into the picked cell and saves the page, then
+/// picks the cell below, as a spreadsheet does.
+fn commit_cell(s: &mut App) {
+    let Some((r, c)) = s.sheet.as_ref().and_then(|v| v.cursor) else { return };
+    if commit_cell_in_place(s) {
+        pick_cell(s, r + 1, c);
     }
 }
 
@@ -5828,12 +5876,25 @@ fn add_sheet(s: &mut App) {
 /// Saves the open page with a new text, made by a change where it is read.
 fn save_body(s: &mut App, p: Page, body: String) {
     let base = p.rev;
+    let claimed = claim(s, &p);
+    let memory = s.memory;
     let page = Page { body, ..p };
+    let own = s.remote.is_none() && s.conn.is_some();
+    let waits_as = if memory { api::know_queue_name(&page.name) } else { page.name.clone() };
+    if own && (s.offline.is_some() || s.queue.contains_key(&waits_as) || s.drain_req.is_pending() || api::held_by(&s.ops, &waits_as) || saving(s)) {
+        queue_save(s, page, claimed, memory);
+        if s.offline.is_none() && !saving(s) {
+            drain(s);
+        }
+        return;
+    }
     match s.conn.clone() {
         Some(c) => {
-            (s.save_for, s.save_half) = (Some(page.name.clone()), Some(s.memory));
+            let at = api::since_epoch().map_or(0, |d| d.as_secs());
+            s.save_sent = own.then(|| (page.clone(), claimed, memory, at));
+            (s.save_for, s.save_half) = (Some(page.name.clone()), own.then_some(memory));
             s.save_req.request((c, page), move |(c, mut p)| {
-                p.rev = c.save(&p, Some(base))?;
+                p.rev = c.save(&p, claimed)?;
                 Ok(p)
             })
         }
@@ -7207,6 +7268,12 @@ fn style_tlon_links(view: Markdown, groups: &tlon::GroupsIndex, k: &Kit) -> Mark
     .link_help(move |url| tlon::parse_url(url).map(|r| r.tooltip(&help_groups)))
 }
 
+/// Transforms raw Markdown through the exact reader pipeline (shallow unwrap, HTML display,
+/// wikilink rewriting, and Tlon group link rewriting) so reader, find, and outline agree.
+fn reader_src(body: &str, s: &App) -> String {
+    tlon::rewrite_markdown(&md::wikilinks(&md::html_shown(&md::shallow(body)), &|n| ghost(s, n)), &s.tlon_groups)
+}
+
 /// A Markdown page as the reader shows it: wiki links, ghost links, and
 /// the pictures had so far. Memoized by `id` so virtual-scroll commits in
 /// the sidebar tree (or unrelated chrome updates) never re-parse or rebuild
@@ -7233,10 +7300,14 @@ fn reader(id: &str, body: &str, s: &App, k: &Kit, found: bool) -> El {
     let version = (body, &s.names, &s.other.1, s.pics_gen, s.tlon_groups_rev, found, find_key, s.outline_at, interactive_tasks, &remote_blocks, &style);
     rune::memo(id, version, || {
         let pics = s.pics.clone();
-        let src = tlon::rewrite_markdown(&md::wikilinks(&md::html_shown(&md::shallow(body)), &|n| ghost(s, n)), &s.tlon_groups);
+        let src = reader_src(body, s);
         // what find matches is marked, the current one apart from the rest
         let mut marks: Vec<(Vec<std::ops::Range<usize>>, rune_kit::Highlight)> = match s.find.as_ref().filter(|_| found) {
-            Some(q) => find_in(&src, &q.text).into_iter().enumerate().map(|(i, m)| (m, if i == s.find_at { rune_kit::Highlight::current() } else { rune_kit::Highlight::new() })).collect(),
+            Some(q) => {
+                let hits = find_in(&src, &q.text);
+                let cur = hits.len().saturating_sub(1).min(s.find_at);
+                hits.into_iter().enumerate().map(|(i, m)| (m, if i == cur { rune_kit::Highlight::current() } else { rune_kit::Highlight::new() })).collect()
+            }
             None => Vec::new(),
         };
         // blocks another window is currently editing are tinted in the reader too
@@ -7253,6 +7324,7 @@ fn reader(id: &str, body: &str, s: &App, k: &Kit, found: bool) -> El {
         if let Some(h) = s.outline_at.and_then(|i| outline::outline(&src, "md").into_iter().nth(i)).filter(|h| !h.words.is_empty()) {
             marks.push((vec![h.words], rune_kit::Highlight::new().key("md-outline")));
         }
+        let tasks_aligned = interactive_tasks && md::task_states(&src).len() == md::task_states(body).len();
         let src_for_task = src.clone();
         let mut view = style_tlon_links(
             Markdown::new(src)
@@ -7265,7 +7337,7 @@ fn reader(id: &str, body: &str, s: &App, k: &Kit, found: bool) -> El {
             &s.tlon_groups,
             k,
         );
-        if interactive_tasks {
+        if tasks_aligned {
             view = view.on_task(move |s: &mut App, _block_key, marker_offset, new_checked| {
                 toggle_md_task(s, &src_for_task, marker_offset, new_checked);
             });
@@ -7335,7 +7407,9 @@ fn edit_matches(s: &App) -> Vec<std::ops::Range<usize>> {
 /// The editor's marks for what find matches: a wash behind each, and a
 /// stronger one behind the current. Paint only, so nothing moves.
 fn find_spans(s: &App, k: &Kit) -> Vec<Span> {
-    edit_matches(s).into_iter().enumerate().map(|(i, r)| Span::new(r.start, r.end).bg(k.c.text_accent.alpha(if i == s.find_at { 0.55 } else { 0.22 }), 1.0)).collect()
+    let hits = edit_matches(s);
+    let cur = hits.len().saturating_sub(1).min(s.find_at);
+    hits.into_iter().enumerate().map(|(i, r)| Span::new(r.start, r.end).bg(k.c.text_accent.alpha(if i == cur { 0.55 } else { 0.22 }), 1.0)).collect()
 }
 
 /// What find looks through: the text being edited, a Markdown page as
@@ -7494,7 +7568,7 @@ fn source_matches(s: &App) -> Vec<std::ops::Range<usize>> {
 fn find_count(s: &App) -> usize {
     match (find_where(s), &s.find, &s.open) {
         (FindIn::Editor, ..) => edit_matches(s).len(),
-        (FindIn::Reader, Some(q), Some(p)) => find_in(&md::wikilinks(read_md(s, p).unwrap_or_default(), &|n| ghost(s, n)), &q.text).len(),
+        (FindIn::Reader, Some(q), Some(p)) => find_in(&reader_src(read_md(s, p).unwrap_or_default(), s), &q.text).len(),
         #[cfg(not(target_arch = "wasm32"))]
         (FindIn::Web, ..) => s.web.find_ys.len(),
         (FindIn::Sheet, ..) => sheet_matches(s).len(),
@@ -7568,7 +7642,7 @@ fn find_step(s: &mut App, by: isize, tx: &mut Tx) {
 }
 
 /// Replaces the current Find match in the active editor and advances to the next match.
-fn find_replace_one(s: &mut App, tx: &mut Tx) -> bool {
+fn find_replace_one(s: &mut App, _tx: &mut Tx) -> bool {
     if !s.editing || find_where(s) != FindIn::Editor {
         return false;
     }
@@ -7598,12 +7672,13 @@ fn find_replace_one(s: &mut App, tx: &mut Tx) -> bool {
         let nr = &next_matches[next_idx];
         s.edit.set_selection(nr.start, nr.end);
     }
-    editor_reveal(s, tx);
+    // Defer reveal until the next frame redraws the updated editor spans.
+    s.edit_reveal_pending = true;
     true
 }
 
 /// Replaces all Find matches in the active editor as a single undoable edit.
-fn find_replace_all(s: &mut App, tx: &mut Tx) -> usize {
+fn find_replace_all(s: &mut App, _tx: &mut Tx) -> usize {
     if !s.editing || find_where(s) != FindIn::Editor {
         return 0;
     }
@@ -7626,7 +7701,7 @@ fn find_replace_all(s: &mut App, tx: &mut Tx) -> usize {
     });
     s.find_at = 0;
     s.note = format!("replaced {count} occurrence{}", if count == 1 { "" } else { "s" });
-    editor_reveal(s, tx);
+    s.edit_reveal_pending = true;
     count
 }
 
@@ -7649,12 +7724,19 @@ fn find_bar(q: &TextEdit, s: &App, k: &Kit) -> El {
             if find_where(s) == FindIn::Web {
                 s.web.find_jump = true;
             }
-            if find_where(s) == FindIn::Writer {
-                if let Some((_, key)) = writer_matches(s).into_iter().next() {
-                    tx.scroll_into_view(key);
+            match find_where(s) {
+                FindIn::Editor => {
+                    if let Some(r) = edit_matches(s).into_iter().next() {
+                        s.edit.set_selection(r.start, r.end);
+                        s.edit_reveal_pending = true;
+                    }
                 }
-            } else {
-                tx.scroll_into_view(Markdown::highlight_key(0));
+                FindIn::Writer => {
+                    if let Some((_, key)) = writer_matches(s).into_iter().next() {
+                        tx.scroll_into_view(key);
+                    }
+                }
+                _ => tx.scroll_into_view(Markdown::highlight_key(0)),
             }
         })
         .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| match ev.key {
@@ -7675,7 +7757,9 @@ fn find_bar(q: &TextEdit, s: &App, k: &Kit) -> El {
         })
         .build(k)
         .key("find-field")
-        .w(280.0);
+        .grow(1.0)
+        .min_w(120.0)
+        .max_w(280.0);
     let find_row = row()
         .w_full()
         .gap(8.0)
@@ -7684,9 +7768,12 @@ fn find_bar(q: &TextEdit, s: &App, k: &Kit) -> El {
         .child(text(says).key("find-count").font(k.ty.small).color(k.c.text_muted).grow(1.0))
         .child(Button::new("Previous").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(n == 0).on_press_tx(|s: &mut App, tx| find_step(s, -1, tx)).build(k).key("find-prev"))
         .child(Button::new("Next").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(n == 0).on_press_tx(|s: &mut App, tx| find_step(s, 1, tx)).build(k).key("find-next"))
-        .child(Button::new("×").control_size(ControlSize::Small).variant(ButtonVariant::GhostFaint).help("Close find").on_press(|s: &mut App| {
+        .child(Button::new("×").control_size(ControlSize::Small).variant(ButtonVariant::GhostFaint).help("Close find").on_press_tx(|s: &mut App, tx| {
             s.find = None;
             s.find_replace.focused = false;
+            if s.editing {
+                tx.focus_when_shown(FIELD, false);
+            }
         }).build(k).key("find-close"));
     if s.editing && find_where(s) == FindIn::Editor {
         let rep_field = TextInput::new(&s.find_replace)
@@ -7707,7 +7794,9 @@ fn find_bar(q: &TextEdit, s: &App, k: &Kit) -> El {
             })
             .build(k)
             .key("find-replace-field")
-            .w(280.0);
+            .grow(1.0)
+            .min_w(120.0)
+            .max_w(280.0);
         let rep_row = row()
             .key("find-replace-row")
             .w_full()
@@ -7749,12 +7838,26 @@ fn links_view(s: &App, k: &Kit, back: bool) -> El {
     };
     let line = |name: &str, key: String, ghost: bool| {
         let to = name.to_owned();
-        row().w_full().child(Button::new(if ghost { format!("{name}  (not written)") } else { name.to_owned() }).control_size(ControlSize::Small).variant(if ghost { ButtonVariant::GhostFaint } else { ButtonVariant::Ghost }).on_press_tx(move |s: &mut App, tx| {
-            go(s, &to);
-            if s.editing {
-                tx.focus_when_shown(FIELD, false);
-            }
-        }).build(k).key(key))
+        let label = if ghost { format!("{name}  (not written)") } else { name.to_owned() };
+        row()
+            .key(key)
+            .role("button")
+            .label(label.clone())
+            .help_when_truncated(label.clone())
+            .w_full()
+            .min_w(0.0)
+            .h(26.0)
+            .px(6.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .hover(c.hover)
+            .on_press_tx(move |s: &mut App, tx| {
+                go(s, &to);
+                if s.editing {
+                    tx.focus_when_shown(FIELD, false);
+                }
+            })
+            .child(text(label).font(k.ty.small).color(if ghost { c.text_faint } else { c.text_base }).truncate().grow(1.0).min_w(0.0))
     };
     // one tab for the links that come here and one for those that go out, as on the web
     let list = if back {
@@ -7779,14 +7882,22 @@ fn links_view(s: &App, k: &Kit, back: bool) -> El {
                     continue;
                 }
                 let to = href.clone();
-                out = out.child(row().w_full().child(
-                    Button::new(href.clone())
-                        .control_size(ControlSize::Small)
-                        .variant(ButtonVariant::Ghost)
+                out = out.child(
+                    row()
+                        .key(format!("out-fodt-{i}"))
+                        .role("button")
+                        .label(href.clone())
+                        .help_when_truncated(href.clone())
+                        .w_full()
+                        .min_w(0.0)
+                        .h(26.0)
+                        .px(6.0)
+                        .center_y()
+                        .radius(k.radius.sm)
+                        .hover(c.hover)
                         .on_press_tx(move |s: &mut App, tx| follow(s, &to, tx))
-                        .build(k)
-                        .key(format!("out-fodt-{i}")),
-                ));
+                        .child(text(href.clone()).font(k.ty.small).color(c.text_base).truncate().grow(1.0).min_w(0.0)),
+                );
             }
             if hrefs.iter().all(|h| !writer::safe_href(h)) {
                 out = out.child(text("No links in this document.").font(k.ty.small).color(c.text_faint));
@@ -7841,11 +7952,55 @@ fn pane_tab(s: &mut App, tab: rpane::Tab) {
     load_links(s);
 }
 
+/// Headings from the rich editor, skipping `Block::Code` paragraphs so `# comments` inside
+/// code blocks are not mistaken for Markdown headings.
+fn rich_outline(e: &TextEdit) -> Vec<outline::Heading> {
+    let mut out = Vec::new();
+    for (idx, p) in e.paragraphs().into_iter().enumerate() {
+        if p.block != Block::Paragraph {
+            continue;
+        }
+        let line = &e.text[p.range.clone()];
+        let hashes = line.len() - line.trim_start_matches('#').len();
+        if !(1..=6).contains(&hashes) {
+            continue;
+        }
+        let rest = &line[hashes..];
+        if !rest.is_empty() && !rest.starts_with(' ') && !rest.starts_with('\t') {
+            continue;
+        }
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        let text = trimmed.trim_end_matches([' ', '\t', '#']).trim_end().to_owned();
+        let ws = rest.len() - trimmed.len();
+        let w_start = p.range.start + hashes + ws;
+        let w_end = (w_start + text.len()).min(p.range.end);
+        out.push(outline::Heading {
+            level: hashes,
+            text,
+            line: idx + 1,
+            at: p.range.start,
+            words: w_start..w_end,
+        });
+    }
+    out
+}
+
 /// The open page's headings: those of what is being typed while
 /// editing, and of the page as it stands otherwise.
 fn outline_of(s: &App) -> std::rc::Rc<[outline::Heading]> {
     let Some(p) = &s.open else { return std::rc::Rc::from([]) };
-    let text = if s.editing { s.edit.text.as_str() } else { p.body.as_str() };
+    if s.editing && s.rich && p.kind == "md" {
+        return rich_outline(&s.edit).into();
+    }
+    let transformed;
+    let text = if s.editing {
+        s.edit.text.as_str()
+    } else if p.kind == "md" {
+        transformed = reader_src(&p.body, s);
+        transformed.as_str()
+    } else {
+        p.body.as_str()
+    };
     thread_local! {
         static LAST: std::cell::RefCell<(String, String, std::rc::Rc<[outline::Heading]>)> = std::cell::RefCell::new((String::new(), String::new(), std::rc::Rc::from([])));
     }
@@ -7893,21 +8048,23 @@ fn outline_view(s: &App, k: &Kit) -> El {
     let mut rows = col().key("outline-rows").w_full().gap(1.0);
     for (i, h) in heads.iter().enumerate() {
         let on = !s.editing && s.outline_at == Some(i);
-        rows = rows.child(
-            row()
-                .key(format!("ol-{i}"))
-                .role("button")
-                .label(format!("{}, heading level {}", outline::shown(h), h.level))
-                .w_full()
-                .h(26.0)
-                .pl(6.0 + 12.0 * (h.level as f32 - 1.0))
-                .pr(6.0)
-                .center_y()
-                .radius(k.radius.sm)
-                .fill(if on { k.selection() } else { rune::Color::TRANSPARENT })
-                .on_press_tx(move |s: &mut App, tx| go_heading(s, i, tx))
-                .child(text(outline::shown(h).to_owned()).font(if h.level == 1 { k.ty.small_medium } else { k.ty.small }).color(if h.text.is_empty() { c.text_faint } else { c.text_base }).truncate().grow(1.0).min_w(0.0)),
-        );
+        let mut item = row()
+            .key(format!("ol-{i}"))
+            .role("button")
+            .label(format!("{}, heading level {}", outline::shown(h), h.level))
+            .w_full()
+            .h(26.0)
+            .pl(6.0 + 12.0 * (h.level as f32 - 1.0))
+            .pr(6.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .fill(if on { k.selection() } else { rune::Color::TRANSPARENT })
+            .on_press_tx(move |s: &mut App, tx| go_heading(s, i, tx))
+            .child(text(outline::shown(h).to_owned()).font(if h.level == 1 { k.ty.small_medium } else { k.ty.small }).color(if h.text.is_empty() { c.text_faint } else { c.text_base }).truncate().grow(1.0).min_w(0.0));
+        if !on {
+            item = item.hover(c.hover);
+        }
+        rows = rows.child(item);
     }
     col().key("outline").w_full().h_full().min_h(0.0).padding(8.0).child(rows).scroll(ScrollSpec { stick_bottom: false })
 }
@@ -8112,13 +8269,9 @@ fn restore(s: &mut App) {
         });
         return;
     }
-    let base = cur.rev;
-    let p = Page { name: old.name, body: old.body, kind: cur.kind.clone(), rev: base };
-    (s.save_for, s.save_half) = (Some(p.name.clone()), Some(false));
-    s.save_req.request((c, p), move |(c, mut p)| {
-        p.rev = c.save(&p, Some(base))?;
-        Ok(p)
-    });
+    let cur = cur.clone();
+    let p = Page { name: old.name, body: cur.body, kind: cur.kind, rev: cur.rev };
+    save_body(s, p, old.body);
 }
 
 fn show_page(s: &mut App, name: &str) {
@@ -8138,8 +8291,11 @@ fn show_page(s: &mut App, name: &str) {
     (s.stale, s.moved_changed) = (false, false);
     // the page is read again, with its revision
     s.unclaimed = None;
+    s.find_at = 0;
     if let Some(p) = s.cache.get(name) {
         s.open = Some(p.clone());
+    } else {
+        s.open = None;
     }
     // the page to show when its text arrives, if it is not kept yet
     s.want = (!s.cache.contains_key(name)).then(|| name.to_owned());
@@ -8224,6 +8380,10 @@ fn accept_link(s: &mut App, start: usize, name: &str) {
     let closed = s.edit.text[caret..].starts_with("]]");
     s.edit.set_selection(start, caret);
     s.edit.insert(&if closed { name.to_owned() } else { format!("{name}]]") });
+    if closed && s.edit.text[s.edit.focus..].starts_with("]]") {
+        let after = s.edit.focus + 2;
+        s.edit.set_caret(after);
+    }
     s.ac_at = 0;
 }
 
@@ -8255,6 +8415,7 @@ fn vim_put(e: &mut TextEdit, b: &vim::Buf) {
         let suf = e.text.bytes().rev().zip(new.bytes().rev()).take(max).take_while(|(x, y)| x == y).count();
         let suf = (0..=suf).rev().find(|&i| e.text.is_char_boundary(e.text.len() - i) && new.is_char_boundary(new.len() - i)).unwrap_or(0);
         (e.anchor, e.focus) = (pre, e.text.len() - suf);
+        e.break_history_group();
         e.insert(&new[pre..new.len() - suf]);
     }
     (e.anchor, e.focus) = (byte_at(&e.text, b.a), byte_at(&e.text, b.b));
@@ -8342,7 +8503,7 @@ fn editor_key(s: &mut App, ev: &KeyEvent, _: &mut Tx) -> bool {
     if let Some((start, offers)) = link_offers(s).filter(|_| plain) {
         let at = s.ac_at.min(offers.len() - 1);
         match ev.key {
-            Key::Tab => {
+            Key::Tab | Key::Enter => {
                 accept_link(s, start, &offers[at]);
                 return true;
             }
@@ -8538,6 +8699,31 @@ fn rich_spans(e: &TextEdit, k: &Kit) -> Vec<Span> {
     })
 }
 
+/// The heading level (1..=3) of the caret's current paragraph, or 0 if not a heading.
+fn cur_heading_level(e: &TextEdit) -> usize {
+    let caret = e.range().0;
+    let Some(line) = e.paragraphs().into_iter().find(|p| p.range.start <= caret && caret <= p.range.end) else {
+        return 0;
+    };
+    if line.block != Block::Paragraph {
+        return 0;
+    }
+    let text = &e.text[line.range.clone()];
+    let hashes = text.len() - text.trim_start_matches('#').len();
+    if (1..=3).contains(&hashes) && text[hashes..].starts_with(' ') {
+        hashes
+    } else {
+        0
+    }
+}
+
+/// Closes any open inline link editor in rich mode before mutating block structure or links.
+fn close_rich_link(s: &mut App) {
+    if let Some(o) = s.link_open.take() {
+        linkedit::close(&mut s.edit, o);
+    }
+}
+
 /// The rich editor's formatting bar.
 fn format_bar(s: &App, k: &Kit) -> El {
     let e = &s.edit;
@@ -8557,16 +8743,19 @@ fn format_bar(s: &App, k: &Kit) -> El {
             .key(format!("fmt-{key}"))
     };
     let blk = e.current_block();
+    let h_level = cur_heading_level(e);
     row()
         .key("format")
         .w_full()
         .gap(4.0)
         .center_y()
+        .flex_wrap()
         .child(b("bold", "B", e.has_mark(&Mark::Bold), |s| s.edit.toggle_mark(Mark::Bold)))
         .child(b("italic", "I", e.has_mark(&Mark::Italic), |s| s.edit.toggle_mark(Mark::Italic)))
         .child(b("strike", "S", e.has_mark(&Mark::Strike), |s| s.edit.toggle_mark(Mark::Strike)))
         .child(b("code", "<>", e.has_mark(&Mark::Code), |s| s.edit.toggle_mark(Mark::Code)))
-        .child(b("link", "Link", e.active_link().is_some(), |s| {
+        .child(b("link", "Link", e.active_link().is_some() || s.link_open.is_some(), |s| {
+            close_rich_link(s);
             if s.edit.active_link().is_some() {
                 s.edit.set_link(None);
             } else {
@@ -8576,9 +8765,18 @@ fn format_bar(s: &App, k: &Kit) -> El {
             }
         }))
         .child(el().w(8.0))
-        .child(b("h1", "H1", false, |s| heading(&mut s.edit, 1)))
-        .child(b("h2", "H2", false, |s| heading(&mut s.edit, 2)))
-        .child(b("h3", "H3", false, |s| heading(&mut s.edit, 3)))
+        .child(b("h1", "H1", h_level == 1, |s| {
+            close_rich_link(s);
+            heading(&mut s.edit, 1);
+        }))
+        .child(b("h2", "H2", h_level == 2, |s| {
+            close_rich_link(s);
+            heading(&mut s.edit, 2);
+        }))
+        .child(b("h3", "H3", h_level == 3, |s| {
+            close_rich_link(s);
+            heading(&mut s.edit, 3);
+        }))
         .child(el().w(8.0))
         .child(b("bullet", "• List", matches!(blk, Block::Bullet(_)), |s| s.edit.toggle_block(Block::Bullet(0))))
         .child(b("numbered", "1. List", matches!(blk, Block::Numbered(_)), |s| s.edit.toggle_block(Block::Numbered(0))))
@@ -8614,7 +8812,8 @@ fn start_named(s: &mut App, name: String) {
     // nothing is asked of the ship: the page is not there until it is saved
     clear_wave2_screens(s);
     (s.remote, s.folder, s.old, s.want) = (None, None, None, None);
-    (s.shared_open, s.inbox, s.access, s.stale) = (false, false, false, false);
+    (s.shared_open, s.inbox, s.access, s.stale, s.exploring) = (false, false, false, false, false);
+    s.settings = None;
     s.forum = None;
     s.note = format!("{name} is not written yet. It is kept when you save");
     s.open = Some(Page { name, body: String::new(), kind: "md".into(), rev: 0 });
@@ -8681,6 +8880,12 @@ fn leave_edit(s: &mut App) -> bool {
         return false;
     }
     if !s.editing {
+        if s.writer.as_ref().is_some_and(|v| v.cursor.is_some() && v.entry.text != v.entry_was) && writer_editable(s) {
+            writer_commit(s);
+        }
+        if s.sheet.as_ref().is_some_and(|v| v.cursor.is_some() && v.entry.text != v.entry_was) && page_changes(s) {
+            commit_cell_in_place(s);
+        }
         return true;
     }
     let Some(mut p) = s.open.clone() else {
@@ -8775,9 +8980,10 @@ fn to_read(s: &mut App) {
     // Read is a save made on purpose: autosave that was waiting for one goes on again
     s.auto_held = false;
     let (before, name) = (s.drain_req.is_pending(), s.open.as_ref().map(|p| p.name.clone()).unwrap_or_default());
+    let queued_key = if s.memory { api::know_queue_name(&name) } else { name };
     // only when this press is what is being sent: text that was not changed sends nothing, and a sending
     // already out is another page's, which says what it says
-    if leave_edit(s) && !before && s.drain_req.is_pending() && s.queue.contains_key(&name) {
+    if leave_edit(s) && !before && s.drain_req.is_pending() && s.queue.contains_key(&queued_key) {
         // said as a save, which is what it is to the one who pressed Read
         s.note = "saving\u{2026}".into();
         // a memory's save moves the memories' list, which is read again as before
@@ -10297,8 +10503,13 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 }
             }
             // offline, the page shows as it was kept: that the ship still does not answer is already said
-            Err(e) if s.offline.is_some() && api::gone(&e) => {}
-            Err(e) => s.note = format!("page: {e}"),
+            Err(e) if s.offline.is_some() && api::gone(&e) => {
+                s.want = None;
+            }
+            Err(e) => {
+                s.want = None;
+                s.note = format!("page: {e}");
+            }
         }
     }
     if let Some(r) = s.login_req.take() {
@@ -10314,6 +10525,11 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     s.note = format!("signed in, but the session was not kept: {e}");
                 }
                 s.prefs = Prefs::load_for(&c.url, c.ship());
+                s.inspector = PaneState::new(280.0).range(200.0, 420.0);
+                if s.prefs.right_open == Some(false) {
+                    s.inspector = s.inspector.clone().collapsed();
+                }
+                s.pane = rpane::Tab::from_name(&s.prefs.right_tab);
                 s.ships = api::ships();
                 s.code = TextEdit::new("");
                 s.queue = c.queue();
@@ -10326,6 +10542,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 load_orrery_up(s);
                 check_tree_job(s);
                 listen(s);
+                watch_ships(s);
             }
             Err(e) => s.login_err = e,
         }
@@ -10433,6 +10650,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         settings_do(s, SetAct::Read);
     }
     if let Some(done) = s.global.bk_req.take() {
+        changed = true;
         // only a whole archive counts as a run: an incomplete one leaves the schedule due
         if let Some(b) = s.global.backups.iter_mut().find(|b| b.id == done.id).filter(|_| done.complete) {
             b.last_run = done.at;
@@ -10463,10 +10681,11 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
         apply_vault_read(s, res);
     }
-    if let Some((said, changed)) = s.vault_req.take() {
+    if let Some((said, refreshed)) = s.vault_req.take() {
+        changed = true;
         s.note = said.clone();
         s.vault_said = said;
-        if changed {
+        if refreshed {
             refresh_tree(s);
         }
     }
@@ -10552,8 +10771,15 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         match (r, &mut s.session.settings) {
             (Ok((keys, token)), Some(st)) => {
                 if token.is_some() {
-                    // made: the form is cleared for the next one, and the secret shows
-                    *st = Settings { token, ..Settings::new() };
+                    // made: clear only the key form so other Settings fields stay intact
+                    let fresh = Settings::new();
+                    st.f = fresh.f;
+                    st.memory = fresh.memory;
+                    st.pages = fresh.pages;
+                    st.web = fresh.web;
+                    st.skills = fresh.skills;
+                    st.sensitive = fresh.sensitive;
+                    st.token = token;
                     s.session.note = "the key is made".into();
                 }
                 st.keys = Some(keys);
@@ -10642,6 +10868,11 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             }
             Err(e) => {
                 s.save_again = false;
+                // Roll back optimistic Writer state so the UI never displays unsaved text as landed.
+                if s.writer.as_ref().is_some_and(|v| v.last_saved.is_some()) {
+                    s.writer = None;
+                    sync_writer(s);
+                }
                 // a write another ship took and did not confirm may have landed: it is not said to be lost
                 let said = e.strip_prefix("202: ").map_or_else(|| format!("not saved: {e}"), str::to_owned);
                 if std::mem::take(&mut s.autosaving) {
@@ -10753,8 +10984,20 @@ fn switcher(s: &App, k: &Kit, layer: &mut Vec<El>) {
             let make = creatable(s, &q.text).is_some();
             let last = (hits.len() + usize::from(make)).saturating_sub(1);
             match ev.key {
-                Key::Down => s.jump_at = (s.jump_at + 1).min(last),
-                Key::Up => s.jump_at = s.jump_at.saturating_sub(1),
+                Key::Down => {
+                    s.jump_at = (s.jump_at + 1).min(last);
+                    if let Some((name, _)) = hits.get(s.jump_at) {
+                        tx.scroll_into_view(format!("jump:{name}"));
+                    } else if make {
+                        tx.scroll_into_view("jump-create");
+                    }
+                }
+                Key::Up => {
+                    s.jump_at = s.jump_at.saturating_sub(1);
+                    if let Some((name, _)) = hits.get(s.jump_at) {
+                        tx.scroll_into_view(format!("jump:{name}"));
+                    }
+                }
                 // Ctrl-Return opens the page chosen in a new tab
                 Key::Enter if ev.mods.cmd => {
                     if let Some(name) = hits.get(s.jump_at).map(|n| n.0.clone()) {
@@ -10783,6 +11026,7 @@ fn switcher(s: &App, k: &Kit, layer: &mut Vec<El>) {
         let mut r = row()
             .key(format!("jump:{name}"))
             .w_full()
+            .min_w(0.0)
             .h(30.0)
             .px(10.0)
             .gap(8.0)
@@ -10797,21 +11041,25 @@ fn switcher(s: &App, k: &Kit, layer: &mut Vec<El>) {
                     open_in_tab(s, &pick);
                 }
             })
-            .child(text(leaf.to_owned()).font(k.ty.ui).color(k.c.text_base))
-            .child(text(dir.to_owned()).font(k.ty.small).color(k.c.text_faint));
+            .child(text(leaf.to_owned()).font(k.ty.ui).color(k.c.text_base).truncate().min_w(0.0).shrink())
+            .child(text(dir.to_owned()).font(k.ty.small).color(k.c.text_faint).truncate().min_w(0.0).shrink());
         if let Some(line) = line {
             r = r.child(text(line.clone()).font(k.ty.small).color(k.c.text_muted).truncate().grow(1.0).min_w(0.0));
         }
         if i == s.jump_at {
             r = r.fill(k.selection());
+        } else {
+            r = r.hover(k.c.hover);
         }
         rows = rows.child(r);
     }
     let make = creatable(s, &q.text);
     if let Some(name) = &make {
-        let mut r = row().key("jump-create").w_full().h(30.0).px(10.0).gap(8.0).center_y().radius(k.radius.sm).on_press(jump_create).child(text(format!("Create {name}")).font(k.ty.ui).color(k.c.text_base)).child(text("Shift-Return").font(k.ty.small).color(k.c.text_faint));
+        let mut r = row().key("jump-create").w_full().min_w(0.0).h(30.0).px(10.0).gap(8.0).center_y().radius(k.radius.sm).on_press(jump_create).child(text(format!("Create {name}")).font(k.ty.ui).color(k.c.text_base).truncate().grow(1.0).min_w(0.0)).child(text("Shift-Return").font(k.ty.small).color(k.c.text_faint));
         if s.jump_at >= hits.len() {
             r = r.fill(k.selection());
+        } else {
+            r = r.hover(k.c.hover);
         }
         rows = rows.child(r);
     }
@@ -10823,7 +11071,7 @@ fn switcher(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .width(520.0)
         .fit()
         .on_close(|s: &mut App| s.jump = None)
-        .child(col().w_full().px(16.0).pb(16.0).gap(8.0).child(field).child(rows))
+        .child(col().w_full().px(16.0).pb(16.0).gap(8.0).child(field).child(col().w_full().max_h(320.0).child(rows).scroll(ScrollSpec { stick_bottom: false })))
         .build(k, layer);
 }
 
@@ -11098,7 +11346,8 @@ fn land_on(s: &mut App, name: &str) {
     } else if !under(&s.names, name).is_empty() && leave_edit(s) {
         remote_cancel(s);
         clear_wave2_screens(s);
-        (s.open, s.remote, s.access, s.shared_open, s.inbox) = (None, None, false, false, false);
+        (s.open, s.remote, s.access, s.shared_open, s.inbox, s.exploring) = (None, None, false, false, false, false);
+        s.settings = None;
         s.forum = None;
         s.folder = Some(name.to_owned());
     }
@@ -11869,7 +12118,7 @@ fn load_tab(s: &mut App, to: usize) {
 
 /// A new, empty tab, in front.
 fn new_tab(s: &mut App) {
-    if !leave_edit(s) {
+    if s.memory || !leave_edit(s) {
         return;
     }
     s.tabs.push(Tab::default());
@@ -11879,7 +12128,7 @@ fn new_tab(s: &mut App) {
 
 /// Closes a tab. The last one stays.
 fn close_tab(s: &mut App, i: usize) {
-    if s.tabs.len() < 2 || i >= s.tabs.len() || !leave_edit(s) {
+    if s.memory || s.tabs.len() < 2 || i >= s.tabs.len() || !leave_edit(s) {
         return;
     }
     if i == s.tab {
@@ -11947,7 +12196,7 @@ fn tab_strip(s: &App, k: &Kit) -> El {
         }
         b.build(k).key(key.to_owned())
     };
-    let tools = row().gap(2.0).center_y().child(IconButton::new(&head::PLUS).variant(IconButtonVariant::GhostMuted).help("New tab").disabled(!can_new).on_press(new_tab).build(k).key("tab-new")).child(button(false, &topbar::SPLIT, "split-toggle", Some("Ctrl+\\"))).child(button(true, &topbar::SPLIT_DOWN, "split-down", None));
+    let tools = row().gap(2.0).center_y().child(IconButton::new(&head::PLUS).variant(IconButtonVariant::GhostMuted).help("New tab").shortcut("Ctrl+T").disabled(!can_new).on_press(new_tab).build(k).key("tab-new")).child(button(false, &topbar::SPLIT, "split-toggle", Some("Ctrl+\\"))).child(button(true, &topbar::SPLIT_DOWN, "split-down", Some("Ctrl+Shift+\\")));
     // rune-kit's strip: a tab is dragged along it to another place, and a strip too long for the bar scrolls
     // the pages have their tabs, the last one left with no cross. The memories have none: one cell names the memory in front
     let (cells, ids, front_i, closes): (Vec<String>, Vec<String>, usize, bool) = match memory {
@@ -12386,6 +12635,7 @@ fn go_forum(s: &mut App) {
         return;
     }
     clear_wave2_screens(s);
+    s.settings = None;
     (s.inbox, s.access, s.shared_open, s.exploring) = (false, false, false, false);
     s.forum = Some(Forum::default());
     match s.conn.clone() {
@@ -12436,7 +12686,8 @@ fn forum_open_anon(s: &mut App, place: engine::BoardPlace) {
         s.forum = Some(Forum::default());
     }
     clear_wave2_screens(s);
-    (s.inbox, s.access, s.shared_open) = (false, false, false);
+    s.settings = None;
+    (s.inbox, s.access, s.shared_open, s.exploring) = (false, false, false, false);
     let url = place.url();
     s.note = format!("reading {url}\u{2026}");
     s.forum_req.request((e, place, url), |(e, place, url)| {
@@ -14707,7 +14958,8 @@ fn usable(s: &App, id: &str) -> bool {
         "map-base" => own && !s.editing && s.map.as_ref().is_some_and(|m| s.open.as_ref().is_some_and(|p| p.name == m.name)),
         "map-import" => map_changes(s),
         "map-gpx" => page && s.map.is_some(),
-        "tab-close" => s.tabs.len() > 1,
+        "tab" => !s.memory,
+        "tab-close" => !s.memory && s.tabs.len() > 1,
         "tab-copy" => own && !s.memory,
         "split" => !s.tgroups.is_empty() || (own && !s.memory),
         _ => true,
@@ -14746,10 +14998,7 @@ fn run_command(s: &mut App, id: &str, tx: &mut Tx) {
         }
         "kind" => {
             if let Some(p) = &s.open {
-                let mut t = TextEdit::new(p.kind.clone());
-                t.focused = true;
-                t.set_selection(0, p.kind.len());
-                s.prompt = Some(Prompt::Kind(t));
+                s.prompt = Some(Prompt::Kind(TextEdit::new(p.kind.clone())));
             }
         }
         "template" => ask_template(s),
@@ -14909,8 +15158,18 @@ fn palette_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
             let Some(q) = &s.palette else { return false };
             let hits = commands(s, &q.text);
             match ev.key {
-                Key::Down => s.palette_at = (s.palette_at + 1).min(hits.len().saturating_sub(1)),
-                Key::Up => s.palette_at = s.palette_at.saturating_sub(1),
+                Key::Down => {
+                    s.palette_at = (s.palette_at + 1).min(hits.len().saturating_sub(1));
+                    if let Some(&(id, _)) = hits.get(s.palette_at) {
+                        tx.scroll_into_view(format!("cmd:{id}"));
+                    }
+                }
+                Key::Up => {
+                    s.palette_at = s.palette_at.saturating_sub(1);
+                    if let Some(&(id, _)) = hits.get(s.palette_at) {
+                        tx.scroll_into_view(format!("cmd:{id}"));
+                    }
+                }
                 Key::Enter => {
                     if let Some(&(id, _)) = hits.get(s.palette_at) {
                         run_command(s, id, tx);
@@ -14927,6 +15186,8 @@ fn palette_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         let mut r = row().key(format!("cmd:{id}")).w_full().h(30.0).px(10.0).center_y().radius(k.radius.sm).on_press_tx(move |s: &mut App, tx| run_command(s, id, tx)).child(text(label).font(k.ty.ui).color(k.c.text_base));
         if i == s.palette_at {
             r = r.fill(k.selection());
+        } else {
+            r = r.hover(k.c.hover);
         }
         rows = rows.child(r);
     }
@@ -14947,7 +15208,7 @@ fn palette_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
 fn offers_bar(s: &App, k: &Kit) -> Option<El> {
     let c = &k.c;
     let (start, offers) = link_offers(s)?;
-    let mut bar = row().key("link-offers").w_full().h(28.0).gap(4.0).center_y();
+    let mut bar = row().key("link-offers").w_full().min_h(28.0).py(2.0).gap(4.0).center_y().flex_wrap();
     let at = s.ac_at.min(offers.len() - 1);
     for (i, name) in offers.iter().enumerate() {
         let pick = name.clone();
@@ -14957,7 +15218,7 @@ fn offers_bar(s: &App, k: &Kit) -> Option<El> {
             tx.focus_when_shown(FIELD, false);
         }).build(k).key(format!("offer-{i}")));
     }
-    Some(bar.child(text("Tab to complete, arrows to choose, Esc to dismiss").font(k.ty.small).color(c.text_faint).grow(1.0).min_w(0.0).truncate()))
+    Some(bar.child(text("Tab or Enter to complete, arrows to choose, Esc to dismiss").font(k.ty.small).color(c.text_faint).grow(1.0).min_w(0.0).truncate()))
 }
 
 fn login_view(s: &App, k: &Kit) -> El {
@@ -15356,8 +15617,18 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .gap(8.0)
         .flex_wrap()
         .justify_end()
-        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut App| s.prompt = None).build(k).key("prompt-cancel"))
-        .child(Button::new(verb).variant(variant).on_press(confirm).build(k).key("prompt-ok"));
+        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press_tx(|s: &mut App, tx| {
+            s.prompt = None;
+            if s.editing {
+                tx.focus_when_shown(FIELD, false);
+            }
+        }).build(k).key("prompt-cancel"))
+        .child(Button::new(verb).variant(variant).on_press_tx(|s: &mut App, tx| {
+            confirm(s);
+            if s.prompt.is_none() && s.editing {
+                tx.focus_when_shown(FIELD, false);
+            }
+        }).build(k).key("prompt-ok"));
     Dialog::new("prompt", title)
         .open(true)
         .width(440.0)
@@ -15926,8 +16197,10 @@ fn urb_go(s: &mut App, to: Option<String>) {
     if api::urb_is_forum(&url) {
         match api::board_key(&url, c.ship()) {
             Ok((board, post)) => {
+                clear_wave2_screens(s);
+                s.settings = None;
+                (s.shared_open, s.exploring, s.inbox, s.access) = (false, false, false, false);
                 s.forum = Some(Forum::default());
-                s.shared_open = false;
                 s.note = format!("reading {board}\u{2026}");
                 forum_open(s, board, post);
             }
@@ -17936,11 +18209,29 @@ fn search_view(s: &App, k: &Kit) -> El {
         .clear_button()
         .on_edit(|s: &mut App| &mut s.squery)
         .on_change(|s: &mut App, _| run_search(s))
-        .on_key(|s: &mut App, ev: &KeyEvent, _: &mut Tx| {
+        .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
             let n = s.shits.len();
+            let key_at = |s: &App, i: usize| {
+                s.shits.get(i).map(|h| {
+                    let ship_key = h.ship.as_ref().map_or("", |(_, u)| u.as_str());
+                    format!("{}:{ship_key}:{}", if h.know { "qk" } else { "q" }, h.key)
+                })
+            };
             match ev.key {
-                Key::Down if n > 0 => s.search_at = Some(s.search_at.map_or(0, |i| (i + 1) % n)),
-                Key::Up if n > 0 => s.search_at = Some(s.search_at.map_or(n - 1, |i| (i + n - 1) % n)),
+                Key::Down if n > 0 => {
+                    let next = s.search_at.map_or(0, |i| (i + 1) % n);
+                    s.search_at = Some(next);
+                    if let Some(key) = key_at(s, next) {
+                        tx.scroll_into_view(key);
+                    }
+                }
+                Key::Up if n > 0 => {
+                    let prev = s.search_at.map_or(n - 1, |i| (i + n - 1) % n);
+                    s.search_at = Some(prev);
+                    if let Some(key) = key_at(s, prev) {
+                        tx.scroll_into_view(key);
+                    }
+                }
                 Key::Enter => match s.search_at {
                     Some(i) => open_hit(s, i, ev.mods.ctrl || ev.mods.cmd),
                     None => run_search(s),
@@ -18022,6 +18313,8 @@ fn search_view(s: &App, k: &Kit) -> El {
         }
         if s.search_at == Some(i) {
             r = r.fill(k.selection());
+        } else {
+            r = r.hover(k.c.hover);
         }
         rows = rows.child(r);
     }
@@ -18487,6 +18780,15 @@ fn typed_sum(s: &App) -> u64 {
     }
     if let Some(v) = &s.sheet {
         add(&v.entry);
+    }
+    if let Some(v) = &s.writer {
+        add(&v.entry);
+    }
+    if let Some(g) = &s.grub {
+        add(&g.edit);
+    }
+    if let Some(cur) = s.skills.as_ref().and_then(|sk| sk.cur.as_ref()) {
+        add(&cur.editor);
     }
     h
 }
@@ -19449,15 +19751,16 @@ enum TopBanner {
 }
 
 fn top_banner(s: &App) -> Option<TopBanner> {
-    if s.old.is_some() && !s.editing {
+    let page_clear = !page_hidden(s) && s.folder.is_none();
+    if s.old.is_some() && !s.editing && page_clear {
         Some(TopBanner::Old)
     } else if s.editing && s.stale {
         Some(TopBanner::Stale)
     } else if here_collides(s).is_some() {
         Some(TopBanner::HereWarn)
-    } else if s.find.is_some() && !s.access && !s.shared_open && !s.inbox && s.folder.is_none() && find_where(s) != FindIn::Nothing {
+    } else if s.find.is_some() && page_clear && find_where(s) != FindIn::Nothing {
         Some(TopBanner::Find)
-    } else if held_back(s) > 0 && !s.access && !s.shared_open && !s.inbox && s.folder.is_none() {
+    } else if held_back(s) > 0 && page_clear {
         Some(TopBanner::Outside)
     } else {
         None
@@ -19584,7 +19887,7 @@ fn folder_view(dir: &str, s: &App, k: &Kit) -> El {
                 .center_y()
                 .radius(k.radius.sm)
                 .on_press_tx(move |s: &mut App, tx| jump_to(s, &pick, tx))
-                .child(text(name[dir.len() + 1..].to_owned()).font(k.ty.ui).color(c.text_base).truncate()),
+                .child(text(name.strip_prefix(dir).and_then(|r| r.strip_prefix('/')).unwrap_or(name).to_owned()).font(k.ty.ui).color(c.text_base).truncate()),
         );
     }
     let mut acts = row().gap(8.0).center_y().child(Button::new(if s.memory { "New memory here" } else { "New page here" }).on_press(ask_new).build(k).key("folder-new"));
@@ -20114,6 +20417,9 @@ fn sync_web(s: &mut App, tx: &mut Tx) -> bool {
     }
     // no HTML page is in front: the pictures of the last one are let go, not held under every other page
     if web_page(s).is_none() && s.web.asked.is_some() {
+        if let Some(html) = &s.session.web.html {
+            html.find("");
+        }
         (s.web.asked, s.web.laid, s.web.painting) = (None, None, false);
         s.web.bands.clear();
         s.web.was.clear();
@@ -20210,7 +20516,7 @@ fn web_view(p: &Page, s: &App, k: &Kit) -> El {
         // the line under the header says it is on its way
         return room;
     };
-    let (w, height) = (ask.width, *height);
+    let (w, height) = (ask.width, height.min(htmlview::TALLEST));
     let ready = |i: &&rune::Image| i.is_ready() && i.error().is_none();
     let mut page = el().key("web-page").size(w, height).cursor(if s.web.hot { rune::Cursor::Pointer } else { rune::Cursor::Default }).label(format!("{}, drawn as a web page", p.name));
     for index in 0..htmlview::bands(height) {
@@ -20504,7 +20810,7 @@ fn conflicts_view(s: &App, k: &Kit) -> El {
         out = out.child(text("No sync conflicts.").font(k.ty.ui).color(c.text_muted));
     } else {
         for (i, path) in items.into_iter().enumerate() {
-            let orig = conflicts::original(&path).filter(|o| pages.contains(o));
+            let orig = conflicts::original_in(&path, pages).filter(|o| pages.contains(o));
             let mut acts = row().gap(8.0).flex_wrap().center_y();
             if let Some(live) = orig {
                 let live_open = live.clone();
@@ -20545,6 +20851,7 @@ fn conflicts_view(s: &App, k: &Kit) -> El {
                         .on_press(move |s: &mut App| {
                             if s.memory {
                                 flip(s);
+                                s.conflicts_open = true;
                             }
                             s.prompt = Some(Prompt::Delete(del_path.clone()));
                         })
@@ -21000,6 +21307,10 @@ fn skill_create_file(s: &mut App, name: String, path: String) {
         s.note = "saving skill; please wait".into();
         return;
     }
+    if skill_dirty(s) {
+        s.note = "save or cancel your skill edits first".into();
+        return;
+    }
     let exists = s
         .skills
         .as_ref()
@@ -21029,6 +21340,10 @@ fn skill_delete(s: &mut App, name: String) {
         s.note = "saving skill; please wait".into();
         return;
     }
+    if skill_dirty(s) {
+        s.note = "save or cancel your skill edits first".into();
+        return;
+    }
     let Some(c) = s.conn.clone() else {
         if let Some(sk) = &mut s.skills {
             sk.list.retain(|r| r.name != name);
@@ -21049,6 +21364,10 @@ fn skill_delete(s: &mut App, name: String) {
 fn skill_delete_file(s: &mut App, name: String, path: String) {
     if skill_saving(s) {
         s.note = "saving skill; please wait".into();
+        return;
+    }
+    if skill_dirty(s) {
+        s.note = "save or cancel your skill edits first".into();
         return;
     }
     let Some(c) = s.conn.clone() else { return };
@@ -21131,6 +21450,10 @@ fn skill_view_rev(s: &mut App, name: String, rev: u64) {
 fn skill_restore_rev(s: &mut App, name: String, rev: u64, expected_updated: String, body: String) {
     if skill_saving(s) {
         s.note = "saving skill; please wait".into();
+        return;
+    }
+    if skill_dirty(s) {
+        s.note = "save or cancel your skill edits first".into();
         return;
     }
     let Some(c) = s.conn.clone() else { return };
@@ -21822,9 +22145,28 @@ fn page_body(s: &App, k: &Kit) -> El {
         let source = fill_editor(s, "Page source", marks, None, &editor_kit(k, &s.prefs.font));
         let mut panes = row().key("editor").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).px(16.0).gap(16.0).child(col().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(source).children(offers_bar(s, k)));
         if s.preview && p.kind == "md" {
-            let preview_md = tlon::rewrite_markdown(&s.preview_html, &s.tlon_groups);
-            let md_view = style_tlon_links(Markdown::new(preview_md).on_link_tx(follow).style(page_style(k)), &s.tlon_groups, k);
-            let shown = col().key("preview-page").w_full().px(12.0).pt(12.0).pb(16.0).child(md_view.build(k));
+            let style = page_style(k);
+            let md_el = rune::memo(
+                "preview-md",
+                (s.preview_html.as_str(), &s.names, &s.other.1, s.pics_gen, s.tlon_groups_rev, &style),
+                || {
+                    let pics = s.pics.clone();
+                    let preview_md = tlon::rewrite_markdown(&md::wikilinks(&s.preview_html, &|n| ghost(s, n)), &s.tlon_groups);
+                    style_tlon_links(
+                        Markdown::new(preview_md)
+                            .selectable(true)
+                            .on_link_tx(follow)
+                            .on_link_secondary(|s: &mut App, url, p, _| s.link_menu = Some((url.to_owned(), p)))
+                            .images(move |src| pics.get(src).cloned())
+                            .tasks_read_only()
+                            .style(style.clone()),
+                        &s.tlon_groups,
+                        k,
+                    )
+                    .build(k)
+                },
+            );
+            let shown = col().key("preview-page").w_full().px(12.0).pt(12.0).pb(16.0).child(md_el);
             panes = panes
                 .child(Divider::vertical().build(k))
                 .child(col().key("preview").grow(1.0).min_w(0.0).h_full().min_h(0.0).child(shown).scroll(ScrollSpec { stick_bottom: false }));
@@ -22382,7 +22724,20 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let name = text(title.to_owned()).key("title").font(k.ty.ui_medium).color(k.c.text_base).truncate();
     // the name is the way to move or rename the page, as on the web
     let name = if page && remote.is_none() && !s.editing {
-        row().key("rename").role("button").label(format!("{title}: move or rename")).help("Move or rename").min_w(0.0).shrink().px(6.0).h(24.0).center_y().radius(k.radius.sm).on_press(ask_rename).child(name.min_w(0.0).shrink())
+        row()
+            .key("rename")
+            .role("button")
+            .label(format!("{title}: move or rename"))
+            .help("Move or rename")
+            .min_w(0.0)
+            .shrink()
+            .px(6.0)
+            .h(24.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .hover(k.c.hover)
+            .on_press(ask_rename)
+            .child(name.min_w(0.0).shrink().help_when_truncated(title.to_owned()))
     } else {
         // a long name gives way to what stands beside it, cut short with its whole self on hover
         row().min_w(0.0).shrink().px(6.0).center_y().child(name.min_w(0.0).shrink().help_when_truncated(title.to_owned()))
@@ -22393,10 +22748,12 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         .child(nav("back", &tabhead::LEFT, "Back", -1, s.trail_at > 0))
         .child(nav("forward", &tabhead::RIGHT, "Forward", 1, s.trail_at + 1 < s.trail.len()))
         .child(name);
+    let is_split = !s.tgroups.is_empty() && !s.memory;
     // under the top bar, the page's own bar: where it has been, its name, and what can be done with it
-    // while editing the tools are many. In a narrow pane, as with the right pane open, they take a row of
-    // their own under the name, where they drew over it
-    let narrow = s.editing && s.groups_room.0 > 0.0 && s.groups_room.0 < 720.0;
+    // In a narrow pane (with the right pane open, or in a split group), trailing controls move to a second row
+    // so they never overlap or clip the page title.
+    let pane_w = if is_split && s.front_rect[2] > 0.0 { s.front_rect[2] } else { s.groups_room.0 };
+    let narrow = pane_w > 0.0 && ((s.editing && pane_w < 720.0) || (!s.editing && pane_w < 540.0));
     let head = if narrow {
         col().key("tab-head").w_full().px(8.0)
             .child(row().w_full().h(32.0).center_y().child(leading.grow(1.0).min_w(0.0)))
@@ -22413,7 +22770,6 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     } else {
         head
     });
-    let is_split = !s.tgroups.is_empty() && !s.memory;
     let main = body(s, &k);
     let main = if !is_split {
         main
@@ -22570,7 +22926,7 @@ fn ship_figure(ev: &KeyEvent) -> Option<usize> {
 fn chord(s: &App, ev: &KeyEvent) -> Option<Chord> {
     let m = ev.mods;
     if ev.key == Key::Tab && m.ctrl && !m.alt {
-        return (!s.editing && s.tabs.len() > 1).then_some(Chord::Tab(!m.shift));
+        return (!s.editing && !s.memory && s.tabs.len() > 1).then_some(Chord::Tab(!m.shift));
     }
     if ev.key == Key::Delete && m == rune::Mods::default() {
         return (page_changes(s) && s.open.is_some() && s.prompt.is_none() && s.palette.is_none() && s.jump.is_none()).then_some(Chord::Delete);
@@ -22612,11 +22968,83 @@ fn chord(s: &App, ev: &KeyEvent) -> Option<Chord> {
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.global.touched = true;
-    if s.conn.is_none() && !s.sample {
+    if (s.conn.is_none() && !s.sample) || s.adding {
         return false;
     }
-    // a question or merge conflict picker is answered before anything else is done
-    if s.prompt.is_some() || s.merge_pick.is_some() {
+    let plain = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift);
+    // Confirmation-only prompts (no TextInput rendered) respond to Enter and Escape directly.
+    if let Some(prompt) = &s.prompt {
+        let confirm_only = match prompt {
+            Prompt::Delete(_)
+            | Prompt::Publish(_, _)
+            | Prompt::Restore(_)
+            | Prompt::KeyRevoke(_, _)
+            | Prompt::BoardDelete(_)
+            | Prompt::ForumDelete(_)
+            | Prompt::ForumRowDelete(..)
+            | Prompt::CommentRemove(_, _)
+            | Prompt::ShipOut(_)
+            | Prompt::Kind(_)
+            | Prompt::Forget(_)
+            | Prompt::MarkDrop(_, _)
+            | Prompt::GrubDiscard
+            | Prompt::SkillDelete(_)
+            | Prompt::SkillDeleteFile(_, _)
+            | Prompt::SkillRestoreRev(..) => true,
+            #[cfg(unix)]
+            Prompt::IdUse(_, _) => true,
+            _ => false,
+        };
+        if confirm_only && plain {
+            match ev.key {
+                Key::Enter => {
+                    confirm(s);
+                    if s.prompt.is_none() && s.editing {
+                        tx.focus_when_shown(FIELD, false);
+                    }
+                    return true;
+                }
+                Key::Escape => {
+                    s.prompt = None;
+                    if s.editing {
+                        tx.focus_when_shown(FIELD, false);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        return false;
+    }
+    // a merge conflict picker is answered before anything else is done
+    if s.merge_pick.is_some() {
+        return false;
+    }
+    let modal_open = s.palette.is_some() || s.jump.is_some() || s.ships_open || s.sharing || s.kshare.is_some() || s.tmpl.is_some();
+    let popup_open = modal_open || s.find.is_some() || s.tree_menu.is_some() || s.link_menu.is_some();
+    let over = popup_open || s.settings.is_some() || s.grub.is_some() || s.skills.is_some();
+    let input_focused = s.query.focused
+        || s.squery.focused
+        || s.marks_q.focused
+        || s.comment.focused
+        || s.grant_to.focused
+        || s.urb.focused
+        || s.ban_who.focused
+        || s.accent_hex.focused
+        || s.exp_input.focused
+        || s.find.as_ref().is_some_and(|q| q.focused)
+        || s.find_replace.focused
+        || s.tmpl.as_ref().is_some_and(|(_, t)| t.focused)
+        || s.group_edit.as_ref().is_some_and(|(_, t)| t.focused)
+        || s.theme_draft.as_ref().is_some_and(|(_, _, f)| f.iter().any(|t| t.focused))
+        || s.sheet.as_ref().is_some_and(|v| v.entry.focused)
+        || s.writer.as_ref().is_some_and(|v| v.entry.focused)
+        || s.map.as_ref().is_some_and(|m| m.list_query.focused)
+        || s.forum.as_ref().is_some_and(|f| f.comment.focused || f.address.focused || f.draft.as_ref().is_some_and(|d| d.iter().any(|e| e.focused)))
+        || s.grub.as_ref().is_some_and(|g| g.edit.focused)
+        || s.skills.as_ref().and_then(|sk| sk.cur.as_ref()).is_some_and(|cur| cur.editor.focused);
+    if modal_open {
+        // Let the open dialog handle Escape/Enter/typing without firing global shortcuts behind it.
         return false;
     }
     // Ctrl+Shift and a figure goes to that ship of those signed in, in the order they were added
@@ -22627,6 +23055,9 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     if let Some(c) = chord(s, ev) {
+        if c == Chord::Delete && (over || input_focused) {
+            return false;
+        }
         let ask = |s: &mut App, jump: bool| {
             let mut q = TextEdit::new("");
             q.focused = true;
@@ -22653,6 +23084,10 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 tx.instant();
             }
             Chord::Files => {
+                if s.memory {
+                    flip(s);
+                }
+                s.over = None;
                 s.global.sidebar.set_open(true);
                 tx.focus_when_shown("filter", false);
             }
@@ -22663,31 +23098,30 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    if ev.mods.alt && matches!(ev.key, Key::Left | Key::Right) {
+    if ev.mods.alt
+        && matches!(ev.key, Key::Left | Key::Right)
+        && !over
+        && !s.exploring
+        && !browsing(s)
+        && s.forum.is_none()
+        && !s.access
+        && !s.inbox
+        && !s.conflicts_open
+    {
         step(s, if ev.key == Key::Left { -1 } else { 1 });
         return true;
     }
-    // a history being dragged through: the arrows step it, and Escape leaves it
-    // Only those three keys, with nothing held, and not while something is open over the page or a text input (such as the tree filter) has focus
-    let popup_open = s.palette.is_some() || s.jump.is_some() || s.prompt.is_some() || s.find.is_some() || s.ships_open || s.tree_menu.is_some() || s.link_menu.is_some() || s.merge_pick.is_some() || s.sharing || s.kshare.is_some() || s.tmpl.is_some();
-    let over = popup_open || s.settings.is_some() || s.grub.is_some() || s.skills.is_some();
-    let input_focused = s.query.focused
-        || s.squery.focused
-        || s.marks_q.focused
-        || s.comment.focused
-        || s.grant_to.focused
-        || s.urb.focused
-        || s.ban_who.focused
-        || s.accent_hex.focused
-        || s.exp_input.focused
-        || s.find_replace.focused
-        || s.tmpl.as_ref().is_some_and(|(_, t)| t.focused)
-        || s.group_edit.as_ref().is_some_and(|(_, t)| t.focused)
-        || s.theme_draft.as_ref().is_some_and(|(_, _, f)| f.iter().any(|t| t.focused));
-    let plain = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift);
-    if ev.key == Key::Escape && plain && s.settings.is_some() && !popup_open {
+    if ev.key == Key::Escape && plain && s.settings.is_some() && s.tree_menu.is_none() && s.link_menu.is_none() {
         s.settings = None;
         tx.instant();
+        return true;
+    }
+    if ev.key == Key::Escape && plain && s.find.is_some() && !page_hidden(s) {
+        s.find = None;
+        s.find_replace = TextEdit::new("");
+        if s.editing {
+            tx.focus_when_shown(FIELD, false);
+        }
         return true;
     }
     if let Some(at) = s.scrub.as_ref().filter(|sc| sc.film.is_some() && !over && !input_focused && plain).map(|sc| sc.at) {
@@ -22698,7 +23132,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => {}
         }
     }
-    if s.map.as_ref().is_some_and(|m| m.tool.is_some()) && !over && plain {
+    if s.map.as_ref().is_some_and(|m| m.tool.is_some()) && !over && !input_focused && plain {
         match ev.key {
             Key::Enter if s.map.as_ref().is_some_and(|m| matches!(m.tool, Some(map::Draw::Line | map::Draw::Area))) => {
                 finish_shape(s);
@@ -22727,7 +23161,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.global.sidebar.toggle();
         return true;
     }
-    if ev.is_command('f') {
+    if ev.is_command('f') && !page_hidden(s) {
         open_find(s);
         return true;
     }
@@ -22749,11 +23183,11 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    if ev.is_command('t') && !s.editing {
+    if ev.is_command('t') && !s.editing && !s.memory {
         new_tab(s);
         return true;
     }
-    if ev.is_command('w') && !s.editing && s.tabs.len() > 1 {
+    if ev.is_command('w') && !s.editing && !s.memory && s.tabs.len() > 1 {
         close_tab(s, s.tab);
         return true;
     }
@@ -22776,7 +23210,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus_when_shown(FIELD, false);
         return true;
     }
-    if ev.is_command('r') {
+    if ev.is_command('r') && !(s.editing && s.prefs.vim && !s.rich) {
         load_know(s);
         load_tree(s);
         return true;
@@ -24849,7 +25283,7 @@ mod tests {
         assert!(s.prompt.is_none());
         let f = &s.map.as_ref().unwrap().feats[0];
         assert_eq!(f.color, "#12ab34");
-        assert!(f.props.iter().any(|(k, v)| k == "time" && v == "2026-11-17T09:30:00Z"), "{:?}", f.props);
+        assert!(f.props.iter().any(|(k, v)| k == "time" && v == "2026-11-17T09:30:00"), "{:?}", f.props);
         assert!(f.time_epoch.is_some());
         // invalid colour keeps the prompt open
         ask_feature_at(&mut s, 0, 6);
@@ -26868,6 +27302,74 @@ mod tests {
         let after_text = rt.elements().iter().filter_map(|e| e.text.as_deref()).collect::<Vec<_>>().join(" ").replace(['\u{2066}', '\u{2069}'], "");
         assert!(after_text.contains("Group \u{00b7} Groundwire standup"), "resolved group title after %groups scry: {after_text}");
         assert!(after_text.contains("Post in #General \u{00b7} Groundwire standup"), "resolved channel title after %groups scry: {after_text}");
+    }
+
+    #[test]
+    fn folder_view_handles_same_path_page_and_folder_without_panicking() {
+        let mut s = sample("welcome");
+        s.names.push("notes".into());
+        s.names.push("notes/sub".into());
+        s.open = None;
+        s.folder = Some("notes".into());
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.window_focus(true);
+        rt.frame(0.016);
+        assert!(rt.find("folder").is_some());
+    }
+
+    #[test]
+    fn delete_key_and_vim_redo_and_confirm_prompts_respect_focus_and_mode() {
+        let mut s = sample("welcome");
+        let mut tx = Tx::default();
+
+        // Delete while Find input is focused must not open Delete prompt.
+        open_find(&mut s);
+        let del = KeyEvent { key: Key::Delete, mods: rune::Mods::default() };
+        assert!(!on_key(&mut s, &del, &mut tx));
+        assert!(s.prompt.is_none());
+        s.find = None;
+
+        // Confirmation-only prompt responds to Escape and Enter.
+        ask_delete(&mut s);
+        assert!(matches!(s.prompt, Some(Prompt::Delete(_))));
+        let esc = KeyEvent { key: Key::Escape, mods: rune::Mods::default() };
+        assert!(on_key(&mut s, &esc, &mut tx));
+        assert!(s.prompt.is_none());
+
+        // Ctrl+R in Vim source mode is not intercepted by global reload.
+        s.prefs.vim = true;
+        start_edit(&mut s);
+        assert!(s.editing && !s.rich);
+        let ctrl_r = KeyEvent { key: Key::Command('r'), mods: rune::Mods { ctrl: true, ..Default::default() } };
+        assert!(!on_key(&mut s, &ctrl_r, &mut tx), "Ctrl+R must reach Vim redo in source mode");
+    }
+
+    #[test]
+    fn flip_parks_active_tab_and_clears_overlay_screens() {
+        let mut s = sample("welcome");
+        open_page(&mut s, "notes/today");
+        go_settings(&mut s);
+        assert!(s.settings.is_some());
+        flip(&mut s);
+        assert!(s.memory);
+        assert!(s.settings.is_none(), "flip must clear Settings overlay");
+        // Returning to Pages restores the parked tab.
+        flip(&mut s);
+        assert!(!s.memory);
+        assert_eq!(s.open.as_ref().map(|p| p.name.as_str()), Some("notes/today"));
+    }
+
+    #[test]
+    fn rich_outline_skips_hash_comments_inside_code_blocks() {
+        let mut s = sample("welcome");
+        let p = s.open.as_mut().unwrap();
+        p.body = "# Real Heading\n\n```sh\n# not a heading\necho hi\n```\n\n## Second\n".into();
+        start_edit(&mut s);
+        flip_mode(&mut s);
+        assert!(s.rich, "simple markdown with code block opens in rich editor");
+        let heads = outline_of(&s);
+        let titles: Vec<&str> = heads.iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(titles, vec!["Real Heading", "Second"]);
     }
 }
 

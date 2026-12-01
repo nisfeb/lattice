@@ -39,7 +39,7 @@ pub fn outline(body: &str, kind: &str) -> Vec<Heading> {
         at += raw.len() + 1;
         let ln = raw.strip_suffix('\r').unwrap_or(raw);
         if gmi {
-            if ln.trim_end() == "```" {
+            if ln.starts_with("```") {
                 fence = if fence.is_some() { None } else { Some("```") };
                 continue;
             }
@@ -108,6 +108,9 @@ mod tests {
     fn gemtext_has_three_levels_and_one_space() {
         let body = "# One\n## Two\n### Three\n#### four is none\n#  two spaces\n```\n# fenced\n```\n# After\n";
         assert_eq!(got(body, "gmi"), [h(1, "One", 1), h(2, "Two", 2), h(3, "Three", 3), h(1, "two spaces", 5), h(1, "After", 9)]);
+        // opening preformatted toggle with alt text still hides headings until the closing toggle
+        let alt = "# Top\n```python\n# not a heading\n## also ignored\n```\n## Real\n";
+        assert_eq!(got(alt, "gmi"), [h(1, "Top", 1), h(2, "Real", 6)]);
     }
 
     #[test]

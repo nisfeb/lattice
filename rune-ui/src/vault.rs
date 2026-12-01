@@ -63,10 +63,14 @@ pub fn tar(files: &[File]) -> Vec<u8> {
     out
 }
 
-/// The files of a tar, each with its text. A header whose checksum is off
-/// and an entry cut short are refused.
+/// The files of a tar, each with its text. A header whose checksum is off,
+/// an entry cut short, or an archive missing its end marker is refused.
 pub fn untar(u: &[u8]) -> Result<Vec<(String, String)>, String> {
-    untar_end(u).map(|(files, _)| files)
+    let (files, end) = untar_end(u)?;
+    if !end {
+        return Err("truncated archive (no end-of-archive marker)".into());
+    }
+    Ok(files)
 }
 
 /// `untar`, with whether the archive's end marker was there: one without
@@ -113,11 +117,22 @@ pub fn kind_ext(kind: &str) -> &str {
 /// A ship's date (`~2026.11.17..20.36.35`) as seconds since 1970, or `now`
 /// when it is not one.
 pub fn da_to_unix(da: &str, now: u64) -> u64 {
-    let parse = || {
+    let parse = || -> Option<u64> {
         let mut halves = da.strip_prefix('~')?.split("..");
         let mut n = halves.next()?.split('.').chain(halves.next()?.split('.')).map(|p| p.parse::<i64>().ok());
         let (y, m, d, h, mi, s) = (n.next()??, n.next()??, n.next()??, n.next()??, n.next()??, n.next()??);
-        u64::try_from(crate::sheet::days_from_civil(y, m, d) * 86400 + h * 3600 + mi * 60 + s).ok()
+        if !(1..=12).contains(&m) || !(1..=31).contains(&d) || !(0..24).contains(&h) || !(0..60).contains(&mi) || !(0..60).contains(&s) {
+            return None;
+        }
+        if !(-1_000_000..=1_000_000).contains(&y) {
+            return None;
+        }
+        let secs = crate::sheet::days_from_civil(y, m, d)
+            .checked_mul(86_400)?
+            .checked_add(h.checked_mul(3_600)?)?
+            .checked_add(mi.checked_mul(60)?)?
+            .checked_add(s)?;
+        u64::try_from(secs).ok()
     };
     parse().unwrap_or(now)
 }
@@ -262,10 +277,10 @@ pub struct Archive {
     pub warnings: Vec<String>,
 }
 
-/// Reads an archive for a restore. One with no pages and no memories is refused.
-pub fn read(bytes: &[u8]) -> Result<Archive, String> {
+/// Builds an `Archive` from already-extracted tar `(name, text)` entries.
+pub(crate) fn read_entries(entries: Vec<(String, String)>) -> Result<Archive, String> {
     let mut a = Archive::default();
-    for (name, text) in untar(bytes).map_err(|e| format!("not a readable archive: {e}"))? {
+    for (name, text) in entries {
         let mut json = |what: &str, lost: &str| serde_json::from_str::<Value>(&text).unwrap_or_else(|_| {
             a.warnings.push(format!("{what} is unreadable, so {lost}"));
             Value::Null
@@ -294,6 +309,12 @@ pub fn read(bytes: &[u8]) -> Result<Archive, String> {
         return Err("that archive has no pages/ and no know.json in it".into());
     }
     Ok(a)
+}
+
+/// Reads an archive for a restore. One with no pages and no memories is refused.
+pub fn read(bytes: &[u8]) -> Result<Archive, String> {
+    let entries = untar(bytes).map_err(|e| format!("not a readable archive: {e}"))?;
+    read_entries(entries)
 }
 
 type Saved = std::collections::BTreeSet<String>;
@@ -505,6 +526,13 @@ mod tests {
         assert!(read(b"nonsense that is long enough to be read as a header, but is not one at all................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................").unwrap_err().starts_with("not a readable archive"));
         let private = read(&tar(&[f("pages/a.md", "x")])).unwrap();
         assert!(!question(&private).contains("publish"));
+        // truncated archive missing its end-of-archive zero blocks is refused
+        let cut = &t[..t.len() - 1024];
+        assert!(read(cut).unwrap_err().contains("truncated"));
+        assert!(untar(cut).unwrap_err().contains("truncated"));
+        // huge year or time fields do not panic in da_to_unix
+        assert_eq!(da_to_unix("~9223372036854775807.1.1..0.0.0", 42), 42);
+        assert_eq!(da_to_unix("~2026.1.1..9223372036854775807.0.0", 42), 42);
     }
 
     /// Against a ship seeded with `notes/a` (named Alpha Page), `notes/plain`

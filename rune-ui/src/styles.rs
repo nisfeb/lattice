@@ -413,7 +413,11 @@ impl Format {
                 Part::Minutes(long) => two(mi, *long),
                 // the decimals of a second are cut, as the second is
                 Part::Seconds(long, 0) => two(sec, *long),
-                Part::Seconds(long, places) => format!("{}.{:0>w$}", two(sec, *long), ((secs - secs.floor()) * 10f64.powi(*places as i32) + 1e-6).floor() as i64, w = *places),
+                Part::Seconds(long, places) => {
+                    let max_frac = 10i64.pow(*places as u32) - 1;
+                    let frac = (((secs - secs.floor()) * 10f64.powi(*places as i32) + 1e-6).floor() as i64).clamp(0, max_frac);
+                    format!("{}.{:0>w$}", two(sec, *long), frac, w = *places)
+                }
                 Part::AmPm => if h < 12 { "AM" } else { "PM" }.to_owned(),
                 Part::Boolean => if show != 0.0 { "TRUE" } else { "FALSE" }.to_owned(),
                 Part::Content => sheet::num_attr(show).replace('E', "e"),
@@ -468,6 +472,42 @@ fn px(len: &str) -> Option<f32> {
     len[..at].parse::<f32>().ok().map(|n| n * unit)
 }
 
+fn unescape_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(a) = rest.find('&') {
+        out.push_str(&rest[..a]);
+        let end = rest[a..].find(';').filter(|&e| e <= 10);
+        let name = end.map(|e| &rest[a + 1..a + e]);
+        let ch = match name {
+            Some("amp") => Some('&'),
+            Some("lt") => Some('<'),
+            Some("gt") => Some('>'),
+            Some("quot") => Some('"'),
+            Some("apos") => Some('\''),
+            Some(n) => n
+                .strip_prefix("#x")
+                .or_else(|| n.strip_prefix("#X"))
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| n.strip_prefix('#').and_then(|d| d.parse().ok()))
+                .and_then(char::from_u32),
+            None => None,
+        };
+        match (ch, end) {
+            (Some(c), Some(e)) => {
+                out.push(c);
+                rest = &rest[a + e + 1..];
+            }
+            _ => {
+                out.push('&');
+                rest = &rest[a + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A cell style's properties as written, each named by its element and attribute, and
 /// anything else it holds, kept as text.
 fn props_of(src: &str, k: &El) -> (Vec<(String, String)>, Vec<String>) {
@@ -475,7 +515,7 @@ fn props_of(src: &str, k: &El) -> (Vec<(String, String)>, Vec<String>) {
     for p in kids(src, k) {
         if CELL_PROPS.contains(&p.name.as_str()) && kids(src, &p).is_empty() {
             let tag = &src[p.start..p.open_end];
-            props.extend(attrs(tag).into_iter().map(|(a, at)| (format!("{}@{a}", p.name), tag[at].to_owned())));
+            props.extend(attrs(tag).into_iter().map(|(a, at)| (format!("{}@{a}", p.name), unescape_attr(&tag[at]))));
         } else {
             raws.push(src[p.start..p.end].to_owned());
         }
@@ -558,7 +598,7 @@ impl Styles {
         let Some(root) = elements(src, 0, src.len()).ok().and_then(|e| e.into_iter().find(|e| e.name == "office:document")) else { return s };
         for holder in kids(src, &root).iter().filter(|e| e.name == "office:styles" || e.name == "office:automatic-styles") {
             for k in kids(src, holder) {
-                let own = |a: &str| attr(src, &k, a).map(|v| v.replace("&amp;", "&"));
+                let own = |a: &str| attr(src, &k, a).map(unescape_attr);
                 match k.name.as_str() {
                     "style:style" if attr(src, &k, "style:family") == Some("table-cell") => {
                         if let Some(name) = own("style:name") {
@@ -747,9 +787,10 @@ impl Styles {
         if let Some(d) = &change.data {
             data = d.clone();
         }
+        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;");
         let mut body = String::new();
         for b in CELL_PROPS {
-            let mine: Vec<String> = props.iter().filter_map(|(a, v)| a.strip_prefix(&format!("{b}@")).map(|a| format!(" {a}=\"{v}\""))).collect();
+            let mine: Vec<String> = props.iter().filter_map(|(a, v)| a.strip_prefix(&format!("{b}@")).map(|a| format!(" {a}=\"{}\"", esc(v)))).collect();
             if !mine.is_empty() {
                 body.push_str(&format!("<{b}{}/>", mine.concat()));
             }
@@ -770,7 +811,6 @@ impl Styles {
             return (have.clone(), Vec::new());
         }
         let name = format!("Lce{}", hash(&key));
-        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;");
         let data = data.map_or(String::new(), |d| format!(" style:data-style-name=\"{}\"", esc(&d)));
         (name.clone(), vec![format!("<style:style style:name=\"{name}\" style:family=\"table-cell\" style:parent-style-name=\"{}\"{data}{}", esc(&parent), if body.is_empty() { "/>".to_owned() } else { format!(">{body}</style:style>") })])
     }
@@ -941,5 +981,28 @@ mod tests {
         ] {
             assert_eq!(fixed(n, places, min_int, group), want, "{n} {places} {min_int} {group}");
         }
+    }
+
+    #[test]
+    fn restyle_escapes_attr_values_and_subseconds_never_overflow() {
+        let doc = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:o" xmlns:style="urn:s" xmlns:fo="urn:f" xmlns:number="urn:n">
+ <office:automatic-styles>
+  <number:time-style style:name="Nsec"><number:minutes number:style="long"/><number:text>:</number:text><number:seconds number:style="long" number:decimal-places="2"/></number:time-style>
+  <style:style style:name="ce_sec" style:family="table-cell" style:data-style-name="Nsec"/>
+  <style:style style:name="ce_q" style:family="table-cell" style:parent-style-name='P&amp;"1"'><style:text-properties style:font-name='Foo &amp; "Bar"'/></style:style>
+ </office:automatic-styles>
+ <office:body><office:spreadsheet/></office:body>
+</office:document>"#;
+        let s = Styles::read(doc, -25_569.0);
+        // Subseconds right below 1.0 must clamp to .99, never emit 59.100.
+        assert_eq!(s.text("ce_sec", 59.9999999 / 86_400.0, "time"), "00:59.99");
+        // Restyling an automatic style with quotes and ampersands in attributes emits well-formed XML.
+        let (_, added) = s.restyle("ce_q", &Change { bold: Some(true), ..Change::default() });
+        assert_eq!(added.len(), 1);
+        assert!(added[0].contains("style:parent-style-name=\"P&amp;&quot;1&quot;\""), "{}", added[0]);
+        assert!(added[0].contains("style:font-name=\"Foo &amp; &quot;Bar&quot;\""), "{}", added[0]);
+        let updated = add_auto(doc, &added).unwrap();
+        assert!(elements(&updated, 0, updated.len()).is_ok());
     }
 }
