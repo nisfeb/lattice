@@ -510,15 +510,26 @@ pub fn rewrite_markdown(src: &str, index: &GroupsIndex) -> String {
         return src.to_owned();
     }
     let mut out = String::with_capacity(src.len() + 64);
-    let mut fenced = false;
+    let mut fence: Option<(char, usize)> = None;
     for line in src.split_inclusive('\n') {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
+        if let Some((fc, flen)) = fence {
+            let run = trimmed.chars().take_while(|&c| c == fc).count();
+            if run >= flen && trimmed[run * fc.len_utf8()..].trim().is_empty() {
+                fence = None;
+            }
             out.push_str(line);
             continue;
         }
-        if fenced || !might_contain_tlon(line) {
+        if let Some(fc) = trimmed.chars().next().filter(|&c| c == '`' || c == '~') {
+            let run = trimmed.chars().take_while(|&c| c == fc).count();
+            if run >= 3 && (fc != '`' || !trimmed[run..].contains('`')) {
+                fence = Some((fc, run));
+                out.push_str(line);
+                continue;
+            }
+        }
+        if !might_contain_tlon(line) {
             out.push_str(line);
             continue;
         }
@@ -565,18 +576,16 @@ fn find_next_candidate(s: &str) -> Option<usize> {
     consider("[");
     consider("/1/group/");
     consider("/1/chan/");
-    consider("talon://");
-    consider("tlon://");
-    consider("web+urbitgraph://");
-    // Also check case-insensitive scheme prefixes only if `://` appears earlier than `best`.
-    if let Some(colon) = s.find("://") {
+    for (colon, _) in s.match_indices("://") {
         for scheme in ["talon", "tlon", "web+urbitgraph"] {
-            if colon >= scheme.len() {
-                let start = colon - scheme.len();
-                if s[start..colon].eq_ignore_ascii_case(scheme) {
-                    best = Some(best.map_or(start, |b| b.min(start)));
-                }
+            if let Some(start) = colon.checked_sub(scheme.len())
+                && s.get(start..colon).is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+            {
+                best = Some(best.map_or(start, |b| b.min(start)));
             }
+        }
+        if best.is_some_and(|b| colon > b + "web+urbitgraph".len()) {
+            break;
         }
     }
     best
@@ -585,11 +594,11 @@ fn find_next_candidate(s: &str) -> Option<usize> {
 fn rewrite_prose(mut s: &str, index: &GroupsIndex, out: &mut String) {
     while let Some(pos) = find_next_candidate(s) {
         out.push_str(&s[..pos]);
-        let before_pos = &s[..pos];
         s = &s[pos..];
 
-        // 1. Explicit Markdown link `[label](dest)` (skip images `![alt](src)`).
-        if s.starts_with('[') && !before_pos.ends_with('!') {
+        // 1. Explicit Markdown link `[label](dest)` or image `![alt](src)`.
+        if s.starts_with('[') {
+            let is_image = out.ends_with('!');
             if let Some(close_bracket) = s[1..].find(']') {
                 let label_end = 1 + close_bracket;
                 let after = &s[label_end + 1..];
@@ -600,7 +609,7 @@ fn rewrite_prose(mut s: &str, index: &GroupsIndex, out: &mut String) {
                     let dest = &inner[..close_paren];
                     let consumed = label_end + 1 + 1 + close_paren + 1;
                     if !label.contains('\n') && !dest.contains('\n') {
-                        if let Some(r) = parse_url(dest) {
+                        if !is_image && let Some(r) = parse_url(dest) {
                             out.push('[');
                             out.push_str(label);
                             out.push_str("](");
@@ -609,7 +618,7 @@ fn rewrite_prose(mut s: &str, index: &GroupsIndex, out: &mut String) {
                             s = &s[consumed..];
                             continue;
                         }
-                        // Leave non-Tlon explicit Markdown links intact (don't rewrite URLs inside them).
+                        // Leave images and non-Tlon explicit Markdown links intact (don't rewrite URLs inside them).
                         out.push_str(&s[..consumed]);
                         s = &s[consumed..];
                         continue;
@@ -621,12 +630,16 @@ fn rewrite_prose(mut s: &str, index: &GroupsIndex, out: &mut String) {
             continue;
         }
 
-        // 2. Bare Tlon/Talon reference token.
+        // 2. Bare Tlon/Talon reference token (and `<...>` autolinks).
         let tok_end = s.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>')).unwrap_or(s.len());
         let raw_tok = &s[..tok_end];
         let trimmed = trim_trailing_punct(raw_tok);
         let at_boundary = out.is_empty() || boundary_before(out, out.len());
         if at_boundary && let Some(r) = parse_url(trimmed) {
+            let autolink = out.ends_with('<') && s[trimmed.len()..].starts_with('>');
+            if autolink {
+                out.pop();
+            }
             let label = escape_label(&r.label(index));
             // Thin non-breaking spaces inside the pill give breathing room around the rounded background.
             out.push_str("[\u{202f}");
@@ -634,7 +647,7 @@ fn rewrite_prose(mut s: &str, index: &GroupsIndex, out: &mut String) {
             out.push_str("\u{202f}](");
             out.push_str(&r.internal_href());
             out.push(')');
-            s = &s[trimmed.len()..];
+            s = &s[trimmed.len() + usize::from(autolink)..];
             continue;
         }
 
@@ -719,26 +732,68 @@ fn scheme_registered(_scheme: &str) -> bool {
     false
 }
 
-/// Opens a Tlon/Talon reference with Talon -> Tlon -> web Groups failover.
+/// Opens a Tlon/Talon reference on desktop off the UI thread (Talon -> Tlon -> web Groups).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_desktop(r: &TlonRef, ship_url: Option<&str>, index: &GroupsIndex) -> Result<OpenedIn, String> {
+    open_with(r, ship_url, index, scheme_registered, desktop_launch)
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_launch(url: &str) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not launch xdg-open: {e}"))
+}
+
+#[cfg(target_os = "macos")]
+fn desktop_launch(url: &str) -> Result<(), String> {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        std::process::Command::new("open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("could not launch open: {e}"))
+    } else {
+        let ok = std::process::Command::new("open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok { Ok(()) } else { Err(format!("no handler for {url}")) }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn desktop_launch(url: &str) -> Result<(), String> {
+    std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not launch URL handler: {e}"))
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "linux", target_os = "macos", target_os = "windows"))))]
+fn desktop_launch(url: &str) -> Result<(), String> {
+    Err(format!("unsupported platform for opening {url}"))
+}
+
+/// Opens a Tlon/Talon reference in the browser (wasm32 fallback to web Groups).
+#[cfg(target_arch = "wasm32")]
 pub fn open(r: &TlonRef, ship_url: Option<&str>, index: &GroupsIndex, tx: &mut rune::Tx) -> Result<OpenedIn, String> {
-    #[cfg(target_os = "macos")]
-    {
-        open_with(r, ship_url, index, scheme_registered, |url| {
-            if url.starts_with("http://") || url.starts_with("https://") {
-                tx.open_url(url).map_err(|e| format!("{e:?}"))
-            } else {
-                let ok = std::process::Command::new("open")
-                    .arg(url)
-                    .status()
-                    .is_ok_and(|s| s.success());
-                if ok { Ok(()) } else { Err(format!("no handler for {url}")) }
-            }
-        })
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        open_with(r, ship_url, index, scheme_registered, |url| tx.open_url(url).map_err(|e| format!("{e:?}")))
-    }
+    open_with(r, ship_url, index, scheme_registered, |url| tx.open_url(url).map_err(|e| format!("{e:?}")))
 }
 
 #[cfg(test)]
@@ -881,6 +936,45 @@ mod tests {
         assert!(out.contains("Code `/1/group/~bus/garden` stays code."));
         assert!(out.contains("```\n/1/group/~bus/garden\n```"));
         assert!(out.contains("[\u{202f}Group \u{00b7} The Garden\u{202f}](lattice-tlon:/1/group/~bus/garden) works."));
+    }
+
+    #[test]
+    fn rewrites_markdown_handles_multibyte_mixed_case_images_autolinks_and_fences() {
+        let idx = sample_index();
+        // Multibyte UTF-8 right before `://` must never panic on slicing, and mixed-case schemes
+        // after an earlier `https://` URL must still be detected.
+        assert_eq!(rewrite_markdown("日本語 https://example.com", &idx), "日本語 https://example.com");
+        let mixed = rewrite_markdown("日本語 https://x.com and Talon://group/~bus/garden 🚀", &idx);
+        assert!(
+            mixed.contains("日本語 https://x.com and [\u{202f}Group \u{00b7} The Garden\u{202f}](lattice-tlon:/1/group/~bus/garden) 🚀"),
+            "mixed case after https and multibyte: {mixed}"
+        );
+
+        // Markdown image destinations must not be rewritten.
+        let img = "![alt](/1/group/~bus/garden) and ![logo](talon://group/~bus/garden)";
+        assert_eq!(rewrite_markdown(img, &idx), img);
+
+        // Autolinks `<...>` strip enclosing angle brackets instead of producing `<[pill](...)>`.
+        let auto = rewrite_markdown("Visit <talon://group/~bus/garden> now.", &idx);
+        assert_eq!(
+            auto,
+            "Visit [\u{202f}Group \u{00b7} The Garden\u{202f}](lattice-tlon:/1/group/~bus/garden) now."
+        );
+
+        // Mismatched fences (`~~~~` containing ```) stay fenced until the matching closing fence.
+        let fenced = concat!(
+            "~~~~\n",
+            "```\n",
+            "/1/group/~bus/garden\n",
+            "~~~~\n",
+            "After /1/group/~bus/garden\n"
+        );
+        let fenced_out = rewrite_markdown(fenced, &idx);
+        assert!(fenced_out.contains("~~~~\n```\n/1/group/~bus/garden\n~~~~\n"), "fenced block stayed intact: {fenced_out}");
+        assert!(
+            fenced_out.contains("After [\u{202f}Group \u{00b7} The Garden\u{202f}](lattice-tlon:/1/group/~bus/garden)"),
+            "prose after fence rewritten: {fenced_out}"
+        );
     }
 
     #[test]

@@ -1246,6 +1246,8 @@ struct ShipSession {
     tlon_groups: tlon::GroupsIndex,
     tlon_groups_rev: u64,
     tlon_groups_req: Latest<Result<tlon::GroupsIndex, String>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    tlon_open_req: Latest<Result<tlon::OpenedIn, String>>,
     next_tlon_groups: f64,
     /// A change to the theme on its way to the ship.
     theme_put: Latest<Result<(), String>>,
@@ -1606,6 +1608,8 @@ impl Default for ShipSession {
             tlon_groups: tlon::GroupsIndex::default(),
             tlon_groups_rev: 0,
             tlon_groups_req: Latest::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            tlon_open_req: Latest::default(),
             next_tlon_groups: 0.0,
             noted: Vec::new(),
             noted_at: -5.0,
@@ -1739,6 +1743,8 @@ impl ShipSession {
         self.folds_req.cancel();
         self.theme_req.cancel();
         self.tlon_groups_req.cancel();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.tlon_open_req.cancel();
         self.theme_put.cancel();
         self.font_req.cancel();
         self.templates_req.cancel();
@@ -3797,6 +3803,8 @@ fn setup_session(s: &mut App, waker: Waker) {
     s.marks_req.set_waker(waker.clone());
     s.theme_req.set_waker(waker.clone());
     s.tlon_groups_req.set_waker(waker.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    s.tlon_open_req.set_waker(waker.clone());
     s.font_req.set_waker(waker.clone());
     s.here_req.set_waker(waker.clone());
     s.folds_req.set_waker(waker.clone());
@@ -3959,9 +3967,20 @@ fn follow(s: &mut App, url: &str, tx: &mut Tx) {
 /// Follows a link, a page of this ship's into a new tab when `aside`.
 fn follow_in(s: &mut App, url: &str, aside: bool, tx: &mut Tx) {
     if let Some(tref) = tlon::parse_url(url) {
-        let ship_url = s.conn.as_ref().map(|c| c.url.as_str());
-        if let Err(e) = tlon::open(&tref, ship_url, &s.tlon_groups, tx) {
-            s.note = e;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ship_url = s.conn.as_ref().map(|c| c.url.clone());
+            let groups = s.tlon_groups.clone();
+            s.tlon_open_req.request((tref, ship_url, groups), |(tref, ship_url, groups)| {
+                tlon::open_desktop(&tref, ship_url.as_deref(), &groups)
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ship_url = s.conn.as_ref().map(|c| c.url.as_str());
+            if let Err(e) = tlon::open(&tref, ship_url, &s.tlon_groups, tx) {
+                s.note = e;
+            }
         }
         return;
     }
@@ -9492,12 +9511,24 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         s.prefs.worn = worn;
         save_prefs(s);
     }
-    if let Some(Ok(groups)) = s.tlon_groups_req.take() {
-        if groups != s.tlon_groups {
-            s.tlon_groups = groups;
-            s.tlon_groups_rev = s.tlon_groups_rev.wrapping_add(1);
-            changed = true;
+    match s.tlon_groups_req.take() {
+        Some(Ok(groups)) => {
+            if groups != s.tlon_groups {
+                s.tlon_groups = groups;
+                s.tlon_groups_rev = s.tlon_groups_rev.wrapping_add(1);
+                changed = true;
+            }
         }
+        Some(Err(_)) => {
+            // Retry sooner after a transient scry failure instead of waiting the full 5-minute interval.
+            s.next_tlon_groups = s.next_tlon_groups.min(clock + 30.0);
+        }
+        None => {}
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(Err(e)) = s.tlon_open_req.take() {
+        s.note = e;
+        changed = true;
     }
     if let Some(r) = s.marks_req.take() {
         changed = true;
@@ -14637,13 +14668,13 @@ const COMMANDS: &[(&str, &str)] = &[
     ("signout", "Sign out or close"),
 ];
 
-/// Whether a command can run now: the ones about a page need one open.
 /// Whether an open page is the active screen in the main pane (no overlay screen like Settings,
 /// Forum, Access, Inbox, Explorer, Browser, Conflicts, Grub, or Skills standing in front of it).
 fn page_shown(s: &App) -> bool {
     s.open.is_some() && s.settings.is_none() && s.forum.is_none() && !s.access && !s.shared_open && !s.inbox && !s.exploring && !s.conflicts_open && s.grub.is_none() && s.skills.is_none()
 }
 
+/// Whether a command can run now: the ones about a page need one open.
 fn usable(s: &App, id: &str) -> bool {
     let page = page_shown(s);
     let own = page && s.remote.is_none();

@@ -565,7 +565,7 @@ fn find_y(doc: &BaseDocument, scale: f32, fit: f32, query: &str) -> Vec<f32> {
         return Vec::new();
     }
     let fold = rune_kit::search::Fold::default();
-    let inv_scale = 1.0 / (scale * fit).max(1e-3);
+    let inv_scale = 1.0 / (scale.max(1.0) * fit).max(1e-3);
     let mut out = Vec::new();
     let mut stack = vec![doc.root_node().id];
     while let Some(id) = stack.pop() {
@@ -1401,5 +1401,22 @@ html,body{margin:0;background:#080b25;}
         }
         let ay = anchor_pos.unwrap();
         assert!((ay - 564.0).abs() < 4.0, "expected scaled anchor #s2 around 564, got {ay}");
+
+        // Find-in-page on "Slide two" must also report the scaled Y (~564pt).
+        h.find("Slide two");
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut found_ys = None;
+        while found_ys.is_none() {
+            for o in h.take() {
+                if let Out::Found(ys) = o {
+                    found_ys = Some(ys);
+                }
+            }
+            assert!(std::time::Instant::now() < end);
+            std::thread::yield_now();
+        }
+        let ys = found_ys.unwrap();
+        assert_eq!(ys.len(), 1, "expected 1 find hit for Slide two, got {ys:?}");
+        assert!((ys[0] - 564.0).abs() < 8.0, "expected scaled find Y around 564, got {ys:?}");
     }
 }
