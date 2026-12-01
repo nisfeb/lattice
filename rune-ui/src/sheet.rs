@@ -368,8 +368,8 @@ fn paragraphs(t: &str) -> Vec<String> {
                     rest = &rest[1..];
                 } else if ch == ' ' {
                     let n = rest.len() - rest.trim_start_matches(' ').len();
-                    // a lone space between words is a plain space. One at the start, and every space after the first, is text:s
-                    let (plain, extra) = if first { (0, n) } else { (1, n - 1) };
+                    // a lone space between words is a plain space; leading, repeated, and single trailing spaces use text:s
+                    let (plain, extra) = if first || (rest.len() == n && n == 1) { (0, n) } else { (1, n - 1) };
                     out.push_str(&" ".repeat(plain));
                     match extra {
                         0 => {}
@@ -485,7 +485,12 @@ impl From<Typed> for Put {
 }
 
 pub(crate) fn esc_attr(s: &str) -> String {
-    esc_text(s).replace('"', "&quot;").replace('\'', "&apos;")
+    esc_text(s)
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+        .replace('\t', "&#9;")
+        .replace('\n', "&#10;")
+        .replace('\r', "&#13;")
 }
 
 /// The furthest year, and the furthest day from 1970, the calendar sums below are done for.
@@ -1312,7 +1317,7 @@ pub fn from_csv(src: &str) -> Result<String, String> {
                     }
                     _ => {
                         out.push_str("     <table:table-cell office:value-type=\"string\" calcext:value-type=\"string\">");
-                        let normalized = v.replace("\r\n", "\n").replace('\r', "");
+                        let normalized = v.replace("\r\n", "\n").replace('\r', "\n");
                         for p in paragraphs(&normalized) {
                             out.push_str(&p);
                         }
@@ -1321,7 +1326,7 @@ pub fn from_csv(src: &str) -> Result<String, String> {
                 }
             } else {
                 out.push_str("     <table:table-cell office:value-type=\"string\" calcext:value-type=\"string\">");
-                let normalized = v.replace("\r\n", "\n").replace('\r', "");
+                let normalized = v.replace("\r\n", "\n").replace('\r', "\n");
                 for p in paragraphs(&normalized) {
                     out.push_str(&p);
                 }
@@ -2055,9 +2060,13 @@ mod tests {
         assert!(elements(&edited, 0, edited.len()).is_ok(), "{edited}");
         assert!(edited.contains("table:style-name=\"st&amp;&quot;1&quot;\""), "{edited}");
         assert!(edited.contains("table:custom=\"a&quot;b\""), "{edited}");
-        // CSV string cells preserve leading/consecutive spaces and tabs via ODF text:s / text:tab.
-        let fods = from_csv("\"  a  b\tc\"\n").unwrap();
+        // CSV string cells preserve leading/consecutive/trailing spaces, tabs, and lone CR line breaks.
+        let fods = from_csv("\"  a  b\tc \"\n\"x\ry\"\n").unwrap();
         assert!(fods.contains("<text:s") && fods.contains("<text:tab/>"), "{fods}");
-        assert_eq!(parse(&fods)[0].rows[0][0], "  a  b\tc");
+        assert!(fods.contains("c<text:s/></text:p>"), "single trailing space must use text:s: {fods}");
+        assert_eq!(parse(&fods)[0].rows[0][0], "  a  b\tc ");
+        assert_eq!(parse(&fods)[0].rows[1][0], "x\ny");
+        // esc_attr preserves XML attribute whitespace characters via numeric entities.
+        assert_eq!(esc_attr("a\tb\nc\rd"), "a&#9;b&#10;c&#13;d");
     }
 }

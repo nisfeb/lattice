@@ -16,19 +16,21 @@ pub fn out_name(name: &str) -> String {
     format!("{name}-web")
 }
 
-/// A pandoc that runs: on the path, then where installs put it. Cached for the process lifetime.
+/// A pandoc that runs: on the path, then where installs put it. A found binary is cached;
+/// missing installs are re-probed so installing pandoc does not require a restart.
 pub fn locate() -> Option<PathBuf> {
-    static FOUND: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    FOUND
-        .get_or_init(|| {
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            let fixed: &[&str] = if cfg!(target_os = "macos") { &["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin"] } else { &["/usr/local/bin", "/usr/bin", "/bin", "/snap/bin"] };
-            std::iter::once(PathBuf::from("pandoc"))
-                .chain(fixed.iter().map(|d| PathBuf::from(d).join("pandoc")))
-                .chain(home.iter().flat_map(|h| [h.join(".local/bin/pandoc"), h.join("bin/pandoc")]))
-                .find(|p| Command::new(p).arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()))
-        })
-        .clone()
+    static FOUND: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(p) = FOUND.get() {
+        return Some(p.clone());
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let fixed: &[&str] = if cfg!(target_os = "macos") { &["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin"] } else { &["/usr/local/bin", "/usr/bin", "/bin", "/snap/bin"] };
+    let path = std::iter::once(PathBuf::from("pandoc"))
+        .chain(fixed.iter().map(|d| PathBuf::from(d).join("pandoc")))
+        .chain(home.iter().flat_map(|h| [h.join(".local/bin/pandoc"), h.join("bin/pandoc")]))
+        .find(|p| Command::new(p).arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()))?;
+    let _ = FOUND.set(path.clone());
+    Some(path)
 }
 
 /// The most pandoc may write of a document, and of what it says went

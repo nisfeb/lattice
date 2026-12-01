@@ -5469,8 +5469,9 @@ fn pick_cell_ex(s: &mut App, r: usize, c: usize, extend: bool) {
     if !extend
         && s.sheet.as_ref().is_some_and(|v| v.cursor.is_some() && v.cursor != Some((r, c)) && v.entry.text != v.entry_was)
         && page_changes(s)
+        && !commit_cell_in_place(s)
     {
-        commit_cell_in_place(s);
+        return;
     }
     let sess = &mut s.session;
     let Some(v) = &mut sess.sheet else { return };
@@ -6052,6 +6053,16 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
             .placeholder(if v.cursor.is_some() { "Type text, a number, true or false, or a formula starting with =. Enter saves it" } else { "Press a cell to change it (Shift+click for a range)" })
             .on_edit(|s: &mut App| &mut s.sheet.as_mut().expect("a sheet is showing").entry)
             .on_submit(|s: &mut App, _| commit_cell(s))
+            .on_key(|s: &mut App, ev: &KeyEvent, _| {
+                if ev.key == Key::Escape && ev.mods == rune::Mods::default() {
+                    if let Some(v) = &mut s.sheet {
+                        v.entry = TextEdit::new(v.entry_was.as_str());
+                        v.entry.focused = true;
+                        return true;
+                    }
+                }
+                false
+            })
             .build(k)
             .grow(1.0)
             .key("cell-entry");
@@ -10868,10 +10879,8 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             }
             Err(e) => {
                 s.save_again = false;
-                // Roll back optimistic Writer state so the UI never displays unsaved text as landed.
-                if s.writer.as_ref().is_some_and(|v| v.last_saved.is_some()) {
-                    s.writer = None;
-                    sync_writer(s);
+                if let Some(v) = &mut s.writer {
+                    v.last_saved = None;
                 }
                 // a write another ship took and did not confirm may have landed: it is not said to be lost
                 let said = e.strip_prefix("202: ").map_or_else(|| format!("not saved: {e}"), str::to_owned);
@@ -18933,8 +18942,8 @@ fn here_listen(s: &mut App, page: String) {
                 // asked at every word from the ship, a table or not, so a stop is heard within its 30 seconds
                 !stop.load(Ordering::Relaxed)
             });
-            // a ship that ends each stream at once, as one at its cap of streams does, or fails each time, is let be after five
-            let ended = !any && got.as_ref().map_or_else(|e| e.starts_with('5'), |()| true);
+            // a ship that ends each stream at once, times out without sending a table, or fails each time is let be after five
+            let ended = !any && !stop.load(Ordering::Relaxed);
             barren = if ended { barren + 1 } else { 0 };
             let off = got.as_ref().is_err_and(|e| no_presence(e)) || barren >= 5;
             if let Ok(mut h) = heard.lock() {
@@ -25314,6 +25323,13 @@ mod tests {
         commit_cell(&mut s);
         assert_eq!(s.note, "not changed: that formula cannot be read: the formula ends too soon");
         assert_eq!(s.sheet.as_ref().unwrap().sheets[0].rows[1][0], "Oat milk");
+        // clicking another cell while an invalid formula fails to commit keeps the cell active
+        pick_cell(&mut s, 5, 0);
+        assert_eq!(s.sheet.as_ref().unwrap().cursor, Some((1, 0)));
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=A1+");
+        // discarding the invalid edit (as Escape does) lets another cell be picked
+        let was = s.sheet.as_ref().unwrap().entry_was.clone();
+        s.sheet.as_mut().unwrap().entry = TextEdit::new(was.as_str());
         // a formula is worked out and shown, and picked again it shows as it was typed
         pick_cell(&mut s, 5, 0);
         s.sheet.as_mut().unwrap().entry.text = "=A2&\"!\"".into();

@@ -418,22 +418,6 @@ fn viewport_with(ask: &Ask, view: f32, zoom: f32) -> Viewport {
     vp
 }
 
-/// Returns true when Stylo's `Overflow` is `Clip` (without needing a direct `style` crate import).
-fn is_overflow_clip(ox: &impl std::fmt::Debug) -> bool {
-    struct Check(bool);
-    impl std::fmt::Write for Check {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            if s == "Clip" {
-                self.0 = true;
-            }
-            Ok(())
-        }
-    }
-    let mut c = Check(false);
-    let _ = std::fmt::Write::write_fmt(&mut c, format_args!("{ox:?}"));
-    c.0
-}
-
 /// Horizontal extent of the laid-out document in CSS pixels, ignoring descendants clipped by an
 /// ancestor with `overflow-x` other than `visible`. Includes centered negative-x overflow (such as
 /// fixed-width 1920px slides inside a narrower flex column whose script-driven scaling cannot run).
@@ -442,6 +426,7 @@ fn content_width(doc: &BaseDocument) -> f32 {
     let root_w = root.final_layout().size.width.max(root.scroll_width());
     let (mut min_x, mut max_x, mut max_w) = (0.0f32, root_w, root_w);
     let mut stack: Vec<(blitz_dom::NodeId, f32, Option<(f32, f32)>)> = vec![(root.id, 0.0, None)];
+    let mut visible_ox = None;
     let mut seen = 0usize;
     while let Some((id, parent_x, clip)) = stack.pop() {
         seen += 1;
@@ -470,8 +455,18 @@ fn content_width(doc: &BaseDocument) -> f32 {
         }
         let next_clip = if id != root.id
             && node.primary_styles().is_some_and(|s| {
-                let ox = &s.get_box().overflow_x;
-                ox.is_scrollable() || is_overflow_clip(ox)
+                let ox = s.get_box().overflow_x;
+                if ox.is_scrollable() {
+                    return true;
+                }
+                if visible_ox.is_some_and(|v| v == ox) {
+                    return false;
+                }
+                let is_clip = doc.resolved_style_value(id, "overflow-x") == "clip";
+                if !is_clip {
+                    visible_ox = Some(ox);
+                }
+                is_clip
             })
         {
             let own = (x, x + w.max(0.0));

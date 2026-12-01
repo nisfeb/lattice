@@ -2503,7 +2503,7 @@ pub fn to_markdown(src: &str) -> String {
         }
         s
     }
-    fn render_cell_blocks(doc: &Doc, blocks: &[Block]) -> String {
+    fn render_cell_blocks_raw(doc: &Doc, blocks: &[Block]) -> String {
         let mut parts = Vec::new();
         for cb in blocks {
             match cb {
@@ -2516,7 +2516,7 @@ pub fn to_markdown(src: &str) -> String {
                 Block::List { xattrs, items, .. } => {
                     let kind = xattrs.iter().find(|(k, _)| k == "text:style-name").and_then(|(_, v)| doc.styles.list_kind(&decode(v))).unwrap_or("bullet");
                     for (idx, it) in items.iter().enumerate() {
-                        let item_txt = render_cell_blocks(doc, &it.blocks);
+                        let item_txt = render_cell_blocks_raw(doc, &it.blocks);
                         if !item_txt.is_empty() {
                             let marker = if kind == "number" { format!("{}. ", idx + 1) } else { "- ".into() };
                             parts.push(format!("{marker}{item_txt}"));
@@ -2524,14 +2524,14 @@ pub fn to_markdown(src: &str) -> String {
                     }
                 }
                 Block::Section { blocks: sub, .. } => {
-                    let t = render_cell_blocks(doc, sub);
+                    let t = render_cell_blocks_raw(doc, sub);
                     if !t.is_empty() {
                         parts.push(t);
                     }
                 }
                 Block::Table { rows, .. } => {
                     for r in rows {
-                        let row_txt: Vec<String> = r.cells.iter().map(|c| render_cell_blocks(doc, &c.blocks)).filter(|s| !s.is_empty()).collect();
+                        let row_txt: Vec<String> = r.cells.iter().map(|c| render_cell_blocks_raw(doc, &c.blocks)).filter(|s| !s.is_empty()).collect();
                         if !row_txt.is_empty() {
                             parts.push(row_txt.join("; "));
                         }
@@ -2541,7 +2541,10 @@ pub fn to_markdown(src: &str) -> String {
                 _ => {}
             }
         }
-        parts.join("<br>").replace('|', "\\|").replace('\n', "<br>")
+        parts.join("<br>")
+    }
+    fn render_cell_blocks(doc: &Doc, blocks: &[Block]) -> String {
+        render_cell_blocks_raw(doc, blocks).replace('|', "\\|").replace('\n', "<br>")
     }
     fn walk(doc: &Doc, blocks: &[Block], depth: usize, out: &mut String) {
         for b in blocks {
@@ -3133,14 +3136,10 @@ pub fn replace_inlines_text(inlines: &mut Vec<Inline>, new_text: &str) {
     if old_text == new_text {
         return;
     }
-    // Preserve zero-width opaque inlines (bookmarks, annotations) when clearing all text.
-    let has_opaques = inlines.iter().any(|i| matches!(i, Inline::OpaqueInline { .. }));
+    // Preserve all opaque inlines (footnotes, fields, bookmarks, mixed spans) when clearing text.
+    let opaques: Vec<Inline> = inlines.iter().filter(|i| matches!(i, Inline::OpaqueInline { .. })).cloned().collect();
     if new_text.is_empty() {
-        *inlines = inlines
-            .iter()
-            .filter(|i| matches!(i, Inline::OpaqueInline { label, .. } if label.is_empty()))
-            .cloned()
-            .collect();
+        *inlines = opaques;
         return;
     }
     // If the entire block had one uniform mark set (common case), keep those marks!
@@ -3156,7 +3155,7 @@ pub fn replace_inlines_text(inlines: &mut Vec<Inline>, new_text: &str) {
         _ => true,
     });
     // Fast path when there are no opaque inlines and the entire block shares one mark set.
-    if all_same_marks && !has_opaques {
+    if all_same_marks && opaques.is_empty() {
         let mut next = Vec::new();
         for (li, line) in new_text.split('\n').enumerate() {
             if li > 0 {
@@ -3248,26 +3247,12 @@ pub fn replace_inlines_text(inlines: &mut Vec<Inline>, new_text: &str) {
             }
             Inline::OpaqueInline { src, raw, name, label, marks } => {
                 let len = label.len();
-                let end = off + len;
-                if len == 0 || end <= pre || off >= old_suf {
-                    if off >= old_suf && !inserted_done {
-                        push_inserted(&mut out, inserted, &carry_marks);
-                        inserted_done = true;
-                    }
-                    out.push(Inline::OpaqueInline { src, raw, name, label, marks });
-                } else {
-                    if off < pre {
-                        push_inserted(&mut out, &label[..pre - off], &marks);
-                    }
-                    if !inserted_done {
-                        push_inserted(&mut out, inserted, &carry_marks);
-                        inserted_done = true;
-                    }
-                    if end > old_suf {
-                        push_inserted(&mut out, &label[old_suf - off..], &marks);
-                    }
+                if off >= old_suf && !inserted_done {
+                    push_inserted(&mut out, inserted, &carry_marks);
+                    inserted_done = true;
                 }
-                off = end;
+                out.push(Inline::OpaqueInline { src, raw, name, label, marks });
+                off += len;
             }
         }
     }
@@ -3642,13 +3627,12 @@ impl Doc {
         };
         match action {
             1 => {
-                let next_style = self.styles.first_list_style(kind);
-                if next_style.is_none() && kind != "bullet" {
+                let Some(next_style) = self.styles.first_list_style(kind) else {
                     return None;
-                }
+                };
                 if let Some(Block::List { src, xattrs, .. }) = self.blocks.get_mut(top_idx) {
                     *src = None;
-                    set_attr(xattrs, "text:style-name", next_style.as_deref(), 0);
+                    set_attr(xattrs, "text:style-name", Some(next_style.as_str()), 0);
                 }
                 Some(BlockPath::ListItem { path: Box::new(BlockPath::Top(top_idx)), item: 0, block: 0 })
             }
@@ -4096,9 +4080,9 @@ mod tests {
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs.get("text:bookmark \"real\""), Some(&1));
 
-        // 3. replace_inlines_text drops a labeled OpaqueInline when its span is replaced.
+        // 3. replace_inlines_text preserves opaque inlines (footnotes, fields) across edits and clearing.
         let mut inlines = vec![
-            Inline::Text { text: "Hello".into(), marks: Marks::default() },
+            Inline::Text { text: "in 2021".into(), marks: Marks::default() },
             Inline::OpaqueInline {
                 src: None,
                 raw: "<text:note><text:note-citation>1</text:note-citation></text:note>".into(),
@@ -4108,9 +4092,10 @@ mod tests {
             },
             Inline::Text { text: " world".into(), marks: Marks::default() },
         ];
-        replace_inlines_text(&mut inlines, "HelloX world");
-        assert_eq!(inlines_text(&inlines), "HelloX world");
-        assert!(inlines.iter().all(|i| !matches!(i, Inline::OpaqueInline { .. })));
+        replace_inlines_text(&mut inlines, "in 202 world");
+        assert!(inlines.iter().any(|i| matches!(i, Inline::OpaqueInline { name, .. } if name == "text:note")), "footnote must not be dropped");
+        replace_inlines_text(&mut inlines, "");
+        assert!(inlines.iter().any(|i| matches!(i, Inline::OpaqueInline { name, .. } if name == "text:note")), "clearing text preserves opaque inlines");
 
         // 4. toggle_top_list converts between bullet and numbered instead of unwrapping.
         let mut doc = parse_fodt(BLANK_FODT).unwrap();
@@ -4180,12 +4165,12 @@ mod tests {
             )
             .replace(
                 "<text:p text:style-name=\"Text_20_body\"/>",
-                r#"<text:h text:style-name="Quotations" text:outline-level="2">a<text:s text:c="2"/>b<text:tab/>c</text:h><text:p>A<text:span text:style-name="TB"> bold </text:span><text:a xlink:href="https://ex.org/a(1)">x]y</text:a></text:p><table:table table:name="T"><table:table-column/><table:table-row><table:table-cell office:value-type="string"><text:p>L1<text:line-break/>L2</text:p><text:list><text:list-item><text:p>li1</text:p></text:list-item></text:list></table:table-cell></table:table-row></table:table>"#,
+                r#"<text:h text:style-name="Quotations" text:outline-level="2">a<text:s text:c="2"/>b<text:tab/>c</text:h><text:p>A<text:span text:style-name="TB"> bold </text:span><text:a xlink:href="https://ex.org/a(1)">x]y</text:a></text:p><table:table table:name="T"><table:table-column/><table:table-row><table:table-cell office:value-type="string"><text:p>L1<text:line-break/>L2</text:p><text:list><text:list-item><text:p>a|b</text:p></text:list-item></text:list></table:table-cell></table:table-row></table:table>"#,
             );
         let md = to_markdown(&md_src);
         assert!(md.contains("A **bold** "), "{md}");
         assert!(md.contains("[x\\]y](https://ex.org/a(1\\))"), "{md}");
-        assert!(md.contains("| L1<br>L2<br>- li1 |"), "{md}");
+        assert!(md.contains("| L1<br>L2<br>- a\\|b |"), "{md}");
         // 8. render_html honors quote on Heading and preserves repeated spaces/tabs.
         let html = render_html(&md_src, "T", false).unwrap();
         assert!(html.contains("lw-quote"), "{html}");

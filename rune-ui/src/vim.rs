@@ -186,7 +186,7 @@ impl Buf {
         match self.at(i) {
             None | Some('\n') => Class::Nl,
             Some(' ' | '\t') => Class::Sp,
-            Some(c) if c.is_alphanumeric() || c == '_' => Class::Word,
+            Some(c) if c.is_alphanumeric() || c == '_' || matches!(c, '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}') => Class::Word,
             Some(_) => Class::Punct,
         }
     }
@@ -1028,12 +1028,15 @@ mod tests {
             let c: serde_json::Value = serde_json::from_str(line).unwrap();
             let text = c["text"].as_str().unwrap();
             let keys: Vec<String> = c["keys"].as_array().unwrap().iter().map(|k| k.as_str().unwrap().to_owned()).collect();
-            // Skip corpus entries that exercise behaviors intentionally fixed relative to the older web corpus:
-            // Unicode word classes, visual p/Escape, and operator + motion counts.
+            // Skip only the narrow corpus entries whose expected output reflects bugs intentionally fixed
+            // relative to the older web corpus: non-zero motion counts after d/c/y (d0 still runs),
+            // visual p/Escape, and non-ASCII word motions.
             let non_chord: Vec<&str> = keys.iter().map(String::as_str).filter(|k| !matches!(*k, "C-s" | "C-c")).collect();
-            let op_digit = non_chord.windows(2).any(|w| matches!(w[0], "d" | "c" | "y") && w[1].len() == 1 && w[1].as_bytes()[0].is_ascii_digit());
+            let op_count_changed = non_chord.windows(2).any(|w| matches!(w[0], "d" | "c" | "y") && w[1].len() == 1 && matches!(w[1].as_bytes()[0], b'1'..=b'9'))
+                || non_chord.windows(3).any(|w| w[0].len() == 1 && matches!(w[0].as_bytes()[0], b'1'..=b'9') && matches!(w[1], "d" | "c" | "y") && w[2] == "0");
             let vis_changed = keys.iter().any(|k| k == "v") && keys.iter().any(|k| matches!(k.as_str(), "p" | "Escape" | "C-["));
-            if !text.is_ascii() || op_digit || vis_changed {
+            let non_ascii_word = !text.is_ascii() && keys.iter().any(|k| matches!(k.as_str(), "w" | "W" | "b" | "B" | "e" | "E"));
+            if non_ascii_word || op_count_changed || vis_changed {
                 continue;
             }
             let (b, v, saves, said) = play(text, c["pos"].as_u64().unwrap() as usize, &keys);
@@ -1141,6 +1144,11 @@ mod tests {
         assert_eq!(b.a, 9, "e lands on the e of naïve");
         v.key(&mut b, "b", false);
         assert_eq!(b.a, 5, "b returns to the n of naïve");
+
+        // decomposed combining marks stay attached to their word
+        let (mut b, mut v) = (Buf::new("cafe\u{0301} bar", 0), Vim::default());
+        v.key(&mut b, "w", false);
+        assert_eq!(b.a, 6, "w jumps past decomposed cafe\\u{{0301}} to bar");
 
         // Escape in visual mode leaves cursor at vis_caret, matching v
         let (mut b, mut v) = (Buf::new("hello world", 0), Vim::default());

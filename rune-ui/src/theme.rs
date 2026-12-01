@@ -329,8 +329,36 @@ fn media_matches(h: &str, dark: bool) -> bool {
     (mode == "dark" && dark) || (mode == "light" && !dark)
 }
 
-fn is_root_selector(header: &str) -> bool {
-    header.split(',').map(str::trim).any(|sel| matches!(sel, ":root" | "html" | "body" | "*"))
+/// Returns whether a CSS selector targets the document root (`:root`, `html`, `body`, `*`,
+/// or root-level `[data-theme=...]`) for the active colour scheme, rejecting component and
+/// descendant selectors like `.card` or `:root .chip`.
+fn is_root_selector(header: &str, dark: bool) -> bool {
+    header.split(',').map(str::trim).any(|sel| {
+        if sel.is_empty() || sel.contains([' ', '\t', '\n', '\r', '>', '+', '~']) {
+            return false;
+        }
+        let starts_root = [":root", "html", "body", "*"].iter().any(|base| {
+            sel.strip_prefix(base)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[', ':']))
+        });
+        let starts_theme_attr = sel.starts_with("[data-theme") || sel.starts_with("[data-color-scheme");
+        if !starts_root && !starts_theme_attr {
+            return false;
+        }
+        let wants_dark = sel.contains(".dark")
+            || sel.contains("=\"dark\"")
+            || sel.contains("='dark'")
+            || sel.contains("=dark]");
+        let wants_light = sel.contains(".light")
+            || sel.contains("=\"light\"")
+            || sel.contains("='light'")
+            || sel.contains("=light]");
+        match (wants_dark, wants_light) {
+            (true, false) => dark,
+            (false, true) => !dark,
+            _ => true,
+        }
+    })
 }
 
 /// WCAG 2.x relative-luminance contrast ratio between two opaque colours.
@@ -362,7 +390,7 @@ pub fn css_look(css: &str, dark: bool) -> Look {
             b'{' => {
                 head.push_str(before);
                 let h = head.trim().to_lowercase();
-                let counts = if h.starts_with('@') { media_matches(&h, dark) } else { is_root_selector(&h) };
+                let counts = if h.starts_with('@') { media_matches(&h, dark) } else { is_root_selector(&h, dark) };
                 inside.push(counts);
                 head.clear();
             }
@@ -1018,6 +1046,7 @@ mod tests {
         let css = r#"
             :root { --bg: #111111 !IMPORTANT; --text: #eeeeee !Important; --base: #224466; --link: VAR(--base); }
             .card { --bg: #ff0000; --text: #00ff00; }
+            :root .chip { --bg: #00ff00; --text: #ff0000; }
             [data-theme="dark"] { --bg: #000000; --text: #ffffff; }
             .badge::after { content: "} :root { --bg: #ff00ff; }"; }
             @media (prefers-color-scheme: light) { :root { --bg: #ffffff; --text: #111111; --accent: rgba(0, 0, 0, 0.1); } }
@@ -1027,7 +1056,12 @@ mod tests {
         // Translucent black (0.1 alpha) over white composites to light grey, so on_accent must be dark ink.
         assert_eq!(hex(light.on_accent), "#1c1917");
         let dark = css_look(css, true);
-        assert_eq!((hex(dark.bg).as_str(), hex(dark.text).as_str()), ("#111111", "#eeeeee"));
+        assert_eq!((hex(dark.bg).as_str(), hex(dark.text).as_str()), ("#000000", "#ffffff"));
+        // Compound root selectors like :root.dark and html[data-theme="sepia"] are supported.
+        let themed = css_look(r#":root.dark { --bg: #101214; --text: #eef0f2; } html[data-theme="light"] { --bg: #faf9f5; --text: #222222; }"#, true);
+        assert_eq!((hex(themed.bg).as_str(), hex(themed.text).as_str()), ("#101214", "#eef0f2"));
+        let themed_light = css_look(r#":root.dark { --bg: #101214; --text: #eef0f2; } html[data-theme="light"] { --bg: #faf9f5; --text: #222222; }"#, false);
+        assert_eq!((hex(themed_light.bg).as_str(), hex(themed_light.text).as_str()), ("#faf9f5", "#222222"));
 
         // Non-adjacent duplicate font ids are deduplicated preserving order.
         let (a, b) = ("a".repeat(64), "b".repeat(64));

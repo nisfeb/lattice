@@ -19,22 +19,24 @@ pub const MAX_TRIS: usize = 1_000_000;
 /// Maximum size in bytes of an exported STL or 3MF file read back from OpenSCAD.
 const MAX_OUT: u64 = 64 << 20;
 
-/// An openscad that runs: the one `LATTICE_OPENSCAD` names, then on the path, then where installs put it. Cached for the process lifetime.
+/// An openscad that runs: the one `LATTICE_OPENSCAD` names, then on the path, then where installs put it.
+/// A found binary is cached; missing installs are re-probed so installing OpenSCAD does not require a restart.
 pub fn locate() -> Option<PathBuf> {
-    static FOUND: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    FOUND
-        .get_or_init(|| {
-            let named = std::env::var_os("LATTICE_OPENSCAD").map(PathBuf::from);
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            let fixed: &[&str] = if cfg!(target_os = "macos") { &["/Applications/OpenSCAD.app/Contents/MacOS/OpenSCAD", "/opt/homebrew/bin/openscad", "/usr/local/bin/openscad"] } else { &["/usr/local/bin/openscad", "/usr/bin/openscad", "/snap/bin/openscad", "/var/lib/flatpak/exports/bin/org.openscad.OpenSCAD"] };
-            named
-                .into_iter()
-                .chain(std::iter::once(PathBuf::from("openscad")))
-                .chain(fixed.iter().map(PathBuf::from))
-                .chain(home.iter().flat_map(|h| [h.join(".local/bin/openscad"), h.join("bin/openscad")]))
-                .find(|p| Command::new(p).arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()))
-        })
-        .clone()
+    static FOUND: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(p) = FOUND.get() {
+        return Some(p.clone());
+    }
+    let named = std::env::var_os("LATTICE_OPENSCAD").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let fixed: &[&str] = if cfg!(target_os = "macos") { &["/Applications/OpenSCAD.app/Contents/MacOS/OpenSCAD", "/opt/homebrew/bin/openscad", "/usr/local/bin/openscad"] } else { &["/usr/local/bin/openscad", "/usr/bin/openscad", "/snap/bin/openscad", "/var/lib/flatpak/exports/bin/org.openscad.OpenSCAD"] };
+    let path = named
+        .into_iter()
+        .chain(std::iter::once(PathBuf::from("openscad")))
+        .chain(fixed.iter().map(PathBuf::from))
+        .chain(home.iter().flat_map(|h| [h.join(".local/bin/openscad"), h.join("bin/openscad")]))
+        .find(|p| Command::new(p).arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()))?;
+    let _ = FOUND.set(path.clone());
+    Some(path)
 }
 
 fn kill_and_reap(child: &mut std::process::Child) {

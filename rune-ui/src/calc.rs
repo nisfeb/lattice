@@ -313,12 +313,6 @@ pub(crate) fn to_num_on(v: &V, null_date: f64) -> V {
     }
 }
 
-/// A value as a number, or the error it is or makes.
-#[allow(dead_code)]
-pub fn to_num(v: &V) -> V {
-    to_num_on(v, -25_569.0)
-}
-
 /// A value as text, as `&` joins it. A logical value is a number to Calc.
 pub fn to_str(v: &V) -> String {
     match v {
