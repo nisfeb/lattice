@@ -53,6 +53,7 @@ mod styles;
 mod tabhead;
 mod tex;
 mod theme;
+mod tlon;
 mod topbar;
 mod upload;
 mod vault;
@@ -1241,6 +1242,13 @@ struct ShipSession {
     /// The ship's word on themes, and when it is asked next.
     theme_req: Latest<Result<theme::Worn, String>>,
     next_theme: f64,
+    /// Joined Tlon groups and channels scried from `%groups`, for rendering and opening group/channel links.
+    tlon_groups: tlon::GroupsIndex,
+    tlon_groups_rev: u64,
+    tlon_groups_req: Latest<Result<tlon::GroupsIndex, String>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    tlon_open_req: Latest<Result<tlon::OpenedIn, String>>,
+    next_tlon_groups: f64,
     /// A change to the theme on its way to the ship.
     theme_put: Latest<Result<(), String>>,
     /// Where an HTML page shown as a web page stands in the window, as last laid out.
@@ -1597,6 +1605,12 @@ impl Default for ShipSession {
             folds_req: Latest::default(),
             theme_req: Latest::default(),
             next_theme: 0.0,
+            tlon_groups: tlon::GroupsIndex::default(),
+            tlon_groups_rev: 0,
+            tlon_groups_req: Latest::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            tlon_open_req: Latest::default(),
+            next_tlon_groups: 0.0,
             noted: Vec::new(),
             noted_at: -5.0,
             font_req: Latest::default(),
@@ -1728,6 +1742,9 @@ impl ShipSession {
         self.marks_req.cancel();
         self.folds_req.cancel();
         self.theme_req.cancel();
+        self.tlon_groups_req.cancel();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.tlon_open_req.cancel();
         self.theme_put.cancel();
         self.font_req.cancel();
         self.templates_req.cancel();
@@ -3785,6 +3802,9 @@ fn setup_session(s: &mut App, waker: Waker) {
     s.shared_req.set_waker(waker.clone());
     s.marks_req.set_waker(waker.clone());
     s.theme_req.set_waker(waker.clone());
+    s.tlon_groups_req.set_waker(waker.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    s.tlon_open_req.set_waker(waker.clone());
     s.font_req.set_waker(waker.clone());
     s.here_req.set_waker(waker.clone());
     s.folds_req.set_waker(waker.clone());
@@ -3946,6 +3966,24 @@ fn follow(s: &mut App, url: &str, tx: &mut Tx) {
 
 /// Follows a link, a page of this ship's into a new tab when `aside`.
 fn follow_in(s: &mut App, url: &str, aside: bool, tx: &mut Tx) {
+    if let Some(tref) = tlon::parse_url(url) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ship_url = s.conn.as_ref().map(|c| c.url.clone());
+            let groups = s.tlon_groups.clone();
+            s.tlon_open_req.request((tref, ship_url, groups), |(tref, ship_url, groups)| {
+                tlon::open_desktop(&tref, ship_url.as_deref(), &groups)
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ship_url = s.conn.as_ref().map(|c| c.url.as_str());
+            if let Err(e) = tlon::open(&tref, ship_url, &s.tlon_groups, tx) {
+                s.note = e;
+            }
+        }
+        return;
+    }
     // an address on the network is read here, in the browser, not handed to the system
     let there = s.remote.as_ref().filter(|r| r.mode == "published").and_then(|sh| remote_link(&sh.host, sh.name(), url));
     let to = there.or_else(|| url.starts_with("urb://").then(|| url.to_owned()));
@@ -7153,6 +7191,22 @@ fn toggle_md_task(s: &mut App, rendered: &str, marker_offset: usize, new_checked
     }
 }
 
+/// Styles `lattice-tlon:` links in `Markdown` as Talon-style clickable pill references with tooltips.
+fn style_tlon_links(view: Markdown, groups: &tlon::GroupsIndex, k: &Kit) -> Markdown {
+    let (rest_bg, hover_bg, rest_fg, hover_fg, rest_ring, hover_ring) = (k.c.layer_02, k.c.layer_03, k.c.text_base, k.c.text_accent, k.c.border_weak, k.c.border_strong);
+    let help_groups = groups.clone();
+    view.link_style(move |url| {
+        url.starts_with(tlon::SCHEME).then(|| {
+            (
+                Span::new(0, 0).bg(rest_bg, 5.0).color(rest_fg).weight(500.0),
+                rune::LinkPaint::new().bg(hover_bg).color(hover_fg).ring(hover_ring, 1.0),
+            )
+        })
+    })
+    .link_ring(move |url| url.starts_with(tlon::SCHEME).then_some((rest_ring, 1.0)))
+    .link_help(move |url| tlon::parse_url(url).map(|r| r.tooltip(&help_groups)))
+}
+
 /// A Markdown page as the reader shows it: wiki links, ghost links, and
 /// the pictures had so far. Memoized by `id` so virtual-scroll commits in
 /// the sidebar tree (or unrelated chrome updates) never re-parse or rebuild
@@ -7176,10 +7230,10 @@ fn reader(id: &str, body: &str, s: &App, k: &Kit, found: bool) -> El {
     } else {
         Vec::new()
     };
-    let version = (body, &s.names, &s.other.1, s.pics_gen, found, find_key, s.outline_at, interactive_tasks, &remote_blocks, &style);
+    let version = (body, &s.names, &s.other.1, s.pics_gen, s.tlon_groups_rev, found, find_key, s.outline_at, interactive_tasks, &remote_blocks, &style);
     rune::memo(id, version, || {
         let pics = s.pics.clone();
-        let src = md::wikilinks(&md::html_shown(&md::shallow(body)), &|n| ghost(s, n));
+        let src = tlon::rewrite_markdown(&md::wikilinks(&md::html_shown(&md::shallow(body)), &|n| ghost(s, n)), &s.tlon_groups);
         // what find matches is marked, the current one apart from the rest
         let mut marks: Vec<(Vec<std::ops::Range<usize>>, rune_kit::Highlight)> = match s.find.as_ref().filter(|_| found) {
             Some(q) => find_in(&src, &q.text).into_iter().enumerate().map(|(i, m)| (m, if i == s.find_at { rune_kit::Highlight::current() } else { rune_kit::Highlight::new() })).collect(),
@@ -7200,13 +7254,17 @@ fn reader(id: &str, body: &str, s: &App, k: &Kit, found: bool) -> El {
             marks.push((vec![h.words], rune_kit::Highlight::new().key("md-outline")));
         }
         let src_for_task = src.clone();
-        let mut view = Markdown::new(src)
-            .selectable(true)
-            .on_link_tx(follow)
-            .on_link_secondary(|s: &mut App, url, p, _| s.link_menu = Some((url.to_owned(), p)))
-            .images(move |src| pics.get(src).cloned())
-            .highlights(marks)
-            .style(style.clone());
+        let mut view = style_tlon_links(
+            Markdown::new(src)
+                .selectable(true)
+                .on_link_tx(follow)
+                .on_link_secondary(|s: &mut App, url, p, _| s.link_menu = Some((url.to_owned(), p)))
+                .images(move |src| pics.get(src).cloned())
+                .highlights(marks)
+                .style(style.clone()),
+            &s.tlon_groups,
+            k,
+        );
         if interactive_tasks {
             view = view.on_task(move |s: &mut App, _block_key, marker_offset, new_checked| {
                 toggle_md_task(s, &src_for_task, marker_offset, new_checked);
@@ -8117,6 +8175,7 @@ fn rich_edit(d: md::Doc, seps: &mut md::Seps) -> TextEdit {
     let mut e = TextEdit::from_parts(d.text, d.marks, d.blocks)
         .with_soft_breaks(d.soft)
         .allow_marks([Mark::Bold, Mark::Italic, Mark::Strike, Mark::Code, Mark::Link(String::new())]);
+    e.set_caret(0);
     e.clear_history();
     e.focused = true;
     e
@@ -8368,24 +8427,13 @@ fn start_edit(s: &mut App) {
     s.note.clear();
     // that autosave was refused was said of one edit of one page: this is another
     s.auto_held = false;
-    // rich only when the page comes back from it unchanged (md::exact)
-    match (p.kind == "md").then(|| md::exact(&p.body)).flatten() {
-        Some(d) => {
-            let sess = &mut s.session;
-            sess.edit = rich_edit(d, &mut sess.seps);
-            sess.rich = true;
-        }
-        None => {
-            s.edit = TextEdit::new(p.body.clone());
-            s.edit.focused = true;
-            s.rich = false;
-            if p.kind == "md" {
-                s.note = KEPT_AS_SOURCE.into();
-            }
-            // vim starts each edit in normal mode, on a character
-            vim_start(s);
-        }
-    }
+    // Open in source mode by default; Markdown pages offer the "Rich editor" button to switch.
+    s.edit = TextEdit::new(p.body.clone());
+    s.edit.set_caret(0);
+    s.edit.focused = true;
+    s.rich = false;
+    // vim starts each edit in normal mode, on a character
+    vim_start(s);
     sync_preview(s);
     s.editing = true;
 }
@@ -8395,6 +8443,7 @@ fn flip_mode(s: &mut App) {
     let body = edited(s);
     if s.rich {
         s.edit = TextEdit::new(body);
+        s.edit.set_caret(0);
         s.edit.focused = true;
         s.rich = false;
         s.note.clear();
@@ -9418,6 +9467,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             let had = s.prefs.worn.clone();
             s.theme_req.request(c, move |c| c.worn(had));
         }
+        if let Some(c) = s.conn.clone().filter(|_| clock >= s.next_tlon_groups) {
+            s.next_tlon_groups = clock + 300.0;
+            s.tlon_groups_req.request(c, |c| c.tlon_groups());
+        }
         // while the stream is registered it says when anything changes, and asking is only a floor
         // a session the ship has turned away is tried again only now and then: it will not come good by itself
         let every = if s.lapsed { SYNC_LAPSED } else if s.beacon_state.live { SYNC_LIVE } else { SYNC_EVERY };
@@ -9457,6 +9510,25 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
         s.prefs.worn = worn;
         save_prefs(s);
+    }
+    match s.tlon_groups_req.take() {
+        Some(Ok(groups)) => {
+            if groups != s.tlon_groups {
+                s.tlon_groups = groups;
+                s.tlon_groups_rev = s.tlon_groups_rev.wrapping_add(1);
+                changed = true;
+            }
+        }
+        Some(Err(_)) => {
+            // Retry sooner after a transient scry failure instead of waiting the full 5-minute interval.
+            s.next_tlon_groups = s.next_tlon_groups.min(clock + 30.0);
+        }
+        None => {}
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(Err(e)) = s.tlon_open_req.take() {
+        s.note = e;
+        changed = true;
     }
     if let Some(r) = s.marks_req.take() {
         changed = true;
@@ -10751,7 +10823,7 @@ fn switcher(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .width(520.0)
         .fit()
         .on_close(|s: &mut App| s.jump = None)
-        .child(col().w_full().gap(8.0).child(field).child(rows))
+        .child(col().w_full().px(16.0).pb(16.0).gap(8.0).child(field).child(rows))
         .build(k, layer);
 }
 
@@ -11125,7 +11197,7 @@ fn template_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .width(460.0)
         .fit()
         .on_close(|s: &mut App| s.tmpl = None)
-        .child(col().w_full().gap(14.0).child(pick).child(field).child(text("A template can make several pages, with one save for each, so it takes a moment.").font(k.ty.small).color(k.c.text_muted).wrap()).child(buttons))
+        .child(col().w_full().px(16.0).pb(16.0).gap(14.0).child(pick).child(field).child(text("A template can make several pages, with one save for each, so it takes a moment.").font(k.ty.small).color(k.c.text_muted).wrap()).child(buttons))
         .build(k, layer);
 }
 
@@ -11729,7 +11801,13 @@ fn park_tab(s: &mut App) {
 
 /// Brings a tab forward. A page it held that is gone leaves it empty.
 fn switch_tab(s: &mut App, to: usize) {
-    if to == s.tab || to >= s.tabs.len() || !leave_edit(s) {
+    if to == s.tab {
+        if s.settings.is_some() {
+            s.settings = None;
+        }
+        return;
+    }
+    if to >= s.tabs.len() || !leave_edit(s) {
         return;
     }
     if s.memory {
@@ -13566,6 +13644,10 @@ fn go_access(s: &mut App) {
 }
 
 fn go_settings(s: &mut App) {
+    if s.settings.is_some() {
+        s.settings = None;
+        return;
+    }
     if !leave_edit(s) {
         return;
     }
@@ -14498,7 +14580,7 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
         }).build(k).key("key-sensitive"))
         .child(muted("A memory with sensitive: yes in its front matter (health, money, family) is invisible to a key without this. A key with it can read them, but for 12 hours after reading one, everything it writes is marked sensitive too, so it cannot pass what it read to a key without clearance. Clearance is set here, when the key is made."))
         .child(row().child(Button::new(if st.sending { "Making\u{2026}" } else { "Make key" }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(st.sending).on_press(key_make).build(k).key("key-make")));
-    col().key("settings-pane").w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(page.child(form).child(settings_more(st, k)).child(publishing).child(theme).child(editor))).scroll(ScrollSpec { stick_bottom: false })
+    col().key("settings-pane").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(page.child(form).child(settings_more(st, k)).child(publishing).child(theme).child(editor))).scroll(ScrollSpec { stick_bottom: false })
 }
 
 fn next_theme(s: &mut App) {
@@ -14586,9 +14668,15 @@ const COMMANDS: &[(&str, &str)] = &[
     ("signout", "Sign out or close"),
 ];
 
+/// Whether an open page is the active screen in the main pane (no overlay screen like Settings,
+/// Forum, Access, Inbox, Explorer, Browser, Conflicts, Grub, or Skills standing in front of it).
+fn page_shown(s: &App) -> bool {
+    s.open.is_some() && s.settings.is_none() && s.forum.is_none() && !s.access && !s.shared_open && !s.inbox && !s.exploring && !s.conflicts_open && s.grub.is_none() && s.skills.is_none()
+}
+
 /// Whether a command can run now: the ones about a page need one open.
 fn usable(s: &App, id: &str) -> bool {
-    let page = s.open.is_some() && !s.access && !s.shared_open && !s.inbox && !s.exploring && !s.conflicts_open && s.grub.is_none() && s.skills.is_none();
+    let page = page_shown(s);
     let own = page && s.remote.is_none();
     match id {
         // a link made from a page shared to read is read only
@@ -14686,6 +14774,7 @@ fn run_command(s: &mut App, id: &str, tx: &mut Tx) {
         "search" => open_search(s),
         "edit" => {
             start_edit(s);
+            tx.instant();
             tx.focus_when_shown(FIELD, false);
         }
         "tab" => new_tab(s),
@@ -14849,16 +14938,16 @@ fn palette_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .width(460.0)
         .fit()
         .on_close(|s: &mut App| s.palette = None)
-        .child(col().w_full().gap(8.0).child(field).child(col().w_full().max_h(420.0).child(rows).scroll(ScrollSpec { stick_bottom: false })))
+        .child(col().w_full().px(16.0).pb(16.0).gap(8.0).child(field).child(col().w_full().max_h(420.0).child(rows).scroll(ScrollSpec { stick_bottom: false })))
         .build(k, layer);
 }
 
-/// The line under the editor: the pages offered for a wiki link being
-/// typed. It is always there, so nothing moves when offers come and go.
-fn offers_bar(s: &App, k: &Kit) -> El {
+/// The line under the editor: the pages offered for a wiki link being typed.
+/// Only shown while offers are active so it does not reserve dead space under the editor.
+fn offers_bar(s: &App, k: &Kit) -> Option<El> {
     let c = &k.c;
+    let (start, offers) = link_offers(s)?;
     let mut bar = row().key("link-offers").w_full().h(28.0).gap(4.0).center_y();
-    let Some((start, offers)) = link_offers(s) else { return bar };
     let at = s.ac_at.min(offers.len() - 1);
     for (i, name) in offers.iter().enumerate() {
         let pick = name.clone();
@@ -14868,7 +14957,7 @@ fn offers_bar(s: &App, k: &Kit) -> El {
             tx.focus_when_shown(FIELD, false);
         }).build(k).key(format!("offer-{i}")));
     }
-    bar.child(text("Tab to complete, arrows to choose, Esc to dismiss").font(k.ty.small).color(c.text_faint).grow(1.0).min_w(0.0).truncate())
+    Some(bar.child(text("Tab to complete, arrows to choose, Esc to dismiss").font(k.ty.small).color(c.text_faint).grow(1.0).min_w(0.0).truncate()))
 }
 
 fn login_view(s: &App, k: &Kit) -> El {
@@ -14988,7 +15077,7 @@ fn ships_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .width(440.0)
         .fit()
         .on_close(|s: &mut App| s.ships_open = false)
-        .child(col().w_full().gap(14.0).child(list).child(acts))
+        .child(col().w_full().px(16.0).pb(16.0).gap(14.0).child(list).child(acts))
         .build(k, layer);
 }
 
@@ -15148,7 +15237,38 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
             let said = format!("{} mounted with {} session: {folders}. Signing out unmounts {}. The pages stay on the ship.", if held.len() == 1 { "A folder is" } else { "Folders are" }, if *all { "these ships'" } else { "this ship's" }, if held.len() == 1 { "it" } else { "them" });
             (if *all { "Sign out of every ship?" } else { "Sign out of this ship?" }, text(said).key("ship-out-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Unmount and sign out", ButtonVariant::Danger)
         }
-        Prompt::Kind(t) => ("This page's kind", field(t, "md, gmi, html, text, js, css, tex, geojson or scad"), "Change", ButtonVariant::Contrast),
+        Prompt::Kind(t) => {
+            let selected = kind_typed(&t.text).unwrap_or(t.text.as_str());
+            let mut choices = row().key("kind-choices").w_full().gap(6.0).flex_wrap();
+            for kind in PAGE_KINDS {
+                let on = selected == kind;
+                let label = match kind {
+                    "md" => "Markdown",
+                    "gmi" => "Gemtext",
+                    "html" => "HTML",
+                    "text" => "Plain text",
+                    "js" => "JavaScript",
+                    "css" => "CSS",
+                    "tex" => "LaTeX",
+                    "geojson" => "Map (GeoJSON)",
+                    "scad" => "OpenSCAD",
+                    other => other,
+                };
+                choices = choices.child(
+                    Button::new(label)
+                        .control_size(ControlSize::Small)
+                        .variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                        .on_press(move |s: &mut App| {
+                            if let Some(Prompt::Kind(cur)) = &mut s.prompt {
+                                cur.text = kind.to_owned();
+                            }
+                        })
+                        .build(k)
+                        .key(format!("kind-{kind}")),
+                );
+            }
+            ("Page type", choices, "Change", ButtonVariant::Contrast)
+        }
         Prompt::MarkMove(_, t) => ("Move this bookmark to a folder", field(t, "A folder, or nothing for none"), "Move", ButtonVariant::Contrast),
         Prompt::LinkIn(_, t) => ("Move into my pages as", field(t, "a name, as notes/plan"), "Move", ButtonVariant::Contrast),
         Prompt::Forget(sh) => ("Remove from shared with me?", text(format!("{} from {}. Nothing is deleted: it is {}'s, and their grant to you stays. It comes back here if they share it again.", swm::name(&sh), sh.host, sh.host)).key("swm-forget-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Remove", ButtonVariant::Danger),
@@ -15208,27 +15328,34 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         Prompt::SkillDeleteFile(name, path) => ("Delete this skill file?", text(format!("Remove {path} from skill {name}?")).font(k.ty.ui).color(k.c.text_muted).wrap(), "Delete", ButtonVariant::Danger),
         Prompt::SkillRestoreRev(name, rev, updated, _) => ("Restore skill revision?", text(format!("Restore {name} SKILL.md to revision #{rev} ({updated})?")).font(k.ty.ui).color(k.c.text_muted).wrap(), "Restore", ButtonVariant::Contrast),
     };
-    let mut buttons = row().w_full().gap(8.0).justify_end();
-    if matches!(p, Prompt::New(_)) && !s.memory {
-        buttons = buttons.child(Button::new("New document").variant(ButtonVariant::Ghost).help("Create a blank Writer (.fodt) document").on_press(|s: &mut App| {
-            let typed = match &s.prompt {
-                Some(Prompt::New(t)) => t.text.clone(),
-                _ => String::new(),
-            };
-            let mut t = TextEdit::new(typed.as_str());
-            t.focused = true;
-            s.prompt = Some(Prompt::NewWriter(t));
-        }).build(k).key("prompt-new-writer"));
-        buttons = buttons.child(Button::new("Upload").variant(ButtonVariant::Ghost).help("Make pages from a file on this machine").on_press_tx(|s: &mut App, tx| {
-            s.prompt = None;
-            ask_upload(s, false, tx);
-        }).build(k).key("prompt-upload"));
-        buttons = buttons.child(Button::new("From a template").variant(ButtonVariant::Ghost).on_press(|s: &mut App| {
-            s.prompt = None;
-            ask_template(s);
-        }).build(k).key("prompt-template"));
-    }
-    let buttons = buttons
+    let extra = (matches!(p, Prompt::New(_)) && !s.memory).then(|| {
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .child(Button::new("New document").variant(ButtonVariant::Ghost).help("Create a blank Writer (.fodt) document").on_press(|s: &mut App| {
+                let typed = match &s.prompt {
+                    Some(Prompt::New(t)) => t.text.clone(),
+                    _ => String::new(),
+                };
+                let mut t = TextEdit::new(typed.as_str());
+                t.focused = true;
+                s.prompt = Some(Prompt::NewWriter(t));
+            }).build(k).key("prompt-new-writer"))
+            .child(Button::new("Upload").variant(ButtonVariant::Ghost).help("Make pages from a file on this machine").on_press_tx(|s: &mut App, tx| {
+                s.prompt = None;
+                ask_upload(s, false, tx);
+            }).build(k).key("prompt-upload"))
+            .child(Button::new("From a template").variant(ButtonVariant::Ghost).on_press(|s: &mut App| {
+                s.prompt = None;
+                ask_template(s);
+            }).build(k).key("prompt-template"))
+    });
+    let buttons = row()
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .justify_end()
         .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut App| s.prompt = None).build(k).key("prompt-cancel"))
         .child(Button::new(verb).variant(variant).on_press(confirm).build(k).key("prompt-ok"));
     Dialog::new("prompt", title)
@@ -15236,7 +15363,7 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .width(440.0)
         .fit()
         .on_close(|s: &mut App| s.prompt = None)
-        .child(col().w_full().gap(14.0).child(body).child(buttons))
+        .child(col().w_full().px(16.0).pb(16.0).gap(12.0).child(body).children(extra).child(buttons))
         .build(k, layer);
 }
 
@@ -17167,7 +17294,7 @@ fn share_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         None => share_body(s, k),
     };
     if let Some((name, body)) = shown {
-        Dialog::new("share", format!("Share {name}")).open(true).width(460.0).fit().on_close(|s: &mut App| (s.sharing, s.kshare) = (false, None)).child(body).build(k, layer);
+        Dialog::new("share", format!("Share {name}")).open(true).width(460.0).fit().on_close(|s: &mut App| (s.sharing, s.kshare) = (false, None)).child(body.px(16.0).pb(16.0)).build(k, layer);
     }
 }
 
@@ -17471,7 +17598,8 @@ fn link_menu_view(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             match id {
                 "copy" => {
                     // a link from another ship's page may hold a new line or a mark that turns the text: neither is put where it may be pasted
-                    tx.copy(notify::text(&url, 4096));
+                    let copied = tlon::parse_url(&url).map_or_else(|| url.clone(), |r| r.canonical());
+                    tx.copy(notify::text(&copied, 4096));
                     s.note = "Link copied".to_owned();
                 }
                 _ => follow_in(s, &url, id == "tab", tx),
@@ -17958,7 +18086,10 @@ fn ribbon_go(s: &mut App, go: ribbon::Go, tx: &mut Tx) {
             q.focused = true;
             (s.palette, s.palette_at) = (Some(q), 0);
         }
-        Go::Settings => go_settings(s),
+        Go::Settings => {
+            go_settings(s);
+            tx.instant();
+        }
     }
 }
 
@@ -18938,7 +19069,7 @@ fn merge_pick_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .width(740.0)
         .fit()
         .on_close(|s: &mut App| s.merge_pick = None)
-        .child(body)
+        .child(body.px(16.0).pb(16.0))
         .build(k, layer);
 }
 
@@ -20074,7 +20205,7 @@ fn sync_web(s: &mut App, tx: &mut Tx) -> bool {
 /// and what is in view is told to the page's thread as it scrolls.
 #[cfg(not(target_arch = "wasm32"))]
 fn web_view(p: &Page, s: &App, k: &Kit) -> El {
-    let room = el().key("web-room").w_full().h_full().min_h(0.0).on_layout(|s: &mut App, r| s.web.room = r[2]);
+    let room = el().key("web-room").w_full().min_w(0.0).h_full().min_h(0.0).on_layout(|s: &mut App, r| s.web.room = r[2]);
     let Some((ask, _, height)) = s.web.laid.as_ref().filter(|l| l.0.key.name == p.name && l.0.key.rev == p.rev) else {
         // the line under the header says it is on its way
         return room;
@@ -20105,7 +20236,7 @@ fn web_view(p: &Page, s: &App, k: &Kit) -> El {
             }
             tx.live_only();
         });
-    let mut scroll = col().key(format!("web-scroll-{}", p.name)).w_full().h_full().min_h(0.0).child(page).scroll(ScrollSpec { stick_bottom: false });
+    let mut scroll = col().key(format!("web-scroll-{}", p.name)).w_full().min_w(0.0).h_full().min_h(0.0).child(page).scroll(ScrollSpec { stick_bottom: false });
     if let Some(h) = &s.web.html {
         let see = h.seer();
         scroll = scroll.on_scroll_offset(move |at| see(at.offset[1], at.viewport[1]));
@@ -20147,15 +20278,12 @@ thread_local! {
 /// and not from the kit's text area, which sets its text at one size with no way to say another,
 /// always breaks long lines, and keeps its scrolling room to itself. Here the size is the one
 /// chosen in the settings, long lines run on when that is asked for, and the room can be sent
-/// to where the caret is (`editor_reveal`). The look is the kit's: its fill, its ring when the
-/// field has the keys, its shadow when it does not.
-fn fill_editor(s: &App, label: &str, spans: Vec<Span>, k: &Kit) -> El {
+/// to where the caret is (`editor_reveal`). The text sits directly on the page surface with no
+/// local border, matching the reader.
+fn fill_editor(s: &App, label: &str, spans: Vec<Span>, centered: Option<f32>, k: &Kit) -> El {
     let c = &k.c;
-    // not laid out yet: a height to start from, put right in the next frame
-    let room = if s.edit_room > 0.0 { s.edit_room } else { 400.0 };
     let style = edit_style(k, edit_size(&s.prefs));
     EDIT_DRAWN.set(Some((style, spans.clone())));
-    let inner = (room - 16.0).max(style.line_px());
     let field = rune::text_input(&s.edit, style)
         .key("input")
         .label(label.to_owned())
@@ -20165,33 +20293,62 @@ fn fill_editor(s: &App, label: &str, spans: Vec<Span>, k: &Kit) -> El {
         .spans(spans)
         .on_edit(|s: &mut App| &mut s.edit)
         .on_input_key(editor_key);
-    // as tall as its room even when the page is short, and scrolled inside when it is longer
-    let view = col().key(FIELD_SCROLL).w_full().shrink().min_h(inner).max_h(inner);
+    if let Some(max_w) = centered {
+        // Rich mode: keep the vertical scroll viewport across the full pane width (matching Read
+        // mode) so wheel scrolling works from the side margins too, with the centered text inside.
+        let inner = col().w_full().min_w(0.0).on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
+            if s.edit_wide == r[2] && !s.edit_reveal_pending {
+                tx.live_only();
+            }
+            s.edit_wide = r[2];
+            if s.edit_reveal_pending && editor_reveal(s, tx) {
+                s.edit_reveal_pending = false;
+            }
+        });
+        let inner = if s.prefs.no_wrap {
+            inner.scroll_x().child(field.w(UNWRAPPED))
+        } else {
+            inner.child(field.w_full().wrap_anywhere())
+        };
+        // Short pages still fill the viewport height so clicking below the last line focuses input.
+        let floor = (s.edit_room - 24.0).max(style.line_px() + 16.0);
+        let boxed = col().key(FIELD).role("textbox").padding(8.0).min_h(floor).w_full().min_w(0.0).max_w(max_w).child(inner);
+        let view = col()
+            .key(FIELD_SCROLL)
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
+                if s.edit_room == r[3] {
+                    tx.live_only();
+                }
+                s.edit_room = r[3];
+            })
+            .child(col().w_full().items_center().px(16.0).pt(8.0).pb(16.0).child(boxed));
+        return col().key("edit-room").w_full().min_w(0.0).grow(1.0).min_h(0.0).child(k.scroll_bar(view));
+    }
+    let view = col().key(FIELD_SCROLL).w_full().grow(1.0).min_h(0.0);
     let view = if s.prefs.no_wrap {
         // lines run on, and the room scrolls sideways to follow them
-        view.scroll_xy().child(field.w(UNWRAPPED))
+        view.scroll_xy().child(col().w(UNWRAPPED).px(8.0).pt(12.0).pb(16.0).child(field.w_full()))
     } else {
         // a line with no place to break, as a long address, is broken where the room ends: it never runs out of sight
-        view.scroll(ScrollSpec { stick_bottom: false }).child(field.w_full().wrap_anywhere())
+        view.scroll(ScrollSpec { stick_bottom: false }).child(col().w_full().min_w(0.0).px(8.0).pt(12.0).pb(16.0).child(field.w_full().wrap_anywhere()))
     };
     let view = view.on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
-        if s.edit_wide == r[2] && !s.edit_reveal_pending {
+        let wide = (r[2] - 16.0).max(0.0);
+        if s.edit_wide == wide && s.edit_room == r[3] && !s.edit_reveal_pending {
             tx.live_only();
         }
-        s.edit_wide = r[2];
+        s.edit_wide = wide;
+        s.edit_room = r[3];
         if s.edit_reveal_pending && editor_reveal(s, tx) {
             s.edit_reveal_pending = false;
         }
     });
-    let mut boxed = col().role("textbox").padding(8.0).min_h(inner + 16.0).w_full().min_w(0.0).radius(k.radius.md).fill(c.bg_base).child(view);
-    if s.edit.focused {
-        boxed = boxed.outline(1.0, -1.0, c.border_focus);
-    } else {
-        for shadow in k.shadow_layers(k.elevation.input()) {
-            boxed = boxed.box_shadow(shadow);
-        }
-    }
-    col().key("edit-room").w_full().min_w(0.0).grow(1.0).min_h(0.0).on_layout(|s: &mut App, r| s.edit_room = r[3]).child(boxed.key(FIELD))
+    let boxed = col().key(FIELD).role("textbox").w_full().min_w(0.0).grow(1.0).min_h(0.0).child(k.scroll_bar(view));
+    col().key("edit-room").w_full().min_w(0.0).grow(1.0).min_h(0.0).child(boxed)
 }
 
 /// How far down the editor's text the line that holds `at` begins, in points: the height of all the
@@ -21638,14 +21795,15 @@ fn page_body(s: &App, k: &Kit) -> El {
         let mut spans = rich_spans(&s.edit, k);
         spans.extend(find_spans(s, k));
         spans.extend(here_spans(s, k));
-        let field = fill_editor(s, "Page", spans, k);
-        return col()
-            .key("editor")
+        let field = fill_editor(s, "Page", spans, Some(788.0), k);
+        let top = col()
             .w_full()
-            .h_full()
-            .min_h(0.0)
             .items_center()
-            .child(col().w_full().min_w(0.0).max_w(820.0).h_full().min_h(0.0).padding(16.0).gap(8.0).child(format_bar(s, k)).child(Divider::horizontal().build(k)).child(field).child(offers_bar(s, k)));
+            .px(16.0)
+            .pt(16.0)
+            .child(col().w_full().min_w(0.0).max_w(788.0).gap(8.0).child(format_bar(s, k)).child(Divider::horizontal().build(k)));
+        let offers = offers_bar(s, k).map(|b| col().w_full().items_center().px(16.0).child(col().w_full().min_w(0.0).max_w(788.0).child(b)));
+        return col().key("editor").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(top).child(field).children(offers);
     }
     if s.editing {
         // the source, coloured as Markdown: colour only, so nothing moves as it is typed
@@ -21661,11 +21819,15 @@ fn page_body(s: &App, k: &Kit) -> El {
             }
         }
         // the font is the one chosen in settings: the text area takes its style from the kit it is built with
-        let source = fill_editor(s, "Page source", marks, &editor_kit(k, &s.prefs.font));
-        let mut panes = row().key("editor").w_full().h_full().min_h(0.0).padding(16.0).gap(16.0).child(col().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(source).child(offers_bar(s, k)));
+        let source = fill_editor(s, "Page source", marks, None, &editor_kit(k, &s.prefs.font));
+        let mut panes = row().key("editor").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).px(16.0).gap(16.0).child(col().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(source).children(offers_bar(s, k)));
         if s.preview && p.kind == "md" {
-            let shown = col().key("preview-page").w_full().padding(12.0).child(Markdown::new(s.preview_html.clone()).style(page_style(k)).build(k));
-            panes = panes.child(col().key("preview").grow(1.0).min_w(0.0).h_full().min_h(0.0).child(shown).scroll(ScrollSpec { stick_bottom: false }));
+            let preview_md = tlon::rewrite_markdown(&s.preview_html, &s.tlon_groups);
+            let md_view = style_tlon_links(Markdown::new(preview_md).on_link_tx(follow).style(page_style(k)), &s.tlon_groups, k);
+            let shown = col().key("preview-page").w_full().px(12.0).pt(12.0).pb(16.0).child(md_view.build(k));
+            panes = panes
+                .child(Divider::vertical().build(k))
+                .child(col().key("preview").grow(1.0).min_w(0.0).h_full().min_h(0.0).child(shown).scroll(ScrollSpec { stick_bottom: false }));
         }
         return panes;
     }
@@ -21758,6 +21920,7 @@ fn page_body(s: &App, k: &Kit) -> El {
     }
     col()
         .key("reader")
+        .transition(rune::Transition::none())
         .w_full()
         .h_full()
         .min_h(0.0)
@@ -22076,7 +22239,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     };
     let busy = s.tree_req.is_pending() || s.page_req.is_pending() || s.save_req.is_pending() || s.drain_req.is_pending() || s.op_req.is_pending() || s.exp_req.is_pending() || s.grub_req.is_pending() || s.grub_save_req.is_pending() || s.skills_req.is_pending();
     let mut layer = Vec::new();
-    let page = s.open.is_some() && !s.access && !s.shared_open && !s.inbox && !s.exploring && !s.conflicts_open && s.grub.is_none() && s.skills.is_none();
+    let page = page_shown(s);
     let remote = s.remote.as_ref().filter(|_| page);
     // the Edit and Read switch: a page shows it, a screen that is no page (the forum, the inbox, a folder) does not
     let (editing, can_edit) = (page && s.editing, remote.is_none_or(Shared::editable));
@@ -22106,17 +22269,20 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         // rich text and the preview are Markdown's: a page of another kind is its source and nothing else
         let is_md = s.open.as_ref().is_some_and(|p| p.kind == "md");
         if is_md {
-            trailing = trailing.child(Button::new(if s.rich { "Source" } else { "Rich text" }).control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).on_press_tx(|s: &mut App, tx| {
+            trailing = trailing.child(Button::new(if s.rich { "Source" } else { "Rich editor" }).control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).on_press_tx(|s: &mut App, tx| {
                 flip_mode(s);
+                tx.instant();
                 tx.focus_when_shown(FIELD, false);
             }).build(&k).key("mode"));
         }
         if !s.rich && is_md {
-            trailing = trailing.child(Button::new(if s.preview { "Hide preview" } else { "Preview" }).control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).on_press(|s: &mut App| {
+            trailing = trailing.child(Button::new(if s.preview { "Hide preview" } else { "Preview" }).control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).on_press_tx(|s: &mut App, tx| {
                 s.preview ^= true;
                 if s.preview {
                     sync_preview(s);
                 }
+                tx.instant();
+                tx.focus_when_shown(FIELD, false);
             }).build(&k).key("preview-toggle"));
         }
         trailing = trailing
@@ -22156,20 +22322,41 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 .child(side("Edit", editing).help("Edit / Read (Ctrl+E)").on_press_tx(|s: &mut App, tx| {
                     if !s.editing {
                         start_edit(s);
+                        tx.instant();
                         tx.focus_when_shown(FIELD, false);
                     }
                 }).build(&k).key("edit"))
-                .child(side("Read", !editing).help("Edit / Read (Ctrl+E)").on_press(|s: &mut App| {
+                .child(side("Read", !editing).help("Edit / Read (Ctrl+E)").on_press_tx(|s: &mut App, tx| {
                     if s.editing {
                         to_read(s);
+                        tx.instant();
                     }
                 }).build(&k).key("read")),
         );
     }
     if s.editing {
         trailing = trailing
-            .child(Button::new("Cancel").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Leave the edit and drop what was typed").on_press(cancel_edit).build(&k).key("cancel"))
-            .child(IconButton::new(&tabhead::SAVE).variant(IconButtonVariant::Neutral).help("Save").shortcut("Ctrl+S").on_press(save).build(&k).key("save"));
+            .child(Button::new("Cancel").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Leave the edit and drop what was typed").on_press_tx(|s: &mut App, tx| {
+                cancel_edit(s);
+                tx.instant();
+            }).build(&k).key("cancel"))
+            .child(IconButton::new(&tabhead::SAVE).variant(IconButtonVariant::Neutral).help("Save").shortcut("Ctrl+S").on_press_tx(|s: &mut App, tx| {
+                save(s);
+                tx.instant();
+            }).build(&k).key("save"));
+    } else if s.settings.is_some() {
+        trailing = trailing.child(
+            Button::new("Close")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .help("Close settings (Esc)")
+                .on_press_tx(|s: &mut App, tx| {
+                    s.settings = None;
+                    tx.instant();
+                })
+                .build(&k)
+                .key("settings-close"),
+        );
     }
     // the page menu's rows, in the web client's order, for the commands that can run now
     let items: Vec<(&str, &str)> = tabhead::MENU.iter().copied().filter(|(id, _)| page && !s.editing && usable(s, id)).collect();
@@ -22453,12 +22640,18 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             Chord::Palette => ask(s, false),
             Chord::Jump => ask(s, true),
             Chord::Search => open_search(s),
-            Chord::Settings => go_settings(s),
+            Chord::Settings => {
+                go_settings(s);
+                tx.instant();
+            }
             Chord::Tab(next) => {
                 let n = s.tabs.len();
                 switch_tab(s, if next { (s.tab + 1) % n } else { (s.tab + n - 1) % n });
             }
-            Chord::Read => to_read(s),
+            Chord::Read => {
+                to_read(s);
+                tx.instant();
+            }
             Chord::Files => {
                 s.global.sidebar.set_open(true);
                 tx.focus_when_shown("filter", false);
@@ -22476,7 +22669,8 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     // a history being dragged through: the arrows step it, and Escape leaves it
     // Only those three keys, with nothing held, and not while something is open over the page or a text input (such as the tree filter) has focus
-    let over = s.palette.is_some() || s.jump.is_some() || s.prompt.is_some() || s.find.is_some() || s.settings.is_some() || s.grub.is_some() || s.skills.is_some() || s.ships_open || s.tree_menu.is_some() || s.link_menu.is_some() || s.merge_pick.is_some() || s.sharing || s.tmpl.is_some();
+    let popup_open = s.palette.is_some() || s.jump.is_some() || s.prompt.is_some() || s.find.is_some() || s.ships_open || s.tree_menu.is_some() || s.link_menu.is_some() || s.merge_pick.is_some() || s.sharing || s.kshare.is_some() || s.tmpl.is_some();
+    let over = popup_open || s.settings.is_some() || s.grub.is_some() || s.skills.is_some();
     let input_focused = s.query.focused
         || s.squery.focused
         || s.marks_q.focused
@@ -22491,6 +22685,11 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         || s.group_edit.as_ref().is_some_and(|(_, t)| t.focused)
         || s.theme_draft.as_ref().is_some_and(|(_, _, f)| f.iter().any(|t| t.focused));
     let plain = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift);
+    if ev.key == Key::Escape && plain && s.settings.is_some() && !popup_open {
+        s.settings = None;
+        tx.instant();
+        return true;
+    }
     if let Some(at) = s.scrub.as_ref().filter(|sc| sc.film.is_some() && !over && !input_focused && plain).map(|sc| sc.at) {
         match ev.key {
             Key::Left => return scrub_key(s, |s| scrub_to(s, at.saturating_sub(1))),
@@ -22568,10 +22767,12 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('s') && s.editing {
         save(s);
+        tx.instant();
         return true;
     }
     if ev.is_command('e') && !s.editing && !page_hidden(s) && usable(s, "edit") {
         start_edit(s);
+        tx.instant();
         tx.focus_when_shown(FIELD, false);
         return true;
     }
@@ -25098,6 +25299,8 @@ mod tests {
         let mut s = sample("welcome");
         let before = s.open.as_ref().unwrap().body.clone();
         start_edit(&mut s);
+        assert!(!s.rich, "editing opens in source mode by default");
+        flip_mode(&mut s);
         assert!(s.rich, "the sample page is one the rich editor holds");
         assert_eq!(edited(&s), before);
         save(&mut s);
@@ -25109,6 +25312,8 @@ mod tests {
     fn formatting_in_the_rich_editor_is_saved_as_markdown() {
         let mut s = sample("notes/today");
         start_edit(&mut s);
+        flip_mode(&mut s);
+        assert!(s.rich);
         assert_eq!(s.edit.text, "# Today\nA short note with a link.");
         let at = s.edit.text.find("short").unwrap();
         s.edit.set_selection(at, at + 5);
@@ -25130,12 +25335,14 @@ mod tests {
         let mut s = sample("welcome");
         let before = s.open.as_ref().unwrap().body.clone();
         start_edit(&mut s);
-        flip_mode(&mut s);
         assert!(!s.rich);
         assert_eq!(s.edit.text, before);
         flip_mode(&mut s);
         assert!(s.rich);
         assert_eq!(edited(&s), before);
+        flip_mode(&mut s);
+        assert!(!s.rich);
+        assert_eq!(s.edit.text, before);
     }
 
     #[test]
@@ -25145,9 +25352,10 @@ mod tests {
         s.open.as_mut().unwrap().body = odd.into();
         start_edit(&mut s);
         assert!(!s.rich);
-        assert_eq!((s.edit.text.as_str(), s.note.as_str()), (odd, KEPT_AS_SOURCE));
+        assert_eq!(s.edit.text.as_str(), odd);
         flip_mode(&mut s);
         assert!(!s.rich, "and stays source when asked to go rich");
+        assert_eq!(s.note.as_str(), KEPT_AS_SOURCE);
         assert_eq!(edited(&s), odd);
     }
 
@@ -26134,6 +26342,7 @@ mod tests {
         let rich_src = "foo [link](https://example.org/foo) bar\n";
         s.open = Some(Page { name: "welcome".into(), kind: "md".into(), body: rich_src.into(), rev: 3 });
         start_edit(&mut s);
+        flip_mode(&mut s);
         assert!(s.rich);
         s.edit.set_caret(5);
         s.link_open = linkedit::open(&mut s.edit);
@@ -26356,6 +26565,309 @@ mod tests {
         // Undo restores pre-merge text in one step.
         s.edit.undo();
         assert_eq!(s.edit.text, mine_conf);
+    }
+
+    #[test]
+    fn edit_scroll_works_across_full_pane_width_and_starts_caret_at_top() {
+        let long_body = (1..=120).map(|i| format!("- [ ] Daily journal entry line {i} with enough words to fill a realistic row")).collect::<Vec<_>>().join("\n");
+        let mut s = sample("welcome");
+        if let Some(p) = &mut s.open {
+            p.name = "journal/long".into();
+            p.kind = "md".into();
+            p.body = long_body;
+        }
+        let mut rt = rune::Runtime::new(s, view, (3840.0, 1040.0), rune::Env::new(true, 1.0));
+        rt.window_focus(true);
+        let mut clk = 0.0f64;
+        let step = |rt: &mut rune::Runtime<App>, clk: &mut f64, dt: f64| {
+            *clk += dt;
+            let c = *clk;
+            rt.update_if(|s, tx| poll(s, c, tx));
+            rt.frame(dt);
+        };
+        for _ in 0..3 {
+            step(&mut rt, &mut clk, 0.016);
+        }
+
+        // Click Edit: opens in Source mode by default with Preview and "Rich editor" available
+        let (ex, ey) = rt.find("edit").expect("edit button");
+        rt.pointer_move(ex, ey);
+        rt.pointer_down(ex, ey);
+        rt.pointer_up(ex, ey);
+        step(&mut rt, &mut clk, 0.016);
+
+        assert!(!rt.state.rich, "Markdown pages open in source mode by default");
+        assert!(rt.state.preview && rt.find("preview-toggle").is_some(), "source mode shows Preview by default with toggle");
+        let els = rt.elements();
+        let editor_rect = els.iter().find(|e| e.key.as_deref() == Some("editor")).expect("editor").rect;
+        let src_scroll = els.iter().find(|e| e.key.as_deref() == Some(FIELD_SCROLL)).expect("FIELD_SCROLL").rect;
+        let preview_rect = els.iter().find(|e| e.key.as_deref() == Some("preview")).expect("preview").rect;
+        let editor_bottom = editor_rect[1] + editor_rect[3];
+        assert!(
+            ((src_scroll[1] + src_scroll[3]) - editor_bottom).abs() < 1.0,
+            "source scroll viewport {:?} must extend all the way to editor bottom {editor_bottom}",
+            src_scroll
+        );
+        assert!(
+            ((src_scroll[1] + src_scroll[3]) - (preview_rect[1] + preview_rect[3])).abs() < 1.0,
+            "source scroll bottom must match preview bottom ({:?} vs {:?})",
+            src_scroll,
+            preview_rect
+        );
+        let (sx, sy) = (src_scroll[0] + 100.0, src_scroll[1] + 100.0);
+        rt.pointer_move(sx, sy);
+        for _ in 0..30 {
+            rt.wheel_event(rune::WheelEvent::new(0.0, -120.0).at(sx, sy));
+            step(&mut rt, &mut clk, 0.05);
+        }
+        let src_scrolled_y = rt.elements().into_iter().find(|e| e.path.ends_with("/input") && e.focused).unwrap().scrolled[1];
+        assert!(src_scrolled_y > 1000.0, "source mode must scroll to bottom, got {src_scrolled_y}");
+
+        // Switch to Rich editor and confirm full-width scroll + Wayland IME + resize
+        let (mode_x, mode_y) = rt.find("mode").expect("Rich editor button");
+        rt.pointer_move(mode_x, mode_y);
+        rt.pointer_down(mode_x, mode_y);
+        rt.pointer_up(mode_x, mode_y);
+        for _ in 0..5 {
+            step(&mut rt, &mut clk, 0.016);
+        }
+
+        let els = rt.elements();
+        let scroll_el = els.iter().find(|e| e.key.as_deref() == Some(FIELD_SCROLL)).expect("FIELD_SCROLL");
+        let box_el = els.iter().find(|e| e.key.as_deref() == Some(FIELD)).expect("FIELD");
+        let input_el = els.iter().find(|e| e.path.ends_with("/input") && e.focused).expect("focused editor input");
+        assert!(rt.state.rich, "Rich editor button switches to rich mode");
+        assert!(scroll_el.rect[2] > 3000.0, "rich mode scroll viewport must span the full pane width, got {}", scroll_el.rect[2]);
+        assert!(scroll_el.rect[3] > 700.0, "scroll viewport must fill its flex height on frame 1 without a 400px jump, got {}", scroll_el.rect[3]);
+        let caret = input_el.caret.expect("caret must be visible on edit start");
+        assert!(caret[1] >= scroll_el.rect[1] && caret[1] < scroll_el.rect[1] + 80.0, "caret must start near top of viewport, got {caret:?} vs viewport {:?}", scroll_el.rect);
+        assert_eq!(rt.state.edit.range(), (0, 0), "caret starts at byte 0");
+
+        // Scroll in the wide right margin (well outside the 788px centered card) WITHOUT clicking
+        let mx = box_el.rect[0] + box_el.rect[2] + 400.0;
+        let my = scroll_el.rect[1] + 200.0;
+        assert!(mx < scroll_el.rect[0] + scroll_el.rect[2], "test point inside full-width scroll viewport");
+        rt.pointer_move(mx, my);
+        for _ in 0..30 {
+            rt.wheel_event(rune::WheelEvent::new(0.0, -120.0).at(mx, my));
+            step(&mut rt, &mut clk, 0.05);
+        }
+        let scrolled_y = rt.elements().into_iter().find(|e| e.path.ends_with("/input") && e.focused).unwrap().scrolled[1];
+        assert!(scrolled_y > 1000.0, "wheeling in right margin must scroll to bottom of long page, got {scrolled_y}");
+
+        // Wayland's zwp_text_input_v3 replies to cursor-rectangle updates during scroll with an
+        // empty IME preedit/commit. Outside an active composition, those must NOT snap scroll back
+        // to the off-screen caret.
+        rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+        step(&mut rt, &mut clk, 0.016);
+        let after_empty_preedit = rt.elements().into_iter().find(|e| e.path.ends_with("/input") && e.focused).unwrap().scrolled[1];
+        assert_eq!(after_empty_preedit, scrolled_y, "empty Wayland IME preedit must not snap scroll back to caret");
+        rt.ime(rune::Ime::Commit(String::new()));
+        step(&mut rt, &mut clk, 0.016);
+        let after_empty_commit = rt.elements().into_iter().find(|e| e.path.ends_with("/input") && e.focused).unwrap().scrolled[1];
+        assert_eq!(after_empty_commit, scrolled_y, "empty Wayland IME commit must not snap scroll back to caret");
+
+        // Shrink window height and confirm scroll viewport shrinks cleanly with it
+        rt.set_viewport((1400.0, 600.0), 1.0);
+        for _ in 0..10 {
+            step(&mut rt, &mut clk, 0.016);
+        }
+        let shrunk = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(FIELD_SCROLL)).unwrap().rect;
+        assert!(shrunk[3] < 460.0 && shrunk[3] > 250.0, "scroll viewport must shrink with window, got {shrunk:?}");
+    }
+
+    #[test]
+    fn new_page_modal_buttons_stay_inside_dialog_bounds() {
+        let mut s = sample("welcome");
+        ask_new(&mut s);
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.window_focus(true);
+        for _ in 0..3 {
+            rt.frame(0.016);
+        }
+        let els = rt.elements();
+        let dialog = els.iter().find(|e| e.role == "dialog").expect("prompt dialog");
+        let (left, right, bottom) = (dialog.rect[0], dialog.rect[0] + dialog.rect[2], dialog.rect[1] + dialog.rect[3]);
+        let field = els.iter().find(|e| e.key.as_deref() == Some("prompt-field")).expect("prompt-field");
+        assert!(field.rect[0] >= left + 15.0 && field.rect[0] + field.rect[2] <= right - 15.0, "prompt-field {:?} must have side padding inside [{left}..{right}]", field.rect);
+        for key in ["prompt-new-writer", "prompt-upload", "prompt-template", "prompt-cancel", "prompt-ok"] {
+            let btn = els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing button {key}"));
+            assert!(
+                btn.rect[0] >= left + 15.0 && btn.rect[0] + btn.rect[2] <= right - 15.0 && btn.rect[1] + btn.rect[3] <= bottom - 15.0,
+                "button {key} {:?} must stay padded inside dialog [{left}..{right}, bottom {bottom}]",
+                btn.rect
+            );
+        }
+    }
+
+    #[test]
+    fn settings_screen_hides_page_edit_read_toggle() {
+        let mut s = sample("welcome");
+        assert!(usable(&s, "edit"));
+        s.settings = Some(Settings::new());
+        assert!(!usable(&s, "edit"), "edit command must not be usable while Settings is open");
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.window_focus(true);
+        for _ in 0..3 {
+            rt.frame(0.016);
+        }
+        assert!(rt.find("edit-read").is_none(), "Edit/Read toggle must not show on Settings");
+        assert!(rt.find("edit").is_none(), "Edit button must not show on Settings");
+        assert!(rt.find("page-menu-open").is_none(), "Page menu must not show on Settings");
+    }
+
+    #[test]
+    fn settings_can_be_closed_from_header_toggle_tab_or_escape() {
+        let mut s = sample("welcome");
+        // 1. Clicking the Close button in the Settings header returns to the open page.
+        go_settings(&mut s);
+        assert!(s.settings.is_some());
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.window_focus(true);
+        for _ in 0..3 {
+            rt.frame(0.016);
+        }
+        let (cx, cy) = rt.find("settings-close").expect("Settings header must show a Close button");
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.016);
+        assert!(rt.state.settings.is_none(), "Close button must close Settings");
+        assert!(rt.find("settings-close").is_none());
+        assert!(rt.find("edit-read").is_some(), "previous page returns after closing Settings");
+
+        // 2. Pressing the Settings icon / Ctrl+, again toggles Settings off.
+        let mut s = rt.state;
+        go_settings(&mut s);
+        assert!(s.settings.is_some());
+        go_settings(&mut s);
+        assert!(s.settings.is_none(), "go_settings must toggle Settings off when already open");
+
+        // 3. Clicking the active tab closes Settings.
+        go_settings(&mut s);
+        assert!(s.settings.is_some());
+        let tab = s.tab;
+        switch_tab(&mut s, tab);
+        assert!(s.settings.is_none(), "clicking the active tab must close Settings");
+
+        // 4. Escape closes Settings when no popup/dialog is open, but not when a dialog is open.
+        go_settings(&mut s);
+        let esc = KeyEvent { key: Key::Escape, mods: rune::Mods::default() };
+        let mut tx = Tx::default();
+        s.palette = Some(TextEdit::new(""));
+        assert!(!on_key(&mut s, &esc, &mut tx), "Escape must not close Settings while a popup is open");
+        assert!(s.settings.is_some());
+        s.palette = None;
+        assert!(on_key(&mut s, &esc, &mut tx), "Escape must close Settings when no popup is open");
+        assert!(s.settings.is_none());
+    }
+
+    #[test]
+    fn edit_read_toggle_swaps_instantly_without_crossfade() {
+        let mut lines = vec!["# Daily Journal".to_string()];
+        for i in 1..=80 {
+            lines.push(format!("## Entry {i}"));
+            lines.push(format!("- [ ] Task {i}a with **bold** and *italic* text"));
+            lines.push(format!("- [x] Task {i}b finished note with `inline_code`"));
+        }
+        let body = lines.join("\n") + "\n";
+        let mut s = sample("welcome");
+        let page = Page { name: "journal/daily".into(), body, kind: "md".into(), rev: 1, ..Page::default() };
+        s.names.push(page.name.clone());
+        s.cache.insert(page.name.clone(), page.clone());
+        s.open = Some(page);
+
+        let mut rt = rune::Runtime::new(s, view, (1920.0, 1080.0), rune::Env::new(true, 1.0));
+        rt.window_focus(true);
+        for _ in 0..3 {
+            rt.frame(0.016);
+        }
+
+        let click = |rt: &mut rune::Runtime<App>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.016);
+        };
+
+        // Entering Edit opens in Source mode immediately (no 150ms cross-fade keeping 1000+ exiting nodes alive).
+        click(&mut rt, "edit");
+        assert!(rt.state.editing && !rt.state.rich, "Markdown pages open in source mode by default");
+        assert!(rt.find("preview-toggle").is_some(), "source mode shows Preview button");
+        let els = rt.elements();
+        assert!(!els.iter().any(|e| e.key.as_deref() == Some("reader")), "reader must unmount immediately on Edit, not cross-fade out");
+        assert!(!els.iter().any(|e| e.exiting), "no elements should linger in an exit animation on Edit");
+
+        // Returning to Read unmounts editor immediately with no lingering exiting nodes.
+        click(&mut rt, "read");
+        assert!(!rt.state.editing);
+        let els = rt.elements();
+        assert!(!els.iter().any(|e| e.key.as_deref() == Some("editor")), "editor must unmount immediately on Read, not cross-fade out");
+        assert!(!els.iter().any(|e| e.exiting), "no elements should linger in an exit animation on Read");
+    }
+
+    #[test]
+    fn page_kind_modal_uses_fixed_picker_not_free_text() {
+        let mut s = sample("welcome");
+        let mut tx = Tx::default();
+        run_command(&mut s, "kind", &mut tx);
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.window_focus(true);
+        for _ in 0..3 {
+            rt.frame(0.016);
+        }
+        assert!(rt.find("prompt-field").is_none(), "page kind modal must not show a free-text input");
+        assert!(rt.find("kind-choices").is_some(), "page kind modal must show fixed kind buttons");
+        for kind in PAGE_KINDS {
+            assert!(rt.find(&format!("kind-{kind}")).is_some(), "missing kind button kind-{kind}");
+        }
+        let (hx, hy) = rt.find("kind-html").expect("kind-html button");
+        rt.pointer_move(hx, hy);
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(0.016);
+        let (ox, oy) = rt.find("prompt-ok").expect("Change button");
+        rt.pointer_move(ox, oy);
+        rt.pointer_down(ox, oy);
+        rt.pointer_up(ox, oy);
+        rt.frame(0.016);
+        assert!(rt.state.prompt.is_none());
+        assert_eq!(rt.state.open.as_ref().unwrap().kind, "html");
+    }
+
+    #[test]
+    fn tlon_links_render_with_resolved_group_titles() {
+        let mut s = sample("welcome");
+        if let Some(p) = &mut s.open {
+            p.body = "See /1/group/~hodler-lorfeb/v769287 and /1/chan/chat/~hodler-lorfeb/general/msg/1000.\n".into();
+        }
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.window_focus(true);
+        for _ in 0..3 {
+            rt.frame(0.016);
+        }
+        let before_text = rt.elements().iter().filter_map(|e| e.text.as_deref()).collect::<Vec<_>>().join(" ").replace(['\u{2066}', '\u{2069}'], "");
+        assert!(before_text.contains("Group \u{00b7} ~hodler-lorfeb/v769287"), "fallback flag label before %groups scry: {before_text}");
+        assert!(before_text.contains("Post in #general (~hodler-lorfeb)"), "fallback channel label before %groups scry: {before_text}");
+
+        // Populate %groups index and bump revision; reader memo must refresh with human titles.
+        rt.state.tlon_groups = tlon::GroupsIndex::from_json(&serde_json::json!({
+            "~hodler-lorfeb/v769287": {
+                "meta": { "title": "Groundwire standup" },
+                "channels": {
+                    "chat/~hodler-lorfeb/general": { "meta": { "title": "General" } }
+                }
+            }
+        }));
+        rt.state.tlon_groups_rev += 1;
+        rt.invalidate();
+        for _ in 0..3 {
+            rt.frame(0.016);
+        }
+        let after_text = rt.elements().iter().filter_map(|e| e.text.as_deref()).collect::<Vec<_>>().join(" ").replace(['\u{2066}', '\u{2069}'], "");
+        assert!(after_text.contains("Group \u{00b7} Groundwire standup"), "resolved group title after %groups scry: {after_text}");
+        assert!(after_text.contains("Post in #General \u{00b7} Groundwire standup"), "resolved channel title after %groups scry: {after_text}");
     }
 }
 

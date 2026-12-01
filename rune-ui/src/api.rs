@@ -3837,6 +3837,20 @@ impl Conn {
         Ok(w)
     }
 
+    /// Reads the joined Tlon groups and channels from `%groups` (`v3` first, falling back to `v2`)
+    /// so Tlon group/channel references on lattice pages show human titles and link into web Groups.
+    pub fn tlon_groups(&self) -> Result<crate::tlon::GroupsIndex, String> {
+        let got = match self.scry("groups/v3/groups") {
+            Ok(Some(v)) => Some(v),
+            Ok(None) => self.scry("groups/v2/groups")?,
+            Err(v3_err) => match self.scry("groups/v2/groups") {
+                Ok(Some(v)) => Some(v),
+                Ok(None) | Err(_) => return Err(v3_err),
+            },
+        };
+        Ok(got.as_ref().map_or_else(crate::tlon::GroupsIndex::default, crate::tlon::GroupsIndex::from_json))
+    }
+
     /// Every node, with the bodies written since `since` (all of them when
     /// it is empty). One deep read on the ship, as the web client makes.
     pub fn dump(&self, since: &str) -> Result<Dump, String> {

@@ -510,7 +510,11 @@ impl Run {
     }
 
     fn typ(&mut self, text: &str) {
-        let at = self.s.edit.text.len();
+        let at = if !self.s.rich && self.s.edit.text.ends_with('\n') {
+            self.s.edit.text.len() - 1
+        } else {
+            self.s.edit.text.len()
+        };
         self.s.edit.set_caret(at);
         self.s.edit.insert(text);
     }
