@@ -13,8 +13,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # Rune is pre-release: pin one rev of `dev` for it and for every patch below.
-rune = { git = "https://github.com/anomalyco/rune", rev = "842c28c2ca5dd1506c1e4a67052db61800aed721" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "842c28c2ca5dd1506c1e4a67052db61800aed721", features = ["markdown", "mermaid"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "08790670514aecc5e33c527f1304ac8ada4cb65d" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "08790670514aecc5e33c527f1304ac8ada4cb65d", features = ["markdown", "mermaid"] }
 # the reader finds a page's raw HTML with the parser rune-kit draws Markdown by (`md::html_shown`). It is in the
 # build already, under rune-kit
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -27,7 +27,7 @@ resvg = { version = "0.45", default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # the file dialog is the desktop's
-rune = { git = "https://github.com/anomalyco/rune", rev = "842c28c2ca5dd1506c1e4a67052db61800aed721", features = ["native-file-dialog"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "08790670514aecc5e33c527f1304ac8ada4cb65d", features = ["native-file-dialog"] }
 # the same client the desktop app's bridge uses. It does not build for the browser, which has its own
 ureq = { version = "2", default-features = false, features = ["tls"] }
 # an HTML page as a browser shows it, drawn in the app (`src/htmlview.rs`): Blitz lays it out and paints it
@@ -67,17 +67,14 @@ web-sys = { version = "0.3", features = ["XmlHttpRequest", "Window", "Storage", 
 
 # Cargo does not inherit a dependency's patches: these are Rune's own, at the same rev.
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "842c28c2ca5dd1506c1e4a67052db61800aed721" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "842c28c2ca5dd1506c1e4a67052db61800aed721" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "842c28c2ca5dd1506c1e4a67052db61800aed721" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "842c28c2ca5dd1506c1e4a67052db61800aed721" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "842c28c2ca5dd1506c1e4a67052db61800aed721" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "08790670514aecc5e33c527f1304ac8ada4cb65d" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "08790670514aecc5e33c527f1304ac8ada4cb65d" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "08790670514aecc5e33c527f1304ac8ada4cb65d" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "08790670514aecc5e33c527f1304ac8ada4cb65d" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "08790670514aecc5e33c527f1304ac8ada4cb65d" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "08790670514aecc5e33c527f1304ac8ada4cb65d" }
 
 # usvg with a default that reads no file from this computer's disk: see `vendor/usvg/Cargo.toml`
 usvg = { path = "vendor/usvg" }
-
-# Rune's layout crate with one arm added, so it builds beside Blitz: see `vendor/rune-taffy/Cargo.toml`
-[patch."https://github.com/anomalyco/rune"]
-rune-taffy = { path = "vendor/rune-taffy" }
 
 [workspace]

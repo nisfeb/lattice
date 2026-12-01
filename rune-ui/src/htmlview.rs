@@ -258,6 +258,8 @@ struct Page {
     doc: HtmlDocument,
     net: Arc<Net>,
     height: f32,
+    /// Scale-to-fit zoom (<= 1.0) when the laid-out content is wider than `ask.width`.
+    fit: f32,
     have: BTreeSet<usize>,
     /// The height of the room it was laid out for.
     view: f32,
@@ -399,14 +401,87 @@ fn nests_within(html: &str, limit: usize) -> bool {
     true
 }
 
+/// Maximum content width (in CSS px) considered for scale-to-fit zoom so pathological
+/// pages cannot collapse the zoom factor toward zero.
+const MAX_FIT_WIDTH: f32 = 6000.0;
+
 fn viewport(ask: &Ask, view: f32) -> Viewport {
+    viewport_with(ask, view, 1.0)
+}
+
+fn viewport_with(ask: &Ask, view: f32, zoom: f32) -> Viewport {
     let px = |v: f32| (v * ask.scale).round().max(1.0) as u32;
-    Viewport::new(px(ask.width), px(view.max(BAND)), ask.scale, if ask.dark { ColorScheme::Dark } else { ColorScheme::Light })
+    let mut vp = Viewport::new(px(ask.width), px(view.max(BAND)), ask.scale, if ask.dark { ColorScheme::Dark } else { ColorScheme::Light });
+    vp.zoom = zoom;
+    vp
+}
+
+/// Horizontal extent of the laid-out document in CSS pixels, ignoring descendants clipped by an
+/// ancestor with `overflow-x` other than `visible`. Includes centered negative-x overflow (such as
+/// fixed-width 1920px slides inside a narrower flex column whose script-driven scaling cannot run).
+fn content_width(doc: &BaseDocument) -> f32 {
+    let Some(root) = doc.try_root_element() else { return 0.0 };
+    let root_w = root.final_layout().size.width.max(root.scroll_width());
+    let (mut min_x, mut max_x, mut max_w) = (0.0f32, root_w, root_w);
+    let mut stack: Vec<(blitz_dom::NodeId, f32, Option<(f32, f32)>)> = vec![(root.id, 0.0, None)];
+    let mut seen = 0usize;
+    while let Some((id, parent_x, clip)) = stack.pop() {
+        seen += 1;
+        if seen > 20_000 {
+            break;
+        }
+        let Some(node) = doc.get_node(id) else { continue };
+        let Some(el) = node.element_data() else { continue };
+        if matches!(&*el.name.local, "head" | "script" | "style" | "meta" | "link" | "title" | "noscript") {
+            continue;
+        }
+        let layout = node.final_layout();
+        let x = parent_x + layout.location.x;
+        let w = layout.size.width;
+        let h = layout.size.height;
+        if w > 0.0 && h > 0.0 {
+            let (l, r) = match clip {
+                Some((cl, cr)) => (x.max(cl), (x + w).min(cr)),
+                None => (x, x + w),
+            };
+            if r > l {
+                min_x = min_x.min(l);
+                max_x = max_x.max(r);
+                max_w = max_w.max(r - l);
+            }
+        }
+        let next_clip = if id != root.id && node.primary_styles().is_some_and(|s| s.get_box().overflow_x.is_scrollable()) {
+            let own = (x, x + w.max(0.0));
+            Some(match clip {
+                Some((cl, cr)) => (own.0.max(cl), own.1.min(cr)),
+                None => own,
+            })
+        } else {
+            clip
+        };
+        for &child in node.children.iter().rev() {
+            stack.push((child, x, next_clip));
+        }
+    }
+    (max_x - min_x).max(max_w)
 }
 
 fn lay(page: &mut Page) {
+    // Measure first at 1:1 zoom so widening the pane relaxes any prior scale-to-fit zoom.
+    if (page.fit - 1.0).abs() > f32::EPSILON {
+        page.fit = 1.0;
+        page.doc.set_viewport(viewport_with(&page.ask, page.view, 1.0));
+    }
     page.doc.resolve(0.0);
-    page.height = page.doc.try_root_element().map_or(1.0, |r| r.final_layout().size.height).max(1.0);
+    let needed = content_width(&page.doc).min(MAX_FIT_WIDTH);
+    if needed > page.ask.width + 2.0 {
+        let fit = (page.ask.width / needed).clamp(0.15, 1.0);
+        page.fit = fit;
+        page.doc.set_viewport(viewport_with(&page.ask, page.view, fit));
+        page.doc.resolve(0.0);
+    }
+    let root_h = page.doc.try_root_element().map_or(1.0, |r| r.final_layout().size.height).max(1.0);
+    page.height = (root_h * page.fit).max(1.0);
     page.have.clear();
 }
 
@@ -484,13 +559,13 @@ fn anchor_y(doc: &BaseDocument, raw: &str) -> Option<f32> {
 /// Finds every text match of `query` in document order and returns each match's exact Y offset.
 /// Searches each inline formatting context's laid-out text (`inline_layout_data`), so matches split
 /// across inline tags (`hel<b>lo</b>`) are found and each hit gets its own laid-out line Y coordinate.
-fn find_y(doc: &BaseDocument, scale: f32, query: &str) -> Vec<f32> {
+fn find_y(doc: &BaseDocument, scale: f32, fit: f32, query: &str) -> Vec<f32> {
     let q = query.trim();
     if q.is_empty() {
         return Vec::new();
     }
     let fold = rune_kit::search::Fold::default();
-    let inv_scale = 1.0 / scale.max(1.0);
+    let inv_scale = 1.0 / (scale * fit).max(1e-3);
     let mut out = Vec::new();
     let mut stack = vec![doc.root_node().id];
     while let Some(id) = stack.pop() {
@@ -515,7 +590,7 @@ fn find_y(doc: &BaseDocument, scale: f32, query: &str) -> Vec<f32> {
                             .iter()
                             .find(|(lr, _)| r.start >= lr.start && r.start < lr.end)
                             .map_or(0.0, |(_, y)| *y);
-                        out.push((base_y + line_y).max(0.0));
+                        out.push(((base_y + line_y) * fit).max(0.0));
                         if out.len() >= 2000 {
                             return out;
                         }
@@ -551,6 +626,7 @@ fn link_at(doc: &BaseDocument, x: f32, y: f32) -> Option<String> {
 /// in a browser, so each is laid over white.
 fn paint(page: &mut Page, r: &mut Option<(u32, u32, VelloCpuImageRenderer)>, index: usize) -> (u32, u32, Vec<u8>) {
     let scale = page.ask.scale;
+    let paint_scale = scale * page.fit;
     let w = ((page.ask.width * scale).round() as u32).clamp(1, u16::MAX as u32);
     let full = (BAND * scale).round() as u32;
     let top = index as f32 * BAND;
@@ -560,9 +636,9 @@ fn paint(page: &mut Page, r: &mut Option<(u32, u32, VelloCpuImageRenderer)>, ind
     }
     let renderer = &mut r.as_mut().unwrap().2;
     let mut px = vec![0u8; (w * full * 4) as usize];
-    page.doc.set_viewport_scroll(blitz_dom::Point { x: 0.0, y: top as f64 });
+    page.doc.set_viewport_scroll(blitz_dom::Point { x: 0.0, y: (top / page.fit) as f64 });
     renderer.reset();
-    renderer.render(|scene| blitz_paint::paint_scene(scene, &mut page.doc, scale as f64, w, full, 0, 0), &mut px);
+    renderer.render(|scene| blitz_paint::paint_scene(scene, &mut page.doc, paint_scale as f64, w, full, 0, 0), &mut px);
     page.doc.set_viewport_scroll(blitz_dom::Point { x: 0.0, y: 0.0 });
     px.truncate((w * h * 4) as usize);
     for p in px.chunks_exact_mut(4) {
@@ -631,6 +707,7 @@ fn serve(rx: &Receiver<Cmd>, own: &Sender<Cmd>, out: &Arc<Mutex<Vec<Out>>>, wake
                     if p.ask != ask {
                         p.ask = ask;
                         p.view = seen.1;
+                        p.fit = 1.0;
                         p.doc.set_viewport(viewport(&p.ask, seen.1));
                         lay(p);
                         laid = true;
@@ -646,7 +723,7 @@ fn serve(rx: &Receiver<Cmd>, own: &Sender<Cmd>, out: &Arc<Mutex<Vec<Out>>>, wake
                         net_provider: Some(net.clone()),
                         ..Default::default()
                     });
-                    let mut p = Page { ask, doc, net, height: 1.0, have: BTreeSet::new(), view: seen.1 };
+                    let mut p = Page { ask, doc, net, height: 1.0, fit: 1.0, have: BTreeSet::new(), view: seen.1 };
                     lay(&mut p);
                     page = Some(p);
                     laid = true;
@@ -664,6 +741,7 @@ fn serve(rx: &Receiver<Cmd>, own: &Sender<Cmd>, out: &Arc<Mutex<Vec<Out>>>, wake
         // the room's height changed (the window was sized): what the page measures by it is measured again
         if !laid && (seen.1 - p.view).abs() > 1.0 {
             p.view = seen.1;
+            p.fit = 1.0;
             p.doc.set_viewport(viewport(&p.ask, seen.1));
             lay(p);
             laid = true;
@@ -674,17 +752,17 @@ fn serve(rx: &Receiver<Cmd>, own: &Sender<Cmd>, out: &Arc<Mutex<Vec<Out>>>, wake
         }
         if let Some(q) = find_new {
             find_q = q;
-            tell(Out::Found(find_y(&p.doc, p.ask.scale, &find_q)));
+            tell(Out::Found(find_y(&p.doc, p.ask.scale, p.fit, &find_q)));
         } else if laid && !find_q.is_empty() {
-            tell(Out::Found(find_y(&p.doc, p.ask.scale, &find_q)));
+            tell(Out::Found(find_y(&p.doc, p.ask.scale, p.fit, &find_q)));
         }
         if let Some(href) = anchor {
             if let Some(y) = anchor_y(&p.doc, &href) {
-                tell(Out::ScrollTo(y));
+                tell(Out::ScrollTo(y * p.fit));
             }
         }
         if let Some((x, y, press)) = point {
-            let link = link_at(&p.doc, x, y);
+            let link = link_at(&p.doc, x / p.fit, y / p.fit);
             if hot != link.is_some() {
                 hot = link.is_some();
                 tell(Out::Hot(hot));
@@ -886,7 +964,7 @@ mod tests {
         let net = Arc::new(Net { tx: Mutex::new(tx), outside: false, ship: None, left: FETCHES.into(), held: 0.into() });
         let ask = Ask { key: Key { name: "paint".into(), rev: 1, text: 0 }, width: 100.0, scale: 1.0, dark: false, outside: false, ship: None };
         let doc = document(html, || DocumentConfig { viewport: Some(viewport(&ask, 100.0)), net_provider: Some(net.clone()), ..Default::default() });
-        let mut p = Page { ask, doc, net, height: 1.0, have: BTreeSet::new(), view: 100.0 };
+        let mut p = Page { ask, doc, net, height: 1.0, fit: 1.0, have: BTreeSet::new(), view: 100.0 };
         lay(&mut p);
         // what a page names as `data:` has come, and is laid out again, once for what that names in turn
         for _ in 0..3 {
@@ -1250,5 +1328,78 @@ mod tests {
         let ys = ys.unwrap();
         assert_eq!(ys.len(), 2, "matches split across inline tags: {ys:?}");
         assert!(ys[1] > ys[0] + 40.0, "later hit in long paragraph gets larger Y: {ys:?}");
+    }
+
+    #[test]
+    fn fixed_width_slide_deck_scales_to_fit_narrower_pane() {
+        // Matches presentations/reins-pitch: 1920x1080 slides centered inside a flex column
+        // whose JS fit() cannot run under Blitz.
+        let deck = r#"<!doctype html>
+<html><head><style>
+html,body{margin:0;background:#080b25;}
+*{box-sizing:border-box;margin:0;}
+.deck{display:flex;flex-direction:column;align-items:center;gap:24px;padding:24px 0;}
+.frame{position:relative;overflow:hidden;}
+.slide{position:relative;width:1920px;height:1080px;display:flex;justify-content:space-between;background:#101541;}
+.edge-left{width:200px;height:1080px;background:#ff0000;}
+.edge-right{width:200px;height:1080px;background:#00ff00;}
+</style></head>
+<body><div class="deck">
+<div class="frame"><section class="slide" id="s1"><div class="edge-left"></div><div class="edge-right"></div></section></div>
+<div class="frame"><section class="slide" id="s2"><a href="https://example.com" style="display:block;width:1920px;height:200px">Slide two</a></section></div>
+</div></body></html>"#;
+        let h = Html::start(Arc::new(|| {}));
+        // Pane is 960pt wide (exact 0.5x scale of 1920px slides).
+        h.show(
+            Ask { key: Key { name: "deck".into(), rev: 1, text: 0 }, width: 960.0, scale: 1.0, dark: false, outside: false, ship: None },
+            Some(deck.to_owned()),
+        );
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut laid_h = None;
+        let mut band0 = None;
+        while laid_h.is_none() || band0.is_none() {
+            for o in h.take() {
+                match o {
+                    Out::Laid { height, .. } => laid_h = Some(height),
+                    Out::Band { index: 0, w, h: bh, px, .. } => band0 = Some((w, bh, px)),
+                    _ => {}
+                }
+            }
+            assert!(std::time::Instant::now() < end, "deck laid out and painted");
+            std::thread::yield_now();
+        }
+        // Unscaled height is 24 + 1080 + 24 + 1080 + 24 = 2232; at 0.5x fit zoom it is ~1116.
+        let lh = laid_h.unwrap();
+        assert!((lh - 1116.0).abs() < 4.0, "expected scaled height ~1116, got {lh}");
+
+        // Both the red left edge (x=0..100 scaled) and green right edge (x=860..960 scaled)
+        // must be visible inside the 960px band — proving neither side of the 1920px slide is cut off.
+        let (bw, bh, px) = band0.unwrap();
+        assert_eq!(bw, 960);
+        let row = 200u32.min(bh - 1) as usize;
+        let at = |x: usize| {
+            let i = (row * bw as usize + x) * 4;
+            (px[i], px[i + 1], px[i + 2])
+        };
+        let left_rgb = at(40);
+        let right_rgb = at(920);
+        assert!(left_rgb.0 > 200 && left_rgb.1 < 50, "left edge must be visible red, got {left_rgb:?}");
+        assert!(right_rgb.1 > 200 && right_rgb.0 < 50, "right edge must be visible green, got {right_rgb:?}");
+
+        // Anchor #s2 should report scaled Y (~(24 + 1080 + 24) * 0.5 = 564).
+        h.anchor("#s2");
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut anchor_pos = None;
+        while anchor_pos.is_none() {
+            for o in h.take() {
+                if let Out::ScrollTo(y) = o {
+                    anchor_pos = Some(y);
+                }
+            }
+            assert!(std::time::Instant::now() < end);
+            std::thread::yield_now();
+        }
+        let ay = anchor_pos.unwrap();
+        assert!((ay - 564.0).abs() < 4.0, "expected scaled anchor #s2 around 564, got {ay}");
     }
 }
