@@ -122,6 +122,7 @@ pub fn sorted(list: &[Fold]) -> Vec<&Fold> {
 /// to a non-root folder on another ship (eligible for Follow/Unfollow).
 pub fn folder_target(url: &str, our_ship: &str) -> Option<(String, String)> {
     let rest = url.strip_prefix("urb://")?;
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
     let (host, tail) = rest.split_once('/')?;
     if !host.starts_with('~') || host == our_ship {
         return None;
@@ -144,7 +145,8 @@ pub fn is_following(list: &[Fold], host: &str, path: &str) -> bool {
 
 /// Marks a page seen locally and returns true if it was previously new.
 pub fn mark_seen_local(list: &mut [Fold], host: &str, path: &str, key: &str) -> bool {
-    let Some(f) = list.iter_mut().find(|f| f.host == host && f.path == path) else {
+    let norm = path.trim_end_matches('/');
+    let Some(f) = list.iter_mut().find(|f| f.host == host && f.path.trim_end_matches('/') == norm) else {
         return false;
     };
     let Some(p) = f.pages.iter_mut().find(|p| p.key == key) else {
@@ -234,5 +236,15 @@ mod tests {
             FoldEvent::New { host: "~bus".into(), path: "/notes".into(), new: 2 }
         );
         assert_eq!(parse_beacon("123"), FoldEvent::Other);
+    }
+
+    #[test]
+    fn folder_target_strips_query_and_fragment_and_mark_seen_normalizes_slash() {
+        assert_eq!(folder_target("urb://~bus/notes/?v=1#top", "~zod"), Some(("~bus".into(), "/notes".into())));
+        assert_eq!(folder_target("urb://~bus/notes#section", "~zod"), Some(("~bus".into(), "/notes".into())));
+        assert_eq!(folder_target("urb://~bus?x=/notes/", "~zod"), None);
+        let mut list = sample();
+        assert!(mark_seen_local(&mut list, "~bus", "/notes/", "/notes/plan"));
+        assert_eq!(total_new(&list), 0);
     }
 }

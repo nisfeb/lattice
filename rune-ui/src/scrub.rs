@@ -396,7 +396,14 @@ fn writer_inlines_md(inlines: &[crate::writer::Inline]) -> String {
                 }
                 if let Some(lm) = &marks.link {
                     if safe_href(&lm.href) {
-                        let href = lm.href.replace('|', "%7C").replace(')', "%29").replace(' ', "%20");
+                        let href = lm
+                            .href
+                            .replace('|', "%7C")
+                            .replace('(', "%28")
+                            .replace(')', "%29")
+                            .replace(' ', "%20")
+                            .replace('\n', "%0A")
+                            .replace('\r', "%0D");
                         piece = format!("[{piece}]({href})");
                     }
                 }
@@ -984,5 +991,20 @@ mod tests {
             whole.push_str(&src[at..]);
             assert_eq!(whole, src);
         }
+    }
+
+    #[test]
+    fn writer_inlines_md_encodes_parens_and_newlines_in_links() {
+        let inlines = vec![crate::writer::Inline::Text {
+            text: "ref".into(),
+            marks: crate::writer::Marks {
+                link: Some(crate::writer::LinkMark {
+                    href: "https://example.com/a(b)\nc\rd".into(),
+                    xattrs: Vec::new(),
+                }),
+                ..Default::default()
+            },
+        }];
+        assert_eq!(writer_inlines_md(&inlines), "[ref](https://example.com/a%28b%29%0Ac%0Dd)");
     }
 }

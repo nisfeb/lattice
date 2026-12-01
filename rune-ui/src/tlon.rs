@@ -336,8 +336,8 @@ pub fn parse_url(url: &str) -> Option<TlonRef> {
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    if s.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)) {
+        s.get(prefix.len()..)
     } else {
         None
     }
@@ -533,19 +533,48 @@ pub fn rewrite_markdown(src: &str, index: &GroupsIndex) -> String {
             out.push_str(line);
             continue;
         }
-        // Preserve inline code spans between backticks.
-        for (i, piece) in line.split('`').enumerate() {
-            if i > 0 {
-                out.push('`');
-            }
-            if i % 2 == 1 {
-                out.push_str(piece);
-            } else {
-                rewrite_prose(piece, index, &mut out);
-            }
-        }
+        // Preserve CommonMark inline code spans (supporting multi-backtick delimiters).
+        rewrite_line_preserving_code(line, index, &mut out);
     }
     out
+}
+
+fn rewrite_line_preserving_code(mut s: &str, index: &GroupsIndex, out: &mut String) {
+    while let Some(bt) = s.find('`') {
+        rewrite_prose(&s[..bt], index, out);
+        s = &s[bt..];
+        let run = s.bytes().take_while(|&b| b == b'`').count();
+        let after_open = &s[run..];
+        if let Some(close_rel) = find_closing_backticks(after_open, run) {
+            let span_end = run + close_rel + run;
+            out.push_str(&s[..span_end]);
+            s = &s[span_end..];
+        } else {
+            // Unmatched backtick run: emit verbatim and keep scanning the rest of the line as prose.
+            out.push_str(&s[..run]);
+            s = after_open;
+        }
+    }
+    rewrite_prose(s, index, out);
+}
+
+fn find_closing_backticks(s: &str, want: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'`' {
+            let start = i;
+            while i < b.len() && b[i] == b'`' {
+                i += 1;
+            }
+            if i - start == want {
+                return Some(start);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 fn might_contain_tlon(s: &str) -> bool {
@@ -976,6 +1005,19 @@ mod tests {
             fenced_out.contains("After [\u{202f}Group \u{00b7} The Garden\u{202f}](lattice-tlon:/1/group/~bus/garden)"),
             "prose after fence rewritten: {fenced_out}"
         );
+
+        // Non-ASCII link destinations crossing byte 7/8/17 must not panic in strip_prefix_ci.
+        assert_eq!(parse_url("日本語日本語"), None);
+        assert_eq!(parse_url("日本語日本語日本語"), None);
+        let cjk_link = "[doc](日本語日本語) and https://example.com";
+        assert_eq!(rewrite_markdown(cjk_link, &idx), cjk_link);
+
+        // Double-backtick inline code containing a single backtick stays untouched, while an
+        // unmatched backtick does not suppress later links on the same line.
+        let double_bt = "Use ``a ` /1/group/~bus/garden`` and ` then /1/group/~bus/garden";
+        let double_bt_out = rewrite_markdown(double_bt, &idx);
+        assert!(double_bt_out.starts_with("Use ``a ` /1/group/~bus/garden`` and ` then "));
+        assert!(double_bt_out.contains("[\u{202f}Group \u{00b7} The Garden\u{202f}](lattice-tlon:/1/group/~bus/garden)"));
     }
 
     #[test]

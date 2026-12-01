@@ -149,45 +149,58 @@ fn indent(src: &str, at: usize) -> usize {
     if i > 0 && b[i - 1] != b'\n' { 0 } else { at - i }
 }
 
-/// The address attributes outside the cells, spelled again after the change.
-fn fix(src: &str, el: &El, in_table: Option<&str>, op: &Op, out: &mut Vec<(usize, usize, String)>) -> Result<(), String> {
+/// Rewrites address attributes on one element and recurses into its children.
+fn fix_one(src: &str, k: &El, in_table: Option<&str>, op: &Op, out: &mut Vec<(usize, usize, String)>) -> Result<(), String> {
     // a reference with no sheet of its own, on no sheet lattice can name, is left alone
     const NOWHERE: &str = "\0";
+    let t = tag(src, k);
+    let named = attr(&t[1..], "table:name");
+    let table: Option<&str> = if k.name == "table:table" { Some(named.as_deref().unwrap_or(NOWHERE)) } else { in_table };
+    let based = table.is_none().then(|| {
+        let base = attr(&t[1..], "table:base-cell-address").filter(|b| !b.is_empty()).or_else(|| attr(&t[1..], "calcext:base-cell-address")).unwrap_or_default();
+        match formula::parse_addrs(&base).and_then(|l| l.into_iter().next()) {
+            Some(formula::Ref::Cells { a, .. }) => a.sheet,
+            _ => None,
+        }
+    });
+    let home = table.or(based.as_ref().and_then(|b| b.as_deref())).unwrap_or(NOWHERE);
+    let had = attrs(t);
+    let mut list = moves(&k.name).to_vec();
+    if had.iter().any(|(a, _)| *a == "table:end-cell-address") {
+        list.push(("table:end-cell-address", false));
+    }
+    for (a, expr) in list {
+        let Some((_, at)) = had.iter().find(|(x, _)| *x == a) else { continue };
+        let Some(val) = attr(&t[1..], a) else { continue };
+        let next = if !expr {
+            formula::move_addrs(&val, op, home)
+        } else if !val.contains('[') {
+            None
+        } else {
+            let head = if formula::body_of(&val).is_none() { "of:=" } else { "" };
+            formula::move_formula(&format!("{head}{val}"), home, op).map(|m| m[head.len()..].to_owned())
+        };
+        if let Some(next) = next.filter(|n| *n != val) {
+            out.push((k.start + at.start, k.start + at.end, esc_attr(&next)));
+        }
+    }
+    if k.name != "table:table-row" {
+        fix(src, k, table, op, out)?;
+    } else if src[k.start..k.end].contains("table:end-cell-address") {
+        // inside rows, shapes anchored to cells may hold table:end-cell-address
+        for cell in kids(src, k)? {
+            for x in kids(src, &cell)?.into_iter().filter(|x| x.name.starts_with("draw:")) {
+                fix_one(src, &x, table, op, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The address attributes outside the cells, spelled again after the change.
+fn fix(src: &str, el: &El, in_table: Option<&str>, op: &Op, out: &mut Vec<(usize, usize, String)>) -> Result<(), String> {
     for k in kids(src, el)? {
-        let t = tag(src, &k);
-        let named = attr(&t[1..], "table:name");
-        let table: Option<&str> = if k.name == "table:table" { Some(named.as_deref().unwrap_or(NOWHERE)) } else { in_table };
-        let based = table.is_none().then(|| {
-            let base = attr(&t[1..], "table:base-cell-address").filter(|b| !b.is_empty()).or_else(|| attr(&t[1..], "calcext:base-cell-address")).unwrap_or_default();
-            match formula::parse_addrs(&base).and_then(|l| l.into_iter().next()) {
-                Some(formula::Ref::Cells { a, .. }) => a.sheet,
-                _ => None,
-            }
-        });
-        let home = table.or(based.as_ref().and_then(|b| b.as_deref())).unwrap_or(NOWHERE);
-        let had = attrs(t);
-        let mut list = moves(&k.name).to_vec();
-        if had.iter().any(|(a, _)| *a == "table:end-cell-address") {
-            list.push(("table:end-cell-address", false));
-        }
-        for (a, expr) in list {
-            let Some((_, at)) = had.iter().find(|(x, _)| *x == a) else { continue };
-            let Some(val) = attr(&t[1..], a) else { continue };
-            let next = if !expr {
-                formula::move_addrs(&val, op, home)
-            } else if !val.contains('[') {
-                None
-            } else {
-                let head = if formula::body_of(&val).is_none() { "of:=" } else { "" };
-                formula::move_formula(&format!("{head}{val}"), home, op).map(|m| m[head.len()..].to_owned())
-            };
-            if let Some(next) = next.filter(|n| *n != val) {
-                out.push((k.start + at.start, k.start + at.end, esc_attr(&next)));
-            }
-        }
-        if k.name != "table:table-row" {
-            fix(src, &k, table, op, out)?;
-        }
+        fix_one(src, &k, in_table, op, out)?;
     }
     Ok(())
 }
@@ -198,7 +211,15 @@ fn recount(src: &str, el: &El, name: &str, n: i64) -> String {
     let t = tag(src, el);
     let open = match attrs(t).into_iter().find(|(k, _)| *k == name) {
         Some((_, at)) if n > 1 => format!("{}{n}{}", &t[..at.start], &t[at.end..]),
-        Some((_, at)) => format!("{}{}", &t[..at.start - name.len() - 3], &t[at.end + 1..]),
+        Some((k, at)) => {
+            let name_start = k.as_ptr() as usize - t.as_ptr() as usize;
+            let b = t.as_bytes();
+            let mut drop_start = name_start;
+            while drop_start > 0 && b[drop_start - 1].is_ascii_whitespace() {
+                drop_start -= 1;
+            }
+            format!("{}{}", &t[..drop_start], &t[at.end + 1..])
+        }
         None if n > 1 => {
             let close = t.len() - if t.ends_with("/>") { 2 } else { 1 };
             format!("{} {name}=\"{n}\"{}", &t[..close], &t[close..])
@@ -318,7 +339,7 @@ fn shift_rows(src: &str, s: usize, at: i64, n: i64, out: &mut Vec<(usize, usize,
     let new = |like: Option<&El>, rep: i64, ind: usize| {
         let style = like.and_then(|l| {
             let t = tag(src, l);
-            attrs(t).into_iter().find(|(a, _)| *a == "table:style-name").map(|(_, at)| format!(" table:style-name=\"{}\"", &t[at]))
+            attr(&t[1..], "table:style-name").map(|s| format!(" table:style-name=\"{}\"", esc_attr(&s)))
         });
         let sp = " ".repeat(ind);
         format!("<table:table-row{}{}>\n{sp} <table:table-cell/>\n{sp}</table:table-row>", style.unwrap_or_default(), if rep > 1 { format!(" {ROWS}=\"{rep}\"") } else { String::new() })
@@ -330,10 +351,21 @@ fn shift_rows(src: &str, s: usize, at: i64, n: i64, out: &mut Vec<(usize, usize,
         // every row went: the sheet keeps one blank row, just inside the table
         out.push((close, close, format!(" {}\n{}", new(None, 1, ind + 1), " ".repeat(ind))));
     } else if !loose.is_empty() {
-        // ponytail: reached only when what is left is a split row's tail, which is written as it was
         let reps: Vec<i64> = rows.iter().map(|r| count(src, r, ROWS) as i64).collect();
         let items = runs(&reps, at, n, Some(MAX_ROWS)).unwrap_or_default();
-        out.push((close, close, loose.iter().map(|p| format!(" {}\n{}", recount(src, &rows[items[*p].1], ROWS, items[*p].2), " ".repeat(ind))).collect()));
+        let emitted: String = loose
+            .iter()
+            .map(|&p| {
+                let (kind, k, rep) = items[p];
+                let row_xml = if kind == Kind::New {
+                    new(like(&items, p).map(|j| &rows[j]), rep, ind + 1)
+                } else {
+                    recount(src, &rows[k], ROWS, rep)
+                };
+                format!(" {row_xml}\n{}", " ".repeat(ind))
+            })
+            .collect();
+        out.push((close, close, emitted));
     }
     Ok(())
 }
@@ -369,7 +401,7 @@ fn shift_cols(src: &str, s: usize, at: i64, n: i64, out: &mut Vec<(usize, usize,
                     let left = i.checked_sub(1).map(|j| &cells[items[j].1]).filter(|l| l.name == "table:table-cell");
                     let style = left.and_then(|l| {
                         let t = tag(src, l);
-                        attrs(t).into_iter().find(|(a, _)| *a == "table:style-name").map(|(_, at)| format!(" table:style-name=\"{}\"", &t[at]))
+                        attr(&t[1..], "table:style-name").map(|s| format!(" table:style-name=\"{}\"", esc_attr(&s)))
                     });
                     text.push_str(&format!("<table:table-cell{}{}/>", style.unwrap_or_default(), if *rep > 1 { format!(" {COLS}=\"{rep}\"") } else { String::new() }));
                 }
@@ -421,9 +453,13 @@ pub fn shift(src: &str, s: usize, rows: bool, at: i64, n: i64) -> Result<String,
     let name = sheet::book(src)?.sheets[s].name.clone();
     let op = Op { sheet: &name, rows, at, n };
     let mut splices = Vec::new();
-    fix(src, &body(src)?, None, &op, &mut splices)?;
     if rows { shift_rows(src, s, at, n, &mut splices)? } else { shift_cols(src, s, at, n, &mut splices)? }
     let mut page = apply(src, splices);
+    let mut fix_splices = Vec::new();
+    fix(&page, &body(&page)?, None, &op, &mut fix_splices)?;
+    if !fix_splices.is_empty() {
+        page = apply(&page, fix_splices);
+    }
     // the formulas, where they now are
     let book = sheet::book(&page)?;
     for (si, sh) in book.sheets.iter().enumerate() {
@@ -452,4 +488,53 @@ pub fn shift(src: &str, s: usize, rows: bool, at: i64, n: i64) -> Result<String,
         }
     }
     Ok(page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recount_whitespace_draw_end_cell_address_max_rows_and_single_quoted_styles() {
+        let doc = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:o" xmlns:table="urn:t" xmlns:text="urn:x" xmlns:draw="urn:d">
+ <office:body><office:spreadsheet>
+  <table:table table:name="S1">
+   <table:table-row  table:number-rows-repeated = "2"  table:style-name='ro"1'>
+    <table:table-cell table:style-name='ce"1' office:value-type="string"><text:p>hi</text:p></table:table-cell>
+    <table:table-cell/>
+   </table:table-row>
+   <table:table-row>
+    <table:table-cell><draw:frame table:end-cell-address="S1.B4"><draw:text-box/></draw:frame></table:table-cell>
+   </table:table-row>
+  </table:table>
+ </office:spreadsheet></office:body>
+</office:document>"#;
+        // Deleting one row from the 2-row repeated run with whitespace around `=` drops the repeat cleanly.
+        let del = shift(doc, 0, true, 0, -1).unwrap();
+        assert!(crate::odf::elements(&del, 0, del.len()).is_ok(), "{del}");
+        assert!(!del.contains("table:number-rows-repeated"), "{del}");
+        // draw:frame table:end-cell-address inside a cell shifts with rows and columns.
+        assert!(del.contains("table:end-cell-address=\"S1.B3\""), "{del}");
+        let ins_col = shift(doc, 0, false, 1, 1).unwrap();
+        assert!(crate::odf::elements(&ins_col, 0, ins_col.len()).is_ok(), "{ins_col}");
+        assert!(ins_col.contains("table:end-cell-address=\"S1.C4\""), "{ins_col}");
+        // Single-quoted style names containing double quotes are escaped when emitted on new rows/cells.
+        let ins_row = shift(doc, 0, true, 1, 1).unwrap();
+        assert!(crate::odf::elements(&ins_row, 0, ins_row.len()).is_ok(), "{ins_row}");
+        assert!(ins_row.contains("table:style-name=\"ro&quot;1\""), "{ins_row}");
+        assert!(ins_col.contains("table:style-name=\"ce&quot;1\""), "{ins_col}");
+        // Inserting MAX_ROWS at row 0 pushes all original rows off the sheet and emits blank rows, not duplicates.
+        let one = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:o" xmlns:table="urn:t" xmlns:text="urn:x">
+ <office:body><office:spreadsheet>
+  <table:table table:name="S1">
+   <table:table-row><table:table-cell office:value-type="string"><text:p>secret</text:p></table:table-cell></table:table-row>
+  </table:table>
+ </office:spreadsheet></office:body>
+</office:document>"#;
+        let full = shift(one, 0, true, 0, MAX_ROWS).unwrap();
+        assert!(crate::odf::elements(&full, 0, full.len()).is_ok(), "{full}");
+        assert!(!full.contains("secret"), "truncated original row must not be duplicated across MAX_ROWS: {full}");
+    }
 }

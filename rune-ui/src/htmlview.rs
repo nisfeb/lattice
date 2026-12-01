@@ -69,6 +69,8 @@ enum Cmd {
     Find(String),
     /// Something the page asked for has come.
     Loaded,
+    /// Wake the loop to paint the next band for the current view without overwriting `seen`.
+    PaintNext,
     /// The window is done with the thread.
     Quit,
 }
@@ -380,7 +382,7 @@ fn nests_within(html: &str, limit: usize) -> bool {
             if let Some(at) = found {
                 open.truncate(at);
             }
-        } else if RAW.contains(&lower.as_str()) && !(selfclosed && in_foreign) {
+        } else if !in_foreign && RAW.contains(&lower.as_str()) {
             // its text is no markup: on to its end tag
             let mut k = i.min(html.len());
             i = loop {
@@ -424,6 +426,7 @@ fn content_width(doc: &BaseDocument) -> f32 {
     let root_w = root.final_layout().size.width.max(root.scroll_width());
     let (mut min_x, mut max_x, mut max_w) = (0.0f32, root_w, root_w);
     let mut stack: Vec<(blitz_dom::NodeId, f32, Option<(f32, f32)>)> = vec![(root.id, 0.0, None)];
+    let mut visible_ox = None;
     let mut seen = 0usize;
     while let Some((id, parent_x, clip)) = stack.pop() {
         seen += 1;
@@ -450,7 +453,22 @@ fn content_width(doc: &BaseDocument) -> f32 {
                 max_w = max_w.max(r - l);
             }
         }
-        let next_clip = if id != root.id && node.primary_styles().is_some_and(|s| s.get_box().overflow_x.is_scrollable()) {
+        let next_clip = if id != root.id
+            && node.primary_styles().is_some_and(|s| {
+                let ox = s.get_box().overflow_x;
+                if ox.is_scrollable() {
+                    return true;
+                }
+                if visible_ox.is_some_and(|v| v == ox) {
+                    return false;
+                }
+                let is_clip = doc.resolved_style_value(id, "overflow-x") == "clip";
+                if !is_clip {
+                    visible_ox = Some(ox);
+                }
+                is_clip
+            })
+        {
             let own = (x, x + w.max(0.0));
             Some(match clip {
                 Some((cl, cr)) => (own.0.max(cl), own.1.min(cr)),
@@ -480,7 +498,7 @@ fn lay(page: &mut Page) {
         page.doc.set_viewport(viewport_with(&page.ask, page.view, fit));
         page.doc.resolve(0.0);
     }
-    let root_h = page.doc.try_root_element().map_or(1.0, |r| r.final_layout().size.height).max(1.0);
+    let root_h = page.doc.try_root_element().map_or(1.0, |r| r.final_layout().size.height.max(r.scroll_height())).max(1.0);
     page.height = (root_h * page.fit).max(1.0);
     page.have.clear();
 }
@@ -622,8 +640,8 @@ fn link_at(doc: &BaseDocument, x: f32, y: f32) -> Option<String> {
 }
 
 /// Paints one band. The renderer's pixels have their colour multiplied by
-/// their cover, and a page with no ground of its own stands on white, as
-/// in a browser, so each is laid over white.
+/// their cover, and a page with no ground of its own stands on white in light
+/// mode or dark canvas in dark mode.
 fn paint(page: &mut Page, r: &mut Option<(u32, u32, VelloCpuImageRenderer)>, index: usize) -> (u32, u32, Vec<u8>) {
     let scale = page.ask.scale;
     let paint_scale = scale * page.fit;
@@ -641,12 +659,13 @@ fn paint(page: &mut Page, r: &mut Option<(u32, u32, VelloCpuImageRenderer)>, ind
     renderer.render(|scene| blitz_paint::paint_scene(scene, &mut page.doc, paint_scale as f64, w, full, 0, 0), &mut px);
     page.doc.set_viewport_scroll(blitz_dom::Point { x: 0.0, y: 0.0 });
     px.truncate((w * h * 4) as usize);
+    let bg: [u8; 3] = if page.ask.dark { [0x1a, 0x1a, 0x1a] } else { [255, 255, 255] };
     for p in px.chunks_exact_mut(4) {
-        let under = 255 - p[3];
+        let under = u16::from(255 - p[3]);
         if under != 0 {
-            p[0] = p[0].saturating_add(under);
-            p[1] = p[1].saturating_add(under);
-            p[2] = p[2].saturating_add(under);
+            p[0] = p[0].saturating_add(((u16::from(bg[0]) * under + 127) / 255) as u8);
+            p[1] = p[1].saturating_add(((u16::from(bg[1]) * under + 127) / 255) as u8);
+            p[2] = p[2].saturating_add(((u16::from(bg[2]) * under + 127) / 255) as u8);
             p[3] = 255;
         }
     }
@@ -691,6 +710,7 @@ fn serve(rx: &Receiver<Cmd>, own: &Sender<Cmd>, out: &Arc<Mutex<Vec<Out>>>, wake
                 }),
                 Cmd::See(top, view) => seen = (top, view),
                 Cmd::Loaded => loaded = true,
+                Cmd::PaintNext => {}
                 Cmd::Quit => return,
                 Cmd::Point(x, y, press) => point = Some(match point {
                     Some((_, _, true)) if !press => continue,
@@ -786,7 +806,7 @@ fn serve(rx: &Receiver<Cmd>, own: &Sender<Cmd>, out: &Arc<Mutex<Vec<Out>>>, wake
             let (w, h, px) = paint(p, &mut renderer, index);
             p.have.insert(index);
             tell(Out::Band { turn, index, w, h, px });
-            let _ = own.send(Cmd::See(seen.0, seen.1));
+            let _ = own.send(Cmd::PaintNext);
         }
     }
 }
@@ -1418,5 +1438,40 @@ html,body{margin:0;background:#080b25;}
         let ys = found_ys.unwrap();
         assert_eq!(ys.len(), 1, "expected 1 find hit for Slide two, got {ys:?}");
         assert!((ys[0] - 564.0).abs() < 8.0, "expected scaled find Y around 564, got {ys:?}");
+    }
+
+    #[test]
+    fn nests_within_rejects_svg_title_dos_bypass() {
+        let n = 2 * DEEPEST;
+        // Inside `<svg>`, `<title>` is an HTML integration point, not HTML raw text.
+        assert!(!nests_within(&format!("<svg><title>{}</title></svg>", "<div>".repeat(5000)), n));
+        assert!(!nests_within(&format!("<svg><title>{}</title></svg>", "<div/>".repeat(5000)), n));
+        // Outside foreign content, HTML `<title>` stays raw text.
+        assert!(nests_within(&format!("<head><title>{}</title></head>", "<div>".repeat(5000)), n));
+        // Self-closing `<title/>` inside `<svg>` does not leak onto the open stack.
+        assert!(nests_within(&format!("<svg>{}</svg>", "<title/>".repeat(5000)), n));
+    }
+
+    #[test]
+    fn height_100vh_scroll_height_overflow_clip_and_dark_canvas() {
+        let make_page = |html: &str, dark: bool| {
+            let (tx, _rx) = channel();
+            let net = Arc::new(Net { tx: Mutex::new(tx), outside: false, ship: None, left: FETCHES.into(), held: 0.into() });
+            let ask = Ask { key: Key { name: "h".into(), rev: 1, text: 0 }, width: 400.0, scale: 1.0, dark, outside: false, ship: None };
+            let doc = document(html, || DocumentConfig { viewport: Some(viewport(&ask, 600.0)), net_provider: Some(net.clone()), ..Default::default() });
+            let mut p = Page { ask, doc, net, height: 1.0, fit: 1.0, have: BTreeSet::new(), view: 600.0 };
+            lay(&mut p);
+            p
+        };
+        // A `height: 100vh` root with overflowing content must not clip `page.height` to the viewport.
+        let p = make_page("<html style='height:100vh'><body style='margin:0;height:100%'><div style='height:2000px'></div></body></html>", false);
+        assert!(p.height >= 1990.0, "expected scroll height >= 2000, got {}", p.height);
+        // `overflow-x: clip` clips wide descendants so content_width does not trigger unnecessary zoom.
+        let clipped = make_page("<body style='margin:0'><div style='width:400px;overflow-x:clip'><div style='width:2000px;height:100px'></div></div></body>", false);
+        assert!((clipped.fit - 1.0).abs() < 1e-3, "overflow-x: clip should not zoom out: fit={}", clipped.fit);
+        // Transparent canvas in dark mode composites over dark ground, not white.
+        let mut dark_page = make_page("<p>hello</p>", true);
+        let (_, _, px) = paint(&mut dark_page, &mut None, 0);
+        assert_eq!(&px[..4], [0x1a, 0x1a, 0x1a, 255]);
     }
 }

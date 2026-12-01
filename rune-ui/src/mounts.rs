@@ -144,6 +144,9 @@ pub fn cookie_file_name(url: &str) -> Result<String, String> {
         _ => return Err(format!("{url}: the scheme must be http or https")),
     };
     let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err(format!("{url} is not a ship's address"));
+    }
     let (host, port) = match authority.strip_prefix('[').and_then(|v6| v6.split_once(']')) {
         Some((h, after)) => (h, after.strip_prefix(':')),
         None => match authority.rsplit_once(':') {
@@ -170,23 +173,20 @@ pub(crate) fn hand_session(url: &str, cookie: &str) -> Result<PathBuf, String> {
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
-        use std::io::Write;
         #[cfg(unix)]
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let home = list_path().ok_or("no home directory")?.with_file_name("fs-home");
         let dir = home.join(".config").join("lattice-fs");
         // the folder and the file are their owner's alone, where the system has such a thing to say
-        let (mut mk, mut open) = (std::fs::DirBuilder::new(), std::fs::OpenOptions::new());
+        let mut mk = std::fs::DirBuilder::new();
         mk.recursive(true);
-        open.write(true).create(true).truncate(true);
         #[cfg(unix)]
-        {
-            mk.mode(0o700);
-            open.mode(0o600);
-        }
+        mk.mode(0o700);
         mk.create(&dir).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         let file = dir.join(cookie_file_name(url)?);
-        open.open(&file).and_then(|mut f| f.write_all(cookie.as_bytes())).map_err(|e| e.to_string())?;
+        crate::api::write_private(&file, cookie.as_bytes())?;
         Ok(home)
     }
 }
@@ -196,6 +196,13 @@ pub fn forget_session(url: &str) {
     if let (Some(home), Ok(name)) = (list_path().map(|p| p.with_file_name("fs-home")), cookie_file_name(url)) {
         let _ = std::fs::remove_file(home.join(".config").join("lattice-fs").join(name));
     }
+}
+
+/// Reaps a background mounter child once it exits so unmounts never leave zombie processes.
+fn reap_child(mut child: std::process::Child) {
+    let _ = std::thread::Builder::new().name("mounter-reap".into()).spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 /// Mounts a ship at a folder and answers the mounter's process, once the folder is a mount. A ship reached over HTTP is mounted with the session given.
@@ -232,9 +239,12 @@ pub fn start(spec: &MountSpec, session: Option<&str>) -> Result<u32, String> {
                 while mounted(&spec.mountpoint) && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(100));
                 }
+                reap_child(child);
                 return Err(format!("the ship did not let the folder be read ({e}): sign in again"));
             }
-            return Ok(child.id());
+            let pid = child.id();
+            reap_child(child);
+            return Ok(pid);
         }
         if let Ok(Some(_)) = child.try_wait() {
             let said = log.as_deref().map(|l| said_since(l, from)).unwrap_or_default();
@@ -243,6 +253,7 @@ pub fn start(spec: &MountSpec, session: Option<&str>) -> Result<u32, String> {
         if Instant::now() > until {
             // asked to stop the way it stops cleanly, never killed
             term(child.id());
+            reap_child(child);
             return Err("the folder did not become a mount in twenty seconds".into());
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -335,8 +346,8 @@ pub fn load() -> Vec<MountSpec> {
 
 pub fn save(list: &[MountSpec]) -> Result<(), String> {
     let p = list_path().ok_or("no home directory")?;
-    std::fs::create_dir_all(p.parent().ok_or("no parent")?).map_err(|e| e.to_string())?;
-    std::fs::write(&p, serde_json::to_vec(list).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    let bytes = serde_json::to_vec(list).map_err(|e| e.to_string())?;
+    crate::api::write_private(&p, &bytes)
 }
 
 /// Each kept mount as it stands at launch: still mounted, mounted again now, or why not. `session` gives the session for a ship's address, when this window is signed in to it.
@@ -488,6 +499,8 @@ mod tests {
         assert_eq!(cookie_file_name("https://Ship.Example.com./apps").unwrap(), "cookie-https-ship.example.com-443");
         assert_eq!(cookie_file_name("http://[::1]:8080").unwrap(), "cookie-http-__1-8080");
         assert!(cookie_file_name("ftp://x").is_err() && cookie_file_name("localhost:80").is_err() && cookie_file_name("http://").is_err());
+        assert!(cookie_file_name("https://user@ship.example.com").is_err());
+        assert!(cookie_file_name("https://evil.com@ship.example.com:8443/x").is_err());
         std::fs::write(&file, serde_json::to_vec(&[spec.clone()]).unwrap()).unwrap();
         assert_eq!(load_at(&file), [spec.clone()]);
         std::fs::write(&file, b"nonsense").unwrap();

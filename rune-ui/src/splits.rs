@@ -92,7 +92,7 @@ pub fn dragged(shares: &[f32], i: usize, by: f32, least: f32) -> Vec<f32> {
         return out;
     }
     let both = out[i] + out[i + 1];
-    if both < 2.0 * least {
+    if !by.is_finite() || !least.is_finite() || !both.is_finite() || both < 2.0 * least {
         return out;
     }
     let first = (out[i] + by).clamp(least, both - least);
@@ -196,6 +196,9 @@ mod tests {
         assert!(near(&dragged(&[0.2, 0.2, 0.6], 0, 0.1, 0.2), &[0.2, 0.2, 0.6]));
         // a line that is not there moves nothing
         assert!(near(&dragged(&[0.5, 0.5], 1, 0.1, 0.2), &[0.5, 0.5]));
+        // NaN inputs never panic or poison shares
+        assert!(near(&dragged(&[0.5, 0.5], 0, f32::NAN, 0.2), &[0.5, 0.5]));
+        assert!(near(&dragged(&[0.5, 0.5], 0, 0.1, f32::NAN), &[0.5, 0.5]));
     }
 
     #[test]

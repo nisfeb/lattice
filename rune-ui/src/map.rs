@@ -38,6 +38,8 @@ pub struct Feature {
     pub icon: &'static str,
     /// Parsed Unix timestamp (seconds) from `properties.time`, when valid.
     pub time_epoch: Option<i64>,
+    /// Inner rings (holes) for each entry in `geoms` (non-empty only for `Geom::Area` polygons with holes).
+    area_holes: Vec<Vec<Vec<P>>>,
 }
 
 /// The icons a feature may name, each with its glyph, as on the web.
@@ -182,25 +184,65 @@ fn corners(g: &Value) -> Vec<(Vec<usize>, P)> {
     if out.len() > 1000 { Vec::new() } else { out }
 }
 
-fn geoms(g: &Value, out: &mut Vec<Geom>) {
+fn geoms(g: &Value, out: &mut Vec<Geom>, holes: &mut Vec<Vec<Vec<P>>>) {
     let c = &g["coordinates"];
     let each = |f: &mut dyn FnMut(&Value)| c.as_array().into_iter().flatten().for_each(f);
+    let inner_rings = |poly: &Value| -> Vec<Vec<P>> {
+        poly.as_array()
+            .into_iter()
+            .flatten()
+            .skip(1)
+            .map(ring)
+            .filter(|r| r.len() >= 3)
+            .collect()
+    };
     match g["type"].as_str() {
-        Some("Point") => out.extend(pos(c).map(Geom::Point)),
-        Some("MultiPoint") => each(&mut |p| out.extend(pos(p).map(Geom::Point))),
-        Some("LineString") => out.push(Geom::Line(ring(c))),
-        Some("MultiLineString") => each(&mut |l| out.push(Geom::Line(ring(l)))),
-        Some("Polygon") => out.push(Geom::Area(ring(&c[0]))),
-        Some("MultiPolygon") => each(&mut |p| out.push(Geom::Area(ring(&p[0])))),
-        Some("GeometryCollection") => g["geometries"].as_array().into_iter().flatten().for_each(|x| geoms(x, out)),
+        Some("Point") => {
+            if let Some(p) = pos(c) {
+                out.push(Geom::Point(p));
+                holes.push(Vec::new());
+            }
+        }
+        Some("MultiPoint") => each(&mut |p| {
+            if let Some(p) = pos(p) {
+                out.push(Geom::Point(p));
+                holes.push(Vec::new());
+            }
+        }),
+        Some("LineString") => {
+            out.push(Geom::Line(ring(c)));
+            holes.push(Vec::new());
+        }
+        Some("MultiLineString") => each(&mut |l| {
+            out.push(Geom::Line(ring(l)));
+            holes.push(Vec::new());
+        }),
+        Some("Polygon") => {
+            out.push(Geom::Area(ring(&c[0])));
+            holes.push(inner_rings(c));
+        }
+        Some("MultiPolygon") => each(&mut |p| {
+            out.push(Geom::Area(ring(&p[0])));
+            holes.push(inner_rings(p));
+        }),
+        Some("GeometryCollection") => g["geometries"].as_array().into_iter().flatten().for_each(|x| geoms(x, out, holes)),
         _ => {}
     }
     // a shape with too few positions to draw is no shape
-    out.retain(|g| match g {
-        Geom::Point(_) => true,
-        Geom::Line(l) => l.len() >= 2,
-        Geom::Area(a) => a.len() >= 3,
-    });
+    let mut i = 0;
+    while i < out.len() {
+        let keep = match &out[i] {
+            Geom::Point(_) => true,
+            Geom::Line(l) => l.len() >= 2,
+            Geom::Area(a) => a.len() >= 3,
+        };
+        if keep {
+            i += 1;
+        } else {
+            out.remove(i);
+            holes.remove(i);
+        }
+    }
 }
 
 /// The most features of a page that are drawn, and the most positions
@@ -222,8 +264,6 @@ pub struct Cut {
 
 impl Cut {
     /// A line to tell the reader, or nothing when the whole map is drawn.
-    // for the map's view to show: until it does, only the tests ask
-    #[allow(dead_code)]
     pub fn notice(&self) -> Option<String> {
         match (self.features, self.thinned) {
             (0, false) => None,
@@ -264,7 +304,8 @@ pub fn parse_cut(body: &str) -> Option<(Vec<Feature>, Cut)> {
     let mut out: Vec<Feature> = Vec::new();
     for (at, f) in feats.iter().enumerate() {
         let mut g = Vec::new();
-        geoms(&f["geometry"], &mut g);
+        let mut h = Vec::new();
+        geoms(&f["geometry"], &mut g, &mut h);
         if g.is_empty() {
             continue;
         }
@@ -276,7 +317,7 @@ pub fn parse_cut(body: &str) -> Option<(Vec<Feature>, Cut)> {
         let props = p.as_object().map_or(Vec::new(), |o| o.iter().map(|(k, v)| (k.clone(), text(v))).filter(|(_, v)| !v.is_empty()).collect());
         let (kind, color, icon) = look(p);
         let time_epoch = p.get("time").and_then(Value::as_str).and_then(parse_time_epoch);
-        out.push(Feature { name: text(&p["name"]), note: text(&p["note"]), props, geoms: g, at, corners: corners(&f["geometry"]), radius: p["radius"].as_f64().filter(|r| r.is_finite() && *r > 0.0 && *r <= 2e7).unwrap_or(0.0), kind, color, icon, time_epoch });
+        out.push(Feature { name: text(&p["name"]), note: text(&p["note"]), props, geoms: g, at, corners: corners(&f["geometry"]), radius: p["radius"].as_f64().filter(|r| r.is_finite() && *r > 0.0 && *r <= 2e7).unwrap_or(0.0), kind, color, icon, time_epoch, area_holes: h });
     }
     let count = |g: &Geom| match g {
         Geom::Point(_) => 1,
@@ -289,22 +330,34 @@ pub fn parse_cut(body: &str) -> Option<(Vec<Feature>, Cut)> {
         let share = SHOWN_POINTS.saturating_sub(points) as f64 / (all - points).max(1) as f64;
         let mut left = SHOWN_POINTS;
         for f in &mut out {
-            for g in &mut f.geoms {
+            for (g, hs) in f.geoms.iter_mut().zip(f.area_holes.iter_mut()) {
                 if let Geom::Line(l) | Geom::Area(l) = g {
                     let most = ((l.len() as f64 * share) as usize).max(4);
                     if l.len() > most {
                         *l = thin(l, most);
                         cut.thinned = true;
                     }
+                    for hr in hs.iter_mut() {
+                        let h_most = ((hr.len() as f64 * share) as usize).max(4);
+                        if hr.len() > h_most {
+                            *hr = thin(hr, h_most);
+                        }
+                    }
                 }
             }
             // and what is still past the limit is left out
-            f.geoms.retain(|g| {
-                let n = count(g);
-                let fits = n <= left;
-                left -= if fits { n } else { 0 };
-                fits
-            });
+            let mut next_g = Vec::with_capacity(f.geoms.len());
+            let mut next_h = Vec::with_capacity(f.area_holes.len());
+            for (g, h) in f.geoms.drain(..).zip(f.area_holes.drain(..)) {
+                let n = count(&g);
+                if n <= left {
+                    left -= n;
+                    next_g.push(g);
+                    next_h.push(h);
+                }
+            }
+            f.geoms = next_g;
+            f.area_holes = next_h;
         }
         cut.features += out.iter().filter(|f| f.geoms.is_empty()).count();
         out.retain(|f| !f.geoms.is_empty());
@@ -370,7 +423,7 @@ impl Camera {
         let at = [under[0] - (x - w / 2.0) as f64 / scale, under[1] - (y - h / 2.0) as f64 / scale];
         // a step that is not a number moves nothing
         if scale.is_finite() && at[0].is_finite() && at[1].is_finite() {
-            (self.scale, self.at) = (scale, [at[0].clamp(AT.0, AT.1), at[1]]);
+            (self.scale, self.at) = (scale, [at[0].clamp(AT.0, AT.1), at[1].clamp(0.0, 1.0)]);
         }
     }
 
@@ -629,6 +682,13 @@ pub fn circle(centre: [f64; 2], radius: f64) -> Vec<P> {
         .collect()
 }
 
+fn valid_ymd(y: i64, m: i64, d: i64) -> bool {
+    (0..=9999).contains(&y)
+        && (1..=12).contains(&m)
+        && (1..=31).contains(&d)
+        && crate::sheet::civil_from_days(crate::sheet::days_from_civil(y, m, d)) == (y, m, d)
+}
+
 /// Whether a feature's time is a strict ISO-8601 date/time (`2026-11-17T09:30:00Z`).
 pub fn time_ok(t: &str) -> bool {
     let num = |s: &str, n: usize, lo: u32, hi: u32| s.len() == n && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u32>().is_ok_and(|v| (lo..=hi).contains(&v));
@@ -637,12 +697,20 @@ pub fn time_ok(t: &str) -> bool {
     if d.len() != 3 || !num(d[0], 4, 0, 9999) || !num(d[1], 2, 1, 12) || !num(d[2], 2, 1, 31) {
         return false;
     }
+    let (Ok(y), Ok(mo), Ok(dd)) = (d[0].parse::<i64>(), d[1].parse::<i64>(), d[2].parse::<i64>()) else {
+        return false;
+    };
+    if !valid_ymd(y, mo, dd) {
+        return false;
+    }
     let Some(clock) = rest.strip_prefix('T') else { return rest.is_empty() };
     let (clock, zone) = match clock.find(['Z', '+', '-']) {
         Some(i) => clock.split_at(i),
         None => (clock, ""),
     };
-    let zone_ok = zone.is_empty() || zone == "Z" || zone[1..].split_once(':').is_some_and(|(h, m)| num(h, 2, 0, 23) && num(m, 2, 0, 59));
+    let zone_ok = zone.is_empty()
+        || zone == "Z"
+        || (zone.starts_with(['+', '-']) && zone[1..].split_once(':').is_some_and(|(h, m)| num(h, 2, 0, 23) && num(m, 2, 0, 59)));
     let c: Vec<&str> = clock.split(':').collect();
     let secs = |s: &str| s.split_once('.').map_or(num(s, 2, 0, 59), |(a, f)| num(a, 2, 0, 59) && !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()));
     zone_ok && matches!(c.len(), 2 | 3) && num(c[0], 2, 0, 23) && num(c[1], 2, 0, 59) && c.get(2).is_none_or(|s| secs(s))
@@ -664,7 +732,7 @@ pub fn now_iso() -> String {
 
 /// Flexible date/time parser normalizing ISO, space-separated (`2026-11-17 09:30`),
 /// slash-separated (`2026/11/17`), and English month forms (`Nov 17, 2026`, `17 Nov 2026`)
-/// into canonical ISO-8601 (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ`).
+/// into canonical ISO-8601 (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS[Z|+-HH:MM]`).
 pub fn parse_time(raw: &str) -> Option<String> {
     let t = raw.trim();
     if t.is_empty() {
@@ -681,39 +749,60 @@ pub fn parse_time(raw: &str) -> Option<String> {
         Some((d, rest)) if !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'/') => (d, Some(rest.trim())),
         _ => (t, None),
     };
-    let valid_ymd = |y: i64, m: i64, d: i64| -> bool {
-        (0..=9999).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) && crate::sheet::civil_from_days(crate::sheet::days_from_civil(y, m, d)) == (y, m, d)
-    };
     let norm_clock = |clock_raw: &str| -> Option<String> {
         let c = clock_raw.trim();
         let (hm, zone) = match c.find(['Z', 'z', '+', '-']) {
             Some(i) => (&c[..i], &c[i..]),
             None => (c, ""),
         };
-        let zone = if zone.eq_ignore_ascii_case("z") {
+        let zone = if zone.is_empty() {
+            String::new()
+        } else if zone.eq_ignore_ascii_case("z") {
             "Z".to_owned()
-        } else if zone.is_empty() {
-            "Z".to_owned()
-        } else {
+        } else if zone.starts_with(['+', '-']) {
             let (sign, rest) = zone.split_at(1);
             let (zh, zm) = rest.split_once(':')?;
+            if zh.len() != 2 || zm.len() != 2 || !zh.bytes().all(|b| b.is_ascii_digit()) || !zm.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
             let (h, m): (u32, u32) = (zh.parse().ok()?, zm.parse().ok()?);
             if h > 23 || m > 59 {
                 return None;
             }
             format!("{sign}{h:02}:{m:02}")
+        } else {
+            return None;
         };
         let parts: Vec<&str> = hm.trim().split(':').collect();
         if !(2..=3).contains(&parts.len()) {
             return None;
         }
+        if parts[0].is_empty() || parts[1].is_empty() || !parts[0].bytes().all(|b| b.is_ascii_digit()) || !parts[1].bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let h: u32 = parts[0].parse().ok()?;
         let m: u32 = parts[1].parse().ok()?;
-        let s: u32 = parts.get(2).map_or(Some(0), |s| s.split('.').next()?.parse().ok())?;
+        let (s, frac): (u32, String) = match parts.get(2) {
+            None => (0, String::new()),
+            Some(sec_part) => match sec_part.split_once('.') {
+                None => {
+                    if sec_part.is_empty() || !sec_part.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    (sec_part.parse().ok()?, String::new())
+                }
+                Some((whole, f)) => {
+                    if whole.is_empty() || f.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) || !f.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    (whole.parse().ok()?, format!(".{f}"))
+                }
+            },
+        };
         if h > 23 || m > 59 || s > 59 {
             return None;
         }
-        Some(format!("T{h:02}:{m:02}:{s:02}{zone}"))
+        Some(format!("T{h:02}:{m:02}:{s:02}{frac}{zone}"))
     };
     let sep = if date_part.contains('-') { '-' } else if date_part.contains('/') { '/' } else { '\0' };
     if sep != '\0' {
@@ -993,10 +1082,21 @@ pub fn set_corner(body: &str, at: usize, path: &[usize], lon: f64, lat: f64) -> 
             ring = ring.get_mut(*i)?;
         }
         let ring = ring.as_array_mut()?;
-        let to = serde_json::json!([lon, lat.clamp(-89.999_999_9, 89.999_999_9)]);
-        *ring.get_mut(*last)? = to.clone();
+        let clamped_lat = lat.clamp(-89.999_999_9, 89.999_999_9);
+        let update = |slot: &mut Value| -> Option<()> {
+            let a = slot.as_array_mut()?;
+            if a.len() < 2 {
+                return None;
+            }
+            a[0] = lon.into();
+            a[1] = clamped_lat.into();
+            Some(())
+        };
+        update(ring.get_mut(*last)?)?;
         if closed && *last == 0 {
-            *ring.last_mut()? = to;
+            if let Some(closing) = ring.last_mut() {
+                update(closing)?;
+            }
         }
         Some(())
     })
@@ -1019,9 +1119,18 @@ pub fn hit<'a>(feats: impl IntoIterator<Item = (usize, &'a Feature)>, cam: &Came
         let near = pts.windows(2).map(|s| seg(s[0], s[1])).fold(f32::MAX, f32::min);
         (pts, near)
     };
+    let in_ring = |r: &[[f32; 2]]| {
+        let mut inside = false;
+        for (a, b) in r.iter().zip(r.iter().cycle().skip(r.len().saturating_sub(1))) {
+            if (a[1] > y) != (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0] {
+                inside = !inside;
+            }
+        }
+        inside
+    };
     let mut best = None;
     for (i, f) in feats {
-        for g in &f.geoms {
+        for (gi, g) in f.geoms.iter().enumerate() {
             let d = match g {
                 Geom::Point(p) => {
                     let pt_d = seg(cam.project(*p, w, h), cam.project(*p, w, h));
@@ -1034,11 +1143,15 @@ pub fn hit<'a>(feats: impl IntoIterator<Item = (usize, &'a Feature)>, cam: &Came
                 }
                 Geom::Line(l) => path(l).1,
                 Geom::Area(l) => {
-                    let (r, near) = path(l);
-                    let mut inside = false;
-                    for (a, b) in r.iter().zip(r.iter().cycle().skip(r.len().saturating_sub(1))) {
-                        if (a[1] > y) != (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0] {
-                            inside = !inside;
+                    let (r, mut near) = path(l);
+                    let mut inside = in_ring(&r);
+                    if let Some(holes) = f.area_holes.get(gi) {
+                        for h_ring in holes {
+                            let (hr, h_near) = path(h_ring);
+                            near = near.min(h_near);
+                            if inside && in_ring(&hr) {
+                                inside = false;
+                            }
                         }
                     }
                     if inside { 0.0 } else { near }
@@ -1189,6 +1302,12 @@ pub fn render_html(body: &str, title: &str) -> Result<String, String> {
             ));
         }
         out.push_str("</tbody></table>\n");
+        if feats.len() > 250 {
+            out.push_str(&format!(
+                "<p style=\"font-size:8.5pt;color:#666;margin-top:4pt\">Showing 250 of {} features.</p>\n",
+                feats.len()
+            ));
+        }
     }
     Ok(out)
 }
@@ -1650,10 +1769,10 @@ mod tests {
 
     #[test]
     fn flexible_times_age_filter_ring_edge_hit_and_svg_pdf_work() {
-        assert_eq!(parse_time("2026-11-17 09:30").as_deref(), Some("2026-11-17T09:30:00Z"));
+        assert_eq!(parse_time("2026-11-17 09:30").as_deref(), Some("2026-11-17T09:30:00"));
         assert_eq!(parse_time("2026/11/17").as_deref(), Some("2026-11-17"));
         assert_eq!(parse_time("Nov 17, 2026").as_deref(), Some("2026-11-17"));
-        assert_eq!(parse_time("17 Nov 2026 14:15").as_deref(), Some("2026-11-17T14:15:00Z"));
+        assert_eq!(parse_time("17 Nov 2026 14:15").as_deref(), Some("2026-11-17T14:15:00"));
         assert!(parse_time("now").is_some_and(|s| time_ok(&s)));
         assert_eq!(parse_time("not a date"), None);
         let ep = parse_time_epoch("2026-11-17T12:00:00Z").unwrap();
@@ -1664,6 +1783,7 @@ mod tests {
         let local_ep = parse_time_epoch("2026-11-17T12:00").unwrap();
         assert_eq!(ep - local_ep, crate::funcs::zone_secs() as i64, "zoneless timestamp uses local offset");
         assert_eq!(parse_time_epoch_with_zone("2026-11-17T12:00", 3600).unwrap(), ep - 3600, "UTC+1 local time is 1h earlier in UTC");
+        assert_eq!(parse_time_epoch_with_zone("2026-11-17 12:00", 3600).unwrap(), ep - 3600, "space-separated zoneless matches T-separated");
         assert_eq!(parse_time_epoch_with_zone("2026-11-17T12:00", -18000).unwrap(), ep + 18000, "UTC-5 local time is 5h later in UTC");
         // Ring edge hit selects the point whose ring passes under the click.
         let ring_doc = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{"name":"Beacon","radius":50000,"time":"2026-11-17T12:00:00Z"}}]}"#;
@@ -1678,5 +1798,45 @@ mod tests {
         // SVG HTML rendering for PDF export.
         let html = render_html(ring_doc, "My Map").unwrap();
         assert!(html.contains("<svg ") && html.contains("Beacon") && html.contains("<h1>My Map</h1>"));
+    }
+
+    #[test]
+    fn map_bugfixes_elevation_calendar_dates_zoom_clamp_holes_and_html_truncation() {
+        // 1. set_corner preserves elevation (z) and extra coordinates.
+        let zdoc = r#"{"type":"FeatureCollection","lattice":{},"features":[{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[0,0,10],[0,1,20],[1,1,30],[0,0,10]]]},"properties":{}}]}"#;
+        let moved = set_corner(zdoc, 0, &[0, 0], 0.25, 0.25).unwrap();
+        assert!(moved.contains("[[[0.25,0.25,10],[0,1,20],[1,1,30],[0.25,0.25,10]]]"), "{moved}");
+
+        // 2. Real calendar date validation, zone prefix check, and fractional seconds validation.
+        for bad in ["2026-02-30", "2026-04-31", "2026-02-29", "2026-11-17T09:30:00Z02:00"] {
+            assert!(!time_ok(bad), "{bad}");
+            assert_eq!(parse_time(bad), None, "{bad}");
+        }
+        assert!(time_ok("2024-02-29"));
+        assert_eq!(parse_time("2026-11-17 09:30:00.abc"), None);
+        assert_eq!(parse_time("2026-11-17 09:30:00."), None);
+        assert_eq!(parse_time("2026-11-17 09:30:00Z02:00"), None);
+        assert_eq!(parse_time("2026-11-17 09:30:00.250Z").as_deref(), Some("2026-11-17T09:30:00.250Z"));
+
+        // 3. Camera::zoom_at clamps at[1] to 0.0..=1.0.
+        let mut cam = Camera { at: [0.5, 0.02], scale: 800.0 };
+        cam.zoom_at(4.0, 400.0, -5000.0, 800.0, 600.0);
+        assert!((0.0..=1.0).contains(&cam.at[1]), "at[1] must stay clamped: {:?}", cam.at);
+
+        // 4. hit() respects polygon holes (clicking deep inside a hole does not hit).
+        let donut = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[0,0],[10,0],[10,10],[0,10],[0,0]],[[2,2],[8,2],[8,8],[2,8],[2,2]]]},"properties":{}}]}"#;
+        let feats = parse(donut).unwrap();
+        let (w, h) = (800.0, 600.0);
+        let cam = Camera::fit(&feats, w, h);
+        let [rx, ry] = cam.project(mercator(1.0, 1.0), w, h);
+        let [hx, hy] = cam.project(mercator(5.0, 5.0), w, h);
+        assert_eq!(hit(feats.iter().enumerate(), &cam, w, h, rx, ry), Some(0));
+        assert_eq!(hit(feats.iter().enumerate(), &cam, w, h, hx, hy), None);
+
+        // 5. render_html notes truncation when features exceed 250.
+        let many: Vec<String> = (0..260).map(|i| format!(r#"{{"type":"Feature","geometry":{{"type":"Point","coordinates":[{},1]}},"properties":{{"name":"P{i}"}}}}"#, i as f64 * 0.01)).collect();
+        let big = format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, many.join(","));
+        let html = render_html(&big, "Many").unwrap();
+        assert!(html.contains("Showing 250 of 260 features"), "{html}");
     }
 }

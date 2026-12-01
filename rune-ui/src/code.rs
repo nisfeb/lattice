@@ -69,6 +69,9 @@ struct Memo {
     bracket: Next,
     /// The end of each environment that was looked for, by its name.
     ends: Vec<(String, Next)>,
+    /// Cached brace pairs for a long scan in `argument()`, so repeated unclosed `{` stay linear.
+    brace_map: std::collections::HashMap<usize, usize>,
+    brace_mapped: Option<(usize, usize)>,
     /// A quote left open, for each of the two quotes, and a dollar sign left open.
     quotes: [Dead; 2],
     dollar: Dead,
@@ -345,6 +348,65 @@ fn command(b: &[u8], i: usize, hi: usize, names: &[&str]) -> Option<usize> {
     names.contains(&std::str::from_utf8(&b[i + 1..end]).ok()?).then_some(end)
 }
 
+/// Whether `b[i]` is escaped by an odd number of immediately preceding backslashes.
+fn escaped(b: &[u8], i: usize) -> bool {
+    let mut k = i;
+    while k > 0 && b[k - 1] == b'\\' {
+        k -= 1;
+    }
+    (i - k) % 2 == 1
+}
+
+/// Finds the `}` matching `{` at `open` within `b[..hi]`, tracking nested braces and skipping escaped braces.
+fn matching_brace(b: &[u8], open: usize, hi: usize, m: &mut Memo) -> Option<usize> {
+    if let Some((lo, end)) = m.brace_mapped
+        && open >= lo
+        && hi <= end
+    {
+        return m.brace_map.get(&open).copied().filter(|&c| c < hi);
+    }
+    m.brace.find(open + 1, hi, 1, || seek(b, open + 1, hi, b"}"))?;
+    let mut depth = 1usize;
+    let mut k = open + 1;
+    while k < hi {
+        if b[k] == b'\\' {
+            k += 2;
+            continue;
+        }
+        if b[k] == b'{' {
+            depth += 1;
+        } else if b[k] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(k);
+            }
+        }
+        if k - open > 512 {
+            let mut stack = Vec::new();
+            m.brace_map.clear();
+            let mut p = open;
+            while p < hi {
+                if b[p] == b'\\' {
+                    p += 2;
+                    continue;
+                }
+                if b[p] == b'{' {
+                    stack.push(p);
+                } else if b[p] == b'}'
+                    && let Some(o) = stack.pop()
+                {
+                    m.brace_map.insert(o, p);
+                }
+                p += 1;
+            }
+            m.brace_mapped = Some((open, hi));
+            return m.brace_map.get(&open).copied();
+        }
+        k += 1;
+    }
+    None
+}
+
 /// What stands in the braces after a command at `i`: the command and its optional argument are left for later rules.
 fn argument(b: &[u8], i: usize, hi: usize, names: &[&str], star: bool, kind: Syntax, m: &mut Memo) -> Option<Vec<Hit>> {
     let mut j = command(b, i, hi, names)?;
@@ -357,7 +419,7 @@ fn argument(b: &[u8], i: usize, hi: usize, names: &[&str], star: bool, kind: Syn
     if j >= hi || b[j] != b'{' {
         return None;
     }
-    let close = m.brace.find(j + 1, hi, 1, || seek(b, j + 1, hi, b"}"))?;
+    let close = matching_brace(b, j, hi, m)?;
     (close > j + 1).then(|| vec![(j + 1, close, Some(kind))])
 }
 
@@ -371,11 +433,11 @@ fn environment(b: &[u8], i: usize, hi: usize, names: &[&str], kind: Option<Synta
         return None;
     }
     let from = i + 7 + len + 1;
-    let end = format!("\\end{{{bare}");
-    let slot = match m.ends.iter().position(|(n, _)| n == bare) {
+    let end = format!("\\end{{{name}}}");
+    let slot = match m.ends.iter().position(|(n, _)| n == name) {
         Some(slot) => slot,
         None => {
-            m.ends.push((bare.to_owned(), Next::default()));
+            m.ends.push((name.to_owned(), Next::default()));
             m.ends.len() - 1
         }
     };
@@ -384,14 +446,21 @@ fn environment(b: &[u8], i: usize, hi: usize, names: &[&str], kind: Option<Synta
 }
 
 const TEX: &[Rule] = &[
-    // what verbatim holds is not LaTeX and is not coloured as any, and a comment runs to the end of
-    // its line, but \% is a percent sign. One rule, so a percent sign inside verbatim is not a comment
+    // Verbatim, math environments, and comments share the first left-to-right pass so `%` inside
+    // verbatim or a math environment does not split it, while `% \begin{...}` remains a comment.
+    // Even consecutive backslashes before `%` (`\\%`) are a line break followed by a comment; odd
+    // backslashes (`\%`) escape the percent sign.
     |b, i, hi, m| {
-        if b[i] == b'%' && (i == 0 || b[i - 1] != b'\\') {
+        if b[i] == b'%' && !escaped(b, i) {
             return one(i, line_end(b, i, hi), Syntax::Comment);
         }
-        // the opening is left for the rules after: only what it holds is taken
-        environment(b, i, hi, &["verbatim", "lstlisting"], None, m)
+        if b[i..hi].starts_with(b"\\begin{") {
+            if let Some(h) = environment(b, i, hi, &["verbatim", "lstlisting"], None, m) {
+                return Some(h);
+            }
+            return environment(b, i, hi, &["align", "alignat", "eqnarray", "equation", "gather", "math", "multline"], Some(Syntax::String), m);
+        }
+        None
     },
     // mathematics, in its four spellings
     |b, i, hi, m| {
@@ -429,7 +498,6 @@ const TEX: &[Rule] = &[
         };
         one(i, end?, Syntax::String)
     },
-    |b, i, hi, m| environment(b, i, hi, &["align", "alignat", "eqnarray", "equation", "gather", "math", "multline"], Some(Syntax::String), m),
     // the argument of a structural command: the package, the label, the environment opened
     |b, i, hi, m| argument(b, i, hi, &["begin", "end", "cite", "documentclass", "label", "ref", "eqref", "usepackage", "input", "include", "bibliography"], false, Syntax::Keyword, m),
     |b, i, hi, m| argument(b, i, hi, &["url", "href"], false, Syntax::Link, m),
@@ -510,8 +578,12 @@ pub fn highlight(kind: &str, text: &str) -> Vec<(Range<usize>, Syntax)> {
         for (lo, hi) in free {
             let (mut i, mut from) = (lo, lo);
             while i < hi {
-                // only at the start of a character: the rules read bytes, and all their signs are ASCII
-                match rule(b, i, hi, &mut memo).filter(|_| b[i] < 0x80) {
+                // Only run rules on ASCII start bytes; all rule triggers are ASCII.
+                if b[i] >= 0x80 {
+                    i += 1;
+                    continue;
+                }
+                match rule(b, i, hi, &mut memo) {
                     Some(hits) if hits.last().is_some_and(|h| h.1 > i && h.1 <= hi) => {
                         let taken = hits.first().map_or(i, |h| h.0).max(i);
                         if taken > from {
@@ -648,5 +720,31 @@ mod tests {
         assert_eq!(read("tex", "\\cite[a]{k} \\cite[b] \\cite{m}"), [("\\cite", Function), ("[", Punctuation), ("]", Punctuation), ("{", Punctuation), ("k", Keyword), ("}", Punctuation), ("\\cite", Function), ("[", Punctuation), ("]", Punctuation), ("\\cite", Function), ("{", Punctuation), ("m", Keyword), ("}", Punctuation)]);
         assert_eq!(read("hoon", "'a\\'b' 'c'"), [("'a\\'b'", String), ("'c'", String)]);
         assert_eq!(read("hoon", "1.000.000 1.5x 2"), [("1.000.000", Number), ("2", Number)]);
+    }
+
+    #[test]
+    fn latex_math_env_comments_exact_end_nested_braces_and_backslash_parity() {
+        // `%` inside a math environment does not split the environment; `% \begin{align}` stays a comment.
+        let src = "% \\begin{align}\n\\begin{align}\n  a &= b % note\n  c &= d\n\\end{align}\n";
+        let got = read("tex", src);
+        assert!(got.contains(&("% \\begin{align}", Comment)), "{got:?}");
+        assert!(got.contains(&("\n  a &= b % note\n  c &= d\n", String)), "{got:?}");
+
+        // `\end{name}` must match the exact name and closing brace (distinguishing `align*` from `align`).
+        let starred = "\\begin{align*}x\\end{align}y\\end{align*}";
+        let got_star = read("tex", starred);
+        assert!(got_star.contains(&("x\\end{align}y", String)), "{got_star:?}");
+
+        // Nested braces and escaped braces in command arguments are matched to the outer closing brace.
+        let heading = "\\section{Intro to \\textbf{Rust} \\{1\\}}";
+        let got_h = read("tex", heading);
+        assert!(got_h.contains(&("Intro to \\textbf{Rust} \\{1\\}", Heading)), "{got_h:?}");
+
+        // Even backslashes before `%` (`\\%`) start a comment; odd backslashes (`\%`, `\\\%`) do not.
+        let got_bs = read("tex", "a \\\\% comment\nb \\% not\nc \\\\\\% also not\n");
+        assert_eq!(
+            got_bs.into_iter().filter(|(_, k)| *k == Comment).collect::<Vec<_>>(),
+            [("% comment", Comment)]
+        );
     }
 }

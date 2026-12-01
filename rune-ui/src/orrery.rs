@@ -219,7 +219,7 @@ pub fn links(text: &str, self_path: &str) -> Vec<String> {
                     continue;
                 }
             }
-            i += 2;
+            i += 1;
             continue;
         }
         if text[i..].starts_with("/apps/lattice/app?") {
@@ -317,5 +317,10 @@ mod tests {
         assert_eq!(poll_delay_secs(20), Some(30));
         assert_eq!(poll_delay_secs(77), Some(30));
         assert_eq!(poll_delay_secs(78), None);
+    }
+
+    #[test]
+    fn links_handles_triple_opening_brackets() {
+        assert_eq!(links("See [[[notes/plan]] and [[prefix [[inner/page]]", "self"), vec!["notes/plan", "inner/page"]);
     }
 }

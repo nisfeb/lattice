@@ -267,7 +267,7 @@ fn cell_value(cell: Option<&MCell>) -> V {
 }
 
 /// Text Calc reads as a number without asking: a plain number, an ISO date, a time of day.
-fn text_num(v: &str) -> V {
+fn text_num(v: &str, null_date: f64) -> V {
     let t = v.trim();
     let plain = !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b)) && t.bytes().any(|b| b.is_ascii_digit()) && !t.starts_with(['e', 'E']);
     if let Some(n) = t.parse::<f64>().ok().filter(|_| plain) {
@@ -290,7 +290,7 @@ fn text_num(v: &str) -> V {
         Some((q[0].parse::<f64>().ok()? * 3600.0 + q[1].parse::<f64>().ok()? * 60.0 + secs) / 86_400.0)
     };
     if p.len() == 3 && digits(p[0], 4) && digits(p[1], 2) && digits(p[2], 2) {
-        if let Some(days) = sheet::date_serial(day, -25_569.0) {
+        if let Some(days) = sheet::date_serial(day, null_date) {
             match clock.map(|c| clock_of(c, false)) {
                 None => return V::Num(days),
                 Some(Some(frac)) => return V::Num(days + frac),
@@ -301,14 +301,14 @@ fn text_num(v: &str) -> V {
     clock_of(t, true).map_or(err("#VALUE!"), V::Num)
 }
 
-/// A value as a number, or the error it is or makes.
-pub fn to_num(v: &V) -> V {
+/// A value as a number, or the error it is or makes, using the given null date.
+pub(crate) fn to_num_on(v: &V, null_date: f64) -> V {
     match v {
         V::Num(n) => V::Num(*n),
         V::Bool(b) => V::Num(f64::from(*b)),
         V::Blank | V::Missing => V::Num(0.0),
         V::Err(_) => v.clone(),
-        V::Str(s) => text_num(s),
+        V::Str(s) => text_num(s, null_date),
         V::Range(_) => err("#VALUE!"),
     }
 }
@@ -832,14 +832,15 @@ impl<'a> Engine<'a> {
                         v => v,
                     });
                 }
-                match to_num(&v) {
+                match to_num_on(&v, self.null_date()) {
                     V::Num(v) => V::Num(-v),
                     e => e,
                 }
             }
             Node::Pct(x) => {
                 let v = self.ev(x, ctx)?;
-                match to_num(&self.one(v, ctx)) {
+                let one = self.one(v, ctx);
+                match to_num_on(&one, self.null_date()) {
                     V::Num(v) => V::Num(v / 100.0),
                     e => e,
                 }
@@ -853,10 +854,11 @@ impl<'a> Engine<'a> {
                 }
                 let mut acc = self.ev(cur, ctx)?;
                 acc = self.one(acc, ctx);
+                let nd = self.null_date();
                 for (op2, r2) in ops.into_iter().rev() {
                     let rv = self.ev(r2, ctx)?;
                     let rv = self.one(rv, ctx);
-                    acc = bin(op2, acc, rv);
+                    acc = bin(op2, acc, rv, nd);
                 }
                 acc
             }
@@ -960,9 +962,10 @@ impl<'a> Engine<'a> {
                 }
             },
             Node::Un(op, x) => {
+                let nd = self.null_date();
                 let mut g = self.grid(x, ctx)?;
                 for v in &mut g.v {
-                    *v = match to_num(v) {
+                    *v = match to_num_on(v, nd) {
                         V::Num(x) => V::Num(if *op == '-' { -x } else { x }),
                         e => e,
                     };
@@ -970,9 +973,10 @@ impl<'a> Engine<'a> {
                 g
             }
             Node::Pct(x) => {
+                let nd = self.null_date();
                 let mut g = self.grid(x, ctx)?;
                 for v in &mut g.v {
-                    *v = match to_num(v) {
+                    *v = match to_num_on(v, nd) {
                         V::Num(x) => V::Num(x / 100.0),
                         e => e,
                     };
@@ -980,6 +984,7 @@ impl<'a> Engine<'a> {
                 g
             }
             Node::Bin(op, l, r) => {
+                let nd = self.null_date();
                 let (l, r) = (self.grid(l, ctx)?, self.grid(r, ctx)?);
                 let (rows, cols) = match ((l.rows, l.cols), (r.rows, r.cols)) {
                     (a, b) if a == b => a,
@@ -990,7 +995,7 @@ impl<'a> Engine<'a> {
                 };
                 let at = |g: &Grid, i: usize| g.v[if g.v.len() == 1 { 0 } else { i }].clone();
                 self.count(rows * cols)?;
-                Grid { rows, cols, v: (0..rows * cols).map(|i| bin(op, at(&l, i), at(&r, i))).collect() }
+                Grid { rows, cols, v: (0..rows * cols).map(|i| bin(op, at(&l, i), at(&r, i), nd)).collect() }
             }
             // a function over ranges is one value only when it takes its ranges whole
             // and only where it takes them whole: the criterion of COUNTIF given a range is one test for each cell of it
@@ -1272,7 +1277,7 @@ impl<'a> Engine<'a> {
     }
 }
 
-fn bin(op: &str, l: V, r: V) -> V {
+fn bin(op: &str, l: V, r: V, null_date: f64) -> V {
     if op == "&" || matches!(op, "=" | "<>" | "<" | ">" | "<=" | ">=") {
         for side in [&l, &r] {
             if matches!(side, V::Err(_)) {
@@ -1292,7 +1297,7 @@ fn bin(op: &str, l: V, r: V) -> V {
             _ => k >= 0,
         });
     }
-    let (V::Num(a), b) = (to_num(&l), to_num(&r)) else { return to_num(&l) };
+    let (V::Num(a), b) = (to_num_on(&l, null_date), to_num_on(&r, null_date)) else { return to_num_on(&l, null_date) };
     let V::Num(b) = b else { return b };
     let v = match op {
         "+" => a + b,
@@ -1426,12 +1431,13 @@ pub fn enter(src: &str, s: usize, r: usize, c: usize, typed: &str) -> Result<Ent
 /// that reads a stale one is worked out from its old value the next time something else
 /// it reads changes.
 pub fn enter_knowing(src: &str, s: usize, r: usize, c: usize, typed: &str, stale: &[(usize, usize, usize)]) -> Result<Entered, String> {
-    let formula = typed.len() > 1 && typed.starts_with('=');
+    let trimmed = typed.trim_start();
+    let formula = trimmed.strip_prefix('=').is_some_and(|rest| !rest.trim().is_empty());
     // the page is read once here: a large one takes long enough to read
     let before = sheet::book(src)?;
     let mut styles = Styles::read(src, before.null_date);
     let mut body = if formula {
-        let f = formula::to_of(typed).map_err(|e| format!("that formula cannot be read: {e}"))?;
+        let f = formula::to_of(trimmed).map_err(|e| format!("that formula cannot be read: {e}"))?;
         // until it is worked out the cell holds no value: if it cannot be here, LibreOffice will when it opens the page
         sheet::put_cell(src, s, r, c, &Put { f: Some(f), vt: String::new(), v: Val::Blank, text: String::new(), err: false, st: None }, Care::Formula)?
     } else {
@@ -1502,7 +1508,7 @@ pub fn enter_knowing(src: &str, s: usize, r: usize, c: usize, typed: &str, stale
     // a formula that makes a date or a time, in a cell with no number format of its own, gets one:
     // =DATE(2026,11,10) shows as a date and not as the day number, as it does in Calc
     if formula {
-        let made = formula::to_of(typed).ok().and_then(|f| formula::parse(formula::body_of(&f)?, Mode::Of).ok()).and_then(|mut top| {
+        let made = formula::to_of(trimmed).ok().and_then(|f| formula::parse(formula::body_of(&f)?, Mode::Of).ok()).and_then(|mut top| {
             while let Node::Paren(x) = top {
                 top = *x;
             }
@@ -1592,9 +1598,15 @@ pub fn shift_knowing(src: &str, s: usize, rows: bool, at: usize, n: i64, stale: 
     let results = if again.is_empty() { Vec::new() } else { eng.recalc_with(&again, &again.iter().copied().collect()) };
     let done = std::mem::take(&mut eng.done);
     let worked: HashSet<Key> = done.iter().copied().collect();
-    let mut stale: Vec<Key> = eng.stale.iter().copied().chain(known.into_iter().filter(|k| !worked.contains(k))).collect();
+    let eng_stale: Vec<Key> = {
+        let mut v: Vec<Key> = eng.stale.iter().copied().collect();
+        v.sort_unstable();
+        v
+    };
+    let mut stale: Vec<Key> = eng_stale.iter().copied().chain(known.into_iter().filter(|k| !worked.contains(k))).collect();
     stale.sort_unstable();
     stale.dedup();
+    let results = if eng.ran_out.get() { with_blanks(&book, results, &eng_stale) } else { results };
     Ok(Entered { body: write(body, results)?, stale, done })
 }
 
@@ -1612,7 +1624,11 @@ mod tests {
                     "<table:table-cell/>".to_owned()
                 } else if let Some((f, was)) = cell.strip_prefix('=').and_then(|c| c.split_once('|')) {
                     let f = formula::to_of(&format!("={f}")).unwrap().replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
-                    format!("<table:table-cell table:formula=\"{f}\" office:value-type=\"float\" office:value=\"{was}\" calcext:value-type=\"float\">\n      <text:p>{was}</text:p>\n     </table:table-cell>")
+                    if was.starts_with('#') || was.starts_with("Err:") {
+                        format!("<table:table-cell table:formula=\"{f}\" office:value-type=\"string\" calcext:value-type=\"error\">\n      <text:p>{was}</text:p>\n     </table:table-cell>")
+                    } else {
+                        format!("<table:table-cell table:formula=\"{f}\" office:value-type=\"float\" office:value=\"{was}\" calcext:value-type=\"float\">\n      <text:p>{was}</text:p>\n     </table:table-cell>")
+                    }
                 } else if cell.parse::<f64>().is_ok() {
                     format!("<table:table-cell office:value-type=\"float\" office:value=\"{cell}\" calcext:value-type=\"float\">\n      <text:p>{cell}</text:p>\n     </table:table-cell>")
                 } else {
@@ -1725,12 +1741,13 @@ mod tests {
     /// is the one held here: a year of two figures under 30 is in the 2000s, the hour and the minute of a
     /// time are those it is in, a criterion of "TRUE" finds the truth and the text, a number and a step
     /// of unlike signs are refused, and a step of nought gives nought.
-    const LIBREOFFICE: [(&str, &str); 19] = [
+    const LIBREOFFICE: [(&str, &str); 21] = [
         ("DATE(0,1,1)+0", "36526"), ("HOUR(0.999999)", "23"), ("MINUTE(0.999999)", "59"), ("HOUR(B2)", "23"), ("MINUTE(B2)", "59"), ("COUNTIF(A1:E4,\"TRUE\")", "2"), ("CEILING(-2.1,0.5)", "Err:502"), ("FLOOR(2,0)", "0"),
         // a capital after a figure, nothing found when there is nothing to look for, `*` for any run in SEARCH, and no
         // occurrence, start or count below what there can be
         ("PROPER(\"hello wORLD-foo 2nd o'brien\")", "Hello World-Foo 2Nd O'Brien"), ("FIND(\"\",\"hello\")", "#VALUE!"), ("FIND(\"\",\"hello\",9)", "#VALUE!"), ("SEARCH(\"*\",\"a*b\")", "1"),
         ("SUBSTITUTE(\"a-b-c\",\"-\",\"+\",0)", "Err:502"), ("SUBSTITUTE(\"a-b-c\",\"-\",\"+\",1.5)", "a+b-c"), ("SUBSTITUTE(\"abcd\",\"bc\",\"X\",0)", "Err:502"), ("SUBSTITUTE(\"a-b\",\"-\",\"+\",-1)", "Err:502"),
+        ("SUBSTITUTE(\"aaa\",\"aa\",\"b\",2)", "aaa"), ("WEEKDAY(A1,9)", "Err:502"),
         ("REPLACE(\"hello\",0,1,\"X\")", "Err:502"), ("REPLACE(\"hello\",2,-1,\"X\")", "Err:502"), ("REPLACE(\"hello\",2.5,1.5,\"X\")", "hXllo"),
     ];
 
@@ -2035,8 +2052,8 @@ mod tests {
 
     #[test]
     fn what_a_function_reads_past_the_range_it_names_is_followed() {
-        // SUMIF adds up B1:B3 from B1 alone, by the shape of A1:A3, and SUMIFS does the same
-        let src = doc(&[&["1", "10", "=SUMIF(A1:A3,\">0\",B1)|60", "=SUMIFS(B1,A1:A3,\">0\")|60", "=AVERAGEIF(A1:A3,\">0\",B1)|20", "=COUNTIFS(A1:A3,\">0\",B1,\">10\")|2"], &["2", "20"], &["3", "30"]]);
+        // SUMIF and AVERAGEIF add up B1:B3 from B1 alone, by the shape of A1:A3
+        let src = doc(&[&["1", "10", "=SUMIF(A1:A3,\">0\",B1)|60", "=SUMIFS(B1:B3,A1:A3,\">0\")|60", "=AVERAGEIF(A1:A3,\">0\",B1)|20", "=COUNTIFS(A1:A3,\">0\",B1:B3,\">10\")|2"], &["2", "20"], &["3", "30"]]);
         let got = enter(&src, 0, 1, 1, "5").unwrap();
         assert_eq!(grid(&got.body)[0], ["1", "10", "45", "45", "15", "1"]);
         assert_eq!(got.done.len(), 4);
@@ -2205,10 +2222,10 @@ mod tests {
     #[test]
     fn a_date_past_any_calendar_is_an_error() {
         let v = shown;
-        for f in ["=DATE(1E+300,1,1)", "=DATE(2026,1E+300,1)", "=DATE(2026,1,1E+300)", "=DATE(-1E+300,1,1)", "=YEAR(1E+300)", "=MONTH(-1E+300)", "=DAY(1E+18)", "=EDATE(1E+300,1)", "=EDATE(1,1E+300)", "=EOMONTH(-1E+300,1)"] {
+        for f in ["=DATE(1E+300,1,1)", "=DATE(2026,1E+300,1)", "=DATE(2026,1,1E+300)", "=DATE(-1E+300,1,1)", "=YEAR(1E+300)", "=MONTH(-1E+300)", "=DAY(1E+18)", "=WEEKDAY(1E+300)", "=EDATE(1E+300,1)", "=EDATE(1,1E+300)", "=EOMONTH(-1E+300,1)"] {
             assert_eq!(v(f), "#NUM!", "{f}");
         }
-        assert_eq!((v("=YEAR(DATE(9999,12,31))"), v("=WEEKDAY(1E+300)>0"), v("=COUNTBLANK(A:XFD)>0")), ("9999".into(), "TRUE".into(), "TRUE".into()));
+        assert_eq!((v("=YEAR(DATE(9999,12,31))"), v("=COUNTBLANK(A:XFD)>0")), ("9999".into(), "TRUE".into()));
     }
 
     #[test]
@@ -2659,5 +2676,81 @@ mod tests {
         let g3 = enter(&g2.body, 2, 0, 0, "3").unwrap();
         assert_eq!(sheet::parse(&g3.body)[2].rows[0][1], "15", "S3 falls back to global Rate=5");
         assert_eq!(sheet::parse(&g3.body)[2].rows[0][2], "13", "global Total=Rate*2 resolves global Rate=5 (10+3), not S1 local Rate=10");
+    }
+
+    #[test]
+    fn calc_and_funcs_edge_cases_work_cleanly() {
+        let base = doc(&[&["100", "1"], &["", "2"], &["50", "3"], &["10", "4"]]);
+        let eval = |src: &str, f: &str| {
+            let got = enter(src, 0, 0, 4, f).unwrap();
+            (grid(&got.body).first().and_then(|r| r.get(4).cloned()).unwrap_or_default(), got.stale)
+        };
+        // Leading whitespace before formula, and bare "=" / "= " as literal text.
+        assert_eq!(eval(&base, "  =1+2").0, "3");
+        assert_eq!(eval(&base, "=").0, "=");
+        assert_eq!(eval(&base, "= ").0, "= ");
+        assert_eq!(eval(&base, " = ").0, " = ");
+        // GCD / LCM overflow and non-finite guards.
+        assert_eq!(eval(&base, "=LCM(5E307,7E307,11)").0, "#NUM!");
+        assert_eq!(eval(&base, "=GCD(12,18)").0, "6");
+        // SUBSTITUTE non-overlapping instance_num >= 2.
+        assert_eq!(eval(&base, "=SUBSTITUTE(\"aaa\",\"aa\",\"X\",2)").0, "aaa");
+        assert_eq!(eval(&base, "=SUBSTITUTE(\"aaaa\",\"aa\",\"X\",2)").0, "aaX");
+        // COUNTIF / COUNTIFS trailing blank cells beyond e.used(s).
+        assert_eq!(eval(&base, "=COUNTIF(A1:A10,\"\")").0, "7");
+        assert_eq!(eval(&base, "=COUNTIFS(A1:A10,\"\",B1:B10,\"\")").0, "6");
+        // SUMIFS / COUNTIFS validation and error propagation.
+        assert_eq!(eval(&base, "=COUNTIFS(A1:A4,\">0\",B1:B4)").0, "Err:511");
+        assert_eq!(eval(&base, "=SUMIFS(B1:B4,A1:A4)").0, "Err:511");
+        assert_eq!(eval(&base, "=SUMIFS(5,A1:A4,\">0\")").0, "#VALUE!");
+        assert_eq!(eval(&base, "=SUMIFS(B1:B2,A1:A4,\">0\")").0, "#VALUE!");
+        assert_eq!(eval(&base, "=COUNTIFS(A1:A4,\">0\",B1:B2,\">0\")").0, "#VALUE!");
+        let with_err = doc(&[&["1", "=1/0|#DIV/0!"], &["2", "5"]]);
+        assert_eq!(eval(&with_err, "=SUMIFS(B1:B2,A1:A2,\">0\")").0, "#DIV/0!");
+        // MATCH descending skips blanks and propagates error needles.
+        assert_eq!(eval(&base, "=MATCH(40,A1:A4,-1)").0, "3");
+        assert_eq!(eval(&base, "=MATCH(1/0,A1:A4,-1)").0, "#DIV/0!");
+        // RANDBETWEEN lo > hi, LOG(x, 1), WEEKDAY invalid type.
+        assert_eq!(eval(&base, "=RANDBETWEEN(5,1)").0, "Err:502");
+        assert_eq!(eval(&base, "=LOG(10,1)").0, "#DIV/0!");
+        assert_eq!(eval(&base, "=WEEKDAY(46343,99)").0, "Err:502");
+        // 3D COUNTBLANK multiplies by sheet count; 3D MATCH/SUMIFS stay stale (unsupported).
+        let multi = r#"<?xml version="1.0"?>
+<office:document xmlns:office="urn:o" xmlns:table="urn:t" xmlns:text="urn:x" xmlns:calcext="urn:c">
+ <office:body><office:spreadsheet>
+  <table:table table:name="S1"><table:table-row><table:table-cell office:value-type="float" office:value="1"><text:p>1</text:p></table:table-cell></table:table-row></table:table>
+  <table:table table:name="S2"><table:table-row><table:table-cell office:value-type="float" office:value="2"><text:p>2</text:p></table:table-cell></table:table-row></table:table>
+ </office:spreadsheet></office:body>
+</office:document>"#;
+        assert_eq!(eval(multi, "=COUNTBLANK(S1.A1:S2.B2)").0, "6");
+        assert!(!eval(multi, "=MATCH(1,S1.A1:S2.A2,0)").1.is_empty());
+        assert!(!eval(multi, "=SUMIFS(S1.A1:S2.A2,S1.A1:S2.A2,\">0\")").1.is_empty());
+        // text_num respects workbook null-date (1904-01-01).
+        let null1904 = r#"<?xml version="1.0"?>
+<office:document xmlns:office="urn:o" xmlns:table="urn:t" xmlns:text="urn:x" xmlns:calcext="urn:c">
+ <office:body><office:spreadsheet>
+  <table:calculation-settings><table:null-date table:date-value="1904-01-01"/></table:calculation-settings>
+  <table:table table:name="S1"><table:table-row><table:table-cell office:value-type="string"><text:p>1904-01-02</text:p></table:table-cell></table:table-row></table:table>
+ </office:spreadsheet></office:body>
+</office:document>"#;
+        assert_eq!(eval(null1904, "=A1+0").0, "1");
+        // shift_knowing clears stale cached values when budget runs out.
+        let bomb = r#"<?xml version="1.0"?>
+<office:document xmlns:office="urn:o" xmlns:table="urn:t" xmlns:text="urn:x" xmlns:calcext="urn:c">
+ <office:body><office:spreadsheet>
+  <table:table table:name="S1">
+   <table:table-row>
+    <table:table-cell office:value-type="float" office:value="1" calcext:value-type="float"><text:p>1</text:p></table:table-cell>
+    <table:table-cell table:formula="of:=X+ROW()" office:value-type="float" office:value="99" calcext:value-type="float"><text:p>99</text:p></table:table-cell>
+   </table:table-row>
+  </table:table>
+  <table:named-expressions>
+   <table:named-expression table:name="X" table:expression="of:=X+X"/>
+  </table:named-expressions>
+ </office:spreadsheet></office:body>
+</office:document>"#;
+        let shifted = shift_knowing(bomb, 0, true, 0, 1, &[]).unwrap();
+        assert_eq!(shifted.stale, vec![(0, 1, 1)]);
+        assert_eq!(sheet::book(&shifted.body).unwrap().at(0, 1, 1).unwrap().text, "");
     }
 }

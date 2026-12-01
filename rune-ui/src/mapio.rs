@@ -344,7 +344,30 @@ fn kml_pos(t: &str) -> Vec<Value> {
 /// The positions of a KML `coordinates` element, apart by white space.
 fn kml_line(n: &Node) -> Vec<Value> {
     let text = n.first("coordinates").map_or("".into(), Node::text);
-    text.split_whitespace().map(kml_pos).filter(|p| p.len() >= 2).map(Value::Array).collect()
+    // Keep whitespace around commas inside the same coordinate tuple (`lon, lat, ele`),
+    // while whitespace between tuples still separates them.
+    let mut norm = String::with_capacity(text.len());
+    let mut pending_ws = false;
+    let mut after_comma = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !after_comma && !norm.is_empty() {
+                pending_ws = true;
+            }
+        } else if ch == ',' {
+            pending_ws = false;
+            after_comma = true;
+            norm.push(',');
+        } else {
+            if pending_ws {
+                norm.push(' ');
+                pending_ws = false;
+            }
+            after_comma = false;
+            norm.push(ch);
+        }
+    }
+    norm.split_whitespace().map(kml_pos).filter(|p| p.len() >= 2).map(Value::Array).collect()
 }
 
 /// The geometries directly in a placemark or a multi-geometry, and the
@@ -387,7 +410,7 @@ fn kml_geoms(n: &Node, out: &mut Vec<Value>, times: &mut Vec<Vec<String>>) {
                     coords = k.each("gx:coord");
                 }
                 // what is not a number stays as it is, and the check refuses the file for it
-                let mut line: Vec<Value> = coords.iter().map(|c| c.text().split(' ').map(|v| parse_float(v).map_or(Value::Null, Value::from)).collect()).collect();
+                let mut line: Vec<Value> = coords.iter().map(|c| c.text().split_whitespace().map(|v| parse_float(v).map_or(Value::Null, Value::from)).collect()).collect();
                 match line.len() {
                     0 => continue,
                     1 => out.push(json!({"type": "Point", "coordinates": line.remove(0)})),
@@ -671,13 +694,45 @@ pub fn export_gpx(body: &str, name: &str) -> Option<String> {
     let doc: Value = serde_json::from_str(body).ok()?;
     let feats = doc.get("features")?.as_array()?;
     let n7 = |v: f64| format!("{}", (v * 1e7).round() / 1e7);
-    let pos = |q: &Value| Some((q.get(0)?.as_f64()?, q.get(1)?.as_f64()?)).filter(|(x, y)| x.is_finite() && y.is_finite());
-    let seg = |c: &Value| {
-        let ps: Vec<String> = c.as_array().into_iter().flatten().filter_map(pos).map(|(x, y)| format!("<trkpt lat=\"{}\" lon=\"{}\"/>", n7(y), n7(x))).collect();
+    let pos = |q: &Value| {
+        let (x, y) = (q.get(0)?.as_f64()?, q.get(1)?.as_f64()?);
+        if !(x.is_finite() && y.is_finite()) {
+            return None;
+        }
+        let z = q.get(2).and_then(Value::as_f64).filter(|z| z.is_finite());
+        Some((x, y, z))
+    };
+    let seg = |c: &Value, seg_time: &str| {
+        let ps: Vec<String> = c
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(pos)
+            .enumerate()
+            .map(|(i, (x, y, z))| {
+                let ele = z.map_or(String::new(), |z| format!("<ele>{}</ele>", n7(z)));
+                let t = if i == 0 { seg_time } else { "" };
+                if ele.is_empty() && t.is_empty() {
+                    format!("<trkpt lat=\"{}\" lon=\"{}\"/>", n7(y), n7(x))
+                } else {
+                    format!("<trkpt lat=\"{}\" lon=\"{}\">{ele}{t}</trkpt>", n7(y), n7(x))
+                }
+            })
+            .collect();
         if ps.is_empty() { String::new() } else { format!("<trkseg>{}</trkseg>", ps.concat()) }
     };
     let (mut wpt, mut trk) = (String::new(), String::new());
-    fn one(g: &Value, meta: &str, time: &str, wpt: &mut String, trk: &mut String, pos: &dyn Fn(&Value) -> Option<(f64, f64)>, seg: &dyn Fn(&Value) -> String, n7: &dyn Fn(f64) -> String) {
+    #[allow(clippy::too_many_arguments)]
+    fn one(
+        g: &Value,
+        meta: &str,
+        time: &str,
+        wpt: &mut String,
+        trk: &mut String,
+        pos: &dyn Fn(&Value) -> Option<(f64, f64, Option<f64>)>,
+        seg: &dyn Fn(&Value, &str) -> String,
+        n7: &dyn Fn(f64) -> String,
+    ) {
         let c = &g["coordinates"];
         let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
         let mut track = |s: String| {
@@ -687,14 +742,21 @@ pub fn export_gpx(body: &str, name: &str) -> Option<String> {
         };
         match g["type"].as_str() {
             Some("Point") => {
-                if let Some((x, y)) = pos(c) {
-                    wpt.push_str(&format!("<wpt lat=\"{}\" lon=\"{}\">{time}{meta}</wpt>", n7(y), n7(x)));
+                if let Some((x, y, z)) = pos(c) {
+                    let ele = z.map_or(String::new(), |z| format!("<ele>{}</ele>", n7(z)));
+                    wpt.push_str(&format!("<wpt lat=\"{}\" lon=\"{}\">{ele}{time}{meta}</wpt>", n7(y), n7(x)));
                 }
             }
             Some("MultiPoint") => list(c).iter().for_each(|q| one(&json!({"type": "Point", "coordinates": q}), meta, time, wpt, trk, pos, seg, n7)),
-            Some("LineString") => track(seg(c)),
-            Some("MultiLineString") => track(list(c).iter().map(seg).collect()),
-            Some("Polygon") => track(seg(&c[0])),
+            Some("LineString") => track(seg(c, time)),
+            Some("MultiLineString") => track(
+                list(c)
+                    .iter()
+                    .enumerate()
+                    .map(|(i, line)| seg(line, if i == 0 { time } else { "" }))
+                    .collect(),
+            ),
+            Some("Polygon") => track(seg(&c[0], time)),
             Some("MultiPolygon") => list(c).iter().for_each(|q| one(&json!({"type": "Polygon", "coordinates": q}), meta, time, wpt, trk, pos, seg, n7)),
             Some("GeometryCollection") => list(&g["geometries"]).iter().for_each(|h| one(h, meta, time, wpt, trk, pos, seg, n7)),
             _ => {}
@@ -1065,5 +1127,31 @@ mod tests {
         assert_eq!(got.features.len(), 1);
         assert_eq!(got.features[0]["geometry"]["type"], "MultiPolygon");
         assert_eq!(got.features[0]["geometry"]["coordinates"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn kml_whitespace_and_gpx_export_elevation_and_time_round_trip() {
+        // KML comma-space tuples and multi-whitespace/tabbed <gx:coord>.
+        let kml = r#"<?xml version="1.0"?><kml xmlns="http://www.opengis.net/kml/2.2" xmlns:gx="http://www.google.com/kml/ext/2.2"><Document>
+          <Placemark><name>Spaced</name><LineString><coordinates> 1, 2, 10   3, 4, 20 </coordinates></LineString></Placemark>
+          <Placemark><name>Track</name><gx:Track><gx:coord>  -73.1  40.1	5  </gx:coord><gx:coord> -73.2   40.2   6 </gx:coord></gx:Track></Placemark>
+        </Document></kml>"#;
+        let got = import("kml", kml).unwrap().features;
+        assert_eq!(got.len(), 2);
+        assert_eq!(serde_json::to_string(&got[0]["geometry"]["coordinates"]).unwrap(), "[[1.0,2.0,10.0],[3.0,4.0,20.0]]");
+        assert_eq!(serde_json::to_string(&got[1]["geometry"]["coordinates"]).unwrap(), "[[-73.1,40.1,5.0],[-73.2,40.2,6.0]]");
+
+        // export_gpx preserves elevation (<ele>) on waypoints and track points, and <time> on tracks.
+        let body = r#"{"type":"FeatureCollection","features":[
+          {"type":"Feature","geometry":{"type":"Point","coordinates":[-73.5,40.5,123.4]},"properties":{"name":"Peak","time":"2026-11-17T09:00:00Z"}},
+          {"type":"Feature","geometry":{"type":"LineString","coordinates":[[-73.1,40.1,10],[-73.2,40.2,20]]},"properties":{"name":"Hike","time":"2026-11-17T10:00:00Z"}}
+        ]}"#;
+        let gpx = export_gpx(body, "Trip").unwrap();
+        assert!(gpx.contains("<wpt lat=\"40.5\" lon=\"-73.5\"><ele>123.4</ele><time>2026-11-17T09:00:00Z</time><name>Peak</name></wpt>"), "{gpx}");
+        assert!(gpx.contains("<trkpt lat=\"40.1\" lon=\"-73.1\"><ele>10</ele><time>2026-11-17T10:00:00Z</time></trkpt><trkpt lat=\"40.2\" lon=\"-73.2\"><ele>20</ele></trkpt>"), "{gpx}");
+        let back = import("gpx", &gpx).unwrap().features;
+        assert_eq!(back[0]["properties"]["time"], "2026-11-17T10:00:00Z");
+        assert_eq!(serde_json::to_string(&back[0]["geometry"]["coordinates"]).unwrap(), "[[-73.1,40.1,10.0],[-73.2,40.2,20.0]]");
+        assert_eq!(serde_json::to_string(&back[1]["geometry"]["coordinates"]).unwrap(), "[-73.5,40.5,123.4]");
     }
 }

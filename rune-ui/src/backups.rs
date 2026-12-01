@@ -47,7 +47,7 @@ pub fn is_due(s: &Schedule, now: u64) -> bool {
 
 /// One firing missed and an hour over. A schedule never run is not late.
 pub fn overdue(s: &Schedule, now: u64) -> bool {
-    s.enabled && s.last_run > 0 && now.saturating_sub(s.last_run) > (s.every_hours + 1) * 3600
+    s.enabled && s.last_run > 0 && now.saturating_sub(s.last_run) > s.every_hours.saturating_add(1).saturating_mul(3600)
 }
 
 pub fn period(hours: u64) -> String {
@@ -248,7 +248,7 @@ pub fn verify_bytes(data: &[u8]) -> Report {
         }
     }
     // read as a restore reads it: a file under pages/ that it would leave out is not a page that reads clean
-    if let Ok(a) = crate::vault::read(data) {
+    if let Ok(a) = crate::vault::read_entries(files) {
         if a.skip_ext > 0 {
             r.problems.push(format!("a restore would leave out {} file(s) of a kind that is no page's", a.skip_ext));
         }
@@ -485,5 +485,12 @@ mod tests {
         let before: Schedule = serde_json::from_str(r#"{"id":"x","label":"daily","every_hours":24,"keep":2,"dir":"/b","last_run":5,"enabled":true}"#).unwrap();
         assert_eq!((before.ship.as_str(), before.url.as_str()), ("", ""));
         assert!(runs_for(&before, "http://a", "~zod", true) && !runs_for(&before, "http://a", "~zod", false));
+    }
+
+    #[test]
+    fn overdue_does_not_overflow_huge_every_hours() {
+        let mut s = sched("huge", u64::MAX, 1, Path::new("/tmp"));
+        s.last_run = 100;
+        assert!(!overdue(&s, u64::MAX));
     }
 }

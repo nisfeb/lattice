@@ -9,6 +9,7 @@
 //! Nothing in a pier is opened or read: a directory or a socket being
 //! there is all that is asked.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Where lattice binds its lick port inside a pier.
@@ -49,8 +50,10 @@ fn inspect(dir: &Path) -> LocalShip {
     // the pier's one true path, so the same pier reached two ways is one
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let sock = dir.join(LICK_REL);
+    let raw_name = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ship_body = raw_name.strip_prefix('~').unwrap_or(&raw_name);
     LocalShip {
-        ship: format!("~{}", dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()),
+        ship: format!("~{ship_body}"),
         running: dir.join(".urb/conn.sock").exists(),
         lick,
         sock: if lick { sock.to_string_lossy().into_owned() } else { String::new() },
@@ -58,16 +61,23 @@ fn inspect(dir: &Path) -> LocalShip {
     }
 }
 
-fn walk(dir: &Path, depth: usize, out: &mut Vec<LocalShip>) {
+fn walk(dir: &Path, depth: usize, seen_piers: &mut HashSet<String>, visited: &mut HashSet<PathBuf>, out: &mut Vec<LocalShip>) {
     if out.len() >= 24 {
         return;
     }
     if dir.join(".urb").is_dir() {
-        out.push(inspect(dir));
+        let ship = inspect(dir);
+        if seen_piers.insert(ship.pier.clone()) {
+            out.push(ship);
+        }
         // a pier holds no piers
         return;
     }
     if depth == 0 {
+        return;
+    }
+    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(canon) {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -80,7 +90,7 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<LocalShip>) {
         if name.starts_with('.') || SKIP.contains(&name.as_str()) {
             continue;
         }
-        walk(&e.path(), depth - 1, out);
+        walk(&e.path(), depth - 1, seen_piers, visited, out);
     }
 }
 
@@ -89,14 +99,13 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<LocalShip>) {
 /// those running, then by name.
 pub fn discover(home: &Path) -> Vec<LocalShip> {
     let mut out = Vec::new();
+    let mut seen_piers = HashSet::new();
+    let mut visited = HashSet::new();
     let mut roots: Vec<PathBuf> = ["urbit", "piers", "ships", "software", "Documents", "dev", "src"].iter().map(|s| home.join(s)).collect();
     roots.push(home.to_path_buf());
     for r in roots.iter().filter(|r| r.is_dir()) {
-        walk(r, 2, &mut out);
+        walk(r, 2, &mut seen_piers, &mut visited, &mut out);
     }
-    // the same pier is found from more than one root: by path first, so the doubles sit together
-    out.sort_by(|a, b| a.pier.cmp(&b.pier));
-    out.dedup_by(|a, b| a.pier == b.pier);
     out.sort_by(|a, b| b.lick.cmp(&a.lick).then(b.running.cmp(&a.running)).then(a.ship.cmp(&b.ship)));
     out
 }

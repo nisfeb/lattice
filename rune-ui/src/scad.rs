@@ -416,7 +416,14 @@ pub fn parse_params(src: &str) -> Vec<Param> {
 pub fn fmt_value(v: &Lit, step: Option<f64>) -> String {
     match v {
         Lit::Bool(b) => b.to_string(),
-        Lit::Str(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
+        Lit::Str(s) => format!(
+            "\"{}\"",
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+                .replace('\t', "\\t")
+        ),
         Lit::Vector(v) => format!("[{}]", v.iter().map(|x| fmt_value(&Lit::Num(*x), step)).collect::<Vec<_>>().join(", ")),
         Lit::Num(n) if !n.is_finite() => "0".into(),
         Lit::Num(n) => {
@@ -1613,5 +1620,20 @@ mod tests {
             let (safe, notes) = tamed(src);
             assert_eq!((safe.as_str(), notes.len()), (want, 1), "{src}");
         }
+    }
+
+    #[test]
+    fn fmt_value_escapes_control_whitespace_on_one_line() {
+        let val = Lit::Str("a\\b\"c\nd\re\tf".into());
+        let formatted = fmt_value(&val, None);
+        assert_eq!(formatted, r#""a\\b\"c\nd\re\tf""#);
+        assert!(!formatted.contains(['\n', '\r', '\t']));
+        assert_eq!(parse_literal(&formatted), Some(val.clone()));
+        let src = "label = \"old\";\ncube(1);\n";
+        let params = parse_params(src);
+        let updated = set_param(src, &params[0], &val).unwrap();
+        let reparsed = parse_params(&updated);
+        assert_eq!(reparsed.len(), 1);
+        assert_eq!(reparsed[0].value, val);
     }
 }

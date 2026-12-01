@@ -406,11 +406,29 @@ pub fn readers(groups: &[Group], name: &str) -> Vec<Reader> {
         let dir = rel.strip_suffix("/code").unwrap_or(rel);
         (!rel.ends_with("/code") && name.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))).then(|| Some(dir.to_owned()))
     };
+    let best = |paths: &[String]| -> Option<Option<String>> {
+        let mut found: Option<Option<String>> = None;
+        for p in paths {
+            if let Some(via) = on(p) {
+                if via.is_none() {
+                    return Some(None);
+                }
+                if found.is_none() {
+                    found = Some(via);
+                }
+            }
+        }
+        found
+    };
     let mut out: Vec<Reader> = Vec::new();
     for g in groups {
-        let read = g.peek.iter().find_map(|p| on(p));
-        let edit = g.make.iter().find_map(|p| on(p));
-        let Some(via) = edit.clone().or(read) else { continue };
+        let read = best(&g.peek);
+        let edit = best(&g.make);
+        let via = match (&edit, &read) {
+            (Some(None), _) | (_, Some(None)) => None,
+            (Some(v), _) | (None, Some(v)) => v.clone(),
+            (None, None) => continue,
+        };
         for ship in &g.ships {
             match out.iter_mut().find(|r| r.ship == *ship) {
                 Some(r) => {
@@ -440,7 +458,11 @@ pub fn cookie_ship(cookie: &str) -> Option<&str> {
 /// `None` for text that cannot be a ship's name.
 pub fn ship_name(typed: &str) -> Option<String> {
     let t = typed.trim().trim_start_matches('~');
-    let ok = !t.is_empty() && t.len() <= 60 && t.chars().all(|c| c.is_ascii_lowercase() || c == '-');
+    let ok = !t.is_empty()
+        && t.len() <= 60
+        && !t.starts_with('-')
+        && !t.ends_with('-')
+        && t.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
     ok.then(|| format!("~{t}"))
 }
 
@@ -912,13 +934,25 @@ pub fn da_secs(da: &str) -> Option<i64> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) || !(0..24).contains(&h) || !(0..60).contains(&min) || !(0..60).contains(&sec) {
         return None;
     }
+    if !(-1_000_000..=1_000_000).contains(&y) {
+        return None;
+    }
     // days since 1970 of a date in the calendar in use, by the usual count of eras of 400 years
-    let y = if m <= 2 { y - 1 } else { y };
+    let y = if m <= 2 { y.checked_sub(1)? } else { y };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
-    Some(days * 86_400 + h * 3600 + min * 60 + sec)
+    let days = era
+        .checked_mul(146_097)?
+        .checked_add(yoe.checked_mul(365)?)?
+        .checked_add(yoe / 4)?
+        .checked_sub(yoe / 100)?
+        .checked_add(doy)?
+        .checked_sub(719_468)?;
+    days.checked_mul(86_400)?
+        .checked_add(h.checked_mul(3_600)?)?
+        .checked_add(min.checked_mul(60)?)?
+        .checked_add(sec)
 }
 
 /// One stored revision of a page.
@@ -1076,6 +1110,20 @@ pub fn bg_sent(url: &str, ship: &str, take: bool) -> Vec<BgSent> {
     mine
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn bg_clear(url: &str, ship: &str) {
+    BG_SENT.lock().unwrap_or_else(|e| e.into_inner()).retain(|(u, s, _)| !(u == url && s == ship));
+}
+
+fn bg_clear_url(url: &str) {
+    let norm = url.trim().trim_end_matches('/');
+    BG_SENT.lock().unwrap_or_else(|e| e.into_inner()).retain(|(u, _, _)| u.trim().trim_end_matches('/') != norm);
+}
+
+fn bg_clear_all() {
+    BG_SENT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 /// Notes a thing as sent by the watcher, for a test of how the window takes it.
 #[cfg(test)]
 pub fn bg_note_for_test(url: &str, ship: &str, x: BgSent) {
@@ -1102,7 +1150,7 @@ pub fn ship_seen(notices: Result<Vec<Notice>, String>, waiting: usize) -> ShipSe
     match notices {
         Ok(n) => ShipSeen { up: true, unread: n.iter().filter(|x| !x.read).count(), waiting, expired: false, aside: 0 },
         // the ship answers and will not have this session
-        Err(e) if e.starts_with("401:") || e.starts_with("403:") => ShipSeen { up: true, unread: 0, waiting, expired: true, aside: 0 },
+        Err(e) if lapsed(&e) => ShipSeen { up: true, unread: 0, waiting, expired: true, aside: 0 },
         Err(_) => ShipSeen { up: false, unread: 0, waiting, expired: false, aside: 0 },
     }
 }
@@ -1152,6 +1200,7 @@ pub fn ship_bring(url: &str) -> bool {
 
 /// Signs out of every ship.
 pub fn ships_forget() {
+    bg_clear_all();
     #[cfg(not(target_arch = "wasm32"))]
     if !cfg!(test)
         && let Some(dir) = session_path().as_deref().and_then(std::path::Path::parent)
@@ -1167,6 +1216,22 @@ pub fn ships_forget() {
     }
 }
 
+/// Removes `kept` only if `(url, ship)` has not been re-added as an active account in `dir`.
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_kept_if_inactive(dir: Option<&std::path::Path>, url: &str, ship: &str, kept: Option<std::path::PathBuf>) {
+    let Some(kept) = kept else { return };
+    let norm = url.trim().trim_end_matches('/');
+    let active = dir.is_some_and(|d| {
+        crate::accounts::load_at(d, now_secs())
+            .list
+            .iter()
+            .any(|a| a.url == norm && a.ship() == ship)
+    });
+    if !active {
+        let _ = std::fs::remove_file(kept);
+    }
+}
+
 /// Ends a session that was signed out of: the ship is asked to end it,
 /// so the cookie is good for nothing, and the copy of every page's text
 /// kept on this device for it is taken away, with the copy of the session
@@ -1175,26 +1240,25 @@ pub fn ships_forget() {
 /// be sent to the ship is left: it is work not yet saved there.
 #[cfg(not(target_arch = "wasm32"))]
 fn end_session(url: String, cookie: String) {
-    let kept = kept_path(&url, (Conn { url: url.clone(), cookie: cookie.clone() }).ship());
+    let ship = (Conn { url: url.clone(), cookie: cookie.clone() }).ship().to_owned();
+    let kept = kept_path(&url, &ship);
+    let accounts_dir = session_path().as_deref().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf);
+    bg_clear(&url, &ship);
     // and the copy of the session a mount of this ship was started with: a ship that is away now never ends it, and it would stay good on disk
     crate::mounts::forget_session(&url);
-    let kept_after = kept.clone();
+    let (url_after, ship_after, kept_after, dir_after) = (url.clone(), ship.clone(), kept.clone(), accounts_dir.clone());
     // asked once and not waited for: a ship that is away keeps the session until it lapses
     let spawned = std::thread::Builder::new().name("sign-out".to_owned()).spawn(move || {
         // what still waits is sent first, while the session is good and the kept tree is still on disk for `kept_link`
-        let c = Conn { url: url.clone(), cookie: cookie.clone() };
+        let c = Conn { url: url_after.clone(), cookie: cookie.clone() };
         if !c.queue().is_empty() || !c.ops().is_empty() {
             let _ = c.send_waiting_inner(&std::sync::atomic::AtomicBool::new(false), false);
         }
-        if let Some(kept) = kept_after {
-            let _ = std::fs::remove_file(kept);
-        }
-        let _ = ship_agent().post(&format!("{url}/~/logout")).timeout(Duration::from_secs(10)).set("cookie", &cookie).set("origin", &url).send_string("");
+        remove_kept_if_inactive(dir_after.as_deref(), &url_after, &ship_after, kept_after);
+        let _ = ship_agent().post(&format!("{url_after}/~/logout")).timeout(Duration::from_secs(10)).set("cookie", &cookie).set("origin", &url_after).send_string("");
     });
-    if spawned.is_err()
-        && let Some(kept) = kept
-    {
-        let _ = std::fs::remove_file(kept);
+    if spawned.is_err() {
+        remove_kept_if_inactive(accounts_dir.as_deref(), &url, &ship, kept);
     }
 }
 
@@ -1399,7 +1463,10 @@ pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
     if var("XDG_CONFIG_HOME").is_none() {
         return Some(std::env::temp_dir().join("lattice-rune-tests").join("lattice-rune"));
     }
-    let base = var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|h| h.join(".config")))?;
+    let base = var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|h| h.join(".config")));
+    #[cfg(target_os = "windows")]
+    let base = base.or_else(|| var("APPDATA")).or_else(|| var("LOCALAPPDATA"));
+    let base = base?;
     Some(base.join("lattice-rune"))
 }
 
@@ -1441,9 +1508,8 @@ pub mod web {
         web_sys::window()?.local_storage().ok().flatten()
     }
 
-    /// One request, waited for: the answer's status and text.
-    // ponytail: a waited-for request stops the page until the ship answers. Each is short. An async fetch with its answer taken in `poll` is the step up when the pauses show
-    pub fn request(method: &str, url: &str, content_type: Option<&str>, accept: Option<&str>, body: Option<&str>) -> Result<(u16, String), String> {
+    /// One request, waited for: the answer's status, text, and final response URL.
+    pub(super) fn request_with_url(method: &str, url: &str, content_type: Option<&str>, accept: Option<&str>, body: Option<&str>) -> Result<(u16, String, String), String> {
         let js = |e: wasm_bindgen::JsValue| e.as_string().unwrap_or_else(|| "the ship could not be reached".into());
         let x = web_sys::XmlHttpRequest::new().map_err(js)?;
         x.open_with_async(method, url, false).map_err(js)?;
@@ -1453,7 +1519,15 @@ pub mod web {
             }
         }
         x.send_with_opt_str(body).map_err(|_| "the ship could not be reached".to_owned())?;
-        Ok((x.status().map_err(js)?, x.response_text().map_err(js)?.unwrap_or_default()))
+        let final_url = x.response_url();
+        Ok((x.status().map_err(js)?, x.response_text().map_err(js)?.unwrap_or_default(), final_url))
+    }
+
+    /// One request, waited for: the answer's status and text.
+    // ponytail: a waited-for request stops the page until the ship answers. Each is short. An async fetch with its answer taken in `poll` is the step up when the pauses show
+    pub fn request(method: &str, url: &str, content_type: Option<&str>, accept: Option<&str>, body: Option<&str>) -> Result<(u16, String), String> {
+        let (code, text, _) = request_with_url(method, url, content_type, accept, body)?;
+        Ok((code, text))
     }
 
     /// The session of a page the ship served: the ship is the page's own
@@ -1471,7 +1545,11 @@ pub mod web {
             return None;
         }
         // the cookie is the browser's and is never seen here. Only its name's part is made up, for `ship` to read
-        let name = request("GET", &format!("{url}/~/name"), None, None, None).ok().map(|(_, t)| t.trim().to_owned()).filter(|t| super::ship_name(t).is_some()).unwrap_or_else(|| "ship".into());
+        let name = request("GET", &format!("{url}/~/name"), None, None, None)
+            .ok()
+            .filter(|(code, _)| (200..300).contains(code))
+            .and_then(|(_, t)| super::ship_name(&t))
+            .unwrap_or_else(|| "ship".into());
         Some(super::Conn { url, cookie: format!("urbauth-{name}=the-browsers") })
     }
 
@@ -1634,6 +1712,42 @@ pub fn sse_events(buf: &mut String) -> Vec<(String, String)> {
     while let Some(end) = buf.find("\n\n") {
         let (mut name, mut data) = (String::new(), Vec::new());
         for ln in buf[..end].split('\n') {
+            if let Some(n) = ln.strip_prefix("event:") {
+                name = n.trim().to_owned();
+            } else if let Some(d) = ln.strip_prefix("data:") {
+                data.push(d.strip_prefix(' ').unwrap_or(d).trim_end_matches('\r'));
+            }
+        }
+        let data = data.join("\n");
+        buf.drain(..end + 2);
+        if !name.is_empty() {
+            out.push((name, data));
+        }
+    }
+    out
+}
+
+/// Appends raw SSE bytes while normalizing `\r\n` pairs to `\n` without splitting UTF-8 sequences.
+#[cfg(not(target_arch = "wasm32"))]
+fn push_sse_bytes(buf: &mut Vec<u8>, chunk: &[u8]) {
+    for &b in chunk {
+        if b == b'\n' && buf.last() == Some(&b'\r') {
+            *buf.last_mut().unwrap() = b'\n';
+        } else {
+            buf.push(b);
+        }
+    }
+}
+
+/// Decodes complete `\n\n`-delimited SSE event frames from a raw byte buffer so multibyte UTF-8
+/// characters split across reads are never corrupted.
+#[cfg(not(target_arch = "wasm32"))]
+fn sse_events_bytes(buf: &mut Vec<u8>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    while let Some(end) = buf.windows(2).position(|w| w == b"\n\n") {
+        let frame = String::from_utf8_lossy(&buf[..end]);
+        let (mut name, mut data) = (String::new(), Vec::new());
+        for ln in frame.split('\n') {
             if let Some(n) = ln.strip_prefix("event:") {
                 name = n.trim().to_owned();
             } else if let Some(d) = ln.strip_prefix("data:") {
@@ -2201,10 +2315,11 @@ fn moved(path: &str, at: &str, to: &str) -> Option<String> {
 pub fn enqueue_op(ops: &mut Vec<QueuedOp>, saves: &mut Queue, op: QueuedOp) {
     match &op {
         // a page made away and deleted away was never the ship's: its save goes, and there is nothing to send
-        QueuedOp::Del(name) | QueuedOp::DelPage(name) if saves.get(name).is_some_and(|q| q.is_new) => {
+        QueuedOp::DelPage(name) if saves.get(name).is_some_and(|q| q.is_new) => {
             saves.remove(name);
             return;
         }
+        // a subtree delete drops queued saves at or under `name` and still enqueues `Del(name)` in case the ship holds children under it
         QueuedOp::Del(name) => saves.retain(|k, _| queued_know(k).is_some() || moved(k, name, "").is_none()),
         // the page's own save goes with it, and those of the pages under it stay: so do those pages
         QueuedOp::DelPage(name) => drop(saves.remove(name)),
@@ -2316,7 +2431,7 @@ pub fn drop_sent(q: &mut Queue, name: &str, sent: &Queued) {
 /// not answer, or it has ended the session. Any other refusal is of that one save.
 #[cfg(not(target_arch = "wasm32"))]
 fn stops_all(why: &str) -> bool {
-    gone(why) || why.starts_with("401")
+    gone(why) || lapsed(why)
 }
 
 /// A file locked until it is dropped, made if it is not there: whoever else asks for it, in this
@@ -2790,19 +2905,23 @@ pub fn comment_order(comments: &[ForumComment]) -> Vec<(usize, &ForumComment)> {
         }
     }
     let mut out = Vec::with_capacity(comments.len());
+    let mut visited: std::collections::HashSet<u64> = std::collections::HashSet::with_capacity(comments.len());
     let mut stack: Vec<(usize, &ForumComment)> = comments.iter().filter(|c| c.parent.is_none_or(|p| !ids.contains(&p) || p == c.id)).rev().map(|c| (0, c)).collect();
     while let Some((depth, c)) = stack.pop() {
-        out.push((depth, c));
-        if out.len() > comments.len() {
-            break;
+        if !visited.insert(c.id) {
+            continue;
         }
+        out.push((depth, c));
         if let Some(kids) = under.get(&c.id) {
-            stack.extend(kids.iter().rev().map(|k| (depth + 1, *k)));
+            stack.extend(kids.iter().rev().filter(|k| !visited.contains(&k.id)).map(|k| (depth + 1, *k)));
         }
     }
     // what a loop of parents left out is still read
-    let seen: std::collections::HashSet<u64> = out.iter().map(|(_, c)| c.id).collect();
-    out.extend(comments.iter().filter(|c| !seen.contains(&c.id)).map(|c| (0, c)));
+    for c in comments {
+        if visited.insert(c.id) {
+            out.push((0, c));
+        }
+    }
     out
 }
 
@@ -2891,9 +3010,22 @@ pub fn board_key(typed: &str, own: &str) -> Result<(String, Option<u64>), String
     if parts.len() >= 2 && parts[1] == "forum" {
         parts.remove(1);
     }
+    let parse_post = |post: &str| -> Option<u64> {
+        if post.is_empty() || !post.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return None;
+        }
+        if post.starts_with('.') || post.ends_with('.') || post.contains("..") {
+            return None;
+        }
+        let digits: String = post.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            return None;
+        }
+        digits.parse::<u64>().ok()
+    };
     let (ship, name, post) = match parts[..] {
         [ship, name] => (ship, name, None),
-        [ship, name, post] => (ship, name, Some(post.parse::<u64>().map_err(|_| why())?)),
+        [ship, name, post] => (ship, name, Some(parse_post(post).ok_or_else(why)?)),
         _ => return Err(why()),
     };
     let ship = ship_name(ship).filter(|_| ship.starts_with('~')).ok_or_else(why)?;
@@ -2924,6 +3056,13 @@ pub fn forum_tags(typed: &str) -> Result<Vec<String>, String> {
         return Err("a thread carries five tags at most".into());
     }
     Ok(out)
+}
+
+/// Appends `param` to `path` after stripping any `#fragment`, using `&` if a query already exists.
+fn append_query_param(path: &str, param: &str) -> String {
+    let base = path.split('#').next().unwrap_or(path);
+    let sep = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{sep}{param}")
 }
 
 impl Conn {
@@ -2974,10 +3113,11 @@ impl Conn {
             None => save(name, &q.base.map_or(String::new(), |b| format!("&base={b}"))),
         };
         let why = match tried {
+            Ok(_) if know.is_some() => return Sent::Done { rev: 0, kept: None },
             Ok(text) => {
                 return match serde_json::from_str::<Saved>(&text) {
                     Ok(a) => Sent::Done { rev: self.rev_after(name, body, a.rev), kept: (a.conflicted && !a.kept.is_empty()).then_some(a.kept) },
-                    Err(e) => Sent::Stop(format!("the ship's answer was not read: {e}")),
+                    Err(e) => Sent::Stop(format!("200: the ship's answer was not read: {e}")),
                 }
             }
             // a 403 is the ship refusing this page for good (a link shared to read) unless the session itself is turned away. The two are told apart below: the text is kept aside only if the ship takes that save, and a session turned away is refused that too, so the save stays waiting
@@ -3141,15 +3281,15 @@ impl Conn {
             Err(ureq::Error::Status(code, _)) => return Err(format!("{code}: no stream")),
             Err(e) => return Err(e.to_string()),
         };
-        let (mut rd, mut buf, mut chunk) = (resp.into_reader(), String::new(), [0u8; 4096]);
+        let (mut rd, mut buf, mut chunk) = (resp.into_reader(), Vec::<u8>::new(), [0u8; 4096]);
         loop {
             let n = match rd.read(&mut chunk) {
-                Ok(0) | Err(_) => return Ok(()),
+                Ok(0) => return Ok(()),
+                Err(e) => return Err(e.to_string()),
                 Ok(n) => n,
             };
-            // ponytail: a character cut in two by the end of a read is spoiled. Bytes kept over to the next read if a stream ever carries much that is not ASCII
-            buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
-            let events = sse_events(&mut buf);
+            push_sse_bytes(&mut buf, &chunk[..n]);
+            let events = sse_events_bytes(&mut buf);
             // an event that never ends is not kept for ever
             if buf.len() > SSE_MOST {
                 return Err("the stream sent an event too long to keep".into());
@@ -3204,7 +3344,7 @@ impl Conn {
         {
             // a read that hears nothing for two minutes is a dead one, since the ship ends each stream itself after about eighty seconds
             let (mut registered, mut bumped) = (false, false);
-            self.sse(&format!("{}/grubbery/api/keep{base}/beacon/rev", self.url), 120, |name, data| {
+            let res = self.sse(&format!("{}/grubbery/api/keep{base}/beacon/rev", self.url), 120, |name, data| {
                 let Some(ev) = beacon_of(name, data) else { return keep() };
                 match &ev {
                     Beacon::Rev { old: true, .. } => registered = true,
@@ -3212,8 +3352,12 @@ impl Conn {
                     _ => {}
                 }
                 on(ev)
-            })?;
-            Ok((registered, bumped))
+            });
+            match res {
+                Ok(()) => Ok((registered, bumped)),
+                Err(_) if registered => Ok((registered, bumped)),
+                Err(e) => Err(e),
+            }
         }
     }
 
@@ -3353,19 +3497,35 @@ impl Conn {
     pub fn explore(&self, x_path: &str, raw: bool) -> Result<(String, crate::explorer::View), String> {
         let mut cur = crate::explorer::normalize_path(x_path)?;
         for _ in 0..4 {
-            let query = if raw && cur.ends_with('/') { "?raw=1" } else { "" };
-            let full = format!("{}{cur}{query}", self.url);
+            let path_only = cur.split(['?', '#']).next().unwrap_or(&cur);
+            let req_path = if raw && path_only.ends_with('/') {
+                append_query_param(&cur, "raw=1")
+            } else {
+                cur.split('#').next().unwrap_or(&cur).to_owned()
+            };
+            let full = format!("{}{req_path}", self.url);
             #[cfg(target_arch = "wasm32")]
             {
-                let (code, body) = web::request("GET", &full, None, None, None)?;
+                let (code, body, final_url) = web::request_with_url("GET", &full, None, None, None)?;
                 if code == 0 {
                     return Err("the ship could not be reached".into());
                 }
                 if code >= 400 && code != 403 {
                     return Err(format!("{code}: {body}"));
                 }
-                let view = crate::explorer::parse_response(&cur, code, &body);
-                return Ok((cur, view));
+                let final_path = if !final_url.is_empty() {
+                    let tail = final_url.strip_prefix(self.url.as_str()).unwrap_or(&final_url);
+                    let without_q = tail.split(['?', '#']).next().unwrap_or(tail);
+                    if without_q.starts_with("/apps/lattice/x") {
+                        crate::explorer::normalize_path(without_q).unwrap_or_else(|_| cur.clone())
+                    } else {
+                        cur.clone()
+                    }
+                } else {
+                    cur.clone()
+                };
+                let view = crate::explorer::parse_response(&final_path, code, &body);
+                return Ok((final_path, view));
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -3375,9 +3535,9 @@ impl Conn {
                             return Err(format!("{}: redirect with no location", r.status()));
                         };
                         if !loc.starts_with("/apps/lattice/x") {
-                            return Err(format!("unexpected explorer redirect: {loc}"));
+                            return Err(format!("{}: unexpected explorer redirect to {loc}", r.status()));
                         }
-                        cur = crate::explorer::normalize_path(loc.split('?').next().unwrap_or(&loc))?;
+                        cur = crate::explorer::normalize_path(loc.split(['?', '#']).next().unwrap_or(&loc))?;
                         continue;
                     }
                     Ok(r) => {
@@ -3403,10 +3563,14 @@ impl Conn {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn explore_raw(&self, x_path: &str) -> Result<Vec<u8>, String> {
         let clean = crate::explorer::normalize_path(x_path)?;
-        let full = format!("{}{clean}?data", self.url);
+        let full = format!("{}{}", self.url, append_query_param(&clean, "data"));
         let mut out = Vec::new();
         match ship_agent().get(&full).timeout(Duration::from_secs(60)).set("cookie", &self.cookie).call() {
-            Ok(r) if (300..400).contains(&r.status()) => Err(format!("{}: redirect", r.status())),
+            Ok(r) if (300..400).contains(&r.status()) => {
+                let loc = r.header("location").unwrap_or("");
+                let to = if loc.is_empty() { String::new() } else { format!(" to {loc}") };
+                Err(format!("{}: redirect{to}", r.status()))
+            }
             Ok(r) => {
                 use std::io::Read;
                 r.into_reader().take(ANSWER_LIMIT.saturating_add(1)).read_to_end(&mut out).map_err(|e| e.to_string())?;
@@ -3437,7 +3601,11 @@ impl Conn {
         {
             let req = ship_agent().post(&format!("{}/apps/lattice/key-mint", self.url)).timeout(Duration::from_secs(30)).set("cookie", &self.cookie).set("origin", &self.url).set("content-type", "application/json");
             let text = match req.send_string(&ask.to_string()) {
-                Ok(r) if (300..400).contains(&r.status()) => return Err(format!("{}: redirect", r.status())),
+                Ok(r) if (300..400).contains(&r.status()) => {
+                    let loc = r.header("location").unwrap_or("");
+                    let to = if loc.is_empty() { String::new() } else { format!(" to {loc}") };
+                    return Err(format!("{}: redirect{to}", r.status()));
+                }
                 Ok(r) => read_text(r, ANSWER_LIMIT)?,
                 Err(ureq::Error::Status(code, r)) => return Err(format!("{code}: {}", r.into_string().unwrap_or_default())),
                 Err(e) => return Err(e.to_string()),
@@ -3507,6 +3675,9 @@ impl Conn {
             }
             let _held = send_lock();
             let _file = self.sending_lock();
+            if held_by(&self.ops(), &name) {
+                continue;
+            }
             let Some(item) = self.queue().get(&name).cloned() else { continue };
             if item.tries >= MAX_RETRIES {
                 continue;
@@ -3515,7 +3686,7 @@ impl Conn {
                 // a ship that is away, or a session it has ended, takes none of the rest either. Any other refusal is of this one save, and the rest go. A 504 for a link is the ship saying the link's host did not answer (`+link-write` in app.hoon): the ship itself is here
                 Sent::Stop(why) if stops_all(&why) && !(why.starts_with("504") && self.kept_link(&name)) => break,
                 Sent::Stop(why) => {
-                    if !gone(&why) && !why.starts_with("401") {
+                    if !gone(&why) && !lapsed(&why) {
                         let _ = self.change_waiting(|_, q| {
                             if let Some(cur) = q.get_mut(&name).filter(|cur| *cur == &item) {
                                 cur.tries = cur.tries.saturating_add(1);
@@ -3545,8 +3716,17 @@ impl Conn {
     /// a save that waits is nowhere else.
     pub fn change_waiting(&self, change: impl FnOnce(&mut Vec<QueuedOp>, &mut Queue)) -> Result<(Vec<QueuedOp>, Queue), String> {
         let path = queue_path(&self.url, self.ship()).ok_or("no home directory")?;
+        let ops_file = ops_path(&self.url, self.ship()).ok_or("no home directory")?;
         let _held = waiting_lock(&path);
-        let (was_ops, was) = (self.ops(), self.queue());
+        fn load_strict<T: serde::de::DeserializeOwned + Default>(p: &std::path::Path) -> Result<T, String> {
+            match std::fs::read(p) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+                Err(e) => Err(format!("{}: {e}", p.display())),
+                Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", p.display())),
+            }
+        }
+        let was_ops: Vec<QueuedOp> = load_strict(&ops_file)?;
+        let was: Queue = load_strict(&path)?;
         let (mut ops, mut q) = (was_ops.clone(), was.clone());
         change(&mut ops, &mut q);
         let ops_changed = ops != was_ops;
@@ -3639,6 +3819,7 @@ impl Conn {
 
     /// Signs out of the ship at `url`, whichever is in front in the file: another window may have brought another there.
     pub fn forget_of(url: &str) {
+        bg_clear_url(url);
         if cfg!(test) {
             return;
         }
@@ -3651,8 +3832,6 @@ impl Conn {
         {
             end_session(gone.url, gone.cookie);
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = url;
     }
 
     /// Signs out of the ship in front: its session is let go, and the others signed in stay.
@@ -3743,7 +3922,11 @@ impl Conn {
                 None => req.call(),
             };
             match res {
-                Ok(r) if (300..400).contains(&r.status()) => Err(format!("{}: the ship sent this elsewhere. Lattice may be starting", r.status())),
+                Ok(r) if (300..400).contains(&r.status()) => {
+                    let loc = r.header("location").unwrap_or("");
+                    let to = if loc.is_empty() { String::new() } else { format!(" ({loc})") };
+                    Err(format!("{}: the ship sent this elsewhere{to}. Lattice may be starting", r.status()))
+                }
                 // the ship answered, so it is not away: an answer cut short is said as one, with its status
                 Ok(r) => read_text(r, ANSWER_LIMIT),
                 Err(ureq::Error::Status(code, r)) => Err(format!("{code}: {}", r.into_string().unwrap_or_default())),
@@ -3862,8 +4045,9 @@ impl Conn {
     /// Read as the web client reads it: the dump, then the memories and the
     /// share modes, with a page the dump gave no body for read on its own.
     pub fn vault(&self, now: u64) -> Result<crate::vault::Built, String> {
+        let raw_dump = self.call_in(120, "GET", "page-dump", None).map_err(|e| format!("export failed: could not read the page tree: {e}"))?;
+        let dump: serde_json::Value = serde_json::from_str(&raw_dump).map_err(|e| format!("export failed: could not read the page tree: {e}"))?;
         let json = |path: &str| self.call_in(120, "GET", path, None).ok().and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
-        let dump = json("page-dump").ok_or("export failed: could not read the page tree")?;
         let source = |name: &str| self.page(name).ok().map(|p| p.body);
         Ok(crate::vault::build(&dump, json("know-all").as_ref(), json("page-scopes").as_ref(), &source, now, self.ship()))
     }
@@ -3876,24 +4060,45 @@ impl Conn {
     pub fn vault_restore(&self, a: &crate::vault::Archive) -> (String, bool) {
         let post = |q: String, body: &str| self.call_in(120, "POST", &q, Some(body));
         let (mut said, mut well) = (a.warnings.clone(), true);
+        let mut aborted: Option<String> = None;
+        let stop_on = |e: &str| lapsed(e) || gone(e);
         let mut saved = std::collections::BTreeSet::new();
         if a.page_files > 0 {
             for d in crate::vault::folders(&a.pages) {
-                let _ = post(format!("folder-new?name={}", enc(&d)), "");
+                if let Err(e) = post(format!("folder-new?name={}", enc(&d)), "")
+                    && stop_on(&e)
+                {
+                    aborted = Some(e);
+                    break;
+                }
             }
             let mut failed = Vec::new();
-            for part in a.pages.chunks(50) {
-                // the ship refuses an empty body
-                let body = |p: &crate::vault::PageIn| if p.body.is_empty() { "\n".to_owned() } else { p.body.clone() };
-                let items: Vec<(String, &str, String)> = part.iter().map(|p| (p.name.clone(), p.kind, body(p))).collect();
-                if self.save_batch(&items).is_ok() {
-                    saved.extend(part.iter().map(|p| p.name.clone()));
-                    continue;
-                }
-                for p in part {
-                    match post(format!("page-save?name={}&type={}", enc(&p.name), p.kind), &body(p)) {
-                        Ok(_) => drop(saved.insert(p.name.clone())),
-                        Err(_) => failed.push(p.name.clone()),
+            if aborted.is_none() {
+                'chunks: for part in a.pages.chunks(50) {
+                    // the ship refuses an empty body
+                    let body = |p: &crate::vault::PageIn| if p.body.is_empty() { "\n".to_owned() } else { p.body.clone() };
+                    let items: Vec<(String, &str, String)> = part.iter().map(|p| (p.name.clone(), p.kind, body(p))).collect();
+                    match self.save_batch(&items) {
+                        Ok(_) => {
+                            saved.extend(part.iter().map(|p| p.name.clone()));
+                            continue;
+                        }
+                        Err(e) if stop_on(&e) => {
+                            aborted = Some(e);
+                            break 'chunks;
+                        }
+                        Err(_) => {}
+                    }
+                    for p in part {
+                        match post(format!("page-save?name={}&type={}", enc(&p.name), p.kind), &body(p)) {
+                            Ok(_) => drop(saved.insert(p.name.clone())),
+                            Err(e) if stop_on(&e) => {
+                                failed.push(p.name.clone());
+                                aborted = Some(e);
+                                break 'chunks;
+                            }
+                            Err(_) => failed.push(p.name.clone()),
+                        }
                     }
                 }
             }
@@ -3914,40 +4119,65 @@ impl Conn {
                 bits.push(format!("{} share mode or name entries ignored (no restored page)", plan.dropped));
             }
             said.push(bits.join(", "));
-            // the ship answers a batch before every page of it is there to
-            // be marked, so what it says is not there is asked for again
-            let post = |q: String, body: &str| {
-                let mut tries = 0;
-                loop {
-                    match post(q.clone(), body) {
-                        Err(e) if e.starts_with("404") && tries < 5 => {
-                            tries += 1;
-                            pause(Duration::from_secs(1));
+            if aborted.is_none() {
+                // the ship answers a batch before every page of it is there to
+                // be marked, so what it says is not there is asked for again
+                let post_retry = |q: String, body: &str| {
+                    let mut tries = 0;
+                    loop {
+                        match post(q.clone(), body) {
+                            Err(e) if e.starts_with("404") && tries < 5 => {
+                                tries += 1;
+                                pause(Duration::from_secs(1));
+                            }
+                            r => return r,
                         }
-                        r => return r,
                     }
-                }
-            };
-            // the marks first: a page must not be shared a moment before it is marked
-            let mut tally = |what: &str, bad: usize| {
-                if bad > 0 {
-                    well = false;
-                    said.push(format!("{what}: {bad} failed"));
-                }
-            };
-            tally("sensitive marks", plan.sensitive.iter().filter(|p| post(format!("page-sensitive?name={}&on=1", enc(p)), "").is_err()).count());
-            tally("share modes", plan.share.iter().filter(|(n, m)| post(format!("page-share?name={}&mode={}", enc(n), enc(m)), "").is_err()).count());
-            // a move to the same path is how the ship sets a display name
-            tally("display names", plan.names.iter().filter(|(p, d)| post(format!("page-move?from={}&to={}&dname={}", enc(p), enc(p), enc(d)), "").is_err()).count());
+                };
+                // the marks first: a page must not be shared a moment before it is marked
+                let mut run_meta = |what: &str, reqs: Vec<String>, aborted: &mut Option<String>| {
+                    if aborted.is_some() {
+                        return;
+                    }
+                    let mut bad = 0usize;
+                    for q in reqs {
+                        if let Err(e) = post_retry(q, "") {
+                            bad += 1;
+                            if stop_on(&e) {
+                                *aborted = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if bad > 0 {
+                        well = false;
+                        said.push(format!("{what}: {bad} failed"));
+                    }
+                };
+                run_meta("sensitive marks", plan.sensitive.iter().map(|p| format!("page-sensitive?name={}&on=1", enc(p))).collect(), &mut aborted);
+                run_meta("share modes", plan.share.iter().map(|(n, m)| format!("page-share?name={}&mode={}", enc(n), enc(m))).collect(), &mut aborted);
+                // a move to the same path is how the ship sets a display name
+                run_meta("display names", plan.names.iter().map(|(p, d)| format!("page-move?from={}&to={}&dname={}", enc(p), enc(p), enc(d))).collect(), &mut aborted);
+            }
         }
-        if let Some(know) = &a.know {
+        if let Some(know) = &a.know
+            && aborted.is_none()
+        {
             match post("know-import".into(), know) {
                 Ok(_) => said.push("memories restored".into()),
                 Err(e) => {
                     well = false;
-                    said.push(format!("the memories were not restored: {e}"));
+                    if stop_on(&e) {
+                        aborted = Some(e);
+                    } else {
+                        said.push(format!("the memories were not restored: {e}"));
+                    }
                 }
             }
+        }
+        if let Some(e) = aborted {
+            well = false;
+            said.push(format!("restore stopped: {e}"));
         }
         (said.join(". "), well)
     }
@@ -3978,9 +4208,9 @@ impl Conn {
         let claim = base.map_or(String::new(), |b| format!("&base={b}&cas=1"));
         let new = if fresh { "&new=1" } else { "" };
         let q = format!("page-save?name={}&type={}&by=rune{claim}{new}", enc(&p.name), enc(&p.kind));
-        // an answer that cannot be read is still an answer: the ship took the save or refused it, and is not away. Said with a status, so the save is not kept to be sent a second time
-        let s: Saved = serde_json::from_str(&self.call("POST", &q, Some(&p.body))?).map_err(|e| format!("200: the ship's answer to the save could not be read: {e}"))?;
         let body = if p.body.is_empty() { "\n" } else { p.body.as_str() };
+        // an answer that cannot be read is still an answer: the ship took the save or refused it, and is not away. Said with a status, so the save is not kept to be sent a second time
+        let s: Saved = serde_json::from_str(&self.call("POST", &q, Some(body))?).map_err(|e| format!("200: the ship's answer to the save could not be read: {e}"))?;
         Ok(self.rev_after(&p.name, body, s.rev))
     }
 
@@ -4058,7 +4288,10 @@ impl Conn {
                 let path = to.strip_prefix(self.url.as_str()).unwrap_or(to);
                 match path.strip_prefix("/apps/lattice") {
                     Some(rest) if rest.is_empty() || rest.starts_with(['/', '?', '#']) => Ok(r),
-                    _ => Err(format!("{}: the ship sent this elsewhere. Lattice may be starting", r.status())),
+                    _ => {
+                        let dest = if to.is_empty() { String::new() } else { format!(" ({to})") };
+                        Err(format!("{}: the ship sent this elsewhere{dest}. Lattice may be starting", r.status()))
+                    }
                 }
             }
             Ok(r) => Ok(r),
@@ -6088,8 +6321,15 @@ mod tests {
         // a page made away and deleted away leaves nothing to send
         let (mut ops2, mut q2) = (Vec::new(), Queue::new());
         enqueue(&mut q2, &page("scratch", "s"), None, true, 1);
-        enqueue_op(&mut ops2, &mut q2, QueuedOp::Del("scratch".into()));
+        enqueue_op(&mut ops2, &mut q2, QueuedOp::DelPage("scratch".into()));
         assert!(ops2.is_empty() && q2.is_empty());
+        // a subtree delete drops is_new saves under it and still enqueues Del in case the ship holds children
+        let (mut ops3, mut q3) = (Vec::new(), Queue::new());
+        enqueue(&mut q3, &page("scratch", "s"), None, true, 1);
+        enqueue(&mut q3, &page("scratch/child", "c"), None, true, 2);
+        enqueue_op(&mut ops3, &mut q3, QueuedOp::Del("scratch".into()));
+        assert!(q3.is_empty());
+        assert_eq!(ops3, [QueuedOp::Del("scratch".into())]);
         // the tree as read shows as it is once they are done
         let node = |path: &str, page: bool| Node { path: path.into(), page, ..Node::default() };
         let shown = ops_over(vec![node("notes", false), node("notes/a", true), node("notes/sub/b", true), node("notes-other", true), node("x", true)], &ops);
@@ -7381,5 +7621,154 @@ mod tests {
         assert!(parse_pruned(r#"{"moved":1,"rev":2}"#).is_empty());
         assert!(parse_pruned("ok").is_empty());
         assert!(parse_pruned("").is_empty());
+    }
+
+    #[test]
+    fn save_as_sends_newline_for_empty_body_and_know_save_skips_rev_after() {
+        let (url, log) = serve(|r| {
+            if r.path.contains("page-save?") {
+                assert_eq!(r.body, "\n", "empty page body must be sent as newline");
+                ok(r#"{"rev":1}"#)
+            } else if r.path.contains("know-save?") {
+                ok("ok")
+            } else {
+                answer("500 Internal Server Error", "", b"unexpected")
+            }
+        });
+        let c = conn(&url, "~zod");
+        let rev = c.save_as(&Page { name: "empty".into(), body: String::new(), kind: "md".into(), rev: 0 }, None, false).unwrap();
+        assert_eq!(rev, 1);
+
+        let sent = c.send_queued(&know_queue_name("project/a"), &Queued { kind: "md".into(), body: "fact".into(), ..Queued::default() });
+        assert_eq!(sent, Sent::Done { rev: 0, kept: None });
+        assert!(!log.lock().unwrap().iter().any(|r| r.path.contains("page-source")), "know save must not query page-source");
+    }
+
+    #[test]
+    fn redirect_location_lapsed_detection_and_queue_stop_without_burning_retries() {
+        let _home = Home::new("redirect-lapsed");
+        let (url, _) = serve(|_| answer("307 Temporary Redirect", "location: /~/login?redirect=/apps/lattice\r\n", b""));
+        let c = conn(&url, "~zod");
+
+        let call_err = c.call("GET", "streams", None).unwrap_err();
+        assert!(lapsed(&call_err), "call_url must include Location: {call_err}");
+        assert!(ship_seen(Err(call_err.clone()), 2).expired);
+        assert!(stops_all(&call_err));
+
+        let mint_err = c.key_mint(&serde_json::json!({"name": "a"})).unwrap_err();
+        assert!(lapsed(&mint_err), "key_mint must include Location: {mint_err}");
+
+        let exp_err = c.explore("/apps/lattice/x/~zod/", false).unwrap_err();
+        assert!(lapsed(&exp_err), "explore must include status and Location: {exp_err}");
+
+        let raw_err = c.explore_raw("/apps/lattice/x/~zod/file").unwrap_err();
+        assert!(lapsed(&raw_err), "explore_raw must include Location: {raw_err}");
+
+        let vault_err = match c.vault(10) {
+            Err(e) => e,
+            Ok(_) => panic!("expected vault error"),
+        };
+        assert!(vault_err.contains("/~/login"), "vault must preserve page-dump error: {vault_err}");
+
+        let mut q = Queue::new();
+        q.insert("note".into(), Queued { kind: "md".into(), body: "hi".into(), ..Queued::default() });
+        c.store_queue(&q).unwrap();
+        c.send_waiting(&std::sync::atomic::AtomicBool::new(false));
+        assert_eq!(c.queue()["note"].tries, 0, "lapsed 307 must stop queue draining without incrementing tries");
+    }
+
+    #[test]
+    fn change_waiting_refuses_corrupt_files_and_sse_byte_frames_preserve_split_utf8() {
+        let _home = Home::new("corrupt-waiting");
+        let c = conn("https://corrupt-q.test", "~zod");
+        let qp = queue_path(&c.url, c.ship()).unwrap();
+        write_private(&qp, b"{corrupt").unwrap();
+        let res = c.change_waiting(|_, q| {
+            q.insert("a".into(), Queued { kind: "md".into(), body: "x".into(), ..Queued::default() });
+        });
+        assert!(res.is_err(), "corrupt waiting file must fail change_waiting");
+        assert_eq!(std::fs::read(&qp).unwrap(), b"{corrupt", "corrupt file must not be overwritten");
+
+        // Split multibyte UTF-8 ("café" = 0xC3 0xA9) across two raw chunks.
+        let mut buf = Vec::new();
+        push_sse_bytes(&mut buf, b"event: here\r\ndata: caf\xc3");
+        assert!(sse_events_bytes(&mut buf).is_empty());
+        push_sse_bytes(&mut buf, b"\xa9\r\n\r\n");
+        assert_eq!(sse_events_bytes(&mut buf), vec![("here".to_owned(), "caf\u{e9}".to_owned())]);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn misc_api_guards_readers_ship_name_da_secs_board_key_comment_order_and_query_append() {
+        // Direct page grant preferred over folder grant in the same group.
+        let g = Group {
+            name: "team".into(),
+            ships: vec!["~nec".into()],
+            peek: vec!["/b/page/notes".into(), "/b/page/notes/today".into()],
+            make: vec![],
+            ship: None,
+            v: 2,
+        };
+        assert_eq!(readers(&[g], "notes/today"), vec![Reader { ship: "~nec".into(), edit: false, via: None }]);
+
+        // Reject hyphen-only and leading/trailing hyphen ship names.
+        for bad in ["~---", "---", "~-zod", "~zod-"] {
+            assert_eq!(ship_name(bad), None, "{bad}");
+        }
+
+        // da_secs rejects out-of-range / overflowing years safely.
+        assert_eq!(da_secs("~9223372036854775807.1.1..0.0.0"), None);
+        assert_eq!(da_secs("~-9223372036854775808.1.1..0.0.0"), None);
+
+        // board_key accepts dotted @ud post IDs and rejects malformed ones.
+        assert_eq!(board_key("urb://~nec/forum/general/1.000", "~zod").unwrap(), ("~nec/general".into(), Some(1000)));
+        assert_eq!(board_key("urb://~zod/forum/general/1.234.567", "~zod").unwrap(), ("general".into(), Some(1_234_567)));
+        assert!(board_key("urb://~nec/forum/general/1..0", "~zod").is_err());
+        assert!(board_key("urb://~nec/forum/general/.1", "~zod").is_err());
+
+        // comment_order handles cycle reachable from root without duplicates or breaking subsequent roots.
+        let c = |id: u64, parent: Option<u64>| ForumComment { id, parent, ..ForumComment::default() };
+        let cyc = [c(1, None), c(2, Some(1)), c(1, Some(2)), c(3, None), c(4, Some(3))];
+        let got: Vec<(usize, u64)> = comment_order(&cyc).into_iter().map(|(d, x)| (d, x.id)).collect();
+        assert_eq!(got, vec![(0, 1), (1, 2), (0, 3), (1, 4)]);
+
+        // append_query_param strips fragment and chooses '?' vs '&'.
+        assert_eq!(append_query_param("/apps/lattice/x/~zod/#top", "raw=1"), "/apps/lattice/x/~zod/?raw=1");
+        assert_eq!(append_query_param("/apps/lattice/x/~zod/?a=1#top", "raw=1"), "/apps/lattice/x/~zod/?a=1&raw=1");
+        assert_eq!(append_query_param("/apps/lattice/x/~zod/file?v=2#frag", "data"), "/apps/lattice/x/~zod/file?v=2&data");
+    }
+
+    #[test]
+    fn vault_restore_stops_early_on_lapsed_and_end_session_keeps_readded_cache() {
+        let (url, log) = serve(|_| answer("401 Unauthorized", "", b"no"));
+        let c = conn(&url, "~zod");
+        let a = crate::vault::Archive {
+            pages: (0..10)
+                .map(|i| crate::vault::PageIn { name: format!("p{i}"), kind: "md", body: "x\n".into() })
+                .collect(),
+            page_files: 10,
+            know: Some("{\"items\":[]}".into()),
+            ..Default::default()
+        };
+        let (msg, ok_flag) = c.vault_restore(&a);
+        assert!(!ok_flag);
+        assert!(msg.contains("restore stopped"), "{msg}");
+        assert_eq!(log.lock().unwrap().len(), 1, "must stop after first 401 without hitting remaining pages or know-import");
+
+        // remove_kept_if_inactive preserves kept cache if ship was re-added in accounts.json.
+        let home = Home::new("kept-readded");
+        let dir = home.0.clone();
+        let u = "https://readded.test";
+        let kept = kept_path(u, "~zod").unwrap();
+        write_private(&kept, b"{}").unwrap();
+        let mut all = crate::accounts::Accounts::default();
+        all.put(u, "urbauth-~zod=0v2", 20);
+        crate::accounts::store_at(&dir, &all).unwrap();
+        remove_kept_if_inactive(Some(&dir), u, "~zod", Some(kept.clone()));
+        assert!(kept.exists(), "active re-added account cache must not be deleted");
+        all.remove(u);
+        crate::accounts::store_at(&dir, &all).unwrap();
+        remove_kept_if_inactive(Some(&dir), u, "~zod", Some(kept.clone()));
+        assert!(!kept.exists(), "inactive account cache should be deleted");
     }
 }

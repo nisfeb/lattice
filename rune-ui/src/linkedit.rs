@@ -17,6 +17,29 @@ pub struct Open {
     steps: usize,
     /// The whole text as it read before the opening, as a sum of it: what taking the opening back must give.
     before: u64,
+    /// Whether `open` appended a trailing escape backslash at the end of the label.
+    escaped_tail: bool,
+}
+
+/// Backslashes in an opened link's label that `md::label_escapes` added:
+/// before `[`, before `](`, and at the end when the opening added one.
+fn label_unescapes(text: &str, escaped_tail: bool) -> Vec<usize> {
+    let b = text.as_bytes();
+    let (mut out, mut run) = (Vec::new(), 0usize);
+    for p in 0..b.len() {
+        if b[p] == b'\\' {
+            run += 1;
+            continue;
+        }
+        if (b[p] == b'[' || (b[p] == b']' && b.get(p + 1) == Some(&b'('))) && run % 2 == 1 {
+            out.push(p - 1);
+        }
+        run = 0;
+    }
+    if escaped_tail && run >= 2 && run % 2 == 0 {
+        out.push(b.len() - 1);
+    }
+    out
 }
 
 /// A sum of a text, to tell it from another.
@@ -56,13 +79,14 @@ pub fn open(e: &mut TextEdit) -> Option<Open> {
     let caret = e.focus;
     let before = sum(&e.text);
     // one step of the history, so that leaving the link untouched can take the whole of it back (`close`)
-    let b = e.undo_group(|e| {
+    let (b, escaped_tail) = e.undo_group(|e| {
         e.set_selection(a, b);
         e.set_link(None);
         // a bracket in the label that would end it early, or open a label of its own, is escaped as it is
         // when the page is written (`md::label_escapes`): open or shut, the page is the same text. Last
         // first, so each place is still where it was counted
         let escapes = crate::md::label_escapes(&e.text[a..b]);
+        let escaped_tail = escapes.last() == Some(&(b - a));
         for at in escapes.iter().rev() {
             e.set_caret(a + at);
             e.insert("\\");
@@ -73,11 +97,11 @@ pub fn open(e: &mut TextEdit) -> Option<Open> {
         e.set_caret(a);
         e.insert("[");
         e.set_caret(caret + 1);
-        b
+        (b, escaped_tail)
     });
     let tail = e.text.len() - (b + 1 + url.len() + 3);
     let end = e.text.len() - tail;
-    Some(Open { start: a, tail, opened: e.text.get(a..end).map_or(0, sum), steps: e.history_len().0, before })
+    Some(Open { start: a, tail, opened: e.text.get(a..end).map_or(0, sum), steps: e.history_len().0, before, escaped_tail })
 }
 
 /// Whether the caret, or either end of a selection, has left an opened link.
@@ -94,9 +118,7 @@ pub fn close(e: &mut TextEdit, o: Open) {
     let Some(end) = o.end(e.text.len()).filter(|end| e.text.is_char_boundary(o.start) && e.text.is_char_boundary(*end)) else { return };
     let Some((label, url)) = literal(&e.text[o.start..end]).map(|(n, u)| (n, u.to_owned())) else { return };
     let (anchor, focus) = (e.anchor, e.focus);
-    // a caret past the link moved back by what was taken out
-    let gone = end - o.start - label;
-    let moved = |c: usize| if c >= end { c - gone } else { c.min(o.start) };
+    let old_len = e.text.len();
     // only when the opening is still the history's last step. Text typed in the link and taken out again reads the same and is not: an undo would then bring the typing back
     // nothing was typed in it, by what it reads as and by the history's count: the opening is taken back, and the history is as it was before the caret came. Opened and closed as two edits, each pass of the caret left two steps to undo, and the first undo of them took the link's address away
     let mut back = sum(&e.text[o.start..end]) == o.opened && e.history_len().0 == o.steps;
@@ -109,16 +131,25 @@ pub fn close(e: &mut TextEdit, o: Open) {
         }
     }
     if !back {
-        // what follows the label, then the bracket before it, then the link over what is left, as one step
+        // what follows the label, then any label escapes, then the bracket before it, then the link over what is left, as one step
+        let unescapes = label_unescapes(&e.text[o.start + 1..o.start + 1 + label], o.escaped_tail);
+        let clean = label - unescapes.len();
         e.undo_group(|e| {
             e.set_selection(o.start + 1 + label, end);
             e.insert("");
+            for &at in unescapes.iter().rev() {
+                e.set_selection(o.start + 1 + at, o.start + 1 + at + 1);
+                e.insert("");
+            }
             e.set_selection(o.start, o.start + 1);
             e.insert("");
-            e.set_selection(o.start, o.start + label);
+            e.set_selection(o.start, o.start + clean);
             e.set_link(Some(&url));
         });
     }
+    // a caret past the link moved back by what was taken out
+    let gone = old_len.saturating_sub(e.text.len());
+    let moved = |c: usize| if c >= end { c - gone } else { c.min(o.start) };
     e.set_selection(moved(anchor), moved(focus));
 }
 
@@ -227,8 +258,8 @@ mod tests {
         close(&mut e, o);
         assert_eq!((e.text.as_str(), links(&e)), ("go [there](u now", vec![]));
         // and a range that no longer fits the text does nothing
-        close(&mut e, Open { start: 40, tail: 0, opened: 0, steps: 0, before: 0 });
-        close(&mut e, Open { start: 0, tail: 400, opened: 0, steps: 0, before: 0 });
+        close(&mut e, Open { start: 40, tail: 0, opened: 0, steps: 0, before: 0, escaped_tail: false });
+        close(&mut e, Open { start: 0, tail: 400, opened: 0, steps: 0, before: 0, escaped_tail: false });
         assert_eq!(e.text, "go [there](u now");
     }
 
@@ -292,5 +323,38 @@ mod tests {
         // left untouched, the opening is taken back whole: the text and the link are as they were
         assert_eq!((e.text.as_str(), links(&e)), ("see a[b](c now", vec![(4, 10, "http://u".to_owned())]));
         assert_eq!(crate::md::emit(&e.text, e.marks(), &[P], &[]), shut);
+    }
+
+    #[test]
+    fn editing_url_of_link_with_escaped_label_unescapes_cleanly_on_close() {
+        use rune::Block::Paragraph as P;
+        let mut e = edit("see a[b](c now", vec![MarkRange::new(4..10, Mark::Link("http://u".into()))], 8);
+        let o = open(&mut e).expect("the caret is in the link");
+        assert_eq!(e.text, "see [a\\[b\\](c](http://u) now");
+        // edit the URL so close takes the !back path
+        let at = e.text.find("http://u").unwrap() + 7;
+        e.set_selection(at, at + 1);
+        e.insert("v");
+        // move caret to end of text after the link
+        e.set_caret(e.text.len());
+        assert!(left(&e, o));
+        close(&mut e, o);
+        assert_eq!(e.text, "see a[b](c now");
+        assert_eq!(links(&e), vec![(4, 10, "http://v".to_owned())]);
+        assert_eq!(e.focus, e.text.len(), "caret past the link tracks removed escape backslashes");
+        assert_eq!(crate::md::emit(&e.text, e.marks(), &[P], &[]), "see [a\\[b\\](c](http://v) now\n");
+
+        // a trailing backslash in a label is also unescaped cleanly when URL changes
+        let mut e = edit("go a\\ now", vec![MarkRange::new(3..5, Mark::Link("http://u".into()))], 4);
+        let o = open(&mut e).unwrap();
+        assert_eq!(e.text, "go [a\\\\](http://u) now");
+        let at = e.text.find("http://u").unwrap() + 7;
+        e.set_selection(at, at + 1);
+        e.insert("v");
+        e.set_caret(e.text.len());
+        close(&mut e, o);
+        assert_eq!(e.text, "go a\\ now");
+        assert_eq!(links(&e), vec![(3, 5, "http://v".to_owned())]);
+        assert_eq!(e.focus, e.text.len());
     }
 }

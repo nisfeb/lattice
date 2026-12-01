@@ -35,6 +35,64 @@ pub fn scope(share: Option<&str>) -> &'static str {
     }
 }
 
+fn unescape_xml(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp..];
+        let (ch, skip) = if tail.starts_with("&amp;") {
+            ('&', 5)
+        } else if tail.starts_with("&lt;") {
+            ('<', 4)
+        } else if tail.starts_with("&gt;") {
+            ('>', 4)
+        } else if tail.starts_with("&quot;") {
+            ('"', 6)
+        } else if tail.starts_with("&apos;") {
+            ('\'', 6)
+        } else {
+            ('&', 1)
+        };
+        out.push(ch);
+        rest = &tail[skip..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Maps a byte span `(at, len)` inside `body.to_lowercase()` back to a `(char_start, char_len)`
+/// span in `body`, avoiding drift when lowercasing expands a character (such as `İ`).
+fn body_span(body: &str, at: usize, len: usize) -> (usize, usize) {
+    if len == 0 {
+        return (0, 0);
+    }
+    if body.is_ascii() {
+        return (at, len);
+    }
+    let end = at + len;
+    let mut hay_bytes = 0usize;
+    let mut orig_at = None;
+    let mut orig_end = None;
+    for (i, c) in body.chars().enumerate() {
+        let next = hay_bytes + if c.is_ascii() { 1 } else { c.to_lowercase().map(char::len_utf8).sum::<usize>() };
+        if orig_at.is_none() && next > at {
+            orig_at = Some(i);
+        }
+        if next >= end {
+            orig_end = Some(i + 1);
+            break;
+        }
+        hay_bytes = next;
+    }
+    let start = orig_at.unwrap_or(0);
+    let stop = orig_end.unwrap_or(start);
+    (start, stop.saturating_sub(start))
+}
+
 /// What is searched of a page: its text, without the markup of a kind
 /// that is all markup (flat OpenDocument).
 pub fn text_of<'a>(kind: &str, body: &'a str) -> std::borrow::Cow<'a, str> {
@@ -58,7 +116,7 @@ pub fn text_of<'a>(kind: &str, body: &'a str) -> std::borrow::Cow<'a, str> {
         rest = &rest[lt + gt + 1..];
     }
     out.push_str(rest);
-    std::borrow::Cow::Owned(out.replace("&amp;", "&"))
+    std::borrow::Cow::Owned(unescape_xml(&out))
 }
 
 /// The text around a match: forty letters either side, on one line.
@@ -100,8 +158,11 @@ pub fn hit(key: &str, body: &str, q: &str, scope: &'static str, know: bool) -> O
     if at.is_none() && !in_path {
         return None;
     }
-    // where it is, counted in letters: a letter's small form can be longer than it, so bytes would not do
-    let found = at.map(|at| (hay.matches(q).count(), snip(body, hay[..at].chars().count(), q.chars().count())));
+    // map the match byte range in the lowered haystack back to exact char offsets in body
+    let found = at.map(|at| {
+        let (start, len) = body_span(body, at, q.len());
+        (hay.matches(q).count(), snip(body, start, len))
+    });
     let (hits, snip) = found.unwrap_or_default();
     Some(Hit { key: key.to_owned(), scope, in_path, know, hits, snip, ship: None })
 }
@@ -172,6 +233,11 @@ mod tests {
         let h = hit("k", body, "zaphod", "private", false).unwrap();
         assert_eq!(h.hits, 1);
         assert!(h.snip.contains("zaphod"), "{}", h.snip);
+        // many expanding characters (İ -> i + U+0307) must not drift the snippet past the match
+        let drifted = format!("{}zaphod end", "İ".repeat(50));
+        let h2 = hit("k", &drifted, "zaphod", "private", false).unwrap();
+        assert_eq!(h2.hits, 1);
+        assert!(h2.snip.contains("zaphod end"), "{}", h2.snip);
     }
 
     #[test]
@@ -193,9 +259,9 @@ mod tests {
 
     #[test]
     fn a_flat_opendocument_is_searched_as_its_text() {
-        let body = r#"<office:document><office:meta>secretmeta</office:meta><office:body><text:p text:style-name="P1">Tea &amp; cake</text:p><text:p>second<text:s/>line</text:p></office:body></office:document>"#;
+        let body = r#"<office:document><office:meta>secretmeta</office:meta><office:body><text:p text:style-name="P1">Tea &amp; cake &lt;a&gt; &quot;hi&quot; &apos;ok&apos; &amp;lt;kept</text:p><text:p>second<text:s/>line</text:p></office:body></office:document>"#;
         let t = text_of("fodt", body);
-        assert!(t.contains("Tea & cake"), "{t}");
+        assert!(t.contains(r#"Tea & cake <a> "hi" 'ok' &lt;kept"#), "{t}");
         assert!(t.contains("second line"), "{t}");
         assert!(!t.contains("secretmeta") && !t.contains("style-name"), "{t}");
         assert_eq!(text_of("md", "<b>kept</b>"), "<b>kept</b>");

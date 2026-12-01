@@ -119,10 +119,33 @@ fn theme_look(t: &Value) -> Look {
     }
 }
 
+/// Strips a trailing `!important` (case-insensitively, with optional space after `!`).
+fn strip_important(s: &str) -> &str {
+    let t = s.trim();
+    let b = t.as_bytes();
+    if b.len() >= 9 && b[b.len() - 9..].eq_ignore_ascii_case(b"important") {
+        let before = t[..b.len() - 9].trim_end();
+        if let Some(rest) = before.strip_suffix('!') {
+            return rest.trim_end();
+        }
+    }
+    t
+}
+
+/// Composites `fg` over opaque `bg` in sRGB so luminance reflects what appears on screen.
+fn over(fg: Color, bg: Color) -> Color {
+    let a = fg.a.clamp(0.0, 1.0);
+    if a >= 1.0 {
+        return fg;
+    }
+    let ch = |f: f32, b: f32| ((f * a + b * (1.0 - a)).clamp(0.0, 1.0) * 255.0).round() as u8;
+    rgb(ch(fg.r, bg.r), ch(fg.g, bg.g), ch(fg.b, bg.b))
+}
+
 /// A colour as a stylesheet writes it: `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`,
 /// `rgb()`/`rgba()`, `hsl()`/`hsla()`, or a standard CSS named colour.
 fn css_color(v: &str) -> Option<Color> {
-    let s = v.trim().trim_end_matches("!important").trim();
+    let s = strip_important(v);
     if let Some(h) = s.strip_prefix('#') {
         let b = h.as_bytes();
         if !b.iter().all(|c| c.is_ascii_hexdigit()) {
@@ -138,6 +161,14 @@ fn css_color(v: &str) -> Option<Color> {
         };
         return Some(rgb(r, g, bl).alpha(a as f32 / 255.0));
     }
+    let parse_alpha = |t: &str| -> Option<f32> {
+        let f: f32 = if let Some(pct) = t.strip_suffix('%') {
+            pct.parse::<f32>().ok()? / 100.0
+        } else {
+            t.parse::<f32>().ok()?
+        };
+        f.is_finite().then(|| f.clamp(0.0, 1.0))
+    };
     let lower = s.to_ascii_lowercase();
     if let Some(inner) = lower.strip_prefix("rgb(").or_else(|| lower.strip_prefix("rgba(")).and_then(|x| x.strip_suffix(')')) {
         let cleaned = inner.replace([',', '/'], " ");
@@ -146,21 +177,13 @@ fn css_color(v: &str) -> Option<Color> {
             let chan = |t: &str| -> Option<u8> {
                 if let Some(pct) = t.strip_suffix('%') {
                     let f: f32 = pct.parse().ok()?;
-                    Some((f.clamp(0.0, 100.0) * 2.55).round() as u8)
+                    f.is_finite().then(|| (f.clamp(0.0, 100.0) * 2.55).round() as u8)
                 } else {
                     let f: f32 = t.parse().ok()?;
-                    Some(f.clamp(0.0, 255.0).round() as u8)
+                    f.is_finite().then(|| f.clamp(0.0, 255.0).round() as u8)
                 }
             };
-            let a = if p.len() == 4 {
-                if let Some(pct) = p[3].strip_suffix('%') {
-                    (pct.parse::<f32>().ok()? / 100.0).clamp(0.0, 1.0)
-                } else {
-                    p[3].parse::<f32>().ok()?.clamp(0.0, 1.0)
-                }
-            } else {
-                1.0
-            };
+            let a = if p.len() == 4 { parse_alpha(p[3])? } else { 1.0 };
             return Some(rgb(chan(p[0])?, chan(p[1])?, chan(p[2])?).alpha(a));
         }
         return None;
@@ -170,18 +193,16 @@ fn css_color(v: &str) -> Option<Color> {
         let p: Vec<&str> = cleaned.split_whitespace().collect();
         if p.len() == 3 || p.len() == 4 {
             let hue_s = p[0].trim_end_matches("deg");
-            let h = hue_s.parse::<f32>().ok()?.rem_euclid(360.0);
-            let sat = (p[1].strip_suffix('%')?.parse::<f32>().ok()? / 100.0).clamp(0.0, 1.0);
-            let lit = (p[2].strip_suffix('%')?.parse::<f32>().ok()? / 100.0).clamp(0.0, 1.0);
-            let a = if p.len() == 4 {
-                if let Some(pct) = p[3].strip_suffix('%') {
-                    (pct.parse::<f32>().ok()? / 100.0).clamp(0.0, 1.0)
-                } else {
-                    p[3].parse::<f32>().ok()?.clamp(0.0, 1.0)
-                }
-            } else {
-                1.0
-            };
+            let hue_raw: f32 = hue_s.parse().ok()?;
+            let sat_raw: f32 = p[1].strip_suffix('%')?.parse().ok()?;
+            let lit_raw: f32 = p[2].strip_suffix('%')?.parse().ok()?;
+            if !hue_raw.is_finite() || !sat_raw.is_finite() || !lit_raw.is_finite() {
+                return None;
+            }
+            let h = hue_raw.rem_euclid(360.0);
+            let sat = (sat_raw / 100.0).clamp(0.0, 1.0);
+            let lit = (lit_raw / 100.0).clamp(0.0, 1.0);
+            let a = if p.len() == 4 { parse_alpha(p[3])? } else { 1.0 };
             let c = (1.0 - (2.0 * lit - 1.0).abs()) * sat;
             let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
             let m = lit - c / 2.0;
@@ -258,8 +279,9 @@ fn resolve_css_var(raw: &str, vars: &std::collections::HashMap<String, String>, 
     if depth > 8 {
         return None;
     }
-    let s = raw.trim().trim_end_matches("!important").trim();
-    if let Some(inner) = s.strip_prefix("var(").and_then(|x| x.strip_suffix(')')) {
+    let s = strip_important(raw);
+    if s.len() >= 5 && s.as_bytes()[..4].eq_ignore_ascii_case(b"var(") && s.ends_with(')') {
+        let inner = &s[4..s.len() - 1];
         let (target, fallback) = match inner.split_once(',') {
             Some((a, b)) => (a.trim(), Some(b.trim())),
             None => (inner.trim(), None),
@@ -275,6 +297,70 @@ fn resolve_css_var(raw: &str, vars: &std::collections::HashMap<String, String>, 
     css_color(s)
 }
 
+/// Finds the next `{`, `}`, or `;` outside single- or double-quoted CSS strings.
+fn next_css_mark(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut quote = 0u8;
+    while i < b.len() {
+        match (quote, b[i]) {
+            (0, b'"' | b'\'') => quote = b[i],
+            (0, b'{' | b'}' | b';') => return Some(i),
+            (q, b'\\') if q != 0 => i += 1,
+            (q, c) if q == c => quote = 0,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn media_matches(h: &str, dark: bool) -> bool {
+    if !h.starts_with("@media") {
+        return false;
+    }
+    let Some((_, after)) = h.split_once("prefers-color-scheme") else {
+        return false;
+    };
+    let Some((_, val)) = after.split_once(':') else {
+        return false;
+    };
+    let mode = val.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+    (mode == "dark" && dark) || (mode == "light" && !dark)
+}
+
+/// Returns whether a CSS selector targets the document root (`:root`, `html`, `body`, `*`,
+/// or root-level `[data-theme=...]`) for the active colour scheme, rejecting component and
+/// descendant selectors like `.card` or `:root .chip`.
+fn is_root_selector(header: &str, dark: bool) -> bool {
+    header.split(',').map(str::trim).any(|sel| {
+        if sel.is_empty() || sel.contains([' ', '\t', '\n', '\r', '>', '+', '~']) {
+            return false;
+        }
+        let starts_root = [":root", "html", "body", "*"].iter().any(|base| {
+            sel.strip_prefix(base)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[', ':']))
+        });
+        let starts_theme_attr = sel.starts_with("[data-theme") || sel.starts_with("[data-color-scheme");
+        if !starts_root && !starts_theme_attr {
+            return false;
+        }
+        let wants_dark = sel.contains(".dark")
+            || sel.contains("=\"dark\"")
+            || sel.contains("='dark'")
+            || sel.contains("=dark]");
+        let wants_light = sel.contains(".light")
+            || sel.contains("=\"light\"")
+            || sel.contains("='light'")
+            || sel.contains("=light]");
+        match (wants_dark, wants_light) {
+            (true, false) => dark,
+            (false, true) => !dark,
+            _ => true,
+        }
+    })
+}
+
 /// WCAG 2.x relative-luminance contrast ratio between two opaque colours.
 fn contrast_ratio(a: Color, b: Color) -> f32 {
     let (la, lb) = (a.luminance(), b.luminance());
@@ -287,8 +373,9 @@ fn contrast_ratio(a: Color, b: Color) -> f32 {
 /// `--accent`, `--on-accent`, `--link`, `--border`, `--border-soft` and `--raised`. Supports hex,
 /// `rgb()`/`rgba()`, `hsl()`/`hsla()`, named CSS colours, and `var(--other, fallback)` references.
 /// A variable set inside `@media (prefers-color-scheme: dark)` counts when the window is dark,
-/// and one inside any other `@` block never does. With no `--bg` and `--text` both, or when
-/// either is translucent or too close in contrast to read, there is no look.
+/// `@media (prefers-color-scheme: light)` counts when light, and any other `@` block never does.
+/// Only root-level selectors (`:root`, `html`, `body`, `*`) contribute variables. With no `--bg`
+/// and `--text` both, or when either is translucent or too close in contrast to read, there is no look.
 pub fn css_look(css: &str, dark: bool) -> Look {
     let clean = strip_css_comments(css);
     let mut raw_vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -296,14 +383,14 @@ pub fn css_look(css: &str, dark: bool) -> Look {
     let mut inside: Vec<bool> = Vec::new();
     let mut rest = clean.as_str();
     let mut head = String::new();
-    while let Some(at) = rest.find(['{', '}', ';']) {
+    while let Some(at) = next_css_mark(rest) {
         let (before, mark) = (&rest[..at], rest.as_bytes()[at]);
         rest = &rest[at + 1..];
         match mark {
             b'{' => {
                 head.push_str(before);
                 let h = head.trim().to_lowercase();
-                let counts = if h.starts_with('@') { h.starts_with("@media") && h.contains("prefers-color-scheme") && h.contains("dark") && dark } else { true };
+                let counts = if h.starts_with('@') { media_matches(&h, dark) } else { is_root_selector(&h, dark) };
                 inside.push(counts);
                 head.clear();
             }
@@ -311,7 +398,7 @@ pub fn css_look(css: &str, dark: bool) -> Look {
                 head.push_str(before);
                 if !inside.is_empty() && inside.iter().all(|c| *c) {
                     if let Some((name, value)) = head.trim().strip_prefix("--").and_then(|d| d.split_once(':')) {
-                        let v = value.trim().trim_end_matches("!important").trim();
+                        let v = strip_important(value);
                         if !v.is_empty() {
                             raw_vars.insert(name.trim().to_lowercase(), v.to_owned());
                         }
@@ -343,7 +430,7 @@ pub fn css_look(css: &str, dark: bool) -> Look {
         error: None,
         selection: None,
         accent,
-        on_accent: named("on-accent").or_else(|| accent.map(on)),
+        on_accent: named("on-accent").or_else(|| accent.map(|a| on(over(a, bg)))),
     }
 }
 
@@ -585,14 +672,15 @@ impl Worn {
         let family = self.talon_fonts.get("family").and_then(Value::as_str).unwrap_or_default();
         let gone: Vec<&str> = self.talon_fonts.get("removed").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
         let faces = self.talon_fonts.get("fonts").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
         let mut ids: Vec<String> = faces
             .iter()
             .filter(|x| x.get("family").and_then(Value::as_str) == Some(family))
             .filter_map(|x| x.get("id").and_then(Value::as_str))
             .filter(|id| id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && !gone.contains(id))
+            .filter(|id| seen.insert(*id))
             .map(str::to_owned)
             .collect();
-        ids.dedup();
         // a family is a handful of faces
         // ponytail: 24 faces at most. A larger family loses the rest without a word
         ids.truncate(24);
@@ -946,5 +1034,43 @@ mod tests {
         assert_eq!(css_look(":root { --bg: #ffffff; --text: rgba(0, 0, 0, 0.5); }", false), Look::default());
         assert_eq!(css_look(":root { --bg: #202020; --text: #262626; }", false), Look::default());
         assert!(css_look(":root { --bg: #ffffff; --text: #111111; }", false).bg.is_some());
+    }
+
+    #[test]
+    fn css_color_rejects_non_finite_and_css_look_handles_selectors_light_media_strings_and_translucent_accent() {
+        assert_eq!(css_color("rgba(0, 0, 0, NaN)"), None);
+        assert_eq!(css_color("rgb(inf, 0, 0)"), None);
+        assert_eq!(css_color("hsl(NaN, 50%, 50%)"), None);
+        assert_eq!(css_color("hsla(120, 50%, 50%, Infinity)"), None);
+
+        let css = r#"
+            :root { --bg: #111111 !IMPORTANT; --text: #eeeeee !Important; --base: #224466; --link: VAR(--base); }
+            .card { --bg: #ff0000; --text: #00ff00; }
+            :root .chip { --bg: #00ff00; --text: #ff0000; }
+            [data-theme="dark"] { --bg: #000000; --text: #ffffff; }
+            .badge::after { content: "} :root { --bg: #ff00ff; }"; }
+            @media (prefers-color-scheme: light) { :root { --bg: #ffffff; --text: #111111; --accent: rgba(0, 0, 0, 0.1); } }
+        "#;
+        let light = css_look(css, false);
+        assert_eq!((hex(light.bg).as_str(), hex(light.text).as_str(), hex(light.link).as_str()), ("#ffffff", "#111111", "#224466"));
+        // Translucent black (0.1 alpha) over white composites to light grey, so on_accent must be dark ink.
+        assert_eq!(hex(light.on_accent), "#1c1917");
+        let dark = css_look(css, true);
+        assert_eq!((hex(dark.bg).as_str(), hex(dark.text).as_str()), ("#000000", "#ffffff"));
+        // Compound root selectors like :root.dark and html[data-theme="sepia"] are supported.
+        let themed = css_look(r#":root.dark { --bg: #101214; --text: #eef0f2; } html[data-theme="light"] { --bg: #faf9f5; --text: #222222; }"#, true);
+        assert_eq!((hex(themed.bg).as_str(), hex(themed.text).as_str()), ("#101214", "#eef0f2"));
+        let themed_light = css_look(r#":root.dark { --bg: #101214; --text: #eef0f2; } html[data-theme="light"] { --bg: #faf9f5; --text: #222222; }"#, false);
+        assert_eq!((hex(themed_light.bg).as_str(), hex(themed_light.text).as_str()), ("#faf9f5", "#222222"));
+
+        // Non-adjacent duplicate font ids are deduplicated preserving order.
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let mut w = Worn::default();
+        w.talon_fonts = json!({ "family": "Mono", "removed": [], "fonts": [
+            { "id": a, "family": "Mono" },
+            { "id": b, "family": "Mono" },
+            { "id": a, "family": "Mono" },
+        ] });
+        assert_eq!(w.font_ids(), [a, b]);
     }
 }

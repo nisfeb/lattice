@@ -98,6 +98,7 @@ fn tag(inner: &str) -> (String, Vec<(String, String)>) {
     let mut attrs = Vec::new();
     let mut rest = inner[end..].trim_start();
     while !rest.is_empty() {
+        let before = rest.len();
         let k = rest.find(|c: char| c.is_whitespace() || c == '=').unwrap_or(rest.len());
         let key = rest[..k].to_ascii_lowercase();
         rest = rest[k..].trim_start();
@@ -112,8 +113,13 @@ fn tag(inner: &str) -> (String, Vec<(String, String)>) {
             rest = tail.trim_start();
         }
         if key.is_empty() {
-            // a stray character: step over it, or this never ends
-            rest = rest.get(1..).unwrap_or("").trim_start();
+            // Only advance past one char if nothing was consumed, so stray characters cannot loop forever
+            // while a consumed `=val` does not eat the first byte of the following attribute.
+            if rest.len() == before {
+                if let Some(ch) = rest.chars().next() {
+                    rest = rest[ch.len_utf8()..].trim_start();
+                }
+            }
             continue;
         }
         attrs.push((key, val));
@@ -133,6 +139,44 @@ fn tag_end(src: &str, at: usize) -> usize {
         }
     }
     src.len()
+}
+
+/// Skips past the matching closing tag of a nestable skipped element (`svg` or `template`),
+/// tracking nested opening and closing tags of the same name.
+fn skip_nested(src: &str, mut i: usize, name: &str) -> usize {
+    let b = src.as_bytes();
+    let nb = name.as_bytes();
+    let mut depth = 1usize;
+    while depth > 0 {
+        let Some(at) = src[i..].find('<') else { return src.len() };
+        let lt = i + at;
+        let rest = &src[lt..];
+        if rest.starts_with("<!--") {
+            i = rest.find("-->").map_or(src.len(), |e| lt + e + 3);
+            continue;
+        }
+        let closing = rest.starts_with("</");
+        let name_at = lt + if closing { 2 } else { 1 };
+        let matches_name = b.get(name_at..name_at + nb.len()).is_some_and(|s| s.eq_ignore_ascii_case(nb))
+            && b.get(name_at + nb.len()).is_none_or(|c| c.is_ascii_whitespace() || matches!(*c, b'/' | b'>'));
+        if matches_name {
+            let gt = tag_end(src, lt);
+            if closing {
+                depth -= 1;
+            } else if !src[lt..gt].ends_with('/') {
+                depth += 1;
+            }
+            i = (gt + 1).min(src.len());
+            continue;
+        }
+        let next = rest[1..].chars().next().unwrap_or(' ');
+        if next.is_ascii_alphabetic() || next == '/' {
+            i = (tag_end(src, lt) + 1).min(src.len());
+        } else {
+            i = lt + 1;
+        }
+    }
+    i
 }
 
 /// Closes open elements down to and with the nearest `name`, when there is one above `floor`.
@@ -185,9 +229,13 @@ fn parse(src: &str) -> Vec<Node> {
         let (name, attrs) = tag(&src[lt + 1..gt]);
         if SKIPPED.contains(&name.as_str()) {
             if !src[lt..gt].ends_with('/') {
-                let lower_end = format!("</{name}");
-                // looked for as it stands, whatever its case: a copy of all the rest in small letters for each such element is the page read through once for each
-                i = find_ci(&src[i..], &lower_end).map_or(src.len(), |e| tag_end(src, i + e) + 1).min(src.len());
+                if matches!(name.as_str(), "svg" | "template") {
+                    i = skip_nested(src, i, &name);
+                } else {
+                    let lower_end = format!("</{name}");
+                    // looked for as it stands, whatever its case: a copy of all the rest in small letters for each such element is the page read through once for each
+                    i = find_ci(&src[i..], &lower_end).map_or(src.len(), |e| tag_end(src, i + e) + 1).min(src.len());
+                }
             }
             continue;
         }
@@ -1053,9 +1101,15 @@ pub fn gemtext(src: &str) -> String {
         let level = ln.bytes().take_while(|b| *b == b'#').count();
         if (1..=3).contains(&level) && ln[level..].starts_with(' ') {
             out.push(format!("{} {}", "#".repeat(level), line(&ln[level + 1..])));
-        } else if let Some(rest) = ln.strip_prefix("=> ") {
+        } else if let Some(rest) = ln.strip_prefix("=> ").or_else(|| ln.strip_prefix("=>\t")) {
             let rest = rest.trim_start();
-            let (raw, desc) = rest.split_once(' ').map_or((rest, rest), |(r, d)| (r, d.trim_start()));
+            let (raw, desc) = match rest.find(|c: char| c.is_ascii_whitespace()) {
+                Some(at) => {
+                    let d = rest[at..].trim_start();
+                    (&rest[..at], if d.is_empty() { &rest[..at] } else { d })
+                }
+                None => (rest, rest),
+            };
             let (desc, low) = (line(desc), raw.to_ascii_lowercase());
             let goes = low.starts_with("urb://") || low.starts_with("http://") || low.starts_with("https://");
             match target(raw).filter(|_| goes && !desc.is_empty()) {
@@ -1629,6 +1683,18 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(dropped_ran.load(Ordering::SeqCst), 0, "dropped jobs must never run");
+    }
+
+    #[test]
+    fn tag_stray_equals_nested_svg_template_and_gemtext_tabs() {
+        // A stray `=val` before a real attribute must not drop the first byte of the following attribute.
+        assert_eq!(md("<a =bad href=\"https://example.com\">go</a>"), "[go](https://example.com)");
+        // Nested `<svg>` and `<template>` elements must not leak inner text after the inner close tag.
+        assert_eq!(md("before<svg><svg><text>inner</text></svg><text>outer</text></svg>after"), "beforeafter");
+        assert_eq!(md("before<template><template>one</template>two</template>after"), "beforeafter");
+        assert_eq!(md("before<svg><svg/>kept-hidden</svg>after"), "beforeafter");
+        // Gemtext links split URL and label on tabs as well as spaces.
+        assert_eq!(gemtext("=> https://urbit.org\tUrbit\n=>\turb://~zod/p\tPage\n"), "[Urbit](https://urbit.org)\n\n[Page](urb://~zod/p)\n");
     }
 
 }

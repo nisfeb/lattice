@@ -211,27 +211,71 @@ pub fn shallow(src: &str) -> std::borrow::Cow<'_, str> {
     if !src.lines().any(deep) {
         return std::borrow::Cow::Borrowed(src);
     }
-    let (mut out, mut fenced) = (String::with_capacity(src.len()), false);
+    let (mut out, mut fenced) = (String::with_capacity(src.len()), None);
     for line in src.split_inclusive('\n') {
-        if fence(line) {
-            fenced = !fenced;
+        if let Some(open) = fenced {
+            if fence_close(line, open) {
+                fenced = None;
+            }
+            out.push_str(line);
+            continue;
         }
-        if fenced || !deep(line) {
+        if let Some(open) = fence_open(line) {
+            fenced = Some(open);
+            out.push_str(line);
+            continue;
+        }
+        if !deep(line) {
             out.push_str(line);
             continue;
         }
         let (n, indent, cut, last) = lead(line);
-        if indent > NEST_MOST * 4 {
+        let start = if indent > NEST_MOST * 4 {
             // a deep indent is drawn in to the deepest one allowed
             out.push_str(&" ".repeat(NEST_MOST * 4));
-            out.push_str(line.trim_start_matches([' ', '\t']));
-        } else if n > NEST_MOST {
+            line.len() - line.trim_start_matches([' ', '\t']).len()
+        } else {
+            0
+        };
+        if n > NEST_MOST {
             // the markers past the last allowed are dropped, and what they led to kept
-            out.push_str(&line[..cut]);
+            out.push_str(&line[start..cut]);
             out.push_str(&line[last..]);
+        } else {
+            out.push_str(&line[start..]);
         }
     }
     std::borrow::Cow::Owned(out)
+}
+
+/// Expands `[[name]]` and `[[name|label]]` in a prose segment outside code.
+fn expand_wikilinks(piece: &str, ghost: &dyn Fn(&str) -> bool, out: &mut String) {
+    let mut rest = piece;
+    while let Some(a) = rest.find("[[") {
+        // a link's end is looked for near its start only: a line of many openings would else be read through once for each
+        let mut near = (a + 2 + WIKI_MOST).min(rest.len());
+        while !rest.is_char_boundary(near) {
+            near -= 1;
+        }
+        let Some(z) = rest[a + 2..near].find("]]") else {
+            out.push_str(&rest[..a + 2]);
+            rest = &rest[a + 2..];
+            continue;
+        };
+        let inner = &rest[a + 2..a + 2 + z];
+        let (name, label) = inner.split_once('|').unwrap_or((inner, inner));
+        let (name, label) = (name.trim(), label.trim());
+        if name.is_empty() || label.is_empty() || inner.contains('[') {
+            out.push_str(&rest[..a + 2]);
+            rest = &rest[a + 2..];
+            continue;
+        }
+        out.push_str(&rest[..a]);
+        let label = if ghost(name) { format!("*{label}*") } else { label.to_owned() };
+        out.push_str(&format!("[{label}]({WIKI}{})", crate::api::enc(name).replace("%2F", "/")));
+        rest = &rest[a + 4 + z..];
+    }
+    out.push_str(rest);
 }
 
 /// The page for display: each wiki link, `[[name]]` or `[[name|label]]`,
@@ -240,51 +284,80 @@ pub fn shallow(src: &str) -> std::borrow::Cow<'_, str> {
 /// A link to a page `ghost` says is not written yet shows in italics.
 pub fn wikilinks(src: &str, ghost: &dyn Fn(&str) -> bool) -> String {
     let mut out = String::with_capacity(src.len());
-    let mut fenced = false;
+    let mut fenced = None;
     for line in src.split_inclusive('\n') {
-        if fence(line) {
-            fenced = !fenced;
-        }
-        if fenced || !line.contains("[[") {
+        if let Some(open) = fenced {
+            if fence_close(line, open) {
+                fenced = None;
+            }
             out.push_str(line);
             continue;
         }
-        // every other piece between backticks is code
-        for (i, piece) in line.split('`').enumerate() {
-            if i > 0 {
-                out.push('`');
-            }
-            if i % 2 == 1 {
-                out.push_str(piece);
-                continue;
-            }
-            let mut rest = piece;
-            while let Some(a) = rest.find("[[") {
-                // a link's end is looked for near its start only: a line of many openings would else be read through once for each
-                let mut near = (a + 2 + WIKI_MOST).min(rest.len());
-                while !rest.is_char_boundary(near) {
-                    near -= 1;
-                }
-                let Some(z) = rest[a + 2..near].find("]]") else {
-                    out.push_str(&rest[..a + 2]);
-                    rest = &rest[a + 2..];
-                    continue;
-                };
-                let inner = &rest[a + 2..a + 2 + z];
-                let (name, label) = inner.split_once('|').unwrap_or((inner, inner));
-                let (name, label) = (name.trim(), label.trim());
-                if name.is_empty() || label.is_empty() || inner.contains('[') {
-                    out.push_str(&rest[..a + 2]);
-                    rest = &rest[a + 2..];
-                    continue;
-                }
-                out.push_str(&rest[..a]);
-                let label = if ghost(name) { format!("*{label}*") } else { label.to_owned() };
-                out.push_str(&format!("[{label}]({WIKI}{})", crate::api::enc(name).replace("%2F", "/")));
-                rest = &rest[a + 4 + z..];
-            }
-            out.push_str(rest);
+        if let Some(open) = fence_open(line) {
+            fenced = Some(open);
+            out.push_str(line);
+            continue;
         }
+        if !line.contains("[[") {
+            out.push_str(line);
+            continue;
+        }
+        if !line.contains('`') {
+            expand_wikilinks(line, ghost, &mut out);
+            continue;
+        }
+        // CommonMark inline code spans: a run of N backticks closes at the next run of exact length N.
+        let bytes = line.as_bytes();
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                let len = bytes[i..].iter().take_while(|&&c| c == b'`').count();
+                runs.push((i, len));
+                i += len;
+            } else {
+                i += 1;
+            }
+        }
+        let mut next_same = vec![None; runs.len()];
+        let mut next_less = vec![None; runs.len()];
+        let mut seen: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for (idx, &(_, len)) in runs.iter().enumerate().rev() {
+            next_same[idx] = seen.get(&len).copied();
+            if len > 1 {
+                next_less[idx] = seen.get(&(len - 1)).copied();
+            }
+            seen.insert(len, idx);
+        }
+        let mut prose_start = 0;
+        let mut r = 0;
+        while r < runs.len() {
+            let (pos, len) = runs[r];
+            let mut bs = 0;
+            while pos > prose_start + bs && bytes[pos - 1 - bs] == b'\\' {
+                bs += 1;
+            }
+            let escaped = bs % 2 == 1;
+            let (code_start, close_r) = if escaped {
+                if len == 1 {
+                    r += 1;
+                    continue;
+                }
+                (pos + 1, next_less[r])
+            } else {
+                (pos, next_same[r])
+            };
+            if let Some(close_idx) = close_r {
+                expand_wikilinks(&line[prose_start..code_start], ghost, &mut out);
+                let code_end = runs[close_idx].0 + runs[close_idx].1;
+                out.push_str(&line[code_start..code_end]);
+                prose_start = code_end;
+                r = close_idx + 1;
+            } else {
+                r += 1;
+            }
+        }
+        expand_wikilinks(&line[prose_start..], ghost, &mut out);
     }
     out
 }
@@ -293,12 +366,16 @@ pub fn wikilinks(src: &str, ghost: &dyn Fn(&str) -> bool) -> String {
 /// Fenced code is passed over.
 pub fn images(src: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let mut fenced = false;
+    let mut fenced = None;
     for line in src.lines() {
-        if fence(line) {
-            fenced = !fenced;
+        if let Some(open) = fenced {
+            if fence_close(line, open) {
+                fenced = None;
+            }
+            continue;
         }
-        if fenced {
+        if let Some(open) = fence_open(line) {
+            fenced = Some(open);
             continue;
         }
         let mut rest = line;
@@ -396,8 +473,42 @@ fn same_list(a: Block, b: Block) -> bool {
     !matches!(b, Block::Bullet(0) | Block::Numbered(0)) || std::mem::discriminant(&a) == std::mem::discriminant(&b)
 }
 
-fn fence(line: &str) -> bool {
-    line.starts_with("```")
+/// CommonMark opening code fence: 0 to 3 spaces, 3+ backticks or tildes,
+/// and no backticks in a backtick fence's info string.
+fn fence_open(line: &str) -> Option<(u8, usize)> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let b = line.as_bytes();
+    let indent = b.iter().take_while(|&&c| c == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &b[indent..];
+    let &ch = rest.first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let len = rest.iter().take_while(|&&c| c == ch).count();
+    if len < 3 {
+        return None;
+    }
+    if ch == b'`' && rest[len..].contains(&b'`') {
+        return None;
+    }
+    Some((ch, len))
+}
+
+/// CommonMark closing code fence matching `open`: 0 to 3 spaces, at least
+/// `open.1` copies of `open.0`, and only spaces or tabs after.
+fn fence_close(line: &str, open: (u8, usize)) -> bool {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let b = line.as_bytes();
+    let indent = b.iter().take_while(|&&c| c == b' ').count();
+    if indent > 3 {
+        return false;
+    }
+    let rest = &b[indent..];
+    let len = rest.iter().take_while(|&&c| c == open.0).count();
+    len >= open.1 && rest[len..].iter().all(|&c| c == b' ' || c == b'\t')
 }
 
 /// A line's block and the text after its marker, `None` for plain text.
@@ -427,7 +538,7 @@ pub fn parse(src: &str) -> Doc {
     if lines.last() == Some(&"") {
         lines.pop();
     }
-    let (mut gap, mut fenced, mut first) = (true, false, true);
+    let (mut gap, mut fenced, mut first): (bool, Option<(u8, usize)>, bool) = (true, None, true);
     // the line above as written, and the blank lines since it
     let (mut above, mut blanks): (Option<&str>, u8) = (None, 0);
     let push = |d: &mut Doc, block: Block, soft: bool, text: &str, first: &mut bool| {
@@ -446,7 +557,7 @@ pub fn parse(src: &str) -> Doc {
         }
     };
     for line in lines {
-        if !fenced && line.is_empty() {
+        if fenced.is_none() && line.is_empty() {
             // one less than a byte holds, so the count with the line's own end added still fits
             blanks = blanks.saturating_add(1).min(u8::MAX - 1);
         } else {
@@ -455,13 +566,15 @@ pub fn parse(src: &str) -> Doc {
             }
             (above, blanks) = (Some(line), 0);
         }
-        if fenced {
+        if let Some(open) = fenced {
             push(&mut d, Block::Code, false, line, &mut first);
-            fenced = !fence(line);
+            if fence_close(line, open) {
+                fenced = None;
+            }
             gap = false;
-        } else if fence(line) {
+        } else if let Some(open) = fence_open(line) {
             push(&mut d, Block::Code, false, line, &mut first);
-            fenced = true;
+            fenced = Some(open);
             gap = false;
         } else if line.is_empty() {
             gap = true;
@@ -1027,8 +1140,8 @@ fn emit_inline(line: &str, at: usize, marks: &[&MarkRange], out: &mut String) {
                     joined == *want
                 })
         };
-        // three backticks at the start of a line open a block of code, and the line is then read as it is written
-        let block = bare && fence(written) && written != line;
+        // three backticks or tildes at the start of a line open a block of code, and the line is then read as it is written
+        let block = bare && fence_open(written).is_some() && written != line;
         (text == line && !block, same && !block)
     };
     let mut kept: Option<String> = None;
@@ -1084,7 +1197,7 @@ pub fn emit_with(text: &str, marks: &[MarkRange], blocks: &[Block], soft: &[u32]
     let mut at = 0;
     let mut counts = [0u32; 4];
     // whether a fence is open, and whether it is one the editor wrote itself
-    let (mut fenced, mut made) = (false, false);
+    let (mut fenced, mut made): (Option<(u8, usize)>, bool) = (None, false);
     let ticks = |closes| Line { s: "```".into(), block: Block::Code, soft: false, closes };
     let soft: std::collections::HashSet<u32> = soft.iter().copied().collect();
     let mut marked = Marked::new(marks);
@@ -1107,11 +1220,13 @@ pub fn emit_with(text: &str, marks: &[MarkRange], blocks: &[Block], soft: &[u32]
         let mut s = String::new();
         let mut closes = false;
         if block == Block::Code {
-            if fenced {
-                fenced = !fence(line);
-                closes = !fenced;
-            } else if fence(line) {
-                fenced = true;
+            if let Some(open) = fenced {
+                if fence_close(line, open) {
+                    fenced = None;
+                    closes = true;
+                }
+            } else if let Some(open) = fence_open(line) {
+                fenced = Some(open);
             } else if !made {
                 lines.push(ticks(false));
                 made = true;
@@ -1747,5 +1862,40 @@ mod tests {
         assert!(t2.contains("+ [ ] third"));
 
         assert_eq!(toggle_task(src, 3), None);
+    }
+
+    #[test]
+    fn commonmark_fences_work_in_wikilinks_images_and_shallow() {
+        let wl = |s: &str| wikilinks(s, &|_| false);
+        // tilde fence, indented fence, longer fence, and mismatched closer
+        let src = "   ~~~sh\n[[in tilde]]\n```\n[[still in tilde]]\n  ~~~~  \n[[out]]\n";
+        assert_eq!(wl(src), "   ~~~sh\n[[in tilde]]\n```\n[[still in tilde]]\n  ~~~~  \n[out](lattice:out)\n");
+        // 4-backtick opener is not closed by 3 backticks or closer with info text
+        let src4 = "````md\n```\n[[in4]]\n````notclose\n[[still4]]\n````\n[[after]]\n";
+        assert_eq!(wl(src4), "````md\n```\n[[in4]]\n````notclose\n[[still4]]\n````\n[after](lattice:after)\n");
+        // backtick in backtick info string is not an opening fence
+        assert_eq!(wl("```a`b\n[[link]]\n"), "```a`b\n[link](lattice:link)\n");
+        // 4 spaces is indented code, not a fence opener
+        assert_eq!(wl("    ```\n[[link]]\n"), "    ```\n[link](lattice:link)\n");
+        // images skips tilde and longer fences too
+        let img_src = "~~~md\n![a](a.png)\n```\n![b](b.png)\n~~~\n![c](c.png)\n";
+        assert_eq!(images(img_src), ["c.png"]);
+        // shallow skips tilde fences and clamps both deep indent and deep markers on one line
+        let sh = format!("~~~\n{} kept\n~~~\n{}{} word\n", ">".repeat(20), " ".repeat(40), ">".repeat(20));
+        assert_eq!(shallow(&sh), format!("~~~\n{} kept\n~~~\n{}{} word\n", ">".repeat(20), " ".repeat(NEST_MOST * 4), ">".repeat(NEST_MOST)));
+    }
+
+    #[test]
+    fn wikilinks_respects_commonmark_inline_code_spans() {
+        let wl = |s: &str| wikilinks(s, &|_| false);
+        // multi-backtick code span containing a single backtick and a wikilink
+        assert_eq!(wl("``a ` [[link]]`` and [[real]]"), "``a ` [[link]]`` and [real](lattice:real)");
+        assert_eq!(wl("``[[code]]`` and [[real]]"), "``[[code]]`` and [real](lattice:real)");
+        // unmatched single backtick does not suppress the rest of the line
+        assert_eq!(wl("don`t break [[link]] here"), "don`t break [link](lattice:link) here");
+        // unmatched single backtick before a valid multi-backtick code span
+        assert_eq!(wl("`unmatched ``[[code]]`` and [[link]]"), "`unmatched ``[[code]]`` and [link](lattice:link)");
+        // escaped backtick does not open a code span
+        assert_eq!(wl("\\`[[link]]`"), "\\`[link](lattice:link)`");
     }
 }

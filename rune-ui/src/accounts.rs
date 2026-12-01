@@ -60,16 +60,20 @@ fn plain(url: &str) -> &str {
 }
 
 impl Accounts {
-    /// What the file holds. A file that cannot be read as one holds nothing, which is said nowhere:
-    /// the worst of it is a sign-in asked for again.
-    pub fn parse(text: &str) -> Accounts {
-        let mut a: Accounts = serde_json::from_str(text).unwrap_or_default();
+    fn parse_strict(text: &str) -> Result<Accounts, String> {
+        let mut a: Accounts = serde_json::from_str(text).map_err(|e| format!("accounts.json is unreadable: {e}"))?;
         // a session whose name is no ship's is not one: the name goes on to name files and a folder to mount at
         a.list.retain(|x| !x.url.is_empty() && crate::api::cookie_ship(&x.cookie).is_some());
         if a.front.as_deref().is_some_and(|f| a.get(f).is_none()) {
             a.front = None;
         }
-        a
+        Ok(a)
+    }
+
+    /// What the file holds. A file that cannot be read as one holds nothing, which is said nowhere:
+    /// the worst of it is a sign-in asked for again.
+    pub fn parse(text: &str) -> Accounts {
+        Self::parse_strict(text).unwrap_or_default()
     }
 
     /// The one session of before, as the account it becomes.
@@ -170,12 +174,34 @@ pub fn load_at(dir: &Path, now: u64) -> Accounts {
     load_at_unlocked(dir, now)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn load_at_strict_unlocked(dir: &Path, now: u64) -> Result<Accounts, String> {
+    let file = dir.join("accounts.json");
+    match std::fs::read_to_string(&file) {
+        Ok(text) => return Accounts::parse_strict(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", file.display())),
+    }
+    let old = dir.join("session.json");
+    let first = match std::fs::read_to_string(&old) {
+        Ok(t) => Accounts::from_session(&t, now),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", old.display())),
+    };
+    let Some(first) = first else { return Ok(Accounts::default()) };
+    let all = Accounts { front: Some(first.url.clone()), list: vec![first] };
+    if store_at(dir, &all).is_ok() {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(all)
+}
+
 /// Loads `accounts.json`, applies `change`, and writes it back if modified, under a process mutex
 /// and advisory file lock so concurrent updates never clobber one another.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn update_at<T>(dir: &Path, now: u64, change: impl FnOnce(&mut Accounts) -> (bool, T)) -> Result<T, String> {
     let _held = accounts_lock(dir);
-    let mut all = load_at_unlocked(dir, now);
+    let mut all = load_at_strict_unlocked(dir, now)?;
     let (dirty, out) = change(&mut all);
     if dirty {
         store_at(dir, &all)?;
@@ -314,6 +340,20 @@ mod tests {
         for i in 0..8 {
             assert!(all.get(&format!("https://s{i}.test")).is_some());
         }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn update_at_refuses_corrupt_accounts_without_overwriting() {
+        let d = temp("corrupt");
+        let file = d.join("accounts.json");
+        std::fs::write(&file, "{corrupt json").unwrap();
+        let res = update_at(&d, 10, |all| {
+            all.put("https://zod.test", "urbauth-~zod=0v1", 10);
+            (true, ())
+        });
+        assert!(res.is_err(), "corrupt accounts.json must fail update_at");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{corrupt json", "corrupt file must not be overwritten");
         let _ = std::fs::remove_dir_all(d);
     }
 }

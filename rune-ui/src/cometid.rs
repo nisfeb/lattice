@@ -211,8 +211,10 @@ pub fn open(file: &[u8], pass: &str) -> Result<Identity, OpenError> {
     }
     let meta: Meta = serde_json::from_slice(&rest[..n]).map_err(|_| OpenError::Damaged)?;
     let rest = &rest[n..];
-    let (db_len, wal_len) = (meta.db_len as usize, meta.wal_len as usize);
-    if db_len.checked_add(wal_len) != Some(rest.len()) || !meta.ship.starts_with('~') || meta.keyfile.is_empty() {
+    let (Ok(db_len), Ok(wal_len)) = (usize::try_from(meta.db_len), usize::try_from(meta.wal_len)) else {
+        return Err(OpenError::Damaged);
+    };
+    if db_len.checked_add(wal_len) != Some(rest.len()) || !valid_ship(&meta.ship) || meta.keyfile.is_empty() {
         return Err(OpenError::Damaged);
     }
     Ok(Identity {
@@ -223,6 +225,18 @@ pub fn open(file: &[u8], pass: &str) -> Result<Identity, OpenError> {
         exported: meta.exported,
         my_posts: meta.my_posts.into_bytes(),
     })
+}
+
+/// Whether `ship` is safe to use as a store filename base: starts with `~`, non-empty,
+/// and contains no path separators, parent traversal, or control characters.
+fn valid_ship(ship: &str) -> bool {
+    let Some(rest) = ship.strip_prefix('~') else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.contains("..")
+        && !rest.contains(['/', '\\'])
+        && !rest.chars().any(|c| c.is_control())
 }
 
 /// The store's file base for `ship`, as urb_gateway::state names it.
@@ -275,13 +289,22 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     crate::api::write_private(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+fn make_private_dir(path: &Path, recursive: bool) -> Result<(), String> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(recursive);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn install_locked(dir: &Path, id: &Identity) -> Result<Option<PathBuf>, String> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !valid_ship(&id.ship) {
+        return Err("That identity file names an invalid ship.".into());
+    }
+    make_private_dir(dir, true)?;
     let names: Vec<String> = std::fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .flatten()
@@ -295,9 +318,17 @@ fn install_locked(dir: &Path, id: &Identity) -> Result<Option<PathBuf>, String> 
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
         let a = dir.join(format!("replaced-{stamp}"));
-        std::fs::DirBuilder::new().mode(0o700).create(&a).map_err(|e| format!("{}: {e}", a.display()))?;
+        make_private_dir(&a, false)?;
+        let mut moved: Vec<&String> = Vec::with_capacity(names.len());
         for n in &names {
-            std::fs::rename(dir.join(n), a.join(n)).map_err(|e| format!("{n}: {e}"))?;
+            if let Err(e) = std::fs::rename(dir.join(n), a.join(n)) {
+                for done in moved.into_iter().rev() {
+                    let _ = std::fs::rename(a.join(done), dir.join(done));
+                }
+                let _ = std::fs::remove_dir(&a);
+                return Err(format!("{n}: {e}"));
+            }
+            moved.push(n);
         }
         Some(a)
     };
@@ -509,9 +540,12 @@ mod tests {
         assert!(aside.join("unclaimed").exists() && !b.join("unclaimed").exists());
         assert!(b.join("history.json").exists(), "history stays");
         assert_eq!(read_dir(&b, ship_of).unwrap().db, i.db);
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(b.join("comet.key")).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(b.join("comet.key")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[test]
@@ -552,5 +586,18 @@ mod tests {
         assert_eq!(exported_at(&a), None);
         mark_exported(&a).unwrap();
         assert!(exported_at(&a).unwrap() >= now() - 5);
+    }
+
+    #[test]
+    fn open_and_install_reject_path_traversal_and_control_chars_in_ship() {
+        let d = tmpdir("cometid-badship");
+        for bad in ["~../escape", "~a/b", "~a\\b", "~bad\nname", "~bad\0name", "~"] {
+            let mut i = id();
+            i.ship = bad.into();
+            let sealed = seal_with(&i, "correct horse", T).unwrap();
+            assert_eq!(open(&sealed, "correct horse"), Err(OpenError::Damaged), "{bad}");
+            assert!(install(&d, &i).is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
