@@ -661,7 +661,7 @@ fn read_then_sign_out_sends_the_save_once() {
 }
 
 #[test]
-fn a_change_where_a_page_is_read_waits_for_the_save_before_it() {
+fn a_change_where_a_page_is_read_does_not_wait_for_the_save_before_it() {
     let _one = one();
     let ship = Ship::start();
     ship.write("budget", "fods", &budget());
@@ -670,27 +670,129 @@ fn a_change_where_a_page_is_read_waits_for_the_save_before_it() {
     ship.st().slow = 0.5;
     type_cell(&mut r, "Oat milk");
     assert!(r.s.save_req.is_pending());
-    // a row put in, a sheet added, the page's kind changed and an old revision restored, each before the cell's save is answered
+    assert!(r.s.open.as_ref().is_some_and(|p| p.rev == 1 && p.body.contains("Oat milk")), "the cell shows before the ship has answered");
+    // a row put in before the cell's save is answered: it is taken at once, and waits behind that save
+    let with_cell = r.s.open.as_ref().expect("the sheet is open").body.clone();
+    pick_cell(&mut r.s, 1, 0);
     shift_picked(&mut r.s, true, 0, 1);
-    assert!(r.s.note.contains("not changed here"), "the row is refused, and that is said: {:?}", r.s.note);
-    add_sheet(&mut r.s);
+    assert!(!r.s.note.contains("not changed here"), "the row is not refused: {:?}", r.s.note);
+    let with_row = r.s.open.as_ref().expect("the sheet is open").body.clone();
+    assert!(with_row != with_cell && with_row.contains("Oat milk"), "and it shows at once, over the cell");
+    assert_eq!(ship.saves_of("budget").len(), 1, "with only the cell's save sent, and the ship yet to answer it");
+    // the page's kind and an old revision are another matter: each still waits for the answer
     r.s.prompt = Some(Prompt::Kind(TextEdit::new("text")));
     confirm(&mut r.s);
+    assert!(r.s.note.contains("A save is on its way"), "{:?}", r.s.note);
+    r.s.prompt = None;
     r.s.old = Some(Page { name: "budget".into(), body: "old".into(), kind: "fods".into(), rev: 1 });
     restore(&mut r.s);
     assert!(r.s.old.is_some(), "the old revision stays on screen to be restored in a moment");
     r.s.old = None;
     r.settle();
-    assert_eq!(ship.saves_of("budget").len(), 1, "only the cell's save was sent");
-    assert!(ship.body("budget").contains("Oat milk"));
+    let saves = ship.saves_of("budget");
+    assert_eq!(saves.len(), 2, "the cell's save, and the row's behind it");
+    assert_eq!(saves[1].base.as_deref(), Some("2"), "the second is written over the first, and is not taken for a change made elsewhere");
+    assert_eq!(ship.body("budget"), with_row);
+    assert!(ship.st().pages.keys().all(|k| !k.starts_with("conflicts/")), "nothing was kept aside");
     let open = r.s.open.clone().expect("the sheet is open");
-    assert!(open.rev == 2 && open.body.contains("Oat milk"), "and its answer was taken: the window holds the page as saved");
-    // with the save answered the row goes in, over the cell
-    pick_cell(&mut r.s, 1, 0);
-    shift_picked(&mut r.s, true, 0, 1);
+    assert!(open.rev == 3 && open.body == with_row, "the window holds the page as saved: rev {}", open.rev);
+    assert!(ship.conn().queue().is_empty(), "and nothing waits");
+}
+
+fn tick_box(r: &mut Run, i: usize) {
+    let body = r.s.open.as_ref().expect("a page is open").body.clone();
+    let rendered = reader_src(&body, &r.s);
+    let at = md::task_states(&rendered)[i].0;
+    toggle_md_task(&mut r.s, &rendered, at, true);
+}
+
+#[test]
+fn boxes_ticked_one_after_another_do_not_wait_for_the_ship() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("todo", "md", "- [ ] a\n- [ ] b\n- [ ] c\n");
+    let mut r = Run::new(&ship);
+    r.open("todo");
+    ship.st().slow = 0.5;
+    tick_box(&mut r, 0);
+    assert!(r.s.save_req.is_pending());
+    assert_eq!(r.s.open.as_ref().unwrap().body, "- [x] a\n- [ ] b\n- [ ] c\n", "the box is ticked before the ship has answered");
+    tick_box(&mut r, 1);
+    tick_box(&mut r, 2);
+    assert_eq!(r.s.open.as_ref().unwrap().body, "- [x] a\n- [x] b\n- [x] c\n", "and so are the next two, with the first save still on its way");
+    assert!(!r.s.note.contains("on this device"), "said as a save: {:?}", r.s.note);
     r.settle();
-    assert_eq!(ship.saves_of("budget").len(), 2);
-    assert!(ship.body("budget").contains("Oat milk") && r.s.open.as_ref().is_some_and(|p| p.rev == 3));
+    assert_eq!(ship.body("todo"), "- [x] a\n- [x] b\n- [x] c\n");
+    assert_eq!(ship.saves_of("todo").len(), 2, "the first box, then the two after it as one save");
+    assert!(r.s.open.as_ref().is_some_and(|p| p.rev == 3) && !r.s.stale, "{:?}", r.s.note);
+    assert!(ship.conn().queue().is_empty() && ship.st().pages.keys().all(|k| !k.starts_with("conflicts/")));
+    assert_eq!(r.s.note, "saved");
+}
+
+#[test]
+fn a_box_ticked_while_the_one_before_is_being_sent_goes_behind_it_as_a_save() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("todo", "md", "- [ ] a\n- [ ] b\n- [ ] c\n");
+    let mut r = Run::new(&ship);
+    r.open("todo");
+    ship.st().slow = 0.4;
+    tick_box(&mut r, 0);
+    tick_box(&mut r, 1);
+    // the first has landed and the second is being sent from what waits
+    r.until("the sending of the second", |s| !saving(s) && s.drain_req.is_pending());
+    tick_box(&mut r, 2);
+    assert!(!r.s.note.contains("on this device"), "said as a save: {:?}", r.s.note);
+    r.settle();
+    assert_eq!(ship.body("todo"), "- [x] a\n- [x] b\n- [x] c\n");
+    assert_eq!(r.s.note, "saved", "and not as something kept on this device and sent later");
+    // the third box goes in a save of its own, or in the second's when it was put by before that one was read to be sent
+    let rev = r.s.open.as_ref().map_or(0, |p| p.rev);
+    assert!((rev == 3 || rev == 4) && !r.s.read_save && !r.s.save_behind, "rev {rev}, read_save {}, save_behind {}", r.s.read_save, r.s.save_behind);
+    assert!(ship.conn().queue().is_empty() && ship.st().pages.keys().all(|k| !k.starts_with("conflicts/")));
+}
+
+#[test]
+fn a_page_left_and_come_back_to_before_its_save_lands_keeps_the_change() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("todo", "md", "- [ ] a\n- [ ] b\n");
+    ship.write("other", "md", "other\n");
+    let mut r = Run::new(&ship);
+    r.open("todo");
+    ship.st().slow = 1.5;
+    tick_box(&mut r, 0);
+    r.open("other");
+    // the read this makes answers with the text from before the box, at the revision the page still has
+    r.open("todo");
+    assert!(r.s.save_req.is_pending(), "the box's save is still on its way");
+    assert_eq!(r.s.open.as_ref().unwrap().body, "- [x] a\n- [ ] b\n", "the box is still ticked");
+    tick_box(&mut r, 1);
+    r.settle();
+    assert_eq!(ship.body("todo"), "- [x] a\n- [x] b\n", "and the second box did not take the first out");
+}
+
+#[test]
+fn a_box_the_ship_refuses_is_put_back_and_said() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("todo", "md", "- [ ] a\n- [ ] b\n");
+    let mut r = Run::new(&ship);
+    r.open("todo");
+    ship.st().save_fail = 500;
+    tick_box(&mut r, 0);
+    assert!(r.s.open.as_ref().unwrap().body.starts_with("- [x] a"));
+    r.settle();
+    assert_eq!(r.s.open.as_ref().unwrap().body, "- [ ] a\n- [ ] b\n", "what the ship did not take does not go on showing as saved");
+    assert!(r.s.note.starts_with("not saved"), "{:?}", r.s.note);
+    assert_eq!(ship.body("todo"), "- [ ] a\n- [ ] b\n");
+    assert_eq!(r.s.cache.get("todo").map(|p| p.body.as_str()), Some("- [ ] a\n- [ ] b\n"));
+    // a kind the ship did not take is put back too
+    r.s.prompt = Some(Prompt::Kind(TextEdit::new("text")));
+    confirm(&mut r.s);
+    assert_eq!(r.s.open.as_ref().unwrap().kind, "text", "the kind shows before the ship has answered");
+    r.settle();
+    assert_eq!(r.s.open.as_ref().unwrap().kind, "md", "{:?}", r.s.note);
 }
 
 #[test]
