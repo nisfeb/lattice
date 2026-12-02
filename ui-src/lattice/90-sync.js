@@ -1,11 +1,14 @@
   // ── live refresh (beacon keep-SSE + focus + idle poll) ───────────────────
   // The writer bumps /beacon/rev on every mutation. On a real change refresh
   // the tree AND the open page. So an edit made on another device shows up
-  // here without a reload. Local unsaved edits always win. `dirty` blocks the
-  // content swap until the page is saved or reopened.
+  // here without a reload. Local unsaved edits always win: `dirty` blocks the
+  // content swap, and the change made elsewhere merges into them (mergeOpen).
   async function refreshOpen() {
-    if (!current || curFolder || dirty || document.hidden || viewingRev !== null) return;
+    if (!current || curFolder || document.hidden || viewingRev !== null) return;
     if (wrLive() && wr.editing && wr.editing()) return;
+    //  unsaved text here is merged with, never replaced (mergeOpen): a
+    //  memory, a rich view and a page held as a conflict wait for the save
+    if (dirty && (mode === 'know' || wrLive() || casHold.has(current))) return;
     // remember WHAT we are fetching. By the time it lands the user may have opened
     // another page, switched mode, selected a folder, or entered history view.
     // Applying a stale body then would show the wrong content or, across modes,
@@ -28,8 +31,9 @@
       else if (!r.ok) return;
       else d = await r.json();
     } catch { return; }
-    if (dirty || current !== wasCurrent || mode !== wasMode) return;
+    if (current !== wasCurrent || mode !== wasMode) return;
     if (curFolder || viewingRev !== null || (wrLive() && wr.editing && wr.editing())) return;
+    if (dirty) { if (mode !== 'know' && !notFound) await mergeOpen(wasCurrent, d); return; }
     //  An answer from before a save of ours must not be painted: it holds
     //  the text from before the edit, the editor would show that as clean,
     //  and the next keystroke would save it over the edit. Answers do come
@@ -92,7 +96,7 @@
     }
     if (d.body === src.value) return;
     // the ship's copy moved under us. This page's cached render is stale
-    if (mode !== 'know') pageCache.delete(wasCurrent);
+    if (mode !== 'know') { pageCache.delete(wasCurrent); ownSent.delete(wasCurrent); }
     const top = src.scrollTop;
     src.value = d.body;
     render();

@@ -64,9 +64,10 @@ const cases = {};
 //  text, and is parked when the other group takes the front. Its parked
 //  save has nothing to send. The page typed into next must still save.
 cases.parked = async () => {
-  const x = await up({ 'n/a': 'alpha\n', 'n/b': 'beta\n' }, '?name=n/a');
+  //  two ways to go on with one line: lines added at one place would merge
+  const x = await up({ 'n/a': 'alpha\nx', 'n/b': 'beta\n' }, '?name=n/a');
   const p = x.page;
-  x.S.put('n/a', 'alpha\nTHEIRS');
+  x.S.put('n/a', 'alpha\nxTHEIRS');
   await typeEnd(p, 'MINE');
   await waitFor(() => p.evaluate(() => !document.querySelector('#casbar').hidden), 10000, 100);
   check('the page changed elsewhere holds its bar', await p.evaluate(() => !document.querySelector('#casbar').hidden), await status(p));
@@ -89,7 +90,7 @@ cases.parked = async () => {
   await p.keyboard.down('Control'); await p.keyboard.press('s'); await p.keyboard.up('Control');
   await waitFor(() => (body(x, 'n/b') || '').includes('again'), 6000, 100);
   check.eq('and Ctrl+S saves', body(x, 'n/b'), 'beta\nTYPED-IN-B again');
-  check.eq('the held page was not written over', body(x, 'n/a'), 'alpha\nTHEIRS');
+  check.eq('the held page was not written over', body(x, 'n/a'), 'alpha\nxTHEIRS');
   await x.done();
 };
 
@@ -172,6 +173,98 @@ cases.lateRead = async () => {
   await typeEnd(p, 'TYPED-2');
   await waitFor(() => body(x, 'n/a').includes('TYPED-2'), 8000, 50);
   check.eq('and the next save keeps it', body(x, 'n/a'), 'alpha\nTYPED-1 TYPED-2');
+  await x.done();
+};
+
+//  One person, two machines. The page was changed on the other machine
+//  and this window had not caught up when it was typed into. Lines added
+//  at the same place, and changes in several places, merge on the refused
+//  save: no bar, and no copy under conflicts/.
+const noCopy = (x) => ![...x.S.pages.keys()].some((k) => k.startsWith('conflicts/'));
+cases.sameWriter = async () => {
+  const x = await up({ 'n/a': 'alpha\n', 'n/b': LINES }, '?name=n/a');
+  const p = x.page;
+  x.S.put('n/a', 'alpha\nTHEIRS\n');
+  await typeEnd(p, 'MINE');
+  await waitFor(() => (body(x, 'n/a') || '').includes('MINE'), 15000, 100);
+  check.eq('lines added at the end on both machines are both kept, theirs first', body(x, 'n/a'), 'alpha\nTHEIRS\nMINE');
+  check.eq('and the editor shows them', await ed(p), 'alpha\nTHEIRS\nMINE');
+  check('with no bar and no copy', !(await p2bar(p)) && noCopy(x), [...x.S.pages.keys()].join(' '));
+  check('the stale save was refused, then merged', x.S.saves().some((e) => e.res && e.res.code === 409), await status(p));
+  //  the other machine changed two lines far apart, this one adds a third
+  await clickRow(p, 'n/b');
+  await waitFor(async () => (await ed(p)) === LINES, 8000, 100);
+  await sleep(500);
+  x.S.put('n/b', LINES.replace('line1', 'line1 THEIRS').replace('line4', 'line4 THEIRS'));
+  await typeEnd(p, 'MINE');
+  await waitFor(() => (body(x, 'n/b') || '').includes('MINE'), 15000, 100);
+  check.eq('changes in several places merge with ours', body(x, 'n/b'),
+    LINES.replace('line1', 'line1 THEIRS').replace('line4', 'line4 THEIRS') + 'MINE');
+  check('with no bar and no copy', !(await p2bar(p)) && noCopy(x), [...x.S.pages.keys()].join(' '));
+  await x.done();
+};
+
+//  The window catches up while unsaved text is in it. The change made on
+//  the other machine merges into the editor, and the save that follows
+//  claims the new rev: it is never refused.
+cases.caughtUpDirty = async () => {
+  const x = await up({ 'n/a': 'alpha\n' }, '?name=n/a');
+  const p = x.page;
+  let go;
+  const gate = new Promise((r) => { go = r; });
+  x.S.hook = async (ev) => {
+    //  the tree read fails, so the focus refresh reads the open page
+    if (ev.path === 'page-dump') return { code: 500, body: {} };
+    //  no save goes out before the refresh has merged
+    if (ev.path === 'page-save') await gate;
+    return null;
+  };
+  x.S.put('n/a', 'alpha\nTHEIRS\n');
+  await typeEnd(p, 'MINE');
+  await p.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await waitFor(async () => (await ed(p)).includes('THEIRS'), 35000, 50);
+  check.eq('the change made elsewhere merges into the unsaved text', await ed(p), 'alpha\nTHEIRS\nMINE');
+  await typeEnd(p, ' more');
+  go();
+  await waitFor(() => (body(x, 'n/a') || '').includes('more'), 15000, 100);
+  check.eq('and the save holds both', body(x, 'n/a'), 'alpha\nTHEIRS\nMINE more');
+  check('no save was refused', !x.S.saves().some((e) => e.res && e.res.code === 409), JSON.stringify(x.S.saves().map((e) => e.res && e.res.code)));
+  check('with no bar and no copy', !(await p2bar(p)) && noCopy(x), [...x.S.pages.keys()].join(' '));
+  //  a change that cannot merge is left for the save, which keeps the copy
+  x.S.hook = async (ev) => (ev.path === 'page-dump' ? { code: 500, body: {} } : null);
+  await sleep(1500);
+  x.S.put('n/a', 'alpha\nTHEIRS\nMINE more THEIRS-2');
+  await typeEnd(p, ' MINE-2');
+  await p.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await waitFor(() => p2bar(p), 20000, 100);
+  check('two ways to go on with one line still hold the bar', await p2bar(p), await status(p));
+  check.eq('the ship keeps theirs', body(x, 'n/a'), 'alpha\nTHEIRS\nMINE more THEIRS-2');
+  check('and the editor keeps ours', (await ed(p)).endsWith('MINE more MINE-2'), await ed(p));
+  await x.done();
+};
+
+//  A save lands on the ship and its answer is lost. More is typed. The
+//  ship's text is this window's own, so the next save is no conflict.
+cases.ownLate = async () => {
+  const x = await up({ 'n/a': 'alpha\n' }, '?name=n/a');
+  const p = x.page;
+  let lost = 0;
+  x.S.hook = async (ev, S) => {
+    if (ev.path !== 'page-save' || ev.q.name !== 'n/a' || lost) return null;
+    lost = 1;
+    S.put('n/a', ev.body, ev.q.type);
+    return { code: 502, body: { error: 'bridge' } };
+  };
+  await typeEnd(p, 'ONE');
+  await waitFor(() => lost, 10000, 50);
+  await waitFor(() => (body(x, 'n/a') || '').includes('ONE'), 5000, 50);
+  await sleep(300);
+  await typeEnd(p, ' TWO');
+  await p.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await waitFor(() => (body(x, 'n/a') || '').includes('TWO'), 40000, 200);
+  check.eq('text typed after a save whose answer was lost is saved', body(x, 'n/a'), 'alpha\nONE TWO');
+  check.eq('and the editor holds it', await ed(p), 'alpha\nONE TWO');
+  check('with no bar and no copy', !(await p2bar(p)) && noCopy(x), [...x.S.pages.keys()].join(' '));
   await x.done();
 };
 
@@ -514,9 +607,9 @@ cases.settleRich = async () => {
 //  typed while it ran is in that copy, and "Show theirs" asks before it
 //  drops text no copy holds.
 cases.settleCopy = async () => {
-  const x = await up({ 'n/a': LINES, 'n/b': 'beta\n' }, '?name=n/a');
+  const x = await up({ 'n/a': LINES + 'tail', 'n/b': 'beta\n' }, '?name=n/a');
   const p = x.page;
-  x.S.put('n/a', LINES + 'THEIRS');
+  x.S.put('n/a', LINES + 'tailTHEIRS');
   x.S.delay = 1500;
   await typeEnd(p, 'MINE1');
   await waitFor(() => x.S.saves().some((e) => e.res && e.res.code === 409), 15000, 10);

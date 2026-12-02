@@ -42,7 +42,8 @@ export function stubShip(seed = {}) {
   //  a write that claims a rev the page has moved past: the old text is kept
   const landed = (name, body, kind, base) => {
     const p = S.pages.get(name);
-    const conflicted = !!(p && claimed(base) && Number(base) !== p.rev);
+    //  the same text is no conflict, whatever rev it claims (as the ship)
+    const conflicted = !!(p && claimed(base) && Number(base) !== p.rev && p.body !== (body || '\n'));
     const kept = conflicted ? 'conflicts/' + name.replace(/\//g, '-') + '-' + p.rev : undefined;
     if (conflicted) S.put(kept, p.body, p.kind);
     return { rev: S.put(name, body, kind).rev, conflicted, kept };
@@ -81,7 +82,7 @@ export function stubShip(seed = {}) {
       }
       case 'page-save':
         if (q.new && p) return fin(409, { error: 'page exists' });
-        if (q.cas && p && Number(q.base) !== p.rev) return fin(409, { error: 'stale: page is at rev ' + p.rev });
+        if (q.cas && p && Number(q.base) !== p.rev && p.body !== (body || '\n')) return fin(409, { error: 'stale: page is at rev ' + p.rev });
         return fin(200, landed(q.name, body, q.type, q.base));
       case 'page-save-batch':
         return fin(200, { items: JSON.parse(body).map((it) => ({ name: it.name, ...landed(it.name, it.body, it.type, it.base) })) });
