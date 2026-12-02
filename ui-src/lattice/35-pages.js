@@ -841,6 +841,7 @@
     const sentSeq = offSeq();
     casHold.delete(name);       // a save on purpose tries again
     paintCas();
+    noteSent(name, sent);
     saving = true;
     try {
       if (!(jobWait && !creating && !linkOf(name)))
@@ -993,6 +994,18 @@
   //  answer is recorded (pageRevs) before the next save may start, so a save
   //  sent right behind our own never claims the rev from before it.
   const pageRevs = new Map();
+  //  the texts this window last sent as saves of a page, newest last. A
+  //  save can land after its wait ran out, and the ship then holds our
+  //  own text at a rev no answer told us of. Forgotten when a change made
+  //  elsewhere is taken into the editor: from then on the page's text is
+  //  not this window's alone.
+  const ownSent = new Map();
+  const noteSent = (name, text) => {
+    const l = (ownSent.get(name) || []).filter((x) => x !== text);
+    l.push(text || '\n');
+    ownSent.set(name, l.slice(-4));
+  };
+  const wasSent = (name, text) => (ownSent.get(name) || []).includes(text);
   //  a rev is a number, 0 included (a page's first); null or none is no claim
   const knowRev = (name, rev) => {
     if (isRev(rev) && !(pageRevs.get(name) >= rev)) pageRevs.set(name, rev);
@@ -1084,11 +1097,12 @@
     curRev = isRev(d.rev) ? d.rev : null;
     shipText.set(name, d.body);
     if (d.body === (painted || '\n')) return;   // an empty paint is the ship's one newline
+    ownSent.delete(name);
     if (src.value === painted) {
       if (!dirty) { src.value = d.body; render(); refreshPreview(); }
       return;
     }
-    const mb = merge3(painted, src.value, d.body);
+    const mb = merge3(painted, src.value, d.body, looseKind(curKind || pkind.value));
     if (typeof mb === 'string') {
       src.value = mb;
       dirty = true;
@@ -1105,9 +1119,15 @@
         + (alt ? 'A copy is kept at ' + alt : 'Copy your text somewhere safe'), false);
     });
   }
-  // a three-way merge of two edits of `b` that touch different stretches
-  // of it (with text between them), else null
-  function merge3(b, o, t) {
+  // merge:begin (scripts/merge-unit.mjs reads the lines down to merge:end)
+  // A three-way merge of two edits of `b`, ours `o` and the ship's `t`,
+  // else null. `loose` is for kinds read as lines of text. A kind with a
+  // structure of its own (FRAIL) merges only two single stretches with
+  // text between them, as every kind did before.
+  const FRAIL = new Set(['fodt', 'fods', 'geojson']);
+  const looseKind = (kind) => !FRAIL.has(kind);
+  // one stretch of `b` changed on each side
+  function spanMerge(b, o, t, loose) {
     if (o === b || t === o) return t;
     if (t === b) return o;
     const span = (x) => {
@@ -1117,10 +1137,120 @@
       while (q < n - p && b[b.length - 1 - q] === x[x.length - 1 - q]) q++;
       return { p, e: b.length - q, txt: x.slice(p, x.length - q) };
     };
-    let [a, c] = [span(o), span(t)];
-    if (c.p < a.p) [a, c] = [c, a];
-    if (a.e >= c.p) return null;
-    return b.slice(0, a.p) + a.txt + b.slice(a.e, c.p) + c.txt + b.slice(c.e);
+    const [a, c] = [span(o), span(t)];
+    const join = (x, y) => b.slice(0, x.p) + x.txt + b.slice(x.e, y.p) + y.txt + b.slice(y.e);
+    if (a.e < c.p) return join(a, c);
+    if (c.e < a.p) return join(c, a);
+    if (!loose) return null;
+    // both put text in at one place and took none out. One that begins
+    // with the other holds it already (a save of ours that landed, typed
+    // on since). Else, at the start of a line, the ship's lines go first:
+    // they were saved first. Two ways to go on in the middle of a line
+    // are not put one after the other.
+    if (a.p === a.e && c.p === c.e && a.p === c.p) {
+      if (a.txt.startsWith(c.txt)) return o;
+      if (c.txt.startsWith(a.txt)) return t;
+      if (a.p && b[a.p - 1] !== '\n') return null;
+      return b.slice(0, a.p) + c.txt + (c.txt.endsWith('\n') ? '' : '\n') + a.txt + b.slice(a.p);
+    }
+    // the stretches meet and share no text of `b`
+    if (a.e === c.p && a.p < c.p) return join(a, c);
+    if (c.e === a.p && c.p < a.p) return join(c, a);
+    if (a.p === a.e && a.p === c.p) return join(a, c);
+    if (c.p === c.e && c.p === a.p) return join(c, a);
+    return null;
+  }
+  // the lines of `b` that `x` changed, in order: [from, to, the new lines]
+  const MERGE_CELLS = 4e6;
+  function lineHunks(b, x) {
+    let p = 0, q = 0;
+    const n = Math.min(b.length, x.length);
+    while (p < n && b[p] === x[p]) p++;
+    while (q < n - p && b[b.length - 1 - q] === x[x.length - 1 - q]) q++;
+    const B = b.slice(p, b.length - q), X = x.slice(p, x.length - q);
+    if (!B.length || !X.length) return (B.length || X.length) ? [[p, p + B.length, X]] : [];
+    if (B.length * X.length > MERGE_CELLS) return null;
+    const w = X.length + 1, lcs = new Uint32Array((B.length + 1) * w);
+    for (let i = B.length - 1; i >= 0; i--) {
+      for (let j = X.length - 1; j >= 0; j--) {
+        lcs[i * w + j] = B[i] === X[j] ? lcs[(i + 1) * w + j + 1] + 1
+          : Math.max(lcs[(i + 1) * w + j], lcs[i * w + j + 1]);
+      }
+    }
+    const out = [];
+    let i = 0, j = 0, hi = -1, hj = -1;
+    const shut = () => { if (hi >= 0) { out.push([p + hi, p + i, X.slice(hj, j)]); hi = -1; } };
+    while (i < B.length || j < X.length) {
+      if (i < B.length && j < X.length && B[i] === X[j]) { shut(); i++; j++; continue; }
+      if (hi < 0) { hi = i; hj = j; }
+      if (j < X.length && (i === B.length || lcs[i * w + j + 1] >= lcs[(i + 1) * w + j])) j++; else i++;
+    }
+    shut();
+    return out;
+  }
+  function merge3(b, o, t, loose = false) {
+    if (o === b || t === o) return t;
+    if (t === b) return o;
+    if (!loose) return spanMerge(b, o, t, false);
+    //  each line with its newline. No lookbehind: an older WebKit refuses
+    //  to parse one, and would refuse the whole file with it
+    const lines = (x) => x.match(/[^\n]*\n|[^\n]+$/g) || [];
+    const [B, O, T] = [lines(b), lines(o), lines(t)];
+    const [ho, ht] = [lineHunks(B, O), lineHunks(B, T)];
+    if (!ho || !ht) return spanMerge(b, o, t, true);
+    // hunks that share or meet on a line of `b` are settled together,
+    // by the stretch each side changed in those lines
+    let out = '', at = 0, i = 0, j = 0;
+    while (i < ho.length || j < ht.length) {
+      const first = j >= ht.length || (i < ho.length && ho[i][0] <= ht[j][0]) ? ho[i] : ht[j];
+      let from = first[0], to = first[1];
+      const mine = [], theirs = [];
+      for (let grew = true; grew;) {
+        grew = false;
+        while (i < ho.length && ho[i][0] <= to) { mine.push(ho[i]); to = Math.max(to, ho[i][1]); i++; grew = true; }
+        while (j < ht.length && ht[j][0] <= to) { theirs.push(ht[j]); to = Math.max(to, ht[j][1]); j++; grew = true; }
+      }
+      const put = (hs) => {
+        let s = '', k = from;
+        for (const h of hs) { s += B.slice(k, h[0]).join('') + h[2].join(''); k = h[1]; }
+        return s + B.slice(k, to).join('');
+      };
+      const part = spanMerge(B.slice(from, to).join(''), put(mine), put(theirs), true);
+      if (typeof part !== 'string') return null;
+      out += B.slice(at, from).join('') + part;
+      at = to;
+    }
+    return out + B.slice(at).join('');
+  }
+  // merge:end
+  // The open page moved on the ship while text typed here is unsaved
+  // (refreshOpen, 90-sync.js, read `d`). The change made elsewhere merges
+  // into the editor and the next save claims its rev. This is one person
+  // going from one machine to another and typing before this window
+  // caught up: left alone, that save claimed the old rev, was refused, and
+  // more often than not kept a conflicts/ copy. A change that does not
+  // merge is left to the save, which keeps the copy as before.
+  async function mergeOpen(name, d) {
+    if (!d || typeof d.body !== 'string' || !isRev(d.rev) || d.link) return;
+    //  a save or a settle in flight reads the base this moves: after it
+    while (saving) await new Promise((r) => setTimeout(r, 50));
+    if (!dirty || current !== name || mode === 'know' || grubPath || curFolder || viewingRev !== null) return;
+    if (wrLive() || document.hidden) return;
+    if (casHold.has(name) || linkOf(name) || freshPending.has(name) || deletedHere) return;
+    const kind = curKind || pkind.value;
+    if (d.kind && d.kind !== kind) return;
+    const at = baseFor(name, curRev), bt = shipText.get(name);
+    if (!isRev(at) || d.rev <= at || typeof bt !== 'string') return;
+    if (d.body === bt) { curRev = d.rev; return; }
+    const mine = src.value;
+    const mb = d.body === mine ? mine : merge3(bt, mine, d.body, looseKind(kind));
+    if (typeof mb !== 'string') return;
+    curRev = d.rev;
+    shipText.set(name, d.body);
+    ownSent.delete(name);
+    pageCache.delete(name);
+    if (mb !== mine) { srcSwap(mb); render(); }
+    st('merged with a change made elsewhere');
   }
   // The page moved past `base` while this window wrote `sent`. Read it
   // again: our text already there is a landing (a save of ours the answer
@@ -1187,6 +1317,9 @@
       //  the head is this window's own stash, replayed by another window:
       //  the text the editor built on, and no one else's change
       if (th.body === ownStashed.get(name)) bt = th.body;
+      //  or a save of this window's that landed with its answer lost (the
+      //  wait ran out): what was typed since is an edit of that text
+      if (wasSent(name, th.body)) bt = th.body;
       if (typeof bt !== 'string') {
         try {
           const r = await tfetch(api + '/page-source-at?name=' + encodeURIComponent(name) + '&rev=' + base, {}, left());
@@ -1194,7 +1327,7 @@
           if (r.ok) bt = (await r.json()).body;
         } catch { return gone(); }
       }
-      if (typeof bt === 'string') mb = merge3(bt, sent, th.body);
+      if (typeof bt === 'string') mb = merge3(bt, sent, th.body, looseKind(kind));
       if (typeof mb === 'string') {
         let r = null, j = null;
         try {
@@ -1212,6 +1345,7 @@
         //  made elsewhere: the claim was only behind
         if (j && isRev(j.rev)) {
           knowRev(name, j.rev);
+          if (bt !== th.body) ownSent.delete(name);
           res = { rev: j.rev, body: mb, how: bt === th.body ? 'saved' : 'saved, merged with a change made elsewhere' };
         }
       }
@@ -1242,7 +1376,7 @@
     //  it is rebased onto the merged text. Where that cannot be done (it
     //  now touches what they changed) it is a conflict like any other:
     //  kept aside, and held from saving until the bar is answered.
-    const rebase = (text) => (text === sent ? res.body : res.body === sent ? text : merge3(sent, text, res.body));
+    const rebase = (text) => (text === sent ? res.body : res.body === sent ? text : merge3(sent, text, res.body, looseKind(kind)));
     const apart = [];
     for (const t of allTabs()) {
       if (t.kind !== 'page' || t.key !== name || !t.snap) continue;
@@ -1384,6 +1518,7 @@
     let w = { gone: true };
     const sentSeq = offSeq();
     const tbase = baseFor(target, trev);     // the rev this save claims
+    if (!know) noteSent(target, sent);
     saving = true;     // at the send, as in save(): nothing awaits before it
     try {
       if (!(jobWait && !know && !linkOf(target)))

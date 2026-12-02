@@ -439,6 +439,7 @@ jobs:
           node --check code/nex/lattice/ui-app/app.js
           node --check code/nex/lattice/ui-app/settings.js
           node scripts/app-js-size.mjs
+          node scripts/merge-unit.mjs
       # writer.js is the Writer editor, the one client asset with runtime
       # dependencies (ProseMirror, pinned in scripts/package.json). It is
       # rebuilt and diffed like app.js, with its generated notice file.
