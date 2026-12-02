@@ -878,8 +878,10 @@ struct ShipSession {
     auto_seen: Option<String>,
     autosaving: bool,
     save_again: bool,
-    /// The page as it was before a change shown ahead of its save, and the text shown: put back if the ship refuses the save.
-    save_back: Option<(Page, String)>,
+    /// The page as it was before a change shown ahead of its save, and the page as shown: put back if the ship refuses the save.
+    save_back: Option<(Page, Page)>,
+    /// A change was put by while what waits was being sent: the sending that follows is said as the save it is.
+    save_behind: bool,
     auto_held: bool,
     /// What is kept between runs, and whether the last page was opened again.
     prefs: Prefs,
@@ -1381,6 +1383,7 @@ impl Default for ShipSession {
             autosaving: false,
             save_again: false,
             save_back: None,
+            save_behind: false,
             auto_held: false,
             prefs: Prefs::default(),
             ships: Vec::new(),
@@ -5889,28 +5892,47 @@ fn add_sheet(s: &mut App) {
 /// Puts the page back as it was before a change shown ahead of its save,
 /// when the ship did not take the save. Only while that change is still
 /// what shows: one made since is kept, and waits to be sent.
-fn unshow(s: &mut App, back: Option<(Page, String)>) {
+fn unshow(s: &mut App, back: Option<(Page, Page)>) {
     let Some((before, shown)) = back else { return };
-    if !s.editing && s.open.as_ref().is_some_and(|o| o.name == before.name && o.body == shown) {
+    let same = |o: &Page| o.name == shown.name && o.body == shown.body && o.kind == shown.kind;
+    // the text held for the page too: it is what shows when the page is come back to
+    if s.remote.is_none() && s.cache.get(&before.name).is_some_and(same) {
+        s.cache.insert(before.name.clone(), before.clone());
+    }
+    if !s.editing && s.open.as_ref().is_some_and(same) {
         stale_views(s, &before.name);
         s.open = Some(before);
     }
+}
+
+/// Sends what waits behind a change made where a page is read. When that
+/// one page's change is all there is to send it is said as the save it
+/// is, as a press of Read is (`to_read`), and the tree is not read again
+/// for it. Whether a sending was started.
+fn drain_behind(s: &mut App) -> bool {
+    let before = s.drain_req.is_pending();
+    drain(s);
+    let started = !before && s.drain_req.is_pending();
+    if started && s.ops.is_empty() && s.queue.len() == 1 && s.queue.keys().all(|k| api::queued_know(k).is_none()) {
+        s.read_save = true;
+    }
+    started
 }
 
 fn save_body(s: &mut App, p: Page, body: String) {
     let base = p.rev;
     let claimed = claim(s, &p);
     let memory = s.memory;
-    let before = p.clone();
     let page = Page { body, ..p };
     let own = s.remote.is_none() && s.conn.is_some();
     let waits_as = if memory { api::know_queue_name(&page.name) } else { page.name.clone() };
     if own && (s.offline.is_some() || s.queue.contains_key(&waits_as) || s.drain_req.is_pending() || api::held_by(&s.ops, &waits_as) || saving(s)) {
         // behind a save on its way with the ship answering: it is sent as soon as that one lands (`poll`), and is said as the save it is
-        let behind = saving(s) && s.offline.is_none();
+        let behind = (saving(s) || s.drain_req.is_pending()) && s.offline.is_none();
         queue_save(s, page, claimed, memory);
         if behind && s.note.starts_with("saved on this device") {
             s.note = "saving\u{2026}".into();
+            s.save_behind = true;
         }
         if s.offline.is_none() && !saving(s) {
             drain(s);
@@ -5924,8 +5946,13 @@ fn save_body(s: &mut App, p: Page, body: String) {
             (s.save_for, s.save_half) = (Some(page.name.clone()), own.then_some(memory));
             // the change shows now, at the revision the page had, and the ship's answer is not waited for: it is put back if the ship refuses it
             if !s.editing && s.open.as_ref().is_some_and(|o| o.name == page.name) {
-                s.save_back = Some((before, page.body.clone()));
-                s.open = Some(page.clone());
+                // as it shows now, its kind too: a change of kind is a save of the page
+                let before = s.open.replace(page.clone());
+                s.save_back = before.map(|b| (b, page.clone()));
+                // and it is the text held for the page, so it is what shows if the page is left and come back to
+                if s.remote.is_none() {
+                    s.cache.insert(page.name.clone(), page.clone());
+                }
                 stale_views(s, &page.name);
                 sync_map(s);
                 sync_sheet(s);
@@ -6971,7 +6998,7 @@ fn last_added(feats: &[map::Feature]) -> Option<usize> {
 /// Picks the feature just added: now, or when the page comes back from the ship with it.
 fn pick_added(s: &mut App) {
     // a change shown ahead of its save is drawn already
-    let coming = saving(s) && s.save_back.is_none();
+    let coming = s.save_back.is_none() && s.map.as_ref().is_some_and(|m| s.save_for.as_deref() == Some(m.name.as_str()));
     if let Some(m) = &mut s.map {
         if coming { m.pick_new = true } else { m.picked = last_added(&m.feats) }
     }
@@ -9410,8 +9437,14 @@ fn drained(s: &mut App, (did, out, unwritten): Drained) {
         load_history(s);
     }
     s.note = said.join(". ");
+    // a change put by while this sending was out goes next, said as the save it is
+    let behind = std::mem::take(&mut s.save_behind);
     if !stopped {
-        drain(s);
+        if behind {
+            drain_behind(s);
+        } else {
+            drain(s);
+        }
     }
 }
 
@@ -10535,6 +10568,12 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             }
             // a page with a save that waits shows that save, not what the ship still has
             Ok(p) if s.queue.contains_key(&p.name) => {}
+            // nor is a change shown ahead of its save taken back by a read made before the ship had it
+            Ok(p) if s.save_back.is_some() && s.save_for.as_deref() == Some(p.name.as_str()) => {
+                if s.want.as_deref() == Some(p.name.as_str()) {
+                    s.want = None;
+                }
+            }
             // an answer older than what is held is let go: a read of the tree may have brought a newer text meanwhile, and that text is not sent again
             Ok(p) if s.cache.get(&p.name).is_some_and(|c| c.rev > p.rev) => {}
             Ok(p) => {
@@ -10855,6 +10894,12 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         let back = s.save_back.take();
         unshow(s, back);
         s.note = "not saved: the save ended with no answer".into();
+        // a change put by behind it goes all the same
+        if s.offline.is_none() && !s.queue.is_empty() {
+            let said = s.note.clone();
+            drain_behind(s);
+            s.note = said;
+        }
     }
     if let Some(r) = saved {
         changed = true;
@@ -10949,11 +10994,8 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
         if send_rest && s.offline.is_none() && !s.queue.is_empty() {
             let said = std::mem::take(&mut s.note);
-            // one change sent behind the save it followed is said as a save, and the tree is not read again for it
-            s.read_save = !s.memory;
-            drain(s);
-            // what the answer said stays when nothing was there to send, or when it was a refusal
-            if !s.drain_req.is_pending() || said.starts_with("not saved") {
+            // what the answer said stays when no sending was started for it, or when it was a refusal
+            if !drain_behind(s) || said.starts_with("not saved") {
                 s.note = said;
             }
         }

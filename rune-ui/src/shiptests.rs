@@ -727,10 +727,47 @@ fn boxes_ticked_one_after_another_do_not_wait_for_the_ship() {
     assert!(r.s.open.as_ref().is_some_and(|p| p.rev == 3) && !r.s.stale, "{:?}", r.s.note);
     assert!(ship.conn().queue().is_empty() && ship.st().pages.keys().all(|k| !k.starts_with("conflicts/")));
     assert_eq!(r.s.note, "saved");
-    // and a box ticked while those two are being sent goes behind them in turn
+}
+
+#[test]
+fn a_box_ticked_while_the_one_before_is_being_sent_goes_behind_it_as_a_save() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("todo", "md", "- [ ] a\n- [ ] b\n- [ ] c\n");
+    let mut r = Run::new(&ship);
+    r.open("todo");
+    ship.st().slow = 0.4;
     tick_box(&mut r, 0);
+    tick_box(&mut r, 1);
+    // the first has landed and the second is being sent from what waits
+    r.until("the sending of the second", |s| !saving(s) && s.drain_req.is_pending());
+    tick_box(&mut r, 2);
+    assert!(!r.s.note.contains("on this device"), "said as a save: {:?}", r.s.note);
     r.settle();
-    assert_eq!(ship.body("todo"), r.s.open.as_ref().unwrap().body);
+    assert_eq!(ship.body("todo"), "- [x] a\n- [x] b\n- [x] c\n");
+    assert_eq!(r.s.note, "saved", "and not as something kept on this device and sent later");
+    assert!(r.s.open.as_ref().is_some_and(|p| p.rev == 4) && !r.s.read_save && !r.s.save_behind);
+    assert!(ship.conn().queue().is_empty() && ship.st().pages.keys().all(|k| !k.starts_with("conflicts/")));
+}
+
+#[test]
+fn a_page_left_and_come_back_to_before_its_save_lands_keeps_the_change() {
+    let _one = one();
+    let ship = Ship::start();
+    ship.write("todo", "md", "- [ ] a\n- [ ] b\n");
+    ship.write("other", "md", "other\n");
+    let mut r = Run::new(&ship);
+    r.open("todo");
+    ship.st().slow = 1.5;
+    tick_box(&mut r, 0);
+    r.open("other");
+    // the read this makes answers with the text from before the box, at the revision the page still has
+    r.open("todo");
+    assert!(r.s.save_req.is_pending(), "the box's save is still on its way");
+    assert_eq!(r.s.open.as_ref().unwrap().body, "- [x] a\n- [ ] b\n", "the box is still ticked");
+    tick_box(&mut r, 1);
+    r.settle();
+    assert_eq!(ship.body("todo"), "- [x] a\n- [x] b\n", "and the second box did not take the first out");
 }
 
 #[test]
@@ -747,6 +784,13 @@ fn a_box_the_ship_refuses_is_put_back_and_said() {
     assert_eq!(r.s.open.as_ref().unwrap().body, "- [ ] a\n- [ ] b\n", "what the ship did not take does not go on showing as saved");
     assert!(r.s.note.starts_with("not saved"), "{:?}", r.s.note);
     assert_eq!(ship.body("todo"), "- [ ] a\n- [ ] b\n");
+    assert_eq!(r.s.cache.get("todo").map(|p| p.body.as_str()), Some("- [ ] a\n- [ ] b\n"));
+    // a kind the ship did not take is put back too
+    r.s.prompt = Some(Prompt::Kind(TextEdit::new("text")));
+    confirm(&mut r.s);
+    assert_eq!(r.s.open.as_ref().unwrap().kind, "text", "the kind shows before the ship has answered");
+    r.settle();
+    assert_eq!(r.s.open.as_ref().unwrap().kind, "md", "{:?}", r.s.note);
 }
 
 #[test]
