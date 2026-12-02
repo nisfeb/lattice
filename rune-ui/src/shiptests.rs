@@ -746,7 +746,9 @@ fn a_box_ticked_while_the_one_before_is_being_sent_goes_behind_it_as_a_save() {
     r.settle();
     assert_eq!(ship.body("todo"), "- [x] a\n- [x] b\n- [x] c\n");
     assert_eq!(r.s.note, "saved", "and not as something kept on this device and sent later");
-    assert!(r.s.open.as_ref().is_some_and(|p| p.rev == 4) && !r.s.read_save && !r.s.save_behind);
+    // the third box goes in a save of its own, or in the second's when it was put by before that one was read to be sent
+    let rev = r.s.open.as_ref().map_or(0, |p| p.rev);
+    assert!((rev == 3 || rev == 4) && !r.s.read_save && !r.s.save_behind, "rev {rev}, read_save {}, save_behind {}", r.s.read_save, r.s.save_behind);
     assert!(ship.conn().queue().is_empty() && ship.st().pages.keys().all(|k| !k.starts_with("conflicts/")));
 }
 

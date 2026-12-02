@@ -5915,6 +5915,7 @@ fn drain_behind(s: &mut App) -> bool {
     let started = !before && s.drain_req.is_pending();
     if started && s.ops.is_empty() && s.queue.len() == 1 && s.queue.keys().all(|k| api::queued_know(k).is_none()) {
         s.read_save = true;
+        s.note = "saving\u{2026}".into();
     }
     started
 }
@@ -5928,11 +5929,12 @@ fn save_body(s: &mut App, p: Page, body: String) {
     let waits_as = if memory { api::know_queue_name(&page.name) } else { page.name.clone() };
     if own && (s.offline.is_some() || s.queue.contains_key(&waits_as) || s.drain_req.is_pending() || api::held_by(&s.ops, &waits_as) || saving(s)) {
         // behind a save on its way with the ship answering: it is sent as soon as that one lands (`poll`), and is said as the save it is
-        let behind = (saving(s) || s.drain_req.is_pending()) && s.offline.is_none();
+        let (sending, behind) = (s.drain_req.is_pending(), (saving(s) || s.drain_req.is_pending()) && s.offline.is_none());
         queue_save(s, page, claimed, memory);
         if behind && s.note.starts_with("saved on this device") {
             s.note = "saving\u{2026}".into();
-            s.save_behind = true;
+            // behind a save on its way `poll` sends it. Behind a sending, the sending that follows does
+            s.save_behind = sending;
         }
         if s.offline.is_none() && !saving(s) {
             drain(s);
