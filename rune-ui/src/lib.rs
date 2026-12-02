@@ -878,6 +878,8 @@ struct ShipSession {
     auto_seen: Option<String>,
     autosaving: bool,
     save_again: bool,
+    /// The page as it was before a change shown ahead of its save, and the text shown: put back if the ship refuses the save.
+    save_back: Option<(Page, String)>,
     auto_held: bool,
     /// What is kept between runs, and whether the last page was opened again.
     prefs: Prefs,
@@ -1378,6 +1380,7 @@ impl Default for ShipSession {
             auto_seen: None,
             autosaving: false,
             save_again: false,
+            save_back: None,
             auto_held: false,
             prefs: Prefs::default(),
             ships: Vec::new(),
@@ -4567,7 +4570,7 @@ fn writer_key(s: &mut App, ev: &KeyEvent) -> bool {
         if v.entry.text != v.entry_was || (is_redo && v.entry.focused && v.entry.history_len().1 > 0) {
             return false;
         }
-        if saving(s) {
+        if saving(s) && !waits_behind(s) {
             s.note = "wait a moment: saving the last change".into();
             return true;
         }
@@ -4593,7 +4596,7 @@ fn writer_key(s: &mut App, ev: &KeyEvent) -> bool {
         None
     };
     if let Some(fmt) = fmt {
-        if saving(s) {
+        if saving(s) && !waits_behind(s) {
             s.note = "wait a moment: saving the last change".into();
             return true;
         }
@@ -4603,7 +4606,7 @@ fn writer_key(s: &mut App, ev: &KeyEvent) -> bool {
     }
     if !ev.mods.shift {
         if ev.is_command('0') {
-            if saving(s) {
+            if saving(s) && !waits_behind(s) {
                 s.note = "wait a moment: saving the last change".into();
                 return true;
             }
@@ -4615,7 +4618,7 @@ fn writer_key(s: &mut App, ev: &KeyEvent) -> bool {
         }
         for lv in 1..=6u8 {
             if ev.is_command((b'0' + lv) as char) {
-                if saving(s) {
+                if saving(s) && !waits_behind(s) {
                     s.note = "wait a moment: saving the last change".into();
                     return true;
                 }
@@ -5447,9 +5450,17 @@ fn saving(s: &App) -> bool {
 }
 
 /// Whether the page in front may be changed where it is read: one of
-/// the owner's own, not open in the editor, with no save on its way.
+/// the owner's own, not open in the editor. A save on its way does not
+/// hold a change back where the change can wait behind it.
 fn page_changes(s: &App) -> bool {
-    usable(s, "delete") && !s.editing && !saving(s)
+    usable(s, "delete") && !s.editing && (!saving(s) || waits_behind(s))
+}
+
+/// Whether a change made while a save is on its way can be put by and
+/// sent behind it (`save_body`): a page of this ship's. Another ship's
+/// page has nowhere to wait, so a change to it waits for the answer.
+fn waits_behind(s: &App) -> bool {
+    s.remote.is_none() && s.conn.is_some()
 }
 
 /// The normalized selection rectangle `(r1, c1, r2, c2)` in a sheet, when a cell or range is picked.
@@ -5551,7 +5562,7 @@ fn format_picked(s: &mut App, change: calc::Fmt) {
 /// Puts rows in above/below the selected row(s) or takes the selected row(s) out, and saves the page.
 /// Columns behave the same across the selected column span.
 fn shift_picked(s: &mut App, rows: bool, off: usize, n: i64) {
-    // not while a save is on its way: this one would be worked out from the text before it, and sent beside it
+    // not where the page is not changed in place. A save on its way is no bar on a page of this ship's: the change is worked out from the text that shows, and sent behind it
     if s.sheet.is_some() && !page_changes(s) {
         s.note = "this spreadsheet is not changed here".into();
         return;
@@ -5875,15 +5886,32 @@ fn add_sheet(s: &mut App) {
 }
 
 /// Saves the open page with a new text, made by a change where it is read.
+/// Puts the page back as it was before a change shown ahead of its save,
+/// when the ship did not take the save. Only while that change is still
+/// what shows: one made since is kept, and waits to be sent.
+fn unshow(s: &mut App, back: Option<(Page, String)>) {
+    let Some((before, shown)) = back else { return };
+    if !s.editing && s.open.as_ref().is_some_and(|o| o.name == before.name && o.body == shown) {
+        stale_views(s, &before.name);
+        s.open = Some(before);
+    }
+}
+
 fn save_body(s: &mut App, p: Page, body: String) {
     let base = p.rev;
     let claimed = claim(s, &p);
     let memory = s.memory;
+    let before = p.clone();
     let page = Page { body, ..p };
     let own = s.remote.is_none() && s.conn.is_some();
     let waits_as = if memory { api::know_queue_name(&page.name) } else { page.name.clone() };
     if own && (s.offline.is_some() || s.queue.contains_key(&waits_as) || s.drain_req.is_pending() || api::held_by(&s.ops, &waits_as) || saving(s)) {
+        // behind a save on its way with the ship answering: it is sent as soon as that one lands (`poll`), and is said as the save it is
+        let behind = saving(s) && s.offline.is_none();
         queue_save(s, page, claimed, memory);
+        if behind && s.note.starts_with("saved on this device") {
+            s.note = "saving\u{2026}".into();
+        }
         if s.offline.is_none() && !saving(s) {
             drain(s);
         }
@@ -5894,6 +5922,14 @@ fn save_body(s: &mut App, p: Page, body: String) {
             let at = api::since_epoch().map_or(0, |d| d.as_secs());
             s.save_sent = own.then(|| (page.clone(), claimed, memory, at));
             (s.save_for, s.save_half) = (Some(page.name.clone()), own.then_some(memory));
+            // the change shows now, at the revision the page had, and the ship's answer is not waited for: it is put back if the ship refuses it
+            if !s.editing && s.open.as_ref().is_some_and(|o| o.name == page.name) {
+                s.save_back = Some((before, page.body.clone()));
+                s.open = Some(page.clone());
+                stale_views(s, &page.name);
+                sync_map(s);
+                sync_sheet(s);
+            }
             s.save_req.request((c, page), move |(c, mut p)| {
                 p.rev = c.save(&p, claimed)?;
                 Ok(p)
@@ -6934,7 +6970,8 @@ fn last_added(feats: &[map::Feature]) -> Option<usize> {
 
 /// Picks the feature just added: now, or when the page comes back from the ship with it.
 fn pick_added(s: &mut App) {
-    let coming = saving(s);
+    // a change shown ahead of its save is drawn already
+    let coming = saving(s) && s.save_back.is_none();
     if let Some(m) = &mut s.map {
         if coming { m.pick_new = true } else { m.picked = last_added(&m.feats) }
     }
@@ -7003,7 +7040,7 @@ fn orrery_or_source(f: &map::Feature) -> bool {
 /// Whether the map in front may be changed here: one of the owner's own
 /// pages, being read, and not the map orrery keeps.
 fn map_changes(s: &App) -> bool {
-    usable(s, "map-base") && !kept_by_orrery(s) && !saving(s)
+    usable(s, "map-base") && !kept_by_orrery(s) && (!saving(s) || waits_behind(s))
 }
 
 /// What a pin chosen here is kept by: the body a feature of orrery's map names.
@@ -10815,11 +10852,16 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
         (s.save_for, s.save_half, s.save_sent) = (None, None, None);
         (s.save_again, s.autosaving) = (false, false);
+        let back = s.save_back.take();
+        unshow(s, back);
         s.note = "not saved: the save ended with no answer".into();
     }
     if let Some(r) = saved {
         changed = true;
         let sent = s.save_sent.take();
+        let back = s.save_back.take();
+        // a change put by behind this save while it was on its way goes now, whatever the answer
+        let mut send_rest = false;
         s.save_for = None;
         // a save answered after the window went to the other half is that half's: kept among its texts, with whatever is in front here left as it is
         let away = s.save_half.take().is_some_and(|half| half != s.memory);
@@ -10854,10 +10896,11 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     behind.insert(p.name.clone());
                 }
                 landed(s, p);
+                send_rest = sent.is_some();
             }
             // the ship did not answer: the save waits here for it
             Err(e) if api::gone(&e) && sent.is_some() => {
-                let (p, base, memory, _) = sent.expect("just checked");
+                let (p, base, memory, sent_at) = sent.expect("just checked");
                 let timed = api::timed_out(&e);
                 // a link's host that did not answer is not the ship being away: the save waits for the host, and every other save goes on
                 let away_ship = ship_away(&e, !memory && s.links.contains_key(&p.name));
@@ -10868,7 +10911,13 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     s.job_from_timeout = true;
                     check_tree_job(s);
                 }
-                queue_save(s, p, base, memory);
+                // a change made since waits already, with this one's text in it: this older text is not put over it
+                let waited_as = if memory { api::know_queue_name(&p.name) } else { p.name.clone() };
+                if s.queue.get(&waited_as).is_some_and(|w| w.at >= sent_at && w.body != p.body) {
+                    s.note = "saved on this device, to send when the ship answers".into();
+                } else {
+                    queue_save(s, p, base, memory);
+                }
                 if timed && s.job_wait.is_some() {
                     s.note = "a folder job is running on the ship; saves will send once it finishes".into();
                 } else if timed {
@@ -10879,6 +10928,8 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             }
             Err(e) => {
                 s.save_again = false;
+                unshow(s, back);
+                send_rest = sent.is_some();
                 if let Some(v) = &mut s.writer {
                     v.last_saved = None;
                 }
@@ -10895,6 +10946,16 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         if away {
             s.open = front;
             flip_quiet(s);
+        }
+        if send_rest && s.offline.is_none() && !s.queue.is_empty() {
+            let said = std::mem::take(&mut s.note);
+            // one change sent behind the save it followed is said as a save, and the tree is not read again for it
+            s.read_save = !s.memory;
+            drain(s);
+            // what the answer said stays when nothing was there to send, or when it was a refusal
+            if !s.drain_req.is_pending() || said.starts_with("not saved") {
+                s.note = said;
+            }
         }
     }
     // after the tree is read, which is where a page is found to be behind
@@ -22938,7 +22999,7 @@ fn chord(s: &App, ev: &KeyEvent) -> Option<Chord> {
         return (!s.editing && !s.memory && s.tabs.len() > 1).then_some(Chord::Tab(!m.shift));
     }
     if ev.key == Key::Delete && m == rune::Mods::default() {
-        return (page_changes(s) && s.open.is_some() && s.prompt.is_none() && s.palette.is_none() && s.jump.is_none()).then_some(Chord::Delete);
+        return (page_changes(s) && !saving(s) && s.open.is_some() && s.prompt.is_none() && s.palette.is_none() && s.jump.is_none()).then_some(Chord::Delete);
     }
     if m.alt {
         return None;
