@@ -309,6 +309,31 @@ fn code_span(t: &str, out: &mut String) {
     out.push_str(&format!("{fence}{pad}{t}{pad}{fence}"));
 }
 
+/// TeX between the marks Rune's Markdown sets mathematics by: `\(…\)` in a line, `$$…$$` when displayed. On
+/// one line, as both must be. A bare `*` is written `\ast`, the same sign, so Markdown takes none for emphasis.
+/// None when the marks could not hold it: nothing to set, a `$` or a backtick inside, or what Markdown would
+/// read as a tag.
+fn math_span(tex: &str, block: bool) -> Option<String> {
+    let t = tex.split_whitespace().collect::<Vec<_>>().join(" ");
+    let b = t.as_bytes();
+    let tag = b.windows(2).any(|w| w[0] == b'<' && (w[1].is_ascii_alphabetic() || matches!(w[1], b'/' | b'!' | b'?')));
+    let slashes_at_end = t.chars().rev().take_while(|&c| c == '\\').count();
+    if t.is_empty() || t.contains(['$', '`']) || tag || slashes_at_end % 2 == 1 {
+        return None;
+    }
+    let mut safe = String::with_capacity(t.len());
+    let mut slashes = 0;
+    for ch in t.chars() {
+        if ch == '*' && slashes % 2 == 0 {
+            safe.push_str("\\ast ");
+        } else {
+            safe.push(ch);
+        }
+        slashes = if ch == '\\' { slashes + 1 } else { 0 };
+    }
+    Some(if block { format!("$${safe}$$") } else { format!("\\({safe}\\)") })
+}
+
 /// The TeX a piece of MathML says it was made from.
 fn annotation(nodes: &[Node]) -> Option<&[Node]> {
     nodes.iter().find_map(|n| match n {
@@ -346,19 +371,29 @@ fn inline(nodes: &[Node], out: &mut String) {
                     raw(kids, &mut t);
                     code_span(&t, out);
                 }
-                // mathematics is not set here: it reads as the TeX it was written in, when the page
-                // carries that beside the MathML as pandoc's does, on a line of its own when displayed
+                // mathematics is handed to Rune's Markdown as the TeX it was written in, when the page carries
+                // that beside the MathML as pandoc's does: in a line, or on a line of its own when displayed.
+                // MathML with no TeX beside it, and TeX the marks cannot hold, read as they are in the code font
                 "math" => {
-                    let mut t = String::new();
-                    match annotation(kids) {
-                        Some(tex) => raw(tex, &mut t),
-                        None => raw(kids, &mut t),
-                    }
                     let block = attr(attrs, "display") == Some("block");
+                    let mut t = String::new();
+                    let set = match annotation(kids) {
+                        Some(tex) => {
+                            raw(tex, &mut t);
+                            math_span(&t, block)
+                        }
+                        None => {
+                            raw(kids, &mut t);
+                            None
+                        }
+                    };
                     if block {
                         out.push_str("\\\n");
                     }
-                    code_span(&t, out);
+                    match set {
+                        Some(m) => out.push_str(&m),
+                        None => code_span(&t, out),
+                    }
                     if block {
                         out.push_str("\\\n");
                     }
@@ -1172,11 +1207,25 @@ mod tests {
     }
 
     #[test]
-    fn mathematics_reads_as_the_tex_it_was_written_in() {
+    fn tex_goes_between_the_marks_markdown_sets_mathematics_by() {
+        assert_eq!(math_span(" a\n  + b ", false).as_deref(), Some("\\(a + b\\)"));
+        assert_eq!(math_span("\\frac{a}{b}", true).as_deref(), Some("$$\\frac{a}{b}$$"));
+        // a bare star is the same sign by its name, and one that is part of a command stays
+        assert_eq!(math_span("a*b \\\\* c", false).as_deref(), Some("\\(a\\ast b \\\\\\ast  c\\)"));
+        assert_eq!(math_span("x\\*y", false).as_deref(), Some("\\(x\\*y\\)"));
+        // what the marks cannot hold is left for the code font
+        for tex in ["", "  ", "\\text{$5}", "a `b`", "a<b>c", "x </i>", "a \\"] {
+            assert_eq!(math_span(tex, false), None, "{tex}");
+        }
+        assert!(math_span("a < b", false).is_some() && math_span("a \\\\", true).is_some());
+    }
+
+    #[test]
+    fn mathematics_is_handed_on_as_the_tex_it_was_written_in() {
         let inline = "<math display=\"inline\"><semantics><mrow><msup><mi>x</mi><mn>2</mn></msup></mrow><annotation encoding=\"application/x-tex\">x^2 + y_1</annotation></semantics></math>";
-        assert_eq!(md(&format!("<p>with {inline} inline</p>")), "with `x^2 + y_1` inline");
+        assert_eq!(md(&format!("<p>with {inline} inline</p>")), "with \\(x^2 + y_1\\) inline");
         let block = inline.replace("inline", "block");
-        assert_eq!(md(&format!("<p>before {block} after</p>")), "before\\\n`x^2 + y_1`\\\nafter");
+        assert_eq!(md(&format!("<p>before {block} after</p>")), "before\\\n$$x^2 + y_1$$\\\nafter");
         // MathML with no TeX beside it reads as its symbols
         assert_eq!(md("<math><mi>a</mi><mo>+</mo><mi>b</mi></math>"), "`a+b`");
     }

@@ -361,7 +361,7 @@ mod tests {
             return;
         }
         let got = read("\\section{Intro}\nSome \\emph{soft} text with $x^2$ inline.\n\\begin{itemize}\\item one \\item two\\end{itemize}\n\\href{https://urbit.org}{link} \\href{javascript:alert(1)}{bad}\n\\begin{verbatim}\ncode here\n\\end{verbatim}\n").unwrap();
-        assert_eq!(got, "# Intro\n\nSome *soft* text with `x^2` inline.\n\n- one\n- two\n\n[link](https://urbit.org) bad\n\n```\ncode here\n```\n");
+        assert_eq!(got, "# Intro\n\nSome *soft* text with \\(x^2\\) inline.\n\n- one\n- two\n\n[link](https://urbit.org) bad\n\n```\ncode here\n```\n");
         // a file of this machine is not read into the page
         let stolen = read("\\input{/etc/hostname}\nafter").unwrap_or_default();
         let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();

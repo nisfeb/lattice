@@ -2,7 +2,7 @@
 name = "lattice-rune"
 # the release it goes out in: release.yml refuses a tag that this does not match, and the app offers
 # itself whatever release names a later one (`src/update.rs`)
-version = "1.0.51"
+version = "1.0.52"
 edition = "2024"
 publish = false
 description = "An experimental native client for lattice, drawn with Rune. Not the shipped desktop app."
@@ -14,7 +14,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 # Rune is pre-release: pin one rev of `dev` for it and for every patch below.
 rune = { git = "https://github.com/anomalyco/rune", rev = "08790670514aecc5e33c527f1304ac8ada4cb65d" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "08790670514aecc5e33c527f1304ac8ada4cb65d", features = ["markdown", "mermaid"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "08790670514aecc5e33c527f1304ac8ada4cb65d", features = ["markdown", "mermaid", "math"] }
 # the reader finds a page's raw HTML with the parser rune-kit draws Markdown by (`md::html_shown`). It is in the
 # build already, under rune-kit
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -78,3 +78,14 @@ accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "0879067051
 usvg = { path = "vendor/usvg" }
 
 [workspace]
+
+# Rune sets mathematics by running its engine in the wasmi interpreter, and gives a formula 250 ms. Unoptimized,
+# the interpreter misses that on the first formula of a debug run, which then stays as its source
+[profile.dev.package.wasmi]
+opt-level = 3
+[profile.dev.package.wasmi_core]
+opt-level = 3
+[profile.dev.package.wasmi_ir]
+opt-level = 3
+[profile.dev.package.wasmparser]
+opt-level = 3

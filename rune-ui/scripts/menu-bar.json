@@ -1,0 +1,5 @@
+{"events": [
+  {"t": 0.5, "menu": "zoom-in"},
+  {"t": 0.8, "menu": "zoom-in"},
+  {"t": 1.2, "menu": "settings"}
+]}

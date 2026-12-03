@@ -743,6 +743,8 @@ struct AppGlobal {
     /// source as written, the sources asked for (so none is asked twice),
     /// what the fetching threads bring back, and the page they are for.
     image_cache: Option<std::rc::Rc<rune::ImageCache>>,
+    /// This window's part in typeset mathematics: woken when a formula is set, so the page that shows it is built again.
+    math: rune_kit::math::Client,
     /// True once startup has resumed kept FUSE mounts so ship switches do not re-spawn them.
     mounts_resumed: bool,
     waker: Option<Waker>,
@@ -788,6 +790,7 @@ impl Default for AppGlobal {
             bk_next: 0.0,
             mount_req: Latest::default(),
             image_cache: None,
+            math: rune_kit::math::Client::default(),
             mounts_resumed: false,
             waker: None,
             dropping: false,
@@ -3752,6 +3755,7 @@ fn setup(s: &mut App, waker: Waker) {
         s.global.upd.get_req.set_waker(waker.clone());
     }
     s.global.waker = Some(waker.clone());
+    s.global.math.set_waker(waker.clone());
     s.global.mount_req.set_waker(waker.clone());
     s.global.bk_req.set_waker(waker.clone());
     s.global.backups = backups::load();
@@ -7374,7 +7378,7 @@ fn reader(id: &str, body: &str, s: &App, k: &Kit, found: bool) -> El {
     } else {
         Vec::new()
     };
-    let version = (body, &s.names, &s.other.1, s.pics_gen, s.tlon_groups_rev, found, find_key, s.outline_at, interactive_tasks, &remote_blocks, &style);
+    let version = (body, &s.names, &s.other.1, s.pics_gen, s.tlon_groups_rev, found, find_key, s.outline_at, interactive_tasks, &remote_blocks, &style, rune_kit::math::version(id));
     rune::memo(id, version, || {
         let pics = s.pics.clone();
         let src = reader_src(body, s);
@@ -7421,7 +7425,8 @@ fn reader(id: &str, body: &str, s: &App, k: &Kit, found: bool) -> El {
         } else {
             view = view.tasks_read_only();
         }
-        view.build(k)
+        // a formula still being set when this is built moves `math::version(id)` once it is, and the page builds again
+        rune_kit::math::collect(id, || view.build(k))
     })
 }
 
@@ -9608,7 +9613,8 @@ fn moved_read(s: &mut App, read: Result<Page, String>, clock: f64, tx: &mut Tx) 
 }
 
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
-    let mut changed = false;
+    // a formula was set since the last look: the pages that drew its source build again (`math::version`)
+    let mut changed = s.global.math.changed();
     changed |= sync_scrub(s, clock, tx);
     // a page moved while edited waits for the tree to say its revision. A ship that does not say within twenty seconds is asked for the page itself: the ship answers a read with the revision the moved page has. A save with no claim could replace what someone else wrote there, so one is not sent: while the revision cannot be read the edit waits, and it is said
     if let Some(name) = s.moved_wait.clone() {
@@ -14006,6 +14012,60 @@ fn go_access(s: &mut App) {
         s.exploring = false;
         load_groups(s);
     }
+}
+
+/// The sizes the window zooms through, in hundredths: a browser's own steps.
+const ZOOMS: [u32; 11] = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+
+/// The zoom kept in the preferences as the view is given it: nought and anything out of the steps' range is full size.
+fn zoom_of(p: &api::Prefs) -> f32 {
+    if (ZOOMS[0]..=ZOOMS[ZOOMS.len() - 1]).contains(&p.zoom) { p.zoom as f32 / 100.0 } else { 1.0 }
+}
+
+/// The next size up or down from the one kept, held at the ends.
+fn zoom_step(now: u32, up: bool) -> u32 {
+    let now = if now == 0 { 100 } else { now };
+    let next = if up { ZOOMS.iter().copied().find(|&z| z > now) } else { ZOOMS.iter().rev().copied().find(|&z| z < now) };
+    next.unwrap_or(if up { ZOOMS[ZOOMS.len() - 1] } else { ZOOMS[0] })
+}
+
+fn set_zoom(s: &mut App, zoom: u32) {
+    if s.prefs.zoom != zoom {
+        s.prefs.zoom = zoom;
+        save_prefs(s);
+    }
+}
+
+/// The menu bar's items on a Mac, beside the Hide, Quit and Edit items every app there is given: what the
+/// desktop app's own menu has (`desktop/src/main.rs`, `build_menu`). Each key is the window's first, so a
+/// field or a shortcut that takes it keeps it. On Linux and Windows there is no menu bar and Rune sets none,
+/// and a scripted run picks an item by its id on any of them.
+fn menu_items() -> Vec<rune::MenuItem<App>> {
+    use rune::MenuItem;
+    let item = |id: &str, title: &str, key: &str, act: fn(&mut App, &mut Tx)| {
+        let item = MenuItem::new(title, act).id(id);
+        match key.parse() {
+            Ok(k) => item.key_equivalent(k).keys_first(),
+            Err(_) => item,
+        }
+    };
+    vec![
+        MenuItem::separator(),
+        item("settings", "Settings…", "cmd+,", |s, _| {
+            if s.conn.is_some() || s.sample {
+                go_settings(s);
+            }
+        }),
+        MenuItem::separator(),
+        item("reload", "Reload", "cmd+shift+r", |s, _| {
+            if (s.conn.is_some() || s.sample) && !s.adding {
+                refresh_tree(s);
+            }
+        }),
+        item("zoom-in", "Zoom In", "cmd+=", |s, _| set_zoom(s, zoom_step(s.prefs.zoom, true))),
+        item("zoom-out", "Zoom Out", "cmd+-", |s, _| set_zoom(s, zoom_step(s.prefs.zoom, false))),
+        item("zoom-reset", "Actual Size", "cmd+0", |s, _| set_zoom(s, 100)),
+    ]
 }
 
 fn go_settings(s: &mut App) {
@@ -19768,18 +19828,18 @@ fn scrub_page(s: &App, sc: &Scrub, k: &Kit) -> El {
     };
     let style = page_style(k);
     let ship_url = s.conn.as_ref().map_or("", |c| c.url.as_str());
-    let page = rune::memo("scrub-md", (ship_url, sc.name.as_str(), sc.at, f.rev, s.pics_gen, &style), || {
+    let page = rune::memo("scrub-md", (ship_url, sc.name.as_str(), sc.at, f.rev, s.pics_gen, &style, rune_kit::math::version("scrub-md")), || {
         let pics = s.pics.clone();
         let mark = rune_kit::Highlight::new().bg(k.c.text_accent.alpha(0.16));
         let marks: Vec<(Vec<std::ops::Range<usize>>, rune_kit::Highlight)> = f.changed.iter().map(|r| (vec![r.clone()], mark.clone())).collect();
         // a revision nested too deep to draw is drawn shallow, without the marks and keys that were measured in the text as it stood
-        match md::shallow(&f.src) {
+        let md = match md::shallow(&f.src) {
             std::borrow::Cow::Borrowed(_) => Markdown::new(f.src.clone()).block_keys(f.keys.clone()).highlights(marks),
             std::borrow::Cow::Owned(shallow) => Markdown::new(shallow),
         }
         .images(move |src| pics.get(src).cloned())
-        .style(style.clone())
-        .build(k)
+        .style(style.clone());
+        rune_kit::math::collect("scrub-md", || md.build(k))
     });
     col().key("scrub-page").w_full().h_full().min_h(0.0).items_center().child(col().w_full().max_w(760.0).padding(28.0).gap(12.0).child(page)).scroll(ScrollSpec { stick_bottom: false })
 }
@@ -22262,11 +22322,11 @@ fn page_body(s: &App, k: &Kit) -> El {
             let style = page_style(k);
             let md_el = rune::memo(
                 "preview-md",
-                (s.preview_html.as_str(), &s.names, &s.other.1, s.pics_gen, s.tlon_groups_rev, &style),
+                (s.preview_html.as_str(), &s.names, &s.other.1, s.pics_gen, s.tlon_groups_rev, &style, rune_kit::math::version("preview-md")),
                 || {
                     let pics = s.pics.clone();
                     let preview_md = tlon::rewrite_markdown(&md::wikilinks(&s.preview_html, &|n| ghost(s, n)), &s.tlon_groups);
-                    style_tlon_links(
+                    let md = style_tlon_links(
                         Markdown::new(preview_md)
                             .selectable(true)
                             .on_link_tx(follow)
@@ -22276,8 +22336,8 @@ fn page_body(s: &App, k: &Kit) -> El {
                             .style(style.clone()),
                         &s.tlon_groups,
                         k,
-                    )
-                    .build(k)
+                    );
+                    rune_kit::math::collect("preview-md", || md.build(k))
                 },
             );
             let shown = col().key("preview-page").w_full().px(12.0).pt(12.0).pb(16.0).child(md_el);
@@ -22663,6 +22723,8 @@ fn kit_made(look: theme::Look, dark: bool) -> Kit {
 
 fn view(s: &App, cx: &mut Cx<App>) -> El {
     let k = kit_of(&s.prefs, cx.system_dark());
+    // asked for on every run of the view: one that does not ask is at full size
+    cx.zoom(zoom_of(&s.prefs));
     #[cfg(not(target_arch = "wasm32"))]
     s.web.env.set((cx.env().scale, k.dark));
     if (s.conn.is_none() && !s.sample) || s.adding {
@@ -23411,12 +23473,27 @@ pub fn run() {
     })
     .chrome(chrome)
     .on_close(|s: &mut App, _| closing(s));
-    app.run();
+    menu_items().into_iter().fold(app, |app, item| app.menu_item(item)).run();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_menu_bar_zooms_by_steps_and_every_item_has_its_key() {
+        assert_eq!((zoom_step(0, true), zoom_step(0, false), zoom_step(100, true)), (110, 90, 110));
+        assert_eq!((zoom_step(200, true), zoom_step(50, false), zoom_step(120, true), zoom_step(120, false)), (200, 50, 125, 110));
+        let kept = |zoom| zoom_of(&api::Prefs { zoom, ..api::Prefs::default() });
+        assert_eq!((kept(0), kept(125), kept(7), kept(900)), (1.0, 1.25, 1.0, 1.0));
+        for key in ["cmd+,", "cmd+shift+r", "cmd+=", "cmd+-", "cmd+0"] {
+            assert!(key.parse::<rune::Shortcut>().is_ok(), "{key}");
+        }
+        assert_eq!(menu_items().len(), 7);
+        let mut s = init();
+        set_zoom(&mut s, 125);
+        assert_eq!(zoom_of(&s.prefs), 1.25);
+    }
 
     #[test]
     fn a_links_menu_offers_a_new_tab_for_a_page_of_this_ships_alone() {
