@@ -258,6 +258,63 @@ fn reader_state() -> NoReader {
 /// before the config is loaded (a test in urb.rs keeps the two equal).
 const IDENTIFIER: &str = "org.lattice.desktop";
 
+/// A logout, a `kill` or a Ctrl-C ends the app as Quit does, through
+/// `RunEvent::Exit`, where every mount's lick socket is wound down. Left to
+/// the default, a signal ends the process with those sockets open, and one
+/// with a reply owed on it crashes the ship (`mounts::QUIESCE_BOUND`). A
+/// second signal ends the app outright.
+#[cfg(unix)]
+fn exit_on_signals(h: tauri::AppHandle) {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static TELL: AtomicI32 = AtomicI32::new(-1);
+    // only write(2), which a signal handler may call
+    extern "C" fn told(_: libc::c_int) {
+        let fd = TELL.load(Ordering::Relaxed);
+        if fd >= 0 {
+            unsafe { libc::write(fd, [1u8].as_ptr().cast(), 1) };
+        }
+    }
+    const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: plain libc calls on descriptors this function owns.
+    unsafe {
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            return;
+        }
+        for fd in fds {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        TELL.store(fds[1], Ordering::Relaxed);
+        for sig in SIGNALS {
+            let was = libc::signal(sig, told as extern "C" fn(libc::c_int) as libc::sighandler_t);
+            // one this app was started ignoring (nohup) stays ignored
+            if was == libc::SIG_IGN {
+                libc::signal(sig, libc::SIG_IGN);
+            }
+        }
+    }
+    std::thread::spawn(move || {
+        let mut one = [0u8; 1];
+        loop {
+            // SAFETY: reads one byte into a buffer of one.
+            let n = unsafe { libc::read(fds[0], one.as_mut_ptr().cast(), 1) };
+            if n == 1 {
+                break;
+            }
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        for sig in SIGNALS {
+            // SAFETY: restores the default disposition.
+            unsafe { libc::signal(sig, libc::SIG_DFL) };
+        }
+        commands::dlog("signal: exiting as Quit does");
+        h.exit(0);
+    });
+}
+
 fn main() {
     // webkit2gtk's dmabuf renderer crashes some Wayland stacks outright
     // ("Error 71 (Protocol error) dispatching to Wayland display"). Opt out
@@ -327,6 +384,8 @@ fn main() {
             #[cfg(target_os = "macos")]
             build_menu(app)?;
             let handle = app.handle().clone();
+            #[cfg(unix)]
+            exit_on_signals(handle.clone());
             // One copy per data dir. The single-instance plugin is keyed on
             // the config dir, so a copy started with its own config dir still
             // shares this one: follows, my posts and the queue. It says so and

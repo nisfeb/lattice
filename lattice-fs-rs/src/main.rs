@@ -86,7 +86,8 @@ fn cmd_mount(mnt: &str, root: &str) -> Result<(), String> {
     //  drain any reply in flight and half-close the lick socket cleanly
     proj.quiesce(QUIESCE_BOUND);
     //  then unmount, bounded: a wedged FUSE op must not hang the exit. The
-    //  quiesce above already shut the socket, which is what protects the ship;
+    //  quiesce above already wound the socket down (or left a reply still
+    //  owed to the drainer), which is what protects the ship;
     //  if the unmount itself stalls we return and let the process exit.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

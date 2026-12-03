@@ -16,6 +16,8 @@ use crate::config::{self, MountSpec};
 /// mid-write drives vere's %lick error handler into a stack overflow and the
 /// ship segfaults (seen on update-restart), so every teardown path quiesces
 /// first. Bounded so a wedged in-flight op can never hold exit open.
+/// A reply that has not come by then is not cut off: the socket is handed to
+/// a reader that outlives this app (lattice-fs `leave_to_drainer`).
 pub const QUIESCE_BOUND: Duration = Duration::from_secs(2);
 
 /// One live mount: how it is rooted, the projection whose transport must be
@@ -42,25 +44,34 @@ pub struct MountMap(pub Mutex<HashMap<String, Mount>>);
 
 /// Quiesce every lick socket and unmount every session, without letting a
 /// wedged FUSE mount hold the whole exit open. The map is drained under its
-/// lock, then the teardown runs on a side thread the caller waits on only up
-/// to a hard bound; past that the process exits regardless (its sockets are
-/// already quiesced, which is the part that protects the ship).
+/// lock and the sockets are quiesced, each within its bound. The unmounts run
+/// on a side thread the caller waits on only up to a hard bound; past that
+/// the process exits regardless.
 pub fn quiesce_and_clear(map: &MountMap) {
     let mounts: Vec<Mount> = map.0.lock().unwrap().drain().map(|(_, m)| m).collect();
     if mounts.is_empty() {
         return;
     }
+    //  Every socket first, all at once, and waited for to the end: each is
+    //  bounded, and none may be skipped. One after another, behind the
+    //  unmounts, a second mount's socket was reached late or not at all when
+    //  the first was slow, and the exit dropped it with a reply owed.
+    std::thread::scope(|sc| {
+        for m in &mounts {
+            let proj = m.proj.clone();
+            sc.spawn(move || proj.quiesce(QUIESCE_BOUND));
+        }
+    });
+    //  Then the unmounts, which protect nothing on the ship: exit proceeds
+    //  even if one of them hangs.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for m in mounts {
-            m.teardown();
+            drop(m.session);
         }
         let _ = tx.send(());
     });
-    //  Each quiesce is itself bounded; this caps the total across all mounts
-    //  plus the unmounts, so exit proceeds even if one of them hangs.
-    let total = QUIESCE_BOUND + Duration::from_secs(2);
-    let _ = rx.recv_timeout(total);
+    let _ = rx.recv_timeout(Duration::from_secs(2));
 }
 
 /// Mountpoints with a mount in flight.
