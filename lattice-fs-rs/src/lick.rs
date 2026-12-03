@@ -318,8 +318,168 @@ fn send_frame(sock: &mut UnixStream, mark: &str, noun: &Noun) -> std::io::Result
     sock.write_all(&frame)
 }
 
-/// Read one frame, returning the payload noun (strips the outer `[mark noun]`).
+/// A frame read straight off a socket, as the stand-in ships of the tests read a request.
+#[cfg(test)]
 fn recv_frame(sock: &mut UnixStream) -> Result<Noun, TErr> {
+    read_frame(sock)
+}
+
+/// How long a reply is waited for before the call gives up on it. Generous on
+/// purpose: a request can trigger a remote peek, which the nexus bounds at
+/// ~s30, and a loaded pier has been measured answering in ~12s. This is a
+/// wedge-breaker, not a latency budget.
+const REPLY_WAIT: Duration = Duration::from_secs(120);
+
+/// How long one read on the socket waits before the reader looks up to see
+/// whether it has been told to leave.
+const READ_STEP: Duration = Duration::from_millis(250);
+
+/// The socket as a call reads its reply from it: in short waits, so that it
+/// can be told to leave the reply to the drainer (`leave_to_drainer`) without
+/// the socket being shut under it, and gives up by itself after REPLY_WAIT.
+struct Reply<'a> {
+    sock: &'a mut UnixStream,
+    left: &'a AtomicBool,
+    until: Instant,
+    //  how much of the reply has been read, and its header as far as it came:
+    //  what the drainer is still to read follows from the two (`owed`)
+    seen: usize,
+    head: [u8; 5],
+    //  the ship closed its end, or the socket failed: nothing more will come
+    gone: bool,
+}
+
+/// What the ship has still to write of a reply a call stopped reading.
+#[derive(Debug, PartialEq)]
+enum Owed {
+    /// The whole frame, header first.
+    Frame,
+    /// This many bytes of its body.
+    Rest(usize),
+    /// Nothing: the frame was read whole, or the ship closed the socket.
+    Nothing,
+    /// The read stopped inside the header, or the header made no sense.
+    Unknown,
+}
+
+impl<'a> Reply<'a> {
+    fn new(sock: &'a mut UnixStream, left: &'a AtomicBool) -> Self {
+        Reply { sock, left, until: Instant::now() + REPLY_WAIT, seen: 0, head: [0; 5], gone: false }
+    }
+
+    fn owed(&self) -> Owed {
+        if self.gone {
+            return Owed::Nothing;
+        }
+        if self.seen == 0 {
+            return Owed::Frame;
+        }
+        let len = u32::from_le_bytes([self.head[1], self.head[2], self.head[3], self.head[4]]) as usize;
+        if self.seen < 5 || self.head[0] != 0 || len > MAX_FRAME {
+            return Owed::Unknown;
+        }
+        match (5 + len).saturating_sub(self.seen) {
+            0 => Owed::Nothing,
+            n => Owed::Rest(n),
+        }
+    }
+}
+
+impl Read for Reply<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.left.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("the reply was left to be drained"));
+            }
+            match self.sock.read(buf) {
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    if Instant::now() >= self.until {
+                        return Err(e);
+                    }
+                }
+                Ok(0) => {
+                    self.gone = true;
+                    return Ok(0);
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::Interrupted => {
+                    self.gone = true;
+                    return Err(e);
+                }
+                Ok(n) => {
+                    for (i, b) in buf[..n].iter().enumerate() {
+                        if self.seen + i < 5 {
+                            self.head[self.seen + i] = *b;
+                        }
+                    }
+                    self.seen += n;
+                    return Ok(n);
+                }
+                r => return r,
+            }
+        }
+    }
+}
+
+/// How long the drainer holds a socket open for a reply the ship still owes.
+/// Longer than REPLY_WAIT: past it the ship was never going to answer.
+const DRAIN_SECS: u32 = 150;
+
+/// Hands a socket the ship still owes a reply on to a small program of its
+/// own, which reads what is owed and then closes. It lets go DRAIN_SECS later
+/// if that has not come, or when the ship closes. It is not this process's to end: it outlives an exit, which is
+/// its point. Closing such a socket instead, by a shutdown or by exiting, is
+/// what crashes the ship: vere writes the reply into the dead pipe and its
+/// %lick error handler recurses until the stack is gone. With the reply read,
+/// nothing is owed and the close is a clean one.
+///
+/// `false` when the program could not be started. The socket is then closed
+/// as it used to be, there being nothing better.
+fn leave_to_drainer(sock: UnixStream, owed: Owed) -> bool {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    //  The reader is the shell's child, so the shell can end it by a process
+    //  id that cannot have become another program's. fd 3 because a shell
+    //  gives a background command /dev/null for its stdin.
+    //  It ends by ending its whole group, which is its own (below), so the
+    //  timer does not stay behind. By SIGKILL: the mount blocks SIGTERM to
+    //  wait for it (`block_term_signals`), and what it starts is given the
+    //  same mask.
+    //  The reader stops at the end of the frame, since the ship does not
+    //  close its end after a reply and a reader that waited for that would
+    //  hold the connection for all of DRAIN_SECS. dd takes the header a byte
+    //  at a time so as to read none of the body with it.
+    let read = match owed {
+        Owed::Nothing => return false,
+        Owed::Frame => "{ set -- $(dd bs=1 count=5 2>/dev/null | od -An -tu1); [ $# -eq 5 ] && head -c $(($2 + $3 * 256 + $4 * 65536 + $5 * 16777216)); }".to_string(),
+        Owed::Rest(n) => format!("head -c {n}"),
+        Owed::Unknown => "cat".to_string(),
+    };
+    let script = format!(
+        "exec 3<&0 </dev/null; {read} <&3 >/dev/null & c=$!; exec 3<&-; (sleep {DRAIN_SECS}; kill -9 $c) 2>/dev/null & wait $c; kill -9 0"
+    );
+    //  The wait a call reads in (READ_STEP) is the socket's own, and the
+    //  reader would be given it too, and stop at its first empty read. Any
+    //  call still reading must have been told to leave before this, or its
+    //  next read would never return.
+    let _ = sock.set_read_timeout(None);
+    let fd = std::os::fd::OwnedFd::from(sock);
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .stdin(Stdio::from(fd))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        //  not in this program's folder (inside an AppImage that is the old
+        //  image's mount) and not in its process group (a Ctrl-C in a
+        //  terminal is sent to the whole group)
+        .current_dir("/")
+        .process_group(0)
+        .spawn()
+        .is_ok()
+}
+
+/// Read one frame, returning the payload noun (strips the outer `[mark noun]`).
+fn read_frame(sock: &mut impl Read) -> Result<Noun, TErr> {
     let mut hdr = [0u8; 5];
     sock.read_exact(&mut hdr)
         .map_err(|e| TErr::new(0, format!("lick read: {e}")))?;
@@ -349,11 +509,13 @@ pub struct LickTransport {
     sock_path: String,
     our: String,
     conn: Mutex<Option<UnixStream>>,
-    //  A second handle on the live socket, kept only so quiesce() can shut the
-    //  socket down from OUTSIDE the conn mutex. A blocked in-flight read holds
-    //  conn; shutting the shared socket through this clone unblocks it, which
-    //  is what keeps a wedged op from holding exit open past the bound.
+    //  A second handle on the live socket, kept so that a socket the ship
+    //  still owes a reply on can be handed to the drainer from OUTSIDE the
+    //  conn mutex, which a blocked in-flight read holds (`leave_to_drainer`).
     shut: Mutex<Option<UnixStream>>,
+    //  Set when a reply still owed was handed to the drainer: the call that
+    //  was reading it stops, without the socket being shut.
+    left: AtomicBool,
     //  Set by quiesce(): once up, call() issues no new request and opens no new
     //  socket, so the reply already in flight is the LAST thing the ship writes
     //  to us. We read it to completion, then half-close, instead of vanishing
@@ -370,6 +532,7 @@ impl LickTransport {
             our: our.to_string(),
             conn: Mutex::new(None),
             shut: Mutex::new(None),
+            left: AtomicBool::new(false),
             quiescing: AtomicBool::new(false),
         }
     }
@@ -399,14 +562,11 @@ impl LickTransport {
             //  Without a deadline a nexus that accepts the connection but never
             //  replies wedges the mount FOREVER: this mutex is held across
             //  send+recv, and refresh runs on the FUSE path, so every later
-            //  operation queues behind the stuck read. Generous on purpose. A
-            //  request can trigger a remote peek, which the nexus bounds at
-            //  ~s30, and a loaded pier has been measured answering in ~12s.
-            //  This is a wedge-breaker, not a latency budget: on expiry the
-            //  caller drops the socket and reconnects once.
-            let d = Some(std::time::Duration::from_secs(120));
-            let _ = s.set_read_timeout(d);
-            let _ = s.set_write_timeout(d);
+            //  operation queues behind the stuck read. The reply is read in
+            //  short waits up to REPLY_WAIT (`Reply`). On expiry the caller
+            //  leaves the socket to the drainer and reconnects once.
+            let _ = s.set_read_timeout(Some(READ_STEP));
+            let _ = s.set_write_timeout(Some(REPLY_WAIT));
             //  Keep a side handle for quiesce() to shut down out-of-band.
             *self.shut.lock().unwrap() = s.try_clone().ok();
             *guard = Some(s);
@@ -426,26 +586,33 @@ impl LickTransport {
             }
             return Err(TErr::new(0, format!("lick send: {e}")));
         }
-        match recv_frame(sock) {
+        let mut reply = Reply::new(sock, &self.left);
+        let got = read_frame(&mut reply);
+        if got.is_err() {
+            //  The request went and its reply did not come whole: the ship may
+            //  still write it. The socket is not closed under that write. It
+            //  goes to the drainer with what is still owed on it (quiesce
+            //  sends it there itself if this call does not get this far), and
+            //  the next call starts on a fresh one.
+            let owed = reply.owed();
+            if let Some(s) = self.shut.lock().unwrap().take() {
+                leave_to_drainer(s, owed);
+            }
+            *guard = None;
+        }
+        match got {
             Ok(reply) => Ok(reply),
             Err(_) if can_retry && idempotent => {
-                *guard = None; // drop + reconnect once
-                *self.shut.lock().unwrap() = None;
                 drop(guard);
-                self.call(req, idempotent, false)
+                self.call(req, idempotent, false) // reconnect once
             }
-            Err(e) => {
-                // a failed read can leave half a frame on the wire. Start the
-                // next call on a fresh socket.
-                *guard = None;
-                *self.shut.lock().unwrap() = None;
-                Err(e)
-            }
+            Err(e) => Err(e),
         }
     }
 
     /// Stop issuing requests, let any reply in flight be read to completion
-    /// within `bound`, then shut the socket down cleanly. See the trait's
+    /// within `bound`, then shut the socket down cleanly. A reply that has not
+    /// come by then is left to the drainer, and the socket is not shut. See the trait's
     /// `quiesce` for why this matters (it keeps the ship from segfaulting on
     /// the broken pipe a bare drop would leave behind).
     fn quiesce_inner(&self, bound: Duration) {
@@ -470,12 +637,34 @@ impl LickTransport {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        //  A call is still in flight at the bound: a wedged read holding conn.
-        //  Shut the shared socket through the side handle so that read returns
-        //  and the owning call drops the stream. This is what stops a stuck
+        //  A call is still in flight at the bound: the ship has the request
+        //  and has not answered. Shutting the socket now, or exiting with it
+        //  open, is the dead pipe the ship crashes on when it does answer, and
+        //  a slow ship takes longer than any bound an exit can wait. So the
+        //  socket goes to the drainer, which outlives this process, and the
+        //  call reading it is told to stop. That is also what keeps a stuck
         //  FUSE op from holding exit open past the bound.
-        if let Some(s) = self.shut.lock().unwrap().take() {
-            let _ = s.shutdown(Shutdown::Both);
+        self.left.store(true, Ordering::SeqCst);
+        //  The call knows how much of the reply it read, so it is the one to
+        //  hand the socket over, at its next look (READ_STEP). Only if it
+        //  does not, being stuck somewhere else, is it done from here, to a
+        //  drainer that reads until the ship closes or its time is up.
+        let handed = Instant::now() + READ_STEP * 3;
+        while Instant::now() < handed {
+            if self.conn.try_lock().is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let side = self.shut.lock().unwrap().take();
+        if let Some(s) = side {
+            if let Ok(again) = s.try_clone() {
+                if !leave_to_drainer(s, Owed::Unknown) {
+                    let _ = again.shutdown(Shutdown::Both);
+                }
+            } else {
+                let _ = s.shutdown(Shutdown::Both);
+            }
         }
     }
 
@@ -803,12 +992,126 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_owed_at_the_bound_is_drained_and_the_socket_not_shut() {
+        // The ship is slow: it answers after quiesce's bound has passed. The
+        // socket must still be open then, and the reply must be read by
+        // someone, or the ship's write lands in a dead pipe (which crashes a
+        // real one). The drainer is a program apart, so it would do the same
+        // had this process exited meanwhile.
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("lattice-fs-q3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fs");
+        let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        std::thread::spawn(move || {
+            let Some(Ok(mut s)) = l.incoming().next() else { return };
+            let _ = recv_frame(&mut s);
+            std::thread::sleep(Duration::from_millis(1500));
+            // a reply larger than a socket buffer: writing it all needs a reader
+            let big = Noun::Atom(vec![b'x'; 1 << 20]);
+            let wrote = send_frame(&mut s, "res", &cell(Noun::Atom(vec![200]), big));
+            // written whole, so it was read whole. The drainer then closes,
+            // and does not hold the connection until its time is up
+            s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            let mut one = [0u8; 1];
+            let after = s.read(&mut one);
+            let _ = tx.send(match (wrote, after) {
+                (Err(e), _) => Err(format!("the reply could not be written: {e}")),
+                (Ok(()), Ok(0)) => Ok(()),
+                (Ok(()), Ok(_)) => Err("something was written to the ship".into()),
+                (Ok(()), Err(_)) => Err("the socket was still held after the reply was read".into()),
+            });
+        });
+
+        let t = Arc::new(LickTransport::new(path.to_str().unwrap(), "~zod"));
+        let t2 = t.clone();
+        let caller = std::thread::spawn(move || t2.get_bytes("/x", &[]).is_err());
+        std::thread::sleep(Duration::from_millis(100));
+        let start = Instant::now();
+        t.quiesce(Duration::from_millis(300));
+        assert!(start.elapsed() < Duration::from_secs(1), "quiesce keeps to its bound");
+        // the call that was reading stops soon after, with no reply
+        assert!(caller.join().unwrap());
+        assert!(start.elapsed() < Duration::from_millis(1200), "the stuck call is let go before the ship answers: {:?}", start.elapsed());
+        rx.recv_timeout(Duration::from_secs(10)).expect("the ship's side finished").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reply_half_read_at_the_bound_is_drained_to_its_end() {
+        // The ship is partway through a reply when quiesce's bound passes: the
+        // call has read the header and some of the body. The drainer is told
+        // how much is left, reads that, and closes.
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("lattice-fs-q4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fs");
+        let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        std::thread::spawn(move || {
+            let Some(Ok(mut s)) = l.incoming().next() else { return };
+            let _ = recv_frame(&mut s);
+            let body = jam(&cell(cord("res"), cell(Noun::Atom(vec![200]), Noun::Atom(vec![b'x'; 1 << 20]))));
+            let mut frame = vec![0u8];
+            frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            frame.extend_from_slice(&body);
+            let wrote = s.write_all(&frame[..1000]).and_then(|()| {
+                std::thread::sleep(Duration::from_millis(1500));
+                s.write_all(&frame[1000..])
+            });
+            s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            let mut one = [0u8; 1];
+            let after = s.read(&mut one);
+            let _ = tx.send(match (wrote, after) {
+                (Err(e), _) => Err(format!("the reply could not be written: {e}")),
+                (Ok(()), Ok(0)) => Ok(()),
+                (Ok(()), Ok(_)) => Err("something was written to the ship".into()),
+                (Ok(()), Err(_)) => Err("the socket was still held after the reply was read".into()),
+            });
+        });
+
+        let t = Arc::new(LickTransport::new(path.to_str().unwrap(), "~zod"));
+        let t2 = t.clone();
+        let caller = std::thread::spawn(move || t2.get_bytes("/x", &[]).is_err());
+        std::thread::sleep(Duration::from_millis(100));
+        t.quiesce(Duration::from_millis(300));
+        assert!(caller.join().unwrap());
+        rx.recv_timeout(Duration::from_secs(10)).expect("the ship's side finished").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_is_owed_follows_from_what_was_read() {
+        let (mut a, _b) = UnixStream::pair().unwrap();
+        let left = AtomicBool::new(false);
+        let mut r = Reply::new(&mut a, &left);
+        assert_eq!(r.owed(), Owed::Frame);
+        r.seen = 3;
+        assert_eq!(r.owed(), Owed::Unknown);
+        r.head = [0, 10, 0, 0, 0];
+        r.seen = 5;
+        assert_eq!(r.owed(), Owed::Rest(10));
+        r.seen = 9;
+        assert_eq!(r.owed(), Owed::Rest(6));
+        r.seen = 15;
+        assert_eq!(r.owed(), Owed::Nothing);
+        r.head[0] = 1;
+        assert_eq!(r.owed(), Owed::Unknown);
+        // a ship that closed owes nothing, whatever was read
+        r.gone = true;
+        assert_eq!(r.owed(), Owed::Nothing);
+    }
+
+    #[test]
     fn quiesce_returns_within_bound_when_a_call_is_wedged() {
         // A stuck in-flight op must not hold exit open. The server reads the
-        // request and never replies; the call is blocked in recv_frame holding
-        // the conn mutex. quiesce cannot take that mutex, so it shuts the
-        // socket from its side handle, which both unblocks the stuck read and
-        // lets quiesce return well within its bound.
+        // request and never replies; the call is blocked reading, holding the
+        // conn mutex. quiesce cannot take that mutex, so it leaves the socket
+        // to the drainer and tells the read to stop, and returns well within
+        // its bound.
         use std::sync::Arc;
         let dir = std::env::temp_dir().join(format!("lattice-fs-q2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -837,8 +1140,8 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "quiesce must not hang past its bound on a wedged call: {elapsed:?}"
         );
-        // the side-handle shutdown unblocked the stuck read, so the caller
-        // returns rather than sitting on the socket's 120s read timeout
+        // the stuck read was told to stop, so the caller returns rather than
+        // waiting out REPLY_WAIT
         caller.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
