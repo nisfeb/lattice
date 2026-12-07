@@ -1264,7 +1264,7 @@ fn end_session(url: String, cookie: String) {
             let _ = c.send_waiting_inner(&std::sync::atomic::AtomicBool::new(false), false);
         }
         remove_kept_if_inactive(dir_after.as_deref(), &url_after, &ship_after, kept_after);
-        let _ = ship_agent().post(&format!("{url_after}/~/logout")).timeout(Duration::from_secs(10)).set("cookie", &cookie).set("origin", &url_after).send_string("");
+        let _ = ship_agent().post(&format!("{url_after}/~/logout")).timeout(Duration::from_secs(10)).set("cookie", &cookie).send_string("");
     });
     if spawned.is_err() {
         remove_kept_if_inactive(accounts_dir.as_deref(), &url, &ship, kept);
@@ -3474,7 +3474,6 @@ impl Conn {
             .post(&full)
             .timeout(Duration::from_secs(30))
             .set("cookie", &self.cookie)
-            .set("origin", &self.url)
             .set("content-type", "application/json")
             .send_string(&payload)
         {
@@ -3628,7 +3627,7 @@ impl Conn {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let req = ship_agent().post(&format!("{}/apps/lattice/key-mint", self.url)).timeout(Duration::from_secs(30)).set("cookie", &self.cookie).set("origin", &self.url).set("content-type", "application/json");
+            let req = ship_agent().post(&format!("{}/apps/lattice/key-mint", self.url)).timeout(Duration::from_secs(30)).set("cookie", &self.cookie).set("content-type", "application/json");
             let text = match req.send_string(&ask.to_string()) {
                 Ok(r) if (300..400).contains(&r.status()) => {
                     let loc = r.header("location").unwrap_or("");
@@ -3940,12 +3939,11 @@ impl Conn {
         #[cfg(not(target_arch = "wasm32"))]
         {
             // a redirect is not followed. The ship answers one for an address nothing is bound to, as while lattice is being put in or started: followed, a write would be taken as done and a read would be the sign-in page
+            // a native client sends neither Sec-Fetch-Site nor Origin. Sending Origin without Sec-Fetch-Site makes +cross-site compare it to Host, which fails behind a reverse proxy that rewrites Host
             let req = ship_agent()
                 .request(method, url)
                 .timeout(Duration::from_secs(secs))
-                .set("cookie", &self.cookie)
-                // the ship refuses a cross-site write, and reads the origin to tell
-                .set("origin", &self.url);
+                .set("cookie", &self.cookie);
             let res = match body {
                 Some(b) => req.send_string(b),
                 None => req.call(),
@@ -4351,7 +4349,7 @@ impl Conn {
             // the ship waits on another ship before it answers for a board there: about 30 s when that ship is not reachable
             // a board on another ship (`~ship/board`) has the same forms under its own route, which the ship sends on to that ship
             let root = if path.starts_with('~') { "forum-remote" } else { "forum" };
-            let res = ship_agent().post(&format!("{}/apps/lattice/{root}/{path}", self.url)).timeout(Duration::from_secs(90)).set("cookie", &self.cookie).set("origin", &self.url).set("content-type", "application/x-www-form-urlencoded").send_string(&body);
+            let res = ship_agent().post(&format!("{}/apps/lattice/{root}/{path}", self.url)).timeout(Duration::from_secs(90)).set("cookie", &self.cookie).set("content-type", "application/x-www-form-urlencoded").send_string(&body);
             self.form_answer(res).map(drop)
         }
     }
@@ -4398,7 +4396,7 @@ impl Conn {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.form_answer(ship_agent().post(&format!("{}/apps/lattice/forum-notes/clear", self.url)).timeout(Duration::from_secs(30)).set("cookie", &self.cookie).set("origin", &self.url).send_string("")).map(drop)
+            self.form_answer(ship_agent().post(&format!("{}/apps/lattice/forum-notes/clear", self.url)).timeout(Duration::from_secs(30)).set("cookie", &self.cookie).send_string("")).map(drop)
         }
     }
 
@@ -4784,7 +4782,7 @@ impl Conn {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let res = self.form_answer(ship_agent().post(&url).timeout(Duration::from_secs(40)).set("cookie", &self.cookie).set("origin", &self.url).set("content-type", "application/x-www-form-urlencoded").send_string(&form))?;
+            let res = self.form_answer(ship_agent().post(&url).timeout(Duration::from_secs(40)).set("cookie", &self.cookie).set("content-type", "application/x-www-form-urlencoded").send_string(&form))?;
             Ok(res.header("location").is_some_and(|l| l.contains("&sent=")))
         }
     }
@@ -4828,7 +4826,6 @@ impl Conn {
                 .post(&format!("{}/apps/lattice/comment?page={}", self.url, enc(page)))
                 .timeout(Duration::from_secs(30))
                 .set("cookie", &self.cookie)
-                .set("origin", &self.url)
                 .set("content-type", "application/x-www-form-urlencoded")
                 .send_string(&format!("body={}", enc(body)));
             self.form_answer(res).map(drop)
@@ -7817,5 +7814,38 @@ mod tests {
         crate::accounts::store_at(&dir, &all).unwrap();
         remove_kept_if_inactive(Some(&dir), u, "~zod", Some(kept.clone()));
         assert!(!kept.exists(), "inactive account cache should be deleted");
+    }
+
+    #[test]
+    fn native_writes_omit_origin_and_sec_fetch_site_headers() {
+        let (url, log) = serve(|r| {
+            if r.path.contains("page-save") {
+                ok(r#"{"rev":1,"conflicted":false,"kept":""}"#)
+            } else if r.path.contains("key-mint") {
+                ok(r#"{"token":"tok"}"#)
+            } else if r.path.contains("/comment") || r.path.contains("/forum") {
+                answer("303 See Other", "location: /apps/lattice/forum\r\n", b"")
+            } else {
+                ok("{}")
+            }
+        });
+        let c = conn(&url, "~zod");
+        c.save(&Page { name: "notes".into(), body: "hi\n".into(), kind: "md".into(), rev: 0 }, None).unwrap();
+        c.know_save("/feedback/test", "body\n").unwrap();
+        c.key_mint(&serde_json::json!({"label": "t"})).unwrap();
+        c.comment("notes", "hello").unwrap();
+        c.comment_remote("~nec", "notes", "hello").unwrap();
+        c.forum_notes_clear().unwrap();
+        c.forum_vote("general", 1).unwrap();
+        let _ = c.orrery_send("notes", "Notes", "hi\n");
+        let sent = log.lock().unwrap();
+        assert!(sent.len() >= 8, "expected every write path to hit the stub, got {}", sent.len());
+        for r in sent.iter() {
+            for line in r.head.lines().skip(1) {
+                let lower = line.to_ascii_lowercase();
+                assert!(!lower.starts_with("origin:"), "{} must not send Origin header: {}", r.path, r.head);
+                assert!(!lower.starts_with("sec-fetch-site:"), "{} must not send Sec-Fetch-Site header: {}", r.path, r.head);
+            }
+        }
     }
 }

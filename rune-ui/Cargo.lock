@@ -2005,7 +2005,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-rune"
-version = "1.0.54"
+version = "1.0.55"
 dependencies = [
  "anyrender",
  "anyrender_vello_cpu",
