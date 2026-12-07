@@ -41,13 +41,15 @@
   // suffix-preserving remap, as does the offline queue's own move
   // reconciliation. Returns how many pages moved.
   const remapMoved = (from, to, rn) => {
-    tabsRemap('page', from, to);       // and the tabs naming them (21-tabs.js)
     let moved = 0;
     for (const n of nodes)
       if (n.path === from || n.path.startsWith(from + '/')) {
         if (n.page) moved++;
         n.path = to + n.path.slice(from.length);
       }
+    if (to.includes('/')) addFolderNodes(to.slice(0, to.lastIndexOf('/')));
+    applyDnames(rn || { name: to, dname: '', dnames: '' });
+    tabsRemap('page', from, to);       // and the tabs naming them (21-tabs.js)
     // and the editor, when it shows a page that moved: renamed in place,
     // so text typed during the move saves under the new name, never as
     // the old page made again
@@ -56,8 +58,6 @@
       const nn = to + current.slice(from.length);
       setOpen(nn, { readOnly: pname.readOnly, url: '/apps/lattice/app?name=' + encodeURIComponent(nn) });
     }
-    if (to.includes('/')) addFolderNodes(to.slice(0, to.lastIndexOf('/')));
-    applyDnames(rn || { name: to, dname: '', dnames: '' });
     return moved;
   };
   async function movePage(oldName, newName, rn) {
@@ -86,13 +86,14 @@
   }
 
   async function moveFolder(oldPath) {
-    let seed = oldPath;
+    const shown = displayPath(oldPath);
+    let seed = shown;
     for (;;) {
-      const typed = await askName('move / rename folder ' + oldPath + ' to:', seed, 'move');
+      const typed = await askName('move / rename folder ' + shown + ' to:', seed, 'move');
       if (!typed) return;
       const rn = realName(typed);
       const newPath = rn.name;
-      if (newPath === oldPath && !rn.dname) return;
+      if (newPath === oldPath && sameDnames(oldPath, rn)) return;
       st('moving ' + oldPath + ' \u2192 ' + newPath + '\u2026');
       const r = await moveReq(oldPath, newPath, rn);
       if (!(r.ok || r.offline)) {

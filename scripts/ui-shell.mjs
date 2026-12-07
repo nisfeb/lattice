@@ -342,15 +342,17 @@ try {
     .some((a) => a.textContent === 'Three'));
   check('the outline follows typing', typed);
 
-  //  history applies to a memory, backlinks do not
+  //  history and backlinks apply to a memory, comments do not
   await openDoc('know', MEM);
   await rtab('hist');
   const memHist = await until(() => !document.getElementById('histsec').hidden);
   await rtab('back');
+  const memBack = await until(() => !document.getElementById('linksec').hidden);
+  await rtab('comments');
   await sleep(300);
-  const memBack = await paneText('back');
-  check('a memory has history and no backlinks',
-    memHist && memBack === 'Nothing here for this tab.', JSON.stringify({ memHist, memBack }));
+  const memCm = await paneText('comments');
+  check('a memory has history and backlinks, and no comments',
+    memHist && memBack && memCm === 'Nothing here for this tab.', JSON.stringify({ memHist, memBack, memCm }));
 
   await openDoc('page', LINKER);
   await rtab('out');

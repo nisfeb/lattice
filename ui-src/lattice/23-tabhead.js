@@ -101,11 +101,12 @@
   function paintPath() {
     const tool = !docFront();
     const v = tool ? TAB_KINDS[activeTab.kind].label(activeTab) : (pname.value || '').trim();
+    const shown = !tool && v && mode !== 'know' && !grubPath && !linkOf(v) ? displayPath(v) : v;
     const p = $('tpath');
     p.disabled = tool;
-    fitName(p, v || 'no page open');
+    fitName(p, shown || 'no page open');
     p.classList.toggle('muted', !v);
-    p.title = v && !tool ? v + ' · ' + (pkind.value || '') : '';
+    p.title = v && !tool ? (shown !== v ? shown + ' (' + v + ')' : v) + ' · ' + (pkind.value || '') : '';
   }
   // every writer of the name goes through setOpen (20-state.js), which fires
   // 'input' on the field, and typing fires it natively
@@ -142,6 +143,7 @@
   function nameSheet() {
     if (nsheet) { nsheetClose(); return; }
     const name = (pname.value || '').trim();
+    const shown = name && mode !== 'know' && !grubPath && !linkOf(name) ? displayPath(name) : name;
     const m = document.createElement('div');
     m.id = 'nsheet';
     m.className = 'dtmenu nsheet';
@@ -149,7 +151,7 @@
     m.setAttribute('aria-label', 'Page name');
     const full = document.createElement('div');
     full.className = 'nsfull';
-    full.textContent = name || 'not named yet';
+    full.textContent = shown ? (shown !== name ? shown + ' (' + name + ')' : shown) : 'not named yet';
     m.append(full);
     const btn = (id, label, run) => {
       const b = document.createElement('button');
@@ -192,7 +194,9 @@
     writerSync();
     const body = src.value;
     const kind = pkind.value;
-    const picked = await askName('duplicate ' + current + ' as:', current + '-copy', 'create');
+    const dp = displayPath(current);
+    const seed = dp !== current ? dp + ' copy' : current + '-copy';
+    const picked = await askName('duplicate ' + dp + ' as:', seed, 'create');
     if (!picked) return;
     const rn = realName(picked);
     if (!rn) { st('bad name — use at least one letter or digit', false); return; }

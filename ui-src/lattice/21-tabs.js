@@ -54,6 +54,7 @@
   const retarget = (t, d) => {
     Object.assign(t, d);
     t.start = null;
+    t.startRn = null;
     t.ghost = null;
     t.gbody = undefined;
     t.gkind = undefined;
@@ -144,9 +145,15 @@
       // a link (30-tree.js) is titled with its whole local path: its name
       // alone would read as a page of my own
       icon: (t) => (linkOf(t.key) ? 'link' : 'doc'),
-      label: (t) => { const k = tabKey(t); return !k ? 'new page' : linkOf(k) ? k : k.split('/').pop(); },
+      label: (t) => {
+        const k = tabKey(t);
+        if (!k) return 'new page';
+        if (linkOf(k)) return k;
+        if (t.startRn && t.startRn.name === k && t.startRn.dname) return t.startRn.dname;
+        return displayLeaf(k);
+      },
       open: async (t) => {
-        if (tabKey(t)) return openPage(tabKey(t), true);
+        if (tabKey(t)) return openPage(tabKey(t), true, undefined, t.startRn);
         exitRev();
         newFile('', false);
         return true;
@@ -350,16 +357,17 @@
   //  it again. Its first save makes the page, which the tab then follows
   //  (tabFollow). An open from anywhere else (a move, a sync) starts
   //  nothing: false, and it fails as before.
-  const tabPend = (name) => {
+  const tabPend = (name, rn) => {
     const t = activeTab;
     if (!t || t.kind !== 'page' || tabKey(t) !== name) return false;
     t.key = '';
     t.start = name;
+    t.startRn = rn || t.startRn || null;
     return true;
   };
-  function tabStart(name) {
-    if (!tabPend(name)) return false;
-    startNamed(name);
+  function tabStart(name, rn) {
+    if (!tabPend(name, rn)) return false;
+    startNamed(name, activeTab.startRn);
     history.replaceState(null, '', '/apps/lattice/app?name=' + encodeURIComponent(name));
     tabsChanged();
     return true;
@@ -514,7 +522,11 @@
   // Ctrl/Cmd+click, a middle click, opts.newTab, or a pinned tab in front.
   // Anything else replaces the document in the front tab, after
   // guardDirty, and that tab's Back remembers what it replaced.
-  function openIn(kind, key, { ev, ship, newTab } = {}) {
+  function openIn(kind, key, { ev, ship, newTab, rn } = {}) {
+    if (kind === 'page' && !ship && key && !linkOf(key) && !validName(key)) {
+      const w = wikiTarget(key);
+      if (w) { key = w.name; if (!rn && (w.dname || w.dnames)) rn = w; }
+    }
     return tabSerial(async () => {
       const want = { kind, key, ship: ship || null };
       //  a page started under this name is its tab already (tabStart)
@@ -525,6 +537,7 @@
         || !activeTab || activeTab.pinned;
       if (fresh) {
         const t = mkTab(kind, key, ship);
+        if (rn) t.startRn = rn;
         tabs.splice(activeTab ? tabs.indexOf(activeTab) + 1 : tabs.length, 0, t);
         if ((await tabTo(t)) === false) { tabs.splice(tabs.indexOf(t), 1); tabsChanged(); }
         return;
@@ -535,6 +548,7 @@
       const t = activeTab;
       if (tabKey(t)) { t.back.push(tabEnc(t)); t.fwd = []; }
       retarget(t, want);
+      if (rn) t.startRn = rn;
       t.snap = null;
       tabsChanged();
       showTab(t);
@@ -781,9 +795,20 @@
     focusG = made[fi];
     tabs = focusG.tabs;
     activeTab = focusG.active;
+    let bootRn = null;
+    let qName = qs.get('name');
+    if (qName && !qs.get('grub') && qs.get('view') !== 'know') {
+      const w = wikiTarget(qName);
+      if (w) {
+        qName = w.name;
+        if (w.dname || w.dnames) bootRn = w;
+      }
+      const qd = qs.get('dname') || '', qds = qs.get('dnames') || '';
+      if (!bootRn && (qd || qds) && validName(qName)) bootRn = { name: qName, dname: qd, dnames: qds };
+    }
     const want = qs.get('grub') ? { kind: 'grub', key: qs.get('grub'), ship: qs.get('ship') || null }
-      : qs.get('view') === 'know' ? { kind: 'know', key: qs.get('key') || '', ship: null }
-      : qs.get('name') ? { kind: 'page', key: qs.get('name'), ship: null } : null;
+      : qs.get('view') === 'know' ? { kind: 'know', key: (qs.get('key') || qs.get('name') || '').replace(/^\/+/, ''), ship: null }
+      : qName ? { kind: 'page', key: qName, ship: null } : null;
     if (want) {
       const hit = activeTab && sameDoc(activeTab, want) ? activeTab
         : allTabs().find((t) => sameDoc(t, want));
@@ -796,6 +821,7 @@
         tabs.splice(activeTab ? tabs.indexOf(activeTab) + 1 : 0, 0, t);
         activeTab = t;
       }
+      if (bootRn && activeTab.kind === 'page') activeTab.startRn = bootRn;
     }
     const fresh = !activeTab && allTabs().length === 0;
     if (!activeTab) { activeTab = mkTab('page', ''); tabs.push(activeTab); }

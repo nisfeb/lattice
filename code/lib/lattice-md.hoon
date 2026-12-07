@@ -1026,37 +1026,245 @@
   ?:  =('/' i.nam)
     $(nam t.nam, last ?~(cur last cur), cur ~)
   $(nam t.nam, cur [i.nam cur])
+::  +slug-seg: mirror of client slugSeg (10-shell.js, rune-ui/src/api.rs).
+::  ASCII uppercase becomes lowercase; runs of characters outside
+::  [a-z0-9._~-] collapse to a single '-'; leading and trailing '-' and '.'
+::  are stripped.
+++  slug-seg
+  |=  t=tape
+  ^-  tape
+  =/  out=tape
+    =|  acc=tape
+    =|  oth=?
+    |-  ^-  tape
+    ?~  t  (flop acc)
+    =/  c=@tD
+      ?:  &((gte i.t 'A') (lte i.t 'Z'))  (add i.t 32)
+      i.t
+    ?:  ?|  &((gte c 'a') (lte c 'z'))
+            &((gte c '0') (lte c '9'))
+            =(c '.')  =(c '_')  =(c '~')  =(c '-')
+        ==
+      $(t t.t, acc [c acc], oth |)
+    ?:  oth  $(t t.t)
+    $(t t.t, acc ['-' acc], oth &)
+  =/  a=tape
+    |-  ^-  tape
+    ?~  out  ~
+    ?.  |(=('-' i.out) =('.' i.out))  out
+    $(out t.out)
+  %-  flop
+  =/  b=tape  (flop a)
+  |-  ^-  tape
+  ?~  b  ~
+  ?.  |(=('-' i.b) =('.' i.b))  b
+  $(b t.b)
+::  +wiki-split-slash: split `t` on '/' into segments (preserving empty ones).
+++  wiki-split-slash
+  |=  t=tape
+  ^-  (list tape)
+  =|  cur=tape
+  =|  acc=(list tape)
+  |-  ^-  (list tape)
+  ?~  t  (flop [(flop cur) acc])
+  ?:  =('/' i.t)
+    $(t t.t, acc [(flop cur) acc], cur ~)
+  $(t t.t, cur [i.t cur])
+::  +slug-wiki: resolve a wikilink target tape to its canonical page path,
+::  matching client wikiTarget (10-shell.js, rune-ui/src/api.rs). Pure
+::  legal-charset paths keep trailing slashes and strip leading slashes.
+::  Display names (spaces, capitals, punctuation) are slugged per segment.
+++  slug-wiki
+  |=  raw=tape
+  ^-  (unit tape)
+  =/  t=tape  (trim-wiki-sp raw)
+  ?~  t  ~
+  ?:  =((lent t) (wiki-name-len t))
+    =/  h=tape  (strip-lead-slashes t)
+    ?~(h ~ `h)
+  ?:  =('/' i.t)  ~
+  ?:  =('/' (rr t))  ~
+  ?:  ?=(^ (find "://" t))  ~
+  =/  segs=(list tape)  (wiki-split-slash t)
+  =|  out=(list tape)
+  |-  ^-  (unit tape)
+  ?~  segs
+    ?~  out  ~
+    `(zing (join "/" (flop out)))
+  =/  tr=tape  (trim-wiki-sp i.segs)
+  ?~  tr  ~
+  =/  sl=tape  (slug-seg tr)
+  ?:  |(=(~ sl) =("." sl) =(".." sl))  ~
+  $(segs t.segs, out [sl out])
+::  +wiki-cand-len: bounded length of a wikilink target before ']', '[',
+::  '|', LF or CR. Capped at 256 bytes (matching +dname-cap) so scanning
+::  stays linear on unclosed "[[" runs.
+++  wiki-cand-len
+  |=  t=tape
+  ^-  @ud
+  =|  n=@ud
+  |-  ^-  @ud
+  ?:  =(256 n)  n
+  ?~  t  n
+  ?:  ?|  =(']' i.t)  =('[' i.t)  =('|' i.t)
+          =('\0a' i.t)  =('\0d' i.t)
+      ==
+    n
+  $(t t.t, n +(n))
+::  +wiki-target-len: length of the target run after "[[": uses full
+::  +wiki-name-len when it reaches ']' or '|', otherwise bounded
+::  +wiki-cand-len for display names and padded targets.
+++  wiki-target-len
+  |=  t=tape
+  ^-  @ud
+  =/  nl=@ud  (wiki-name-len t)
+  =/  af=tape  (slag nl t)
+  ?:  &((gth nl 0) ?=(^ af) |(=(']' i.af) =('|' i.af)))
+    nl
+  (wiki-cand-len t)
 ::  +rewrite-wikilinks: rewrite [[from]] and [[from/...]] references in code
-::  text to the new name, the bare-name form wikilinks use (app.hoon's
-::  +rewrite-root only covers /slash-prefixed hoon path literals).
-::  Boundary-checked so a [[fromX]] page is never clobbered by a move of
-::  [[from]]. A labelled [[from|label]] is a link too (+backlink-hit).
+::  text to the new name, including display-name wikilinks whose slug matches
+::  `from` or `from/...`. Boundary-checked so [[fromX]] is never clobbered.
 ::
 ++  rewrite-wikilinks
   |=  [hay=tape from=tape to=tape]
   ^-  tape
   ?~  from  hay
-  =/  ndl=tape  (weld "[[" from)
-  =/  nl=@ud  (lent ndl)
+  =/  fl=@ud  (lent from)
+  =/  fsl=tape  (weld from "/")
+  =/  fsl-len=@ud  +(fl)
   |-  ^-  tape
-  =/  i  (find ndl hay)
+  =/  i  (find "[[" hay)
   ?~  i  hay
   =/  pre=tape  (scag u.i hay)
-  =/  aft=tape  (slag (add u.i nl) hay)
-  =/  nx=tape  (scag 1 aft)
-  ?.  |(=(~ nx) =("]" nx) =("/" nx) =("|" nx))
-    (weld (weld pre ndl) $(hay aft))
-  (weld (weld pre (weld "[[" to)) $(hay aft))
-::  +backlink-hit: does `body` wikilink to page `name`? True for the plain
-::  [[name]] and for a labelled [[name|label]]. The closing "]]" or "|"
-::  in the needle keeps [[name2]] from counting as a link to name.
+  =/  aft=tape  (slag (add u.i 2) hay)
+  ::  literal [[from (including unclosed at EOF)
+  ?:  =(from (scag fl aft))
+    =/  rest=tape  (slag fl aft)
+    =/  nx=tape  (scag 1 rest)
+    ?:  |(=(~ nx) =("]" nx) =("/" nx) =("|" nx))
+      (weld (weld pre (weld "[[" to)) $(hay rest))
+    (weld (weld pre "[[") $(hay aft))
+  ::  display-name [[Personal Work]] or [[My Folder/Personal Work|label]]
+  =/  cn=@ud  (wiki-cand-len aft)
+  =/  tail=tape  (slag cn aft)
+  ?:  &((gth cn 0) |(=("]]" (scag 2 tail)) =("|" (scag 1 tail))))
+    =/  sl=(unit tape)  (slug-wiki (scag cn aft))
+    ?^  sl
+      ?:  =(from u.sl)
+        (weld (weld pre (weld "[[" to)) $(hay tail))
+      ?:  =(fsl (scag fsl-len u.sl))
+        (weld (weld pre :(weld "[[" to (slag fl u.sl))) $(hay tail))
+      (weld (weld pre "[[") $(hay aft))
+    (weld (weld pre "[[") $(hay aft))
+  (weld (weld pre "[[") $(hay aft))
+::  +trim-wiki-sp: strip leading and trailing ASCII spaces or tabs.
+++  trim-wiki-sp
+  |=  t=tape
+  ^-  tape
+  =/  a=tape
+    |-  ^-  tape
+    ?~  t  ~
+    ?.  |(=(' ' i.t) =('\09' i.t))  t
+    $(t t.t)
+  %-  flop
+  =/  b=tape  (flop a)
+  |-  ^-  tape
+  ?~  b  ~
+  ?.  |(=(' ' i.b) =('\09' i.b))  b
+  $(b t.b)
+::  +strip-lead-slashes: strip leading '/' so [[/a/b]] has href target "a/b"
+::  while preserving trailing slashes like [[a/]] for +wikilinkify.
+++  strip-lead-slashes
+  |=  t=tape
+  ^-  tape
+  ?~  t  ~
+  ?.  =('/' i.t)  t
+  $(t t.t)
+::  +strip-wiki-slashes: strip leading and trailing '/' from a wikilink target
+::  so [[/work]], [[work/]] and [[work]] all normalize to "work".
+++  strip-wiki-slashes
+  |=  t=tape
+  ^-  tape
+  =/  a=tape  (strip-lead-slashes t)
+  %-  flop
+  =/  b=tape  (flop a)
+  |-  ^-  tape
+  ?~  b  ~
+  ?.  =('/' i.b)  b
+  $(b t.b)
+::  +wikilink-targets: normalized wikilink targets in `t`, in order, once each.
+::  Skips fenced code blocks and inline code spans, accepts [[name]],
+::  [[/name]], [[name|label]] and spaces inside brackets, and runs in linear
+::  time using the same lookahead bounds as +wikilinkify.
+++  wikilink-targets
+  |=  t=tape
+  ^-  (list @t)
+  =/  len=@ud  (lent t)
+  =|  rb=(unit @ud)
+  =/  nob=?  |
+  =|  nb=(unit (unit @ud))
+  =|  nt=(unit (unit @ud))
+  =|  seen=(set @t)
+  =|  out=(list @t)
+  |-  ^-  (list @t)
+  ?~  t  (flop out)
+  =.  nb  (next-at '[' t len nb)
+  =.  nt  (next-at '`' t len nt)
+  =/  pn=@ud  (sub len (max (fall (need nb) 0) (fall (need nt) 0)))
+  ?.  =(0 pn)  $(t (slag pn `tape`t), len (sub len pn))
+  ?:  =("```" (scag 3 `tape`t))
+    =/  aft=tape  (slag 3 `tape`t)
+    =/  end=(unit @ud)  (find "```" aft)
+    ?~  end  (flop out)
+    =/  n=@ud  (add u.end 3)
+    $(t (slag n aft), len (sub len (add 3 n)))
+  ?:  =('`' i.t)
+    =/  aft=tape  (slag 1 `tape`t)
+    =/  end=(unit @ud)  (find "`" aft)
+    ?~  end  $(t t.t, len (dec len))
+    =/  n=@ud  (add u.end 1)
+    $(t (slag n aft), len (sub len +(n)))
+  ?.  =("[[" (scag 2 `tape`t))  $(t t.t, len (dec len))
+  =/  aft0=tape  (slag 2 `tape`t)
+  =/  n=@ud  (wiki-target-len aft0)
+  ?:  =(0 n)  $(t t.t, len (dec len))
+  =/  tail=tape  (slag n aft0)
+  =/  sl=(unit tape)  (slug-wiki (scag n aft0))
+  ?~  sl  $(t t.t, len (dec len))
+  =/  norm=tape  (strip-wiki-slashes u.sl)
+  ?:  =("]]" (scag 2 tail))
+    =/  used=@ud  :(add 2 n 2)
+    =/  ntgt=(unit @t)  ?~(norm ~ `(crip norm))
+    =?  out   &(?=(^ ntgt) !(~(has in seen) u.ntgt))  [u.ntgt out]
+    =?  seen  ?=(^ ntgt)  (~(put in seen) u.ntgt)
+    $(t (slag 2 tail), len (sub len used))
+  ?.  =("|" (scag 1 tail))  $(t t.t, len (dec len))
+  ?:  nob  $(t t.t, len (dec len))
+  =/  laft=tape  (slag 1 tail)
+  =/  pre=@ud  :(add 2 n 1)
+  =/  ll=@ud  (sub len pre)
+  =/  ln=@ud
+    ?:  &(?=(^ rb) (lte u.rb ll))  (sub ll u.rb)
+    (wiki-label-len laft)
+  =.  nob  =(ln ll)
+  =.  rb   ?:(nob rb `(sub ll ln))
+  ?:  =(0 ln)  $(t t.t, len (dec len))
+  ?.  =("]]" (scag 2 (slag ln laft)))  $(t t.t, len (dec len))
+  =/  ntgt=(unit @t)  ?~(norm ~ `(crip norm))
+  =?  out   &(?=(^ ntgt) !(~(has in seen) u.ntgt))  [u.ntgt out]
+  =?  seen  ?=(^ ntgt)  (~(put in seen) u.ntgt)
+  $(t (slag (add ln 2) laft), len (sub len :(add pre ln 2)))
+::  +backlink-hit: does `body` wikilink to page `name`? Matches plain [[name]],
+::  leading-slash [[/name]], labelled [[name|label]], and ignores code spans.
 ::
 ++  backlink-hit
   |=  [name=tape body=tape]
   ^-  ?
-  ?|  ?=(^ (find :(weld "[[" name "]]") body))
-      ?=(^ (find :(weld "[[" name "|") body))
-  ==
+  =/  want=tape  (strip-wiki-slashes (trim-wiki-sp name))
+  ?~  want  |
+  =/  wc=@t  (crip want)
+  (lien (wikilink-targets body) |=(t=@t =(t wc)))
 ::  +next-at: where the next `c` in `t` is, as the length left there
 ::  (`t` is `len` long). `old` is the last answer: ~ for none yet, [~ ~]
 ::  for no `c` left at all, which holds for every suffix. An answer still
@@ -1124,13 +1332,18 @@
   ::  an UNAUTHENTICATED page view. This version is flat (~0.5s at 100KB)
   ::  and byte-identical on every edge case tested.
   =/  aft=tape  (slag 2 `tape`t)
-  =/  n=@ud  (wiki-name-len aft)
+  =/  n=@ud  (wiki-target-len aft)
   ?:  =(0 n)  [i.t $(t t.t, len (dec len))]
+  =/  raw=tape  (scag n aft)
+  =/  tr=tape  (trim-wiki-sp raw)
+  =/  sl=(unit tape)  (slug-wiki tr)
+  ?~  sl  [i.t $(t t.t, len (dec len))]
+  =/  href=tape  u.sl
   ?:  =("]]" (scag 2 (slag n aft)))
-    =/  name=tape  (scag n aft)
     =/  rest=tape  (slag (add n 2) aft)
     =/  tail=tape  $(t rest, len (sub len (add n 4)))
-    :(weld "[" (wiki-last-seg name) "](" base name ")" tail)
+    =/  shown=tape  (wiki-last-seg (strip-lead-slashes tr))
+    :(weld "[" ?~(shown href shown) "](" base href ")" tail)
   ::  a pipe after the name starts a label: [[target|shown text]]. Tested
   ::  with scag rather than a ?= on the head, since a ?= refinement inside
   ::  the irregular & does not survive mull and this file compiles as a lib.
@@ -1146,11 +1359,10 @@
   =.  rb   ?:(nob rb `(sub ll ln))
   ?:  =(0 ln)  [i.t $(t t.t, len (dec len))]
   ?.  =("]]" (scag 2 (slag ln laft)))  [i.t $(t t.t, len (dec len))]
-  =/  name=tape  (scag n aft)
   =/  label=tape  (scag ln laft)
   =/  rest=tape  (slag (add ln 2) laft)
   =/  tail=tape  $(t rest, len (sub len :(add n ln 5)))
-  :(weld "[" label "](" base name ")" tail)
+  :(weld "[" label "](" base href ")" tail)
 ::  +strip-cr: a line without the CR that ends it, so a body with CRLF
 ::  line ends renders as the same body with LF. Left in, the CR made
 ::  every blank line a line of text and no rule or table row matched.

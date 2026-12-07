@@ -91,13 +91,25 @@
     const h = e.target.closest && e.target.closest('button, a, input, [role=tab]');
     if (h && h.dataset.action) palNote(h.dataset.action);
   }, true);
+  const palScoreAny = (q, names) => {
+    let best = null;
+    for (const s of names) {
+      if (!s) continue;
+      const sc = palScore(q, s);
+      if (sc !== null && (best === null || sc < best)) best = sc;
+    }
+    return best;
+  };
   const ranked = (q, items, name, tie = () => 0) => items
-    .map((x, i) => ({ x, i, s: palScore(q, name(x)) }))
+    .map((x, i) => {
+      const v = name(x);
+      return { x, i, s: Array.isArray(v) ? palScoreAny(q, v) : palScore(q, v) };
+    })
     .filter((r) => r.s !== null)
     .sort((a, b) => a.s - b.s || tie(b.x) - tie(a.x) || a.i - b.i)
     .map((r) => r.x);
 
-  const palDocs = () => nodes.filter((n) => n.page).map((n) => ({ kind: 'page', key: n.path }))
+  const palDocs = () => nodes.filter((n) => n.page).map((n) => ({ kind: 'page', key: n.path, label: displayPath(n.path) }))
     .concat(knowKeys.map((k) => ({ kind: 'know', key: k.key.replace(/^\//, '') })));
   // the 10 newest recents still there, without the document in front. A
   // tree or memory list not loaded yet cannot say a document is gone.
@@ -106,26 +118,30 @@
     const f = activeTab && !activeTab.ship ? activeTab : {};
     return recentsGet().filter((r) => !(r.kind === f.kind && r.key === f.key)
       && ((r.kind === 'page' ? !nodes.length : !knowHave)
-        || docs.some((d) => d.kind === r.kind && d.key === r.key))).slice(0, 10);
+        || docs.some((d) => d.kind === r.kind && d.key === r.key))).slice(0, 10)
+      .map((r) => (r.kind === 'page' ? { ...r, label: displayPath(r.key) } : r));
   }
   // the Create row's page: the typed name, when it names something and
   // no page has exactly that name (typedPage, 35-pages.js)
   function palNew() {
-    const tp = typedPage(palIn.value);
-    return tp && !nodes.some((n) => n.page && n.path === tp.rn.name) ? tp.rn.name : null;
+    const raw = palIn.value.trim();
+    const tp = typedPage(raw);
+    if (!tp || nodes.some((n) => n.page && n.path === tp.rn.name)) return null;
+    return { key: tp.rn.name, label: tp.rn.dname || tp.rn.dnames ? raw : tp.rn.name };
   }
 
   function palPaint() {
     const q = palIn.value.trim().toLowerCase();
+    const docNames = (d) => (d.label && d.label !== d.key ? [d.label, d.key] : d.key);
     if (palMode === 'open') {
-      palRows = q ? ranked(q, palDocs(), (d) => d.key).slice(0, 50) : palRecent();
+      palRows = q ? ranked(q, palDocs(), docNames).slice(0, 50) : palRecent();
       const made = q && palNew();
-      if (made) palRows.push({ kind: 'create', key: made });
+      if (made) palRows.push({ kind: 'create', key: made.key, label: made.label });
     } else {
       const acts = ACTIONS.filter(palUsable);
       palRows = (q ? ranked(q, acts, (a) => a.name, palTime)
         : acts.sort((a, b) => palTime(b) - palTime(a))).map((a) => ({ kind: 'action', a }));
-      if (q) palRows = palRows.concat(ranked(q, palDocs(), (d) => d.key).slice(0, 50));
+      if (q) palRows = palRows.concat(ranked(q, palDocs(), docNames).slice(0, 50));
     }
     palSel = 0;
     palList.textContent = '';
@@ -144,7 +160,9 @@
         home.textContent = r.a.home;
       } else {
         row.dataset.key = r.key;
-        name.textContent = r.kind === 'create' ? 'Create ' + r.key : r.key;
+        const shown = r.label || r.key;
+        name.textContent = r.kind === 'create' ? 'Create ' + shown : shown;
+        if (r.label && r.label !== r.key) row.title = r.key;
         home.textContent = { page: 'Page', know: 'Memory', create: 'New page' }[r.kind];
       }
       row.append(name, home);

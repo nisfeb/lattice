@@ -18,9 +18,11 @@
     const out = [];
     for (const m of html.matchAll(/<a href="([^"]*)"/g)) {
       let t = mdUnesc(m[1]);
-      const pg = /^\/apps\/lattice\/app\?name=([^&#]*)$/.exec(t);
+      const pg = /^\/apps\/lattice\/app\?name=([^&#]*)(?:&|$)/.exec(t);
+      const kn = /^\/apps\/lattice\/app\?view=know&key=([^&#]*)$/.exec(t);
       const urb = /^\/apps\/lattice\?url=(urb(?::|%3A).*)$/i.exec(t);
       if (pg) { try { t = decodeURIComponent(pg[1]); } catch { continue; } }
+      else if (kn) { try { t = decodeURIComponent(kn[1]); } catch { continue; } }
       else if (urb) { try { t = decodeURIComponent(urb[1]); } catch { continue; } }
       else if (t.startsWith('#')) continue;      // an anchor in the page itself
       if (t && !out.includes(t)) out.push(t);
@@ -75,12 +77,11 @@
     if (curFolder !== null) return null;
     return { kind: mode === 'know' ? 'know' : 'page', key: current };
   };
-  // Outgoing and Outline need text a renderer reads. History needs a
-  // document with revisions, so a saved page or memory. Backlinks and
-  // Comments are about pages.
+  // Outgoing and Outline need text a renderer reads. History and Backlinks
+  // apply to any saved page or memory. Comments are about pages.
   const rpApplies = (id, d) => !!d && (
     id === 'out' || id === 'outline' ? d.kind !== 'grub'
-      : id === 'hist' ? d.kind !== 'grub' && !!d.key
+      : id === 'hist' || id === 'back' ? d.kind !== 'grub' && !!d.key
         : d.kind === 'page' && !!d.key);
   const RP_BODY = { out: 'outsec', outline: 'olsec', back: 'linksec', comments: 'rpcmsec', hist: 'histsec' };
   const rpText = () => (mode === 'know' ? 'md' : pkind.value);
@@ -154,15 +155,28 @@
       const a = document.createElement('a');
       a.className = 'olrow';
       a.textContent = t;
-      if (/^[a-z][a-z0-9+.-]*:/i.test(t) || t.startsWith('/')) {
+      const norm = t.replace(/^\/+/, '');
+      const isPage = !/^[a-z][a-z0-9+.-]*:/i.test(t) && nodes.some((n) => n.page && n.path === norm);
+      const isMem = !/^[a-z][a-z0-9+.-]*:/i.test(t) && !isPage && knowKeys.some((x) => x.key.replace(/^\/+/, '') === norm);
+      if (isMem) {
+        a.textContent = norm;
+        a.href = '/apps/lattice/app?view=know&key=' + encodeURIComponent(norm);
+        a.dataset.kind = 'know';
+        a.title = 'memory: ' + norm;
+        tabLink(a, 'know', norm);
+      } else if (isPage) {
+        const disp = displayPath(norm);
+        a.textContent = disp;
+        if (disp !== norm) a.title = norm;
+        a.href = '/apps/lattice/app?name=' + encodeURIComponent(norm);
+        tabLink(a, 'page', norm);
+      } else if (/^[a-z][a-z0-9+.-]*:/i.test(t) || t.startsWith('/')) {
         a.href = t.startsWith('urb://') ? '/apps/lattice?url=' + encodeURIComponent(t) : t;
         if (/^https?:/i.test(t)) { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
       } else {
         a.href = '/apps/lattice/app?name=' + encodeURIComponent(t);
-        if (!nodes.some((n) => n.page && n.path === t)) {
-          a.classList.add('muted');
-          a.title = t + ' does not exist yet';
-        }
+        a.classList.add('muted');
+        a.title = t + ' does not exist yet';
         tabLink(a, 'page', t);
       }
       host.append(a);

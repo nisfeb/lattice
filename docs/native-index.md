@@ -107,29 +107,20 @@ reindexing cannot leave a stale bucket behind holding their postings. It culls
 `/idx/b` first, because `make-soft` sends `force=%.n` and a bole aimed at a
 directory that already exists silently no-ops.
 
-## Incremental writes are not implemented
+## Incremental search delta (`/idx/delta`)
 
-Nothing updates the index in place. Page save, delete, move and share change,
-and every `know` write, all leave it untouched. The single writer is the
-wholesale `+content-reindex` behind `POST /search-reindex`, so results are as
-fresh as the last rebuild.
+Every page write, delete, share-mode change and memory mutation updates a single small delta grub at `/apps/lattice.lattice_app/idx/delta` (`search-delta:li`). Each changed key maps to `~` (deleted) or `` `[scope terms] `` (the document's current top terms and scope). Keys follow the same convention as `/idx/b`: page paths carry no leading slash and memory keys start with `/`.
 
-Doing incremental properly needs a write-ahead delta grub plus a merge fiber
-that `sleep:io`s between batches (per fact 6, without a timer the merge is one
-giant event again). It also needs:
+`GET /content-search` reads one bucket under `/idx/b` and overlays `/idx/delta` via `+merge-look:li`. Any key present in the delta suppresses its stale bucket posting, and any live delta row containing the queried term emits its fresh `[scope key tf]`. That keeps omnibar search live across edits, deletes and visibility changes without rewriting the 256 buckets on every save.
 
-- `delta` must carry `pend=(map key (list term))`, or re-saving a document twice
-  before a merge leaves it in the posting list of a term it no longer contains.
-- `on-load` must re-poke a parked merge. `+on-save` replaces every live proc's
-  continuation with an error tang on `|bump`, so a sleeping merge is destroyed
-  while its sealed input survives on disk.
+`POST /search-reindex` (`+content-reindex`) compacts everything back into `/idx/b`, resets `/idx/delta` to empty and refreshes `/idx/links` from the same corpus walk.
 
-The editor covers the gap for pages open in the workspace. Its search greps the
-page dump the client already holds, which is live and matches partial words,
-neither of which the term index does.
+## Link cache (`/idx/links`)
+
+Backlinks across pages and memories are served from a single cached grub at `/apps/lattice.lattice_app/idx/links` (`link-cache:li`). It stores normalized outgoing wikilink targets per page (`pg`) and per memory (`kn`, alongside each memory's `superseded` and `sensitive` flags).
+
+The cache builds lazily on the first backlink query (or during `POST /search-reindex`) and is updated incrementally on every page save, page or folder delete and memory mutation. `GET /page-backlinks`, `GET /know-backlinks` and `GET /know-read` all read `/idx/links` in one small peek and apply agent-key read scope and sensitivity/taint checks to both page and memory linkers.
 
 ## Out of scope
 
-Incremental indexing, ranking changes, and any change to the `/content-search`
-JSON response shape. The reader's inline search script consumes `columns` +
-`rows` and must keep working unchanged.
+Ranking changes and changes to the `/content-search` JSON response shape. The reader's inline search script consumes `columns` + `rows` and must keep working unchanged.

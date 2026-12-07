@@ -132,13 +132,13 @@
   };
   //  one hit builder for both corpora. A page and a memory differ only in
   //  where the key and the body come from, and in what the badge says.
-  const qHit = (key, body, q, scope, know) => {
+  const qHit = (key, body, q, scope, know, dpath) => {
     const hay = body.toLowerCase();
     const at = hay.indexOf(q);
-    const inPath = key.toLowerCase().includes(q);
+    const inPath = key.toLowerCase().includes(q) || (!!dpath && dpath.toLowerCase().includes(q));
     if (at < 0 && !inPath) return null;
     return {
-      key, scope, inPath, know,
+      key, dpath: dpath || '', scope, inPath, know,
       hits: at < 0 ? 0 : qCount(hay, q),
       snip: at < 0 ? '' : qSnip(body, at, q.length),
     };
@@ -158,7 +158,7 @@
       // page is newer than it, calling it private would be a false safety
       // signal on a clearweb page: exactly the misread this badge exists to
       // prevent. Unknown says unknown.
-      const h = qHit(n.path, searchText(n.kind, n.body, n.path), q, (qScopes && qScopes.get(n.path)) || 'unknown', false);
+      const h = qHit(n.path, searchText(n.kind, n.body, n.path), q, (qScopes && qScopes.get(n.path)) || 'unknown', false, displayPath(n.path));
       if (h) out.push(h);
     }
     for (const k of qKnow) {
@@ -217,7 +217,9 @@
       b.textContent = h.scope;
       const n = document.createElement('span');
       n.className = 'qname';
-      n.textContent = h.key;                 // textContent: names are content
+      const shown = h.dpath || h.key;
+      n.textContent = shown;                 // textContent: names are content
+      if (h.dpath && h.dpath !== h.key) a.title = h.key;
       a.appendChild(b);
       a.appendChild(n);
       if (h.snip) {

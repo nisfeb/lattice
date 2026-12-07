@@ -21,51 +21,73 @@
 <div id="linksec" hidden>
   <h3 id="linkh">linked from</h3>
   <div id="linklist" class="chips"></div>
+  <div id="klinksec" hidden>
+    <h3 id="klinkh">memories</h3>
+    <div id="klinklist" class="chips"></div>
+  </div>
 </div>`;
     }
   });
 
-  // ── backlinks: pages that wikilink [[this page]] ─────────────────────────
-  // fetched ONLY while the Backlinks tab is in front. This and history were
-  // two more ~2s round-trips paid on every page open whether or not anyone
-  // looked.
-  const linkList = $('linklist');
+  // ── backlinks: pages and memories that wikilink [[this document]] ────────
+  // fetched ONLY while the Backlinks tab is in front.
+  const linkList = $('linklist'), klinkSec = $('klinksec'), klinkList = $('klinklist');
   async function loadBacklinks() {
     linkList.textContent = '';
-    if (!current || mode === 'know') return;
-    const want = current;
+    klinkList.textContent = '';
+    klinkSec.hidden = true;
+    if (!current) return;
+    const want = current, wantMode = mode;
     let j = null;
     // a panel nobody can see is not worth a rejection: an unreachable ship
     // leaves the list empty, the same as a refused request already does
     try {
-      const r = await busyFetch(api + '/page-backlinks?name=' + encodeURIComponent(want), undefined, 'rp:back', $('rpane'));
+      const url = wantMode === 'know'
+        ? api + '/know-backlinks?key=' + encodeURIComponent(want)
+        : api + '/page-backlinks?name=' + encodeURIComponent(want);
+      const r = await busyFetch(url, undefined, 'rp:back', $('rpane'));
       if (!r.ok) return;
       j = await r.json();
     } catch { return; }
     // the document changed while this was in flight: its own load follows
-    if (current !== want) return;
-    const links = (j.links || []).filter((p) => p !== current);
-    if (!links.length) {
+    if (current !== want || mode !== wantMode) return;
+    const pages = (j.links || []).filter((p) => wantMode === 'know' || p !== want);
+    const mems = (j.memories || []).map((k) => String(k).replace(/^\/+/, ''))
+      .filter((k) => k && (wantMode !== 'know' || k !== want));
+    if (!pages.length && !mems.length) {
       const d = document.createElement('div');
       d.className = 'muted';
       d.textContent = 'nothing links here yet';
       linkList.appendChild(d);
       return;
     }
-    for (const pth of links) {
+    for (const pth of pages) {
       const a = document.createElement('a');
-      a.textContent = pth;
+      const disp = displayPath(pth);
+      a.textContent = disp;
+      if (disp !== pth) a.title = pth;
+      a.href = '/apps/lattice/app?name=' + encodeURIComponent(pth);
       tabLink(a, 'page', pth);
       linkList.appendChild(a);
+    }
+    if (mems.length) {
+      klinkSec.hidden = false;
+      for (const k of mems) {
+        const a = document.createElement('a');
+        a.textContent = k;
+        a.dataset.kind = 'know';
+        a.href = '/apps/lattice/app?view=know&key=' + encodeURIComponent(k);
+        tabLink(a, 'know', k);
+        klinkList.appendChild(a);
+      }
     }
   }
 
   // A page or memory was painted fresh. rpPaint reloads whichever of these
   // tabs is in front if it was about another document, and the other one
   // when it is next shown. The same document painted again (the upgrade
-  // after a quiet open) costs nothing. History covers memories too.
-  // Backlinks stay pages-only, since a wikilink search over the vault is a
-  // different feature nobody asked for (rpApplies).
+  // after a quiet open) costs nothing. Both History and Backlinks cover
+  // pages and memories alike (rpApplies).
   function resetPanels() {
     histView.hidden = true;
     rpSoon();
@@ -242,38 +264,41 @@
   async function nameFirst() {
     const t = activeTab;
     clearTimeout(autoTimer);
-    const typed = await askName('page name (e.g. notes/todo)', pname.value.trim(), 'name');
+    const curVal = pname.value.trim();
+    const typed = await askName('page name (e.g. notes/todo)', curVal ? displayPath(curVal) : '', 'name');
     if (typed) await savesSettled(false);
     if (typed && activeTab === t && pageHere()) {
       const rn = realName(typed);
       if (current === null) {
         drawnNames.delete(pname.value.trim());
         newRn = rn;
+        if (t) t.startRn = rn;
         setOpen(null, { shown: rn.name });
         //  a page started from its name (tabStart) is known by it in the
         //  strip, the address and the saved tabs: they follow at once
         if (t.start) {
           t.start = rn.name;
           history.replaceState(null, '', '/apps/lattice/app?name=' + encodeURIComponent(rn.name));
-          tabsChanged();
         }
-        st('named ' + rn.name);
-      } else if (rn.name !== current) {
+        tabsChanged();
+        st('named ' + (rn.dname || rn.name));
+      } else if (rn.name !== current || !sameDnames(current, rn)) {
         const mv = await movePage(current, rn.name, rn);
-        if (mv) st('moved to ' + rn.name + (mv.offline ? ' offline' : ''));
+        if (mv) st('moved to ' + (rn.dname || rn.name) + (mv.offline ? ' offline' : ''));
       }
     }
     if (dirty && activeTab === t) autosave();
   }
   async function askMovePage(from) {
-    let seed = from;
+    const shown = displayPath(from);
+    let seed = shown;
     for (;;) {
-      const typed = await askName('move page ' + from + ' to:', seed, 'move');
+      const typed = await askName('move page ' + shown + ' to:', seed, 'move');
       if (!typed) return;
       const rn = realName(typed);
       const newName = rn.name;
-      // same path with a display name is still a rename (My Page over my-page)
-      if (newName === from && !rn.dname) return;
+      // same path with a display name change (or clearing one) is still a rename
+      if (newName === from && sameDnames(from, rn)) return;
       const mv = await movePage(from, newName, rn);
       if (mv) {
         st('moved to ' + newName + (mv.offline ? ' offline' : ''));

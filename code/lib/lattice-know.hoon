@@ -424,19 +424,32 @@
   =/  res  (mule |.((stab (crip full))))
   ?:(?=(%& -.res) ?~(p.res ~ `p.res) ~)
 ::  +links: the keys a body links to with [[x]] or [[x|label]], in order,
-::  once each.
+::  once each. Skips fenced code blocks and inline code spans so examples
+::  like `[[foo]]` are not treated as links.
 ++  links
   |=  body=@t
   ^-  (list path)
   =/  t=tape  (trip body)
   =|  out=(list path)
   |-  ^-  (list path)
-  =/  i=(unit @ud)  (find "[[" t)
-  ?~  i  (flop out)
-  =/  aft=tape  (slag (add u.i 2) t)
+  ?~  t  (flop out)
+  ?:  =("```" (scag 3 `tape`t))
+    =/  aft=tape  (slag 3 `tape`t)
+    =/  end=(unit @ud)  (find "```" aft)
+    ?~  end  (flop out)
+    $(t (slag (add u.end 3) aft))
+  ?:  =('`' i.t)
+    =/  aft=tape  (slag 1 `tape`t)
+    =/  end=(unit @ud)  (find "`" aft)
+    ?~  end  $(t t.t)
+    $(t (slag +(u.end) aft))
+  ?.  =("[[" (scag 2 `tape`t))  $(t t.t)
+  =/  aft=tape  (slag 2 `tape`t)
   =/  j=(unit @ud)  (find "]]" aft)
   ?~  j  (flop out)
   =/  inner=tape  (scag u.j aft)
+  ::  an unclosed [[ before ]] means this [[ was literal text; advance past it
+  ?:  ?=(^ (find "[[" inner))  $(t aft)
   =/  bar=(unit @ud)  (find "|" inner)
   =/  k=(unit path)  (key-of (crip (trim-sp ?~(bar inner (scag u.bar inner)))))
   =?  out  &(?=(^ k) !(lien out |=(p=path =(p u.k))))  [u.k out]
@@ -1057,6 +1070,11 @@
       (skip stale.l |=([k=path *] (in k)))
       (skip orphans.l in)
   ==
+::  +lint-with-pages: drop broken links whose target is an existing wiki page.
+++  lint-with-pages
+  |=  [l=lint pages=(set path)]
+  ^-  lint
+  l(broken (skip broken.l |=([* t=path] (~(has in pages) t))))
 ++  names-code
   |=  body=@t
   ^-  ?

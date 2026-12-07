@@ -163,6 +163,42 @@
   let knowFolder = null;
   let folderCtx = '';      // folder uploads land in (last into / open page's dir)
   let nodes = [];          // last page-tree
+  // display name of a page or folder node at `path`, or '' when none is set.
+  // Also checks `newRn` for a page not yet in `nodes` (started from a link or
+  // named before its first save).
+  function nodeDname(path) {
+    if (!path) return '';
+    const n = nodes.find((x) => x.path === path);
+    if (n && n.dname) return n.dname;
+    if (typeof newRn === 'object' && newRn && newRn.dnames) {
+      const segs = newRn.name.split('/');
+      const per = newRn.dnames.split('/');
+      for (let i = 0; i < segs.length; i++)
+        if (per[i] && segs.slice(0, i + 1).join('/') === path) return per[i];
+    }
+    return '';
+  }
+  const displayLeaf = (path) => (!path ? '' : nodeDname(path) || path.split('/').pop());
+  function displayPath(path) {
+    if (!path) return '';
+    const segs = path.split('/');
+    return segs.map((s, i) => nodeDname(segs.slice(0, i + 1).join('/')) || s).join('/');
+  }
+  // whether renaming `path` with `rn` leaves every display name unchanged
+  function sameDnames(path, rn) {
+    const segs = path.split('/');
+    const per = rn && rn.dnames ? rn.dnames.split('/') : [];
+    for (let i = 0; i < segs.length; i++) {
+      const p = segs.slice(0, i + 1).join('/');
+      const cur = nodeDname(p);
+      if (i + 1 === segs.length) {
+        if (((rn && rn.dname) || '') !== cur) return false;
+      } else if (per[i] && per[i] !== cur) {
+        return false;
+      }
+    }
+    return true;
+  }
   let saving = false;      // a save round-trip is in flight. Never overlap them.
   let moving = 0;          // a move or rename is in flight (75-move.js): a
                            // save of the old name would land in the folder

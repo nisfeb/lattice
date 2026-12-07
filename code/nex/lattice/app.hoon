@@ -462,6 +462,12 @@
         ::  nexus reload rewrites its whole covered subtree, so without a row
         ::  here the whole index is deleted on every load.
             [%fall %| /idx/b empty-dir:loader]
+        ::  /idx/links: cached outgoing wikilink targets for every page and
+        ::  memory (+link-cache:li), kept current on writes and built lazily.
+            [%stay %& [/idx %links]]
+        ::  /idx/delta: incremental search updates since the last /idx/b
+        ::  rebuild (+search-delta:li), merged on read by /content-search.
+            [%stay %& [/idx %delta]]
         ::  /mirror: the obelisk commons mirror (docs/obelisk-mirror.md).
         ::  Callers run their own round-trips against %obelisk the DESK,
         ::  each verified by a nonce echoed through the query, so the
@@ -3160,8 +3166,27 @@
       [%'GET' %know-lint]
     ;<  es=(map path know-entry:lk)  bind:m  read-know-map
     ;<  now=@da  bind:m  bowl-now
+    ;<  lc=link-cache:li  bind:m  current-links
+    ::  existing wiki pages count as valid wikilink targets, so [[work]] in
+    ::  a memory is not flagged as broken. For an agent key, only include
+    ::  pages within its read scope and sensitivity clearance so broken_links
+    ::  cannot oracle the existence of hidden pages.
+    ;<  vis-pgs=(set path)  bind:m
+      ?~  key  (pure:(fiber:fiber:nexus ,(set path)) ~(key by pg.lc))
+      ?.  (allows:ky scope.u.key %pages %read)
+        (pure:(fiber:fiber:nexus ,(set path)) ~)
+      =/  n  (fiber:fiber:nexus ,(set path))
+      =/  todo=(list path)  ~(tap in ~(key by pg.lc))
+      =|  acc=(set path)
+      |-  ^-  form:n
+      ?~  todo  (pure:n acc)
+      ?.  (may-path:ky u.key %local i.todo %read)  $(todo t.todo)
+      ;<  ps=?  bind:n  (page-sensitive i.todo)
+      ?:  &(ps !sensitive.scope.u.key)  $(todo t.todo)
+      $(todo t.todo, acc (~(put in acc) i.todo))
     =/  hid=(set path)  ~(key by (~(dif by es) (listed key es ~)))
-    (send-json eyre-id (lint-json:lk (lint-without:lk (lint-run:lk ~(tap by es) now) hid)))
+    =/  rep=lint:lk  (lint-with-pages:lk (lint-run:lk ~(tap by es) now) vis-pgs)
+    (send-json eyre-id (lint-json:lk (lint-without:lk rep hid)))
   ::  know-verify: an agent or the owner confirms an entry still holds.
   ::  verified (and verified-by, from author=) land in its front matter.
       [%'POST' %know-verify]
@@ -3233,8 +3258,27 @@
       (mole |.(!<(know-entry:lk (need-vase:tarball sang.kn))))
     ?~  e  (send-err eyre-id 404 'not found')
     ?.  (may-see key u.e)  (send-err eyre-id 404 'not found')
-    ;<  ~  bind:m  (taint-if key (sensitive:lk u.e))
-    (send-json eyre-id (know-entry-json u.ko u.e))
+    =/  esens=?  (sensitive:lk u.e)
+    ;<  ~  bind:m  (taint-if key esens)
+    ::  outgoing links and cached backlinks. For an agent key reading an
+    ::  ordinary memory, omit sensitive backlinks so reading it never taints
+    ::  a cleared key by surprise.
+    ;<  lc=link-cache:li  bind:m  current-links
+    =/  outs=(list json)  (turn (wikilink-targets:gfm (trip body.u.e)) |=(t=@t s+t))
+    ;<  [bpg=(list json) bkn=(list json) *]  bind:m
+      %^  filter-backlinks  key  lc
+      :+  (crip (pax-str u.ko))  `[%know u.ko]
+      [| ?~(key & esens)]
+    %+  send-json  eyre-id
+    %-  pairs:enjs:format
+    :~  ['key' s+(spat u.ko)]
+        ['body' s+body.u.e]
+        ['updated' s+(scot %da updated.u.e)]
+        (tags-json tags.u.e)
+        ['links' a+outs]
+        :-  'backlinks'
+        (pairs:enjs:format ~[['pages' a+bpg] ['memories' a+bkn]])
+    ==
   ::
   ::  page-source: raw editable source + kind + revision for one page, so a
   ::  filesystem client (lattice-fs) never parses the wrap envelope. Mirrors what
@@ -3383,10 +3427,9 @@
     :~  ['body' s+body]  ['kind' s+kind]
         ['rev' (numb:enjs:format u.rv)]
     ==
-  ::  page-backlinks: every page whose body wikilinks [[name]]. ONE deep peek
-  ::  (the ball already carries every code grub), then a local scan per page.
-  ::  No external index, so it needs nothing but the page tree. No per-page
-  ::  darts, so it stays flat as pages accumulate.
+  ::  page-backlinks: every page and memory whose body wikilinks [[name]].
+  ::  Answered from /idx/links (+current-links, one small grub peek when warm)
+  ::  with agent-key scope and sensitivity gating for both pages and memories.
       [%'GET' %page-backlinks]
     =/  name=(unit @t)  (~(get by args) 'name')
     ?~  name  (send-err eyre-id 400 'missing name')
@@ -3401,39 +3444,33 @@
     ?:  &(ps ?=(^ key) !sensitive.scope.u.key)
       (send-err eyre-id 403 'not found')
     ;<  ~  bind:m  (taint-if key &(ps ?=(^ key) sensitive.scope.u.key))
-    ;<  sn=view:nexus  bind:m  (peek:fio (rv up /page) ~)
-    ?.  ?=([%ball *] sn)
-      (send-json eyre-id (pairs:enjs:format ~[['links' a+~]]))
-    =/  pages=(list [pax=path when=@da code=@t])  (recent-walk ball.sn wave.sn ~)
-    ::  sorted by path like the old walk. murn preserves input order
-    =/  srt=(list [pax=path when=@da code=@t])
-      (sort pages |=([a=[pax=path *] b=[pax=path *]] (aor pax.a pax.b)))
-    ::  build the links. An uncleared key must not learn a sensitive linker
-    ::  exists; a cleared key sees sensitive linkers and is tainted if any
-    ::  sensitive linker is returned.
-    ;<  [links=(list json) saw-sens=?]  bind:m
-      =/  n  (fiber:fiber:nexus ,[(list json) ?])
-      =/  todo=(list [pax=path when=@da code=@t])  srt
-      =|  acc=(list json)
-      =/  saw=?  |
-      |-  ^-  form:n
-      ?~  todo  (pure:n [(flop acc) saw])
-      =/  pax=path  pax.i.todo
-      ::  keyed: only include linker pages the key can read
-      ?:  &(?=(^ key) !(may-path:ky u.key %local pax %read))
-        $(todo t.todo)
-      =/  un=(unit [builder=@tas body=@t])  (unwrap-content code.i.todo)
-      =/  bod=@t  ?~(un code.i.todo body.u.un)
-      ?.  (backlink-hit:gfm (trip u.name) (trip bod))
-        $(todo t.todo)
-      =/  entry=json  [%s (crip (pax-str pax))]
-      ?~  key
-        $(todo t.todo, acc [entry acc])
-      ;<  lps=?  bind:n  (page-sensitive pax)
-      ?:  &(lps !sensitive.scope.u.key)  $(todo t.todo)
-      $(todo t.todo, acc [entry acc], saw |(saw lps))
+    =/  old=?  =('1' (~(gut by args) 'superseded' '0'))
+    ;<  lc=link-cache:li  bind:m  current-links
+    ;<  [links=(list json) mems=(list json) saw-sens=?]  bind:m
+      %^  filter-backlinks  key  lc
+      [u.name `[%page (pax-of u.name)] [old &]]
     ;<  ~  bind:m  (taint-if key &(saw-sens ?=(^ key) sensitive.scope.u.key))
-    (send-json eyre-id (pairs:enjs:format ~[['links' a+links]]))
+    %+  send-json  eyre-id
+    (pairs:enjs:format ~[['links' a+links] ['memories' a+mems]])
+  ::  know-backlinks: every page and memory whose body wikilinks [[key]] or
+  ::  [[/key]]. Same response shape as page-backlinks ({links, memories}) and
+  ::  the same agent-key scope and sensitivity gates.
+      [%'GET' %know-backlinks]
+    =/  ko=(unit path)  (know-key (~(gut by args) 'key' ''))
+    ?~  ko  (send-err eyre-id 400 'bad key')
+    ;<  e=(unit know-entry:lk)  bind:m  (know-one u.ko)
+    ::  sensitive gate on the TARGET memory if it exists; taint cleared key.
+    ?:  &(?=(^ e) !(may-see key u.e))
+      (send-err eyre-id 404 'not found')
+    ;<  ~  bind:m  (taint-if key &(?=(^ e) (sensitive:lk u.e)))
+    =/  old=?  =('1' (~(gut by args) 'superseded' '0'))
+    ;<  lc=link-cache:li  bind:m  current-links
+    ;<  [links=(list json) mems=(list json) saw-sens=?]  bind:m
+      %^  filter-backlinks  key  lc
+      [(crip (pax-str u.ko)) `[%know u.ko] [old &]]
+    ;<  ~  bind:m  (taint-if key &(saw-sens ?=(^ key) sensitive.scope.u.key))
+    %+  send-json  eyre-id
+    (pairs:enjs:format ~[['links' a+links] ['memories' a+mems]])
   ::
   ::  page-errors: a page's latest evaluator error as plain text ('' = clean).
   ::  The lattice-fs nvim glue reads this to populate the quickfix list.
@@ -8225,6 +8262,8 @@
     ;<  ~  bind:m  (apply root now act)
     ;<  pl=[put=(set path) cull=(set path)]  bind:m  (sens-sync root ~[act])
     ;<  ~  bind:m  (terms-sync root ~[act])
+    ;<  ~  bind:m  (links-sync-know ~[act])
+    ;<  ~  bind:m  (delta-sync-know ~[act])
     (know-grants root ~[act] had pl)
   ::  many memory actions in one poke (POST /know-save-batch): each applied
   ::  in order, then one record sync and one term-cache sync for them
@@ -8240,6 +8279,8 @@
     ?~  todo
       ;<  pl=[put=(set path) cull=(set path)]  bind:m  (sens-sync root acts)
       ;<  ~  bind:m  (terms-sync root acts)
+      ;<  ~  bind:m  (links-sync-know acts)
+      ;<  ~  bind:m  (delta-sync-know acts)
       (know-grants root acts had pl)
     ;<  ~  bind:m
       ?.  &(!=(0 done) =(0 (mod done 10)))  (pure:m ~)
@@ -9686,6 +9727,8 @@
         (cull-soft:io d)
       $(deep t.deep, done +(done))
     ;<  *  bind:m  (cull-soft:io (rv up pdir))
+    ;<  ~  bind:m  (links-del-tree pax.act)
+    ;<  ~  bind:m  (delta-del-pages (turn rels |=(r=path (weld pax.act r))))
     ;<  ~  bind:m  (refresh-dir-index-above %page root (snip `path`pax.act))
     ::  re-send the public grant act AFTER the cull, so the walk inside
     ::  +send-public-how sees the deletion and the dead page's data road
@@ -9763,6 +9806,8 @@
       ?.  gx  $(gs t.gs)
       ;<  *  bind:m  (cull-soft:io (rf up pdir i.gs))
       $(gs t.gs)
+    ;<  ~  bind:m  (links-del-page pax.act)
+    ;<  ~  bind:m  (delta-del-pages ~[pax.act])
     ;<  ~  bind:m  (refresh-dir-index-above %page root (snip `path`pax.act))
     ;<  ~  bind:m  (send-public-how root)
     ::  its comments and held comments, the files filed at its own path.
@@ -10601,6 +10646,7 @@
   ;<  dx=?  bind:m  (peek-exists:fio data-road)
   ;<  ~  bind:m  ?:(dx (gain:fio data-road pub) (pure:m ~))
   ;<  ~  bind:m  (put-file (rf up pdir %share) [/lattice %eval-data] mode)
+  ;<  ~  bind:m  (delta-sync-page-mode rel mode)
   ::  the grant act walks share grubs, so it runs AFTER the mode write and
   ::  reflects this share (or unshare) immediately. A %share-tree sends it
   ::  once, after its last page, instead (`grant` %.n).
@@ -11233,6 +11279,7 @@
   ::  know vault uses (every private entry gained, for exactly this
   ::  history).
   ;<  ~  bind:m  (over-gained:fio (rf up pdir %code) [/lattice %page] src)
+  ;<  ~  bind:m  (index-sync-page pax src)
   ?:  ex  (pure:m ~)
   (inherit-hoon root pax src)
 ::  +prune-page: a page's source history held to its caps (+prune-hist)
@@ -13078,7 +13125,27 @@
     %+  turn  terms
     |=  [term=@t tf=@ud]
     [scope key term tf]
-  (index-write (group:li rows))
+  ;<  err=(unit tang)  bind:m  (index-write (group:li rows))
+  ?^  err  (pure:m err)
+  ::  clear the incremental search delta now that /idx/b holds every doc,
+  ::  and refresh /idx/links from the same page ball and memory map in hand
+  ;<  *  bind:m
+    (over-as-soft:io (rf up /idx %delta) [[/ %noun] empty-delta:li] [/ %noun])
+  =/  pgs=(map path (set @t))
+    ?.  ?=([%ball *] sn)  ~
+    %-  ~(gas by *(map path (set @t)))
+    %+  turn  (recent-walk ball.sn wave.sn ~)
+    |=  [pax=path when=@da code=@t]
+    [pax (page-outs code)]
+  =/  kns=(map path kn-link-row:li)
+    %-  ~(gas by *(map path kn-link-row:li))
+    %+  turn  ~(tap by entries)
+    |=  [k=path e=know-entry:lk]
+    [k (know-link-row e)]
+  =/  lc=link-cache:li  [link-ver:li pgs kns]
+  ;<  *  bind:m
+    (over-as-soft:io (rf up /idx %links) [[/ %noun] lc] [/ %noun])
+  (pure:m ~)
 ::  +index-write: replace the whole term index with one dart. ~, or why not.
 ::
 ::  EVERY bucket is emitted, including empty ones, so a rebuild after documents
@@ -13117,8 +13184,8 @@
   =/  dst=road:tarball  (rv up /idx/b)
   ;<  *  bind:m  (cull-soft:io dst)
   (make-soft:io dst &+bol)
-::  +index-look: the postings for one term. One peek of one bucket. The bucket
-::  name is computed from the term, so cost is independent of corpus size.
+::  +index-look: the postings for one term. One peek of one bucket plus the
+::  incremental search delta (/idx/delta), so recent edits are live.
 ++  index-look
   |=  term=@t
   =/  m  (fiber:fiber:nexus ,(list [scope=@t key=@t tf=@ud]))
@@ -13126,10 +13193,241 @@
   ;<  up=@ud  bind:m  nexus-up
   ;<  vn=view:nexus  bind:m
     (peek:fio (rf up /idx/b (name-of:li term)) ~)
-  ?.  ?=([%file *] vn)  (pure:m ~)
   =/  bk=bucket:li
+    ?.  ?=([%file *] vn)  *bucket:li
     (fall (mole |.(!<(bucket:li (need-vase:tarball sang.vn)))) *bucket:li)
-  (pure:m (look:li bk term))
+  ;<  dl=search-delta:li  bind:m  read-delta
+  (pure:m (merge-look:li (look:li bk term) dl term))
+::  ── link cache + incremental search delta (/idx/links, /idx/delta) ──────
+::
+++  page-outs
+  |=  code=@t
+  ^-  (set @t)
+  =/  un=(unit [builder=@tas body=@t])  (unwrap-content code)
+  =/  bod=@t  ?~(un code body.u.un)
+  (silt (wikilink-targets:gfm (trip bod)))
+++  know-link-row
+  |=  e=know-entry:lk
+  ^-  kn-link-row:li
+  :+  ?=(^ (superseded:lk e))
+      (sensitive:lk e)
+    (silt (wikilink-targets:gfm (trip body.e)))
+++  read-links
+  =/  m  (fiber:fiber:nexus ,(unit link-cache:li))
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  vn=view:nexus  bind:m  (peek:fio (rf up /idx %links) ~)
+  ?.  ?=([%file *] vn)  (pure:m ~)
+  =/  lc=(unit link-cache:li)
+    (mole |.(;;(link-cache:li (sang-noun:tarball sang.vn))))
+  ?:  &(?=(^ lc) =(link-ver:li ver.u.lc))  (pure:m lc)
+  (pure:m ~)
+++  build-link-cache
+  =/  m  (fiber:fiber:nexus ,link-cache:li)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  sn=view:nexus  bind:m  (peek:fio (rv up /page) ~)
+  =/  pgs=(map path (set @t))
+    ?.  ?=([%ball *] sn)  ~
+    %-  ~(gas by *(map path (set @t)))
+    %+  turn  (recent-walk ball.sn wave.sn ~)
+    |=  [pax=path when=@da code=@t]
+    [pax (page-outs code)]
+  ;<  kv=view:nexus  bind:m  (peek:fio (rv up /know/vault) ~)
+  =/  es=(map path know-entry:lk)
+    ?.  ?=([%ball *] kv)  ~
+    (collect-entries ~ ball.kv)
+  =/  kns=(map path kn-link-row:li)
+    %-  ~(gas by *(map path kn-link-row:li))
+    %+  turn  ~(tap by es)
+    |=  [k=path e=know-entry:lk]
+    [k (know-link-row e)]
+  =/  lc=link-cache:li  [link-ver:li pgs kns]
+  ;<  *  bind:m  (over-as-soft:io (rf up /idx %links) [[/ %noun] lc] [/ %noun])
+  (pure:m lc)
+++  current-links
+  =/  m  (fiber:fiber:nexus ,link-cache:li)
+  ^-  form:m
+  ;<  lc=(unit link-cache:li)  bind:m  read-links
+  ?^  lc  (pure:m u.lc)
+  build-link-cache
+::  +filter-backlinks: apply agent-key scope and sensitivity gates to every
+::  page and memory linking to `tgt`. `self` excludes a self-link of the same
+::  kind. `old` includes superseded memories; `allow-sens` lets a cleared key
+::  see sensitive linkers (and reports `saw-sens` so the caller can taint it).
+++  filter-backlinks
+  |=  $:  key=(unit key-row:ky)
+          lc=link-cache:li
+          tgt=@t
+          self=(unit [kind=?(%page %know) pax=path])
+          old=?
+          allow-sens=?
+      ==
+  =/  m  (fiber:fiber:nexus ,[(list json) (list json) ?])
+  ^-  form:m
+  =/  raw=[pages=(list path) mems=(list [k=path sen=?])]
+    (backlinks-of:li lc tgt old)
+  =/  can-pg=?  ?~(key & (allows:ky scope.u.key %pages %read))
+  =/  can-kn=?  ?~(key & (allows:ky scope.u.key %memory %read))
+  =/  pg-todo=(list path)
+    ?.  can-pg  ~
+    %+  skip  pages.raw
+    |=(p=path =(`[%page p] self))
+  ;<  [pgs=(list json) saw-pg=?]  bind:m
+    =/  n  (fiber:fiber:nexus ,[(list json) ?])
+    =|  acc=(list json)
+    =/  saw=?  |
+    |-  ^-  form:n
+    ?~  pg-todo  (pure:n [(flop acc) saw])
+    =/  pax=path  i.pg-todo
+    ?:  &(?=(^ key) !(may-path:ky u.key %local pax %read))
+      $(pg-todo t.pg-todo)
+    =/  entry=json  [%s (crip (pax-str pax))]
+    ?~  key
+      $(pg-todo t.pg-todo, acc [entry acc])
+    ;<  lps=?  bind:n  (page-sensitive pax)
+    ?:  &(lps |(!allow-sens !sensitive.scope.u.key))  $(pg-todo t.pg-todo)
+    $(pg-todo t.pg-todo, acc [entry acc], saw |(saw lps))
+  =/  kn-todo=(list [k=path sen=?])
+    ?.  can-kn  ~
+    %+  skip  mems.raw
+    |=([k=path *] =(`[%know k] self))
+  =/  [kns=(list json) saw-kn=?]
+    =|  acc=(list json)
+    =/  saw=?  |
+    |-  ^-  [(list json) ?]
+    ?~  kn-todo  [(flop acc) saw]
+    =/  [kp=path sen=?]  i.kn-todo
+    ?:  &(?=(^ key) sen |(!allow-sens !sensitive.scope.u.key))
+      $(kn-todo t.kn-todo)
+    $(kn-todo t.kn-todo, acc [[%s (spat kp)] acc], saw |(saw sen))
+  (pure:m [pgs kns |(saw-pg saw-kn)])
+++  links-sync-page
+  |=  [pax=path src=@t]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  lc=(unit link-cache:li)  bind:m  read-links
+  ?~  lc  (pure:m ~)
+  =/  nxt=link-cache:li  (put-pg-links:li u.lc pax (page-outs src))
+  (put-file (rf up /idx %links) [/ %noun] nxt)
+++  links-del-page
+  |=  pax=path
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  lc=(unit link-cache:li)  bind:m  read-links
+  ?~  lc  (pure:m ~)
+  (put-file (rf up /idx %links) [/ %noun] (del-pg-links:li u.lc pax))
+++  links-del-tree
+  |=  pref=path
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  lc=(unit link-cache:li)  bind:m  read-links
+  ?~  lc  (pure:m ~)
+  (put-file (rf up /idx %links) [/ %noun] (del-pg-tree:li u.lc pref))
+++  links-sync-know
+  |=  acts=(list know-action:lk)
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  lcu=(unit link-cache:li)  bind:m  read-links
+  ?~  lcu  (pure:m ~)
+  =/  lc=link-cache:li  u.lcu
+  =/  ks=(list [k=path imp=(unit know-entry:lk)])  (touched-keys acts)
+  |-  ^-  form:m
+  ?~  ks  (put-file (rf up /idx %links) [/ %noun] lc)
+  ;<  e=(unit know-entry:lk)  bind:m
+    ?^  imp.i.ks  (pure:(fiber:fiber:nexus ,(unit know-entry:lk)) imp.i.ks)
+    (read-entry (entry-road up /know/vault k.i.ks))
+  =.  lc
+    ?~  e  (del-kn-links:li lc k.i.ks)
+    (put-kn-links:li lc k.i.ks (know-link-row u.e))
+  $(ks t.ks)
+++  read-delta
+  =/  m  (fiber:fiber:nexus ,search-delta:li)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  vn=view:nexus  bind:m  (peek:fio (rf up /idx %delta) ~)
+  ?.  ?=([%file *] vn)  (pure:m empty-delta:li)
+  =/  dl=(unit search-delta:li)
+    (mole |.(;;(search-delta:li (sang-noun:tarball sang.vn))))
+  ?:  &(?=(^ dl) =(delta-ver:li ver.u.dl))  (pure:m u.dl)
+  (pure:m empty-delta:li)
+++  page-search-text
+  |=  src=@t
+  ^-  @t
+  =/  un=(unit [builder=@tas body=@t])  (unwrap-content src)
+  =/  raw=@t  ?~(un src body.u.un)
+  =/  rk=(unit rich)  ?~(un ~ (rich-of `builder.u.un))
+  ?~  rk  raw
+  text:(fodt-make u.rk raw)
+++  delta-sync-page
+  |=  [pax=path src=@t]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  shr=share-mode:le  bind:m  (read-share (weld /page pax))
+  ;<  dl=search-delta:li  bind:m  read-delta
+  =/  bod=@t  (page-search-text src)
+  =/  ts=(list [term=@t tf=@ud])
+    (top-terms:li term-max:li (index-terms:li ~ (trip (end [3 body-cap] bod))))
+  =/  nxt=search-delta:li
+    (delta-put:li dl (crip (pax-str pax)) (scope-of shr) ts)
+  (put-file (rf up /idx %delta) [/ %noun] nxt)
+++  delta-sync-page-mode
+  |=  [pax=path mode=share-mode:le]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  cv=view:nexus  bind:m  (peek:fio (rf up (weld /page pax) %code) ~)
+  ?.  ?=([%file *] cv)  (pure:m ~)
+  =/  src=(unit @t)  (mole |.(;;(@t (sang-noun:tarball sang.cv))))
+  ?~  src  (pure:m ~)
+  ;<  dl=search-delta:li  bind:m  read-delta
+  =/  bod=@t  (page-search-text u.src)
+  =/  ts=(list [term=@t tf=@ud])
+    (top-terms:li term-max:li (index-terms:li ~ (trip (end [3 body-cap] bod))))
+  =/  nxt=search-delta:li
+    (delta-put:li dl (crip (pax-str pax)) (scope-of mode) ts)
+  (put-file (rf up /idx %delta) [/ %noun] nxt)
+++  delta-del-pages
+  |=  paxs=(list path)
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ?~  paxs  (pure:m ~)
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  dl=search-delta:li  bind:m  read-delta
+  =/  nxt=search-delta:li
+    %+  roll  paxs
+    |=  [p=path d=_dl]
+    (delta-del:li d (crip (pax-str p)))
+  (put-file (rf up /idx %delta) [/ %noun] nxt)
+++  delta-sync-know
+  |=  acts=(list know-action:lk)
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  dl=search-delta:li  bind:m  read-delta
+  =/  ks=(list [k=path imp=(unit know-entry:lk)])  (touched-keys acts)
+  |-  ^-  form:m
+  ?~  ks  (put-file (rf up /idx %delta) [/ %noun] dl)
+  ;<  e=(unit know-entry:lk)  bind:m
+    ?^  imp.i.ks  (pure:(fiber:fiber:nexus ,(unit know-entry:lk)) imp.i.ks)
+    (read-entry (entry-road up /know/vault k.i.ks))
+  =.  dl
+    ?~  e  (delta-del:li dl (spat k.i.ks))
+    =/  ts=(list [term=@t tf=@ud])
+      (top-terms:li term-max:li (index-terms:li ~ (trip (end [3 body-cap] body.u.e))))
+    (delta-put:li dl (spat k.i.ks) 'knowledge' ts)
+  $(ks t.ks)
+++  index-sync-page
+  |=  [pax=path src=@t]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  ~  bind:m  (links-sync-page pax src)
+  (delta-sync-page pax src)
 ::  +tree-walk: +dump-walk's twin without bodies: path+kind+size+rev+mtime+
 ::  share per page, folders as bare nodes. share comes from the /share grub in
 ::  the same ball (absent -> %private, the same rule as +read-share).
@@ -14021,7 +14319,9 @@
   ?~  rest
     ?:  (~(has by args) 'lint')
       ;<  now=@da  bind:m  bowl-now
-      =/  html=tape  (know-lint-html:lkv (lint-run:lk ~(tap by es) now))
+      ;<  lc=link-cache:li  bind:m  current-links
+      =/  rep=lint:lk  (lint-with-pages:lk (lint-run:lk ~(tap by es) now) ~(key by pg.lc))
+      =/  html=tape  (know-lint-html:lkv rep)
       (send-view eyre-id (render-page-titled "know" "" "" "memory tidy" html))
     =/  tsel=(unit @t)  (~(get by args) 'tag')
     ?^  tsel
@@ -21507,7 +21807,7 @@
     ::  being pasted here, and contains no single quote or backslash so it needs
     ::  no cord escaping.
     %-  trip
-    '<script>(function(){var p=new URLSearchParams(location.search);var q=(p.get("url")||"").trim();var out=document.getElementById("results");if(!q){out.textContent="";return}fetch("/apps/lattice/content-search?q="+encodeURIComponent(q)).then(function(r){if(!r.ok)throw r;return r.json()}).then(function(j){if(!(j.terms||[]).length){out.textContent="Type at least one search word (3+ letters).";return}var hits={};function bump(scope,key,tf){var k=scope+"|"+key;if(!hits[k])hits[k]={scope:scope,key:key,terms:0,tf:0};hits[k].terms++;hits[k].tf+=tf;}var c=j.columns||[];var si=c.indexOf("scope"),ki=c.indexOf("key"),ti=c.indexOf("tf");(j.rows||[]).forEach(function(row){var s=row[si],k=row[ki];if(!s||!k)return;bump(s,k,parseInt(row[ti],10)||0);});var list=Object.keys(hits).map(function(k){return hits[k]});list.sort(function(a,b){return b.terms-a.terms||b.tf-a.tf});out.textContent="";out.className="";if(!list.length){out.className="muted";out.textContent="Nothing matches that.";return}var ul=document.createElement("ul");ul.className="qlist";list.slice(0,50).forEach(function(h){var href;if(h.scope==="knowledge"){href="/apps/lattice/app?view=know&name="+encodeURIComponent(h.key)}else if(h.scope==="private"){href="/apps/lattice/app?name="+encodeURIComponent(h.key)}else{href="/apps/lattice?url="+encodeURIComponent("urb://"+OUR+"/"+h.key)}var li=document.createElement("li");var a=document.createElement("a");a.href=href;var b=document.createElement("span");b.className="qbadge "+h.scope;b.textContent=h.scope;var n=document.createElement("span");n.className="qname";n.textContent=h.key;var s=document.createElement("span");s.className="qprev";s.textContent=h.terms+(h.terms>1?" terms":" term")+", tf "+h.tf;a.appendChild(b);a.appendChild(n);a.appendChild(s);li.appendChild(a);ul.appendChild(li);});out.appendChild(ul);}).catch(function(){out.className="muted";out.textContent="Search is unavailable.";});})();</script>'
+    '<script>(function(){var p=new URLSearchParams(location.search);var q=(p.get("url")||"").trim();var out=document.getElementById("results");if(!q){out.textContent="";return}fetch("/apps/lattice/content-search?q="+encodeURIComponent(q)).then(function(r){if(!r.ok)throw r;return r.json()}).then(function(j){if(!(j.terms||[]).length){out.textContent="Type at least one search word (3+ letters).";return}var hits={};function bump(scope,key,tf){var k=scope+"|"+key;if(!hits[k])hits[k]={scope:scope,key:key,terms:0,tf:0};hits[k].terms++;hits[k].tf+=tf;}var c=j.columns||[];var si=c.indexOf("scope"),ki=c.indexOf("key"),ti=c.indexOf("tf");(j.rows||[]).forEach(function(row){var s=row[si],k=row[ki];if(!s||!k)return;bump(s,k,parseInt(row[ti],10)||0);});var list=Object.keys(hits).map(function(k){return hits[k]});list.sort(function(a,b){return b.terms-a.terms||b.tf-a.tf});out.textContent="";out.className="";if(!list.length){out.className="muted";out.textContent="Nothing matches that.";return}var ul=document.createElement("ul");ul.className="qlist";list.slice(0,50).forEach(function(h){var href;if(h.scope==="knowledge"){href="/apps/lattice/app?view=know&key="+encodeURIComponent(h.key.split("/").filter(Boolean).join("/"))}else if(h.scope==="private"){href="/apps/lattice/app?name="+encodeURIComponent(h.key)}else{href="/apps/lattice?url="+encodeURIComponent("urb://"+OUR+"/"+h.key)}var li=document.createElement("li");var a=document.createElement("a");a.href=href;var b=document.createElement("span");b.className="qbadge "+h.scope;b.textContent=h.scope;var n=document.createElement("span");n.className="qname";n.textContent=h.key;var s=document.createElement("span");s.className="qprev";s.textContent=h.terms+(h.terms>1?" terms":" term")+", tf "+h.tf;a.appendChild(b);a.appendChild(n);a.appendChild(s);li.appendChild(a);ul.appendChild(li);});out.appendChild(ul);}).catch(function(){out.className="muted";out.textContent="Search is unavailable.";});})();</script>'
   ==
 ::  +clip-paste-html: the landing page the send-page bookmarklet opens. Its only
 ::  job is to be same-origin with the api: it receives the html over
@@ -21674,7 +21974,7 @@
     "<p id=\"bksched\" hidden><button type=\"button\" id=\"bkschedbtn\" class=\"btn\">Scheduled backups</button> "
     "<span class=\"muted\">set up and check the automatic backups this computer writes.</span></p>"
     "<h2>Search index</h2>"
-    "<p class=\"muted\">The omnibar searches your published pages, your private page sources and your knowledge entries, labelling each result with where it lives. The index is rebuilt on demand rather than continuously, so reindex after a batch of edits to make them findable.</p>"
+    "<p class=\"muted\">The omnibar searches your published pages, your private page sources and your knowledge entries, labelling each result with where it lives. Edits update the index automatically; reindex here to rebuild and compact it.</p>"
     "<p><button type=\"button\" id=\"sreidx\" class=\"btn\">Reindex my content</button> <span id=\"srst\" class=\"muted\"></span></p>"
     %-  trip
     '<script>(function(){var b=document.getElementById("sreidx");var s=document.getElementById("srst");b.onclick=function(){b.disabled=true;s.textContent="reindexing...";fetch("/apps/lattice/search-reindex",{method:"POST"}).then(function(r){return r.ok?"done - your pages and notes are searchable.":r.json().then(function(j){return "failed: "+(j.error||r.status)},function(){return "failed ("+r.status+")"})}).then(function(t){s.textContent=t;b.disabled=false}).catch(function(){s.textContent="failed (network error)";b.disabled=false})}})();</script>'

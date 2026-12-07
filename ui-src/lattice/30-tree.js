@@ -161,7 +161,8 @@
     // own #knowlist), so a memory tab in front is no reason to leave Files
     // stale behind the Knowledge tab
     renderTree();
-    if (first) ghostPaint();
+    paintTabs();
+    if (nodes.length) ghostPaint();
     // a link's grant may have moved (an edit request approved): the lock
     // follows it with no reload (36-editlock.js)
     if (current && linkOf(current)) paintLock();
@@ -293,6 +294,7 @@
     for (let i = 0; i + 1 < segs.length; i++)
       if (per[i]) setNodeDname(segs.slice(0, i + 1).join('/'), per[i]);
     setNodeDname(rn.name, rn.dname);
+    if (typeof paintTabs === 'function') paintTabs();
   }
   //  A node added before the ship has confirmed it. The row pulses until the
   //  write lands, so the tree can answer instantly without claiming something

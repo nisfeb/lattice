@@ -855,10 +855,19 @@ struct Templates {
     templates: Vec<String>,
 }
 
+/// Pages and memories that link to a document.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BacklinkSet {
+    pub pages: Vec<String>,
+    pub memories: Vec<String>,
+}
+
 #[derive(Deserialize)]
 struct Backlinks {
     #[serde(default)]
     links: Vec<String>,
+    #[serde(default)]
+    memories: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -2753,6 +2762,23 @@ pub fn real_name(typed: &str) -> Option<RealName> {
     Some(RealName { name, dname: per.last().copied().unwrap_or("").to_owned(), dnames })
 }
 
+/// Resolves a wikilink target string to its canonical `RealName`, or `None`
+/// when it is not a page path (empty, leading/trailing slash, URL scheme, or
+/// empty segment).
+pub fn wiki_target(raw: &str) -> Option<RealName> {
+    let t = raw.trim();
+    if t.is_empty() || t.starts_with('/') || t.ends_with('/') || t.contains("://") {
+        return None;
+    }
+    if valid_name(t) {
+        return Some(RealName { name: t.to_owned(), dname: String::new(), dnames: String::new() });
+    }
+    if t.split('/').any(|s| s.trim().is_empty()) {
+        return None;
+    }
+    real_name(t)
+}
+
 impl RealName {
     /// The query for the display names, as the web client sends them.
     fn query(&self) -> String {
@@ -4208,9 +4234,14 @@ impl Conn {
     /// ship answers 409 otherwise. Without it, a page begun by name before
     /// the tree was read would be written over one that was there all along.
     pub fn save_as(&self, p: &Page, base: Option<u64>, fresh: bool) -> Result<u64, String> {
+        self.save_with_dnames(p, base, fresh, None)
+    }
+
+    pub fn save_with_dnames(&self, p: &Page, base: Option<u64>, fresh: bool, rn: Option<&RealName>) -> Result<u64, String> {
         let claim = base.map_or(String::new(), |b| format!("&base={b}&cas=1"));
         let new = if fresh { "&new=1" } else { "" };
-        let q = format!("page-save?name={}&type={}&by=rune{claim}{new}", enc(&p.name), enc(&p.kind));
+        let dn = if fresh { rn.map(RealName::query).unwrap_or_default() } else { String::new() };
+        let q = format!("page-save?name={}&type={}&by=rune{claim}{new}{dn}", enc(&p.name), enc(&p.kind));
         let body = if p.body.is_empty() { "\n" } else { p.body.as_str() };
         // an answer that cannot be read is still an answer: the ship took the save or refused it, and is not away. Said with a status, so the save is not kept to be sent a second time
         let s: Saved = serde_json::from_str(&self.call("POST", &q, Some(body))?).map_err(|e| format!("200: the ship's answer to the save could not be read: {e}"))?;
@@ -4867,10 +4898,23 @@ impl Conn {
         })
     }
 
-    /// The pages that link to a page, as the ship's index has them.
-    pub fn backlinks(&self, name: &str) -> Result<Vec<String>, String> {
+    /// The pages and memories that link to a page, as the ship's link cache has them.
+    pub fn backlinks(&self, name: &str) -> Result<BacklinkSet, String> {
         let b: Backlinks = serde_json::from_str(&self.call_in(60, "GET", &format!("page-backlinks?name={}", enc(name)), None)?).map_err(|e| e.to_string())?;
-        Ok(b.links.into_iter().filter(|l| l != name).collect())
+        Ok(BacklinkSet {
+            pages: b.links.into_iter().filter(|l| l != name).collect(),
+            memories: b.memories.into_iter().map(|m| m.trim_start_matches('/').to_owned()).filter(|m| !m.is_empty()).collect(),
+        })
+    }
+
+    /// The pages and memories that link to a memory, as the ship's link cache has them.
+    pub fn know_backlinks(&self, key: &str) -> Result<BacklinkSet, String> {
+        let want = key.trim_start_matches('/');
+        let b: Backlinks = serde_json::from_str(&self.call_in(60, "GET", &format!("know-backlinks?key={}", enc(want)), None)?).map_err(|e| e.to_string())?;
+        Ok(BacklinkSet {
+            pages: b.links,
+            memories: b.memories.into_iter().map(|m| m.trim_start_matches('/').to_owned()).filter(|m| !m.is_empty() && m != want).collect(),
+        })
     }
 
     /// Saves many pages in one request: name, kind and text for each. All
@@ -7203,16 +7247,16 @@ mod tests {
         let mut linker = c.page(&from).unwrap();
         linker.body = "see [[rune-probe]]\n".into();
         c.save(&linker, Some(linker.rev)).unwrap();
-        let mut back = Vec::new();
+        let mut back = BacklinkSet::default();
         for _ in 0..20 {
             back = c.backlinks("rune-probe").unwrap();
-            if back.contains(&from) {
+            if back.pages.contains(&from) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(500));
         }
-        assert!(back.contains(&from), "{back:?}");
-        assert!(!back.contains(&"rune-probe".to_owned()));
+        assert!(back.pages.contains(&from), "{back:?}");
+        assert!(!back.pages.contains(&"rune-probe".to_owned()));
         // asks: none wait on a lone ship, an answer to no ask is refused, and so is asking oneself
         assert_eq!(c.asks().unwrap(), Asks::default());
         assert!(c.ask_answer("~bus", "/a/page/rune-probe/code", true).unwrap_err().starts_with("404"));

@@ -62,6 +62,8 @@
     renderKnowChips();
     renderKnowTree();
     coreNote();
+    ghostPaint();
+    rpSoon();
   }
 
   // Agent keys could once tag a memory core, which every session loads as

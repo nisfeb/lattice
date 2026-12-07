@@ -601,6 +601,50 @@ impl Tab {
     }
 }
 
+/// Segment-by-segment display path built from `dnames`, falling back to each
+/// path segment when no display name is stored for it.
+fn display_path(dnames: &HashMap<String, String>, path: &str) -> String {
+    if path.is_empty() || dnames.is_empty() {
+        return path.to_owned();
+    }
+    let segs: Vec<&str> = path.split('/').collect();
+    let mut out = String::with_capacity(path.len());
+    let mut cur = String::with_capacity(path.len());
+    for (i, seg) in segs.iter().enumerate() {
+        if i > 0 {
+            cur.push('/');
+            out.push('/');
+        }
+        cur.push_str(seg);
+        out.push_str(dnames.get(&cur).map_or(*seg, String::as_str));
+    }
+    out
+}
+
+/// Whether applying `rn` to `path` leaves every segment's display name unchanged.
+fn same_dnames(dnames: &HashMap<String, String>, path: &str, rn: &api::RealName) -> bool {
+    let segs: Vec<&str> = path.split('/').collect();
+    let per: Vec<&str> = if rn.dnames.is_empty() { Vec::new() } else { rn.dnames.split('/').collect() };
+    let mut cur = String::with_capacity(path.len());
+    for (i, seg) in segs.iter().enumerate() {
+        if i > 0 {
+            cur.push('/');
+        }
+        cur.push_str(seg);
+        let existing = dnames.get(&cur).map_or("", String::as_str);
+        if i + 1 == segs.len() {
+            if rn.dname.as_str() != existing {
+                return false;
+            }
+        } else if let Some(&p) = per.get(i) {
+            if !p.is_empty() && p != existing {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// A tab of the left pane that shows over the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Over {
@@ -906,6 +950,8 @@ struct ShipSession {
     folder: Option<String>,
     /// The name to show for a page or folder, where it was given one.
     dnames: HashMap<String, String>,
+    /// Pending display names for an unsaved page started from a display-name link.
+    start_rn: Option<api::RealName>,
     /// Each page's share mode, as the last dump said, and whether the
     /// share dialog is open.
     shares: HashMap<String, String>,
@@ -919,8 +965,8 @@ struct ShipSession {
     pane: rpane::Tab,
     /// The heading last jumped to from the outline while reading, marked in the page.
     outline_at: Option<usize>,
-    back: Option<(String, Vec<String>)>,
-    back_req: Latest<Result<(String, Vec<String>), String>>,
+    back: Option<(bool, String, api::BacklinkSet)>,
+    back_req: Latest<Result<(bool, String, api::BacklinkSet), String>>,
     /// An OpenSCAD page being drawn by this machine's openscad: its name, its revision, and what came of it.
     scad_req: Latest<(String, u64, scadrun::Drawn)>,
     /// The OpenSCAD page last asked to be drawn, and what the open one came to.
@@ -1398,6 +1444,7 @@ impl Default for ShipSession {
             want: None,
             folder: None,
             dnames: HashMap::new(),
+            start_rn: None,
             shares: HashMap::new(),
             dshares: HashMap::new(),
             sharing: false,
@@ -3147,7 +3194,7 @@ fn confirm(s: &mut App) {
         Prompt::NewFolder(_) if s.memory => return,
         Prompt::NewFolder(_) if rn.name.is_empty() => return,
         Prompt::NewFolder(_) => Op::FolderMade(rn.name.clone(), shown),
-        Prompt::Rename(from, _) if rn.name != from || !rn.dnames.is_empty() || (!s.memory && s.dnames.contains_key(&from)) => Op::Renamed(from, rn.name.clone(), shown, Vec::new()),
+        Prompt::Rename(from, _) if rn.name != from || (!s.memory && !same_dnames(&s.dnames, &from, &rn)) => Op::Renamed(from, rn.name.clone(), shown, Vec::new()),
         Prompt::Delete(name) => Op::Deleted(name),
         _ => return,
     };
@@ -4028,12 +4075,18 @@ fn follow_in(s: &mut App, url: &str, aside: bool, tx: &mut Tx) {
             s.files.reveal(&name, tx);
             if aside { tab_for(s, &name) } else { open_page(s, &name) }
         }
-        // a link to a page not written yet starts it, named, ready to type in
-        Some(name) if api::valid_name(&name) => {
-            start_named(s, name);
-            tx.focus_when_shown(FIELD, false);
-        }
-        Some(name) => s.note = format!("{name} is not a name a page can have"),
+        Some(raw) => match api::wiki_target(&raw) {
+            Some(rn) if s.names.contains(&rn.name) => {
+                s.files.reveal(&rn.name, tx);
+                if aside { tab_for(s, &rn.name) } else { open_page(s, &rn.name) }
+            }
+            // a link to a page not written yet starts it, named, ready to type in
+            Some(rn) => {
+                start_named_as(s, rn);
+                tx.focus_when_shown(FIELD, false);
+            }
+            None => s.note = format!("{raw} is not a name a page can have"),
+        },
         None => {
             if let Err(e) = tx.open_url(url) {
                 s.note = format!("could not open {url}: {e:?}");
@@ -4049,7 +4102,8 @@ fn remote_link(host: &str, page: &str, url: &str) -> Option<String> {
     if url.starts_with("urb://") {
         return Some(url.to_owned());
     }
-    if let Some(name) = md::page_of(url) {
+    if let Some(raw) = md::page_of(url) {
+        let name = api::wiki_target(&raw).map_or(raw, |rn| rn.name);
         return Some(format!("urb://{host}/{name}"));
     }
     if url.is_empty() || url.starts_with('#') || url.contains(':') || url.starts_with("//") {
@@ -6879,14 +6933,31 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
 /// Whether a wiki link's target is a page not written yet: no page and
 /// no memory has the name.
 fn ghost(s: &App, name: &str) -> bool {
-    !s.names.iter().any(|n| n == name) && !s.other.1.iter().any(|n| n == name)
+    let norm = name.trim_matches('/');
+    if s.names.iter().any(|n| n == norm) || s.other.1.iter().any(|n| n == norm) {
+        return false;
+    }
+    let resolved = api::wiki_target(name).map(|rn| rn.name);
+    let key = resolved.as_deref().unwrap_or(norm);
+    !s.names.iter().any(|n| n == key) && !s.other.1.iter().any(|n| n == key)
 }
 
-/// The pages among `cache` whose text links to `name`.
-fn linked_from(cache: &HashMap<String, Page>, name: &str) -> Vec<String> {
-    let mut from: Vec<String> = cache.values().filter(|p| p.kind == "md" && p.name != name && md::links(&p.body).iter().any(|l| l == name)).map(|p| p.name.clone()).collect();
-    from.sort();
-    from
+/// The pages and memories among `pages` and `mems` whose text links to `name`.
+fn linked_from(pages: &HashMap<String, Page>, mems: &HashMap<String, Page>, is_memory: bool, name: &str) -> api::BacklinkSet {
+    let want = name.trim_matches('/');
+    let mut from_pages: Vec<String> = pages
+        .values()
+        .filter(|p| p.kind == "md" && (is_memory || p.name != want) && md::links(&p.body).iter().any(|l| l == want))
+        .map(|p| p.name.clone())
+        .collect();
+    from_pages.sort();
+    let mut from_mems: Vec<String> = mems
+        .values()
+        .filter(|p| (!is_memory || p.name != want) && md::links(&p.body).iter().any(|l| l == want))
+        .map(|p| p.name.clone())
+        .collect();
+    from_mems.sort();
+    api::BacklinkSet { pages: from_pages, memories: from_mems }
 }
 
 /// Whether the open page may load what it has from other sites.
@@ -7352,7 +7423,8 @@ fn style_tlon_links(view: Markdown, groups: &tlon::GroupsIndex, k: &Kit) -> Mark
 /// Transforms raw Markdown through the exact reader pipeline (shallow unwrap, HTML display,
 /// wikilink rewriting, and Tlon group link rewriting) so reader, find, and outline agree.
 fn reader_src(body: &str, s: &App) -> String {
-    tlon::rewrite_markdown(&md::wikilinks(&md::html_shown(&md::shallow(body)), &|n| ghost(s, n)), &s.tlon_groups)
+    let dname = |n: &str| (!s.memory && s.remote.is_none()).then(|| s.dnames.get(n).map(String::as_str)).flatten();
+    tlon::rewrite_markdown(&md::wikilinks_named(&md::html_shown(&md::shallow(body)), &|n| ghost(s, n), &dname), &s.tlon_groups)
 }
 
 /// A Markdown page as the reader shows it: wiki links, ghost links, and
@@ -7893,34 +7965,74 @@ fn find_bar(q: &TextEdit, s: &App, k: &Kit) -> El {
     }
 }
 
-/// Reads which pages link to the open one when the backlinks are showing.
-/// The ship's index answers. Sample pages are read here.
+/// Reads which pages and memories link to the open document when backlinks are showing.
+/// The ship's link cache answers. Sample pages and memories are read here.
 fn load_links(s: &mut App) {
-    let Some(p) = s.open.as_ref().filter(|_| s.inspector.is_open() && s.pane == rpane::Tab::Back && !s.memory && s.remote.is_none()) else { return };
+    let Some(p) = s.open.as_ref().filter(|_| s.inspector.is_open() && s.pane == rpane::Tab::Back && s.remote.is_none()) else { return };
+    let mem = s.memory;
     match s.conn.clone() {
-        Some(c) => s.back_req.request((c, p.name.clone()), |(c, n)| c.backlinks(&n).map(|b| (n, b))),
-        None => s.back = Some((p.name.clone(), linked_from(&s.cache, &p.name))),
+        Some(c) => s.back_req.request((c, mem, p.name.clone()), |(c, m, n)| {
+            let res = if m { c.know_backlinks(&n) } else { c.backlinks(&n) };
+            res.map(|b| (m, n, b))
+        }),
+        None => {
+            let (pages, mems) = if mem { (&s.other.2, &s.cache) } else { (&s.cache, &s.other.2) };
+            s.back = Some((mem, p.name.clone(), linked_from(pages, mems, mem, &p.name)));
+        }
     }
 }
 
-/// Opens a page by name, or offers to make it when it is not written yet.
+/// Opens a page or memory by name, or offers to make a page when neither is written yet.
 fn go(s: &mut App, name: &str) {
-    if s.names.iter().any(|n| n == name) {
-        open_page(s, name);
-    } else if api::valid_name(name) {
-        start_named(s, name.to_owned());
+    let raw = name.trim_matches('/');
+    let (pages, mems) = if s.memory { (&s.other.1, &s.names) } else { (&s.names, &s.other.1) };
+    if pages.iter().any(|n| n == raw) {
+        if s.memory {
+            flip(s);
+        }
+        open_page(s, raw);
+    } else if mems.iter().any(|n| n == raw) {
+        if !s.memory {
+            flip(s);
+        }
+        open_page(s, raw);
+    } else if let Some(rn) = api::wiki_target(name) {
+        if pages.iter().any(|n| n == &rn.name) {
+            if s.memory {
+                flip(s);
+            }
+            open_page(s, &rn.name);
+        } else {
+            if s.memory {
+                flip(s);
+            }
+            start_named_as(s, rn);
+        }
     }
 }
 
-/// The links pane: the pages that link here, and the pages this one links to.
+/// Opens a known page or memory directly, switching halves when needed.
+fn go_kind(s: &mut App, name: &str, memory: bool) {
+    if memory != s.memory {
+        flip(s);
+    }
+    open_page(s, name);
+}
+
+/// The links pane: the pages and memories that link here, and what this one links to.
 fn links_view(s: &App, k: &Kit, back: bool) -> El {
     let c = &k.c;
     let Some(p) = &s.open else {
         return col().key("links").w_full().padding(12.0).child(text("Open a page to see its links.").font(k.ty.small).color(c.text_muted).wrap());
     };
-    let line = |name: &str, key: String, ghost: bool| {
+    let line = |name: &str, key: String, ghost: bool, target_kind: Option<bool>| {
         let to = name.to_owned();
-        let label = if ghost { format!("{name}  (not written)") } else { name.to_owned() };
+        let shown = if target_kind == Some(true) || (target_kind.is_none() && (s.memory && s.names.iter().any(|m| m == name) || !s.memory && s.other.1.iter().any(|m| m == name))) {
+            name.to_owned()
+        } else {
+            display_path(&s.dnames, name)
+        };
+        let label = if ghost { format!("{shown}  (not written)") } else { shown };
         row()
             .key(key)
             .role("button")
@@ -7934,7 +8046,10 @@ fn links_view(s: &App, k: &Kit, back: bool) -> El {
             .radius(k.radius.sm)
             .hover(c.hover)
             .on_press_tx(move |s: &mut App, tx| {
-                go(s, &to);
+                match target_kind {
+                    Some(mem) => go_kind(s, &to, mem),
+                    None => go(s, &to),
+                }
                 if s.editing {
                     tx.focus_when_shown(FIELD, false);
                 }
@@ -7944,11 +8059,19 @@ fn links_view(s: &App, k: &Kit, back: bool) -> El {
     // one tab for the links that come here and one for those that go out, as on the web
     let list = if back {
         let mut here = col().key("links-here").w_full().gap(2.0).child(text("Links here").font(k.ty.small_medium).color(c.text_muted));
-        match s.back.as_ref().filter(|(n, _)| *n == p.name) {
-            Some((_, list)) if list.is_empty() => here = here.child(text("Nothing links here yet.").font(k.ty.small).color(c.text_faint)),
-            Some((_, list)) => {
-                for n in list {
-                    here = here.child(line(n, format!("back-{n}"), false));
+        match s.back.as_ref().filter(|(m, n, _)| *m == s.memory && *n == p.name) {
+            Some((_, _, set)) if set.pages.is_empty() && set.memories.is_empty() => {
+                here = here.child(text("Nothing links here yet.").font(k.ty.small).color(c.text_faint));
+            }
+            Some((_, _, set)) => {
+                for n in &set.pages {
+                    here = here.child(line(n, format!("back-pg-{n}"), false, Some(false)));
+                }
+                if !set.memories.is_empty() {
+                    here = here.child(text("Memories").font(k.ty.small_medium).color(c.text_muted).pt(if set.pages.is_empty() { 0.0 } else { 8.0 }));
+                    for m in &set.memories {
+                        here = here.child(line(m, format!("back-kn-{m}"), false, Some(true)));
+                    }
                 }
             }
             None => here = here.child(text("Reading the links").font(k.ty.small).color(c.text_faint)),
@@ -7987,7 +8110,7 @@ fn links_view(s: &App, k: &Kit, back: bool) -> El {
         } else {
             let outs = if p.kind == "md" { md::links(&p.body) } else { Vec::new() };
             for n in &outs {
-                out = out.child(line(n, format!("out-{n}"), ghost(s, n)));
+                out = out.child(line(n, format!("out-{n}"), ghost(s, n), None));
             }
             if outs.is_empty() {
                 out = out.child(text("No links to other pages.").font(k.ty.small).color(c.text_faint));
@@ -8244,13 +8367,19 @@ fn status_bar(s: &App, k: &Kit, busy: bool) -> El {
 /// The right pane: its tabs as icons, then what the one in front shows.
 fn right_pane(s: &App, k: &Kit) -> El {
     let own = s.open.is_some() && !s.memory && s.remote.is_none();
+    let mem = s.open.is_some() && s.memory && s.remote.is_none();
     // a page of another ship read by address has its public thread as well
     let thread = thread_here(s).is_some();
-    // a memory, and another ship's page, have only their history, whatever was showing before
-    let now = if own || (thread && s.pane == rpane::Tab::Comments) { s.pane } else { rpane::Tab::Hist };
+    // a local memory has outgoing links, backlinks, outline and history; another ship's page has history (and comments)
+    let tab_ok = |t: rpane::Tab| {
+        own || (mem && matches!(t, rpane::Tab::Out | rpane::Tab::Back | rpane::Tab::Outline | rpane::Tab::Hist))
+            || t == rpane::Tab::Hist
+            || (thread && t == rpane::Tab::Comments)
+    };
+    let now = if tab_ok(s.pane) { s.pane } else { rpane::Tab::Hist };
     let mut tabs = row().key("rtabs").role("tablist").label("Right pane").w_full().gap(4.0).px(8.0).pt(8.0);
     // the tabs in the web client's order, each by the key its button in the header had
-    for (what, key, name, icon) in rpane::TABS.iter().copied().filter(|t| own || t.0 == rpane::Tab::Hist || (thread && t.0 == rpane::Tab::Comments)) {
+    for (what, key, name, icon) in rpane::TABS.iter().copied().filter(|t| tab_ok(t.0)) {
         tabs = tabs.child(IconButton::new(icon).control_size(ControlSize::Large).variant(if what == now { IconButtonVariant::Neutral } else { IconButtonVariant::GhostMuted }).help(name).on_press(move |s: &mut App| pane_tab(s, what)).build(k).key(key));
     }
     let body = match now {
@@ -8452,7 +8581,7 @@ fn link_offers(s: &App) -> Option<(usize, Vec<String>)> {
         return None;
     }
     let mut offers: Vec<String> = md::journal_day(q).into_iter().collect();
-    offers.extend(matches(&s.names, q).into_iter().map(str::to_owned).filter(|n| !offers.contains(n)).take(8 - offers.len()).collect::<Vec<_>>());
+    offers.extend(matches_named(&s.names, &s.dnames, q).into_iter().map(str::to_owned).filter(|n| !offers.contains(n)).take(8 - offers.len()).collect::<Vec<_>>());
     (!offers.is_empty()).then_some((start, offers))
 }
 
@@ -8884,6 +9013,12 @@ fn capture(s: &mut App) {
 /// Starts a page that is not written yet under a name it already has,
 /// open in the editor. Its first save makes it.
 fn start_named(s: &mut App, name: String) {
+    start_named_as(s, api::RealName { name, dname: String::new(), dnames: String::new() });
+}
+
+/// Starts a page that is not written yet from a `RealName`, keeping its
+/// display names for the first save.
+fn start_named_as(s: &mut App, rn: api::RealName) {
     if no_node(s) || !leave_edit(s) {
         return;
     }
@@ -8897,7 +9032,10 @@ fn start_named(s: &mut App, name: String) {
     (s.shared_open, s.inbox, s.access, s.stale, s.exploring) = (false, false, false, false, false);
     s.settings = None;
     s.forum = None;
-    s.note = format!("{name} is not written yet. It is kept when you save");
+    let shown = if rn.dname.is_empty() { rn.name.as_str() } else { rn.dname.as_str() };
+    s.note = format!("{shown} is not written yet. It is kept when you save");
+    let name = rn.name.clone();
+    s.start_rn = (!rn.dname.is_empty() || !rn.dnames.is_empty()).then_some(rn);
     s.open = Some(Page { name, body: String::new(), kind: "md".into(), rev: 0 });
     s.capture = true;
     start_edit(s);
@@ -8933,6 +9071,7 @@ fn cancel_edit(s: &mut App) {
     (s.stale, s.moved_changed) = (false, false);
     if s.capture {
         s.capture = false;
+        s.start_rn = None;
         s.open = None;
         s.note.clear();
     }
@@ -9141,12 +9280,13 @@ fn write(s: &mut App) {
     }
     // a page this window has never seen on the ship is saved only if the ship has none of that name
     let fresh = own && !memory && base == 0 && !s.names.contains(&p.name);
+    let fresh_rn = if fresh { s.start_rn.clone().filter(|r| r.name == p.name) } else { None };
     match s.conn.clone() {
         Some(c) => {
             let at = api::since_epoch().map_or(0, |d| d.as_secs());
             s.save_sent = own.then(|| (p.clone(), claimed, memory, at));
             (s.save_for, s.save_half) = (Some(p.name.clone()), own.then_some(memory));
-            s.save_req.request((c, p), move |(c, mut p)| {
+            s.save_req.request((c, p, fresh_rn), move |(c, mut p, rn)| {
                 if let Some(sh) = &remote {
                     // ponytail: a write the host did not confirm is an error, and the next Save claims the same base. Had
                     // it landed, that Save is refused as a conflict. Reading the host's rev first, as the web client does
@@ -9155,13 +9295,16 @@ fn write(s: &mut App) {
                 } else if memory {
                     c.know_save(&format!("/{}", p.name), &p.body)?;
                 } else {
-                    p.rev = c.save_as(&p, claimed, fresh)?;
+                    p.rev = c.save_with_dnames(&p, claimed, fresh, rn.as_ref())?;
                 }
                 Ok(p)
             })
         }
         // sample pages: kept for the session, each save a new rev as on a ship
         None => {
+            if let Some(rn) = s.start_rn.take().filter(|r| r.name == p.name) {
+                s.dnames.extend(rn.shown());
+            }
             p.rev += 1;
             landed(s, p)
         }
@@ -9539,6 +9682,9 @@ fn landed(s: &mut App, p: Page) {
         return;
     }
     let page_name = p.name.clone();
+    if let Some(rn) = s.start_rn.take().filter(|r| r.name == page_name) {
+        s.dnames.extend(rn.shown());
+    }
     s.capture = false;
     s.open = Some(p);
     (s.stale, s.moved_changed) = (false, false);
@@ -11039,6 +11185,26 @@ fn matches<'a>(names: &'a [String], query: &str) -> Vec<&'a str> {
     hits.into_iter().take(10).map(|h| h.1).collect()
 }
 
+/// Like [`matches`], scoring against both each page's path and its display path.
+fn matches_named<'a>(names: &'a [String], dnames: &HashMap<String, String>, query: &str) -> Vec<&'a str> {
+    if dnames.is_empty() {
+        return matches(names, query);
+    }
+    let mut hits: Vec<(usize, &str)> = names
+        .iter()
+        .filter_map(|n| {
+            let best = match (score(n, query), score(&display_path(dnames, n), query)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            }?;
+            Some((best, n.as_str()))
+        })
+        .collect();
+    hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.len().cmp(&b.1.len())).then(a.1.cmp(b.1)));
+    hits.into_iter().take(10).map(|h| h.1).collect()
+}
+
 /// The switcher's rows: pages whose name answers the query, then pages
 /// whose text holds it, each with the line it was found on.
 fn found(s: &App, query: &str) -> Vec<(String, Option<String>)> {
@@ -11048,7 +11214,11 @@ fn found(s: &App, query: &str) -> Vec<(String, Option<String>)> {
         let open = s.open.as_ref().map(|p| p.name.as_str());
         return s.prefs.recent.iter().filter(|n| Some(n.as_str()) != open && s.names.contains(n)).map(|n| (n.clone(), None)).collect();
     }
-    let mut rows: Vec<(String, Option<String>)> = matches(&s.names, query).into_iter().take(8).map(|n| (n.to_owned(), None)).collect();
+    let mut rows: Vec<(String, Option<String>)> = if s.memory { matches(&s.names, query) } else { matches_named(&s.names, &s.dnames, query) }
+        .into_iter()
+        .take(8)
+        .map(|n| (n.to_owned(), None))
+        .collect();
     if q.chars().count() >= 3 {
         let mut names: Vec<&String> = s.cache.keys().collect();
         names.sort();
@@ -11141,7 +11311,8 @@ fn switcher(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .w_full();
     let mut rows = col().key("jump-rows").w_full().gap(2.0);
     for (i, (name, line)) in hits.iter().enumerate() {
-        let (dir, leaf) = name.rsplit_once('/').map_or(("", name.as_str()), |(d, l)| (d, l));
+        let shown = if s.memory { name.clone() } else { display_path(&s.dnames, name) };
+        let (dir, leaf) = shown.rsplit_once('/').map_or(("", shown.as_str()), |(d, l)| (d, l));
         let pick = name.clone();
         let mut r = row()
             .key(format!("jump:{name}"))
@@ -12287,7 +12458,13 @@ fn tab_label(s: &App, i: usize) -> String {
         }
     }
     let name = if i == s.tab { s.open.as_ref().filter(|_| s.remote.is_none()).map(|p| p.name.as_str()) } else { s.tabs[i].page() };
-    name.map_or("New tab".to_owned(), |n| s.dnames.get(n).cloned().unwrap_or_else(|| n.rsplit('/').next().unwrap_or(n).to_owned()))
+    name.map_or("New tab".to_owned(), |n| {
+        s.dnames
+            .get(n)
+            .cloned()
+            .or_else(|| s.start_rn.as_ref().filter(|r| r.name == n && !r.dname.is_empty()).map(|r| r.dname.clone()))
+            .unwrap_or_else(|| n.rsplit('/').next().unwrap_or(n).to_owned())
+    })
 }
 
 /// The top bar's strip: the tabs, always shown, then new tab and split.
@@ -15386,7 +15563,8 @@ fn offers_bar(s: &App, k: &Kit) -> Option<El> {
     let at = s.ac_at.min(offers.len() - 1);
     for (i, name) in offers.iter().enumerate() {
         let pick = name.clone();
-        let label = if ghost(s, name) { format!("{name}  (not written)") } else { name.clone() };
+        let shown = display_path(&s.dnames, name);
+        let label = if ghost(s, name) { format!("{shown}  (not written)") } else { shown };
         bar = bar.child(Button::new(label).control_size(ControlSize::Small).variant(if i == at { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).on_press_tx(move |s: &mut App, tx| {
             accept_link(s, start, &pick);
             tx.focus_when_shown(FIELD, false);
@@ -17952,7 +18130,8 @@ fn tree_menu_run(s: &mut App, path: &str, id: &str, tx: &mut Tx) {
     match id {
         "rename" | "move" => {
             if !no_node(s) {
-                s.prompt = Some(Prompt::Rename(path.to_owned(), tree_menu_edit(path, id == "move")));
+                let seed = if s.memory { path.to_owned() } else { display_path(&s.dnames, path) };
+                s.prompt = Some(Prompt::Rename(path.to_owned(), tree_menu_edit(&seed, id == "move")));
             }
         }
         "delete" => {
@@ -18027,7 +18206,13 @@ fn link_menu_items(page_here: bool) -> Vec<(&'static str, &'static str)> {
 
 /// Whether a link leads to a page this ship has: one a tab can hold.
 fn link_is_page(s: &App, url: &str) -> bool {
-    !s.memory && s.remote.is_none() && !url.starts_with("urb://") && md::page_of(url).is_some_and(|n| s.names.contains(&n))
+    !s.memory
+        && s.remote.is_none()
+        && !url.starts_with("urb://")
+        && md::page_of(url).is_some_and(|raw| {
+            let name = api::wiki_target(&raw).map_or(raw, |rn| rn.name);
+            s.names.contains(&name)
+        })
 }
 
 /// The menu a right-click on a link in a page opens, at the pointer.
@@ -18096,7 +18281,8 @@ fn kind_said(kind: &str) -> &str {
 
 fn ask_rename(s: &mut App) {
     if let Some(p) = &s.open {
-        let mut t = TextEdit::new(p.name.clone());
+        let seed = if s.memory { p.name.clone() } else { display_path(&s.dnames, &p.name) };
+        let mut t = TextEdit::new(seed);
         t.focused = true;
         s.prompt = Some(Prompt::Rename(p.name.clone(), t));
     }
@@ -18107,7 +18293,13 @@ fn ask_rename(s: &mut App) {
 fn ask_duplicate(s: &mut App) {
     let Some(p) = &s.open else { return };
     let body = if s.editing { edited(s) } else { p.body.clone() };
-    let mut t = TextEdit::new(format!("{}-copy", p.name));
+    let seed = if s.memory {
+        format!("{}-copy", p.name)
+    } else {
+        let dp = display_path(&s.dnames, &p.name);
+        if dp != p.name { format!("{dp} copy") } else { format!("{}-copy", p.name) }
+    };
+    let mut t = TextEdit::new(seed);
     t.focused = true;
     s.prompt = Some(Prompt::Duplicate(Page { body, ..p.clone() }, t));
 }
@@ -18141,7 +18333,10 @@ fn run_search(s: &mut App) {
     let mut out = Vec::new();
     for name in names {
         match pages.get(name) {
-            Some(p) => out.extend(search::hit(name, &search::text_of(&p.kind, &p.body), &q, search::scope(sess.shares.get(name).map(String::as_str)), false)),
+            Some(p) => {
+                let dpath = display_path(&sess.dnames, name);
+                out.extend(search::hit_named(name, &dpath, &search::text_of(&p.kind, &p.body), &q, search::scope(sess.shares.get(name).map(String::as_str)), false));
+            }
             // its text was not carried: said, so no result is not read as no match
             None => sess.sskipped += 1,
         }
@@ -18480,7 +18675,7 @@ fn search_view(s: &App, k: &Kit) -> El {
                     .children(h.ship.as_ref().map(|(label, _)| text(label.clone()).font(k.ty.text_xsmall_medium).color(k.c.text_accent).px(4.0).radius(k.radius.sm).fill(k.c.layer_02)))
                     // who reads it: a private page and a public one must not look alike in a list
                     .child(text(h.scope).font(k.ty.text_xsmall_medium).color(if h.scope == "clearweb" { k.c.warning.icon } else if h.scope == "urbit" { k.c.text_accent } else { k.c.text_muted }).px(4.0).radius(k.radius.sm).fill(k.c.layer_02))
-                    .child(text(h.key.clone()).font(k.ty.small_medium).color(k.c.text_base).truncate().grow(1.0).min_w(0.0)),
+                    .child(text(if h.dpath.is_empty() { h.key.clone() } else { h.dpath.clone() }).font(k.ty.small_medium).color(k.c.text_base).truncate().grow(1.0).min_w(0.0)),
             );
         if !h.snip.is_empty() {
             r = r.child(text(h.snip.clone()).font(k.ty.small).color(k.c.text_muted).wrap());
@@ -20079,15 +20274,16 @@ fn folder_view(dir: &str, s: &App, k: &Kit) -> El {
         let (a, b) = (dir.to_owned(), dir.to_owned());
         acts = acts
             .child(Button::new("Rename or move").variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
-                let mut t = TextEdit::new(a.clone());
+                let mut t = TextEdit::new(display_path(&s.dnames, &a));
                 t.focused = true;
                 s.prompt = Some(Prompt::Rename(a.clone(), t));
             }).build(k).key("folder-rename"))
             .child(Button::new("Delete").variant(ButtonVariant::Ghost).on_press(move |s: &mut App| s.prompt = Some(Prompt::Delete(b.clone()))).build(k).key("folder-delete"));
     }
+    let dir_shown = if s.memory { dir.to_owned() } else { display_path(&s.dnames, dir) };
     let head = col()
         .gap(4.0)
-        .child(text(dir.to_owned()).font(k.ty.body_medium).color(c.text_base))
+        .child(text(dir_shown).font(k.ty.body_medium).color(c.text_base))
         .child(text(format!("{} {}", pages.len(), if s.memory { "memories" } else { "pages" })).font(k.ty.small).color(c.text_muted));
     col()
         .key("folder")
@@ -22325,7 +22521,8 @@ fn page_body(s: &App, k: &Kit) -> El {
                 (s.preview_html.as_str(), &s.names, &s.other.1, s.pics_gen, s.tlon_groups_rev, &style, rune_kit::math::version("preview-md")),
                 || {
                     let pics = s.pics.clone();
-                    let preview_md = tlon::rewrite_markdown(&md::wikilinks(&s.preview_html, &|n| ghost(s, n)), &s.tlon_groups);
+                    let dname = |n: &str| (!s.memory && s.remote.is_none()).then(|| s.dnames.get(n).map(String::as_str)).flatten();
+                    let preview_md = tlon::rewrite_markdown(&md::wikilinks_named(&s.preview_html, &|n| ghost(s, n), &dname), &s.tlon_groups);
                     let md = style_tlon_links(
                         Markdown::new(preview_md)
                             .selectable(true)
@@ -22732,7 +22929,15 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     let path = s.open.as_ref().map(|p| p.name.as_str()).or(s.folder.as_deref());
     // the name it was given when there is one, with its path beside it
-    let named = path.and_then(|p| s.dnames.get(p).filter(|_| !s.memory && s.remote.is_none()).map(|d| format!("{d}  ({p})")));
+    let named = path.and_then(|p| {
+        if s.memory || s.remote.is_some() {
+            return None;
+        }
+        s.dnames
+            .get(p)
+            .or_else(|| s.start_rn.as_ref().filter(|r| r.name == p && !r.dname.is_empty()).map(|r| &r.dname))
+            .map(|d| format!("{d}  ({p})"))
+    });
     let grub_title = s.grub.as_ref().map(|g| format!("grub: {}", g.path));
     let title = if s.settings.is_some() {
         "Settings"
@@ -24599,19 +24804,33 @@ mod tests {
         assert!(s.inspector.is_open() && s.pane == rpane::Tab::Out);
         pane_tab(&mut s, rpane::Tab::Back);
         assert_eq!(s.pane, rpane::Tab::Back);
-        assert_eq!(s.back, Some(("notes/today".to_owned(), vec!["welcome".to_owned()])));
+        assert_eq!(s.back, Some((false, "notes/today".to_owned(), api::BacklinkSet { pages: vec!["welcome".to_owned()], memories: Vec::new() })));
         assert!(ghost(&s, "not/written") && !ghost(&s, "welcome"));
-        // a memory by that name is not a ghost either
+        // a memory by that name is not a ghost either, and linking from a memory shows up in backlinks
         let key = s.other.1[0].clone();
         assert!(!ghost(&s, &key));
+        assert!(!ghost(&s, &format!("/{key}")));
+        s.other.2.get_mut(&key).unwrap().body.push_str("\nsee [[notes/today]]");
+        load_links(&mut s);
+        assert_eq!(s.back, Some((false, "notes/today".to_owned(), api::BacklinkSet { pages: vec!["welcome".to_owned()], memories: vec![key.clone()] })));
+        // following a memory wikilink switches to the memory half and opens it
+        go(&mut s, &format!("/{key}"));
+        assert!(s.memory && s.open.as_ref().map(|p| p.name.as_str()) == Some(key.as_str()));
+        // a page linking to that memory shows up in the memory's backlinks
+        s.other.2.get_mut("welcome").unwrap().body.push_str(&format!("\nsee [[/{key}]]"));
+        pane_tab(&mut s, rpane::Tab::Back);
+        assert_eq!(s.back, Some((true, key.clone(), api::BacklinkSet { pages: vec!["welcome".to_owned()], memories: Vec::new() })));
         // a ghost offers to make the page, a real one opens
         go(&mut s, "not/written");
-        assert!(s.editing && s.capture && s.prompt.is_none());
+        assert!(!s.memory && s.editing && s.capture && s.prompt.is_none());
         assert_eq!(s.open.as_ref().map(|p| p.name.as_str()), Some("not/written"));
         cancel_edit(&mut s);
         go(&mut s, "welcome");
         assert_eq!(s.open.as_ref().map(|p| p.name.as_str()), Some("welcome"));
-        // the links command, with the links showing, closes the pane
+        // the links command opens the pane when closed, and closes it when links are showing
+        assert!(!s.inspector.is_open());
+        show_pane(&mut s, rpane::Tab::Out);
+        assert!(s.inspector.is_open() && s.pane == rpane::Tab::Out);
         show_pane(&mut s, rpane::Tab::Out);
         assert!(!s.inspector.is_open());
     }
@@ -27568,6 +27787,79 @@ mod tests {
         let heads = outline_of(&s);
         let titles: Vec<&str> = heads.iter().map(|h| h.text.as_str()).collect();
         assert_eq!(titles, vec!["Real Heading", "Second"]);
+    }
+
+    #[test]
+    fn display_names_stay_consistent_across_rename_wikilinks_and_search() {
+        let mut s = sample("welcome");
+        s.names.push("personal-work".into());
+        s.dnames.insert("personal-work".into(), "personal work".into());
+        s.cache.insert("personal-work".into(), Page { name: "personal-work".into(), body: "# personal work\n\nhello\n".into(), kind: "md".into(), rev: 1 });
+        s.names.push("my-folder/sub-note".into());
+        s.dnames.insert("my-folder".into(), "My Folder".into());
+        s.dnames.insert("my-folder/sub-note".into(), "Sub Note".into());
+
+        // Rename dialog seeds the display path, not the raw slug.
+        open_page(&mut s, "personal-work");
+        ask_rename(&mut s);
+        let Some(Prompt::Rename(ref from, ref edit)) = s.prompt else { panic!("rename prompt") };
+        assert_eq!((from.as_str(), edit.text.as_str()), ("personal-work", "personal work"));
+        // Unchanged rename is a no-op; clearing back to the slug clears the display name.
+        confirm(&mut s);
+        assert_eq!(s.dnames.get("personal-work").map(String::as_str), Some("personal work"));
+        ask_rename(&mut s);
+        if let Some(Prompt::Rename(_, ref mut edit)) = s.prompt {
+            *edit = TextEdit::new("personal-work");
+        }
+        confirm(&mut s);
+        assert!(!s.dnames.contains_key("personal-work"), "renaming to slug clears display name");
+        // Restore display name and check nested tree rename seed.
+        s.dnames.insert("personal-work".into(), "personal work".into());
+        let mut tx = Tx::default();
+        tree_menu_run(&mut s, "my-folder/sub-note", "rename", &mut tx);
+        let Some(Prompt::Rename(_, ref edit)) = s.prompt else { panic!("tree rename prompt") };
+        assert_eq!(edit.text, "My Folder/Sub Note");
+        s.prompt = None;
+
+        // Bare slug and display-name wikilinks both resolve to the page, non-ghost, labeled with dname.
+        assert!(!ghost(&s, "personal-work"));
+        assert!(!ghost(&s, "personal work"));
+        assert!(ghost(&s, "Brand New Note"));
+        let rendered = reader_src("[[personal-work]] and [[personal work]] and [[Brand New Note]]\n", &s);
+        assert!(rendered.contains("[personal work](lattice:personal-work)"), "{rendered}");
+        assert!(rendered.contains("[personal work](lattice:personal%20work)"), "{rendered}");
+        assert!(rendered.contains("[*Brand New Note*](lattice:Brand%20New%20Note)"), "{rendered}");
+
+        // Following [[personal work]] opens existing personal-work.
+        open_page(&mut s, "welcome");
+        follow_in(&mut s, "lattice:personal%20work", false, &mut tx);
+        assert_eq!(s.open.as_ref().map(|p| p.name.as_str()), Some("personal-work"));
+        assert!(!s.capture);
+
+        // Following a missing display-name link starts at its slug with display name kept on save.
+        follow_in(&mut s, "lattice:Brand%20New%20Note", false, &mut tx);
+        assert_eq!(s.open.as_ref().map(|p| p.name.as_str()), Some("brand-new-note"));
+        assert!(s.capture);
+        assert_eq!(tab_label(&s, s.tab), "Brand New Note");
+        s.edit = TextEdit::new("written");
+        write(&mut s);
+        assert_eq!(s.dnames.get("brand-new-note").map(String::as_str), Some("Brand New Note"));
+
+        // Autocomplete keeps open across spaces, finds by display name, and inserts canonical slug.
+        open_page(&mut s, "welcome");
+        start_edit(&mut s);
+        s.rich = false;
+        s.edit = TextEdit::new("see [[personal wo");
+        let (start, offers) = link_offers(&s).expect("offers for display name with space");
+        assert_eq!(offers[0], "personal-work");
+        accept_link(&mut s, start, &offers[0]);
+        assert_eq!(s.edit.text, "see [[personal-work]]");
+
+        // Switcher and search find pages by display name.
+        assert!(found(&s, "personal work").iter().any(|(n, _)| n == "personal-work"));
+        s.squery = TextEdit::new("personal work");
+        run_search(&mut s);
+        assert!(s.shits.iter().any(|h| h.key == "personal-work" && h.dpath == "personal work"));
     }
 }
 

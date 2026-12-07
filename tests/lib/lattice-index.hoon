@@ -61,4 +61,39 @@
     =/  few  (index-terms:li ~ "word (word), a/b the/of")
     (expect-eq !>([`(unit @ud)``2 | | |]) !>([(~(get by few) 'word') (~(has by few) 'the') (~(has by few) 'of') (~(has by few) 'a')]))
   ==
+::  link cache: pages and memories indexed separately, superseded gated, tree delete
+++  test-link-cache
+  =/  lc=link-cache:li  empty-links:li
+  =.  lc  (put-pg-links:li lc /notes/a (sy ~['work' 'other']))
+  =.  lc  (put-pg-links:li lc /notes/b (sy ~['work']))
+  =.  lc  (put-kn-links:li lc /project/m1 [| | (sy ~['work'])])
+  =.  lc  (put-kn-links:li lc /project/m2 [& | (sy ~['work'])])
+  =.  lc  (put-kn-links:li lc /project/m3 [| & (sy ~['work'])])
+  =/  b1  (backlinks-of:li lc 'work' |)
+  =/  b2  (backlinks-of:li lc 'work' &)
+  =/  lc2  (del-pg-tree:li lc /notes)
+  =/  b3  (backlinks-of:li lc2 'work' |)
+  ;:  weld
+    (expect-eq !>(`(list path)`~[/notes/a /notes/b]) !>(pages.b1))
+    (expect-eq !>(`(list [path ?])`~[[/project/m1 |] [/project/m3 &]]) !>(mems.b1))
+    (expect-eq !>(3) !>((lent mems.b2)))
+    (expect-eq !>(`(list path)`~) !>(pages.b3))
+  ==
+::  search delta: overlays updates and deletes on top of /idx/b bucket hits
+++  test-search-delta
+  =/  base=(list [@t @t @ud])
+    ~[['private' 'notes/a' 3] ['private' 'notes/b' 1] ['knowledge' '/user/x' 2]]
+  =/  d=search-delta:li  empty-delta:li
+  =.  d  (delta-del:li d 'notes/b')
+  =.  d  (delta-put:li d 'notes/a' 'clearweb' ~[['alpha' 5]])
+  =.  d  (delta-put:li d 'notes/c' 'private' ~[['alpha' 2]])
+  =/  res=(list [@t @t @ud])  (merge-look:li base d 'alpha')
+  =/  keys=(set @t)  (silt (turn res |=([* k=@t *] k)))
+  ;:  weld
+    (expect !>((~(has in keys) 'notes/a')))
+    (expect !>(!(~(has in keys) 'notes/b')))
+    (expect !>((~(has in keys) 'notes/c')))
+    (expect !>((~(has in keys) '/user/x')))
+    (expect !>((lien res |=([s=@t k=@t f=@ud] &(=(k 'notes/a') =(s 'clearweb') =(f 5))))))
+  ==
 --

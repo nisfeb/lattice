@@ -186,6 +186,16 @@
   const dnameQ = (rn) => (!rn ? '' :
     (rn.dname ? '&dname=' + encodeURIComponent(rn.dname) : '') +
     (rn.dnames ? '&dnames=' + encodeURIComponent(rn.dnames) : ''));
+  // resolve a wikilink or URL page name to its realName() split, or null when
+  // it is not a page path (empty, leading/trailing slash, URL scheme, or empty
+  // segment).
+  const wikiTarget = (raw) => {
+    const t = String(raw || '').trim();
+    if (!t || t.startsWith('/') || t.endsWith('/') || t.includes('://')) return null;
+    if (validName(t)) return { name: t, dname: '', dnames: '' };
+    if (t.split('/').some((s) => !s.trim())) return null;
+    return realName(t);
+  };
   // failure statuses name the actual cause. Every send-err answer carries
   // {"error": msg}, and dropping it for a bare status code wasted a cause
   // the pier already paid a round trip to deliver. Same parse the grub save

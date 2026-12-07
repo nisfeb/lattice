@@ -259,7 +259,9 @@
     mdBlocked = false;
     mdOutside = outsideOn(current);
     mdGhosts = ghostTest();
-    try { return localHtml(kindNow(), src.value, tasks); } finally { mdGhosts = null; mdOutside = false; }
+    mdKnow = knowTest();
+    mdDname = dnameLookup();
+    try { return localHtml(kindNow(), src.value, tasks); } finally { mdGhosts = null; mdKnow = null; mdDname = null; mdOutside = false; }
   };
   // ── links to pages not written yet ──────────────────────────────────────
   // A wikilink is dimmed when it names a page this ship could have and has
@@ -268,18 +270,24 @@
   // this ship: a link's or a grub's wikilinks name pages elsewhere. The
   // memory list loads lazily, so a memory's key is dimmed until it has.
   // The sets are made once per tree, not per link.
-  let gtKey = [], gtFn = null;
+  let gtKey = [], gtFn = null, knFn = null, dnFn = null;
   const ghostTest = () => {
     if (!nodes.length || grubPath || linkOf(current)) return null;
     const k = [nodes, nodes.length, treeGen, knowKeys];
     if (!gtFn || k.some((v, i) => v !== gtKey[i])) {
       const all = new Set(nodes.map((n) => n.path));
-      const mem = new Set(knowKeys.map((x) => x.key.replace(/^\//, '')));
+      const mem = new Set(knowKeys.map((x) => x.key.replace(/^\/+/, '')));
+      const dmap = new Map();
+      for (const n of nodes) if (n.page && n.dname) dmap.set(n.path, n.dname);
       gtFn = (t) => validName(t) && !all.has(t) && !mem.has(t);
+      knFn = (t) => { const n = String(t || '').trim().replace(/^\/+/, ''); return !!n && !all.has(n) && mem.has(n); };
+      dnFn = (t) => dmap.get(t) || '';
       gtKey = k;
     }
     return gtFn;
   };
+  const knowTest = () => (ghostTest() ? knFn : null);
+  const dnameLookup = () => (ghostTest() ? dnFn : null);
   const GHOST_CSS = 'a.ghost{opacity:.55}';
   // the ship's render of an md page, its links to pages not written yet
   // marked as the local paint marks them
@@ -289,10 +297,12 @@
     const doc = new DOMParser().parseFromString(html, 'text/html');
     let n = 0;
     for (const a of doc.querySelectorAll('a[href^="/apps/lattice/app?name="]')) {
-      const m = /\?name=([^&#]*)$/.exec(a.getAttribute('href'));
+      const m = /\?name=([^&#]*)(?:&|$)/.exec(a.getAttribute('href'));
       let t = null;
       try { t = decodeURIComponent(m[1]).trim(); } catch {}
-      if (t && test(t)) { a.classList.add('ghost'); a.title = t + ' does not exist yet'; n++; }
+      const w = t && typeof wikiTarget === 'function' ? wikiTarget(t) : null;
+      const slug = w ? w.name : t;
+      if (slug && test(slug)) { a.classList.add('ghost'); a.title = (w && w.dname ? t : slug) + ' does not exist yet'; n++; }
     }
     if (!n) return html;
     const s = doc.createElement('style');

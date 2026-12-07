@@ -38,7 +38,14 @@
   //  is started (tabStart). A same-tab reopen of the page already shown
   //  (History's back, Show theirs, the edit lock) starts nothing, and a
   //  page that vanished elsewhere fails to open as it always has.
-  async function openPage(name, start = false, bg) {
+  async function openPage(name, start = false, bg, startRn = null) {
+    if (!linkOf(name) && !validName(name)) {
+      const w = wikiTarget(name);
+      if (w) {
+        name = w.name;
+        if (!startRn && (w.dname || w.dnames)) startRn = w;
+      }
+    }
     // guardDirty covers a dirty grub, page, or memory in one place (see
     // 20-state.js): it flushes what it can and only asks when the flush
     // still leaves something unsaved.
@@ -90,7 +97,7 @@
     // (66-share.js refreshSensitive). Whatever way the read ends, the
     // checkbox is settled once it has.
     if (!linkOf(name)) sensWait = name;
-    try { return await openRead(name, my, node, painted, start); }
+    try { return await openRead(name, my, node, painted, start, startRn); }
     finally {
       if (sensWait === name) {
         sensWait = null;
@@ -104,7 +111,7 @@
   // content page already shows all of itself, so its upgrade fetch runs
   // unmarked. The status names an unpainted open only once it is slow, so
   // a quick one does not flash the spinner either.
-  async function openRead(name, my, node, painted, start) {
+  async function openRead(name, my, node, painted, start, startRn) {
     const owed = !painted || !['md', 'gmi', 'html', 'text'].includes(node.kind);
     const end = owed ? busy('open') : null;
     const late = painted ? 0
@@ -116,10 +123,10 @@
       clearTimeout(late);
       if (end && ['md', 'gmi', 'html', 'text'].includes(kind)) end();
     };
-    try { return await openReadRun(name, my, node, painted, bodyShown, start); }
+    try { return await openReadRun(name, my, node, painted, bodyShown, start, startRn); }
     finally { if (end) end(); clearTimeout(late); }
   }
-  async function openReadRun(name, my, node, painted, bodyShown, start) {
+  async function openReadRun(name, my, node, painted, bodyShown, start, startRn) {
     // `quiet`: the render=1 request below carries the preview and the error
     // report, so painting must not also fire refreshPreview/checkErrors.
     if (painted) {
@@ -213,7 +220,7 @@
         freshPending.delete(name);
         if (painted) return true;
         //  not written yet: a page of this ship the ship has no page for
-        if (start && r.status === 404 && my === openSeq && await startable(name) && my === openSeq && tabStart(name))
+        if (start && r.status === 404 && my === openSeq && await startable(name) && my === openSeq && tabStart(name, startRn))
           return true;
         st('open failed' + await errText(r), false); unwind();
         return my === openSeq ? false : undefined;
@@ -422,8 +429,9 @@
   };
   //  startNamed: a blank page with its name already set and nothing
   //  written, as a missing journal day starts. Its first save makes it.
-  function startNamed(name) {
+  function startNamed(name, rn = null) {
     blankPage('');
+    newRn = rn && (rn.dname || rn.dnames) ? rn : null;
     setFolderCtx(name);
     setOpen(null, { shown: name });
   }
