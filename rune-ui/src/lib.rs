@@ -8370,7 +8370,7 @@ fn right_pane(s: &App, k: &Kit) -> El {
     let mem = s.open.is_some() && s.memory && s.remote.is_none();
     // a page of another ship read by address has its public thread as well
     let thread = thread_here(s).is_some();
-    // a local memory has outgoing links, backlinks, outline and history; another ship's page has history (and comments)
+    // a local memory has outgoing links, backlinks, outline and history. Another ship's page has history and comments.
     let tab_ok = |t: rpane::Tab| {
         own || (mem && matches!(t, rpane::Tab::Out | rpane::Tab::Back | rpane::Tab::Outline | rpane::Tab::Hist))
             || t == rpane::Tab::Hist
@@ -27804,7 +27804,7 @@ mod tests {
         ask_rename(&mut s);
         let Some(Prompt::Rename(ref from, ref edit)) = s.prompt else { panic!("rename prompt") };
         assert_eq!((from.as_str(), edit.text.as_str()), ("personal-work", "personal work"));
-        // Unchanged rename is a no-op; clearing back to the slug clears the display name.
+        // Unchanged rename is a no-op. Clearing back to the slug clears the display name.
         confirm(&mut s);
         assert_eq!(s.dnames.get("personal-work").map(String::as_str), Some("personal work"));
         ask_rename(&mut s);

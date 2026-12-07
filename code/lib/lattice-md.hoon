@@ -1027,8 +1027,8 @@
     $(nam t.nam, last ?~(cur last cur), cur ~)
   $(nam t.nam, cur [i.nam cur])
 ::  +slug-seg: mirror of client slugSeg (10-shell.js, rune-ui/src/api.rs).
-::  ASCII uppercase becomes lowercase; runs of characters outside
-::  [a-z0-9._~-] collapse to a single '-'; leading and trailing '-' and '.'
+::  ASCII uppercase becomes lowercase. Runs of characters outside
+::  [a-z0-9._~-] collapse to a single '-'. Leading and trailing '-' and '.'
 ::  are stripped.
 ++  slug-seg
   |=  t=tape

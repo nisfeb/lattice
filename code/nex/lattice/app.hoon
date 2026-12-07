@@ -3459,7 +3459,7 @@
     =/  ko=(unit path)  (know-key (~(gut by args) 'key' ''))
     ?~  ko  (send-err eyre-id 400 'bad key')
     ;<  e=(unit know-entry:lk)  bind:m  (know-one u.ko)
-    ::  sensitive gate on the TARGET memory if it exists; taint cleared key.
+    ::  sensitive gate on the target memory if it exists. Taint a cleared key.
     ?:  &(?=(^ e) !(may-see key u.e))
       (send-err eyre-id 404 'not found')
     ;<  ~  bind:m  (taint-if key &(?=(^ e) (sensitive:lk u.e)))
@@ -13253,7 +13253,7 @@
   build-link-cache
 ::  +filter-backlinks: apply agent-key scope and sensitivity gates to every
 ::  page and memory linking to `tgt`. `self` excludes a self-link of the same
-::  kind. `old` includes superseded memories; `allow-sens` lets a cleared key
+::  kind. `old` includes superseded memories. `allow-sens` lets a cleared key
 ::  see sensitive linkers (and reports `saw-sens` so the caller can taint it).
 ++  filter-backlinks
   |=  $:  key=(unit key-row:ky)
@@ -13309,8 +13309,9 @@
   ;<  up=@ud  bind:m  nexus-up
   ;<  lc=(unit link-cache:li)  bind:m  read-links
   ?~  lc  (pure:m ~)
-  =/  nxt=link-cache:li  (put-pg-links:li u.lc pax (page-outs src))
-  (put-file (rf up /idx %links) [/ %noun] nxt)
+  =/  outs=(set @t)  (page-outs src)
+  ?:  =(`outs (~(get by pg.u.lc) pax))  (pure:m ~)
+  (put-file (rf up /idx %links) [/ %noun] (put-pg-links:li u.lc pax outs))
 ++  links-del-page
   |=  pax=path
   =/  m  (fiber:fiber:nexus ,~)
@@ -13318,6 +13319,7 @@
   ;<  up=@ud  bind:m  nexus-up
   ;<  lc=(unit link-cache:li)  bind:m  read-links
   ?~  lc  (pure:m ~)
+  ?.  (~(has by pg.u.lc) pax)  (pure:m ~)
   (put-file (rf up /idx %links) [/ %noun] (del-pg-links:li u.lc pax))
 ++  links-del-tree
   |=  pref=path
@@ -13326,7 +13328,9 @@
   ;<  up=@ud  bind:m  nexus-up
   ;<  lc=(unit link-cache:li)  bind:m  read-links
   ?~  lc  (pure:m ~)
-  (put-file (rf up /idx %links) [/ %noun] (del-pg-tree:li u.lc pref))
+  =/  nxt=link-cache:li  (del-pg-tree:li u.lc pref)
+  ?:  =(pg.nxt pg.u.lc)  (pure:m ~)
+  (put-file (rf up /idx %links) [/ %noun] nxt)
 ++  links-sync-know
   |=  acts=(list know-action:lk)
   =/  m  (fiber:fiber:nexus ,~)
@@ -13337,7 +13341,9 @@
   =/  lc=link-cache:li  u.lcu
   =/  ks=(list [k=path imp=(unit know-entry:lk)])  (touched-keys acts)
   |-  ^-  form:m
-  ?~  ks  (put-file (rf up /idx %links) [/ %noun] lc)
+  ?~  ks
+    ?:  =(kn.lc kn.u.lcu)  (pure:m ~)
+    (put-file (rf up /idx %links) [/ %noun] lc)
   ;<  e=(unit know-entry:lk)  bind:m
     ?^  imp.i.ks  (pure:(fiber:fiber:nexus ,(unit know-entry:lk)) imp.i.ks)
     (read-entry (entry-road up /know/vault k.i.ks))
@@ -13375,6 +13381,7 @@
     (top-terms:li term-max:li (index-terms:li ~ (trip (end [3 body-cap] bod))))
   =/  nxt=search-delta:li
     (delta-put:li dl (crip (pax-str pax)) (scope-of shr) ts)
+  ?:  =(docs.nxt docs.dl)  (pure:m ~)
   (put-file (rf up /idx %delta) [/ %noun] nxt)
 ++  delta-sync-page-mode
   |=  [pax=path mode=share-mode:le]
@@ -13391,6 +13398,7 @@
     (top-terms:li term-max:li (index-terms:li ~ (trip (end [3 body-cap] bod))))
   =/  nxt=search-delta:li
     (delta-put:li dl (crip (pax-str pax)) (scope-of mode) ts)
+  ?:  =(docs.nxt docs.dl)  (pure:m ~)
   (put-file (rf up /idx %delta) [/ %noun] nxt)
 ++  delta-del-pages
   |=  paxs=(list path)
@@ -13403,6 +13411,7 @@
     %+  roll  `(list path)`paxs
     |=  [p=path d=_dl]
     (delta-del:li d (crip (pax-str p)))
+  ?:  =(docs.nxt docs.dl)  (pure:m ~)
   (put-file (rf up /idx %delta) [/ %noun] nxt)
 ++  delta-sync-know
   |=  acts=(list know-action:lk)
@@ -13410,9 +13419,12 @@
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
   ;<  dl=search-delta:li  bind:m  read-delta
+  =/  orig=search-delta:li  dl
   =/  ks=(list [k=path imp=(unit know-entry:lk)])  (touched-keys acts)
   |-  ^-  form:m
-  ?~  ks  (put-file (rf up /idx %delta) [/ %noun] dl)
+  ?~  ks
+    ?:  =(docs.dl docs.orig)  (pure:m ~)
+    (put-file (rf up /idx %delta) [/ %noun] dl)
   ;<  e=(unit know-entry:lk)  bind:m
     ?^  imp.i.ks  (pure:(fiber:fiber:nexus ,(unit know-entry:lk)) imp.i.ks)
     (read-entry (entry-road up /know/vault k.i.ks))

@@ -321,7 +321,7 @@
 ::
 ::  Documents written or deleted since the last full /idx/b rebuild, keyed
 ::  the same way +content-reindex keys postings (page paths without a leading
-::  slash, memory keys with one). ~ marks a deletion; `[scope terms] replaces
+::  slash, memory keys with one). ~ marks a deletion. `[scope terms] replaces
 ::  whatever /idx/b holds for that key. +merge-look overlays the delta onto a
 ::  bucket lookup so search stays live between rebuilds.
 ::
@@ -338,7 +338,7 @@
   ^-  search-delta
   d(docs (~(put by docs.d) key ~))
 ::  +merge-look: overlay delta rows onto bucket hits for `term`. Any key in
-::  the delta suppresses its stale bucket posting; a live delta row carrying
+::  the delta suppresses its stale bucket posting. A live delta row carrying
 ::  `term` emits its fresh [scope key tf].
 ++  merge-look
   |=  [hits=(list [scope=@t key=@t tf=@ud]) d=search-delta term=@t]
