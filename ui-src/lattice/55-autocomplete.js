@@ -8,31 +8,49 @@
   const dirOf = (p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
   const segOf = (p) => p.slice(p.lastIndexOf('/') + 1);
 
-  // rank: the last segment matching beats the path matching, a sibling of the
-  // page being edited beats a stranger, shallower and shorter break ties.
+  // rank: the last segment (or display name) matching beats the path matching,
+  // a sibling of the page being edited beats a stranger, shallower and shorter
+  // break ties.
   function acRank(q) {
     const here = current ? dirOf(current) : folderCtx || '';
-    const ql = q.toLowerCase();
+    const ql = q.replace(/^\/+/, '').toLowerCase();
+    const dmap = new Map();
+    for (const n of nodes) if (n.dname) dmap.set(n.path, n.dname);
     const out = [];
-    for (const n of nodes) {
-      if (!n.page || n.path === current) continue;
-      const path = n.path, seg = segOf(path).toLowerCase(), pl = path.toLowerCase();
+    const seen = new Set();
+    const add = (path, isMem, dn) => {
+      if (seen.has(path)) return;
+      seen.add(path);
+      const seg = segOf(path).toLowerCase(), pl = path.toLowerCase();
+      const dl = dn ? dn.toLowerCase() : '';
+      const dp = !isMem && dmap.size
+        ? path.split('/').map((s, i, a) => dmap.get(a.slice(0, i + 1).join('/')) || s).join('/').toLowerCase() : '';
       let sc;
-      if (!ql) sc = 10;
-      else if (seg === ql) sc = 130;
-      else if (seg.startsWith(ql)) sc = 100;
-      else if (pl.startsWith(ql)) sc = 80;
-      else if (seg.includes(ql)) sc = 55;
-      else if (pl.includes(ql)) sc = 30;
-      else continue;
+      if (!ql) sc = isMem ? 8 : 10;
+      else if (seg === ql || (dl && dl === ql)) sc = 130;
+      else if (seg.startsWith(ql) || (dl && dl.startsWith(ql))) sc = 100;
+      else if (pl.startsWith(ql) || (dp && dp.startsWith(ql))) sc = 80;
+      else if (seg.includes(ql) || (dl && dl.includes(ql))) sc = 55;
+      else if (pl.includes(ql) || (dp && dp.includes(ql))) sc = 30;
+      else return;
       const d = dirOf(path);
       if (d === here) sc += 40;                      // sibling of what you are editing
       else if (here && d.startsWith(here + '/')) sc += 20;   // below you
+      if (isMem === (mode === 'know')) sc += 5;
       sc -= (path.split('/').length - 1) * 2;        // prefer shallower
       sc -= path.length * 0.02;                      // prefer shorter
-      out.push({ path, sc });
+      out.push({ path, isMem, sc });
+    };
+    for (const n of nodes) {
+      if (!n.page || (mode !== 'know' && n.path === current)) continue;
+      add(n.path, false, n.dname || '');
     }
-    return out.sort((a, b) => b.sc - a.sc).slice(0, 8).map((x) => x.path);
+    for (const k of knowKeys) {
+      const p = String(k.key || '').replace(/^\/+/, '');
+      if (!p || (mode === 'know' && p === current)) continue;
+      add(p, true, '');
+    }
+    return out.sort((a, b) => b.sc - a.sc).slice(0, 8);
   }
 
   // a typed YYYY-MM-DD the calendar has: that day's journal page, under
@@ -84,13 +102,17 @@
     hint.className = 'hint';
     hint.textContent = 'Tab to complete \u00b7 \u2191\u2193 to choose \u00b7 Esc to dismiss';
     acEl.appendChild(hint);
-    ac.items.forEach((path, i) => {
+    ac.items.forEach((item, i) => {
+      const path = typeof item === 'string' ? item : item.path;
+      const isMem = typeof item === 'object' && !!item.isMem;
       const row = document.createElement('div');
       row.className = 'row' + (i === ac.sel ? ' on' : '');
       const nm = document.createElement('span');
-      nm.className = 'nm'; nm.textContent = segOf(path);
+      const dp = isMem ? path : displayPath(path);
+      nm.className = 'nm'; nm.textContent = isMem ? segOf(path) : displayLeaf(path);
       const dir = document.createElement('span');
-      dir.className = 'dir'; dir.textContent = dirOf(path) || '/';
+      dir.className = 'dir'; dir.textContent = (isMem ? 'memory · ' : '') + (dirOf(dp) || '/');
+      if (!isMem && dp !== path) row.title = path;
       row.append(nm, dir);
       if (path === ac.ghost) {
         const nw = document.createElement('span');
@@ -110,18 +132,18 @@
 
   // open only inside an UNCLOSED [[ on the caret's own line
   function acScan() {
-    if (src.readOnly || mode === 'know' || isRich(pkind.value)) return acClose();
+    if (src.readOnly || (mode !== 'know' && isRich(pkind.value))) return acClose();
     const upto = src.value.slice(0, src.selectionStart);
     const line = upto.slice(upto.lastIndexOf('\n') + 1);
     const i = line.lastIndexOf('[[');
     if (i < 0) return acClose();
     const q = line.slice(i + 2);
-    if (q.includes(']]') || q.includes('[')) return acClose();
-    if (!/^[a-z0-9/._~-]*$/i.test(q)) return acClose();
+    if (q.includes(']') || q.includes('[') || q.includes('|')) return acClose();
     let items = acRank(q);
     // a whole date lists its journal day first, written or not
     const day = acDay(q);
-    if (day && day !== current) items = [day, ...items.filter((p) => p !== day)].slice(0, 8);
+    if (day && (mode === 'know' || day !== current))
+      items = [{ path: day, isMem: false }, ...items.filter((x) => x.path !== day)].slice(0, 8);
     if (!items.length) return acClose();
     ac = { open: true, start: src.selectionStart - q.length, items, sel: 0,
       ghost: day && nodes.length && !hasPage(day) ? day : null };
@@ -130,7 +152,8 @@
 
   function acAccept(i) {
     if (!ac.open) return;
-    const path = ac.items[i === undefined ? ac.sel : i];
+    const item = ac.items[i === undefined ? ac.sel : i];
+    const path = typeof item === 'string' ? item : item && item.path;
     if (!path) return;
     // through applyEdit, never src.value assignment: the latter wipes the
     // textarea's entire undo stack (45-templates documents this exact sin)

@@ -25,11 +25,13 @@ const MD = `let nodes = [], grubPath = null, current = null, treeGen = 0;
 let location = { origin: 'https://ship.example' };
 let knowKeys = [{ key: '/a-memory' }];
 const linkOf = () => null;
-${cut('ui-src/lattice/10-shell.js', /const validName = [\s\S]*?\);\n/, 'validName')}
+${cut('ui-src/lattice/10-shell.js', /const validName = [\s\S]*?const wikiTarget = [\s\S]*?\n {2}\};\n/, 'name helpers')}
 ${cut('ui-src/lattice/60-preview.js', /let gtKey = [\s\S]*?\n {2}\};\n/, 'ghostTest')}
+const knowTest = () => (ghostTest() ? knFn : null);
+const dnameLookup = () => (ghostTest() ? dnFn : null);
 ${read('ui-src/lattice/59-md.js')}`;
 //  preview: true is the live preview's paint, false any other render
-const SET = 'setTree: (v, preview = true) => { nodes = v; mdGhosts = preview ? ghostTest() : null; }';
+const SET = 'setTree: (v, preview = true) => { nodes = v; mdGhosts = preview ? ghostTest() : null; mdKnow = preview ? knowTest() : null; mdDname = preview ? dnameLookup() : null; }';
 const { mdToHtml, setOutside, setTree } = new Function(`${MD}
 return { mdToHtml, setOutside: (v) => { mdOutside = v; }, ${SET} };`)();
 // the right pane's Outgoing and Outline (76-outline.js) read a document
@@ -126,7 +128,8 @@ has('a wikilink points into the app', '[[notes/todo]]', 'name=notes%2Ftodo');
 has('a link keeps a single-escaped query', '[x](https://e.com/?a=1&b=2)',
   'href="https://e.com/?a=1&amp;b=2"');
 hasnt('and is not double-escaped', '[x](https://e.com/?a=1&b=2)', '&amp;amp;');
-has('a wikilink target with & encodes the raw character', '[[a&b]]', 'name=a%26b');
+has('a wikilink target with & encodes the raw character', '[[/a&b]]', 'name=%2Fa%26b');
+has('a display-name wikilink slugs its target and keeps its label', '[[personal work]]', '<a href="/apps/lattice/app?name=personal-work">personal work</a>');
 // the placeholder for code spans used to be spaces, so a document containing
 // " 1 " came back out as a code span
 has('a bare number is not mistaken for a code span', 'chapter 1 begins', 'chapter 1 begins');
@@ -136,7 +139,12 @@ has('emphasis inside a heading', '## a **b**', '<strong>b</strong>');
 console.log('\na wikilink to a page not written yet (mdGhosts)');
 setTree([]);
 hasnt('with no tree loaded nothing is marked', '[[nope/x]]', 'ghost');
-const TREE = [{ path: 'here', page: true }, { path: 'dir', page: false }, { path: 'dir/in', page: true }];
+const TREE = [
+  { path: 'here', page: true },
+  { path: 'dir', page: false },
+  { path: 'dir/in', page: true },
+  { path: 'personal-work', page: true, dname: 'personal work' },
+];
 setTree(TREE, false);
 for (const w of ['ghost', 'does not exist yet'])
   hasnt('outside the live preview (the PDF, Skills) no ' + w, '[[nope/x]] [[nope/y|y]]', w);
@@ -145,13 +153,27 @@ has('a missing page is marked after its href, with a title',
   '[[nope/x]]', '<a href="/apps/lattice/app?name=nope%2Fx" class="ghost" title="nope/x does not exist yet">x</a>');
 has('so is a labelled one', '[[nope/x|see]]', 'class="ghost" title="nope/x does not exist yet">see</a>');
 has('a padded target is the name it opens', '[[ nope/x ]]', 'title="nope/x does not exist yet"');
+has('a bare slug link renders its target display name',
+  '[[personal-work]]', '<a href="/apps/lattice/app?name=personal-work">personal work</a>');
+has('an explicit label wins over the display name',
+  '[[personal-work|Work]]', '<a href="/apps/lattice/app?name=personal-work">Work</a>');
+has('a display-name link to an existing page resolves to its slug without ghost',
+  '[[personal work]]', '<a href="/apps/lattice/app?name=personal-work">personal work</a>');
+hasnt('and is not marked ghost', '[[personal work]]', 'ghost');
+has('a missing display-name link carries dname in its href and marks ghost',
+  '[[New Note]]', '<a href="/apps/lattice/app?name=new-note&amp;dname=New%20Note&amp;dnames=New%20Note" class="ghost" title="New Note does not exist yet">New Note</a>');
+has('a missing display-name link with & encodes dname cleanly',
+  '[[a&b]]', 'dname=a%26b');
+has('a memory wikilink points to know view', '[[a-memory]]', 'href="/apps/lattice/app?view=know&amp;key=a-memory"');
+has('a leading-slash memory wikilink points to know view', '[[/a-memory]]', 'href="/apps/lattice/app?view=know&amp;key=a-memory"');
+hasnt('a leading-slash memory is not marked ghost', '[[/a-memory]]', 'ghost');
 for (const [n, t] of [['a page', 'here'], ['a page in a folder', 'dir/in'], ['a folder', 'dir'],
   ['a folder with its slash', 'dir/'], ['a memory', 'a-memory'], ['an urb:// address', 'urb://~zod/x'],
   ['an absolute path', '/apps/lattice/forum'], ['a name the ship refuses', 'a&b c/\u00e9'],
-  ['a capital', 'Nope'], ['a trailing slash', 'nope/']])
+  ['a trailing slash', 'nope/']])
   hasnt(n + ' is not marked', '[[' + t + ']]', 'ghost');
 setOutTree(TREE);
-eqj('the outgoing reader still reads a marked link', outLinks('[[nope/x]] [[here]]', 'md'), ['nope/x', 'here']);
+eqj('the outgoing reader still reads a marked link', outLinks('[[nope/x]] [[here]] [[personal work]] [[New Note]]', 'md'), ['nope/x', 'here', 'personal-work', 'new-note']);
 setOutTree([]);
 setTree([]);
 

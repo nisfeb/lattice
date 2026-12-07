@@ -38,6 +38,19 @@ const shown = await wait((n) => [...document.querySelectorAll('#treelist a.pg')]
 check('the tree shows "My Page.md" for the page saved at my-page', shown);
 const pnameVal = await page.evaluate(() => document.getElementById('pname').value);
 check('the name field shows the real path', pnameVal === RUN + '/my-page', pnameVal);
+const tabLabel = await wait(() => {
+  const el = document.querySelector('.dtab.on .dtn');
+  return el && el.textContent === 'My Page';
+});
+check('the top tab bar shows "My Page"', tabLabel);
+const tpathVal = await page.evaluate(() => document.getElementById('tpath').textContent);
+check('the tab header shows the display path', tpathVal === RUN + '/My Page', tpathVal);
+await page.evaluate(() => document.getElementById('mv').click());
+await wait(() => !document.getElementById('dlg').hidden);
+const renameSeed = await page.evaluate(() => document.getElementById('dlginput').value);
+check('the rename dialog seeds the display path', renameSeed === RUN + '/My Page', renameSeed);
+await page.evaluate(() => document.getElementById('dlgcancel').click());
+await wait(() => document.getElementById('dlg').hidden);
 const tip = await page.evaluate((n) => {
   const a = [...document.querySelectorAll('#treelist a.pg')].find((x) => x.textContent === 'My Page.md');
   return a ? a.title : null;
@@ -89,6 +102,12 @@ await page.reload({ waitUntil: 'domcontentloaded' });
 await page.waitForSelector('#treelist', { timeout: 30000 });
 check('after reload the tree still shows "My Page.md"', await wait((n) => [...document.querySelectorAll('#treelist a.pg')]
   .some((a) => a.textContent === 'My Page.md' && a.href.includes(encodeURIComponent(n + '/my-page'))), RUN));
+// opening by its display name opens the existing slug page, not a blank page
+await page.evaluate((n) => window.latTabs.openIn('page', n + '/My Page'), RUN);
+check('opening by display name opens the existing slug page', await wait((n) => {
+  const tab = document.querySelector('.dtab.on .dtn');
+  return document.getElementById('pname').value === n + '/my-page' && tab && tab.textContent === 'My Page';
+}, RUN));
 
 // two creates back to back, no wait between them: both pages land under
 // their own names, and what is typed after the second goes into the second

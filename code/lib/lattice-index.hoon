@@ -255,4 +255,102 @@
       'been'  'more'  'also'  'such'  'only'  'over'  'most'  'other'
       'these'  'about'  'where'  'after'  'before'  'between'  'because'
   ==
+::  ── link cache ───────────────────────────────────────────────────────────
+::
+::  Every document's outgoing wikilink targets, held in one small grub
+::  (/idx/links) so backlink queries read one cache instead of scanning every
+::  page and memory body. Pages and memories stay in separate maps because a
+::  page and a memory can share the same path.
+::
+++  link-ver  ^-(@ud 1)
++$  kn-link-row  [sup=? sen=? outs=(set @t)]
++$  link-cache
+  $:  ver=@ud
+      pg=(map path (set @t))
+      kn=(map path kn-link-row)
+  ==
+++  empty-links  ^-  link-cache  [link-ver ~ ~]
+++  put-pg-links
+  |=  [lc=link-cache pax=path outs=(set @t)]
+  ^-  link-cache
+  lc(pg (~(put by pg.lc) pax outs))
+++  del-pg-links
+  |=  [lc=link-cache pax=path]
+  ^-  link-cache
+  lc(pg (~(del by pg.lc) pax))
+++  del-pg-tree
+  |=  [lc=link-cache pref=path]
+  ^-  link-cache
+  =/  n=@ud  (lent pref)
+  =/  keep=(list [k=path v=(set @t)])
+    %+  skip  ~(tap by pg.lc)
+    |=  [k=path *]
+    &((gte (lent k) n) =(pref (scag n `path`k)))
+  lc(pg (~(gas by *(map path (set @t))) keep))
+++  put-kn-links
+  |=  [lc=link-cache key=path row=kn-link-row]
+  ^-  link-cache
+  lc(kn (~(put by kn.lc) key row))
+++  del-kn-links
+  |=  [lc=link-cache key=path]
+  ^-  link-cache
+  lc(kn (~(del by kn.lc) key))
+::  +backlinks-of: every page and memory whose outgoing targets contain `tgt`,
+::  sorted by path. Superseded memories are omitted unless `old` is true.
+++  backlinks-of
+  |=  [lc=link-cache tgt=@t old=?]
+  ^-  [pages=(list path) mems=(list [key=path sen=?])]
+  =/  ps=(list path)
+    %+  sort
+      %+  murn  ~(tap by pg.lc)
+      |=  [p=path outs=(set @t)]
+      ?.((~(has in outs) tgt) ~ `p)
+    aor
+  =/  ms=(list [key=path sen=?])
+    %+  sort
+      %+  murn  ~(tap by kn.lc)
+      |=  [k=path r=kn-link-row]
+      ?.  ?&  (~(has in outs.r) tgt)
+              |(old !sup.r)
+          ==
+        ~
+      `[k sen.r]
+    |=([a=[k=path *] b=[k=path *]] (aor k.a k.b))
+  [ps ms]
+::  ── incremental search delta ─────────────────────────────────────────────
+::
+::  Documents written or deleted since the last full /idx/b rebuild, keyed
+::  the same way +content-reindex keys postings (page paths without a leading
+::  slash, memory keys with one). ~ marks a deletion. `[scope terms] replaces
+::  whatever /idx/b holds for that key. +merge-look overlays the delta onto a
+::  bucket lookup so search stays live between rebuilds.
+::
+++  delta-ver  ^-(@ud 1)
++$  delta-row  (unit [scope=@t terms=(map @t @ud)])
++$  search-delta  [ver=@ud docs=(map @t delta-row)]
+++  empty-delta  ^-  search-delta  [delta-ver ~]
+++  delta-put
+  |=  [d=search-delta key=@t scope=@t terms=(list [term=@t tf=@ud])]
+  ^-  search-delta
+  d(docs (~(put by docs.d) key `[scope (~(gas by *(map @t @ud)) terms)]))
+++  delta-del
+  |=  [d=search-delta key=@t]
+  ^-  search-delta
+  d(docs (~(put by docs.d) key ~))
+::  +merge-look: overlay delta rows onto bucket hits for `term`. Any key in
+::  the delta suppresses its stale bucket posting. A live delta row carrying
+::  `term` emits its fresh [scope key tf].
+++  merge-look
+  |=  [hits=(list [scope=@t key=@t tf=@ud]) d=search-delta term=@t]
+  ^-  (list [scope=@t key=@t tf=@ud])
+  =/  kept=(list [scope=@t key=@t tf=@ud])
+    (skip hits |=([* key=@t *] (~(has by docs.d) key)))
+  =/  added=(list [scope=@t key=@t tf=@ud])
+    %+  murn  ~(tap by docs.d)
+    |=  [key=@t r=delta-row]
+    ?~  r  ~
+    =/  tf=(unit @ud)  (~(get by terms.u.r) term)
+    ?~  tf  ~
+    `[scope.u.r key u.tf]
+  (weld kept added)
 --

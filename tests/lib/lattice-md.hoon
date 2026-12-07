@@ -136,13 +136,39 @@
 ++  test-quote-ends  (yes (has "</blockquote><p>after</p>" (r '> q\0a\0aafter')))
 ::  a wiki name runs over both ends of each range
 ++  test-wiki-name-edges  (yes (has "[az09](/w/az09)" (wl "[[az09]]" "/w/")))
-::  a space is below '0' and not a name byte
-++  test-wiki-name-space  (yes (has "[[a b]]" (wl "[[a b]]" "/w/")))
-::  backlink-hit: plain and labelled wikilinks count, a longer name does not
+::  display-name wikilinks (spaces, capitals, folders) slug to their path
+++  test-wiki-name-space
+  ;:  weld
+    (yes (has "[a b](/w/a-b)" (wl "[[a b]]" "/w/")))
+    (yes (has "[Personal Work](/w/my-folder/personal-work)" (wl "[[My Folder/Personal Work]]" "/w/")))
+    (yes (has "[notes](/w/personal-work)" (wl "[[Personal Work|notes]]" "/w/")))
+    (yes (has "[[!!!]]" (wl "[[!!!]]" "/w/")))
+    (yes (has "[[urb://~zod/x]]" (wl "[[urb://~zod/x]]" "/w/")))
+  ==
+++  test-backlink-dname
+  ;:  weld
+    (yes (backlink-hit:md "personal-work" "see [[personal work]] here"))
+    (yes (backlink-hit:md "personal-work" "see [[Personal Work|notes]] here"))
+    (yes (backlink-hit:md "my-folder/personal-work" "see [[My Folder/Personal Work]] here"))
+    (yes !(backlink-hit:md "personal-work" "see [[personal works]] here"))
+  ==
+::  backlink-hit: plain, leading-slash, spaced and labelled wikilinks count;
+::  a longer name or a code span/fence does not
 ++  test-backlink-plain  (yes (backlink-hit:md "a/b" "see [[a/b]] here"))
 ++  test-backlink-label  (yes (backlink-hit:md "a/b" "see [[a/b|Sarah]] here"))
+++  test-backlink-slash  (yes (backlink-hit:md "a/b" "see [[/a/b]] here"))
+++  test-backlink-slash-q  (yes (backlink-hit:md "/a/b" "see [[a/b]] here"))
+++  test-backlink-space  (yes (backlink-hit:md "a/b" "see [[ /a/b | Sarah ]] here"))
+++  test-backlink-code   (yes !(backlink-hit:md "a/b" "see `[[a/b]]` here"))
+++  test-backlink-fence  (yes !(backlink-hit:md "a/b" "```\0a[[a/b]]\0a```"))
 ++  test-backlink-miss   (yes !(backlink-hit:md "a/b" "see [[a/bc]] here"))
 ++  test-backlink-none   (yes !(backlink-hit:md "a/b" "no links"))
+++  test-wikilink-targets
+  %+  expect-eq
+    !>(`(list @t)`~['work' 'a/b' 'c/d'])
+  !>((wikilink-targets:md "see [[/work]] `[[code]]` [[a/b|label]] [[ work ]] ```\0a[[fence]]\0a``` [[/c/d/]]"))
+++  test-wikilinkify-leading-slash
+  (yes (has "[b](/w/a/b)" (wl "[[/a/b]]" "/w/")))
 ::
 ::  shapes that were quadratic: each renders in about a second now, and the
 ::  text around them still renders right
@@ -175,6 +201,11 @@
     (expect-eq !>("[[c/d|the b page]]") !>((rw "[[a/b|the b page]]")))
     (expect-eq !>("[[a/bc]] [[c/d]]") !>((rw "[[a/bc]] [[a/b]]")))
     (expect-eq !>("[[c/d") !>((rw "[[a/b")))
+    (expect-eq !>("see [[c/d]]") !>((rw "see [[A/B]]")))
+    (expect-eq !>("[[c/d|the b page]]") !>((rw "[[A/B|the b page]]")))
+    (expect-eq !>("[[c/d/my-note]]") !>((rw "[[A/B/My Note]]")))
+    (expect-eq !>("see [[work-notes]]") !>((rewrite-wikilinks:md "see [[personal work]]" "personal-work" "work-notes")))
+    (expect-eq !>("see [[work-notes|w]]") !>((rewrite-wikilinks:md "see [[Personal Work|w]]" "personal-work" "work-notes")))
   ==
 ::  a line of seven or more hashes is no heading. It is a paragraph, and
 ::  the render ends

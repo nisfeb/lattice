@@ -39,10 +39,10 @@ const esc = new Function(
 const seg = new Function(
   `${cut(L + '10-shell.js', /const slugSeg = .*/, 'slugSeg')}
 return slugSeg;`)();
-const mkAcRank = new Function('nodes', 'current', 'folderCtx',
+const mkAcRank = new Function('nodes', 'current', 'folderCtx', 'mode = "pages"', 'knowKeys = []',
   cut(L + '55-autocomplete.js', /const dirOf = .*\n\s*const segOf = .*/, 'dirOf/segOf') + '\n'
   + cut(L + '55-autocomplete.js', /function acRank\(q\) \{[\s\S]*?\n {2}\}/, 'acRank')
-  + '\nreturn acRank;');
+  + '\nreturn (q) => acRank(q).map((x) => (typeof x === "string" ? x : x.path));');
 
 // ── harness ────────────────────────────────────────────────────────────────
 const check = makeCheck();
@@ -358,14 +358,16 @@ console.log('\nacRank: the dropdown only offers what matches');
 prop('every suggestion contains the query', fc.property(treeArb, qArb, fc.option(fc.string()),
   (nodes, q, current) => {
     const out = mkAcRank(nodes, current, '')(q);
-    return out.every((p) => p.toLowerCase().includes(q.toLowerCase()));
+    const ql = q.replace(/^\/+/, '').toLowerCase();
+    return out.every((p) => p.toLowerCase().includes(ql));
   }));
 prop('it offers exactly the top 8 of the matching pages',
   fc.property(treeArb, qArb, (nodes, q) => {
     const current = nodes.length ? nodes[0].path : null;
     const out = mkAcRank(nodes, current, '')(q);
+    const ql = q.replace(/^\/+/, '').toLowerCase();
     const hits = nodes.filter((n) => n.page && n.path !== current
-      && n.path.toLowerCase().includes(q.toLowerCase()));
+      && n.path.toLowerCase().includes(ql));
     return out.length === Math.min(8, hits.length);
   }));
 prop('it never offers a folder, and never the page being edited',

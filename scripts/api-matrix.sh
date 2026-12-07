@@ -254,6 +254,9 @@ is "page-source-at absent rev"   404 "$(sc "$B/page-source-at?name=$P/note&rev=9
 is "page-source-at 4-digit rev parses" 404 "$(sc "$B/page-source-at?name=$P/note&rev=1000")"
 is "page-backlinks"        200 "$(sc "$B/page-backlinks?name=$P/note")"
 has "backlinks shape"      '"links"' "$(G "$B/page-backlinks?name=$P/note")"
+has "backlinks memories"   '"memories"' "$(G "$B/page-backlinks?name=$P/note")"
+is "know-backlinks"        200 "$(sc "$B/know-backlinks?key=$K")"
+has "know-backlinks shape" '"memories"' "$(G "$B/know-backlinks?key=$K")"
 
 echo "==> page-source render=1 (editor single-request open)"
 has "render=1 carries html" '"html"' "$(G "$B/page-source?name=$P/note&render=1")"

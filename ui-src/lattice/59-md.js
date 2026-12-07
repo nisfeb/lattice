@@ -86,9 +86,14 @@
   };
 
   // The test for a wikilink to a page not written yet (ghostTest,
-  // 60-preview.js). Only the live preview sets it, around its own paint:
-  // the PDF, the Skills pane and a parked split's Read mark nothing.
+  // 60-preview.js), whether a wikilink names a memory rather than a page
+  // (knowTest, 60-preview.js), and the leaf display-name lookup for bare
+  // wikilinks (dnameLookup, 60-preview.js). Only the live preview sets them,
+  // around its own paint: the PDF, the Skills pane and a parked split's Read
+  // mark nothing.
   let mdGhosts = null;
+  let mdKnow = null;
+  let mdDname = null;
 
   // Code-span placeholders. The token must be UNFORGEABLE by document text:
   // a page that can write the token literally could otherwise smuggle content
@@ -164,9 +169,19 @@
     //  (76-outline.js) reads first.
     s = s.replace(WIKI_RE, (_, tgt, label) => {
       const t = mdUnesc(tgt).trim();
-      return tag('<a href="' + mdHref('/apps/lattice/app?name=' + encodeURIComponent(t)) + '"'
-        + (mdGhosts && mdGhosts(t) ? ' class="ghost" title="' + mdEsc(t + ' does not exist yet') + '"' : '') + '>')
-        + (label || tgt.trim().replace(/\/+$/, '').split('/').pop() || tgt) + '</a>';
+      const norm = t.replace(/^\/+/, '');
+      const isMem = !!(norm && mdKnow && mdKnow(norm));
+      const w = !isMem && typeof wikiTarget === 'function' ? wikiTarget(t) : null;
+      const slug = w ? w.name : t;
+      const ghost = !isMem && !!(mdGhosts && mdGhosts(slug));
+      const q = ghost && w && (w.dname || w.dnames) && typeof dnameQ === 'function' ? dnameQ(w) : '';
+      const url = isMem ? '/apps/lattice/app?view=know&key=' + encodeURIComponent(norm)
+        : '/apps/lattice/app?name=' + encodeURIComponent(slug) + q;
+      const dn = !isMem && !label && mdDname ? mdDname(slug) : '';
+      const shown = label || (dn ? mdEsc(dn) : tgt.trim().replace(/\/+$/, '').split('/').pop() || tgt);
+      return tag('<a href="' + mdHref(url) + '"'
+        + (ghost ? ' class="ghost" title="' + mdEsc((w && w.dname ? t : slug) + ' does not exist yet') + '"' : '') + '>')
+        + shown + '</a>';
     });
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     //  underscores open and close only at a word's edge, and a character

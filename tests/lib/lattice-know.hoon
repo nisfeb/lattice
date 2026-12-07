@@ -861,4 +861,19 @@
     (expect-eq !>('plain') !>(rest:(front up)))
     (expect-eq !>('body') !>(rest:(front (raise-sens marked))))
   ==
+::  +links skips inline code spans and fenced blocks
+++  test-links-code-ignored
+  %+  expect-eq  !>(`(list path)`~[/work /notes/two])
+  !>((links 'see [[work]] `[[fake/one]]` ```\0a[[fake/two]]\0a``` [[/notes/two|Two]]'))
+::  +lint-with-pages drops links to existing wiki pages from broken_links
+++  test-lint-with-pages
+  =/  es=(list [path know-entry])
+    :~  [/m/one ['note about [[work]] and [[missing]]' ~2026.1.1 (sy ~['t']) ~]]
+    ==
+  =/  raw=lint  (lint-run es ~2026.1.2)
+  =/  flt=lint  (lint-with-pages raw (sy ~[/work]))
+  ;:  weld
+    (expect-eq !>(2) !>((lent broken.raw)))
+    (expect-eq !>(`(list [path path])`~[[/m/one /missing]]) !>(broken.flt))
+  ==
 --

@@ -249,7 +249,7 @@ pub fn shallow(src: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Expands `[[name]]` and `[[name|label]]` in a prose segment outside code.
-fn expand_wikilinks(piece: &str, ghost: &dyn Fn(&str) -> bool, out: &mut String) {
+fn expand_wikilinks<'a>(piece: &str, ghost: &dyn Fn(&str) -> bool, dname: &dyn Fn(&str) -> Option<&'a str>, out: &mut String) {
     let mut rest = piece;
     while let Some(a) = rest.find("[[") {
         // a link's end is looked for near its start only: a line of many openings would else be read through once for each
@@ -263,15 +263,21 @@ fn expand_wikilinks(piece: &str, ghost: &dyn Fn(&str) -> bool, out: &mut String)
             continue;
         };
         let inner = &rest[a + 2..a + 2 + z];
-        let (name, label) = inner.split_once('|').unwrap_or((inner, inner));
-        let (name, label) = (name.trim(), label.trim());
-        if name.is_empty() || label.is_empty() || inner.contains('[') {
+        let (name, explicit) = match inner.split_once('|') {
+            Some((n, l)) => (n.trim(), Some(l.trim())),
+            None => (inner.trim(), None),
+        };
+        let shown_raw = explicit.unwrap_or(name);
+        if name.is_empty() || shown_raw.is_empty() || inner.contains('[') {
             out.push_str(&rest[..a + 2]);
             rest = &rest[a + 2..];
             continue;
         }
+        let resolved = crate::api::wiki_target(name).map(|rn| rn.name);
+        let key = resolved.as_deref().unwrap_or(name);
+        let shown = explicit.or_else(|| dname(key)).unwrap_or(name);
         out.push_str(&rest[..a]);
-        let label = if ghost(name) { format!("*{label}*") } else { label.to_owned() };
+        let label = if ghost(key) { format!("*{shown}*") } else { shown.to_owned() };
         out.push_str(&format!("[{label}]({WIKI}{})", crate::api::enc(name).replace("%2F", "/")));
         rest = &rest[a + 4 + z..];
     }
@@ -283,6 +289,12 @@ fn expand_wikilinks(piece: &str, ghost: &dyn Fn(&str) -> bool, out: &mut String)
 /// are left as they are. Only the reader uses this, never the editor.
 /// A link to a page `ghost` says is not written yet shows in italics.
 pub fn wikilinks(src: &str, ghost: &dyn Fn(&str) -> bool) -> String {
+    wikilinks_named(src, ghost, &|_| None)
+}
+
+/// Like [`wikilinks`], replacing bare link labels with the target page's
+/// display name when `dname` supplies one.
+pub fn wikilinks_named<'a>(src: &str, ghost: &dyn Fn(&str) -> bool, dname: &dyn Fn(&str) -> Option<&'a str>) -> String {
     let mut out = String::with_capacity(src.len());
     let mut fenced = None;
     for line in src.split_inclusive('\n') {
@@ -303,7 +315,7 @@ pub fn wikilinks(src: &str, ghost: &dyn Fn(&str) -> bool) -> String {
             continue;
         }
         if !line.contains('`') {
-            expand_wikilinks(line, ghost, &mut out);
+            expand_wikilinks(line, ghost, dname, &mut out);
             continue;
         }
         // CommonMark inline code spans: a run of N backticks closes at the next run of exact length N.
@@ -348,7 +360,7 @@ pub fn wikilinks(src: &str, ghost: &dyn Fn(&str) -> bool) -> String {
                 (pos, next_same[r])
             };
             if let Some(close_idx) = close_r {
-                expand_wikilinks(&line[prose_start..code_start], ghost, &mut out);
+                expand_wikilinks(&line[prose_start..code_start], ghost, dname, &mut out);
                 let code_end = runs[close_idx].0 + runs[close_idx].1;
                 out.push_str(&line[code_start..code_end]);
                 prose_start = code_end;
@@ -357,7 +369,7 @@ pub fn wikilinks(src: &str, ghost: &dyn Fn(&str) -> bool) -> String {
                 r += 1;
             }
         }
-        expand_wikilinks(&line[prose_start..], ghost, &mut out);
+        expand_wikilinks(&line[prose_start..], ghost, dname, &mut out);
     }
     out
 }
@@ -402,13 +414,12 @@ pub fn remote(url: &str) -> bool {
 }
 
 /// What is typed of a wiki link at the caret: where it starts and its
-/// text, when the caret sits in an unclosed `[[` on its own line and
-/// what follows is the start of a page's name.
+/// text, when the caret sits in an unclosed `[[` on its own line.
 pub fn link_query(text: &str, caret: usize) -> Option<(usize, &str)> {
     let upto = text.get(..caret)?;
     let line = &upto[upto.rfind('\n').map_or(0, |i| i + 1)..];
     let q = &line[line.rfind("[[")? + 2..];
-    let ok = q.chars().all(|c| c.is_ascii_alphanumeric() || "/._~-".contains(c));
+    let ok = !q.chars().any(|c| matches!(c, '[' | ']' | '|' | '\n' | '\r'));
     ok.then_some((caret - q.len(), q))
 }
 
@@ -429,8 +440,11 @@ pub fn links(src: &str) -> Vec<String> {
     while let Some(a) = rest.find("](") {
         rest = &rest[a + 2..];
         let Some(z) = rest.find(')') else { break };
-        if let Some(name) = page_of(&rest[..z]).filter(|n| !out.contains(n)) {
-            out.push(name);
+        if let Some(raw) = page_of(&rest[..z]) {
+            let name = crate::api::wiki_target(&raw).map_or(raw, |rn| rn.name);
+            if !out.contains(&name) {
+                out.push(name);
+            }
         }
     }
     out
@@ -1477,10 +1491,11 @@ mod tests {
         let t = "one [[a]] two\nsee [[notes/to";
         assert_eq!(link_query(t, t.len()), Some((t.len() - 8, "notes/to")));
         assert_eq!(link_query("[[", 2), Some((2, "")));
-        // closed, on another line, not a name, or no link at all
+        // closed, on another line, in a label, or no link at all
         assert_eq!(link_query("[[a]] b", 7), None);
         assert_eq!(link_query("[[a\nb", 5), None);
-        assert_eq!(link_query("[[a b", 5), None);
+        // spaces stay open so display names match while typing
+        assert_eq!(link_query("[[personal work", 15), Some((2, "personal work")));
         assert_eq!(link_query("[[a|label", 9), None);
         assert_eq!(link_query("plain", 5), None);
         // the caret mid-text sees only what is before it

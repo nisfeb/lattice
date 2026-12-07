@@ -13,6 +13,8 @@ pub const MOST: usize = 100;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hit {
     pub key: String,
+    /// Display path when any segment has a display name, empty otherwise.
+    pub dpath: String,
     /// Who reads it: `private`, `urbit`, `clearweb` or, for a memory, `knowledge`.
     pub scope: &'static str,
     /// The query is in its name.
@@ -152,9 +154,14 @@ pub fn snip(body: &str, at: usize, len: usize) -> String {
 
 /// Whether `q`, in small letters already, is in this one's name or text.
 pub fn hit(key: &str, body: &str, q: &str, scope: &'static str, know: bool) -> Option<Hit> {
+    hit_named(key, "", body, q, scope, know)
+}
+
+/// Like [`hit`], also matching and recording the page's display path `dpath`.
+pub fn hit_named(key: &str, dpath: &str, body: &str, q: &str, scope: &'static str, know: bool) -> Option<Hit> {
     let hay = body.to_lowercase();
     let at = hay.find(q);
-    let in_path = key.to_lowercase().contains(q);
+    let in_path = key.to_lowercase().contains(q) || (!dpath.is_empty() && dpath.to_lowercase().contains(q));
     if at.is_none() && !in_path {
         return None;
     }
@@ -164,7 +171,7 @@ pub fn hit(key: &str, body: &str, q: &str, scope: &'static str, know: bool) -> O
         (hay.matches(q).count(), snip(body, start, len))
     });
     let (hits, snip) = found.unwrap_or_default();
-    Some(Hit { key: key.to_owned(), scope, in_path, know, hits, snip, ship: None })
+    Some(Hit { key: key.to_owned(), dpath: if dpath == key { String::new() } else { dpath.to_owned() }, scope, in_path, know, hits, snip, ship: None })
 }
 
 /// The query as it is searched for, or nothing when it is too short.
@@ -242,7 +249,7 @@ mod tests {
 
     #[test]
     fn names_first_then_most_matches_then_by_name() {
-        let h = |key: &str, in_path, hits| Hit { key: key.into(), scope: "private", in_path, know: false, hits, snip: String::new(), ship: None };
+        let h = |key: &str, in_path, hits| Hit { key: key.into(), dpath: String::new(), scope: "private", in_path, know: false, hits, snip: String::new(), ship: None };
         let mut out = vec![h("b", false, 1), h("z", true, 0), h("a", false, 1), h("c", false, 5)];
         sort(&mut out);
         assert_eq!(out.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(), ["z", "c", "a", "b"]);

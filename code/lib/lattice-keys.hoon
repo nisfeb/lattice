@@ -246,6 +246,7 @@
     [%'GET' %know-recall]     `[%memory %read]
     [%'GET' %know-index]      `[%memory %read]
     [%'GET' %know-read]       `[%memory %read]
+    [%'GET' %know-backlinks]  `[%memory %read]
     [%'GET' %know-list]       `[%memory %read]
     [%'GET' %know-explore]    `[%memory %read]
     [%'GET' %know-tags]       `[%memory %read]

@@ -44,6 +44,7 @@
     if (!t || !t.length || nodes.length) return;
     nodes = t;
     renderTree();
+    paintTabs();
     markCurrent();
     ghostPaint();
   }
@@ -164,7 +165,7 @@
         }
         if (name) {
           if (painted && current === name) refreshOpen();
-          else openPage(name, true);
+          else openPage(name, true, undefined, bootTab.startRn);
         }
         else if (into && nodes.some((n) => !n.page && n.path === into)) selectFolder(into);
         // no focus: boot did not ask for a new file, the user did not either
