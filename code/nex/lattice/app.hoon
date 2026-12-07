@@ -13400,7 +13400,7 @@
   ;<  up=@ud  bind:m  nexus-up
   ;<  dl=search-delta:li  bind:m  read-delta
   =/  nxt=search-delta:li
-    %+  roll  paxs
+    %+  roll  `(list path)`paxs
     |=  [p=path d=_dl]
     (delta-del:li d (crip (pax-str p)))
   (put-file (rf up /idx %delta) [/ %noun] nxt)
