@@ -127,6 +127,7 @@
                 ::  first dot), not the folder name.
                 image+s+'/grubbery/tiles/icon/lattice'
                 href+s+'/apps/lattice'
+                kind+s+'app'
             ==
         ::  alias.json: WHO THIS NEXUS CLAIMS TO BE. The shell reads it and
         ::  enters the claim in its alias book, which is how a peer resolves
