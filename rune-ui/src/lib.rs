@@ -135,14 +135,50 @@ struct PartView {
     grab: view3d::Cam,
     /// A drag slides the view, where it would turn it.
     pan: bool,
+    /// Whether smooth per-vertex normal shading is enabled.
+    smooth: bool,
+    /// Lazily computed world-space smooth normals for `mesh`.
+    smooth_nor: Option<std::sync::Arc<Vec<f32>>>,
     /// The newest picture, and the one before it, shown until the newest is ready.
     pic: Option<rune::Image>,
     was: Option<rune::Image>,
 }
 
+/// Content-addressed render key for an OpenSCAD render: deduplicates renders
+/// across optimistic saves and ship revision bumps when source, `-D` overrides,
+/// and tracked includes have not changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScadKey {
+    name: String,
+    remote: Option<String>,
+    source_hash: u64,
+    defs_hash: u64,
+    includes_sig: u64,
+}
+
+/// Debounce delay in seconds for live Edit-mode OpenSCAD re-renders.
+const SCAD_EDIT_DEBOUNCE: f64 = 0.45;
+/// Debounce delay in seconds for live `-D` slider drags.
+const SCAD_DEF_DEBOUNCE: f64 = 0.1;
+
+/// Deterministic 64-bit FNV-1a hash for OpenSCAD content deduplication.
+fn scad_hash_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn scad_hash_str(s: &str) -> u64 {
+    scad_hash_bytes(0xcbf29ce484222325, s.as_bytes())
+}
+
 /// How big the part's picture is on the page, in points. It is drawn at twice that.
 // ponytail: one size, which fits the page's column in a window 930 points wide or more. Sized to the column if narrow windows matter
 const PART_SIZE: (f32, f32) = (600.0, 360.0);
+/// Size of the 3D viewport when shown beside the editor in Edit mode (same 5:3 aspect ratio).
+const PART_SPLIT_SIZE: (f32, f32) = (460.0, 276.0);
 
 /// The page held beside, as what its kind is drawn from: read once for
 /// each revision, and not on every frame.
@@ -429,6 +465,7 @@ enum Prompt {
     New(TextEdit),
     NewWriter(TextEdit),
     NewSheet(TextEdit),
+    NewScad(TextEdit),
     RenameSheet(usize, TextEdit),
     WriterLink(TextEdit, (usize, usize)),
     Rename(String, TextEdit),
@@ -733,6 +770,8 @@ enum Op {
     /// A page was written beside the one in front: its name, its text when
     /// there is no ship to read it from, and what to say.
     Wrote(String, Option<Page>, String),
+    /// A saved 3D view thumbnail page was written without navigating away from the model.
+    SavedView(String, Page, String),
     /// A file was read for the map in front: its features, and what to say of it.
     MapIn(Vec<serde_json::Value>, String),
     /// The ship's Mapbox token was set or cleared: what to say.
@@ -998,11 +1037,37 @@ struct ShipSession {
     outline_at: Option<usize>,
     back: Option<(bool, String, api::BacklinkSet)>,
     back_req: Latest<Result<(bool, String, api::BacklinkSet), String>>,
-    /// An OpenSCAD page being drawn by this machine's openscad: its name, its revision, and what came of it.
-    scad_req: Latest<(String, u64, scadrun::Drawn)>,
-    /// The OpenSCAD page last asked to be drawn, and what the open one came to.
-    scad_for: Option<(String, u64)>,
-    scad: Option<(String, u64, scadrun::Drawn)>,
+    /// An OpenSCAD page being rendered: its name, content key, result, and any newly fetched runtime status.
+    scad_req: Latest<(String, ScadKey, scadrun::Drawn, Option<api::ScadStatus>)>,
+    /// Cached ship OpenSCAD runtime status so repeated renders/slider drags avoid re-fetching `/scad-status`.
+    scad_status: Option<api::ScadStatus>,
+    /// Cancellation handle for the currently running OpenSCAD child process.
+    scad_cancel: Option<scadrun::Cancel>,
+    /// Dedicated in-flight request slot for 3MF/STL/PNG exports and Save view
+    /// so unrelated `op_req` actions cannot silently cancel an export.
+    scad_export_req: Latest<Result<Op, String>>,
+    /// Cancellation handle for the currently running OpenSCAD export process.
+    scad_export_cancel: Option<scadrun::Cancel>,
+    /// Content key of the OpenSCAD render last requested, and the latest finished result.
+    scad_for: Option<ScadKey>,
+    scad: Option<(String, ScadKey, scadrun::Drawn)>,
+    /// Ephemeral `-D` customizer overrides (for live slider drags and read-only/remote tweaking).
+    scad_defs: HashMap<String, scad::Lit>,
+    /// Page name that `scad_defs` belongs to.
+    scad_defs_for: Option<String>,
+    /// Debounce timestamp and dirty flag for live `-D` slider drags.
+    scad_def_at: f64,
+    scad_def_dirty: bool,
+    /// Resolved included `.scad` page names tracked for automatic re-render on edit.
+    scad_includes: Vec<String>,
+    /// Debounced source text for live Edit-mode OpenSCAD preview.
+    scad_edit_seen: String,
+    scad_edit_text: String,
+    scad_edit_at: f64,
+    /// Whether the live side-by-side 3D preview is shown in Edit mode on `.scad` pages.
+    scad_preview: bool,
+    /// Latest known revision per page from the tree poll, used to detect included-page edits.
+    tree_revs: HashMap<String, u64>,
     /// The part in 3D, and its picture being drawn: the page, the picture's size, its pixels.
     part: Option<PartView>,
     part_req: Latest<(String, u32, u32, Vec<u8>)>,
@@ -1491,8 +1556,22 @@ impl Default for ShipSession {
             back_req: Latest::default(),
             tex_req: Latest::default(),
             scad_req: Latest::default(),
+            scad_status: None,
+            scad_cancel: None,
+            scad_export_req: Latest::default(),
+            scad_export_cancel: None,
             scad_for: None,
             scad: None,
+            scad_defs: HashMap::new(),
+            scad_defs_for: None,
+            scad_def_at: 0.0,
+            scad_def_dirty: false,
+            scad_includes: Vec::new(),
+            scad_edit_seen: String::new(),
+            scad_edit_text: String::new(),
+            scad_edit_at: 0.0,
+            scad_preview: true,
+            tree_revs: HashMap::new(),
             scad_ok: None,
             part: None,
             part_req: Latest::default(),
@@ -1793,7 +1872,14 @@ impl ShipSession {
         self.old_req.cancel();
         self.kept_req.cancel();
         self.back_req.cancel();
+        if let Some(c) = self.scad_cancel.take() {
+            c.cancel();
+        }
+        if let Some(c) = self.scad_export_cancel.take() {
+            c.cancel();
+        }
         self.scad_req.cancel();
+        self.scad_export_req.cancel();
         self.part_req.cancel();
         self.tex_req.cancel();
         self.comments_req.cancel();
@@ -3034,10 +3120,10 @@ fn confirm(s: &mut App) {
         let (name, part, typed) = (name.clone(), *part, t.text.clone());
         set_param(s, &name, |old| match (old, part) {
             (scad::Lit::Str(_), _) => Ok(scad::Lit::Str(typed.clone())),
-            (scad::Lit::Num(_), _) => typed.trim().parse().map(scad::Lit::Num).map_err(|_| "that is not a number".to_owned()),
+            (scad::Lit::Num(_), _) => scad::parse_finite_num(&typed).map(scad::Lit::Num).ok_or_else(|| "that is not a number".to_owned()),
             (scad::Lit::Vector(v), Some(i)) if i < v.len() => {
                 let mut v = v.clone();
-                v[i] = typed.trim().parse().map_err(|_| "that is not a number".to_owned())?;
+                v[i] = scad::parse_finite_num(&typed).ok_or_else(|| "that is not a number".to_owned())?;
                 Ok(scad::Lit::Vector(v))
             }
             _ => Err("that parameter is not typed".to_owned()),
@@ -3174,6 +3260,31 @@ fn confirm(s: &mut App) {
             return;
         }
         let page = Page { name: rn.name.clone(), body: sheet::BLANK_FODS.to_owned(), kind: "fods".into(), rev: 1 };
+        let say = format!("created {}", page.name);
+        match s.conn.clone() {
+            Some(c) => s.op_req.request((c, page, rn), |(c, page, rn)| {
+                c.save_as(&page, None, true)?;
+                if !rn.dnames.is_empty() || !rn.dname.is_empty() {
+                    let _ = c.rename_as(&rn.name, &rn);
+                }
+                Ok(Op::Wrote(page.name, None, say))
+            }),
+            None => applied(s, Op::Wrote(page.name.clone(), Some(page), say)),
+        }
+        return;
+    }
+    if let Prompt::NewScad(t) = &p {
+        let Some(rn) = api::real_name(&t.text) else {
+            s.note = "that name has nothing a path can keep".into();
+            s.prompt = Some(p);
+            return;
+        };
+        if s.names.contains(&rn.name) {
+            s.note = "there is a page of that name".into();
+            s.prompt = Some(p);
+            return;
+        }
+        let page = Page { name: rn.name.clone(), body: scad::BLANK_SCAD.to_owned(), kind: "scad".into(), rev: 1 };
         let say = format!("created {}", page.name);
         match s.conn.clone() {
             Some(c) => s.op_req.request((c, page, rn), |(c, page, rn)| {
@@ -3343,7 +3454,7 @@ fn confirm(s: &mut App) {
                     Op::Deleted(n) if page => c.delete(n)?,
                     Op::Deleted(n) => c.delete_tree(n)?,
                     Op::Shared(n, mode) => c.share(n, mode)?,
-                    Op::MoveTimedOut(..) | Op::Cored(..) | Op::Restored(..) | Op::Tagged(..) | Op::Granted(..) | Op::Ungranted(..) | Op::Grouped(..) | Op::SharedDir(..) | Op::Sensed(..) | Op::Commented(..) | Op::Posted(..) | Op::SentRemote(..) | Op::Asked(..) | Op::Templated(..) | Op::Uploaded(..) | Op::Said(..) | Op::Wrote(..) | Op::Tokened(..) | Op::MapIn(..) | Op::Marks(..) | Op::Linked(..) | Op::Unlinked(..) | Op::Forgot(..) | Op::Know(..) => {}
+                    Op::MoveTimedOut(..) | Op::Cored(..) | Op::Restored(..) | Op::Tagged(..) | Op::Granted(..) | Op::Ungranted(..) | Op::Grouped(..) | Op::SharedDir(..) | Op::Sensed(..) | Op::Commented(..) | Op::Posted(..) | Op::SentRemote(..) | Op::Asked(..) | Op::Templated(..) | Op::Uploaded(..) | Op::Said(..) | Op::Wrote(..) | Op::SavedView(..) | Op::Tokened(..) | Op::MapIn(..) | Op::Marks(..) | Op::Linked(..) | Op::Unlinked(..) | Op::Forgot(..) | Op::Know(..) => {}
                 }
                 Ok(op)
             });
@@ -3685,6 +3796,16 @@ fn applied(s: &mut App, op: Op) {
             s.land = Some(name);
             s.resync = true;
         }
+        Op::SavedView(name, page, say) => {
+            s.note = say;
+            if !s.names.contains(&name) {
+                s.names.push(name.clone());
+            }
+            s.cache.insert(name, page);
+            redraw_tree(s, false);
+            s.resync = true;
+            return;
+        }
         Op::Templated(name) => {
             s.tmpl = None;
             s.note = format!("made {name} from a template");
@@ -3984,6 +4105,7 @@ fn setup_session(s: &mut App, waker: Waker) {
     s.trash_req.set_waker(waker.clone());
     s.tex_req.set_waker(waker.clone());
     s.scad_req.set_waker(waker.clone());
+    s.scad_export_req.set_waker(waker.clone());
     s.part_req.set_waker(waker.clone());
     s.asks_req.set_waker(waker.clone());
     s.waiting_req.set_waker(waker.clone());
@@ -4340,9 +4462,79 @@ fn read_md<'a>(s: &'a App, p: &'a Page) -> Option<&'a str> {
     s.read_as.as_ref().filter(|(n, rev, _)| *n == p.name && *rev == p.rev).map(|(_, _, t)| t.as_str())
 }
 
+/// Returns the active OpenSCAD source text for `p`: the debounced edit buffer
+/// while editing, or the page body while reading.
+fn scad_active_text<'a>(s: &'a App, p: &'a Page) -> &'a str {
+    if s.editing && p.kind == "scad" && !s.memory {
+        &s.scad_edit_text
+    } else {
+        &p.body
+    }
+}
+
+/// Active `-D name=value` override arguments in deterministic sorted order.
+fn scad_active_defs(s: &App) -> Vec<String> {
+    let mut keys: Vec<&String> = s.scad_defs.keys().collect();
+    keys.sort();
+    keys.into_iter().filter_map(|k| s.scad_defs.get(k).map(|v| scad::define_arg(k, v))).collect()
+}
+
+/// Computes the content-addressed render key for `p` and `text`, incorporating
+/// active `-D` overrides and the revisions/hashes of tracked included pages.
+fn scad_key_for(s: &App, p: &Page, text: &str) -> ScadKey {
+    let remote = s.remote.as_ref().map(|r| format!("{}/{}", r.host, r.path));
+    let source_hash = scad_hash_str(text);
+    let defs_hash = {
+        let mut h = 0xcbf29ce484222325u64;
+        for d in scad_active_defs(s) {
+            h = scad_hash_bytes(h, d.as_bytes());
+            h = scad_hash_bytes(h, &[0]);
+        }
+        h
+    };
+    let includes_sig = if s.remote.is_some() {
+        0
+    } else {
+        let dir = p.name.rsplit_once('/').map_or("", |(d, _)| d);
+        let mut inc_names: Vec<String> = s.scad_includes.clone();
+        for inc in scad::scan_includes(text) {
+            if let Ok((page, _)) = scad::resolve_ref(dir, &inc.path) {
+                inc_names.push(page);
+            }
+        }
+        inc_names.sort();
+        inc_names.dedup();
+        let mut h = 0xcbf29ce484222325u64;
+        for inc in inc_names {
+            h = scad_hash_bytes(h, inc.as_bytes());
+            h = scad_hash_bytes(h, &[1]);
+            if let Some(c) = s.cache.get(&inc) {
+                h = scad_hash_bytes(h, &c.rev.to_le_bytes());
+                h = scad_hash_bytes(h, &scad_hash_str(&c.body).to_le_bytes());
+            }
+            if let Some(&tr) = s.tree_revs.get(&inc) {
+                h = scad_hash_bytes(h, &[2]);
+                h = scad_hash_bytes(h, &tr.to_le_bytes());
+            }
+        }
+        h
+    };
+    ScadKey { name: p.name.clone(), remote, source_hash, defs_hash, includes_sig }
+}
+
+/// Cancels any in-flight OpenSCAD render child process and drops pending results.
+fn cancel_scad(s: &mut App) {
+    if let Some(c) = s.scad_cancel.take() {
+        c.cancel();
+    }
+    s.scad_req.cancel();
+}
+
 /// Saves the part in front as a file named in the save dialog: the STL
 /// it was drawn from, a 3MF that openscad makes then, or a PNG of the
-/// view as it is turned, at twice its size on the page.
+/// view as it is turned, at twice its size on the page. Runs on its own
+/// dedicated `scad_export_req` slot so unrelated `op_req` actions never
+/// silently abort an in-progress export.
 fn export_part(s: &mut App, tx: &mut Tx, ext: &'static str) {
     let Some(p) = s.open.clone().filter(|p| p.kind == "scad") else { return };
     let leaf = p.name.rsplit('/').next().unwrap_or("part").to_owned();
@@ -4356,20 +4548,24 @@ fn export_part(s: &mut App, tx: &mut Tx, ext: &'static str) {
                 return;
             }
         };
-        let now = |x: &(String, u64, scadrun::Drawn)| x.0 == p.name && x.1 == p.rev;
+        let active_text = scad_active_text(s, &p).to_owned();
+        let key = scad_key_for(s, &p, &active_text);
         match ext {
-            "stl" => match s.scad.as_ref().filter(|x| now(x)).and_then(|x| x.2.stl.clone()) {
+            "stl" => match s.scad.as_ref().filter(|x| x.1 == key).and_then(|x| x.2.stl.clone()) {
                 Some(stl) => write_file(s, path, stl),
                 None => s.note = "there is no part to save yet".into(),
             },
             "png" => {
-                let Some(v) = s.part.as_ref().filter(|v| v.name == p.name) else {
+                let Some((mesh, cam, smooth_nor)) = s.part.as_ref().filter(|v| v.name == p.name).map(|v| (v.mesh.clone(), v.cam, v.smooth.then(|| v.smooth_nor.clone()).flatten())) else {
                     s.note = "there is no part to save yet".into();
                     return;
                 };
                 let (w, h) = ((PART_SIZE.0 * 2.0) as u32, (PART_SIZE.1 * 2.0) as u32);
-                s.op_req.request((path, v.mesh.clone(), v.cam), move |(path, mesh, cam)| {
-                    let shot = scadrun::png(w, h, &view3d::render(&mesh, &cam, w as usize, h as usize)).ok_or("the picture could not be made")?;
+                if let Some(c) = s.scad_export_cancel.take() {
+                    c.cancel();
+                }
+                s.scad_export_req.request((path, mesh, cam, smooth_nor), move |(path, mesh, cam, smooth_nor)| {
+                    let shot = scadrun::png(w, h, &view3d::render_with(&mesh, &cam, w as usize, h as usize, smooth_nor.as_deref().map(Vec::as_slice))).ok_or("the picture could not be made")?;
                     Ok(Op::Said(match std::fs::write(&path, shot) {
                         Ok(()) => format!("saved to {}", path.display()),
                         Err(e) => format!("not saved to {}: {e}", path.display()),
@@ -4377,18 +4573,50 @@ fn export_part(s: &mut App, tx: &mut Tx, ext: &'static str) {
                 });
             }
             _ => {
-                // openscad runs again for this, with the pages it includes read as they were for the drawing.
+                // Dedicated export slot with cancellation and trust enforcement.
                 // Never resolve a remote ship's (or link page's) includes against this owner's private ship pages.
-                let untrusted = s.remote.is_some() || s.links.contains_key(&p.name);
-                s.note = format!("making the {}", ext.to_uppercase());
-                let conn = s.conn.clone().filter(|_| !untrusted);
-                let local: HashMap<String, String> = if untrusted || conn.is_some() { HashMap::new() } else { s.cache.values().filter(|x| x.kind == "scad").map(|x| (x.name.clone(), x.body.clone())).collect() };
-                s.op_req.request((path, p.clone(), conn, local), move |(path, p, conn, local)| {
-                    let read = |page: &str| match &conn {
-                        Some(c) => c.page(page).ok().filter(|p| p.kind == "scad").map(|p| p.body),
-                        None => local.get(page).cloned(),
+                s.note = format!("making the {}\u{2026}", ext.to_uppercase());
+                if let Some(c) = s.scad_export_cancel.take() {
+                    c.cancel();
+                }
+                let cancel = scadrun::Cancel::new();
+                s.scad_export_cancel = Some(cancel.clone());
+                let trust = if s.remote.is_some() || s.links.contains_key(&p.name) { scadrun::Trust::Remote } else { scadrun::Trust::Own };
+                let conn = s.conn.clone();
+                let status = s.scad_status.clone().or_else(|| s.settings.as_ref().and_then(|st| st.scad.clone()));
+                let defs = scad_active_defs(s);
+                let local: HashMap<String, (u64, String)> = if trust == scadrun::Trust::Remote {
+                    HashMap::new()
+                } else {
+                    s.cache.values().filter(|x| x.kind == "scad").map(|x| (x.name.clone(), (x.rev, x.body.clone()))).collect()
+                };
+                let tree_revs = if trust == scadrun::Trust::Remote { HashMap::new() } else { s.tree_revs.clone() };
+                s.scad_export_req.request((path, p.name.clone(), active_text, trust, conn, status, defs, local, tree_revs, cancel), move |(path, name, text, trust, conn, status, defs, local, tree_revs, cancel)| {
+                    let read = |page: &str| {
+                        if trust == scadrun::Trust::Remote {
+                            return None;
+                        }
+                        if let Some((rev, body)) = local.get(page) {
+                            if tree_revs.get(page).is_none_or(|&tr| tr <= *rev) {
+                                return Some(body.clone());
+                            }
+                        }
+                        match &conn {
+                            Some(c) => c.page(page).ok().filter(|p| p.kind == "scad").map(|p| p.body),
+                            None => local.get(page).map(|(_, b)| b.clone()),
+                        }
                     };
-                    Ok(Op::Said(match scadrun::export(&p.name, &p.body, read, ext) {
+                    let opts = scadrun::RunOpts {
+                        trust,
+                        defs: &defs,
+                        cancel: &cancel,
+                        conn: conn.as_ref(),
+                        status: status.as_ref(),
+                        wasm_runtime: None,
+                        wasm_host: None,
+                        timeout: scadrun::TIMEOUT,
+                    };
+                    Ok(Op::Said(match scadrun::export_with(&name, &text, read, ext, &opts) {
                         Err(why) => why,
                         Ok(file) => match std::fs::write(&path, file) {
                             Ok(()) => format!("saved to {}", path.display()),
@@ -4401,51 +4629,177 @@ fn export_part(s: &mut App, tx: &mut Tx, ext: &'static str) {
     });
 }
 
+/// Saves a PNG of the current 3D view as a companion `<name>-view` HTML thumbnail
+/// page on the ship, matching `ui-src/scad/shell.js::snap`. Refuses to overwrite
+/// an existing `<name>-view` page that was not saved by this feature.
+fn save_view_part(s: &mut App) {
+    let Some(p) = s.open.clone().filter(|p| p.kind == "scad") else { return };
+    if s.remote.is_some() || s.anon || s.memory {
+        s.note = "saving a view needs your own ship".into();
+        return;
+    }
+    let Some(v) = s.part.as_ref().filter(|v| v.name == p.name) else {
+        s.note = "there is no part to save yet".into();
+        return;
+    };
+    let out_name = scadrun::view_page_name(&p.name);
+    let (w, h) = ((PART_SIZE.0 * 2.0) as u32, (PART_SIZE.1 * 2.0) as u32);
+    let smooth_nor = v.smooth.then(|| v.smooth_nor.clone()).flatten();
+    let mesh = v.mesh.clone();
+    let cam = v.cam;
+    s.note = "saving the view\u{2026}".into();
+    match s.conn.clone() {
+        Some(c) => {
+            if let Some(cancel) = s.scad_export_cancel.take() {
+                cancel.cancel();
+            }
+            let src_name = p.name.clone();
+            s.scad_export_req.request((c, src_name, out_name, mesh, cam, smooth_nor), move |(c, src_name, out_name, mesh, cam, smooth_nor)| {
+                let px = view3d::render_with(&mesh, &cam, w as usize, h as usize, smooth_nor.as_deref().map(Vec::as_slice));
+                let shot = scadrun::png(w, h, &px).ok_or("the picture could not be made")?;
+                let existing = match c.page(&out_name) {
+                    Ok(ep) => {
+                        if !scadrun::can_replace_view_page(&ep.kind, &ep.body, &src_name) {
+                            return Err(format!("{out_name} is a page of your own, not a saved view. Rename it to save a view here."));
+                        }
+                        Some(ep.rev)
+                    }
+                    Err(e) if e.starts_with("404") => None,
+                    Err(e) => return Err(format!("could not check {out_name}: {e}")),
+                };
+                let body = scadrun::view_page_html(&src_name, &shot);
+                let page = Page { name: out_name.clone(), body, kind: "html".into(), rev: existing.unwrap_or(0) };
+                let rev = c.save_as(&page, existing, existing.is_none())?;
+                Ok(Op::SavedView(out_name.clone(), Page { rev, ..page }, format!("saved the view as {out_name}")))
+            });
+        }
+        None => {
+            if let Some(ep) = s.cache.get(&out_name) {
+                if !scadrun::can_replace_view_page(&ep.kind, &ep.body, &p.name) {
+                    s.note = format!("{out_name} is a page of your own, not a saved view. Rename it to save a view here.");
+                    return;
+                }
+            }
+            let px = view3d::render_with(&mesh, &cam, w as usize, h as usize, smooth_nor.as_deref().map(Vec::as_slice));
+            let Some(shot) = scadrun::png(w, h, &px) else {
+                s.note = "the picture could not be made".into();
+                return;
+            };
+            let rev = s.cache.get(&out_name).map_or(1, |ep| ep.rev + 1);
+            let page = Page { name: out_name.clone(), body: scadrun::view_page_html(&p.name, &shot), kind: "html".into(), rev };
+            if !s.names.contains(&out_name) {
+                s.names.push(out_name.clone());
+            }
+            s.cache.insert(out_name.clone(), page);
+            redraw_tree(s, false);
+            s.note = format!("saved the view as {out_name}");
+        }
+    }
+}
+
 /// Asks for the part's picture from where the camera now is. It is
 /// drawn on a thread of its own, and only the newest asked for is kept.
 fn draw_part(s: &mut App) {
     let Some(v) = &s.part else { return };
     let (w, h) = ((PART_SIZE.0 * 2.0) as u32, (PART_SIZE.1 * 2.0) as u32);
-    s.part_req.request((v.name.clone(), v.mesh.clone(), v.cam), move |(name, mesh, cam)| {
-        let px = view3d::render(&mesh, &cam, w as usize, h as usize);
+    let smooth_nor = v.smooth.then(|| v.smooth_nor.clone()).flatten();
+    s.part_req.request((v.name.clone(), v.mesh.clone(), v.cam, smooth_nor), move |(name, mesh, cam, smooth_nor)| {
+        let px = view3d::render_with(&mesh, &cam, w as usize, h as usize, smooth_nor.as_deref().map(Vec::as_slice));
         (name, w, h, px)
     });
 }
 
 /// Whether the open OpenSCAD page is drawn without being asked: one of
-/// this ship's own. A page of another ship runs a program on this
-/// machine over text someone else wrote, so it waits for a yes.
+/// this ship's own. A page of another ship waits for a yes before running
+/// the sandboxed WASM runtime over its text.
 fn scad_draws(s: &App, p: &Page) -> bool {
     let untrusted = s.remote.is_some() || s.links.contains_key(&p.name);
     p.kind == "scad" && !s.memory && (!untrusted || s.scad_ok.as_deref() == Some(p.name.as_str()))
 }
 
-/// Keeps the drawn part in step with the open page: openscad runs on a
-/// thread of its own, once for each revision. The pages it includes
-/// are read from the ship there, or from the sample pages.
+/// Keeps the drawn part in step with the open page: renders off-thread,
+/// deduplicated by source + `-D` overrides + tracked includes hash so
+/// optimistic customizer saves and ship revision bumps never double-spawn.
+/// Any superseded child process is cancelled immediately.
 fn sync_scad(s: &mut App) {
-    let Some((now, body)) = s.open.as_ref().filter(|p| scad_draws(s, p)).map(|p| ((p.name.clone(), p.rev), p.body.clone())) else {
-        if !s.open.as_ref().is_some_and(|p| p.kind == "scad") {
-            (s.scad_for, s.scad, s.part) = (None, None, None);
-        }
+    let Some(p) = s.open.clone().filter(|p| p.kind == "scad" && !s.memory) else {
+        cancel_scad(s);
+        (s.scad_for, s.scad, s.part) = (None, None, None);
+        s.scad_defs.clear();
+        s.scad_defs_for = None;
+        s.scad_includes.clear();
         return;
     };
-    if s.scad_for.as_ref() == Some(&now) {
+    if s.scad_defs_for.as_deref() != Some(p.name.as_str()) {
+        cancel_scad(s);
+        s.scad_defs.clear();
+        s.scad_defs_for = Some(p.name.clone());
+        s.scad_includes.clear();
+        s.scad_for = None;
+        if s.part.as_ref().is_some_and(|v| v.name != p.name) {
+            s.part = None;
+        }
+    }
+    if !scad_draws(s, &p) {
         return;
     }
-    s.scad_for = Some(now.clone());
-    // with no ship the pages in hand are all there are: the OpenSCAD ones go with the request.
+    let text = scad_active_text(s, &p).to_owned();
+    let key = scad_key_for(s, &p, &text);
+    if s.scad_for.as_ref() == Some(&key) {
+        return;
+    }
+    // Kill any superseded openscad child before starting the next render.
+    if let Some(c) = s.scad_cancel.take() {
+        c.cancel();
+    }
+    let cancel = scadrun::Cancel::new();
+    s.scad_cancel = Some(cancel.clone());
+    s.scad_for = Some(key.clone());
+    let trust = if s.remote.is_some() || s.links.contains_key(&p.name) { scadrun::Trust::Remote } else { scadrun::Trust::Own };
+    let conn = s.conn.clone();
+    let status = s.scad_status.clone().or_else(|| s.settings.as_ref().and_then(|st| st.scad.clone()));
+    let defs = scad_active_defs(s);
     // Never resolve a remote ship's (or link page's) includes against this owner's private ship pages.
-    let untrusted = s.remote.is_some() || s.links.contains_key(&now.0);
-    let conn = s.conn.clone().filter(|_| !untrusted);
-    let local: HashMap<String, String> = if untrusted || conn.is_some() { HashMap::new() } else { s.cache.values().filter(|x| x.kind == "scad").map(|x| (x.name.clone(), x.body.clone())).collect() };
-    s.scad_req.request((now, body, conn, local), |((name, rev), text, conn, local)| {
-        let read = |page: &str| match &conn {
-            Some(c) => c.page(page).ok().filter(|p| p.kind == "scad").map(|p| p.body),
-            None => local.get(page).cloned(),
+    let local: HashMap<String, (u64, String)> = if trust == scadrun::Trust::Remote {
+        HashMap::new()
+    } else {
+        s.cache.values().filter(|x| x.kind == "scad").map(|x| (x.name.clone(), (x.rev, x.body.clone()))).collect()
+    };
+    let tree_revs = if trust == scadrun::Trust::Remote { HashMap::new() } else { s.tree_revs.clone() };
+    let name = p.name.clone();
+    s.scad_req.request((name, key, text, trust, conn, status, defs, local, tree_revs, cancel), |(name, key, text, trust, conn, status, defs, local, tree_revs, cancel)| {
+        let fetched_status = if status.is_none() && (trust == scadrun::Trust::Remote || scadrun::locate().is_none()) {
+            conn.as_ref().and_then(|c| c.scad_status().ok())
+        } else {
+            None
         };
-        let drawn = scadrun::draw(&name, &text, read);
-        (name, rev, drawn)
+        let eff_status = status.as_ref().or(fetched_status.as_ref());
+        let read = |page: &str| {
+            if trust == scadrun::Trust::Remote {
+                return None;
+            }
+            if let Some((rev, body)) = local.get(page) {
+                if tree_revs.get(page).is_none_or(|&tr| tr <= *rev) {
+                    return Some(body.clone());
+                }
+            }
+            match &conn {
+                Some(c) => c.page(page).ok().filter(|p| p.kind == "scad").map(|p| p.body),
+                None => local.get(page).map(|(_, b)| b.clone()),
+            }
+        };
+        let opts = scadrun::RunOpts {
+            trust,
+            defs: &defs,
+            cancel: &cancel,
+            conn: conn.as_ref(),
+            status: eff_status,
+            wasm_runtime: None,
+            wasm_host: None,
+            timeout: scadrun::TIMEOUT,
+        };
+        let drawn = scadrun::draw_with(&name, &text, read, &opts);
+        (name, key, drawn, fetched_status)
     });
 }
 
@@ -6525,15 +6879,45 @@ fn sheet_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
-/// What drawing the open OpenSCAD page came to: a line that says so,
-/// and the console under it when openscad said anything.
-fn scad_view(s: &App, p: &Page, k: &Kit) -> El {
+/// Maps a horizontal drag coordinate `x` across track width `w` to a value
+/// in `[lo, hi]`, snapped to `step` when `step > 0.0`.
+fn scad_slider_value(lo: f64, hi: f64, step: f64, x: f32, w: f32) -> f64 {
+    if !(lo.is_finite() && hi.is_finite() && hi > lo) {
+        return lo;
+    }
+    let usable = (w - 12.0).max(1.0);
+    let frac = f64::from(((x - 6.0) / usable).clamp(0.0, 1.0));
+    let raw = lo + frac * (hi - lo);
+    let snapped = if step.is_finite() && step > 0.0 {
+        lo + ((raw - lo) / step).round() * step
+    } else {
+        raw
+    };
+    snapped.clamp(lo, hi)
+}
+
+/// What drawing the open OpenSCAD page came to: a status line (keeping the last
+/// good 3D view visible with a subtle rendering indicator while re-rendering),
+/// the interactive 3D viewport and toolbar (including Smooth shading and Save
+/// view), and the error/warning console with clickable line jumps.
+fn scad_view(s: &App, p: &Page, compact: bool, k: &Kit) -> El {
     let c = &k.c;
     let mut out = col().key("scad-part").w_full().gap(6.0);
     if !scad_draws(s, p) {
         let name = p.name.clone();
+        let notice = match scadrun::cached_wasm_host_kind() {
+            Some(scadrun::WasmHostKind::Deno) => {
+                "This page is another ship's. Drawing it runs the ship's pinned OpenSCAD WASM runtime in Deno's sandbox over its text."
+            }
+            Some(scadrun::WasmHostKind::NodePermission | scadrun::WasmHostKind::NodeExperimentalPermission) => {
+                "This page is another ship's. Drawing it runs the ship's pinned OpenSCAD WASM runtime under Node's permission model (weaker than Deno's sandbox)."
+            }
+            None => {
+                "This page is another ship's. Drawing it runs the ship's pinned OpenSCAD WASM runtime over its text (sandboxed in Deno or browser Web Worker; Node --permission is weaker)."
+            }
+        };
         return out.child(
-            row().gap(10.0).center_y().child(text("This page is another ship's. Drawing it runs OpenSCAD on this machine over its text.").font(k.ty.small).color(c.text_muted).wrap().grow(1.0).min_w(0.0)).child(
+            row().gap(10.0).center_y().child(text(notice).font(k.ty.small).color(c.text_muted).wrap().grow(1.0).min_w(0.0)).child(
                 Button::new("Draw it")
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut App| {
@@ -6545,16 +6929,21 @@ fn scad_view(s: &App, p: &Page, k: &Kit) -> El {
             ),
         );
     }
-    let Some((_, _, d)) = s.scad.as_ref().filter(|(n, rev, _)| *n == p.name && *rev == p.rev) else {
-        return out.child(text("rendering\u{2026}").key("scad-status").font(k.ty.small).color(c.text_muted));
+    let drawn = s.scad.as_ref().filter(|(n, _, _)| *n == p.name);
+    let rendering = s.scad_req.is_pending() || drawn.is_none_or(|(_, dk, _)| s.scad_for.as_ref() != Some(dk));
+    let (status_text, status_bad) = match drawn {
+        Some((_, _, d)) if rendering => (format!("{} \u{b7} rendering\u{2026}", d.status), d.bad),
+        Some((_, _, d)) => (d.status.clone(), d.bad),
+        None => ("rendering\u{2026}".to_owned(), false),
     };
-    out = out.child(text(d.status.clone()).key("scad-status").font(k.ty.small).color(if d.bad { c.danger.icon } else { c.text_muted }).wrap());
-    // the part in 3D: drag to turn it, or to slide it with Pan on, and the wheel steps nearer and further
+    out = out.child(text(status_text).key("scad-status").font(k.ty.small).color(if status_bad { c.danger.icon } else { c.text_muted }).wrap());
+    let (vw, vh) = if compact { PART_SPLIT_SIZE } else { PART_SIZE };
+    // the part in 3D: keep last rendered view visible while re-rendering or during transient edit errors
     if let Some(v) = s.part.as_ref().filter(|v| v.name == p.name) {
         let ready = |i: &&rune::Image| i.is_ready() && i.error().is_none();
         let mut view = el()
             .key("scad-3d")
-            .size(PART_SIZE.0, PART_SIZE.1)
+            .size(vw, vh)
             .radius(k.radius.md)
             .fill(c.layer_01)
             .label("The part in 3D. Drag to turn it")
@@ -6577,35 +6966,69 @@ fn scad_view(s: &App, p: &Page, k: &Kit) -> El {
                 true
             });
         if let Some(pic) = v.pic.as_ref().filter(ready).or(v.was.as_ref().filter(ready)) {
-            view = view.child(el().key("scad-3d-pic").absolute(0.0, 0.0).size(PART_SIZE.0, PART_SIZE.1).pixels(pic.pixels()).a11y_hidden());
+            view = view.child(el().key("scad-3d-pic").absolute(0.0, 0.0).size(vw, vh).pixels(pic.pixels()).a11y_hidden());
+        }
+        if rendering {
+            view = view.child(
+                el()
+                    .key("scad-3d-busy")
+                    .absolute(vw - 96.0, 6.0)
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(k.radius.sm)
+                    .fill(c.bg_base.alpha(0.8))
+                    .child(text("rendering\u{2026}").font(k.ty.small).color(c.text_muted)),
+            );
         }
         let pan = v.pan;
-        out = out.child(view).child(
-            row()
-                .key("scad-3d-tools")
-                .gap(4.0)
-                .center_y()
-                .child(Button::new("Fit").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("See the whole part").on_press(|s: &mut App| {
-                    if let Some(v) = &mut s.part {
-                        let mesh = v.mesh.clone();
-                        v.cam.fit(&mesh);
+        let smooth = v.smooth;
+        let can_save_view = s.remote.is_none() && !s.anon && !s.memory;
+        let mut tools = row()
+            .key("scad-3d-tools")
+            .gap(4.0)
+            .center_y()
+            .flex_wrap()
+            .child(Button::new("Fit").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("See the whole part").on_press(|s: &mut App| {
+                if let Some(v) = &mut s.part {
+                    let mesh = v.mesh.clone();
+                    v.cam.fit(&mesh);
+                }
+                draw_part(s);
+            }).build(k).key("scad-fit"))
+            .child(Button::new("Pan").control_size(ControlSize::Small).variant(if pan { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).help("A drag slides the view, where it would turn it").on_press(|s: &mut App| {
+                if let Some(v) = &mut s.part {
+                    v.pan = !v.pan;
+                }
+            }).build(k).key("scad-pan"))
+            .child(Button::new("Smooth").control_size(ControlSize::Small).variant(if smooth { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).help("Smooth or flat shading").on_press(|s: &mut App| {
+                if let Some(v) = &mut s.part {
+                    v.smooth = !v.smooth;
+                    if v.smooth && v.smooth_nor.is_none() && v.mesh.tris <= 300_000 {
+                        v.smooth_nor = Some(std::sync::Arc::new(view3d::smooth_normals(&v.mesh)));
                     }
-                    draw_part(s);
-                }).build(k).key("scad-fit"))
-                .child(Button::new("Pan").control_size(ControlSize::Small).variant(if pan { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).help("A drag slides the view, where it would turn it").on_press(|s: &mut App| {
-                    if let Some(v) = &mut s.part {
-                        v.pan = !v.pan;
-                    }
-                }).build(k).key("scad-pan"))
-                .child(Divider::vertical().build(k))
-                .child(Button::new("STL").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Download the part as STL").on_press_tx(|s: &mut App, tx: &mut Tx| export_part(s, tx, "stl")).build(k).key("scad-stl"))
-                .child(Button::new("3MF").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Download the part as 3MF").on_press_tx(|s: &mut App, tx: &mut Tx| export_part(s, tx, "3mf")).build(k).key("scad-3mf"))
-                .child(Button::new("PNG").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Download a PNG of this view").on_press_tx(|s: &mut App, tx: &mut Tx| export_part(s, tx, "png")).build(k).key("scad-png")),
-        );
+                }
+                draw_part(s);
+            }).build(k).key("scad-smooth"))
+            .child(Divider::vertical().build(k))
+            .child(Button::new("STL").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Download the part as STL").on_press_tx(|s: &mut App, tx: &mut Tx| export_part(s, tx, "stl")).build(k).key("scad-stl"))
+            .child(Button::new("3MF").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Download the part as 3MF").on_press_tx(|s: &mut App, tx: &mut Tx| export_part(s, tx, "3mf")).build(k).key("scad-3mf"))
+            .child(Button::new("PNG").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Download a PNG of this view").on_press_tx(|s: &mut App, tx: &mut Tx| export_part(s, tx, "png")).build(k).key("scad-png"));
+        if can_save_view {
+            tools = tools.child(
+                Button::new("Save view")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .help("Save a PNG of this view as a thumbnail page beside this model")
+                    .on_press(save_view_part)
+                    .build(k)
+                    .key("scad-save-view"),
+            );
+        }
+        out = out.child(view).child(tools);
     }
-    if !d.lines.is_empty() {
+    if let Some((_, _, d)) = drawn.filter(|(_, _, d)| !d.lines.is_empty()) {
         let main_file = format!("{}{}.scad", scad::ROOT, p.name);
-        let can_edit = s.old.is_none() && usable(s, "edit");
+        let can_edit = s.old.is_none() && (s.editing || usable(s, "edit"));
         let mut con = col().key("scad-console").w_full().gap(2.0).padding(8.0).radius(k.radius.md).fill(c.layer_01).child(text(d.head.clone()).font(k.ty.small_medium).color(c.text_muted));
         // a model that echoes without end is not drawn to its last line
         for (i, (level, line)) in d.lines.iter().take(200).enumerate() {
@@ -6627,7 +7050,7 @@ fn scad_view(s: &App, p: &Page, k: &Kit) -> El {
                             Button::new(format!("line {ln}"))
                                 .control_size(ControlSize::Small)
                                 .variant(ButtonVariant::Ghost)
-                                .help(format!("Open editor at line {ln}"))
+                                .help(format!("Jump editor to line {ln}"))
                                 .on_press_tx(move |s: &mut App, tx: &mut Tx| jump_scad_line(s, ln, tx))
                                 .build(k)
                                 .key(format!("scad-jump-{i}")),
@@ -6679,20 +7102,43 @@ fn jump_scad_line(s: &mut App, line_1based: usize, tx: &mut Tx) {
     tx.focus_when_shown(FIELD, false);
 }
 
-/// Gives an OpenSCAD parameter of the open page a new value, worked
-/// out from the one it has, and saves the page: its line is rewritten
-/// and nothing else. A number is kept inside its range.
+/// Sets an ephemeral `-D` preview override for a parameter (used during live
+/// slider drags without rewriting the `.scad` file on every drag pixel).
+fn preview_param(s: &mut App, name: &str, value: scad::Lit) {
+    let Some(page_name) = s.open.as_ref().filter(|p| p.kind == "scad").map(|p| p.name.clone()) else { return };
+    if s.scad_defs_for.as_deref() != Some(page_name.as_str()) {
+        s.scad_defs.clear();
+        s.scad_defs_for = Some(page_name);
+    }
+    s.scad_defs.insert(name.to_owned(), value);
+    s.scad_def_dirty = true;
+}
+
+/// Gives an OpenSCAD parameter of the open page a new value. When editable,
+/// rewrites only the parameter's line in the editor buffer (in Edit mode) or
+/// saves the page (in Read mode). On read-only or remote pages, stores an
+/// ephemeral `-D` override in memory and re-renders.
 fn set_param(s: &mut App, name: &str, change: impl Fn(&scad::Lit) -> Result<scad::Lit, String>) {
     let Some(p) = s.open.clone().filter(|p| p.kind == "scad") else { return };
-    if !page_changes(s) {
-        s.note = "this page is not changed here".into();
-        return;
-    }
-    let Some(param) = scad::parse_params(&p.body).into_iter().find(|x| x.name == name) else { return };
+    let source = if s.editing { s.edit.text.clone() } else { p.body.clone() };
+    let Some(param) = scad::parse_params(&source).into_iter().find(|x| x.name == name) else { return };
+    let current = s.scad_defs.get(name).unwrap_or(&param.value);
     let clamp = |n: f64| n.clamp(param.min.unwrap_or(f64::MIN), param.max.unwrap_or(f64::MAX).max(param.min.unwrap_or(f64::MIN)));
-    let value = match change(&param.value) {
-        Ok(scad::Lit::Num(n)) => scad::Lit::Num(clamp(n)),
-        Ok(scad::Lit::Vector(v)) => scad::Lit::Vector(v.into_iter().map(clamp).collect()),
+    let value = match change(current) {
+        Ok(scad::Lit::Num(n)) => {
+            if !n.is_finite() {
+                s.note = "not changed: that is not a number".into();
+                return;
+            }
+            scad::Lit::Num(clamp(n))
+        }
+        Ok(scad::Lit::Vector(v)) => {
+            if v.iter().any(|n| !n.is_finite()) {
+                s.note = "not changed: that is not a number".into();
+                return;
+            }
+            scad::Lit::Vector(v.into_iter().map(clamp).collect())
+        }
         // a string is no longer than its comment lets it be
         Ok(scad::Lit::Str(t)) => scad::Lit::Str(t.chars().take(param.max_length.map_or(usize::MAX, |m| m.max(0.0) as usize)).collect()),
         Ok(v) => v,
@@ -6701,17 +7147,72 @@ fn set_param(s: &mut App, name: &str, change: impl Fn(&scad::Lit) -> Result<scad
             return;
         }
     };
+    if s.editing {
+        s.scad_defs.remove(name);
+        s.scad_def_dirty = false;
+        match scad::set_param(&s.edit.text, &param, &value) {
+            None => s.note = "not changed: that line is not as it was read".into(),
+            Some(body) if body == s.edit.text => sync_scad(s),
+            Some(body) => {
+                let mut caret = s.edit.focus.min(body.len());
+                while caret > 0 && !body.is_char_boundary(caret) {
+                    caret -= 1;
+                }
+                // Apply only the changed span on the existing TextEdit so Ctrl+Z undo history survives.
+                let old = s.edit.text.clone();
+                let pre = old.bytes().zip(body.bytes()).take_while(|(a, b)| a == b).count();
+                let mut start = pre;
+                while start > 0 && (!old.is_char_boundary(start) || !body.is_char_boundary(start)) {
+                    start -= 1;
+                }
+                let suf = old[start..].bytes().rev().zip(body[start..].bytes().rev()).take_while(|(a, b)| a == b).count();
+                let mut old_end = old.len() - suf;
+                let mut new_end = body.len() - suf;
+                while old_end < old.len() && (!old.is_char_boundary(old_end) || !body.is_char_boundary(new_end)) {
+                    old_end += 1;
+                    new_end += 1;
+                }
+                s.edit.undo_group(|ed| {
+                    ed.set_selection(start, old_end);
+                    ed.insert(&body[start..new_end]);
+                });
+                s.edit.set_caret(caret);
+                s.scad_edit_seen = body.clone();
+                s.scad_edit_text = body;
+                s.scad_edit_at = 0.0;
+                sync_scad(s);
+            }
+        }
+        return;
+    }
+    if !page_changes(s) {
+        // Read-only or remote page: keep ephemeral -D override in memory and re-render.
+        if s.scad_defs_for.as_deref() != Some(p.name.as_str()) {
+            s.scad_defs.clear();
+            s.scad_defs_for = Some(p.name.clone());
+        }
+        if scad::fmt_value(&value, None) == scad::fmt_value(&param.value, None) {
+            s.scad_defs.remove(name);
+        } else {
+            s.scad_defs.insert(name.to_owned(), value);
+        }
+        s.scad_def_dirty = false;
+        sync_scad(s);
+        return;
+    }
+    s.scad_defs.remove(name);
+    s.scad_def_dirty = false;
     match scad::set_param(&p.body, &param, &value) {
         None => s.note = "not changed: that line is not as it was read".into(),
-        Some(body) if body == p.body => {}
+        Some(body) if body == p.body => sync_scad(s),
         Some(body) => save_body(s, p, body),
     }
 }
 
-/// The parameters an OpenSCAD page's source declares, each with a
-/// control for its kind, in their groups. A change is written into the
-/// parameter's own line and saved.
-fn params_view(params: &[scad::Param], k: &Kit) -> El {
+/// The parameters an OpenSCAD page's source declares, grouped with `[Global]`
+/// distribution, interactive range sliders with live `-D` preview, and
+/// ephemeral `-D` tweaking + Reset on read-only/remote pages.
+fn params_view(s: &App, params: &[scad::Param], editable: bool, k: &Kit) -> El {
     let c = &k.c;
     let small = |label: String, help: &str| Button::new(label).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help(help.to_owned());
     // a number: one step down, the value (press it to type one), one step up
@@ -6742,56 +7243,119 @@ fn params_view(params: &[scad::Param], k: &Kit) -> El {
             }).build(k).key(format!("{key}-value")))
             .child(small("+".into(), "One step up").on_press(move |s: &mut App| set_param(s, &up, nudge(step))).build(k).key(format!("{key}-up")))
     };
-    let mut out = col().key("scad-params").w_full().gap(6.0).padding(10.0).radius(k.radius.md).fill(c.layer_01);
-    let mut group = "";
-    for p in params {
-        if p.group != group {
-            group = &p.group;
-            out = out.child(text(group.to_owned()).font(k.ty.small_medium).color(c.text_muted));
+    let mut header = row()
+        .key("scad-params-head")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(text(format!("Customizer ({})", params.len())).font(k.ty.small_medium).color(c.text_base));
+    if !editable {
+        header = header.child(text("Preview only (-D)").font(k.ty.small).color(c.text_faint));
+    }
+    if !s.scad_defs.is_empty() {
+        header = header.child(
+            Button::new("Reset")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .help("Reset temporary customizer overrides to the model defaults")
+                .on_press(|s: &mut App| {
+                    s.scad_defs.clear();
+                    s.scad_def_dirty = false;
+                    sync_scad(s);
+                })
+                .build(k)
+                .key("scad-defs-reset"),
+        );
+    }
+    let mut out = col().key("scad-params").w_full().gap(6.0).padding(10.0).radius(k.radius.md).fill(c.layer_01).child(header);
+    let groups = scad::grouped_params(params);
+    let show_group_heads = groups.len() > 1 || groups.first().is_some_and(|(g, _)| g != "Parameters");
+    for (gi, (group_name, list)) in groups.iter().enumerate() {
+        if show_group_heads {
+            out = out.child(text(group_name.clone()).key(format!("param-group-{gi}")).font(k.ty.small_medium).color(c.text_muted));
         }
-        let key = format!("param-{}", p.name);
-        let control = if !p.options.is_empty() {
-            // a list: a button a choice, the one in the source marked
-            let mut choices = row().gap(2.0).center_y().flex_wrap();
-            for (i, (v, label)) in p.options.iter().enumerate() {
-                let (name, v, on) = (p.name.clone(), v.clone(), *v == p.value);
-                choices = choices.child(Button::new(label.clone()).control_size(ControlSize::Small).variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).on_press(move |s: &mut App| set_param(s, &name, |_| Ok(v.clone()))).build(k).key(format!("{key}-{i}")));
-            }
-            choices
-        } else {
-            match &p.value {
-                scad::Lit::Bool(on) => {
-                    let (name, on) = (p.name.clone(), *on);
-                    row().child(Switch::new(on).on_toggle(move |s: &mut App| set_param(s, &name, |_| Ok(scad::Lit::Bool(!on)))).build(k).key(format!("{key}-switch")))
+        for p in list {
+            let eff = s.scad_defs.get(&p.name).unwrap_or(&p.value);
+            let key = format!("param-{gi}-{}", p.name);
+            let control = if !p.options.is_empty() {
+                // a list: a button a choice, the active value marked
+                let mut choices = row().gap(2.0).center_y().flex_wrap();
+                for (i, (v, label)) in p.options.iter().enumerate() {
+                    let (name, v, on) = (p.name.clone(), v.clone(), *v == *eff);
+                    choices = choices.child(Button::new(label.clone()).control_size(ControlSize::Small).variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).on_press(move |s: &mut App| set_param(s, &name, |_| Ok(v.clone()))).build(k).key(format!("{key}-{i}")));
                 }
-                scad::Lit::Num(n) => stepper(p, None, *n, key.clone()),
-                scad::Lit::Vector(v) => {
-                    let mut parts = row().gap(8.0).center_y();
-                    for (i, n) in v.iter().enumerate() {
-                        parts = parts.child(stepper(p, Some(i), *n, format!("{key}-{i}")));
+                choices
+            } else {
+                match eff {
+                    scad::Lit::Bool(on) => {
+                        let (name, on) = (p.name.clone(), *on);
+                        row().child(Switch::new(on).on_toggle(move |s: &mut App| set_param(s, &name, |_| Ok(scad::Lit::Bool(!on)))).build(k).key(format!("{key}-switch")))
                     }
-                    parts
+                    scad::Lit::Num(n) => {
+                        if let (Some(lo), Some(hi)) = (p.min, p.max) {
+                            if hi > lo {
+                                let step = p.step.filter(|st| *st > 0.0).unwrap_or(1.0);
+                                let frac = (((*n - lo) / (hi - lo)).clamp(0.0, 1.0)) as f32;
+                                let drag_name = p.name.clone();
+                                let track = el()
+                                    .key(format!("{key}-slider"))
+                                    .role("slider")
+                                    .label(format!("{}: {}", p.name, scad::fmt_value(&scad::Lit::Num(*n), p.step)))
+                                    .w(140.0)
+                                    .h(24.0)
+                                    .child(
+                                        row()
+                                            .w_full()
+                                            .h_full()
+                                            .center_y()
+                                            .px(6.0)
+                                            .child(el().grow(frac.max(0.0001)).h(3.0).radius(1.5).fill(c.text_accent))
+                                            .child(el().w(12.0).h(12.0).radius(6.0).fill(c.text_accent))
+                                            .child(el().grow((1.0 - frac).max(0.0001)).h(2.0).radius(1.0).fill(c.border_muted)),
+                                    )
+                                    .on_drag(move |s: &mut App, d, _| {
+                                        let v = scad_slider_value(lo, hi, step, d.x, d.w);
+                                        match d.phase {
+                                            Phase::Down | Phase::Move => preview_param(s, &drag_name, scad::Lit::Num(v)),
+                                            Phase::Up => set_param(s, &drag_name, |_| Ok(scad::Lit::Num(v))),
+                                        }
+                                    });
+                                row().gap(6.0).center_y().child(track).child(stepper(p, None, *n, key.clone()))
+                            } else {
+                                stepper(p, None, *n, key.clone())
+                            }
+                        } else {
+                            stepper(p, None, *n, key.clone())
+                        }
+                    }
+                    scad::Lit::Vector(v) => {
+                        let mut parts = row().gap(8.0).center_y().flex_wrap();
+                        for (i, n) in v.iter().enumerate() {
+                            parts = parts.child(stepper(p, Some(i), *n, format!("{key}-{i}")));
+                        }
+                        parts
+                    }
+                    scad::Lit::Str(t) => {
+                        let (name, start) = (p.name.clone(), t.clone());
+                        row().child(small(if t.is_empty() { "(empty)".into() } else { t.clone() }, "Type a value").on_press(move |s: &mut App| {
+                            let mut e = TextEdit::new(start.as_str());
+                            e.focused = true;
+                            s.prompt = Some(Prompt::Param(name.clone(), None, e));
+                        }).build(k).key(format!("{key}-value")))
+                    }
                 }
-                scad::Lit::Str(t) => {
-                    let (name, start) = (p.name.clone(), t.clone());
-                    row().child(small(if t.is_empty() { "(empty)".into() } else { t.clone() }, "Type a value").on_press(move |s: &mut App| {
-                        let mut e = TextEdit::new(start.as_str());
-                        e.focused = true;
-                        s.prompt = Some(Prompt::Param(name.clone(), None, e));
-                    }).build(k).key(format!("{key}-value")))
-                }
+            };
+            let range = match (p.min, p.max) {
+                (Some(lo), Some(hi)) => format!("{} to {}", scad::js_num(lo), scad::js_num(hi)),
+                _ => String::new(),
+            };
+            let mut label = col().w(160.0).child(text(p.name.clone()).font(k.ty.ui).color(c.text_base).truncate());
+            let said = [p.description.as_str(), range.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(" \u{b7} ");
+            if !said.is_empty() {
+                label = label.child(text(said).font(k.ty.small).color(c.text_faint).wrap());
             }
-        };
-        let range = match (p.min, p.max) {
-            (Some(lo), Some(hi)) => format!("{} to {}", scad::js_num(lo), scad::js_num(hi)),
-            _ => String::new(),
-        };
-        let mut label = col().w(180.0).child(text(p.name.clone()).font(k.ty.ui).color(c.text_base).truncate());
-        let said = [p.description.as_str(), range.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(" \u{b7} ");
-        if !said.is_empty() {
-            label = label.child(text(said).font(k.ty.small).color(c.text_faint).wrap());
+            out = out.child(row().key(key).w_full().gap(10.0).center_y().child(label).child(control));
         }
-        out = out.child(row().key(key).w_full().gap(10.0).center_y().child(label).child(control));
     }
     out
 }
@@ -6944,6 +7508,7 @@ fn save_body(s: &mut App, p: Page, body: String) {
                 stale_views(s, &page.name);
                 sync_map(s);
                 sync_sheet(s);
+                sync_scad(s);
             }
             s.save_req.request((c, page), move |(c, mut p)| {
                 p.rev = c.save(&p, claimed)?;
@@ -9631,7 +10196,7 @@ fn page_issue(s: &App) -> Option<String> {
     let p = s.open.as_ref().filter(|_| !s.memory)?;
     let local = match p.kind.as_str() {
         "scad" => {
-            s.scad.as_ref().filter(|(n, rev, _)| *n == p.name && *rev == p.rev).and_then(|(_, _, run)| {
+            s.scad.as_ref().filter(|(n, dk, _)| *n == p.name && s.scad_for.as_ref() == Some(dk)).and_then(|(_, _, run)| {
                 if run.bad {
                     return Some(format!("OpenSCAD: {}", run.status));
                 }
@@ -10189,7 +10754,13 @@ fn start_edit(s: &mut App) {
     // vim starts each edit in normal mode, on a character
     vim_start(s);
     sync_preview(s);
+    s.scad_edit_seen = p.body.clone();
+    s.scad_edit_text = p.body.clone();
+    s.scad_edit_at = 0.0;
     s.editing = true;
+    if p.kind == "scad" && !s.memory && s.scad_preview {
+        sync_scad(s);
+    }
 }
 
 /// Switches between rich text and source, keeping what was typed.
@@ -10456,6 +11027,8 @@ fn cancel_edit(s: &mut App) {
         s.start_rn = None;
         s.open = None;
         s.note.clear();
+    } else if s.open.as_ref().is_some_and(|p| p.kind == "scad") {
+        sync_scad(s);
     }
 }
 
@@ -11053,8 +11626,8 @@ fn stale_views(s: &mut App, name: &str) {
     if let Some(t) = s.tex_for.as_mut().filter(|t| t.0 == name) {
         t.1 = NEVER;
     }
-    if let Some(t) = s.scad_for.as_mut().filter(|t| t.0 == name) {
-        t.1 = NEVER;
+    if s.scad_includes.iter().any(|inc| inc == name) {
+        s.scad_for = None;
     }
     for g in &mut s.tgroups {
         if let Some(v) = g.view.as_mut().filter(|v| v.0 == name) {
@@ -11119,6 +11692,7 @@ fn landed(s: &mut App, p: Page) {
     s.editing = false;
     sync_map(s);
     sync_sheet(s);
+    sync_scad(s);
     load_history(s);
 }
 
@@ -11237,10 +11811,37 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
         }
+        // Debounce live OpenSCAD edits (450 ms) so typing does not thrash renders.
+        if !s.rich && s.scad_preview && s.open.as_ref().is_some_and(|p| p.kind == "scad" && !s.memory) {
+            if s.edit.text != s.scad_edit_seen {
+                s.scad_edit_seen = s.edit.text.clone();
+                s.scad_edit_at = clock + SCAD_EDIT_DEBOUNCE;
+                tx.wake_at(s.scad_edit_at);
+            }
+            if s.scad_edit_text != s.edit.text && clock >= s.scad_edit_at {
+                s.scad_edit_text = s.edit.text.clone();
+                sync_scad(s);
+                changed = true;
+            }
+        }
         if clock >= s.next_auto {
             tx.wake_after(std::time::Duration::from_secs_f64(AUTOSAVE_AFTER));
         }
         changed |= autosave_tick(s, clock);
+    }
+    // Debounce live -D slider drags (100 ms) in both Read and Edit modes.
+    if s.scad_def_dirty {
+        if s.scad_def_at == 0.0 {
+            s.scad_def_at = clock + SCAD_DEF_DEBOUNCE;
+            tx.wake_at(s.scad_def_at);
+        } else if clock >= s.scad_def_at {
+            s.scad_def_dirty = false;
+            s.scad_def_at = 0.0;
+            sync_scad(s);
+            changed = true;
+        }
+    } else {
+        s.scad_def_at = 0.0;
     }
     if std::mem::take(&mut s.resync) && s.conn.is_some() {
         s.next_sync = clock + 2.0;
@@ -11645,22 +12246,45 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             Err(e) => s.tiles_off = Some(e),
         }
     }
-    if let Some(mut drawn) = s.scad_req.take() {
-        changed = true;
-        // the part goes to the 3D view, seen from where the last one was when it is the same page's
-        if let Some(mesh) = drawn.2.mesh.take() {
-            let old = s.part.take().filter(|v| v.name == drawn.0);
-            let cam = old.as_ref().map_or_else(|| {
-                let mut c = view3d::Cam::default();
-                c.fit(&mesh);
-                c
-            }, |v| v.cam);
-            s.part = Some(PartView { name: drawn.0.clone(), mesh: std::sync::Arc::new(mesh), cam, grab: cam, pan: old.as_ref().is_some_and(|v| v.pan), pic: None, was: old.and_then(|v| v.pic.or(v.was)) });
-            draw_part(s);
-        } else {
-            s.part = None;
+    if let Some((name, mut key, mut drawn, fetched_status)) = s.scad_req.take() {
+        if let Some(st) = fetched_status {
+            s.scad_status = Some(st);
         }
-        s.scad = Some(drawn);
+        if !drawn.cancelled {
+            changed = true;
+            // Only settle the render key with nested includes if the page's current
+            // active source + `-D` overrides STILL match the request key `key`.
+            // Otherwise a render A landing during a slider drag to B would stamp B's
+            // key onto A's mesh and skip rendering B.
+            let still_current = s.scad_for.as_ref() == Some(&key)
+                && s.open.as_ref().is_some_and(|p| p.name == name && scad_key_for(s, p, scad_active_text(s, p)) == key);
+            s.scad_includes = drawn.included.clone();
+            if still_current {
+                if let Some(p) = s.open.as_ref().filter(|p| p.name == name) {
+                    let settled = scad_key_for(s, p, scad_active_text(s, p));
+                    key = settled.clone();
+                    s.scad_for = Some(settled);
+                }
+            }
+            // the part goes to the 3D view, seen from where the last one was when it is the same page's
+            if let Some(mesh) = drawn.mesh.take() {
+                let old = s.part.take().filter(|v| v.name == name);
+                let cam = old.as_ref().map_or_else(|| {
+                    let mut c = view3d::Cam::default();
+                    c.fit(&mesh);
+                    c
+                }, |v| v.cam);
+                let pan = old.as_ref().is_some_and(|v| v.pan);
+                let smooth = old.as_ref().is_some_and(|v| v.smooth);
+                let smooth_nor = (smooth && mesh.tris <= 300_000).then(|| std::sync::Arc::new(view3d::smooth_normals(&mesh)));
+                s.part = Some(PartView { name: name.clone(), mesh: std::sync::Arc::new(mesh), cam, grab: cam, pan, smooth, smooth_nor, pic: None, was: old.and_then(|v| v.pic.or(v.was)) });
+                draw_part(s);
+            } else if s.part.as_ref().is_some_and(|v| v.name != name) {
+                // Keep the last rendered part visible for the same page during transient errors.
+                s.part = None;
+            }
+            s.scad = Some((name, key, drawn));
+        }
     }
     if let Some((name, w, h, px)) = s.part_req.take() {
         changed = true;
@@ -11670,7 +12294,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 v.was = Some(ready);
             }
             let img = cache.rgba(w, h, px);
-            let rev = s.session.scad.as_ref().filter(|(n, ..)| *n == name).map_or(0, |(_, r, _)| *r);
+            let rev = s.session.open.as_ref().filter(|p| p.name == name).map_or(0, |p| p.rev);
             let tris = v.mesh.tris;
             let dims = [v.mesh.max[0] - v.mesh.min[0], v.mesh.max[1] - v.mesh.min[1], v.mesh.max[2] - v.mesh.min[2]];
             if s.session.part_snaps.len() >= 4 && !s.session.part_snaps.contains_key(&(name.clone(), rev)) {
@@ -12018,6 +12642,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 s.links = nodes.iter().filter_map(|n| n.link.clone().map(|l| (n.path.clone(), l))).collect();
                 // bodies the dump carried replace the kept ones, and pages gone from it go
                 let live: std::collections::HashSet<&str> = nodes.iter().filter(|n| n.page).map(|n| n.path.as_str()).collect();
+                s.tree_revs = nodes.iter().filter(|n| n.page).map(|n| (n.path.clone(), n.rev)).collect();
                 s.cache.retain(|name, _| live.contains(name.as_str()));
                 for n in nodes.iter().filter(|n| n.page) {
                     if let Some(body) = &n.body {
@@ -12027,6 +12652,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                         }
                         s.cache.insert(n.path.clone(), Page { name: n.path.clone(), body: body.clone(), kind: n.kind.clone(), rev: n.rev });
                     }
+                }
+                if s.open.as_ref().is_some_and(|p| p.kind == "scad") && !s.memory {
+                    sync_scad(s);
                 }
                 // a page moved while it was being edited takes the revision the ship now has it at, and is not said to have changed elsewhere. A read that does not bring it leaves it with none, and its saves claim none (`claim`), which the ship takes as no check
                 // That holds only if its text there is still the text this edit began from. If it is not, someone wrote it before the move, and the move must not hide that: it is said to have changed, as it would have been. The same for any page being edited whose revision is not known, as one opened just after a move
@@ -12212,6 +12840,14 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    if let Some(r) = s.scad_export_req.take() {
+        changed = true;
+        s.scad_export_cancel = None;
+        match r {
+            Ok(op) => applied(s, op),
+            Err(e) => not_done(s, &e),
+        }
+    }
     if let Some(r) = s.comment_req.take() {
         changed = true;
         commented(s, r);
@@ -12261,8 +12897,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     if let Some(r) = s.set_req.take() {
         changed = true;
+        let mut scad_updated: Option<api::ScadStatus> = None;
         match (r, &mut s.settings) {
             (Ok((tiles, scad, local, said, ob)), Some(st)) => {
+                scad_updated = Some(scad.clone());
                 (st.tiles, st.scad, st.obelisk) = (Some(tiles), Some(scad), Some(ob));
                 if ob.installed {
                     st.ob_tries = 0;
@@ -12287,6 +12925,13 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             }
             (Err(e), Some(_)) => s.note = format!("settings: {e}"),
             _ => {}
+        }
+        if let Some(scad) = scad_updated {
+            let became_ready = scad.ready() && !s.scad_status.as_ref().is_some_and(api::ScadStatus::ready);
+            s.scad_status = Some(scad);
+            if became_ready && s.scad.as_ref().is_some_and(|(_, _, d)| d.bad) {
+                s.scad_for = None;
+            }
         }
     }
     // these come after the answer above is taken: asked before it, they would take its place and what it said would be lost
@@ -16693,6 +17338,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("upload-folder", "Upload a folder of files as pages"),
     ("new-writer", "New Writer document"),
     ("new-sheet", "New spreadsheet"),
+    ("new-scad", "New 3D part"),
     ("capture", "Capture a page to the inbox"),
     ("today", "Today's journal page"),
     ("open", "Open a page"),
@@ -16765,7 +17411,7 @@ fn usable(s: &App, id: &str) -> bool {
         "open-raw" => own && !s.memory && s.conn.is_some(),
         "duplicate" | "copy-link" => own && !s.memory && !s.editing,
         "pdf" => page,
-        "new-writer" | "new-sheet" => !s.memory && !s.anon,
+        "new-writer" | "new-sheet" | "new-scad" => !s.memory && !s.anon,
         "export-odt" => page && !s.memory && s.open.as_ref().is_some_and(|p| p.kind == "fodt"),
         "export-ods" | "export-csv" => page && !s.memory && s.open.as_ref().is_some_and(|p| p.kind == "fods"),
         "send-ship" => own && !s.memory && !s.editing && s.ships.len() > 1 && !cfg!(target_arch = "wasm32"),
@@ -16828,6 +17474,13 @@ fn run_command(s: &mut App, id: &str, tx: &mut Tx) {
                 let mut t = TextEdit::new("");
                 t.focused = true;
                 s.prompt = Some(Prompt::NewSheet(t));
+            }
+        }
+        "new-scad" => {
+            if !no_node(s) && leave_edit(s) {
+                let mut t = TextEdit::new("");
+                t.focused = true;
+                s.prompt = Some(Prompt::NewScad(t));
             }
         }
         "kind" => {
@@ -17196,7 +17849,7 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         TextInput::new(t)
             .placeholder(hint)
             .on_edit(|s: &mut App| match s.prompt.as_mut().expect("a prompt is open") {
-                Prompt::ShipLabel(_, t) | Prompt::Kind(t) | Prompt::New(t) | Prompt::NewWriter(t) | Prompt::NewSheet(t) | Prompt::RenameSheet(_, t) | Prompt::WriterLink(t, _) | Prompt::Rename(_, t) | Prompt::Link(t) | Prompt::Ask(_, t) | Prompt::Duplicate(_, t) | Prompt::SendShip { name: t, .. } | Prompt::Token(t) | Prompt::Param(_, _, t) | Prompt::Tag(t) | Prompt::ForumTags(t) | Prompt::MarkMove(_, t) | Prompt::LinkIn(_, t) | Prompt::NewFolder(t) | Prompt::OpenGrub(t) | Prompt::SkillNew(t) | Prompt::SkillNewFile(_, t) => t,
+                Prompt::ShipLabel(_, t) | Prompt::Kind(t) | Prompt::New(t) | Prompt::NewWriter(t) | Prompt::NewSheet(t) | Prompt::NewScad(t) | Prompt::RenameSheet(_, t) | Prompt::WriterLink(t, _) | Prompt::Rename(_, t) | Prompt::Link(t) | Prompt::Ask(_, t) | Prompt::Duplicate(_, t) | Prompt::SendShip { name: t, .. } | Prompt::Token(t) | Prompt::Param(_, _, t) | Prompt::Tag(t) | Prompt::ForumTags(t) | Prompt::MarkMove(_, t) | Prompt::LinkIn(_, t) | Prompt::NewFolder(t) | Prompt::OpenGrub(t) | Prompt::SkillNew(t) | Prompt::SkillNewFile(_, t) => t,
                 Prompt::Delete(_) | Prompt::ForumDelete(_) | Prompt::ForumRowDelete(..) | Prompt::CommentRemove(..) | Prompt::GroupDelete(_) | Prompt::BanShip(_) | Prompt::BoardDelete(_) | Prompt::KeyRevoke(..) | Prompt::MarkDrop(..) | Prompt::Forget(_) | Prompt::Publish(..) | Prompt::Restore(_) | Prompt::Feature(..) | Prompt::ShipOut(_) | Prompt::GrubDiscard | Prompt::SkillDelete(_) | Prompt::SkillDeleteFile(..) | Prompt::SkillRestoreRev(..) => unreachable!("it has no field of this kind"),
                 #[cfg(unix)]
                 Prompt::IdOut(..) | Prompt::IdIn(..) | Prompt::IdUse(..) => unreachable!("it has fields of its own"),
@@ -17238,6 +17891,7 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         Prompt::New(t) => ("New page", field(t, "folder/name"), "Create", ButtonVariant::Contrast),
         Prompt::NewWriter(t) => ("New Writer document", field(t, "folder/document-name"), "Create", ButtonVariant::Contrast),
         Prompt::NewSheet(t) => ("New spreadsheet", field(t, "folder/sheet-name"), "Create", ButtonVariant::Contrast),
+        Prompt::NewScad(t) => ("New 3D part", field(t, "folder/part-name"), "Create", ButtonVariant::Contrast),
         Prompt::RenameSheet(_, t) => ("Rename sheet", field(t, "Sheet name"), "Rename", ButtonVariant::Contrast),
         Prompt::WriterLink(t, _) => ("Link URL (empty removes link)", field(t, "https:// or urb://"), "Apply", ButtonVariant::Contrast),
         Prompt::NewFolder(t) => ("New folder", field(t, "A folder's name, as notes or notes/sub"), "Create", ButtonVariant::Contrast),
@@ -17456,6 +18110,15 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 t.focused = true;
                 s.prompt = Some(Prompt::NewSheet(t));
             }).build(k).key("prompt-new-sheet"))
+            .child(Button::new("New 3D part").variant(ButtonVariant::Ghost).help("Create a blank OpenSCAD (.scad) 3D part").on_press(|s: &mut App| {
+                let typed = match &s.prompt {
+                    Some(Prompt::New(t)) => t.text.clone(),
+                    _ => String::new(),
+                };
+                let mut t = TextEdit::new(typed.as_str());
+                t.focused = true;
+                s.prompt = Some(Prompt::NewScad(t));
+            }).build(k).key("prompt-new-scad"))
             .child(Button::new("Upload").variant(ButtonVariant::Ghost).help("Make pages from a file on this machine").on_press_tx(|s: &mut App, tx| {
                 s.prompt = None;
                 ask_upload(s, false, tx);
@@ -24045,6 +24708,17 @@ fn page_body(s: &App, k: &Kit) -> El {
             panes = panes
                 .child(Divider::vertical().build(k))
                 .child(col().key("preview").grow(1.0).min_w(0.0).h_full().min_h(0.0).child(shown).scroll(ScrollSpec { stick_bottom: false }));
+        } else if s.scad_preview && p.kind == "scad" && !s.memory {
+            let mut right = col().key("scad-edit-pane").w_full().px(12.0).pt(12.0).pb(16.0).gap(10.0).child(scad_view(s, p, true, k));
+            if s.edit.text.len() <= 512 * 1024 {
+                let params = scad::parse_params(&s.edit.text);
+                if !params.is_empty() {
+                    right = right.child(params_view(s, &params, true, k));
+                }
+            }
+            panes = panes
+                .child(Divider::vertical().build(k))
+                .child(col().key("scad-edit-preview").grow(1.0).min_w(0.0).h_full().min_h(0.0).child(right).scroll(ScrollSpec { stick_bottom: false }));
         }
         return panes;
     }
@@ -24122,15 +24796,16 @@ fn page_body(s: &App, k: &Kit) -> El {
         }).build(k).key("tag-add"));
         page = page.child(meta.flex_wrap());
     }
-    // an OpenSCAD page's parameters stand over its source, to be changed where the page is read
+    // An OpenSCAD page's parameters stand over its source, both when editable and
+    // on read-only/remote pages (where tweaks run ephemerally via -D).
     if p.kind == "scad" && !s.memory && p.body.len() <= 512 * 1024 {
         let params = scad::parse_params(&p.body);
-        if !params.is_empty() && page_changes(s) {
-            page = page.child(params_view(&params, k));
+        if !params.is_empty() {
+            page = page.child(params_view(s, &params, page_changes(s), k));
         }
     }
     if p.kind == "scad" && !s.memory {
-        page = page.child(scad_view(s, p, k));
+        page = page.child(scad_view(s, p, false, k));
     }
     if let Some((_, _, why)) = s.tex_why.as_ref().filter(|(n, rev, _)| *n == p.name && *rev == p.rev) {
         page = page.child(text(why.clone()).key("tex-why").font(k.ty.small).color(c.text_muted).wrap());
@@ -24493,8 +25168,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         if s.prefs.vim && !s.rich {
             trailing = trailing.child(text(s.vim.indicator()).key("vim-mode").font(k.ty.small_medium).color(k.c.text_muted));
         }
-        // rich text and the preview are Markdown's: a page of another kind is its source and nothing else
+        // rich text and the preview are Markdown's; OpenSCAD gets its live 3D split preview toggle
         let is_md = s.open.as_ref().is_some_and(|p| p.kind == "md");
+        let is_scad = s.open.as_ref().is_some_and(|p| p.kind == "scad") && !s.memory;
         if is_md {
             trailing = trailing.child(Button::new(if s.rich { "Source" } else { "Rich editor" }).control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).on_press_tx(|s: &mut App, tx| {
                 flip_mode(s);
@@ -24511,6 +25187,19 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 tx.instant();
                 tx.focus_when_shown(FIELD, false);
             }).build(&k).key("preview-toggle"));
+        }
+        if !s.rich && is_scad {
+            trailing = trailing.child(Button::new(if s.scad_preview { "Hide 3D" } else { "3D preview" }).control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).on_press_tx(|s: &mut App, tx| {
+                s.scad_preview ^= true;
+                if s.scad_preview {
+                    s.scad_edit_seen = s.edit.text.clone();
+                    s.scad_edit_text = s.edit.text.clone();
+                    s.scad_edit_at = 0.0;
+                    sync_scad(s);
+                }
+                tx.instant();
+                tx.focus_when_shown(FIELD, false);
+            }).build(&k).key("scad-preview-toggle"));
         }
         trailing = trailing
             .child(Switch::new(!s.prefs.no_autosave).label("Autosave").on_toggle(|s: &mut App| {
@@ -29836,6 +30525,221 @@ mod tests {
         s.sheet.as_mut().unwrap().entry.text = "blocked".into();
         assert!(!commit_cell_in_place(&mut s));
         assert_eq!(s.open.as_ref().unwrap().body, huge);
+    }
+
+    #[test]
+    fn openscad_phase3b_full_parity() {
+        let mut s = sample("welcome");
+        let mut tx = Tx::default();
+
+        // 1. Blank .scad template via command palette "new-scad" + Prompt::NewScad
+        assert!(usable(&s, "new-scad"));
+        run_command(&mut s, "new-scad", &mut tx);
+        assert!(matches!(s.prompt, Some(Prompt::NewScad(_))));
+        if let Some(Prompt::NewScad(t)) = &mut s.prompt {
+            t.text = "parts/my-box".into();
+        }
+        confirm(&mut s);
+        let created = s.cache.get("parts/my-box").expect("new .scad page should exist");
+        assert_eq!(created.kind, "scad");
+        assert_eq!(created.body, scad::BLANK_SCAD);
+        assert!(scad::parse_params(&created.body).len() >= 3);
+
+        // 2. Prompt::Param rejects inf, -inf, NaN and preserves 2.25 precision with step 0.1
+        let body = "/* [Size] */\nw = 2.0; // [0:0.1:10]\n/* [Global] */\ntol = 0.2; // [0:0.1:1]\n/* [Lid] */\nh = 5; // [1:20]\ncube([w, h, tol]);\n";
+        s.open = Some(Page { name: "parts/my-box".into(), body: body.into(), kind: "scad".into(), rev: 3 });
+        for bad in ["inf", "-inf", "Infinity", "NaN", "nan"] {
+            let mut t = TextEdit::new(bad);
+            t.text = bad.into();
+            s.prompt = Some(Prompt::Param("w".into(), None, t));
+            confirm(&mut s);
+            assert!(s.note.contains("not a number"), "{bad}: {}", s.note);
+            assert!(s.open.as_ref().unwrap().body.contains("w = 2.0;"), "{bad}");
+        }
+        let mut t = TextEdit::new("2.25");
+        t.text = "2.25".into();
+        s.prompt = Some(Prompt::Param("w".into(), None, t));
+        confirm(&mut s);
+        assert!(s.open.as_ref().unwrap().body.contains("w = 2.25;"), "2.25 must not truncate to 2.2: {}", s.open.as_ref().unwrap().body);
+
+        // 3. Content-hash deduplication: rev bump with identical source must NOT double-spawn
+        sync_scad(&mut s);
+        let first_key = s.scad_for.clone().expect("scad_for set");
+        let first_cancel = s.scad_cancel.clone().expect("cancel handle set");
+        assert!(!first_cancel.is_cancelled());
+        // Simulate ship confirming save at rev + 1 with the exact same body.
+        s.open.as_mut().unwrap().rev += 1;
+        sync_scad(&mut s);
+        assert_eq!(s.scad_for, Some(first_key.clone()));
+        assert!(!first_cancel.is_cancelled(), "identical body at rev+1 must not cancel/respawn");
+
+        // 4. Changing source cancels previous child handle and spawns a new render
+        s.open.as_mut().unwrap().body = s.open.as_ref().unwrap().body.replace("w = 2.25;", "w = 3.5;");
+        sync_scad(&mut s);
+        assert!(first_cancel.is_cancelled(), "superseded render must cancel old child handle");
+        assert_ne!(s.scad_for, Some(first_key));
+
+        // 5. Slider value snapping + live -D preview without rewriting source
+        let v_mid = scad_slider_value(0.0, 10.0, 0.5, 76.0, 140.0);
+        assert!((v_mid - 5.5).abs() < 1e-6, "slider snapped value: {v_mid}");
+        let body_before = s.open.as_ref().unwrap().body.clone();
+        preview_param(&mut s, "w", scad::Lit::Num(7.5));
+        assert_eq!(s.open.as_ref().unwrap().body, body_before, "live drag must not rewrite .scad source");
+        assert_eq!(s.scad_defs.get("w"), Some(&scad::Lit::Num(7.5)));
+        assert!(s.scad_def_dirty);
+        assert_eq!(scad_active_defs(&s), vec!["w=7.5"]);
+        // Debounce fires after SCAD_DEF_DEBOUNCE.
+        poll(&mut s, 10.0, &mut tx);
+        assert!(s.scad_def_dirty, "still waiting for 100ms debounce");
+        poll(&mut s, 10.2, &mut tx);
+        assert!(!s.scad_def_dirty, "debounce should trigger live -D render");
+
+        // 6. Read-only / remote ephemeral -D tweaking + Reset
+        s.scad_defs.clear();
+        s.remote = Some(Shared { host: "~zod".into(), path: "box".into(), kind: "scad".into(), mode: "read".into(), ..Shared::default() });
+        s.scad_ok = Some("parts/my-box".into());
+        assert!(!page_changes(&s));
+        let remote_body = s.open.as_ref().unwrap().body.clone();
+        set_param(&mut s, "h", |_| Ok(scad::Lit::Num(12.0)));
+        assert_eq!(s.open.as_ref().unwrap().body, remote_body, "remote read-only page body must not mutate");
+        assert_eq!(s.scad_defs.get("h"), Some(&scad::Lit::Num(12.0)));
+        assert_eq!(scad_active_defs(&s), vec!["h=12"]);
+        s.remote = None;
+        s.scad_defs.clear();
+
+        // 7. Live Edit-mode debounce (450ms) and customizer edits in Edit mode
+        start_edit(&mut s);
+        assert!(s.editing && s.scad_preview);
+        assert_eq!(s.scad_edit_text, s.edit.text);
+        s.edit.text.push_str("// comment\n");
+        poll(&mut s, 20.0, &mut tx);
+        assert_ne!(s.scad_edit_text, s.edit.text, "must wait for 450ms debounce");
+        poll(&mut s, 20.2, &mut tx);
+        assert_ne!(s.scad_edit_text, s.edit.text, "still within 450ms debounce window");
+        poll(&mut s, 20.5, &mut tx);
+        assert_eq!(s.scad_edit_text, s.edit.text, "debounce elapsed, edit buffer synced");
+        // Customizer commit while editing updates s.edit.text in place
+        // 7. Customizer in Edit mode preserves TextEdit undo history
+        s.editing = true;
+        s.edit = TextEdit::new("h = 10;\ncube(h);\n");
+        s.edit.insert("// edit\n");
+        set_param(&mut s, "h", |_| Ok(scad::Lit::Num(15.0)));
+        assert!(s.edit.text.contains("h = 15;"));
+        s.edit.undo();
+        assert!(s.edit.text.contains("h = 10;"), "undo should restore prior value: {}", s.edit.text);
+        s.edit.undo();
+        assert!(!s.edit.text.contains("// edit"), "prior edit history before customizer change must survive: {}", s.edit.text);
+        // Op::SavedView updates cache/tree without navigating away or leaving Edit mode
+        let view_page = Page { name: "parts/cube-view".into(), body: scadrun::view_page_html("parts/cube", &[1, 2, 3]), kind: "html".into(), rev: 1 };
+        applied(&mut s, Op::SavedView("parts/cube-view".into(), view_page, "saved the view as parts/cube-view".into()));
+        assert!(s.land.is_none(), "SavedView must not navigate away from the model");
+        assert!(s.editing, "SavedView must not leave Edit mode");
+        assert!(s.cache.contains_key("parts/cube-view"));
+        // Cancel edit on .scad page triggers re-render back to saved source
+        let key_before_cancel = s.scad_for.clone();
+        s.edit.insert("cube(99);\n");
+        s.scad_edit_text = s.edit.text.clone();
+        sync_scad(&mut s);
+        let key_edited = s.scad_for.clone();
+        assert_ne!(key_before_cancel, key_edited);
+        cancel_edit(&mut s);
+        assert!(!s.editing);
+        assert_ne!(s.scad_for, key_edited, "cancel_edit must re-render the saved .scad source");
+
+        // Empty SHA-256 pins are rejected by ScadStatus::ready()
+        let empty_pin = api::ScadStatus {
+            pin: "2026.05".into(),
+            size: 100,
+            have: Some("2026.05".into()),
+            files: Some([("openscad.wasm".into(), String::new()), ("openscad.js".into(), "abc".into())].into_iter().collect()),
+            error: None,
+            busy: false,
+            source: true,
+        };
+        assert!(!empty_pin.ready(), "empty SHA-256 pin must not mark runtime ready");
+
+        // 8. Re-render on included-page edit (cache body change or tree rev bump)
+        let parent_src = "include <helper.scad>\ncube(size);\n";
+        s.open = Some(Page { name: "parts/parent".into(), body: parent_src.into(), kind: "scad".into(), rev: 1 });
+        s.cache.insert("parts/helper".into(), Page { name: "parts/helper".into(), body: "size = 10;".into(), kind: "scad".into(), rev: 1 });
+        sync_scad(&mut s);
+        let k1 = s.scad_for.clone().unwrap();
+        // Edit included page in cache: ScadKey must change automatically!
+        s.cache.insert("parts/helper".into(), Page { name: "parts/helper".into(), body: "size = 25;".into(), kind: "scad".into(), rev: 2 });
+        sync_scad(&mut s);
+        let k2 = s.scad_for.clone().unwrap();
+        assert_ne!(k1, k2, "editing an included .scad page must invalidate and re-render parent");
+        // Bumping only tree_revs (e.g. remote sync of an uncached include) must also invalidate!
+        s.tree_revs.insert("parts/helper".into(), 3);
+        sync_scad(&mut s);
+        let k3 = s.scad_for.clone().unwrap();
+        assert_ne!(k2, k3, "tree rev bump on included page must invalidate parent");
+
+        // 9. Keep last 3D view visible on transient error + Smooth shading preserved
+        let mesh = scadrun::Mesh {
+            tris: 1,
+            pos: vec![0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0, 5.0],
+            min: [0.0, 0.0, 0.0],
+            max: [10.0, 10.0, 5.0],
+        };
+        let mut cam = view3d::Cam::default();
+        cam.fit(&mesh);
+        let sn = std::sync::Arc::new(view3d::smooth_normals(&mesh));
+        s.part = Some(PartView {
+            name: "parts/parent".into(),
+            mesh: std::sync::Arc::new(mesh),
+            cam,
+            grab: cam,
+            pan: false,
+            smooth: true,
+            smooth_nor: Some(sn),
+            pic: None,
+            was: None,
+        });
+
+        // 10. Save view thumbnail page + overwrite guard for owner-authored pages
+        save_view_part(&mut s);
+        assert_eq!(s.note, "saved the view as parts/parent-view");
+        let saved_view = s.cache.get("parts/parent-view").expect("saved view page should exist");
+        assert_eq!(saved_view.kind, "html");
+        assert!(saved_view.body.contains("data:image/png;base64,"));
+        // Saving again replaces our own saved view.
+        save_view_part(&mut s);
+        assert_eq!(s.note, "saved the view as parts/parent-view");
+        assert_eq!(s.cache.get("parts/parent-view").unwrap().rev, 2);
+        // Replacing an owner-authored page of the same name is refused!
+        s.cache.insert("parts/parent-view".into(), Page { name: "parts/parent-view".into(), body: "<h1>Mine</h1>".into(), kind: "html".into(), rev: 5 });
+        save_view_part(&mut s);
+        assert!(s.note.contains("is a page of your own"), "{}", s.note);
+        assert_eq!(s.cache.get("parts/parent-view").unwrap().body, "<h1>Mine</h1>");
+
+        // 11. Dedicated export slot (scad_export_req is isolated from s.op_req)
+        s.scad_export_req.request((), |()| {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            Ok(Op::Said("3mf-ready".into()))
+        });
+        assert!(s.scad_export_req.is_pending());
+        // Fire an unrelated op_req: it must NOT cancel scad_export_req.
+        s.op_req.request((), |()| Ok(Op::Said("other-op".into())));
+        assert!(s.scad_export_req.is_pending(), "unrelated op_req must not cancel scad_export_req");
+        let mut got_export = false;
+        for _ in 0..50 {
+            if let Some(Ok(Op::Said(msg))) = s.scad_export_req.take() {
+                assert_eq!(msg, "3mf-ready");
+                got_export = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(got_export, "scad_export_req should complete uninterrupted");
+
+        // 12. Leaving a .scad page cancels any running scad_cancel handle.
+        sync_scad(&mut s);
+        let active_cancel = s.scad_cancel.clone().expect("active cancel handle");
+        s.open = Some(Page { name: "welcome".into(), body: "# Hi\n".into(), kind: "md".into(), rev: 1 });
+        sync_scad(&mut s);
+        assert!(active_cancel.is_cancelled(), "navigating away from .scad must cancel running render");
+        assert!(s.part.is_none());
     }
 }
 
