@@ -2,8 +2,9 @@
 Type=Application
 Name=lattice (Rune)
 Comment=An experimental native client for lattice
-Exec=lattice-rune
+Exec=lattice-rune %u
 Icon=lattice-rune
 Terminal=false
 Categories=Office;TextEditor;
+MimeType=x-scheme-handler/urb;
 StartupWMClass=lattice-rune

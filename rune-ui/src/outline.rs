@@ -61,8 +61,8 @@ pub fn outline(body: &str, kind: &str) -> Vec<Heading> {
         }
         let level = ln.len() - ln.trim_start_matches('#').len();
         let rest = &ln[level..];
-        // gemtext wants one space after the marks and has three levels. Markdown wants some space and has six
-        let fits = if gmi { (1..=3).contains(&level) && rest.starts_with(' ') } else { (1..=6).contains(&level) && rest.starts_with(char::is_whitespace) };
+        // gemtext has three levels and allows optional space after #; Markdown wants space and has six
+        let fits = if gmi { (1..=3).contains(&level) && !rest.trim().is_empty() } else { (1..=6).contains(&level) && rest.starts_with(char::is_whitespace) };
         if !fits {
             continue;
         }

@@ -1109,34 +1109,57 @@ pub fn to_markdown(html: &str) -> String {
 /// `urb://` or the web. One to anywhere else reads as its words.
 pub fn gemtext(src: &str) -> String {
     let mut out: Vec<String> = Vec::new();
-    let mut pre: Option<Vec<&str>> = None;
+    let mut pre: Option<(String, Vec<&str>)> = None;
+    let mut list: Vec<String> = Vec::new();
+    let flush_list = |list: &mut Vec<String>, out: &mut Vec<String>| {
+        if !list.is_empty() {
+            out.push(list.join("\n"));
+            list.clear();
+        }
+    };
     let line = |t: &str| {
         let mut e = String::new();
         escape(t, &mut e);
         tidy(&e).join(" ")
     };
-    let fence = |lines: &[&str]| {
+    let fence = |lang: &str, lines: &[&str]| {
         let longest = lines.iter().map(|l| l.trim_start().bytes().take_while(|b| *b == b'`').count()).max().unwrap_or(0);
         let f = "`".repeat(longest.max(2) + 1);
-        format!("{f}\n{}{}{f}", lines.join("\n"), if lines.is_empty() { "" } else { "\n" })
+        format!("{f}{lang}\n{}{}{f}", lines.join("\n"), if lines.is_empty() { "" } else { "\n" })
     };
     for ln in src.split('\n') {
         let ln = ln.strip_suffix('\r').unwrap_or(ln);
-        if ln.trim_end() == "```" {
-            match pre.take() {
-                Some(lines) => out.push(fence(&lines)),
-                None => pre = Some(Vec::new()),
+        // Opening fence: ``` with optional alt-text/language tag (not 4+ backticks).
+        // Closing fence: ``` (with optional trailing spaces), so 4-backtick lines inside stay content.
+        if pre.is_some() {
+            if ln.trim_end() == "```" {
+                let (lang, lines) = pre.take().expect("checked");
+                out.push(fence(&lang, &lines));
+            } else if let Some((_, lines)) = &mut pre {
+                lines.push(ln);
             }
             continue;
         }
-        if let Some(lines) = &mut pre {
-            lines.push(ln);
+        if let Some(after) = ln.strip_prefix("```").filter(|a| !a.starts_with('`')) {
+            flush_list(&mut list, &mut out);
+            let raw = after.trim().split_whitespace().next().unwrap_or("");
+            let lang = if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+')) {
+                raw.to_owned()
+            } else {
+                String::new()
+            };
+            pre = Some((lang, Vec::new()));
             continue;
         }
+        if let Some(item) = ln.strip_prefix("* ") {
+            list.push(format!("- {}", line(item)));
+            continue;
+        }
+        flush_list(&mut list, &mut out);
         let level = ln.bytes().take_while(|b| *b == b'#').count();
-        if (1..=3).contains(&level) && ln[level..].starts_with(' ') {
-            out.push(format!("{} {}", "#".repeat(level), line(&ln[level + 1..])));
-        } else if let Some(rest) = ln.strip_prefix("=> ").or_else(|| ln.strip_prefix("=>\t")) {
+        if (1..=3).contains(&level) && !ln[level..].trim().is_empty() {
+            out.push(format!("{} {}", "#".repeat(level), line(ln[level..].trim_start())));
+        } else if let Some(rest) = ln.strip_prefix("=>") {
             let rest = rest.trim_start();
             let (raw, desc) = match rest.find(|c: char| c.is_ascii_whitespace()) {
                 Some(at) => {
@@ -1151,14 +1174,16 @@ pub fn gemtext(src: &str) -> String {
                 Some(href) => out.push(format!("[{desc}]({href})")),
                 None => out.push(desc),
             }
-        } else if let Some(said) = ln.strip_prefix("> ") {
+        } else if let Some(said) = ln.strip_prefix('>') {
+            let said = said.strip_prefix(' ').unwrap_or(said);
             out.push(format!("> {}", line(said)));
         } else if !ln.trim().is_empty() {
             out.push(line(ln));
         }
     }
-    if let Some(lines) = pre {
-        out.push(fence(&lines));
+    flush_list(&mut list, &mut out);
+    if let Some((lang, lines)) = pre {
+        out.push(fence(&lang, &lines));
     }
     out.retain(|b| !b.is_empty());
     let mut text = out.join("\n\n");
@@ -1172,8 +1197,8 @@ mod tests {
 
     #[test]
     fn gemtext_reads_by_the_web_clients_rules() {
-        let page = "# Capsule\n## Two\n### Three\n#### not four\n#nor this\n\n\nA line with *stars* and <b>.\n=> https://urbit.org Urbit\n=>   urb://~zod/page   A page\n=> https://bare.example\n=> gemini://x.org Elsewhere\n=> javascript:alert(1) Run\n=>nospace\n> quoted _text_\n* an item\n1. numbered\n```\ncode *as is*\n  <kept>\n``` \nafter";
-        let want = "# Capsule\n\n## Two\n\n### Three\n\n\\#\\#\\#\\# not four\n\n\\#nor this\n\nA line with \\*stars\\* and \\<b\\>.\n\n[Urbit](https://urbit.org)\n\n[A page](urb://~zod/page)\n\n[https://bare.example](https://bare.example)\n\nElsewhere\n\nRun\n\n\\=\\>nospace\n\n> quoted \\_text\\_\n\n\\* an item\n\n1\\. numbered\n\n```\ncode *as is*\n  <kept>\n```\n\nafter\n";
+        let page = "# Capsule\n## Two\n### Three\n#### not four\n#NoSpace\n\n\nA line with *stars* and <b>.\n=> https://urbit.org Urbit\n=>   urb://~zod/page   A page\n=> https://bare.example\n=>https://nospace.example Tight\n=> gemini://x.org Elsewhere\n=> javascript:alert(1) Run\n> quoted _text_\n* first item\n* second *item*\n1. numbered\n```hoon\ncode *as is*\n  <kept>\n``` \nafter";
+        let want = "# Capsule\n\n## Two\n\n### Three\n\n\\#\\#\\#\\# not four\n\n# NoSpace\n\nA line with \\*stars\\* and \\<b\\>.\n\n[Urbit](https://urbit.org)\n\n[A page](urb://~zod/page)\n\n[https://bare.example](https://bare.example)\n\n[Tight](https://nospace.example)\n\nElsewhere\n\nRun\n\n> quoted \\_text\\_\n\n- first item\n- second \\*item\\*\n\n1\\. numbered\n\n```hoon\ncode *as is*\n  <kept>\n```\n\nafter\n";
         assert_eq!(gemtext(page), want);
         // a fence never closed takes the rest, and one holding a fence gets a longer one
         assert_eq!(gemtext("```\nopen"), "```\nopen\n```\n");

@@ -335,6 +335,36 @@ impl Group {
         }
     }
 
+    /// What this group may do with the folder `name` directly (not `/code`).
+    pub fn level_dir(&self, base: &str, name: &str) -> Level {
+        let road = Group::road(base, name);
+        if self.make.iter().any(|p| p == &road) {
+            Level::Edit
+        } else if self.peek.iter().any(|p| p == &road) {
+            Level::Read
+        } else {
+            Level::None
+        }
+    }
+
+    /// This group with its grant on the folder `name` set to `level`.
+    /// Matches `ui-src/lattice/66-share.js`: folder grants use the plain path
+    /// (never `/code`) and drop `<road>/dir-index` when removing read access.
+    pub fn with_dir_level(&self, base: &str, name: &str, level: Level) -> Group {
+        let road = Group::road(base, name);
+        let index = format!("{road}/dir-index");
+        let mut g = self.clone();
+        g.peek.retain(|p| p != &road && (level != Level::None || p != &index));
+        g.make.retain(|p| p != &road);
+        if level != Level::None {
+            g.peek.push(road.clone());
+        }
+        if level == Level::Edit {
+            g.make.push(road);
+        }
+        g
+    }
+
     /// This group with the ships typed in place of its own. Its paths stay.
     pub fn with_ships(&self, typed: &str) -> Result<Group, String> {
         let mut ships = ship_list(typed)?;
@@ -401,9 +431,27 @@ pub struct Reader {
 /// The ships that may read the page `name`, from the access list: each
 /// with the widest access any of its groups gives, sorted by ship.
 pub fn readers(groups: &[Group], name: &str) -> Vec<Reader> {
-    // what a path grants on this page: its own text, or a folder above it
+    readers_for(groups, name, false)
+}
+
+/// Ships granted access to the folder `name` directly or through an ancestor folder.
+pub fn dir_readers(groups: &[Group], name: &str) -> Vec<Reader> {
+    readers_for(groups, name, true)
+}
+
+fn readers_for(groups: &[Group], name: &str, folder: bool) -> Vec<Reader> {
+    // what a path grants on this page or folder: its own path, or a folder above it
     let on = |path: &str| -> Option<Option<String>> {
         let rel = path.split_once("/page/")?.1.trim_end_matches('/');
+        if folder {
+            if rel.ends_with("/code") || rel.ends_with("/dir-index") {
+                return None;
+            }
+            if rel == name {
+                return Some(None);
+            }
+            return name.strip_prefix(rel).is_some_and(|r| r.starts_with('/')).then(|| Some(rel.to_owned()));
+        }
         // the page's own grant: its path, as the ship lists it, or its text path
         if rel == name || rel.strip_suffix("/code") == Some(name) {
             return Some(None);
@@ -2692,6 +2740,7 @@ impl Prefs {
         (self.theme, self.font, self.vim, self.no_autosave) = (from.theme.clone(), from.font.clone(), from.vim, from.no_autosave);
         (self.html_plain, self.sort_desc, self.split_down) = (from.html_plain, from.sort_desc, from.split_down);
         (self.edit_size, self.no_wrap) = (from.edit_size, from.no_wrap);
+        (self.zoom, self.auto_merge, self.pub_ok) = (from.zoom, from.auto_merge, from.pub_ok);
     }
 
     /// The kept preferences with no ship in front.
@@ -4635,6 +4684,12 @@ impl Conn {
         Ok(h.revisions)
     }
 
+    /// A memory's current text. The key starts with a slash.
+    pub fn know_read(&self, key: &str) -> Result<String, String> {
+        let k: Know = serde_json::from_str(&self.call("GET", &format!("know-read?key={}", enc(key)), None)?).map_err(|e| e.to_string())?;
+        Ok(k.body)
+    }
+
     /// A memory's text as it was at `rev`.
     pub fn know_at(&self, key: &str, rev: u64) -> Result<String, String> {
         let k: Know = serde_json::from_str(&self.call("GET", &format!("know-read-at?key={}&rev={rev}", enc(key)), None)?).map_err(|e| e.to_string())?;
@@ -4683,8 +4738,9 @@ impl Conn {
     }
 
     /// Where a folder shared in `mode` is read from, `None` for a private one.
+    /// Both `clearweb` and `shared` (`urb://`) folder addresses end with `/`.
     pub fn dir_address(&self, name: &str, mode: &str) -> Option<String> {
-        self.address(name, mode).map(|a| if mode == "clearweb" { format!("{a}/") } else { a })
+        self.address(name, mode).map(|a| if a.ends_with('/') { a } else { format!("{a}/") })
     }
 
     /// Where a page shared in `mode` is read from, `None` for a private one.
@@ -7991,5 +8047,47 @@ mod tests {
         assert!(!crate::md::ship_image_ok("/apps/other-app/secret"));
         assert!(!crate::md::ship_image_ok("/~/logout"));
         assert!(crate::md::ship_image_ok("/apps/lattice/icon.png"));
+    }
+
+    #[test]
+    fn phase2_folder_grants_dir_readers_dir_address_and_take_device() {
+        let base = "/apps/lattice";
+        let g = Group {
+            name: "team".into(),
+            ships: vec!["~nec".into()],
+            peek: vec!["/apps/lattice/page/docs".into(), "/apps/lattice/page/docs/dir-index".into(), "/apps/lattice/page/other/code".into()],
+            make: vec!["/apps/lattice/page/docs".into()],
+            ..Group::default()
+        };
+        assert_eq!(g.level_dir(base, "docs"), Level::Edit);
+        assert_eq!(g.level_dir(base, "other"), Level::None, "/code grants are page-only, not folder grants");
+        let r = dir_readers(&[g.clone()], "docs");
+        assert_eq!(r, vec![Reader { ship: "~nec".into(), edit: true, via: None }]);
+        let sub = dir_readers(&[g.clone()], "docs/sub");
+        assert_eq!(sub, vec![Reader { ship: "~nec".into(), edit: true, via: Some("docs".into()) }]);
+        assert!(dir_readers(&[g.clone()], "other").is_empty());
+
+        // Removing folder read drops both road and road/dir-index.
+        let cleared = g.with_dir_level(base, "docs", Level::None);
+        assert_eq!(cleared.level_dir(base, "docs"), Level::None);
+        assert!(!cleared.peek.iter().any(|p| p.contains("/page/docs")));
+        assert!(!cleared.make.iter().any(|p| p.contains("/page/docs")));
+
+        // Setting folder edit adds plain road to both peek and make.
+        let edited = cleared.with_dir_level(base, "docs", Level::Edit);
+        assert_eq!(edited.level_dir(base, "docs"), Level::Edit);
+        assert!(edited.peek.contains(&"/apps/lattice/page/docs".to_owned()));
+        assert!(edited.make.contains(&"/apps/lattice/page/docs".to_owned()));
+
+        // Shared folder urb:// address carries trailing slash.
+        let c = conn("https://example.test", "~zod");
+        assert_eq!(c.dir_address("docs", "shared").as_deref(), Some("urb://~zod/docs/"));
+        assert_eq!(c.dir_address("docs", "clearweb").as_deref(), Some("https://example.test/apps/lattice/c/docs/"));
+
+        // take_device preserves zoom, auto_merge, and pub_ok.
+        let src = Prefs { zoom: 125, auto_merge: true, pub_ok: true, ..Prefs::default() };
+        let mut dst = Prefs::default();
+        dst.take_device(&src);
+        assert_eq!((dst.zoom, dst.auto_merge, dst.pub_ok), (125, true, true));
     }
 }

@@ -434,6 +434,10 @@ enum Prompt {
     ForumRowDelete(String, u64),
     /// Removing a comment from one of this ship's pages: the page and the comment.
     CommentRemove(String, String),
+    /// Deleting a share group and all of its path grants.
+    GroupDelete(String),
+    /// Banning a ship (or `comets`), revoking all of its grants.
+    BanShip(String),
     /// A board to delete, with every thread on it.
     BoardDelete(String),
     /// An agent key to revoke: its id, and what it is called.
@@ -1092,6 +1096,9 @@ struct ShipSession {
     ban_who: TextEdit,
     /// The group whose ships are being changed, and the ships as typed.
     group_edit: Option<(String, TextEdit)>,
+    /// True while an optimistic `save_group` mutation is in flight, so a failed
+    /// op reloads the ship's true groups instead of leaving stale grants on screen.
+    group_dirty: bool,
     /// Showing memories, not pages. The tree, the names and the kept texts
     /// are those of what is showing, and `other` holds the same three for
     /// what is not (+flip swaps them).
@@ -1544,6 +1551,7 @@ impl Default for ShipSession {
             bans_req: Latest::default(),
             ban_who: TextEdit::new(""),
             group_edit: None,
+            group_dirty: false,
             memory: false,
             other: Default::default(),
             know_meta: HashMap::new(),
@@ -2923,6 +2931,25 @@ fn confirm(s: &mut App) {
         }
         return;
     }
+    if let Prompt::GroupDelete(name) = &p {
+        if let Some(c) = s.conn.clone() {
+            s.op_req.request((c, name.clone()), |(c, n)| {
+                c.group_delete(&n)?;
+                Ok(Op::Grouped(format!("deleted the group {n}")))
+            });
+        }
+        return;
+    }
+    if let Prompt::BanShip(who) = &p {
+        if let Some(c) = s.conn.clone() {
+            s.ban_who = TextEdit::new("");
+            s.op_req.request((c, who.clone()), |(c, who)| {
+                c.ban(&who)?;
+                Ok(Op::Grouped(format!("banned {who}: it is out of every group and cannot be granted anything")))
+            });
+        }
+        return;
+    }
     if let Prompt::Kind(t) = &p {
         let kind = kind_typed(&t.text);
         let Some(open) = s.open.clone() else { return };
@@ -2959,6 +2986,7 @@ fn confirm(s: &mut App) {
         let gone = ship_mounts(s, all);
         let rest: Vec<mounts::MountSpec> = s.global.mounts.iter().filter(|m| !gone.contains(m)).cloned().collect();
         let _ = mounts::save(&rest);
+        s.global.mounts = rest;
         spawn(move || {
             for m in gone {
                 let _ = mounts::stop(&m);
@@ -3607,7 +3635,8 @@ fn applied(s: &mut App, op: Op) {
         Op::Asked(say) => {
             s.note = say;
             if let Some(c) = s.conn.clone() {
-                s.asks_req.request(c, |c| c.asks());
+                s.asks_req.request(c.clone(), |c| c.asks());
+                s.waiting_req.request(c, |c| c.waiting());
             }
             if s.access {
                 load_groups(s);
@@ -3617,6 +3646,9 @@ fn applied(s: &mut App, op: Op) {
         Op::Commented(say) => {
             s.note = say;
             load_comments(s);
+            if let Some(c) = s.conn.clone() {
+                s.waiting_req.request(c, |c| c.waiting());
+            }
             return;
         }
         Op::Posted(say, page, body) => {
@@ -3691,6 +3723,7 @@ fn applied(s: &mut App, op: Op) {
             return;
         }
         Op::Grouped(say) => {
+            s.group_dirty = false;
             s.note = say;
             load_groups(s);
             load_shared(s);
@@ -3713,6 +3746,9 @@ fn applied(s: &mut App, op: Op) {
                     return;
                 }
             }
+            if !s.groups.is_empty() || s.access {
+                load_groups(s);
+            }
             if here {
                 load_kshare(s);
             }
@@ -3728,11 +3764,22 @@ fn applied(s: &mut App, op: Op) {
             if s.memory {
                 load_trash(s);
             }
-            // a page of this ship's goes alone, and the pages under it stay (`+page-del-run`). A folder, or a memory, goes with all under it
-            let gone = if !s.memory && s.names.contains(&n) { vec![n.clone()] } else { under(&s.names, &n) };
+            // A page or a single memory goes alone (POST /know-delete only soft-deletes one key);
+            // a folder deletes everything under it.
+            let was_page = s.names.contains(&n);
+            let gone = if s.memory || was_page { vec![n.clone()] } else { under(&s.names, &n) };
             for old in &gone {
                 s.cache.remove(old);
                 s.names.retain(|x| x != old);
+                if s.memory {
+                    s.know_meta.remove(old);
+                } else {
+                    s.dnames.remove(old);
+                }
+            }
+            if !s.memory && !was_page {
+                s.dirs.retain(|d| !is_under(d, &n));
+                s.dnames.retain(|k, _| !is_under(k, &n));
             }
             // only the page or folder that went is closed: an edit of another page is not touched
             if s.open.as_ref().is_some_and(|p| gone.contains(&p.name)) {
@@ -3807,6 +3854,12 @@ fn setup(s: &mut App, waker: Waker) {
     s.global.bk_req.set_waker(waker.clone());
     s.global.backups = backups::load();
     setup_session(s, waker);
+    #[cfg(not(target_arch = "wasm32"))]
+    if !s.sample && (s.conn.is_some() || s.anon) {
+        if let Some(url) = std::env::args().skip(1).find(|a| a.starts_with("urb://")) {
+            urb_go(s, Some(url));
+        }
+    }
     // the mounts kept from the run before: still there, or made again. Only once at startup, and not on sample pages
     if !s.global.mounts_resumed && !s.sample {
         s.global.mounts_resumed = true;
@@ -7812,6 +7865,7 @@ fn open_find(s: &mut App) {
         return;
     }
     s.find_at = 0;
+    s.edit.focused = false;
     s.find_replace.focused = false;
     let mut q = s.find.take().unwrap_or_else(|| TextEdit::new(""));
     q.focused = true;
@@ -8837,6 +8891,62 @@ fn editor_key(s: &mut App, ev: &KeyEvent, _: &mut Tx) -> bool {
                 (s.edit.anchor, s.edit.focus) = (ed.caret, ed.caret_end.unwrap_or(ed.caret));
                 return true;
             }
+        }
+        // Outside list lines (including code pages and fenced blocks), Tab indents by two spaces
+        // and Shift+Tab outdents up to two leading spaces instead of moving focus out of the editor.
+        if ev.key == Key::Tab && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+            let (a, b) = (s.edit.anchor.min(s.edit.focus), s.edit.anchor.max(s.edit.focus));
+            if ev.mods.shift {
+                let ls = s.edit.text[..a].rfind('\n').map_or(0, |i| i + 1);
+                let slice = &s.edit.text[ls..b];
+                if !slice.contains('\n') {
+                    let drop_n = s.edit.text[ls..].bytes().take(2).take_while(|&c| c == b' ').count();
+                    if drop_n > 0 {
+                        (s.edit.anchor, s.edit.focus) = (ls, ls + drop_n);
+                        s.edit.insert("");
+                        (s.edit.anchor, s.edit.focus) = (a.saturating_sub(drop_n), b.saturating_sub(drop_n));
+                    }
+                } else {
+                    let mut out = String::with_capacity(slice.len());
+                    let mut removed = 0usize;
+                    let mut first_drop = 0usize;
+                    for (idx, line) in slice.split('\n').enumerate() {
+                        if idx > 0 {
+                            out.push('\n');
+                        }
+                        let n = line.bytes().take(2).take_while(|&c| c == b' ').count();
+                        if idx == 0 {
+                            first_drop = n;
+                        }
+                        removed += n;
+                        out.push_str(&line[n..]);
+                    }
+                    if removed > 0 {
+                        (s.edit.anchor, s.edit.focus) = (ls, b);
+                        s.edit.insert(&out);
+                        (s.edit.anchor, s.edit.focus) = (a.saturating_sub(first_drop), b.saturating_sub(removed));
+                    }
+                }
+            } else if a == b || !s.edit.text[a..b].contains('\n') {
+                s.edit.insert("  ");
+            } else {
+                let ls = s.edit.text[..a].rfind('\n').map_or(0, |i| i + 1);
+                let slice = &s.edit.text[ls..b];
+                let mut out = String::with_capacity(slice.len() + 16);
+                let mut added = 0usize;
+                for (idx, line) in slice.split('\n').enumerate() {
+                    if idx > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str("  ");
+                    out.push_str(line);
+                    added += 2;
+                }
+                (s.edit.anchor, s.edit.focus) = (ls, b);
+                s.edit.insert(&out);
+                (s.edit.anchor, s.edit.focus) = (a + 2, b + added);
+            }
+            return true;
         }
     }
     if ev.key == Key::Enter && plain && s.edit.current_block() == Block::Paragraph {
@@ -10139,21 +10249,24 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
         s.follow_checks = rest;
         if let Some(c) = s.conn.clone().filter(|_| !due.is_empty()) {
-            for target in due {
-                let c = c.clone();
-                spawn(move || match target {
-                    Some((h, p)) => drop(c.folder_check(Some(&h), Some(&p))),
-                    None => drop(c.folder_check(None, None)),
-                });
-            }
-            load_following(s);
+            s.following_req.request((c, due), |(c, due)| {
+                for target in due {
+                    match target {
+                        Some((h, p)) => drop(c.folder_check(Some(&h), Some(&p))),
+                        None => drop(c.folder_check(None, None)),
+                    }
+                }
+                c.folder_follows()
+            });
         }
     }
     if s.conn.is_some() && !s.global.away && !s.following.is_empty() && clock >= s.next_follow_check {
         if s.next_follow_check > 0.0 {
             if let Some(c) = s.conn.clone() {
-                spawn(move || drop(c.folder_check(None, None)));
-                load_following(s);
+                s.following_req.request(c, |c| {
+                    let _ = c.folder_check(None, None);
+                    c.folder_follows()
+                });
             }
         }
         s.next_follow_check = clock + 20.0 * 60.0;
@@ -10902,7 +11015,12 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         match r {
             Ok(op) => applied(s, op),
             // uploads, sharing, grants and the rest are not put by: a grant that seems to work and is refused an hour later is a surprise nobody wants
-            Err(e) => not_done(s, &e),
+            Err(e) => {
+                not_done(s, &e);
+                if std::mem::take(&mut s.group_dirty) {
+                    load_groups(s);
+                }
+            }
         }
     }
     if let Some(r) = s.comment_req.take() {
@@ -11530,10 +11648,16 @@ fn ask_download(s: &mut App, tx: &mut Tx) {
 }
 
 /// Exports the page in front as a PDF. Writer (`fodt`), spreadsheet (`fods`),
-/// and GeoJSON (`geojson`) pages render locally; other kinds print as the ship renders them.
+/// GeoJSON (`geojson`), LaTeX (`tex`), memories, and remote pages render locally;
+/// own pages use the ship's rendered HTML with same-origin ship images and stylesheets inlined.
 fn ask_pdf(s: &mut App, tx: &mut Tx) {
-    let Some(p) = s.open.clone() else { return };
-    let local_kind = matches!(p.kind.as_str(), "fodt" | "fods" | "geojson");
+    let Some(mut p) = s.open.clone() else { return };
+    if s.editing {
+        p.body = edited(s);
+    }
+    let is_memory = s.memory;
+    let is_remote = s.remote.is_some();
+    let local_kind = is_memory || is_remote || matches!(p.kind.as_str(), "fodt" | "fods" | "geojson" | "tex" | "md" | "gmi" | "html");
     if !local_kind && s.conn.is_none() {
         s.note = "PDF export prints the page as the ship renders it, so it needs a ship".into();
         return;
@@ -11543,13 +11667,21 @@ fn ask_pdf(s: &mut App, tx: &mut Tx) {
         return;
     };
     let conn = s.conn.clone();
+    let editing = s.editing;
     let leaf = p.name.rsplit('/').next().unwrap_or(&p.name).to_owned();
     let title = s.dnames.get(&p.name).cloned().unwrap_or_else(|| leaf.clone());
     let options = rune::FileDialogOptions { title: "Export PDF".into(), file_name: Some(format!("{leaf}.pdf")), ..Default::default() }.filter("PDF", &["pdf"]);
     tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
         Ok(Some(path)) => {
             s.note = format!("printing {} to {}", p.name, path.display());
-            s.op_req.request((conn, p, browser, title, path), |(conn, p, browser, title, path)| {
+            s.op_req.request((conn, p, browser, title, path, is_memory, is_remote, editing), |(conn, p, browser, title, path, is_memory, is_remote, editing)| {
+                let inline = |html: &str| {
+                    if let Some(c) = conn.as_ref().filter(|_| !is_remote) {
+                        pdf::inline_assets(html, |src| api::fetch_bytes(&c.image_url(src), Some(c.cookie())).ok())
+                    } else {
+                        html.to_owned()
+                    }
+                };
                 let doc = if p.kind == "fodt" {
                     writer::render_html(&p.body, &title, true).unwrap_or_else(|| pdf::document(&title, &pdf::source(&p.body)))
                 } else if p.kind == "fods" {
@@ -11558,10 +11690,27 @@ fn ask_pdf(s: &mut App, tx: &mut Tx) {
                 } else if p.kind == "geojson" {
                     let body = map::render_html(&p.body, &title).unwrap_or_else(|_| pdf::source(&p.body));
                     pdf::document(&title, &body)
-                } else {
+                } else if p.kind == "tex" {
+                    let html = tex::locate().and_then(|ex| tex::convert(&ex, &p.body).ok());
+                    match html {
+                        Some(h) => pdf::document(&title, &inline(&h)),
+                        None => pdf::document(&title, &pdf::source(&p.body)),
+                    }
+                } else if !is_memory && !is_remote && !editing && conn.is_some() {
                     let html = conn.as_ref().and_then(|c| c.rendered(&p.name).ok()).unwrap_or_default();
-                    let body = if html.trim().is_empty() { pdf::source(&p.body) } else { html };
-                    pdf::document(&title, &body)
+                    if html.trim().is_empty() {
+                        pdf::document(&title, &pdf::source(&p.body))
+                    } else {
+                        pdf::seal_or_document(&title, &inline(&html))
+                    }
+                } else if is_memory || p.kind == "md" {
+                    pdf::document(&title, &inline(&pdf::markdown_html(&p.body)))
+                } else if p.kind == "gmi" {
+                    pdf::document(&title, &pdf::markdown_html(&html::gemtext(&p.body)))
+                } else if p.kind == "html" {
+                    pdf::seal_or_document(&title, &inline(&p.body))
+                } else {
+                    pdf::document(&title, &pdf::source(&p.body))
                 };
                 Ok(Op::Said(match pdf::print(&browser, &doc, &path) {
                     Ok(()) => format!("exported to {}", path.display()),
@@ -12541,10 +12690,13 @@ fn new_tab(s: &mut App) {
 
 /// Closes a tab. The last one stays.
 fn close_tab(s: &mut App, i: usize) {
-    if s.memory || s.tabs.len() < 2 || i >= s.tabs.len() || !leave_edit(s) {
+    if s.memory || s.tabs.len() < 2 || i >= s.tabs.len() {
         return;
     }
     if i == s.tab {
+        if !leave_edit(s) {
+            return;
+        }
         // its neighbour comes forward first
         switch_tab(s, if i + 1 < s.tabs.len() { i + 1 } else { i - 1 });
     }
@@ -15406,12 +15558,13 @@ fn usable(s: &App, id: &str) -> bool {
         // a link made from a page shared to read is read only
         "edit" => page && s.remote.as_ref().is_none_or(Shared::editable) && (s.memory || s.remote.is_some() || s.open.as_ref().and_then(|p| s.links.get(&p.name)).is_none_or(|l| l.mode != "read")),
         // a page open from shared with me goes into the tree as a link, and a link goes back
-        "link-in" => page && !s.editing && s.remote.as_ref().is_some_and(|r| !r.know() && !swm::is_dir(r) && s.shared.contains(r)),
+        "link-in" => page && !s.editing && s.remote.as_ref().is_some_and(|r| !r.know() && !swm::is_dir(r) && s.shared.iter().any(|x| x.host == r.host && x.path == r.path && x.kind == r.kind)),
         "link-back" => own && !s.memory && !s.editing && s.open.as_ref().is_some_and(|p| s.links.contains_key(&p.name)),
         "delete" => own,
         "download" | "copy-name" | "wrap" => page,
         "open-raw" => own && !s.memory && s.conn.is_some(),
-        "duplicate" | "copy-link" | "pdf" => own && !s.memory && !s.editing,
+        "duplicate" | "copy-link" => own && !s.memory && !s.editing,
+        "pdf" => page,
         "new-writer" => !s.memory && !s.anon,
         "export-odt" => page && !s.memory && s.open.as_ref().is_some_and(|p| p.kind == "fodt"),
         "export-ods" | "export-csv" => page && !s.memory && s.open.as_ref().is_some_and(|p| p.kind == "fods"),
@@ -15422,7 +15575,8 @@ fn usable(s: &App, id: &str) -> bool {
         "kind" => own && !s.memory && !s.editing && s.open.as_ref().is_some_and(|p| PAGE_KINDS.contains(&p.kind.as_str()) && s.links.get(&p.name).is_none()),
         // a memory is shared too, with the one open: the memory mode with nothing open has no page to share
         "share" => own,
-        "rename" | "links" | "comments" | "history" => own && !s.memory,
+        "rename" | "links" | "history" => own,
+        "comments" => own && !s.memory,
         "find" => page && find_where(s) != FindIn::Nothing,
         "reload" | "map-token" | "explorer" | "open-grub" => s.conn.is_some(),
         "skills" => s.conn.is_some() || s.sample,
@@ -15575,7 +15729,12 @@ fn run_command(s: &mut App, id: &str, tx: &mut Tx) {
         "map-token" => ask_token(s),
         "map-import" => ask_map_import(s, tx),
         "map-gpx" => ask_gpx(s, tx),
-        "find" => open_find(s),
+        "find" => {
+            open_find(s);
+            if s.find.is_some() {
+                tx.focus_when_shown("find-field", false);
+            }
+        }
         "links" => show_pane(s, rpane::Tab::Out),
         "comments" => show_pane(s, rpane::Tab::Comments),
         "history" => show_pane(s, rpane::Tab::Hist),
@@ -15831,7 +15990,7 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
             .placeholder(hint)
             .on_edit(|s: &mut App| match s.prompt.as_mut().expect("a prompt is open") {
                 Prompt::ShipLabel(_, t) | Prompt::Kind(t) | Prompt::New(t) | Prompt::NewWriter(t) | Prompt::WriterLink(t, _) | Prompt::Rename(_, t) | Prompt::Link(t) | Prompt::Ask(_, t) | Prompt::Duplicate(_, t) | Prompt::SendShip { name: t, .. } | Prompt::Token(t) | Prompt::Param(_, _, t) | Prompt::Tag(t) | Prompt::ForumTags(t) | Prompt::MarkMove(_, t) | Prompt::LinkIn(_, t) | Prompt::NewFolder(t) | Prompt::OpenGrub(t) | Prompt::SkillNew(t) | Prompt::SkillNewFile(_, t) => t,
-                Prompt::Delete(_) | Prompt::ForumDelete(_) | Prompt::ForumRowDelete(..) | Prompt::CommentRemove(..) | Prompt::BoardDelete(_) | Prompt::KeyRevoke(..) | Prompt::MarkDrop(..) | Prompt::Forget(_) | Prompt::Publish(..) | Prompt::Restore(_) | Prompt::Feature(..) | Prompt::ShipOut(_) | Prompt::GrubDiscard | Prompt::SkillDelete(_) | Prompt::SkillDeleteFile(..) | Prompt::SkillRestoreRev(..) => unreachable!("it has no field of this kind"),
+                Prompt::Delete(_) | Prompt::ForumDelete(_) | Prompt::ForumRowDelete(..) | Prompt::CommentRemove(..) | Prompt::GroupDelete(_) | Prompt::BanShip(_) | Prompt::BoardDelete(_) | Prompt::KeyRevoke(..) | Prompt::MarkDrop(..) | Prompt::Forget(_) | Prompt::Publish(..) | Prompt::Restore(_) | Prompt::Feature(..) | Prompt::ShipOut(_) | Prompt::GrubDiscard | Prompt::SkillDelete(_) | Prompt::SkillDeleteFile(..) | Prompt::SkillRestoreRev(..) => unreachable!("it has no field of this kind"),
                 #[cfg(unix)]
                 Prompt::IdOut(..) | Prompt::IdIn(..) | Prompt::IdUse(..) => unreachable!("it has fields of its own"),
             })
@@ -15961,6 +16120,8 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         Prompt::ForumDelete(comment) => (if comment.is_some() { "Delete this comment?" } else { "Delete this thread?" }, text(if comment.is_some() { "It is gone for everyone who reads the board." } else { "The thread and its comments are gone for everyone who reads the board." }).font(k.ty.ui).color(k.c.text_muted).wrap(), "Delete", ButtonVariant::Danger),
         Prompt::ForumRowDelete(..) => ("Delete this thread?", text("The thread and its comments are gone for everyone who reads the board.").font(k.ty.ui).color(k.c.text_muted).wrap(), "Delete", ButtonVariant::Danger),
         Prompt::CommentRemove(page, _) => ("Remove this comment?", text(format!("It is gone from {page} for everyone who reads it, and cannot be brought back.")).key("comment-remove-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Remove", ButtonVariant::Danger),
+        Prompt::GroupDelete(name) => ("Delete this group?", text(format!("Deleting {name} drops every path grant the group holds. Ships in it will lose that access.")).key("group-delete-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Delete", ButtonVariant::Danger),
+        Prompt::BanShip(who) => ("Ban this ship?", text(format!("Banning {who} removes it from every group and revokes all of its grants. Unbanning later does not restore them.")).key("ban-ship-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Ban", ButtonVariant::Danger),
         Prompt::Tag(t) => ("Tag this memory", field(t, "a tag"), "Tag", ButtonVariant::Contrast),
         Prompt::ShipLabel(..) => ("What to call this ship", match p {
             Prompt::ShipLabel(_, t) => field(t, "A name of your own for it, or nothing for the ship's"),
@@ -17146,14 +17307,12 @@ fn mark_read(s: &mut App, id: Option<String>) {
 fn open_notice(s: &mut App, n: &Notice) {
     match n.opens() {
         Opens::Page(p) => open_comment_page(s, &p),
-        // a memory opens as one in shared with me does, and a folder of them is no document: its row is shown
-        Opens::Shared(sh) if sh.know() => {
-            match s.shared.iter().find(|x| x.host == sh.host && x.path == sh.path) {
-                Some(row) => open_shared(s, &swm::row_id(row)),
-                None => open_remote(s, sh),
-            }
-        }
-        Opens::Shared(sh) => open_remote(s, sh),
+        // Look up the real shared-with-me row for both memories and pages so edit grants stay editable.
+        Opens::Shared(sh) => match s.shared.iter().find(|x| x.host == sh.host && x.path == sh.path).cloned() {
+            Some(row) if sh.know() => open_shared(s, &swm::row_id(&row)),
+            Some(row) => open_remote(s, row),
+            None => open_remote(s, sh),
+        },
         Opens::KnowDir(sh) => {
             go_shared(s);
             if let Some(row) = s.shared.iter().find(|x| x.host == sh.host && x.path == sh.path) {
@@ -17164,9 +17323,9 @@ fn open_notice(s: &mut App, n: &Notice) {
             }
         }
         Opens::Access => {
-            s.access = true;
-            s.inbox = false;
-            s.forum = None;
+            clear_wave2_screens(s);
+            (s.access, s.inbox, s.shared_open, s.exploring) = (true, false, false, false);
+            (s.forum, s.settings, s.skills) = (None, None, None);
             load_groups(s);
         }
         Opens::Thread(board, post) => {
@@ -17177,7 +17336,9 @@ fn open_notice(s: &mut App, n: &Notice) {
             if !leave_edit(s) {
                 return;
             }
-            (s.inbox, s.access, s.shared_open, s.settings) = (false, false, false, None);
+            clear_wave2_screens(s);
+            (s.inbox, s.access, s.shared_open, s.exploring) = (false, false, false, false);
+            (s.settings, s.skills) = (None, None);
             s.forum = Some(Forum::default());
             s.note = format!("reading {board}\u{2026}");
             forum_open(s, board, post);
@@ -17496,6 +17657,7 @@ fn save_group(s: &mut App, g: Group, say: String) {
     if let Some(mine) = s.groups.iter_mut().find(|x| x.name == g.name) {
         *mine = g.clone();
     }
+    s.group_dirty = true;
     s.op_req.request((c, g), move |(c, g)| {
         c.group_save(&g)?;
         Ok(Op::Grouped(say))
@@ -17515,18 +17677,16 @@ fn save_ships(s: &mut App) {
     }
 }
 
-/// Bans the ship typed on the access screen.
+/// Prompts to confirm banning the ship typed on the access screen.
 fn ban(s: &mut App) {
     let Some(who) = api::ban_target(&s.ban_who.text) else {
         s.note = "enter a ship's name, or comets for every comet".into();
         return;
     };
-    let Some(c) = s.conn.clone() else { return };
-    s.ban_who = TextEdit::new("");
-    s.op_req.request((c, who), |(c, who)| {
-        c.ban(&who)?;
-        Ok(Op::Grouped(format!("banned {who}: it is out of every group and cannot be granted anything")))
-    });
+    if s.conn.is_none() {
+        return;
+    }
+    s.prompt = Some(Prompt::BanShip(who));
 }
 
 /// Makes the group typed on the access screen.
@@ -17628,11 +17788,9 @@ fn access_view(s: &App, k: &Kit) -> El {
                     s.group_edit = Some((edit_name.clone(), t));
                 }).build(k).key(format!("group-ships-{}", g.name)))
                 .child(Button::new("Delete").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
-                    let Some(c) = s.conn.clone() else { return };
-                    s.op_req.request((c, name.clone()), |(c, n)| {
-                        c.group_delete(&n)?;
-                        Ok(Op::Grouped(format!("deleted the group {n}")))
-                    });
+                    if s.conn.is_some() {
+                        s.prompt = Some(Prompt::GroupDelete(name.clone()));
+                    }
                 }).build(k).key(format!("group-del-{}", g.name))),
         );
     }
@@ -18089,16 +18247,15 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
             .w_full()
             .gap(10.0)
             .center_y()
-            .child(Switch::new(marked.unwrap_or(false)).label("Sensitive").on_toggle(flip_sens).build(k).key("sens-toggle"))
+            .child(Switch::new(marked.unwrap_or(false)).label("Sensitive").disabled(marked.is_none() || s.op_req.is_pending()).on_toggle(flip_sens).build(k).key("sens-toggle"))
             .child(text(match marked {
                 Some(true) => "Folders and groups do not share it, and an agent key needs clearance to read it.",
                 Some(false) => "Mark it to keep it from agent keys without clearance and from folder and group shares.",
                 None => "Asking the ship.",
             }).font(k.ty.small).color(c.text_muted).wrap().grow(1.0).min_w(0.0)),
     );
-    // the ships let in by name: this works on a private page too
-    // a folder's readers are not listed: the access list names a folder's pages one by one
-    let who = if folder { Vec::new() } else { api::readers(&s.groups, &p.name) };
+    // the ships let in by name: works on both pages and folders
+    let who = if folder { api::dir_readers(&s.groups, &p.name) } else { api::readers(&s.groups, &p.name) };
     let mut ships = col().key("share-ships").w_full().gap(4.0).child(text("Ships").font(k.ty.small_medium).color(c.text_muted));
     for r in &who {
         let (page, ship) = (p.name.clone(), r.ship.clone());
@@ -18140,12 +18297,12 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
             .child(Button::new("Can edit").control_size(ControlSize::Small).on_press(|s: &mut App| grant(s, true)).build(k).key("grant-edit")),
     );
     body = body.child(Divider::horizontal().build(k)).child(ships);
-    // each group, and what it may do with this page
+    // each group, and what it may do with this page or folder
     let groups: Vec<&Group> = s.groups.iter().filter(|g| g.name != "public").collect();
-    if !groups.is_empty() && !s.base.is_empty() && !folder {
+    if !groups.is_empty() && !s.base.is_empty() {
         let mut rows = col().key("share-groups").w_full().gap(4.0).child(text("Groups").font(k.ty.small_medium).color(c.text_muted));
         for g in groups {
-            let now = g.level(&s.base, &p.name);
+            let now = if folder { g.level_dir(&s.base, &p.name) } else { g.level(&s.base, &p.name) };
             let mut line = row().key(format!("grp-{}", g.name)).w_full().gap(6.0).center_y().child(text(g.name.clone()).font(k.ty.ui).color(c.text_base).grow(1.0).min_w(0.0).truncate());
             for (label, level) in [("None", Level::None), ("Read", Level::Read), ("Edit", Level::Edit)] {
                 let (group, page) = (g.name.clone(), p.name.clone());
@@ -18162,7 +18319,7 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
                                 Level::Read => format!("{} can now read {page}", g.name),
                                 Level::Edit => format!("{} can now edit {page}", g.name),
                             };
-                            let next = g.with_level(&s.base, &page, level);
+                            let next = if folder { g.with_dir_level(&s.base, &page, level) } else { g.with_level(&s.base, &page, level) };
                             save_group(s, next, say);
                         })
                         .build(k)
@@ -18281,20 +18438,20 @@ fn tree_download(s: &mut App, path: &str, tx: &mut Tx) {
         return ask_download(s, tx);
     }
     let kind = s.cache.get(path).map(|p| p.kind.clone()).or_else(|| s.files.get(path).and_then(|n| n.data.as_ref()).map(|n| n.kind.clone())).unwrap_or_default();
-    let (kept, conn, name) = (s.cache.get(path).map(|p| p.body.clone()), s.conn.clone().filter(|_| !s.memory), path.to_owned());
+    let (kept, conn, name, is_mem) = (s.cache.get(path).map(|p| p.body.clone()), s.conn.clone(), path.to_owned(), s.memory);
     if kept.is_none() && conn.is_none() {
         s.note = format!("{path} has no text here to download");
         return;
     }
-    let options = rune::FileDialogOptions { title: "Download this page".into(), file_name: Some(upload::download_name(path, &kind, s.memory)), ..Default::default() };
+    let options = rune::FileDialogOptions { title: "Download this page".into(), file_name: Some(upload::download_name(path, &kind, is_mem)), ..Default::default() };
     tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
         Ok(Some(to)) => match (conn.clone(), kept.clone()) {
             // the ship's copy is the newest
             (Some(c), _) => {
                 s.note = format!("reading {name}");
-                s.op_req.request((c, name.clone(), to), |(c, name, to)| {
-                    let p = c.page(&name)?;
-                    Ok(Op::Said(match std::fs::write(&to, p.body) {
+                s.op_req.request((c, name.clone(), to, is_mem), |(c, name, to, is_mem)| {
+                    let body = if is_mem { c.know_read(&format!("/{name}"))? } else { c.page(&name)?.body };
+                    Ok(Op::Said(match std::fs::write(&to, body) {
                         Ok(()) => format!("saved to {}", to.display()),
                         Err(e) => format!("not saved to {}: {e}", to.display()),
                     }))
@@ -18372,7 +18529,7 @@ fn link_menu_view(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
 
 /// The kinds a page of text can be changed between by typing one. Sheets, documents and maps are
 /// not among them: each is a file of its own shape.
-const PAGE_KINDS: [&str; 9] = ["md", "gmi", "html", "text", "js", "css", "tex", "geojson", "scad"];
+const PAGE_KINDS: [&str; 10] = ["md", "gmi", "html", "text", "js", "css", "hoon", "tex", "geojson", "scad"];
 
 /// The kind typed, as the ship names it: its own name, or a word people use for it.
 fn kind_typed(typed: &str) -> Option<&'static str> {
@@ -23445,7 +23602,7 @@ fn chord(s: &App, ev: &KeyEvent) -> Option<Chord> {
         return None;
     }
     if m.shift {
-        return if ev.is_command('f') && !s.editing {
+        return if ev.is_command('f') {
             Some(Chord::Search)
         } else if ev.is_command('l') {
             Some(Chord::Files)
@@ -23460,12 +23617,12 @@ fn chord(s: &App, ev: &KeyEvent) -> Option<Chord> {
             None
         };
     }
-    if (ev.is_command('k') || ev.is_command('p')) && !s.editing {
+    if ev.is_command('k') || (ev.is_command('p') && !(s.editing && s.prefs.vim && !s.rich)) {
         // with vim on, Ctrl+P in its editor is vim's own
         Some(Chord::Palette)
-    } else if ev.is_command('o') && !s.editing {
+    } else if ev.is_command('o') {
         Some(Chord::Jump)
-    } else if ev.is_command(',') && !s.editing {
+    } else if ev.is_command(',') {
         Some(Chord::Settings)
     } else if ev.is_command('e') && s.editing && !(s.prefs.vim && !s.rich) {
         Some(Chord::Read)
@@ -23493,6 +23650,8 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             | Prompt::ForumDelete(_)
             | Prompt::ForumRowDelete(..)
             | Prompt::CommentRemove(_, _)
+            | Prompt::GroupDelete(_)
+            | Prompt::BanShip(_)
             | Prompt::ShipOut(_)
             | Prompt::Kind(_)
             | Prompt::Forget(_)
@@ -23611,6 +23770,8 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.mods.alt
         && matches!(ev.key, Key::Left | Key::Right)
         && !over
+        && !input_focused
+        && !s.editing
         && !s.exploring
         && !browsing(s)
         && s.forum.is_none()
@@ -23673,6 +23834,9 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('f') && !page_hidden(s) {
         open_find(s);
+        if s.find.is_some() {
+            tx.focus_when_shown("find-field", false);
+        }
         return true;
     }
     if ev.is_command('h') && s.editing && !page_hidden(s) && find_where(s) == FindIn::Editor {
@@ -23680,17 +23844,32 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if s.find.is_none() {
             open_find(s);
         }
+        s.edit.focused = false;
         if had_query {
             if let Some(q) = &mut s.find {
                 q.focused = false;
             }
             s.find_replace.focused = true;
+            tx.focus_when_shown("find-replace-field", false);
         } else {
             if let Some(q) = &mut s.find {
                 q.focused = true;
             }
             s.find_replace.focused = false;
+            tx.focus_when_shown("find-field", false);
         }
+        return true;
+    }
+    if ev.is_command('=') || ev.is_command('+') {
+        set_zoom(s, zoom_step(s.prefs.zoom, true));
+        return true;
+    }
+    if ev.is_command('-') {
+        set_zoom(s, zoom_step(s.prefs.zoom, false));
+        return true;
+    }
+    if ev.is_command('0') && !s.editing {
+        set_zoom(s, 100);
         return true;
     }
     if ev.is_command('t') && !s.editing && !s.memory {
@@ -25197,14 +25376,19 @@ mod tests {
         new_tab(&mut s);
         assert_eq!((chord(&s, &tab(false)), chord(&s, &tab(true))), (Some(Chord::Tab(true)), Some(Chord::Tab(false))));
         assert_eq!(chord(&s, &KeyEvent { key: Key::Tab, mods: m }), None, "a plain Tab is the focus's");
-        // editing: the commands and the tabs wait, and Ctrl+E goes back to reading
+        // editing: global palette/jump/settings chords stay reachable, while tab cycling and Delete wait
         open_page(&mut s, "welcome");
         start_edit(&mut s);
-        assert_eq!([chord(&s, &cmd('k', false)), chord(&s, &cmd('o', false)), chord(&s, &cmd(',', false)), chord(&s, &tab(false)), chord(&s, &del)], [None; 5]);
+        assert_eq!(
+            [chord(&s, &cmd('k', false)), chord(&s, &cmd('o', false)), chord(&s, &cmd(',', false)), chord(&s, &tab(false)), chord(&s, &del)],
+            [Some(Chord::Palette), Some(Chord::Jump), Some(Chord::Settings), None, None]
+        );
         assert_eq!(chord(&s, &cmd('e', false)), Some(Chord::Read));
-        // with vim on, in its editor, the chord is vim's
+        // with vim on, in its editor, Ctrl+E and Ctrl+P are vim's while Ctrl+K stays Palette
         (s.prefs.vim, s.rich) = (true, false);
         assert_eq!(chord(&s, &cmd('e', false)), None);
+        assert_eq!(chord(&s, &cmd('p', false)), None);
+        assert_eq!(chord(&s, &cmd('k', false)), Some(Chord::Palette));
     }
 
     #[test]
@@ -28073,6 +28257,79 @@ mod tests {
         }
         poll(&mut s, 0.0, &mut tx);
         assert!(s.stale && s.auto_held, "409 conflict must activate stale banner and hold autosave");
+    }
+
+    #[test]
+    fn phase2_deleted_memories_and_dnames_inbox_link_in_tabs_keys_and_zoom() {
+        // 1. Deleting a memory removes only that exact key and its know_meta, preserving child keys.
+        let mut s = sample("welcome");
+        flip(&mut s);
+        s.names = vec!["foo".into(), "foo/child".into()];
+        s.cache.insert("foo".into(), Page { name: "foo".into(), body: "a\n".into(), kind: "md".into(), rev: 1 });
+        s.cache.insert("foo/child".into(), Page { name: "foo/child".into(), body: "b\n".into(), kind: "md".into(), rev: 1 });
+        s.know_meta.insert("foo".into(), (vec!["t1".into()], String::new()));
+        s.know_meta.insert("foo/child".into(), (vec!["t2".into()], String::new()));
+        applied(&mut s, Op::Deleted("foo".into()));
+        assert!(!s.names.contains(&"foo".to_owned()));
+        assert!(s.names.contains(&"foo/child".to_owned()), "deleting memory foo must not wipe child foo/child");
+        assert!(!s.know_meta.contains_key("foo"));
+        assert!(s.know_meta.contains_key("foo/child"));
+        // Memories allow rename, links, and history in usable().
+        open_page(&mut s, "foo/child");
+        assert!(usable(&s, "rename") && usable(&s, "links") && usable(&s, "history") && !usable(&s, "comments"));
+
+        // 2. Deleting a display-named page or folder offline prunes s.dnames and s.dirs (no ghost folders).
+        let mut s = sample("welcome");
+        s.dnames.insert("welcome".into(), "Welcome Page".into());
+        s.dirs.push("empty-dir".into());
+        s.dnames.insert("empty-dir".into(), "Empty Dir".into());
+        applied(&mut s, Op::Deleted("welcome".into()));
+        assert!(!s.dnames.contains_key("welcome"));
+        applied(&mut s, Op::Deleted("empty-dir".into()));
+        assert!(!s.dirs.contains(&"empty-dir".to_owned()) && !s.dnames.contains_key("empty-dir"));
+
+        // 3. Closing an inactive background tab does not force exiting Edit mode on the active tab.
+        let mut s = sample("welcome");
+        tab_for(&mut s, "notes/today");
+        assert_eq!(s.tabs.len(), 2);
+        start_edit(&mut s);
+        let front_tab = s.tab;
+        let bg_tab = if front_tab == 0 { 1 } else { 0 };
+        close_tab(&mut s, bg_tab);
+        assert!(s.editing, "closing background tab must keep front tab in Edit mode");
+        assert_eq!(s.tabs.len(), 1);
+
+        // 4. usable("link-in") matches by (host, path, kind) even if mode was downgraded.
+        let mut s = sample("welcome");
+        let row = Shared { host: "~nec".into(), path: "/apps/lattice/page/doc".into(), mode: "edit".into(), when: "t1".into(), kind: "page".into(), ..Shared::default() };
+        s.shared = vec![row.clone()];
+        show_remote(&mut s, Shared { mode: "read".into(), when: String::new(), ..row }, Page { name: "~nec/doc".into(), body: "hi\n".into(), kind: "md".into(), rev: 1 });
+        assert!(usable(&s, "link-in"));
+
+        // 5. Source editor Tab inserts 2 spaces on code pages, Alt+Left does not navigate while editing,
+        //    Ctrl+= / Ctrl+- / Ctrl+0 zoom on all platforms, and PAGE_KINDS includes hoon.
+        assert!(PAGE_KINDS.contains(&"hoon"));
+        let mut s = sample("welcome");
+        s.open = Some(Page { name: "code".into(), body: "line1\nline2".into(), kind: "hoon".into(), rev: 1 });
+        start_edit(&mut s);
+        s.rich = false;
+        s.edit = TextEdit::new("line1");
+        s.edit.set_selection(0, 0);
+        let mut tx = Tx::default();
+        let tab_ev = KeyEvent { key: Key::Tab, mods: rune::Mods::default() };
+        assert!(editor_key(&mut s, &tab_ev, &mut tx));
+        assert_eq!(s.edit.text, "  line1");
+        let shift_tab = KeyEvent { key: Key::Tab, mods: rune::Mods { shift: true, ..rune::Mods::default() } };
+        assert!(editor_key(&mut s, &shift_tab, &mut tx));
+        assert_eq!(s.edit.text, "line1");
+        let alt_left = KeyEvent { key: Key::Left, mods: rune::Mods { alt: true, ..rune::Mods::default() } };
+        assert!(!on_key(&mut s, &alt_left, &mut tx), "Alt+Left must not navigate back while editing");
+        let zoom_in = KeyEvent { key: Key::Command('='), mods: rune::Mods { ctrl: true, ..rune::Mods::default() } };
+        assert!(on_key(&mut s, &zoom_in, &mut tx));
+        assert_eq!(s.prefs.zoom, 110);
+        let zoom_out = KeyEvent { key: Key::Command('-'), mods: rune::Mods { ctrl: true, ..rune::Mods::default() } };
+        assert!(on_key(&mut s, &zoom_out, &mut tx));
+        assert_eq!(s.prefs.zoom, 100);
     }
 }
 
