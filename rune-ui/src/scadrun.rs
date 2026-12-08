@@ -101,7 +101,7 @@ pub fn run(exe: &Path, files: &[(String, String)], main: &str, defs: &[String], 
     for d in defs {
         cmd.args(["-D", d]);
     }
-    cmd.current_dir(&dir.0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.env_remove("OPENSCADPATH").current_dir(&dir.0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

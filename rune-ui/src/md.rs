@@ -406,11 +406,58 @@ pub fn images(src: &str) -> Vec<String> {
     out
 }
 
+/// Strips ASCII control characters and spaces, and turns backslashes into slashes
+/// so scheme checks match how browsers normalize URLs.
+fn norm_url(url: &str) -> String {
+    url.chars().filter(|&c| c > ' ').map(|c| if c == '\\' { '/' } else { c }).collect()
+}
+
 /// Whether an image's source is on another site: `http://`, `https://`
 /// or `//host`. Showing one tells that site the reader's address.
 pub fn remote(url: &str) -> bool {
-    let u = url.trim().to_ascii_lowercase();
+    let u = norm_url(url).to_ascii_lowercase();
     u.starts_with("http://") || u.starts_with("https://") || u.starts_with("//")
+}
+
+/// Whether a URL carries an explicit scheme (`scheme:...`).
+pub fn has_scheme(url: &str) -> bool {
+    let u = norm_url(url);
+    let Some(colon) = u.find(':') else { return false };
+    let mut bytes = u[..colon].bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic()) && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// Whether a URL carries a query string other than bare `?data`.
+/// Same-origin image requests with arbitrary queries execute authenticated ship
+/// routes (for example `/apps/lattice/clip?url=...`) with the owner's cookie.
+pub fn route_url(url: &str) -> bool {
+    let before_hash = url.split('#').next().unwrap_or(url);
+    before_hash.split_once('?').is_some_and(|(_, q)| q != "data")
+}
+
+/// Whether an image URL is safe to fetch from this ship with the owner's cookie:
+/// a relative path (or `/apps/lattice/...`) with no explicit scheme, no control
+/// characters, no `.`/`..` or `%2e`-encoded traversal, and no query other than `?data`.
+pub fn ship_image_ok(url: &str) -> bool {
+    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let t = url.trim();
+    if t.is_empty() || remote(t) || has_scheme(t) || route_url(t) {
+        return false;
+    }
+    let path = t.split(['?', '#']).next().unwrap_or(t);
+    if path.starts_with('/') && !path.starts_with("/apps/lattice/") {
+        return false;
+    }
+    !path.split('/').any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        if lower.contains('\\') || lower.contains("%2f") || lower.contains("%5c") {
+            return true;
+        }
+        let decoded = lower.replace("%2e", ".");
+        decoded == "." || decoded == ".."
+    })
 }
 
 /// What is typed of a wiki link at the caret: where it starts and its
@@ -1912,5 +1959,23 @@ mod tests {
         assert_eq!(wl("`unmatched ``[[code]]`` and [[link]]"), "`unmatched ``[[code]]`` and [link](lattice:link)");
         // escaped backtick does not open a code span
         assert_eq!(wl("\\`[[link]]`"), "\\`[link](lattice:link)`");
+    }
+
+    #[test]
+    fn ship_image_url_blocks_csrf_queries_and_explicit_schemes() {
+        assert!(ship_image_ok("/apps/lattice/f/pic.png"));
+        assert!(ship_image_ok("/apps/lattice/f/pic?data"));
+        assert!(ship_image_ok("img/logo.svg#top"));
+        assert!(ship_image_ok("img/logo.svg?data#top"));
+        assert!(!ship_image_ok("/apps/lattice/clip?url=https://attacker.example"));
+        assert!(!ship_image_ok("/apps/lattice/page-del?name=notes"));
+        assert!(!ship_image_ok("data:image/png;base64,AAAA"));
+        assert!(!ship_image_ok("javascript:alert(1)"));
+        assert!(!ship_image_ok("file:///etc/passwd"));
+        assert!(!ship_image_ok("https://example.com/a.png"));
+        assert!(!ship_image_ok("//example.com/a.png"));
+        assert!(remote("\\\\example.com/a.png"));
+        assert!(remote("https:\\\\example.com/a.png"));
+        assert!(!ship_image_ok("\\\\example.com/a.png"));
     }
 }

@@ -203,6 +203,7 @@ fn same_origin(url: &blitz_traits::net::Url, base: &str) -> bool {
         && url.host_str() == b.host_str()
         && url.port_or_known_default() == b.port_or_known_default()
         && url.path().starts_with("/apps/lattice/")
+        && url.query().is_none_or(|q| q == "data")
 }
 
 impl NetProvider for Net {
@@ -235,7 +236,7 @@ impl NetProvider for Net {
                 }
                 let _ = std::thread::Builder::new().name("html-fetch".to_owned()).spawn(move || {
                     if let Some(cookie) = ship_cookie {
-                        if let Ok(bytes) = crate::api::fetch_bytes(url.as_str(), Some(&cookie))
+                        if let Ok(bytes) = crate::api::fetch_page_image(url.as_str(), Some(&cookie))
                             && bytes.len() <= FETCH_BYTES
                         {
                             done(bytes, url.to_string());

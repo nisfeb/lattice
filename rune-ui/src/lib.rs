@@ -3060,9 +3060,9 @@ fn confirm(s: &mut App) {
         let copy = Page { name: rn.name.clone(), body: from.body.clone(), kind: from.kind.clone(), rev: 0 };
         let shown = rn.shown();
         match s.conn.clone() {
-            Some(c) => s.op_req.request((c, copy, shown), |(c, copy, shown)| {
+            Some(c) => s.op_req.request((c, copy, rn, shown), |(c, copy, rn, shown)| {
                 // made by its first save, with the kind and the text of the page it copies
-                c.save_as(&copy, None, true)?;
+                c.save_with_dnames(&copy, None, true, Some(&rn))?;
                 Ok(Op::Created(copy.name, shown))
             }),
             None => {
@@ -3145,8 +3145,8 @@ fn confirm(s: &mut App) {
         let (page, move_it) = (page.clone(), *move_it);
         let dest = Page { name: rn.name.clone(), body: page.body.clone(), kind: page.kind.clone(), rev: 0 };
         s.note = format!("{} {} to {label}\u{2026}", if move_it { "moving" } else { "copying" }, page.name);
-        s.op_req.request((src, dst, page, dest, move_it, label), |(src, dst, page, dest, move_it, label)| {
-            dst.save_as(&dest, None, true)?;
+        s.op_req.request((src, dst, page, dest, rn, move_it, label), |(src, dst, page, dest, rn, move_it, label)| {
+            dst.save_with_dnames(&dest, None, true, Some(&rn))?;
             if move_it {
                 if let Some(c) = src {
                     if let Err(e) = c.delete(&page.name) {
@@ -3217,7 +3217,7 @@ fn confirm(s: &mut App) {
         let page = matches!(&op, Op::Deleted(n) if s.names.contains(n));
         // put into what the files hold now: another window on this ship keeps what waits there too
         let kept = change_waiting(s, |ops, saves| match (&op, &made) {
-            (_, Some(made)) => api::enqueue(saves, made, None, true, 0),
+            (_, Some(made)) => api::enqueue_named(saves, made, None, true, 0, rn.dname.clone(), rn.dnames.clone()),
             (Op::FolderMade(n, _), _) => api::enqueue_op(ops, saves, api::QueuedOp::NewFolder { path: n.clone(), dname: rn.dname.clone(), dnames: rn.dnames.clone() }),
             (Op::Renamed(a, b, _, _), _) => api::enqueue_op(ops, saves, api::QueuedOp::Move { from: a.clone(), to: b.clone(), dname: rn.dname.clone(), dnames: rn.dnames.clone() }),
             (Op::Deleted(n), _) => api::enqueue_op(ops, saves, if page { api::QueuedOp::DelPage(n.clone()) } else { api::QueuedOp::Del(n.clone()) }),
@@ -3468,7 +3468,7 @@ fn applied(s: &mut App, op: Op) {
         Op::Shared(n, mode) => {
             s.note = match mode.as_str() {
                 "clearweb" => "anyone with the link can read it".into(),
-                "shared" => "ships you grant can read it over Urbit".into(),
+                "shared" => "readable by any ship over Urbit".into(),
                 _ => "private again".into(),
             };
             s.shares.insert(n, mode);
@@ -4073,12 +4073,28 @@ fn follow_in(s: &mut App, url: &str, aside: bool, tx: &mut Tx) {
     match md::page_of(url) {
         Some(name) if s.names.contains(&name) => {
             s.files.reveal(&name, tx);
-            if aside { tab_for(s, &name) } else { open_page(s, &name) }
+            if aside && !s.memory { tab_for(s, &name) } else { open_page(s, &name) }
+        }
+        Some(name) if s.other.1.iter().any(|n| n == &name) => {
+            let was = s.memory;
+            flip(s);
+            if s.memory != was {
+                s.files.reveal(&name, tx);
+                if aside && !s.memory { tab_for(s, &name) } else { open_page(s, &name) }
+            }
         }
         Some(raw) => match api::wiki_target(&raw) {
             Some(rn) if s.names.contains(&rn.name) => {
                 s.files.reveal(&rn.name, tx);
-                if aside { tab_for(s, &rn.name) } else { open_page(s, &rn.name) }
+                if aside && !s.memory { tab_for(s, &rn.name) } else { open_page(s, &rn.name) }
+            }
+            Some(rn) if s.other.1.iter().any(|n| n == &rn.name) => {
+                let was = s.memory;
+                flip(s);
+                if s.memory != was {
+                    s.files.reveal(&rn.name, tx);
+                    if aside && !s.memory { tab_for(s, &rn.name) } else { open_page(s, &rn.name) }
+                }
             }
             // a link to a page not written yet starts it, named, ready to type in
             Some(rn) => {
@@ -4249,10 +4265,12 @@ fn export_part(s: &mut App, tx: &mut Tx, ext: &'static str) {
                 });
             }
             _ => {
-                // openscad runs again for this, with the pages it includes read as they were for the drawing
+                // openscad runs again for this, with the pages it includes read as they were for the drawing.
+                // Never resolve a remote ship's (or link page's) includes against this owner's private ship pages.
+                let untrusted = s.remote.is_some() || s.links.contains_key(&p.name);
                 s.note = format!("making the {}", ext.to_uppercase());
-                let conn = s.conn.clone();
-                let local: HashMap<String, String> = if conn.is_some() { HashMap::new() } else { s.cache.values().filter(|x| x.kind == "scad").map(|x| (x.name.clone(), x.body.clone())).collect() };
+                let conn = s.conn.clone().filter(|_| !untrusted);
+                let local: HashMap<String, String> = if untrusted || conn.is_some() { HashMap::new() } else { s.cache.values().filter(|x| x.kind == "scad").map(|x| (x.name.clone(), x.body.clone())).collect() };
                 s.op_req.request((path, p.clone(), conn, local), move |(path, p, conn, local)| {
                     let read = |page: &str| match &conn {
                         Some(c) => c.page(page).ok().filter(|p| p.kind == "scad").map(|p| p.body),
@@ -4286,7 +4304,8 @@ fn draw_part(s: &mut App) {
 /// this ship's own. A page of another ship runs a program on this
 /// machine over text someone else wrote, so it waits for a yes.
 fn scad_draws(s: &App, p: &Page) -> bool {
-    p.kind == "scad" && !s.memory && (s.remote.is_none() || s.scad_ok.as_deref() == Some(p.name.as_str()))
+    let untrusted = s.remote.is_some() || s.links.contains_key(&p.name);
+    p.kind == "scad" && !s.memory && (!untrusted || s.scad_ok.as_deref() == Some(p.name.as_str()))
 }
 
 /// Keeps the drawn part in step with the open page: openscad runs on a
@@ -4303,9 +4322,11 @@ fn sync_scad(s: &mut App) {
         return;
     }
     s.scad_for = Some(now.clone());
-    // with no ship the pages in hand are all there are: the OpenSCAD ones go with the request
-    let conn = s.conn.clone();
-    let local: HashMap<String, String> = if conn.is_some() { HashMap::new() } else { s.cache.values().filter(|x| x.kind == "scad").map(|x| (x.name.clone(), x.body.clone())).collect() };
+    // with no ship the pages in hand are all there are: the OpenSCAD ones go with the request.
+    // Never resolve a remote ship's (or link page's) includes against this owner's private ship pages.
+    let untrusted = s.remote.is_some() || s.links.contains_key(&now.0);
+    let conn = s.conn.clone().filter(|_| !untrusted);
+    let local: HashMap<String, String> = if untrusted || conn.is_some() { HashMap::new() } else { s.cache.values().filter(|x| x.kind == "scad").map(|x| (x.name.clone(), x.body.clone())).collect() };
     s.scad_req.request((now, body, conn, local), |((name, rev), text, conn, local)| {
         let read = |page: &str| match &conn {
             Some(c) => c.page(page).ok().filter(|p| p.kind == "scad").map(|p| p.body),
@@ -6960,9 +6981,24 @@ fn linked_from(pages: &HashMap<String, Page>, mems: &HashMap<String, Page>, is_m
     api::BacklinkSet { pages: from_pages, memories: from_mems }
 }
 
+/// Scoped consent key for outside content: own pages use their path, while remote
+/// pages are prefixed with `remote:<host>/` so consent on a local page never leaks
+/// to another ship's page with the same name.
+fn outside_key(s: &App) -> Option<String> {
+    let p = s.open.as_ref()?;
+    Some(match &s.remote {
+        Some(sh) => {
+            let rel = sh.path.trim_start_matches('/');
+            let rel = if rel.is_empty() { sh.name() } else { rel };
+            format!("remote:{}/{rel}", sh.host)
+        }
+        None => p.name.clone(),
+    })
+}
+
 /// Whether the open page may load what it has from other sites.
 fn outside_ok(s: &App) -> bool {
-    s.open.as_ref().is_some_and(|p| s.prefs.outside.contains(&p.name))
+    outside_key(s).is_some_and(|k| s.prefs.outside.contains(&k))
 }
 
 /// Whether the open page is another ship's map whose tiles are held back.
@@ -7009,23 +7045,60 @@ fn sync_pics(s: &mut App) {
     s.pics_for = Some(now);
     let Some(waker) = s.global.waker.clone() else { return };
     for src in imgs.into_iter().take(20) {
+        if src.trim_start().to_ascii_lowercase().starts_with("data:") {
+            #[cfg(not(target_arch = "wasm32"))]
+            if s.pics_asked.insert(src.clone()) {
+                const DATA_URL_MAX: usize = 12 * 1024 * 1024;
+                let decoded = if src.len() > DATA_URL_MAX {
+                    Err("image too large".to_owned())
+                } else {
+                    data_url::DataUrl::process(src.trim())
+                        .map_err(|_| "bad data URL".to_owned())
+                        .and_then(|u| {
+                            if u.mime_type().type_.eq_ignore_ascii_case("image") {
+                                u.decode_to_vec().map(|(b, _)| b).map_err(|_| "bad data URL".to_owned())
+                            } else {
+                                Err("not an image".to_owned())
+                            }
+                        })
+                        .and_then(|b| if b.len() <= 8 * 1024 * 1024 { Ok(b) } else { Err("image too large".to_owned()) })
+                };
+                if let Ok(mut list) = s.pics_in.lock() {
+                    list.push((src, decoded));
+                }
+                waker();
+            }
+            continue;
+        }
         let (url, cookie) = if md::remote(&src) {
             if !ok {
                 continue;
             }
-            (if src.starts_with("//") { format!("https:{src}") } else { src.clone() }, None)
-        } else {
+            let full = if src.trim_start().starts_with("//") || src.trim_start().starts_with("\\\\") {
+                format!("https:{}", src.trim_start().replace('\\', "/"))
+            } else {
+                src.clone()
+            };
+            // Never let an absolute URL pointing back to this ship execute a query route.
+            if s.conn.as_ref().is_some_and(|c| full.to_ascii_lowercase().starts_with(&c.url.trim_end_matches('/').to_ascii_lowercase())) && md::route_url(&full) {
+                continue;
+            }
+            (full, None)
+        } else if md::ship_image_ok(&src) {
+            let is_link = s.open.as_ref().is_some_and(|p| s.links.contains_key(&p.name));
             match (&s.conn, &s.remote) {
-                (Some(c), None) => (c.image_url(&src), Some(c.cookie().to_owned())),
+                (Some(c), None) if !is_link => (c.image_url(&src), Some(c.cookie().to_owned())),
                 _ => continue,
             }
+        } else {
+            continue;
         };
         if !s.pics_asked.insert(src.clone()) {
             continue;
         }
         let (back, waker) = (s.pics_in.clone(), waker.clone());
         spawn(move || {
-            let got = api::fetch_bytes(&url, cookie.as_deref());
+            let got = api::fetch_page_image(&url, cookie.as_deref());
             if let Ok(mut list) = back.lock() {
                 list.push((src, got));
             }
@@ -7990,23 +8063,31 @@ fn go(s: &mut App, name: &str) {
         if s.memory {
             flip(s);
         }
-        open_page(s, raw);
+        if !s.memory {
+            open_page(s, raw);
+        }
     } else if mems.iter().any(|n| n == raw) {
         if !s.memory {
             flip(s);
         }
-        open_page(s, raw);
+        if s.memory {
+            open_page(s, raw);
+        }
     } else if let Some(rn) = api::wiki_target(name) {
         if pages.iter().any(|n| n == &rn.name) {
             if s.memory {
                 flip(s);
             }
-            open_page(s, &rn.name);
+            if !s.memory {
+                open_page(s, &rn.name);
+            }
         } else {
             if s.memory {
                 flip(s);
             }
-            start_named_as(s, rn);
+            if !s.memory {
+                start_named_as(s, rn);
+            }
         }
     }
 }
@@ -8016,7 +8097,9 @@ fn go_kind(s: &mut App, name: &str, memory: bool) {
     if memory != s.memory {
         flip(s);
     }
-    open_page(s, name);
+    if memory == s.memory {
+        open_page(s, name);
+    }
 }
 
 /// The links pane: the pages and memories that link here, and what this one links to.
@@ -9609,8 +9692,31 @@ fn queue_save(s: &mut App, mut p: Page, base: Option<u64>, memory: bool) {
     let at = crate::api::since_epoch().map_or(0, |d| d.as_secs());
     // a memory waits under its own name in the list, with no revision: the last write of a memory wins
     let (as_page, claim, is_new) = if memory { (Page { name: api::know_queue_name(&p.name), ..p.clone() }, None, false) } else { (p.clone(), base, !s.names.contains(&p.name)) };
+    let (dname, dnames) = if is_new && !memory {
+        if let Some(rn) = s.start_rn.as_ref().filter(|r| r.name == p.name) {
+            (rn.dname.clone(), rn.dnames.clone())
+        } else {
+            let dname = s.dnames.get(&p.name).cloned().unwrap_or_default();
+            let mut parents = serde_json::Map::new();
+            let mut prefix = String::new();
+            let parts: Vec<&str> = p.name.split('/').collect();
+            for seg in &parts[..parts.len().saturating_sub(1)] {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(seg);
+                if let Some(shown) = s.dnames.get(&prefix) {
+                    parents.insert(prefix.clone(), serde_json::Value::String(shown.clone()));
+                }
+            }
+            let dnames = if parents.is_empty() { String::new() } else { serde_json::Value::Object(parents).to_string() };
+            (dname, dnames)
+        }
+    } else {
+        (String::new(), String::new())
+    };
     // put into what the file holds now, not written over it from what this window holds: another window's waiting saves are in it too
-    if let Err(e) = change_waiting(s, |_, q| api::enqueue(q, &as_page, claim, is_new, at)) {
+    if let Err(e) = change_waiting(s, |_, q| api::enqueue_named(q, &as_page, claim, is_new, at, dname, dnames)) {
         (s.save_again, s.autosaving, s.auto_held) = (false, false, true);
         s.note = format!("NOT SAVED. The ship does not answer and this change could not be kept on this device ({e}). Copy your text somewhere safe");
         return;
@@ -9637,6 +9743,9 @@ fn stale_views(s: &mut App, name: &str) {
         m.rev = NEVER;
     }
     if let Some(v) = s.sheet.as_mut().filter(|v| v.name == name) {
+        v.rev = NEVER;
+    }
+    if let Some(v) = s.writer.as_mut().filter(|v| v.name == name) {
         v.rev = NEVER;
     }
     if let Some(r) = s.read_as.as_mut().filter(|r| r.0 == name) {
@@ -11131,6 +11240,19 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 send_rest = sent.is_some();
                 if let Some(v) = &mut s.writer {
                     v.last_saved = None;
+                }
+                let lower_err = e.to_ascii_lowercase();
+                let conflict = e.starts_with("409") && (lower_err.contains("stale") || lower_err.contains("conflict")) && matches!(&sent, Some((_, _, false, _)));
+                if conflict {
+                    if let Some((p, _, false, _)) = &sent {
+                        if s.editing && s.open.as_ref().is_some_and(|o| o.name == p.name) {
+                            s.stale = true;
+                            s.auto_held = true;
+                        }
+                    }
+                    if s.conn.is_some() && !s.tree_req.is_pending() {
+                        load_tree(s);
+                    }
                 }
                 // a write another ship took and did not confirm may have landed: it is not said to be lost
                 let said = e.strip_prefix("202: ").map_or_else(|| format!("not saved: {e}"), str::to_owned);
@@ -16039,6 +16161,7 @@ fn show_remote(s: &mut App, sh: Shared, p: Page) {
     s.open = Some(p);
     sync_map(s);
     sync_sheet(s);
+    sync_writer(s);
 }
 
 /// Asks where in the tree the shared page in front goes, seeded with its own name.
@@ -16836,14 +16959,20 @@ fn thread_of(c: &Conn, url: &str) -> Result<(Vec<Comment>, (Option<bool>, Option
     }
 }
 
+/// Whether the active caller is subject to comet comment rules (anonymous mode
+/// or signed in as a comet ship).
+fn caller_is_comet(s: &App) -> bool {
+    s.anon || s.conn.as_ref().is_some_and(|c| api::is_comet(c.ship()))
+}
+
 /// Evaluates a remote page's comment policy (`comments_open`, `comet_mode`, `comet_full_until`)
 /// for both ship-backed and anonymous views. Returns `(blocked_message, composer_note)`.
-fn thread_comment_policy(t: &Thread, anon: bool) -> (Option<String>, String) {
+fn thread_comment_policy(t: &Thread, anon: bool, comet: bool) -> (Option<String>, String) {
     let blocked = if t.comments_open == Some(false) {
         Some("Comments are off on this page.".into())
-    } else if t.comet_mode == "off" {
+    } else if comet && t.comet_mode == "off" {
         Some("Anonymous comments are off on this page.".into())
-    } else if let Some(mins) = comet_full_mins(t.comet_full_until) {
+    } else if let Some(mins) = comet.then(|| comet_full_mins(t.comet_full_until)).flatten() {
         Some(format!("Anonymous comments on this page are full for about {mins} minute{}.", if mins == 1 { "" } else { "s" }))
     } else {
         None
@@ -16854,7 +16983,7 @@ fn thread_comment_policy(t: &Thread, anon: bool) -> (Option<String>, String) {
         } else {
             format!("Sent as your anonymous identity. {} decides whether it shows: comments may be off or held.", t.ship)
         }
-    } else if t.comet_mode == "held" {
+    } else if comet && t.comet_mode == "held" {
         format!("Posted over Ames from your ship. Anonymous comments are reviewed before they appear on {}.", t.ship)
     } else if t.comments_open == Some(true) {
         format!("Posted over Ames from your ship, so {} sees your @p as the author.", t.ship)
@@ -16868,7 +16997,7 @@ fn thread_comment_policy(t: &Thread, anon: bool) -> (Option<String>, String) {
 /// as this ship or as the anonymous comet identity.
 fn post_remote_comment(s: &mut App) {
     let Some(t) = thread_here(s).cloned() else { return };
-    if let (Some(why), _) = thread_comment_policy(&t, s.anon) {
+    if let (Some(why), _) = thread_comment_policy(&t, s.anon, caller_is_comet(s)) {
         s.note = why;
         return;
     }
@@ -17300,7 +17429,7 @@ fn thread_view(t: &Thread, s: &App, k: &Kit) -> El {
             }
         }
     }).build(k).key("thread-again");
-    let (blocked_msg, note) = thread_comment_policy(t, s.anon);
+    let (blocked_msg, note) = thread_comment_policy(t, s.anon, caller_is_comet(s));
     let write = match blocked_msg {
         Some(why) => col().key("comment-write").w_full().child(text(why).font(k.ty.small).color(c.text_muted).wrap()),
         None => {
@@ -17949,8 +18078,8 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
     let mut body = col()
         .w_full()
         .gap(8.0)
-        .child(choice("private", "Private", if folder { "The folder shares nothing of its own. A page in it keeps its own setting." } else { "Only you, signed in to your ship." }))
-        .child(choice("shared", "Over Urbit", if folder { "Every page in it, and pages added later, for the ships and groups you grant." } else { "Ships and groups you grant, at a urb:// address." }))
+        .child(choice("private", "Private", if folder { "The folder shares nothing of its own. A page in it keeps its own setting." } else { "Only you, and the ships or groups you grant below." }))
+        .child(choice("shared", "Over Urbit", if folder { "Every page in it, and pages added later, readable by any Urbit ship." } else { "Any Urbit ship, at a urb:// address." }))
         .child(choice("clearweb", "On the web", if folder { "Every page in it, and pages added later, for anyone with the link." } else { "Anyone with the link, with no sign-in." }));
     // the sensitive mark, known once the ship has answered
     let marked = s.sens.get(&p.name).copied();
@@ -20223,8 +20352,8 @@ fn body(s: &App, k: &Kit) -> El {
                 if tiles_held(s) { "This map is another ship's. Its background is not loaded: loading it asks the map's maker for the places this page chose, through your ship.".to_owned() } else { format!("{} from another site {} not loaded. Loading {} tells that site your address.", match (n, web) { (1, false) => "An image".to_owned(), (1, true) => "A file".to_owned(), (_, false) => format!("{n} images"), (_, true) => format!("{n} files") }, if n == 1 { "is" } else { "are" }, if n == 1 { "it" } else { "them" }) },
                 "Load outside content for this page",
                 |s| {
-                    if let Some(name) = s.open.as_ref().map(|p| p.name.clone()) {
-                        s.prefs.allow_outside(&name);
+                    if let Some(key) = outside_key(s) {
+                        s.prefs.allow_outside(&key);
                         save_prefs(s);
                         sync_pics(s);
                     }
@@ -20757,7 +20886,7 @@ fn sync_web(s: &mut App, tx: &mut Tx) -> bool {
             width: htmlview::width_for(s.web.room),
             scale: scale.clamp(1.0, 3.0),
             dark,
-            outside: s.prefs.outside.contains(&p.name),
+            outside: outside_ok(s),
             ship,
         }
     });
@@ -26978,14 +27107,16 @@ mod tests {
             },
         );
         let t = thread_here(&s).unwrap();
-        let (blocked, _) = thread_comment_policy(t, false);
+        let (blocked, _) = thread_comment_policy(t, false, false);
         assert_eq!(blocked.as_deref(), Some("Comments are off on this page."));
+        let (blocked_comet, _) = thread_comment_policy(t, true, true);
+        assert_eq!(blocked_comet.as_deref(), Some("Comments are off on this page."));
         s.comment = TextEdit::new("hello");
         post_remote_comment(&mut s);
         assert!(!s.comment_sending);
         assert_eq!(s.note, "Comments are off on this page.");
 
-        // Comet policy held: box allowed with held review note.
+        // Comet policy held: box allowed; comet callers get held review note, planets get regular ship note.
         urb_got(
             &mut s,
             "urb://~nec/held".into(),
@@ -26999,11 +27130,14 @@ mod tests {
                 comet: Some(api::CometPolicy { mode: "held".into(), until: None }),
             },
         );
-        let (blocked, note) = thread_comment_policy(thread_here(&s).unwrap(), false);
+        let (blocked, note) = thread_comment_policy(thread_here(&s).unwrap(), false, true);
         assert!(blocked.is_none());
         assert!(note.contains("reviewed before they appear"));
+        let (planet_blocked, planet_note) = thread_comment_policy(thread_here(&s).unwrap(), false, false);
+        assert!(planet_blocked.is_none());
+        assert!(!planet_note.contains("reviewed before they appear"));
 
-        // Comet policy off: box hidden.
+        // Comet policy off: comet/anon blocked, planet/star/moon NOT blocked.
         urb_got(
             &mut s,
             "urb://~nec/nocomets".into(),
@@ -27017,10 +27151,12 @@ mod tests {
                 comet: Some(api::CometPolicy { mode: "off".into(), until: None }),
             },
         );
-        let (blocked, _) = thread_comment_policy(thread_here(&s).unwrap(), false);
+        let (blocked, _) = thread_comment_policy(thread_here(&s).unwrap(), false, true);
         assert_eq!(blocked.as_deref(), Some("Anonymous comments are off on this page."));
+        let (planet_blocked, _) = thread_comment_policy(thread_here(&s).unwrap(), false, false);
+        assert!(planet_blocked.is_none(), "signed-in planet must not be blocked by comet_mode == off");
 
-        // Comet full until future timestamp: box hidden with minutes note.
+        // Comet full until future timestamp: comet/anon blocked, planet NOT blocked.
         let future = api::since_epoch().unwrap().as_secs() + 180;
         urb_got(
             &mut s,
@@ -27035,8 +27171,10 @@ mod tests {
                 comet: Some(api::CometPolicy { mode: "open".into(), until: Some(future) }),
             },
         );
-        let (blocked, _) = thread_comment_policy(thread_here(&s).unwrap(), false);
+        let (blocked, _) = thread_comment_policy(thread_here(&s).unwrap(), true, true);
         assert!(blocked.as_deref().is_some_and(|m| m.contains("full for about")));
+        let (planet_blocked, _) = thread_comment_policy(thread_here(&s).unwrap(), false, false);
+        assert!(planet_blocked.is_none(), "signed-in planet must not be blocked by comet rate limit");
 
         // Older ship (comments_open: None, comet: None): box still offered.
         urb_got(
@@ -27052,7 +27190,7 @@ mod tests {
                 comet: None,
             },
         );
-        let (blocked, note) = thread_comment_policy(thread_here(&s).unwrap(), false);
+        let (blocked, note) = thread_comment_policy(thread_here(&s).unwrap(), false, false);
         assert!(blocked.is_none());
         assert!(note.contains("decides whether it shows"));
 
@@ -27860,6 +27998,81 @@ mod tests {
         s.squery = TextEdit::new("personal work");
         run_search(&mut s);
         assert!(s.shits.iter().any(|h| h.key == "personal-work" && h.dpath == "personal work"));
+    }
+
+    #[test]
+    fn phase1_outside_scope_cross_half_links_writer_stale_and_409_conflict() {
+        // 1. Outside-content consent is scoped to ship/origin so local "welcome" never unlocks ~nec/welcome.
+        let mut s = sample("welcome");
+        let own_key = outside_key(&s).unwrap();
+        assert_eq!(own_key, "welcome");
+        s.prefs.allow_outside(&own_key);
+        assert!(outside_ok(&s));
+        show_remote(&mut s, Shared { host: "~nec".into(), path: "welcome".into(), mode: "published".into(), ..Shared::default() }, Page { name: "~nec/welcome".into(), body: "![x](https://x.org/a.png)\n".into(), kind: "md".into(), rev: 0 });
+        assert!(!outside_ok(&s), "own-page outside consent must not leak to remote ship");
+        let nec_key = outside_key(&s).unwrap();
+        assert_eq!(nec_key, "remote:~nec/welcome");
+        s.prefs.allow_outside(&nec_key);
+        assert!(outside_ok(&s));
+        show_remote(&mut s, Shared { host: "~bus".into(), path: "welcome".into(), mode: "published".into(), ..Shared::default() }, Page { name: "~bus/welcome".into(), body: "![x](https://x.org/a.png)\n".into(), kind: "md".into(), rev: 0 });
+        assert!(!outside_ok(&s), "remote consent for ~nec must not leak to ~bus");
+
+        // 2. Cross-half wikilinks in follow_in switch between Pages and Memories without creating blank pages.
+        let mut s = sample("welcome");
+        s.other.1 = vec!["project/status".into()];
+        s.other.2.insert("project/status".into(), Page { name: "project/status".into(), body: "# Status\n".into(), kind: "md".into(), rev: 1 });
+        let mut tx = Tx::default();
+        follow_in(&mut s, "lattice:/project/status", false, &mut tx);
+        assert!(s.memory, "clicking memory wikilink from page must flip to memory mode");
+        assert!(!s.capture, "must not start creating a new page");
+        assert_eq!(s.open.as_ref().map(|p| p.name.as_str()), Some("project/status"));
+        follow_in(&mut s, "lattice:welcome", false, &mut tx);
+        assert!(!s.memory, "clicking page wikilink from memory must flip back to pages");
+        assert!(!s.capture, "must not overwrite existing page as a capture");
+        assert_eq!(s.open.as_ref().map(|p| p.name.as_str()), Some("welcome"));
+
+        // 3. stale_views invalidates s.writer so rejected Writer saves re-parse the reverted document.
+        let mut s = sample("welcome");
+        let orig = writer::BLANK_FODT.replace("<text:p text:style-name=\"Text_20_body\"/>", "<text:p text:style-name=\"Text_20_body\">Original</text:p>");
+        let rejected = writer::BLANK_FODT.replace("<text:p text:style-name=\"Text_20_body\"/>", "<text:p text:style-name=\"Text_20_body\">Rejected</text:p>");
+        let p_orig = Page { name: "doc".into(), body: orig.clone(), kind: "fodt".into(), rev: 2 };
+        let p_rej = Page { name: "doc".into(), body: rejected.clone(), kind: "fodt".into(), rev: 2 };
+        s.cache.insert("doc".into(), p_rej.clone());
+        s.open = Some(p_rej.clone());
+        let first_text = |s: &App| {
+            s.writer
+                .as_ref()
+                .unwrap()
+                .doc
+                .blocks
+                .iter()
+                .find_map(|b| match b {
+                    writer::Block::Paragraph { inlines, .. } => Some(writer::inlines_text(inlines)),
+                    _ => None,
+                })
+                .expect("expected paragraph block")
+        };
+        sync_writer(&mut s);
+        assert_eq!(first_text(&s), "Rejected");
+        unshow(&mut s, Some((p_orig, p_rej)));
+        sync_writer(&mut s);
+        assert_eq!(first_text(&s), "Original");
+
+        // 4. Direct save 409 sets s.stale = true and s.auto_held = true instead of looping silently.
+        let mut s = sample("welcome");
+        start_edit(&mut s);
+        let p = s.open.clone().unwrap();
+        s.save_sent = Some((p.clone(), Some(p.rev), false, 1));
+        s.save_for = Some(p.name.clone());
+        s.save_half = Some(false);
+        s.save_req.request((), |()| Err("409: stale: the page is at rev 2".to_owned()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while s.save_req.is_pending() && std::time::Instant::now() < deadline {
+            poll(&mut s, 0.0, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        poll(&mut s, 0.0, &mut tx);
+        assert!(s.stale && s.auto_held, "409 conflict must activate stale banner and hold autosave");
     }
 }
 
