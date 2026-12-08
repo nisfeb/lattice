@@ -769,6 +769,146 @@ pub fn move_formula(stored: &str, home: &str, op: &Op) -> Option<String> {
     Some(format!("{head}{out}"))
 }
 
+/// A stored formula as it reads when copied `dr` rows down and `dc` columns
+/// right: relative references shift while `$`-anchored parts stay fixed.
+/// Returns `None` if the formula cannot be tokenized or holds an unknown ref.
+pub fn offset_formula(stored: &str, dr: i64, dc: i64) -> Option<String> {
+    if dr == 0 && dc == 0 {
+        return Some(stored.to_owned());
+    }
+    let body = body_of(stored)?;
+    let head = &stored[..stored.len() - body.len()];
+    let mut spans = Vec::new();
+    let toks = tokenize_spans(body, Mode::Of, &mut spans).ok()?;
+    let refs: Vec<&Ref> = toks.iter().filter_map(|t| if let Tok::Ref(r) = t { Some(r) } else { None }).collect();
+    if refs.iter().any(|r| matches!(r, Ref::Unknown(_))) {
+        return None;
+    }
+    let shift_end = |e: &End, full: Option<char>| -> Option<End> {
+        let r = if e.r_abs || full == Some('c') { i64::from(e.r) } else { i64::from(e.r) + dr };
+        let c = if e.c_abs || full == Some('r') { i64::from(e.c) } else { i64::from(e.c) + dc };
+        if r < 0 || c < 0 || r >= i64::from(MAX_ROW) || c >= i64::from(MAX_COL) {
+            return None;
+        }
+        Some(End { r: r as u32, c: c as u32, ..e.clone() })
+    };
+    let chars: Vec<char> = body.chars().collect();
+    let (mut out, mut pos) = (String::new(), 0);
+    for (r, (s, e)) in refs.iter().zip(&spans) {
+        let Ref::Cells { a, b, full } = r else { continue };
+        let na = shift_end(a, *full);
+        let nb = b.as_ref().map(|x| shift_end(x, *full));
+        let next = match (na, b.is_some(), nb) {
+            (Some(a), false, _) => Ref::Cells { a, b: None, full: *full },
+            (Some(a), true, Some(Some(b))) => Ref::Cells { a, b: Some(b), full: *full },
+            _ => Ref::Bad,
+        };
+        out.extend(&chars[pos..*s]);
+        out.push_str(&print_ref(&next, Mode::Of));
+        pos = *e;
+    }
+    if pos == 0 {
+        return Some(stored.to_owned());
+    }
+    out.extend(&chars[pos..]);
+    Some(format!("{head}{out}"))
+}
+
+/// A stored formula after a cut block `(r1..=r2, c1..=c2)` on sheet `from` is
+/// moved `dr` rows down and `dc` columns right onto sheet `to`.
+/// References inside the moved block follow it; references outside stay pointing
+/// at their original cells (qualifying `from` when moving across sheets).
+#[allow(clippy::too_many_arguments)]
+pub fn cut_formula(stored: &str, r1: usize, c1: usize, r2: usize, c2: usize, dr: i64, dc: i64, from: &str, to: &str) -> Option<String> {
+    let body = body_of(stored)?;
+    let head = &stored[..stored.len() - body.len()];
+    let mut spans = Vec::new();
+    let toks = tokenize_spans(body, Mode::Of, &mut spans).ok()?;
+    let refs: Vec<&Ref> = toks.iter().filter_map(|t| if let Tok::Ref(r) = t { Some(r) } else { None }).collect();
+    if refs.iter().any(|r| matches!(r, Ref::Unknown(_))) {
+        return None;
+    }
+    let away = !same_sheet(from, to);
+    let shift_end = |e: &End| -> Option<End> {
+        let r = i64::from(e.r) + dr;
+        let c = i64::from(e.c) + dc;
+        if r < 0 || c < 0 || r >= i64::from(MAX_ROW) || c >= i64::from(MAX_COL) {
+            return None;
+        }
+        let sheet = if e.sheet.is_some() && away { Some(to.to_owned()) } else { e.sheet.clone() };
+        Some(End { r: r as u32, c: c as u32, sheet, ..e.clone() })
+    };
+    let chars: Vec<char> = body.chars().collect();
+    let (mut out, mut pos) = (String::new(), 0);
+    for (r, (s, e)) in refs.iter().zip(&spans) {
+        let Ref::Cells { a, b, full } = r else { continue };
+        let z = b.as_ref().unwrap_or(a);
+        let sa = a.sheet.as_deref().unwrap_or(from);
+        let sz = z.sheet.as_deref().unwrap_or(sa);
+        let inside = full.is_none()
+            && same_sheet(sa, from)
+            && same_sheet(sz, from)
+            && usize::try_from(a.r.min(z.r)).is_ok_and(|lo| lo >= r1)
+            && usize::try_from(a.r.max(z.r)).is_ok_and(|hi| hi <= r2)
+            && usize::try_from(a.c.min(z.c)).is_ok_and(|lo| lo >= c1)
+            && usize::try_from(a.c.max(z.c)).is_ok_and(|hi| hi <= c2);
+        let next = if inside {
+            let na = shift_end(a);
+            let nb = b.as_ref().map(shift_end);
+            match (na, b.is_some(), nb) {
+                (Some(a), false, _) => Ref::Cells { a, b: None, full: None },
+                (Some(a), true, Some(Some(b))) => Ref::Cells { a, b: Some(b), full: None },
+                _ => Ref::Bad,
+            }
+        } else if away && a.sheet.is_none() {
+            Ref::Cells { a: End { sheet: Some(from.to_owned()), sheet_abs: true, ..a.clone() }, b: b.clone(), full: *full }
+        } else {
+            continue;
+        };
+        out.extend(&chars[pos..*s]);
+        out.push_str(&print_ref(&next, Mode::Of));
+        pos = *e;
+    }
+    if pos == 0 {
+        return Some(stored.to_owned());
+    }
+    out.extend(&chars[pos..]);
+    Some(format!("{head}{out}"))
+}
+
+/// Rewrites sheet references naming `from` to `to` in a stored formula.
+pub fn rename_in_formula(stored: &str, from: &str, to: &str) -> Option<String> {
+    let body = body_of(stored)?;
+    let head = &stored[..stored.len() - body.len()];
+    let mut spans = Vec::new();
+    let toks = tokenize_spans(body, Mode::Of, &mut spans).ok()?;
+    let refs: Vec<&Ref> = toks.iter().filter_map(|t| if let Tok::Ref(r) = t { Some(r) } else { None }).collect();
+    if refs.iter().any(|r| matches!(r, Ref::Unknown(_))) {
+        return None;
+    }
+    let chars: Vec<char> = body.chars().collect();
+    let (mut out, mut pos) = (String::new(), 0);
+    for (r, (s, e)) in refs.iter().zip(&spans) {
+        let Ref::Cells { a, b, full } = r else { continue };
+        let hit_a = a.sheet.as_deref().is_some_and(|sh| same_sheet(sh, from));
+        let hit_b = b.as_ref().and_then(|x| x.sheet.as_deref()).is_some_and(|sh| same_sheet(sh, from));
+        if !hit_a && !hit_b {
+            continue;
+        }
+        let na = if hit_a { End { sheet: Some(to.to_owned()), ..a.clone() } } else { a.clone() };
+        let nb = b.as_ref().map(|x| if hit_b { End { sheet: Some(to.to_owned()), ..x.clone() } } else { x.clone() });
+        let next = Ref::Cells { a: na, b: nb, full: *full };
+        out.extend(&chars[pos..*s]);
+        out.push_str(&print_ref(&next, Mode::Of));
+        pos = *e;
+    }
+    if pos == 0 {
+        return Some(stored.to_owned());
+    }
+    out.extend(&chars[pos..]);
+    Some(format!("{head}{out}"))
+}
+
 /// A list of plain addresses with spaces between, as a named range or a
 /// print range holds: `Sheet.A1:Sheet.C5 $Sheet.$B$2`. Nothing when any
 /// part of it is not an address.
@@ -810,6 +950,69 @@ pub fn move_addrs(s: &str, op: &Op, home: &str) -> Option<String> {
         }
     }
     Some(if changed { out.join(" ") } else { s.to_owned() })
+}
+
+/// Renames every sheet reference matching `from` to `to` in a space-separated
+/// ODF address list (`table:cell-range-address`, `table:base-cell-address`,
+/// `table:print-ranges`, etc.).
+pub fn rename_addrs(s: &str, from: &str, to: &str) -> Option<String> {
+    let refs = parse_addrs(s)?;
+    let (mut out, mut changed) = (Vec::new(), false);
+    for r in &refs {
+        if let Ref::Cells { a, b, .. } = r {
+            let hit_a = a.sheet.as_deref().is_some_and(|sh| same_sheet(sh, from));
+            let hit_b = b.as_ref().and_then(|x| x.sheet.as_deref()).is_some_and(|sh| same_sheet(sh, from));
+            changed |= hit_a || hit_b;
+            let na = if hit_a { End { sheet: Some(to.to_owned()), ..a.clone() } } else { a.clone() };
+            let nb = b.as_ref().map(|x| if hit_b { End { sheet: Some(to.to_owned()), ..x.clone() } } else { x.clone() });
+            out.push(format!("{}{}", print_end(&na, Mode::Of), nb.as_ref().map_or(String::new(), |b| format!(":{}", print_end(b, Mode::Of)))));
+        }
+    }
+    Some(if changed { out.join(" ") } else { s.to_owned() })
+}
+
+/// Whether an ODF address list references `sheet`.
+pub fn addrs_names_sheet(s: &str, sheet: &str) -> bool {
+    parse_addrs(s).is_some_and(|refs| {
+        refs.iter().any(|r| match r {
+            Ref::Cells { a, b, .. } => {
+                a.sheet.as_deref().is_some_and(|sh| same_sheet(sh, sheet))
+                    || b.as_ref().and_then(|x| x.sheet.as_deref()).is_some_and(|sh| same_sheet(sh, sheet))
+            }
+            Ref::Unknown(_) | Ref::Bad => false,
+        })
+    })
+}
+
+/// Invalidates references to a deleted sheet `gone` in a stored formula, replacing
+/// them with `#REF!`.
+pub fn delete_in_formula(stored: &str, gone: &str) -> Option<String> {
+    let body = body_of(stored)?;
+    let head = &stored[..stored.len() - body.len()];
+    let mut spans = Vec::new();
+    let toks = tokenize_spans(body, Mode::Of, &mut spans).ok()?;
+    let refs: Vec<&Ref> = toks.iter().filter_map(|t| if let Tok::Ref(r) = t { Some(r) } else { None }).collect();
+    if refs.iter().any(|r| matches!(r, Ref::Unknown(_))) {
+        return None;
+    }
+    let chars: Vec<char> = body.chars().collect();
+    let (mut out, mut pos) = (String::new(), 0);
+    for (r, (s, e)) in refs.iter().zip(&spans) {
+        let Ref::Cells { a, b, .. } = r else { continue };
+        let hit_a = a.sheet.as_deref().is_some_and(|sh| same_sheet(sh, gone));
+        let hit_b = b.as_ref().and_then(|x| x.sheet.as_deref()).is_some_and(|sh| same_sheet(sh, gone));
+        if !hit_a && !hit_b {
+            continue;
+        }
+        out.extend(&chars[pos..*s]);
+        out.push_str("#REF!");
+        pos = *e;
+    }
+    if pos == 0 {
+        return Some(stored.to_owned());
+    }
+    out.extend(&chars[pos..]);
+    Some(format!("{head}{out}"))
 }
 
 /// A stored formula as the bar shows it. One lattice cannot read is shown as stored.

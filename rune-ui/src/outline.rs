@@ -19,12 +19,19 @@ pub struct Heading {
 
 /// The headings of a page: Markdown's `#` to `######` with a space after,
 /// gemtext's `#` to `###` with one, flat ODT (`fodt`) `<text:h>` headings,
-/// and nothing inside a fence. Any other kind has none.
+/// flat ODS (`fods`) sheets and named ranges, and nothing inside a fence.
+/// Any other kind has none.
 pub fn outline(body: &str, kind: &str) -> Vec<Heading> {
     if kind == "fodt" {
         return crate::writer::fodt_outline(body)
             .into_iter()
             .map(|(level, text, idx)| Heading { level, text, line: idx + 1, at: idx, words: 0..0 })
+            .collect();
+    }
+    if kind == "fods" {
+        return crate::sheet::fods_outline(body)
+            .into_iter()
+            .map(|(level, text, sheet_idx)| Heading { level, text, line: sheet_idx + 1, at: sheet_idx, words: 0..0 })
             .collect();
     }
     let gmi = kind == "gmi";
@@ -138,5 +145,12 @@ mod tests {
         assert_eq!(o.len(), 1);
         assert_eq!(shown(&o[0]), "(untitled)");
         assert_eq!(shown(&outline("# Named", "md")[0]), "Named");
+    }
+
+    #[test]
+    fn fods_outline_lists_sheets() {
+        let o = outline(crate::sheet::BLANK_FODS, "fods");
+        assert_eq!(o.len(), 1);
+        assert_eq!((o[0].level, o[0].text.as_str(), o[0].at), (1, "Sheet1", 0));
     }
 }

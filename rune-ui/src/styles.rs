@@ -582,6 +582,8 @@ pub struct Styles {
     props: HashMap<String, Vec<(String, String)>>,
     /// How wide each column style makes its columns, in points.
     widths: HashMap<String, f32>,
+    /// How tall each row style makes its rows, in points.
+    heights: HashMap<String, f32>,
     /// Automatic cell styles by what they say: a new style that says the same is not made twice.
     by_key: HashMap<String, String>,
     /// The number format of cells with no style of their own, when the document sets one.
@@ -594,7 +596,7 @@ pub struct Styles {
 impl Styles {
     /// The styles of a flat ODS document. One with none of its own gives every number its plain text.
     pub fn read(src: &str, null_date: f64) -> Styles {
-        let mut s = Styles { cell: HashMap::new(), auto: HashMap::new(), props: HashMap::new(), widths: HashMap::new(), by_key: HashMap::new(), default_data: None, data: HashMap::new(), null_date };
+        let mut s = Styles { cell: HashMap::new(), auto: HashMap::new(), props: HashMap::new(), widths: HashMap::new(), heights: HashMap::new(), by_key: HashMap::new(), default_data: None, data: HashMap::new(), null_date };
         let Some(root) = elements(src, 0, src.len()).ok().and_then(|e| e.into_iter().find(|e| e.name == "office:document")) else { return s };
         for holder in kids(src, &root).iter().filter(|e| e.name == "office:styles" || e.name == "office:automatic-styles") {
             for k in kids(src, holder) {
@@ -621,6 +623,13 @@ impl Styles {
                         let wide = inner.as_ref().and_then(|p| attr(src, p, "style:column-width")).or_else(|| attr(src, &k, "style:column-width")).and_then(px);
                         if let (Some(name), Some(w)) = (own("style:name"), wide) {
                             s.widths.insert(name, w);
+                        }
+                    }
+                    "style:style" if attr(src, &k, "style:family") == Some("table-row") => {
+                        let inner = kids(src, &k).into_iter().find(|p| p.name == "style:table-row-properties");
+                        let tall = inner.as_ref().and_then(|p| attr(src, p, "style:row-height")).or_else(|| attr(src, &k, "style:row-height")).and_then(px);
+                        if let (Some(name), Some(h)) = (own("style:name"), tall) {
+                            s.heights.insert(name, h);
                         }
                     }
                     n if n.starts_with("number:") => {
@@ -705,6 +714,11 @@ impl Styles {
         self.widths.get(style).copied()
     }
 
+    /// How tall a row style makes its rows, in points, when it says.
+    pub fn row_height(&self, style: &str) -> Option<f32> {
+        self.heights.get(style).copied()
+    }
+
     /// The name of a number format of one of lattice's kinds (`number`, `percentage`,
     /// `currency`, `date`, `time`), and its text to add to the page when the page has none.
     /// A format is named by a hash of what it holds, as the web client names it.
@@ -754,20 +768,41 @@ impl Styles {
                 (None, None) => {}
             }
         };
+        let inherited = self.look(&parent);
         const TP: &str = "style:text-properties@";
         if let Some(on) = change.bold {
+            let val = if on {
+                (!inherited.bold).then_some("bold")
+            } else {
+                inherited.bold.then_some("normal")
+            };
             for a in ["fo:font-weight", "style:font-weight-asian", "style:font-weight-complex"] {
-                set(&format!("{TP}{a}"), on.then_some("bold"));
+                set(&format!("{TP}{a}"), val);
             }
         }
         if let Some(on) = change.italic {
+            let val = if on {
+                (!inherited.italic).then_some("italic")
+            } else {
+                inherited.italic.then_some("normal")
+            };
             for a in ["fo:font-style", "style:font-style-asian", "style:font-style-complex"] {
-                set(&format!("{TP}{a}"), on.then_some("italic"));
+                set(&format!("{TP}{a}"), val);
             }
         }
         if let Some(on) = change.underline {
-            for (a, v) in [("style:text-underline-style", "solid"), ("style:text-underline-width", "auto"), ("style:text-underline-color", "font-color")] {
-                set(&format!("{TP}{a}"), on.then_some(v));
+            if on {
+                for (a, v) in [("style:text-underline-style", "solid"), ("style:text-underline-width", "auto"), ("style:text-underline-color", "font-color")] {
+                    set(&format!("{TP}{a}"), (!inherited.underline).then_some(v));
+                }
+            } else if inherited.underline {
+                set(&format!("{TP}style:text-underline-style"), Some("none"));
+                set(&format!("{TP}style:text-underline-width"), None);
+                set(&format!("{TP}style:text-underline-color"), None);
+            } else {
+                for a in ["style:text-underline-style", "style:text-underline-width", "style:text-underline-color"] {
+                    set(&format!("{TP}{a}"), None);
+                }
             }
         }
         if let Some(align) = change.align {
@@ -1004,5 +1039,66 @@ mod tests {
         assert!(added[0].contains("style:font-name=\"Foo &amp; &quot;Bar&quot;\""), "{}", added[0]);
         let updated = add_auto(doc, &added).unwrap();
         assert!(elements(&updated, 0, updated.len()).is_ok());
+    }
+
+    #[test]
+    fn restyle_overrides_inherited_bold_italic_underline_and_reads_row_heights() {
+        let doc = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:o" xmlns:style="urn:s" xmlns:fo="urn:f">
+ <office:styles>
+  <style:default-style style:family="table-cell">
+   <style:text-properties fo:font-weight="bold" fo:font-style="italic" style:text-underline-style="solid"/>
+  </style:default-style>
+  <style:style style:name="Heading" style:family="table-cell">
+   <style:text-properties fo:font-weight="bold" fo:font-style="italic" style:text-underline-style="solid"/>
+  </style:style>
+ </office:styles>
+ <office:automatic-styles>
+  <style:style style:name="ro_tall" style:family="table-row">
+   <style:table-row-properties style:row-height="1.000cm"/>
+  </style:style>
+  <style:style style:name="ro_pt" style:family="table-row">
+   <style:table-row-properties style:row-height="36pt"/>
+  </style:style>
+ </office:automatic-styles>
+ <office:body><office:spreadsheet/></office:body>
+</office:document>"#;
+        let s = Styles::read(doc, -25_569.0);
+        // Row height reading
+        let h_cm = s.row_height("ro_tall").expect("ro_tall height");
+        assert!((h_cm - 37.795).abs() < 0.05, "got {h_cm}");
+        let h_pt = s.row_height("ro_pt").expect("ro_pt height");
+        assert!((h_pt - 48.0).abs() < 0.1, "got {h_pt}");
+        assert_eq!(s.row_height("missing"), None);
+
+        // Named parent style has bold/italic/underline; toggling each off emits explicit normal/none overrides
+        let (st1, add1) = s.restyle("Heading", &Change { bold: Some(false), ..Change::default() });
+        assert_eq!(add1.len(), 1);
+        assert!(add1[0].contains("fo:font-weight=\"normal\""), "{}", add1[0]);
+        let doc1 = add_auto(doc, &add1).unwrap();
+        let s1 = Styles::read(&doc1, -25_569.0);
+        let l1 = s1.look(&st1);
+        assert!(!l1.bold && l1.italic && l1.underline, "{l1:?}");
+
+        let (st2, add2) = s1.restyle(&st1, &Change { italic: Some(false), underline: Some(false), ..Change::default() });
+        assert_eq!(add2.len(), 1);
+        assert!(add2[0].contains("fo:font-style=\"normal\""), "{}", add2[0]);
+        assert!(add2[0].contains("style:text-underline-style=\"none\""), "{}", add2[0]);
+        let doc2 = add_auto(&doc1, &add2).unwrap();
+        let s2 = Styles::read(&doc2, -25_569.0);
+        let l2 = s2.look(&st2);
+        assert!(!l2.bold && !l2.italic && !l2.underline, "{l2:?}");
+
+        // Toggling all three back ON removes the overrides and reverts cleanly to the parent style
+        let (st3, add3) = s2.restyle(&st2, &Change { bold: Some(true), italic: Some(true), underline: Some(true), ..Change::default() });
+        assert_eq!(st3, "Heading");
+        assert!(add3.is_empty());
+
+        // Also works when inherited from <style:default-style> via Default
+        let (st_def, add_def) = s.restyle("Default", &Change { bold: Some(false), ..Change::default() });
+        let doc_def = add_auto(doc, &add_def).unwrap();
+        let s_def = Styles::read(&doc_def, -25_569.0);
+        assert!(!s_def.look(&st_def).bold);
+        assert!(s_def.look(&st_def).italic);
     }
 }

@@ -348,13 +348,21 @@ fn forum_sorted(posts: &[api::ForumPost], sort: ForumSort, now: i64) -> Vec<&api
     v
 }
 
+/// One undo/redo snapshot of a spreadsheet page.
+#[derive(Clone)]
+struct SheetSnap {
+    body: String,
+    at: usize,
+    cursor: Option<(usize, usize)>,
+    range_end: Option<(usize, usize)>,
+}
+
 /// A spreadsheet page on screen: its sheets, the one showing, and the grid's state.
 struct SheetView {
     name: String,
     rev: u64,
     sheets: Vec<sheet::Sheet>,
     at: usize,
-    table: TableState,
     /// The sheets again with each cell's type and style, and the page's styles: how the cells look.
     looks: Option<(sheet::Book, styles::Styles)>,
     /// The sheet to show once the save in hand lands: one just added.
@@ -363,8 +371,10 @@ struct SheetView {
     repick: bool,
     /// The cell picked to be changed: its row and column.
     cursor: Option<(usize, usize)>,
-    /// Opposite corner when a rectangular range of cells is selected (Shift+click).
+    /// Opposite corner when a rectangular range of cells is selected (Shift+click / Shift+Arrow).
     range_end: Option<(usize, usize)>,
+    /// Whether the formula bar / cell text editor is actively open for typing.
+    editing_cell: bool,
     /// What is being typed into the picked cell.
     entry: TextEdit,
     /// What the bar held when the cell was picked: its text, or its formula as typed.
@@ -372,6 +382,21 @@ struct SheetView {
     /// The formulas a change reached that could not be worked out here: sheet, row, column.
     /// They keep the values they had, until a later change works them out.
     stale: std::collections::BTreeSet<(usize, usize, usize)>,
+    /// Undo and redo stacks (cleared on different page or external reload).
+    undo: Vec<SheetSnap>,
+    redo: Vec<SheetSnap>,
+    /// Last XML body written by this view, to tell our own saves from external reloads.
+    last_saved: Option<String>,
+    /// Reason the spreadsheet is locked read-only (tracked changes or >2 MB), if any.
+    readonly_why: Option<&'static str>,
+    /// Internal clipboard holding formulas and typed values for copy/cut/paste.
+    clip: Option<calc::SheetClip>,
+    /// Live column resize drag state: `(col_idx, start_width, current_width)`.
+    col_drag: Option<(usize, f32, f32)>,
+    /// Last cell click for double-click detection to enter edit mode.
+    last_click: Option<(usize, usize, std::time::Instant)>,
+    /// Measured vertical viewport height for PageUp/PageDown stepping.
+    viewport_h: std::rc::Rc<std::cell::Cell<f32>>,
 }
 
 /// A Writer document (`fodt`) on screen: parsed ODF model, active block editor, and undo/redo history.
@@ -403,6 +428,8 @@ enum Prompt {
     IdUse(Box<cometid::Identity>, Option<String>),
     New(TextEdit),
     NewWriter(TextEdit),
+    NewSheet(TextEdit),
+    RenameSheet(usize, TextEdit),
     WriterLink(TextEdit, (usize, usize)),
     Rename(String, TextEdit),
     Delete(String),
@@ -3125,13 +3152,45 @@ fn confirm(s: &mut App) {
         let say = format!("created {}", page.name);
         match s.conn.clone() {
             Some(c) => s.op_req.request((c, page, rn), |(c, page, rn)| {
-                c.save(&page, None)?;
+                c.save_as(&page, None, true)?;
                 if !rn.dnames.is_empty() || !rn.dname.is_empty() {
                     let _ = c.rename_as(&rn.name, &rn);
                 }
                 Ok(Op::Wrote(page.name, None, say))
             }),
             None => applied(s, Op::Wrote(page.name.clone(), Some(page), say)),
+        }
+        return;
+    }
+    if let Prompt::NewSheet(t) = &p {
+        let Some(rn) = api::real_name(&t.text) else {
+            s.note = "that name has nothing a path can keep".into();
+            s.prompt = Some(p);
+            return;
+        };
+        if s.names.contains(&rn.name) {
+            s.note = "there is a page of that name".into();
+            s.prompt = Some(p);
+            return;
+        }
+        let page = Page { name: rn.name.clone(), body: sheet::BLANK_FODS.to_owned(), kind: "fods".into(), rev: 1 };
+        let say = format!("created {}", page.name);
+        match s.conn.clone() {
+            Some(c) => s.op_req.request((c, page, rn), |(c, page, rn)| {
+                c.save_as(&page, None, true)?;
+                if !rn.dnames.is_empty() || !rn.dname.is_empty() {
+                    let _ = c.rename_as(&rn.name, &rn);
+                }
+                Ok(Op::Wrote(page.name, None, say))
+            }),
+            None => applied(s, Op::Wrote(page.name.clone(), Some(page), say)),
+        }
+        return;
+    }
+    if let Prompt::RenameSheet(idx, t) = &p {
+        let name = t.text.clone();
+        if !rename_sheet_to(s, *idx, &name) {
+            s.prompt = Some(p);
         }
         return;
     }
@@ -4675,6 +4734,9 @@ fn writer_key(s: &mut App, ev: &KeyEvent) -> bool {
         || s.grub.is_some()
         || s.skills.is_some()
         || s.ships_open
+        || s.sharing
+        || s.kshare.is_some()
+        || s.tmpl.is_some()
         || s.tree_menu.is_some()
         || s.link_menu.is_some();
     let other_input_focused = s.urb.focused
@@ -5530,6 +5592,28 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit) -> El {
         .child(col().w_full().grow(1.0).min_h(0.0).items_center().child(sheet).scroll(ScrollSpec { stick_bottom: false }))
 }
 
+/// Maximum number of spreadsheet undo/redo steps retained per open page.
+const SHEET_UNDO_MAX: usize = 100;
+const SHEET_UNDO_BYTES: usize = 24 * 1024 * 1024;
+
+fn push_sheet_snap(stack: &mut Vec<SheetSnap>, snap: SheetSnap) {
+    stack.push(snap);
+    let mut total: usize = stack.iter().map(|s| s.body.len()).sum();
+    while stack.len() > 1 && (stack.len() > SHEET_UNDO_MAX || total > SHEET_UNDO_BYTES) {
+        total = total.saturating_sub(stack.remove(0).body.len());
+    }
+}
+/// The empty rows shown under a sheet's last, to type into.
+const SHEET_SPARE: usize = 20;
+const SHEET_HDR_W: f32 = 48.0;
+const SHEET_HDR_H: f32 = 26.0;
+const SHEET_DEFAULT_COL_W: f32 = 110.0;
+const SHEET_DEFAULT_ROW_H: f32 = 26.0;
+const SHEET_MIN_COL_W: f32 = 36.0;
+const SHEET_MAX_COL_W: f32 = 600.0;
+const SHEET_MIN_ROW_H: f32 = 20.0;
+const SHEET_MAX_ROW_H: f32 = 400.0;
+
 /// Keeps `s.sheet` in step with the open page, as +sync_map does for a map.
 fn sync_sheet(s: &mut App) {
     sync_read(s);
@@ -5550,6 +5634,7 @@ fn sync_sheet(s: &mut App) {
         sess.sheet = None;
         return;
     }
+    let own_save = old.as_ref().is_some_and(|v| v.last_saved.as_deref() == Some(p.body.as_str()));
     // a sheet just added is the one shown, with no cell of the old one picked
     let want = old.as_ref().and_then(|v| v.want);
     let repick = old.as_ref().is_some_and(|v| v.repick);
@@ -5558,23 +5643,72 @@ fn sync_sheet(s: &mut App) {
         if want.is_some() { None } else { old.as_ref().and_then(|v| v.cursor) },
         if want.is_some() { None } else { old.as_ref().and_then(|v| v.range_end) },
     );
-    let (entry_was, stale) = (old.as_ref().map_or(String::new(), |v| v.entry_was.clone()), old.as_ref().map_or_else(Default::default, |v| v.stale.clone()));
-    // where the grid was scrolled to and how wide its columns were dragged stay through a change
-    let (table, entry) = old.map_or_else(|| (TableState::new(), TextEdit::new("")), |v| if want.is_some() { (TableState::new(), TextEdit::new("")) } else { (v.table, v.entry) });
+    let (entry_was, stale) = (
+        if want.is_some() { String::new() } else { old.as_ref().map_or(String::new(), |v| v.entry_was.clone()) },
+        if own_save { old.as_ref().map_or_else(Default::default, |v| v.stale.clone()) } else { Default::default() },
+    );
+    let (undo, redo, last_saved, clip, entry, editing_cell, viewport_h) = match old {
+        Some(v) => {
+            let (u, r, ls, cl) = if own_save { (v.undo, v.redo, v.last_saved, v.clip) } else { (Vec::new(), Vec::new(), None, None) };
+            let (ent, ed) = if want.is_some() { (TextEdit::new(""), false) } else { (v.entry, v.editing_cell) };
+            (u, r, ls, cl, ent, ed, v.viewport_h)
+        }
+        None => (Vec::new(), Vec::new(), None, None, TextEdit::new(""), false, std::rc::Rc::new(std::cell::Cell::new(0.0))),
+    };
     let looks = sheet::book(&p.body).ok().map(|b| {
         let styles = styles::Styles::read(&p.body, b.null_date);
         (b, styles)
     });
-    sess.sheet = Some(SheetView { name: p.name.clone(), rev: p.rev, at, sheets, looks, want: None, repick: false, cursor, range_end, entry_was, stale, table, entry });
+    let readonly_why = if p.body.len() > sheet::BIG_BYTES {
+        sheet::readonly_reason(&p.body)
+    } else if looks.as_ref().is_some_and(|(b, _)| b.tracked) {
+        Some("This spreadsheet has tracked changes, which lattice cannot preserve, so it is shown read-only.")
+    } else {
+        sheet::readonly_reason(&p.body)
+    };
+    sess.sheet = Some(SheetView {
+        name: p.name.clone(),
+        rev: p.rev,
+        at,
+        sheets,
+        looks,
+        want: None,
+        repick: false,
+        cursor,
+        range_end,
+        editing_cell,
+        entry_was,
+        stale,
+        entry,
+        undo,
+        redo,
+        last_saved,
+        readonly_why,
+        clip,
+        col_drag: None,
+        last_click: None,
+        viewport_h,
+    });
     if let (true, Some((r, c))) = (repick, cursor) {
-        pick_cell(s, r, c);
+        reload_sheet_entry(s, r, c);
     }
 }
 
-/// The widest a sheet's grid is drawn. More columns are in the page, not on screen.
-const SHEET_COLS: usize = 52;
-/// The empty rows shown under a sheet's last, to type into.
-const SHEET_SPARE: usize = 20;
+/// Whether the open spreadsheet can be edited (writable page, not tracked-changes, and <= 2 MB).
+fn sheet_editable(s: &App) -> bool {
+    page_changes(s) && s.sheet.as_ref().is_none_or(|v| v.readonly_why.is_none())
+}
+
+/// Human-readable reason the open spreadsheet is read-only, if any.
+fn sheet_readonly_reason(s: &App) -> Option<&'static str> {
+    if let Some(why) = s.sheet.as_ref().and_then(|v| v.readonly_why) {
+        return Some(why);
+    }
+    if !page_changes(s) {
+        return Some("this spreadsheet is not changed here");
+    }
+    None
+}
 
 /// Whether a save is on its way: asked for, and its answer not yet taken.
 /// Rune's `Latest` calls a request pending only until its answer lands,
@@ -5605,16 +5739,125 @@ fn sheet_selection(v: &SheetView) -> Option<(usize, usize, usize, usize)> {
     Some((r.min(er), c.min(ec), r.max(er), c.max(ec)))
 }
 
+/// Column width in screen points, honoring active drag and `style:column-width`.
+fn sheet_col_width(v: &SheetView, c: usize) -> f32 {
+    if let Some((dc, _, w)) = v.col_drag {
+        if dc == c {
+            return w.clamp(SHEET_MIN_COL_W, SHEET_MAX_COL_W);
+        }
+    }
+    let from_style = v.looks.as_ref().and_then(|(book, styles)| {
+        let st = book.col_style_at(v.at, c)?;
+        styles.col_width(st)
+    });
+    from_style.unwrap_or(SHEET_DEFAULT_COL_W).clamp(SHEET_MIN_COL_W, SHEET_MAX_COL_W)
+}
+
+/// Row height in screen points, honoring `style:row-height`.
+fn sheet_row_height(v: &SheetView, r: usize) -> f32 {
+    let from_style = v.looks.as_ref().and_then(|(book, styles)| {
+        let st = book.row_style_at(v.at, r)?;
+        styles.row_height(st)
+    });
+    from_style.unwrap_or(SHEET_DEFAULT_ROW_H).clamp(SHEET_MIN_ROW_H, SHEET_MAX_ROW_H)
+}
+
+/// Dynamic `(rows, cols)` dimensions for the active sheet, with no 52-column cap.
+fn sheet_grid_dims(v: &SheetView, editable: bool) -> (usize, usize) {
+    let sh = &v.sheets[v.at];
+    let (er, ec) = v.looks.as_ref().map_or((sh.rows.len(), sh.width()), |(b, _)| b.sheet_extent(v.at));
+    let used_r = sh.rows.len().max(er);
+    let used_c = sh.width().max(ec);
+    let (sel_r, sel_c) = sheet_selection(v).map_or((0, 0), |(_, _, r2, c2)| (r2 + 1, c2 + 1));
+    let rows = if editable {
+        (used_r + SHEET_SPARE).max(25).max(sel_r + 5).min(sheet::MAX_ROWS)
+    } else {
+        used_r.max(1).min(sheet::MAX_ROWS)
+    };
+    let cols = if editable {
+        (used_c + 4).max(10).max(sel_c + 2).min(sheet::MAX_COLS)
+    } else {
+        used_c.max(1).min(sheet::MAX_COLS)
+    };
+    (rows, cols)
+}
+
+/// Reloads the formula bar entry from cell `(r, c)` without disturbing focus.
+fn reload_sheet_entry(s: &mut App, r: usize, c: usize) {
+    let sess = &mut s.session;
+    let Some(v) = &mut sess.sheet else { return };
+    let formula = sess.open.as_ref().and_then(|p| sheet::formula_at(&p.body, v.at, r, c)).map(|f| formula::to_user(&f));
+    v.entry_was = formula.unwrap_or_else(|| v.sheets[v.at].rows.get(r).and_then(|row| row.get(c)).cloned().unwrap_or_default());
+    let was_focused = v.entry.focused;
+    v.entry = TextEdit::new(v.entry_was.as_str());
+    v.entry.focused = was_focused;
+}
+
+/// Pushes a snapshot of the current spreadsheet state onto the undo stack and clears redo.
+fn sheet_push_undo(s: &mut App) {
+    let (Some(p), Some(v)) = (&s.session.open, &mut s.session.sheet) else { return };
+    if v.name != p.name {
+        return;
+    }
+    if v.undo.last().is_some_and(|snap| snap.body == p.body) {
+        return;
+    }
+    push_sheet_snap(&mut v.undo, SheetSnap { body: p.body.clone(), at: v.at, cursor: v.cursor, range_end: v.range_end });
+    v.redo.clear();
+}
+
+/// Saves a spreadsheet mutation, recording `last_saved` so `sync_sheet` keeps undo/redo history.
+fn sheet_save_body(s: &mut App, p: Page, body: String) {
+    if let Some(v) = &mut s.session.sheet {
+        v.last_saved = Some(body.clone());
+    }
+    save_body(s, p, body);
+}
+
+/// Commits any uncommitted formula bar edit before switching tabs, exporting, or mutating structure.
+fn flush_sheet_edit(s: &mut App) -> bool {
+    if s.sheet.as_ref().is_some_and(|v| v.cursor.is_some() && v.entry.text != v.entry_was) && sheet_editable(s) {
+        return commit_cell_in_place(s);
+    }
+    true
+}
+
+/// Switches to sheet tab `idx`, committing any uncommitted cell edit first.
+fn switch_sheet_tab(s: &mut App, idx: usize) {
+    if !flush_sheet_edit(s) {
+        return;
+    }
+    if let Some(v) = &mut s.session.sheet {
+        let clamped = idx.min(v.sheets.len().saturating_sub(1));
+        if v.at != clamped {
+            v.at = clamped;
+            v.cursor = None;
+            v.range_end = None;
+            v.editing_cell = false;
+            v.entry = TextEdit::new("");
+            v.entry_was.clear();
+        }
+    }
+}
+
 /// Picks a cell of the sheet showing, with its text ready to be typed over.
 fn pick_cell(s: &mut App, r: usize, c: usize) {
     pick_cell_ex(s, r, c, false);
 }
 
 /// Picks a cell, or extends the selection rectangle from the anchor when `extend` (Shift) is held.
+/// Redirects covered cells inside a merged region to their top-left anchor cell.
 fn pick_cell_ex(s: &mut App, r: usize, c: usize, extend: bool) {
+    let r = r.min(sheet::MAX_ROWS - 1);
+    let c = c.min(sheet::MAX_COLS - 1);
+    let (r, c) = if !extend {
+        s.sheet.as_ref().and_then(|v| v.looks.as_ref().map(|(b, _)| b.merge_anchor(v.at, r, c))).unwrap_or((r, c))
+    } else {
+        (r, c)
+    };
     if !extend
         && s.sheet.as_ref().is_some_and(|v| v.cursor.is_some() && v.cursor != Some((r, c)) && v.entry.text != v.entry_was)
-        && page_changes(s)
+        && sheet_editable(s)
         && !commit_cell_in_place(s)
     {
         return;
@@ -5627,27 +5870,61 @@ fn pick_cell_ex(s: &mut App, r: usize, c: usize, extend: bool) {
     }
     v.cursor = Some((r, c));
     v.range_end = None;
+    v.editing_cell = false;
     // a cell with a formula shows the formula, as it is typed, and not what it came to
     let formula = sess.open.as_ref().and_then(|p| sheet::formula_at(&p.body, v.at, r, c)).map(|f| formula::to_user(&f));
     v.entry_was = formula.unwrap_or_else(|| v.sheets[v.at].rows.get(r).and_then(|row| row.get(c)).cloned().unwrap_or_default());
     v.entry = TextEdit::new(v.entry_was.as_str());
+    v.entry.focused = false;
+}
+
+/// Enters cell editing mode on the active cell, optionally seeded with typed text (direct typing).
+fn start_sheet_edit(s: &mut App, initial: Option<&str>, tx: &mut Tx) {
+    if let Some(why) = sheet_readonly_reason(s) {
+        s.note = why.into();
+        return;
+    }
+    let Some(v) = &mut s.session.sheet else { return };
+    let (r, c) = v.cursor.unwrap_or((0, 0));
+    let (r, c) = v.looks.as_ref().map_or((r, c), |(b, _)| b.merge_anchor(v.at, r, c));
+    if v.cursor != Some((r, c)) {
+        pick_cell(s, r, c);
+    }
+    let Some(v) = &mut s.session.sheet else { return };
+    v.editing_cell = true;
+    if let Some(typed) = initial {
+        v.entry = TextEdit::new(typed);
+        v.entry.set_selection(typed.len(), typed.len());
+    } else {
+        let len = v.entry.text.len();
+        v.entry.set_selection(len, len);
+    }
     v.entry.focused = true;
+    tx.focus_when_shown("cell-entry", false);
 }
 
 /// Commits the active cell edit in place without moving the cursor.
 fn commit_cell_in_place(s: &mut App) -> bool {
     let (Some(p), Some(v)) = (s.open.clone(), &s.sheet) else { return false };
     let Some((r, c)) = v.cursor else { return false };
-    if !page_changes(s) || v.name != p.name {
+    if let Some(why) = sheet_readonly_reason(s) {
+        s.note = why.into();
+        return false;
+    }
+    if v.name != p.name {
         s.note = "this spreadsheet is not changed here".into();
         return false;
     }
+    let (r, c) = v.looks.as_ref().map_or((r, c), |(b, _)| b.merge_anchor(v.at, r, c));
     // left as it was: nothing is written, and a formula is not typed over itself
     if v.entry.text == v.entry_was {
+        if let Some(v) = &mut s.session.sheet {
+            v.editing_cell = false;
+            v.entry.focused = false;
+        }
         return true;
     }
     // the value or the formula goes in, and every formula that reads the cell is worked out again
-    // what an earlier change left unworked is told to this one: the engine is made anew at each change, and would else work a formula out from a cell it once knew to be stale and say it was done
     let stale: Vec<(usize, usize, usize)> = v.stale.iter().copied().collect();
     match guarded(|| calc::enter_knowing(&p.body, v.at, r, c, &v.entry.text, &stale)) {
         Err(why) => {
@@ -5655,54 +5932,367 @@ fn commit_cell_in_place(s: &mut App) -> bool {
             false
         }
         Ok(got) => {
-            if let Some(v) = &mut s.sheet {
+            if got.body != p.body {
+                sheet_push_undo(s);
+            }
+            if let Some(v) = &mut s.session.sheet {
                 got.done.iter().for_each(|k| {
                     v.stale.remove(k);
                 });
                 v.stale.extend(got.stale);
                 v.entry_was = v.entry.text.clone();
+                v.editing_cell = false;
+                v.entry.focused = false;
             }
             if got.body != p.body {
-                save_body(s, p, got.body);
+                sheet_save_body(s, p, got.body);
             }
             true
         }
     }
 }
 
-/// Puts what was typed into the picked cell and saves the page, then
-/// picks the cell below, as a spreadsheet does.
-fn commit_cell(s: &mut App) {
+/// Steps from `(r, c)` by `(dr, dc)`, jumping cleanly past merged cell spans when moving down/right.
+fn sheet_step_target(v: &SheetView, r: usize, c: usize, dr: isize, dc: isize, extend: bool) -> (usize, usize) {
+    let (step_r, step_c) = if !extend {
+        let (rs, cs) = v.looks.as_ref().and_then(|(b, _)| b.at(v.at, r, c)).map_or((1, 1), |mc| (mc.row_span(), mc.col_span()));
+        (if dr > 0 { dr.max(rs as isize) } else { dr }, if dc > 0 { dc.max(cs as isize) } else { dc })
+    } else {
+        (dr, dc)
+    };
+    let nr = (r as isize + step_r).clamp(0, (sheet::MAX_ROWS - 1) as isize) as usize;
+    let nc = (c as isize + step_c).clamp(0, (sheet::MAX_COLS - 1) as isize) as usize;
+    (nr, nc)
+}
+
+/// Puts what was typed into the picked cell and saves the page, then moves by `(dr, dc)`.
+fn commit_cell_move(s: &mut App, dr: isize, dc: isize, tx: Option<&mut Tx>) {
     let Some((r, c)) = s.sheet.as_ref().and_then(|v| v.cursor) else { return };
     if commit_cell_in_place(s) {
-        pick_cell(s, r + 1, c);
+        let (nr, nc) = s.sheet.as_ref().map_or((r, c), |v| sheet_step_target(v, r, c, dr, dc, false));
+        pick_cell(s, nr, nc);
+        if let Some(tx) = tx {
+            tx.focus_when_shown("sheet-grid", false);
+            tx.scroll_into_view_in("sheet-viewport", format!("sheet-row-{nr}"));
+        }
     }
+}
+
+/// Puts what was typed into the picked cell and saves the page, then
+/// picks the cell below, as a spreadsheet does.
+#[cfg(test)]
+fn commit_cell(s: &mut App) {
+    commit_cell_move(s, 1, 0, None);
+}
+
+/// Undoes the last spreadsheet edit.
+fn sheet_undo(s: &mut App) {
+    let Some(p) = s.open.clone().filter(|p| p.kind == "fods") else { return };
+    if let Some(why) = sheet_readonly_reason(s) {
+        s.note = why.into();
+        return;
+    }
+    let Some(v) = &mut s.session.sheet else { return };
+    if v.name != p.name {
+        return;
+    }
+    if v.cursor.is_some() && v.entry.text != v.entry_was {
+        v.entry = TextEdit::new(v.entry_was.as_str());
+        v.editing_cell = false;
+        v.entry.focused = false;
+        return;
+    }
+    let Some(prev) = v.undo.pop() else { return };
+    push_sheet_snap(&mut v.redo, SheetSnap { body: p.body.clone(), at: v.at, cursor: v.cursor, range_end: v.range_end });
+    v.at = prev.at;
+    v.cursor = prev.cursor;
+    v.range_end = prev.range_end;
+    v.editing_cell = false;
+    v.entry.focused = false;
+    v.repick = true;
+    if let Some(clip) = &mut v.clip {
+        clip.cut = false;
+    }
+    let body = prev.body;
+    sheet_save_body(s, p, body);
+}
+
+/// Redoes the last undone spreadsheet edit.
+fn sheet_redo(s: &mut App) {
+    let Some(p) = s.open.clone().filter(|p| p.kind == "fods") else { return };
+    if let Some(why) = sheet_readonly_reason(s) {
+        s.note = why.into();
+        return;
+    }
+    let Some(v) = &mut s.session.sheet else { return };
+    if v.name != p.name {
+        return;
+    }
+    let Some(next) = v.redo.pop() else { return };
+    push_sheet_snap(&mut v.undo, SheetSnap { body: p.body.clone(), at: v.at, cursor: v.cursor, range_end: v.range_end });
+    v.at = next.at;
+    v.cursor = next.cursor;
+    v.range_end = next.range_end;
+    v.editing_cell = false;
+    v.entry.focused = false;
+    v.repick = true;
+    if let Some(clip) = &mut v.clip {
+        clip.cut = false;
+    }
+    let body = next.body;
+    sheet_save_body(s, p, body);
+}
+
+/// Clears all cells in the current spreadsheet selection as a single undoable step.
+fn clear_picked(s: &mut App) {
+    if let Some(why) = sheet_readonly_reason(s) {
+        s.note = why.into();
+        return;
+    }
+    let (Some(p), Some(v)) = (s.open.clone(), &s.sheet) else { return };
+    let Some((r1, c1, r2, c2)) = sheet_selection(v) else { return };
+    if v.name != p.name {
+        return;
+    }
+    let stale: Vec<(usize, usize, usize)> = v.stale.iter().copied().collect();
+    match guarded(|| calc::clear_range(&p.body, v.at, r1, c1, r2, c2, &stale)) {
+        Err(why) => s.note = format!("not changed: {why}"),
+        Ok(got) => {
+            if got.body != p.body {
+                sheet_push_undo(s);
+            }
+            if let Some(v) = &mut s.session.sheet {
+                got.done.iter().for_each(|k| {
+                    v.stale.remove(k);
+                });
+                v.stale.extend(got.stale);
+                v.repick = true;
+                v.editing_cell = false;
+                v.entry.focused = false;
+            }
+            if got.body != p.body {
+                sheet_save_body(s, p, got.body);
+            }
+        }
+    }
+}
+
+/// Copies (or cuts) the selected cells as TSV to the OS clipboard and stores structured cells internally.
+fn copy_picked(s: &mut App, cut: bool, tx: &mut Tx) {
+    if cut {
+        if let Some(why) = sheet_readonly_reason(s) {
+            s.note = why.into();
+            return;
+        }
+    }
+    if !flush_sheet_edit(s) {
+        return;
+    }
+    let (Some(p), Some(v)) = (s.open.clone(), &s.sheet) else { return };
+    let Some((r1, c1, r2, c2)) = sheet_selection(v) else { return };
+    if v.name != p.name {
+        return;
+    }
+    match guarded(|| calc::copy_range(&p.body, v.at, r1, c1, r2, c2)) {
+        Err(why) => s.note = format!("could not copy: {why}"),
+        Ok(mut clip) => {
+            clip.cut = cut;
+            let tsv = clip.tsv.clone();
+            tx.copy(tsv);
+            if let Some(v) = &mut s.session.sheet {
+                v.clip = Some(clip);
+            }
+            if cut {
+                clear_picked(s);
+            }
+        }
+    }
+}
+
+/// Pastes text (either matching internal structured clip with formula shifting, or external TSV) into the selection.
+fn paste_text_into_sheet(s: &mut App, clipboard_text: &str) {
+    if let Some(why) = sheet_readonly_reason(s) {
+        s.note = why.into();
+        return;
+    }
+    if !flush_sheet_edit(s) {
+        return;
+    }
+    let (Some(p), Some(v)) = (s.open.clone(), &s.sheet) else { return };
+    if v.name != p.name {
+        return;
+    }
+    let (r1, c1, r2, c2) = sheet_selection(v).unwrap_or((0, 0, 0, 0));
+    let stale: Vec<(usize, usize, usize)> = v.stale.iter().copied().collect();
+    let norm = clipboard_text.replace("\r\n", "\n").replace('\r', "\n");
+    let use_clip = v.clip.as_ref().filter(|cl| cl.tsv == norm || (norm.is_empty() && !cl.cells.is_empty())).cloned();
+    if use_clip.is_none() && norm.is_empty() {
+        return;
+    }
+    let was_cut = use_clip.as_ref().is_some_and(|cl| cl.cut);
+    let res = match use_clip {
+        Some(clip) => guarded(|| calc::paste_clip(&p.body, &clip, v.at, r1, c1, r2, c2, &stale)),
+        None => guarded(|| calc::paste_tsv(&p.body, &norm, v.at, r1, c1, &stale)),
+    };
+    match res {
+        Err(why) => s.note = format!("not pasted: {why}"),
+        Ok(got) => {
+            if got.body != p.body {
+                sheet_push_undo(s);
+            }
+            if let Some(v) = &mut s.session.sheet {
+                got.done.iter().for_each(|k| {
+                    v.stale.remove(k);
+                });
+                v.stale.extend(got.stale);
+                v.repick = true;
+                v.editing_cell = false;
+                v.entry.focused = false;
+                if was_cut {
+                    v.clip = None;
+                }
+            }
+            if got.body != p.body {
+                sheet_save_body(s, p, got.body);
+            }
+        }
+    }
+}
+
+/// Requests system clipboard text and pastes it into the active spreadsheet cell/selection.
+fn paste_picked(s: &mut App, tx: &mut Tx) {
+    if let Some(why) = sheet_readonly_reason(s) {
+        s.note = why.into();
+        return;
+    }
+    tx.read_clipboard(|s: &mut App, content, _| {
+        let txt = content.text().to_owned();
+        paste_text_into_sheet(s, &txt);
+    });
+}
+
+/// Persists a resized column width back to the `.fods` XML as an undoable edit.
+fn resize_sheet_col(s: &mut App, col_idx: usize, px_width: f32) {
+    if let Some(why) = sheet_readonly_reason(s) {
+        s.note = why.into();
+        return;
+    }
+    if !flush_sheet_edit(s) {
+        return;
+    }
+    let (Some(p), Some(v)) = (s.open.clone(), &s.sheet) else { return };
+    if v.name != p.name {
+        return;
+    }
+    match guarded(|| sheet::resize_col(&p.body, v.at, col_idx, px_width)) {
+        Err(why) => s.note = format!("not changed: {why}"),
+        Ok(body) if body == p.body => {}
+        Ok(body) => {
+            sheet_push_undo(s);
+            sheet_save_body(s, p, body);
+        }
+    }
+}
+
+/// Selects an entire column (or extends the column range with Shift).
+fn select_sheet_col(s: &mut App, col_idx: usize, extend: bool) {
+    if !flush_sheet_edit(s) {
+        return;
+    }
+    let editable = sheet_editable(s);
+    let Some(v) = &mut s.session.sheet else { return };
+    let (rows, _) = sheet_grid_dims(v, editable);
+    let last_r = rows.saturating_sub(1);
+    if extend {
+        let ac = v.cursor.map_or(col_idx, |(_, c)| c);
+        v.cursor = Some((0, ac));
+        v.range_end = Some((last_r, col_idx));
+    } else {
+        v.cursor = Some((0, col_idx));
+        v.range_end = Some((last_r, col_idx));
+    }
+    v.editing_cell = false;
+    v.entry.focused = false;
+    let (ar, ac) = v.cursor.unwrap_or((0, col_idx));
+    reload_sheet_entry(s, ar, ac);
+}
+
+/// Selects an entire row (or extends the row range with Shift).
+fn select_sheet_row(s: &mut App, row_idx: usize, extend: bool) {
+    if !flush_sheet_edit(s) {
+        return;
+    }
+    let editable = sheet_editable(s);
+    let Some(v) = &mut s.session.sheet else { return };
+    let (_, cols) = sheet_grid_dims(v, editable);
+    let last_c = cols.saturating_sub(1);
+    if extend {
+        let ar = v.cursor.map_or(row_idx, |(r, _)| r);
+        v.cursor = Some((ar, 0));
+        v.range_end = Some((row_idx, last_c));
+    } else {
+        v.cursor = Some((row_idx, 0));
+        v.range_end = Some((row_idx, last_c));
+    }
+    v.editing_cell = false;
+    v.entry.focused = false;
+    let (ar, ac) = v.cursor.unwrap_or((row_idx, 0));
+    reload_sheet_entry(s, ar, ac);
+}
+
+/// Selects all used cells on the active sheet (or visible grid if empty).
+fn select_sheet_all(s: &mut App) {
+    if !flush_sheet_edit(s) {
+        return;
+    }
+    let editable = sheet_editable(s);
+    let Some(v) = &mut s.session.sheet else { return };
+    let (er, ec) = v.looks.as_ref().map_or((v.sheets[v.at].rows.len(), v.sheets[v.at].width()), |(b, _)| b.sheet_extent(v.at));
+    let (gr, gc) = sheet_grid_dims(v, editable);
+    let last_r = if er > 0 { er - 1 } else { gr.saturating_sub(1) };
+    let last_c = if ec > 0 { ec - 1 } else { gc.saturating_sub(1) };
+    v.cursor = Some((0, 0));
+    v.range_end = Some((last_r, last_c));
+    v.editing_cell = false;
+    v.entry.focused = false;
+    reload_sheet_entry(s, 0, 0);
 }
 
 /// Changes how the picked cell (or selected range) looks, or how its number is written, and saves the page.
 fn format_picked(s: &mut App, change: calc::Fmt) {
+    if let Some(why) = sheet_readonly_reason(s) {
+        s.note = why.into();
+        return;
+    }
+    if !flush_sheet_edit(s) {
+        return;
+    }
     let (Some(p), Some(v)) = (s.open.clone(), &s.sheet) else { return };
     let Some((r1, c1, r2, c2)) = sheet_selection(v) else { return };
-    if !page_changes(s) || v.name != p.name {
-        s.note = "this spreadsheet is not changed here".into();
+    if v.name != p.name {
         return;
     }
     match guarded(|| calc::format_range(&p.body, v.at, r1, c1, r2, c2, &change)) {
         Err(why) => s.note = format!("not changed: {why}"),
         Ok(body) if body == p.body => {}
-        Ok(body) => save_body(s, p, body),
+        Ok(body) => {
+            sheet_push_undo(s);
+            sheet_save_body(s, p, body);
+        }
     }
 }
 
 /// Puts rows in above/below the selected row(s) or takes the selected row(s) out, and saves the page.
 /// Columns behave the same across the selected column span.
 fn shift_picked(s: &mut App, rows: bool, off: usize, n: i64) {
-    // not where the page is not changed in place. A save on its way is no bar on a page of this ship's: the change is worked out from the text that shows, and sent behind it
-    if s.sheet.is_some() && !page_changes(s) {
-        s.note = "this spreadsheet is not changed here".into();
+    if let Some(why) = sheet_readonly_reason(s) {
+        s.note = why.into();
         return;
     }
-    let (Some(p), Some(v)) = (s.open.clone(), &mut s.sheet) else { return };
+    if !flush_sheet_edit(s) {
+        return;
+    }
+    let (Some(p), Some(v)) = (s.open.clone(), &s.sheet) else { return };
     let Some((r1, c1, r2, c2)) = sheet_selection(v) else { return };
     if v.name != p.name {
         return;
@@ -5720,13 +6310,218 @@ fn shift_picked(s: &mut App, rows: bool, off: usize, n: i64) {
     match guarded(|| calc::shift_knowing(&p.body, v.at, rows, at, delta, &stale)) {
         Err(why) => s.note = format!("not changed: {why}"),
         Ok(got) => {
-            // what was stale before is told to the change, and comes back among the stale where it moved to
-            v.stale = got.stale.into_iter().collect();
-            v.repick = true;
             if got.body != p.body {
-                save_body(s, p, got.body);
+                sheet_push_undo(s);
+            }
+            if let Some(v) = &mut s.session.sheet {
+                v.stale = got.stale.into_iter().collect();
+                v.repick = true;
+                if v.clip.as_ref().is_some_and(|c| c.cut) {
+                    v.clip = None;
+                }
+            }
+            if got.body != p.body {
+                sheet_save_body(s, p, got.body);
             }
         }
+    }
+}
+
+/// Handles spreadsheet grid keyboard navigation, shortcuts, and direct typing-to-edit.
+fn sheet_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let over = s.palette.is_some()
+        || s.jump.is_some()
+        || s.prompt.is_some()
+        || s.find.is_some()
+        || s.settings.is_some()
+        || s.grub.is_some()
+        || s.skills.is_some()
+        || s.ships_open
+        || s.sharing
+        || s.kshare.is_some()
+        || s.tmpl.is_some()
+        || s.tree_menu.is_some()
+        || s.link_menu.is_some();
+    let input_focused = s.query.focused
+        || s.squery.focused
+        || s.marks_q.focused
+        || s.comment.focused
+        || s.grant_to.focused
+        || s.urb.focused
+        || s.ban_who.focused
+        || s.accent_hex.focused
+        || s.exp_input.focused
+        || s.find.as_ref().is_some_and(|q| q.focused)
+        || s.find_replace.focused
+        || s.sheet.as_ref().is_some_and(|v| v.entry.focused);
+    if over || input_focused || s.editing || s.old.is_some() || page_hidden(s) {
+        return false;
+    }
+    let Some(p) = &s.open else { return false };
+    let Some(v) = &s.sheet else { return false };
+    if p.kind != "fods" || v.name != p.name || v.rev != p.rev {
+        return false;
+    }
+    let m = ev.mods;
+    let cmd = m.cmd || m.ctrl;
+    // Ctrl/Cmd shortcuts
+    if cmd && !m.alt {
+        if ev.is_command('z') {
+            if m.shift {
+                sheet_redo(s);
+            } else {
+                sheet_undo(s);
+            }
+            return true;
+        }
+        if ev.is_command('y') && !m.shift {
+            sheet_redo(s);
+            return true;
+        }
+        if ev.is_command('c') && !m.shift && v.cursor.is_some() {
+            copy_picked(s, false, tx);
+            return true;
+        }
+        if ev.is_command('x') && !m.shift && v.cursor.is_some() {
+            copy_picked(s, true, tx);
+            return true;
+        }
+        if ev.is_command('v') && !m.shift && v.cursor.is_some() {
+            paste_picked(s, tx);
+            return true;
+        }
+        if ev.is_command('a') && !m.shift {
+            select_sheet_all(s);
+            return true;
+        }
+        if !m.shift && v.cursor.is_some() {
+            let (r, c) = v.cursor.unwrap_or((0, 0));
+            let look = v.looks.as_ref().map(|(b, st)| st.look(&b.style_at(v.at, r, c))).unwrap_or_default();
+            if ev.is_command('b') {
+                format_picked(s, calc::Fmt::Bold(!look.bold));
+                return true;
+            }
+            if ev.is_command('i') {
+                format_picked(s, calc::Fmt::Italic(!look.italic));
+                return true;
+            }
+            if ev.is_command('u') {
+                format_picked(s, calc::Fmt::Underline(!look.underline));
+                return true;
+            }
+        }
+        if ev.key == Key::Home {
+            pick_cell_ex(s, 0, 0, m.shift);
+            tx.scroll_into_view_in("sheet-viewport", "sheet-row-0");
+            return true;
+        }
+        if ev.key == Key::End {
+            let (er, ec) = v.looks.as_ref().map_or((v.sheets[v.at].rows.len(), v.sheets[v.at].width()), |(b, _)| b.sheet_extent(v.at));
+            let tr = er.saturating_sub(1);
+            let tc = ec.saturating_sub(1);
+            pick_cell_ex(s, tr, tc, m.shift);
+            tx.scroll_into_view_in("sheet-viewport", format!("sheet-row-{tr}"));
+            return true;
+        }
+        return false;
+    }
+    if m.alt {
+        return false;
+    }
+    let cur = v.cursor.unwrap_or((0, 0));
+    let focus = v.range_end.unwrap_or(cur);
+    let page_rows = {
+        let vh = v.viewport_h.get();
+        if vh > 40.0 {
+            ((vh / SHEET_DEFAULT_ROW_H).floor() as usize).clamp(5, 40)
+        } else {
+            15
+        }
+    };
+    let move_by = |s: &mut App, dr: isize, dc: isize, extend: bool, tx: &mut Tx| {
+        let Some(v) = &s.sheet else { return };
+        let base = if extend { focus } else { cur };
+        let (nr, nc) = sheet_step_target(v, base.0, base.1, dr, dc, extend);
+        if s.sheet.as_ref().is_some_and(|v| v.cursor.is_none()) {
+            pick_cell(s, nr, nc);
+        } else {
+            pick_cell_ex(s, nr, nc, extend);
+        }
+        tx.scroll_into_view_in("sheet-viewport", format!("sheet-row-{nr}"));
+    };
+    match &ev.key {
+        Key::Up => {
+            move_by(s, -1, 0, m.shift, tx);
+            true
+        }
+        Key::Down => {
+            move_by(s, 1, 0, m.shift, tx);
+            true
+        }
+        Key::Left => {
+            move_by(s, 0, -1, m.shift, tx);
+            true
+        }
+        Key::Right => {
+            move_by(s, 0, 1, m.shift, tx);
+            true
+        }
+        Key::PageUp => {
+            move_by(s, -(page_rows as isize), 0, m.shift, tx);
+            true
+        }
+        Key::PageDown => {
+            move_by(s, page_rows as isize, 0, m.shift, tx);
+            true
+        }
+        Key::Home => {
+            let tr = if m.shift { focus.0 } else { cur.0 };
+            pick_cell_ex(s, tr, 0, m.shift);
+            tx.scroll_into_view_in("sheet-viewport", format!("sheet-row-{tr}"));
+            true
+        }
+        Key::End => {
+            let tr = if m.shift { focus.0 } else { cur.0 };
+            let row_len = v.sheets[v.at].rows.get(tr).map_or(0, Vec::len);
+            let tc = row_len.saturating_sub(1);
+            pick_cell_ex(s, tr, tc, m.shift);
+            tx.scroll_into_view_in("sheet-viewport", format!("sheet-row-{tr}"));
+            true
+        }
+        Key::Tab if v.cursor.is_some() => {
+            move_by(s, 0, if m.shift { -1 } else { 1 }, false, tx);
+            true
+        }
+        Key::Enter if v.cursor.is_some() => {
+            move_by(s, if m.shift { -1 } else { 1 }, 0, false, tx);
+            true
+        }
+        Key::Function(2) if !m.shift && v.cursor.is_some() => {
+            start_sheet_edit(s, None, tx);
+            true
+        }
+        Key::Delete | Key::Backspace if !m.shift && v.cursor.is_some() => {
+            clear_picked(s);
+            true
+        }
+        Key::Escape if !m.shift => {
+            if let Some(v) = &mut s.session.sheet {
+                if v.range_end.is_some() {
+                    v.range_end = None;
+                    return true;
+                }
+                if v.clip.is_some() {
+                    v.clip = None;
+                    return true;
+                }
+            }
+            false
+        }
+        Key::Text(t) if v.cursor.is_some() && !t.is_empty() && !t.chars().all(char::is_control) => {
+            start_sheet_edit(s, Some(t), tx);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -6003,19 +6798,78 @@ fn params_view(params: &[scad::Param], k: &Kit) -> El {
 
 /// Adds a sheet after the last, named as the web client names one, and shows it.
 fn add_sheet(s: &mut App) {
-    if s.sheet.is_some() && !page_changes(s) {
-        s.note = "this spreadsheet is not changed here".into();
+    if let Some(why) = sheet_readonly_reason(s) {
+        s.note = why.into();
         return;
     }
-    let (Some(p), Some(v)) = (s.open.clone(), &mut s.sheet) else { return };
+    if !flush_sheet_edit(s) {
+        return;
+    }
+    let (Some(p), Some(v)) = (s.open.clone(), &s.sheet) else { return };
     if v.name != p.name {
         return;
     }
     match guarded(|| sheet::add_sheet(&p.body, "")) {
         Err(why) => s.note = format!("not changed: {why}"),
         Ok((body, at)) => {
-            v.want = Some(at);
-            save_body(s, p, body);
+            sheet_push_undo(s);
+            if let Some(v) = &mut s.session.sheet {
+                v.want = Some(at);
+            }
+            sheet_save_body(s, p, body);
+        }
+    }
+}
+
+/// Renames sheet `idx` to `new_name` as an undoable edit. Returns `true` on success.
+fn rename_sheet_to(s: &mut App, idx: usize, new_name: &str) -> bool {
+    if let Some(why) = sheet_readonly_reason(s) {
+        s.note = why.into();
+        return false;
+    }
+    if !flush_sheet_edit(s) {
+        return false;
+    }
+    let (Some(p), Some(v)) = (s.open.clone(), &s.sheet) else { return false };
+    if v.name != p.name {
+        return false;
+    }
+    match guarded(|| sheet::rename_sheet(&p.body, idx, new_name)) {
+        Err(why) => {
+            s.note = format!("not changed: {why}");
+            false
+        }
+        Ok(body) if body == p.body => true,
+        Ok(body) => {
+            sheet_push_undo(s);
+            sheet_save_body(s, p, body);
+            true
+        }
+    }
+}
+
+/// Deletes the active sheet as an undoable edit (refuses if only one sheet remains).
+fn delete_active_sheet(s: &mut App) {
+    if let Some(why) = sheet_readonly_reason(s) {
+        s.note = why.into();
+        return;
+    }
+    if !flush_sheet_edit(s) {
+        return;
+    }
+    let (Some(p), Some(v)) = (s.open.clone(), &s.sheet) else { return };
+    if v.name != p.name {
+        return;
+    }
+    let idx = v.at;
+    match guarded(|| sheet::delete_sheet(&p.body, idx)) {
+        Err(why) => s.note = format!("not changed: {why}"),
+        Ok(body) => {
+            sheet_push_undo(s);
+            if let Some(v) = &mut s.session.sheet {
+                v.want = Some(idx.saturating_sub(1));
+            }
+            sheet_save_body(s, p, body);
         }
     }
 }
@@ -6103,134 +6957,365 @@ fn save_body(s: &mut App, p: Page, body: String) {
 fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
     let c = &k.c;
     let sh = &v.sheets[v.at];
-    let may = page_changes(s);
-    // a sheet that can be changed has room to grow: empty rows under it and columns beside it
-    let cols = if may { (sh.width() + 2).clamp(8, SHEET_COLS) } else { sh.width().clamp(1, SHEET_COLS) };
-    let mut table = Table::new(
-        |s: &App| &s.sheet.as_ref().expect("a sheet is showing").table,
-        |s: &mut App| &mut s.sheet.as_mut().expect("a sheet is showing").table,
-        |s: &App| s.sheet.as_ref().map_or(0, |v| v.sheets[v.at].rows.len() + if page_changes(s) { SHEET_SPARE } else { 0 }),
-        |_: &App, i| std::borrow::Cow::Owned(i.to_string()),
-    )
-    .name("Sheet")
-    .column(TableColumn::new("#", "").width(48.0).resizable(false));
-    // a column is as wide as its style says, when it says
-    let wide = |i: usize| {
-        let (book, styles) = v.looks.as_ref()?;
-        let mut seen = 0;
-        let run = book.sheets.get(v.at)?.col_styles.iter().find(|(rep, _)| {
-            seen += rep;
-            i < seen
-        })?;
-        styles.col_width(run.1.as_deref()?)
-    };
-    for i in 0..cols {
-        table = table.column(TableColumn::new(sheet::column_name(i), sheet::column_name(i)).width(wide(i).unwrap_or(120.0).clamp(48.0, 600.0)).min(48.0).max(600.0));
-    }
-    // found once a frame, not once a cell
-    let hits: std::collections::HashSet<(usize, usize)> = sheet_matches(s).into_iter().collect();
-    let (accent, ink, held, sel_bg, font, warn, ground) = (c.text_accent, c.text_base, c.layer_02, k.selection(), k.ty.ui, c.danger.icon, c.bg_base);
-    let grid = table
-        .cell(move |s: &App, i, col| {
-            let Some(v) = &s.sheet else { return Cell::text("") };
-            if col == "#" {
-                return Cell::text((i + 1).to_string()).muted().mono();
-            }
-            // a column's letters back to its place
-            let at = col.bytes().fold(0usize, |n, b| n * 26 + (b - b'A') as usize + 1) - 1;
-            let said = v.sheets[v.at].rows.get(i).and_then(|r| r.get(at)).map_or("", String::as_str);
-            // how its style has it look, and where its kind of value sits: a number to the right, a truth or an error in the middle
-            let (look, kind) = match &v.looks {
-                Some((book, styles)) => {
-                    let cell = book.at(v.at, i, at);
-                    let kind = cell.map_or(' ', |c| if c.err || c.vt == "boolean" { 'c' } else if c.vt.is_empty() || c.vt == "string" { ' ' } else { 'r' });
-                    (styles.look(&book.style_at(v.at, i, at)), kind)
-                }
-                None => (styles::Look::default(), ' '),
-            };
-            // a cell find matches is in the accent colour, and the current one's row is the selected one
-            // a formula not worked out since what it reads changed is marked: it shows what it showed before
-            // the page's colours are for a white sheet. One that would not show on what is under it gives way:
-            // text with no background of its own is the theme's when its colour is too near the theme's ground,
-            // and text on a background of the page's is dark or light, whichever shows on it
-            let light = |c: rune::Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
-            let (paper, pen) = (look.bg.as_deref().and_then(rune::color::hex), look.color.as_deref().and_then(rune::color::hex));
-            let under = paper.unwrap_or(ground);
-            let own = match pen {
-                Some(p) if (light(p) - light(under)).abs() >= 0.12 => p,
-                _ if paper.is_some() => if light(under) > 0.3 { rune::Color::BLACK } else { rune::Color::WHITE },
-                _ => ink,
-            };
-            let color = if hits.contains(&(i, at)) { accent } else if v.stale.contains(&(v.at, i, at)) { warn } else { own };
-            let raw_size = look.size.unwrap_or(font.size);
-            // Table rows are fixed at 28pt: clamp size and line height so single-line text fits
-            // cleanly and wrapped cells fit up to two lines (longer wrapped text clips below line two).
-            let size = if look.wrap { raw_size.clamp(9.0, 11.5) } else { raw_size.clamp(9.0, 20.0) };
-            let face = rune::TextStyle {
-                size,
-                line_height: (size * 1.2).min(24.0),
-                weight: if look.bold { 700.0 } else { font.weight },
-                italic: look.italic,
-                ..font
-            };
-            let mut words = text(said.to_owned()).font(face).color(color).grow(1.0).min_w(0.0).inert().align(match look.align.unwrap_or(kind) {
-                'r' => rune::Align::End,
-                'c' => rune::Align::Center,
-                _ => rune::Align::Start,
-            });
-            words = if look.wrap { words.wrap() } else { words.truncate() };
-            if look.underline {
-                words = words.spans(vec![Span::new(0, said.len()).underline(color)]);
-            }
-            if look.strike {
-                words = words.strike(0, said.len(), None);
-            }
-            let on = v.cursor == Some((i, at));
-            let in_sel = sheet_selection(v).is_some_and(|(r1, c1, r2, c2)| (r1..=r2).contains(&i) && (c1..=c2).contains(&at));
-            let mut cell = row().key(format!("cell-{i}-{at}")).w_full().h_full().center_y().label(format!("{}{}", sheet::column_name(at), i + 1)).child(words);
-            if let Some(bg) = look.bg.as_deref().and_then(rune::color::hex) {
-                cell = cell.fill(bg);
-            }
-            // a press picks the cell; Shift+click extends a rectangular selection for range formatting and multi-row/col shifts
-            if may {
-                cell = cell.on_press_tx(move |s: &mut App, tx: &mut Tx| pick_cell_ex(s, i, at, tx.mods().shift));
-            }
-            if on && may {
-                cell = cell.fill(held).radius(3.0);
-            } else if in_sel && may {
-                cell = cell.fill(sel_bg).radius(2.0);
-            }
-            Cell::el(cell)
+    let may = sheet_editable(s);
+    let (rows_n, cols_n) = sheet_grid_dims(v, may);
+    let col_widths: std::rc::Rc<Vec<f32>> = std::rc::Rc::new((0..cols_n).map(|i| sheet_col_width(v, i)).collect());
+    let total_w = SHEET_HDR_W + col_widths.iter().sum::<f32>();
+    let sel = sheet_selection(v);
+    let hits: std::rc::Rc<std::collections::HashSet<(usize, usize)>> = std::rc::Rc::new(sheet_matches(s).into_iter().collect());
+
+    let (accent, ink, muted, held, sel_bg, font, mono, small, warn, ground, rule, hdr_bg, border_focus) = (
+        c.text_accent,
+        c.text_base,
+        c.text_muted,
+        c.layer_02,
+        k.selection(),
+        k.ty.ui,
+        k.ty.mono,
+        k.ty.small,
+        c.danger.icon,
+        c.bg_base,
+        c.border_muted,
+        c.layer_01,
+        c.border_focus,
+    );
+
+    // Sticky column header row (corner + column letters with click/Shift+click selection and resize grips)
+    let mut header = row()
+        .key("sheet-col-headers")
+        .w(total_w)
+        .h(SHEET_HDR_H)
+        .fill(hdr_bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], rule);
+
+    let corner = row()
+        .key("sheet-corner")
+        .w(SHEET_HDR_W)
+        .h(SHEET_HDR_H)
+        .center_y()
+        .justify_center()
+        .border_sides([0.0, 1.0, 0.0, 0.0], rule)
+        .label("Select all cells")
+        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+            select_sheet_all(s);
+            tx.focus_when_shown("sheet-grid", false);
         })
-        .zebra(true)
-        .build(s, k)
+        .child(text("").font(small).color(muted));
+    header = header.child(corner);
+
+    for i in 0..cols_n {
+        let w = col_widths[i];
+        let col_on = sel.is_some_and(|(_, c1, _, c2)| (c1..=c2).contains(&i));
+        let name = sheet::column_name(i);
+        let mut hdr = row()
+            .key(format!("sheet-col-hdr-{i}"))
+            .w(w)
+            .h(SHEET_HDR_H)
+            .center_y()
+            .justify_center()
+            .fill(if col_on { sel_bg } else { rune::Color::TRANSPARENT })
+            .border_sides([0.0, 1.0, 0.0, 0.0], rule)
+            .label(format!("Select column {name}"))
+            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                select_sheet_col(s, i, tx.mods().shift);
+                tx.focus_when_shown("sheet-grid", false);
+            })
+            .child(text(name).font(if col_on { k.ty.small_medium } else { small }).color(if col_on { ink } else { muted }).inert());
+
+        if may {
+            let grip = el()
+                .key(format!("sheet-col-grip-{i}"))
+                .pin(None, Some(0.0), Some(0.0), Some(0.0))
+                .w(6.0)
+                .cursor(rune::Cursor::ResizeColumn)
+                .label(format!("Resize column {}", sheet::column_name(i)))
+                .on_drag(move |s: &mut App, d, _| {
+                    let Some(v) = &mut s.session.sheet else { return };
+                    match d.phase {
+                        Phase::Down => {
+                            let start_w = sheet_col_width(v, i);
+                            v.col_drag = Some((i, start_w, start_w));
+                        }
+                        Phase::Move => {
+                            if let Some((dc, start_w, _)) = v.col_drag {
+                                if dc == i {
+                                    let cur = (start_w + d.dx).clamp(SHEET_MIN_COL_W, SHEET_MAX_COL_W);
+                                    v.col_drag = Some((i, start_w, cur));
+                                }
+                            }
+                        }
+                        Phase::Up => {
+                            let dragged = v.col_drag.take();
+                            if let Some((dc, start_w, cur_w)) = dragged {
+                                if dc == i && (cur_w - start_w).abs() > 1.0 {
+                                    resize_sheet_col(s, i, cur_w);
+                                }
+                            }
+                        }
+                    }
+                });
+            hdr = hdr.child(grip);
+        }
+        header = header.child(hdr);
+    }
+
+    // Virtualized body rows with per-row height (`style:row-height`) and merged-cell spanning
+    let widths_for_rows = col_widths.clone();
+    let hits_for_rows = hits.clone();
+    let body_rows = col()
+        .key("sheet-rows")
+        .w(total_w)
+        .growth(rune::GrowthSpec::default())
+        .virtual_rows(
+            rows_n,
+            SHEET_DEFAULT_ROW_H,
+            |_: &App, i| std::borrow::Cow::Owned(format!("sheet-row-{i}")),
+            move |s: &App, i| {
+                let Some(v) = &s.sheet else { return row().h(SHEET_DEFAULT_ROW_H) };
+                let row_h = sheet_row_height(v, i);
+                let sel = sheet_selection(v);
+                let row_on = sel.is_some_and(|(r1, _, r2, _)| (r1..=r2).contains(&i));
+                let editable = sheet_editable(s);
+                let mut r_el = row()
+                    .key(format!("sheet-row-{i}"))
+                    .role("row")
+                    .w(total_w)
+                    .h(row_h)
+                    .fill(if i % 2 == 1 { hdr_bg.alpha(0.35) } else { rune::Color::TRANSPARENT });
+
+                // Row header cell
+                let r_hdr = row()
+                    .key(format!("sheet-row-hdr-{i}"))
+                    .w(SHEET_HDR_W)
+                    .h(row_h)
+                    .center_y()
+                    .justify_center()
+                    .fill(if row_on { sel_bg } else { hdr_bg })
+                    .border_sides([0.0, 1.0, 1.0, 0.0], rule)
+                    .label(format!("Select row {}", i + 1))
+                    .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                        select_sheet_row(s, i, tx.mods().shift);
+                        tx.focus_when_shown("sheet-grid", false);
+                    })
+                    .child(text((i + 1).to_string()).font(mono).color(if row_on { ink } else { muted }).inert());
+                r_el = r_el.child(r_hdr);
+
+                let light = |col: rune::Color| 0.2126 * col.r + 0.7152 * col.g + 0.0722 * col.b;
+                let mut col_i = 0usize;
+                while col_i < cols_n {
+                    let mc = v.looks.as_ref().and_then(|(b, _)| b.at(v.at, i, col_i));
+                    if mc.is_some_and(|m| m.covered) {
+                        let (ar, ac) = v.looks.as_ref().map_or((i, col_i), |(b, _)| b.merge_anchor(v.at, i, col_i));
+                        if ar == i && ac < col_i {
+                            // Already spanned horizontally by anchor on this row
+                            col_i += 1;
+                            continue;
+                        }
+                        if ar < i && ac == col_i {
+                            // Vertical continuation slice of merged cell anchored at (ar, ac)
+                            let anchor = v.looks.as_ref().and_then(|(b, _)| b.at(v.at, ar, ac));
+                            let span_c = anchor.map_or(1, sheet::MCell::col_span).min(cols_n - col_i);
+                            let span_r = anchor.map_or(1, sheet::MCell::row_span);
+                            let span_w: f32 = (col_i..col_i + span_c).map(|j| widths_for_rows[j]).sum();
+                            let is_bottom = i + 1 >= ar + span_r;
+                            let look = v.looks.as_ref().map(|(b, st)| st.look(&b.style_at(v.at, ar, ac))).unwrap_or_default();
+                            let on = v.cursor == Some((ar, ac));
+                            let in_sel = sel.is_some_and(|(r1, c1, r2, c2)| (r1..=r2).contains(&ar) && (c1..=c2).contains(&ac));
+                            let mut slice = row()
+                                .key(format!("cell-{i}-{col_i}"))
+                                .w(span_w)
+                                .h(row_h)
+                                .cursor(rune::Cursor::Cell)
+                                .border_sides([0.0, 1.0, if is_bottom { 1.0 } else { 0.0 }, 0.0], rule)
+                                .label(format!("{}{}", sheet::column_name(ac), ar + 1))
+                                .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                                    let shift = tx.mods().shift;
+                                    let now = std::time::Instant::now();
+                                    let dbl = !shift
+                                        && s.sheet.as_ref().and_then(|v| v.last_click).is_some_and(|(lr, lc, t)| lr == ar && lc == ac && now.duration_since(t).as_millis() < 450);
+                                    if let Some(v) = &mut s.session.sheet {
+                                        v.last_click = if dbl { None } else { Some((ar, ac, now)) };
+                                    }
+                                    pick_cell_ex(s, ar, ac, shift);
+                                    if dbl && sheet_editable(s) {
+                                        start_sheet_edit(s, None, tx);
+                                    } else {
+                                        tx.focus_when_shown("sheet-grid", false);
+                                    }
+                                });
+                            if let Some(bg) = look.bg.as_deref().and_then(rune::color::hex) {
+                                slice = slice.fill(bg);
+                            }
+                            if on {
+                                slice = slice.fill(held);
+                            } else if in_sel {
+                                slice = slice.fill(sel_bg);
+                            }
+                            r_el = r_el.child(slice);
+                            col_i += span_c;
+                            continue;
+                        }
+                        // Covered by a merge whose left slice already covered this column
+                        col_i += 1;
+                        continue;
+                    }
+
+                    let span_c = mc.map_or(1, sheet::MCell::col_span).min(cols_n - col_i);
+                    let span_r = mc.map_or(1, sheet::MCell::row_span);
+                    let span_w: f32 = (col_i..col_i + span_c).map(|j| widths_for_rows[j]).sum();
+                    let said = v.sheets[v.at].rows.get(i).and_then(|r| r.get(col_i)).map_or("", String::as_str);
+                    let (look, kind) = match &v.looks {
+                        Some((book, styles)) => {
+                            let kind = mc.map_or(' ', |c| if c.err || c.vt == "boolean" { 'c' } else if c.vt.is_empty() || c.vt == "string" { ' ' } else { 'r' });
+                            (styles.look(&book.style_at(v.at, i, col_i)), kind)
+                        }
+                        None => (styles::Look::default(), ' '),
+                    };
+                    let (paper, pen) = (look.bg.as_deref().and_then(rune::color::hex), look.color.as_deref().and_then(rune::color::hex));
+                    let under = paper.unwrap_or(ground);
+                    let own = match pen {
+                        Some(p) if (light(p) - light(under)).abs() >= 0.12 => p,
+                        _ if paper.is_some() => if light(under) > 0.3 { rune::Color::BLACK } else { rune::Color::WHITE },
+                        _ => ink,
+                    };
+                    let color = if hits_for_rows.contains(&(i, col_i)) { accent } else if v.stale.contains(&(v.at, i, col_i)) { warn } else { own };
+                    let raw_size = look.size.unwrap_or(font.size);
+                    let max_lh = (row_h - 4.0).max(12.0);
+                    let size = if look.wrap { raw_size.clamp(9.0, 14.0) } else { raw_size.clamp(9.0, (max_lh * 0.85).max(12.0)) };
+                    let face = rune::TextStyle {
+                        size,
+                        line_height: (size * 1.25).min(max_lh),
+                        weight: if look.bold { 700.0 } else { font.weight },
+                        italic: look.italic,
+                        ..font
+                    };
+                    let mut words = text(said.to_owned()).font(face).color(color).grow(1.0).min_w(0.0).inert().align(match look.align.unwrap_or(kind) {
+                        'r' => rune::Align::End,
+                        'c' => rune::Align::Center,
+                        _ => rune::Align::Start,
+                    });
+                    words = if look.wrap { words.wrap() } else { words.truncate() };
+                    if look.underline {
+                        words = words.spans(vec![Span::new(0, said.len()).underline(color)]);
+                    }
+                    if look.strike {
+                        words = words.strike(0, said.len(), None);
+                    }
+                    let on = v.cursor == Some((i, col_i));
+                    let in_sel = sel.is_some_and(|(r1, c1, r2, c2)| (r1..=r2).contains(&i) && (c1..=c2).contains(&col_i));
+                    let at = col_i;
+                    let mut cell = row()
+                        .key(format!("cell-{i}-{at}"))
+                        .role("gridcell")
+                        .w(span_w)
+                        .h(row_h)
+                        .px(6.0)
+                        .center_y()
+                        .clip_soft(0.0)
+                        .cursor(rune::Cursor::Cell)
+                        .border_sides([0.0, 1.0, if span_r > 1 { 0.0 } else { 1.0 }, 0.0], rule)
+                        .label(format!("{}{}", sheet::column_name(at), i + 1))
+                        .child(words)
+                        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                            let shift = tx.mods().shift;
+                            let now = std::time::Instant::now();
+                            let dbl = !shift
+                                && s.sheet.as_ref().and_then(|v| v.last_click).is_some_and(|(lr, lc, t)| lr == i && lc == at && now.duration_since(t).as_millis() < 450);
+                            if let Some(v) = &mut s.session.sheet {
+                                v.last_click = if dbl { None } else { Some((i, at, now)) };
+                            }
+                            pick_cell_ex(s, i, at, shift);
+                            if dbl && editable && sheet_editable(s) {
+                                start_sheet_edit(s, None, tx);
+                            } else {
+                                tx.focus_when_shown("sheet-grid", false);
+                            }
+                        });
+                    if let Some(bg) = paper {
+                        cell = cell.fill(bg);
+                    }
+                    if on {
+                        cell = cell.fill(held).outline(2.0, -2.0, border_focus);
+                    } else if in_sel {
+                        cell = cell.fill(sel_bg);
+                    }
+                    r_el = r_el.child(cell);
+                    col_i += span_c;
+                }
+                r_el
+            },
+        );
+
+    let vh_cell = v.viewport_h.clone();
+    let body_viewport = col()
+        .key("sheet-viewport")
+        .w(total_w)
         .grow(1.0)
-        .min_h(0.0);
-    let mut tabs = row().key("sheet-tabs").w_full().gap(4.0).center_y();
-    for (i, sh) in v.sheets.iter().enumerate() {
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .on_layout_tx(move |_: &mut App, rect: [f32; 4], tx: &mut Tx| {
+            vh_cell.set(rect[3]);
+            tx.live_only();
+        })
+        .child(body_rows);
+
+    let grid = col()
+        .key("sheet-grid")
+        .role("grid")
+        .label("Spreadsheet")
+        .focusable(true)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .border(1.0, rule)
+        .radius(k.radius.sm)
+        .scroll_x()
+        .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| sheet_key(s, ev, tx))
+        .child(col().w(total_w).h_full().min_h(0.0).child(header).child(body_viewport));
+
+    let mut tabs = row().key("sheet-tabs").w_full().gap(4.0).center_y().flex_wrap();
+    for (i, sh_item) in v.sheets.iter().enumerate() {
         tabs = tabs.child(
-            Button::new(if sh.name.is_empty() { format!("Sheet {}", i + 1) } else { sh.name.clone() })
+            Button::new(if sh_item.name.is_empty() { format!("Sheet {}", i + 1) } else { sh_item.name.clone() })
                 .control_size(ControlSize::Small)
                 .variant(if i == v.at { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
-                .on_press(move |s: &mut App| {
-                    if let Some(v) = &mut s.sheet {
-                        v.at = i;
-                        v.cursor = None;
-                        v.range_end = None;
-                        v.table = TableState::new();
-                    }
-                })
+                .on_press(move |s: &mut App| switch_sheet_tab(s, i))
                 .build(k)
                 .key(format!("sheet-{i}")),
         );
     }
     if may {
-        tabs = tabs.child(Button::new("+").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(add_sheet).build(k).key("sheet-add"));
+        let cur_idx = v.at;
+        let cur_name = sh.name.clone();
+        tabs = tabs
+            .child(Button::new("+").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Add a sheet").on_press(add_sheet).build(k).key("sheet-add"))
+            .child(
+                Button::new("Rename")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .help("Rename active sheet")
+                    .on_press(move |s: &mut App| {
+                        let mut t = TextEdit::new(cur_name.as_str());
+                        t.focused = true;
+                        s.prompt = Some(Prompt::RenameSheet(cur_idx, t));
+                    })
+                    .build(k)
+                    .key("sheet-rename"),
+            );
+        if v.sheets.len() > 1 {
+            tabs = tabs.child(
+                Button::new("Delete sheet")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .help("Delete active sheet")
+                    .on_press(delete_active_sheet)
+                    .build(k)
+                    .key("sheet-delete"),
+            );
+        }
     }
-    let more = if sh.width() > SHEET_COLS { format!(", the first {SHEET_COLS} of {} columns", sh.width()) } else { String::new() };
-    tabs = tabs.child(text(format!("{} rows{more}", sh.rows.len())).font(k.ty.small).color(c.text_muted).pl(8.0));
+    tabs = tabs.child(text(format!("{} rows, {} cols", sh.rows.len(), sh.width())).font(k.ty.small).color(c.text_muted).pl(8.0));
     if !v.stale.is_empty() {
-        // said for as long as it holds: these show what they showed before the change
         let n = v.stale.len();
         tabs = tabs.child(text(format!("{n} formula{} not worked out here: {} the value {} had", if n == 1 { "" } else { "s" }, if n == 1 { "it keeps" } else { "they keep" }, if n == 1 { "it" } else { "they" })).key("sheet-stale").font(k.ty.small).color(c.danger.icon).pl(8.0));
     }
@@ -6238,36 +7323,125 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
         .child(el().grow(1.0))
         .child(Button::new("Export .ods").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Export this spreadsheet as .ods for LibreOffice").on_press_tx(ask_ods).build(k).key("sheet-export-ods"))
         .child(Button::new("Export .csv").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Export the active sheet as .csv").on_press_tx(ask_csv).build(k).key("sheet-export-csv"));
+
     let mut page = col().key("sheet").w_full().h_full().min_h(0.0).padding(12.0).gap(8.0);
-    if may {
-        let sel = sheet_selection(v);
-        let name = match sel {
-            Some((r1, c1, r2, c2)) if (r1, c1) != (r2, c2) => format!("{}{}:{}{}", sheet::column_name(c1), r1 + 1, sheet::column_name(c2), r2 + 1),
-            Some((r, col, _, _)) => format!("{}{}", sheet::column_name(col), r + 1),
-            None => String::new(),
-        };
-        let entry = TextInput::new(&v.entry)
-            .placeholder(if v.cursor.is_some() { "Type text, a number, true or false, or a formula starting with =. Enter saves it" } else { "Press a cell to change it (Shift+click for a range)" })
-            .on_edit(|s: &mut App| &mut s.sheet.as_mut().expect("a sheet is showing").entry)
-            .on_submit(|s: &mut App, _| commit_cell(s))
-            .on_key(|s: &mut App, ev: &KeyEvent, _| {
-                if ev.key == Key::Escape && ev.mods == rune::Mods::default() {
-                    if let Some(v) = &mut s.sheet {
-                        v.entry = TextEdit::new(v.entry_was.as_str());
-                        v.entry.focused = true;
-                        return true;
-                    }
+    if let Some(why) = v.readonly_why {
+        page = page.child(
+            row()
+                .key("sheet-ro-banner")
+                .w_full()
+                .padding(8.0)
+                .radius(k.radius.sm)
+                .fill(c.layer_01)
+                .border(1.0, c.warning.icon)
+                .child(text(why).font(k.ty.small).color(c.text_base).wrap()),
+        );
+    }
+
+    // Formula bar (shown read-only when locked so users can inspect formulas)
+    let addr = match sel {
+        Some((r1, c1, r2, c2)) if (r1, c1) != (r2, c2) => format!("{}{}:{}{}", sheet::column_name(c1), r1 + 1, sheet::column_name(c2), r2 + 1),
+        Some((r, col, _, _)) => format!("{}{}", sheet::column_name(col), r + 1),
+        None => String::new(),
+    };
+    let entry = TextInput::new(&v.entry)
+        .disabled(!may)
+        .placeholder(if !may {
+            "Read-only spreadsheet"
+        } else if v.cursor.is_some() {
+            "Type text, a number, true or false, or a formula starting with =. Enter saves it"
+        } else {
+            "Press a cell to change it (Shift+click for a range)"
+        })
+        .on_edit(|s: &mut App| &mut s.sheet.as_mut().expect("a sheet is showing").entry)
+        .on_submit(|s: &mut App, tx: &mut Tx| commit_cell_move(s, 1, 0, Some(tx)))
+        .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key == Key::Escape && ev.mods == rune::Mods::default() {
+                if let Some(v) = &mut s.session.sheet {
+                    v.entry = TextEdit::new(v.entry_was.as_str());
+                    v.editing_cell = false;
+                    v.entry.focused = false;
                 }
-                false
-            })
-            .build(k)
-            .grow(1.0)
-            .key("cell-entry");
-        page = page.child(row().key("cell-bar").w_full().gap(8.0).center_y().child(text(name).key("cell-name").font(k.ty.ui_medium).color(c.text_muted).min_w(48.0)).child(entry));
-        // how the picked cell looks and how its number is written: each press is a change, saved at once
-        if let (Some((r, col)), Some((book, styles))) = (v.cursor, &v.looks) {
-            let (rows_n, cols_n) = sel.map_or((1, 1), |(r1, c1, r2, c2)| (r2 - r1 + 1, c2 - c1 + 1));
-            let style = book.style_at(v.at, r, col);
+                tx.focus_when_shown("sheet-grid", false);
+                return true;
+            }
+            if ev.key == Key::Enter && ev.mods.shift && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) {
+                commit_cell_move(s, -1, 0, Some(tx));
+                return true;
+            }
+            if ev.key == Key::Tab && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) {
+                commit_cell_move(s, 0, if ev.mods.shift { -1 } else { 1 }, Some(tx));
+                return true;
+            }
+            false
+        })
+        .build(k)
+        .grow(1.0)
+        .key("cell-entry");
+    page = page.child(row().key("cell-bar").w_full().gap(8.0).center_y().child(text(addr).key("cell-name").font(k.ty.ui_medium).color(c.text_muted).min_w(56.0)).child(entry));
+
+    if may {
+        let mut tools = row()
+            .key("cell-tools")
+            .w_full()
+            .gap(4.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                Button::new("Undo")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(v.undo.is_empty())
+                    .help("Undo (Ctrl+Z)")
+                    .on_press(sheet_undo)
+                    .build(k)
+                    .key("sheet-undo"),
+            )
+            .child(
+                Button::new("Redo")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(v.redo.is_empty())
+                    .help("Redo (Ctrl+Y)")
+                    .on_press(sheet_redo)
+                    .build(k)
+                    .key("sheet-redo"),
+            )
+            .child(Divider::vertical().build(k))
+            .child(
+                Button::new("Copy")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(v.cursor.is_none())
+                    .help("Copy selection as TSV (Ctrl+C)")
+                    .on_press_tx(|s: &mut App, tx: &mut Tx| copy_picked(s, false, tx))
+                    .build(k)
+                    .key("sheet-copy"),
+            )
+            .child(
+                Button::new("Cut")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(v.cursor.is_none())
+                    .help("Cut selection (Ctrl+X)")
+                    .on_press_tx(|s: &mut App, tx: &mut Tx| copy_picked(s, true, tx))
+                    .build(k)
+                    .key("sheet-cut"),
+            )
+            .child(
+                Button::new("Paste")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(v.cursor.is_none())
+                    .help("Paste (Ctrl+V)")
+                    .on_press_tx(paste_picked)
+                    .build(k)
+                    .key("sheet-paste"),
+            );
+
+        if let (Some((r, col_i)), Some((book, styles))) = (v.cursor, &v.looks) {
+            let (sel_rows, sel_cols) = sel.map_or((1, 1), |(r1, c1, r2, c2)| (r2 - r1 + 1, c2 - c1 + 1));
+            let style = book.style_at(v.at, r, col_i);
             let look = styles.look(&style);
             let kind = styles.kind(&style);
             let plain = !styles.formatted(&style);
@@ -6279,36 +7453,40 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
             };
             let align = |a: char| calc::Fmt::Align(Some(a).filter(|a| look.align != Some(*a)));
             let number = |n: &'static str, on: bool| calc::Fmt::Number(if on { "general" } else { n });
-            page = page.child(
-                row().key("cell-tools").w_full().gap(4.0).center_y().pl(56.0)
-                    .child(b("fmt-bold", "B", look.bold, "Bold", calc::Fmt::Bold(!look.bold)))
-                    .child(b("fmt-italic", "I", look.italic, "Italic", calc::Fmt::Italic(!look.italic)))
-                    .child(b("fmt-underline", "U", look.underline, "Underline", calc::Fmt::Underline(!look.underline)))
-                    .child(Divider::vertical().build(k))
-                    .child(b("fmt-left", "Left", look.align == Some('l'), "Keep it to the left. Press again to let the value say", align('l')))
-                    .child(b("fmt-centre", "Centre", look.align == Some('c'), "Keep it in the middle. Press again to let the value say", align('c')))
-                    .child(b("fmt-right", "Right", look.align == Some('r'), "Keep it to the right. Press again to let the value say", align('r')))
-                    .child(Divider::vertical().build(k))
-                    .child(b("fmt-general", "General", plain, "No number format", calc::Fmt::Number("general")))
-                    .child(b("fmt-number", "0.00", !plain && kind.is_none(), "Two decimals, grouped in thousands", number("number", false)))
-                    .child(b("fmt-percent", "%", kind == Some("percentage"), "A percentage. Press again for no format", number("percentage", kind == Some("percentage"))))
-                    .child(b("fmt-money", "$", kind == Some("currency"), "Money. Press again for no format", number("currency", kind == Some("currency"))))
-                    .child(b("fmt-date", "Date", kind == Some("date"), "A date. Press again for no format", number("date", kind == Some("date"))))
-                    .child(b("fmt-time", "Time", kind == Some("time"), "A time of day. Press again for no format", number("time", kind == Some("time")))),
-            );
-            // rows and columns put in beside the picked cell/range, or its own taken out: a line of their own, so none runs off a narrow window
-            let (r_above, r_below, r_del) = if rows_n > 1 {
-                (format!("{rows_n} rows above"), format!("+ {rows_n} rows"), format!("\u{2212} {rows_n} rows"))
+            tools = tools
+                .child(Divider::vertical().build(k))
+                .child(b("fmt-bold", "B", look.bold, "Bold (Ctrl+B)", calc::Fmt::Bold(!look.bold)))
+                .child(b("fmt-italic", "I", look.italic, "Italic (Ctrl+I)", calc::Fmt::Italic(!look.italic)))
+                .child(b("fmt-underline", "U", look.underline, "Underline (Ctrl+U)", calc::Fmt::Underline(!look.underline)))
+                .child(Divider::vertical().build(k))
+                .child(b("fmt-left", "Left", look.align == Some('l'), "Keep it to the left. Press again to let the value say", align('l')))
+                .child(b("fmt-centre", "Centre", look.align == Some('c'), "Keep it in the middle. Press again to let the value say", align('c')))
+                .child(b("fmt-right", "Right", look.align == Some('r'), "Keep it to the right. Press again to let the value say", align('r')))
+                .child(Divider::vertical().build(k))
+                .child(b("fmt-general", "General", plain, "No number format", calc::Fmt::Number("general")))
+                .child(b("fmt-number", "0.00", !plain && kind.is_none(), "Two decimals, grouped in thousands", number("number", false)))
+                .child(b("fmt-percent", "%", kind == Some("percentage"), "A percentage. Press again for no format", number("percentage", kind == Some("percentage"))))
+                .child(b("fmt-money", "$", kind == Some("currency"), "Money. Press again for no format", number("currency", kind == Some("currency"))))
+                .child(b("fmt-date", "Date", kind == Some("date"), "A date. Press again for no format", number("date", kind == Some("date"))))
+                .child(b("fmt-time", "Time", kind == Some("time"), "A time of day. Press again for no format", number("time", kind == Some("time"))));
+            page = page.child(tools);
+
+            let (r_above, r_below, r_del) = if sel_rows > 1 {
+                (format!("{sel_rows} rows above"), format!("+ {sel_rows} rows"), format!("\u{2212} {sel_rows} rows"))
             } else {
                 ("Row above".into(), "+ row".into(), "\u{2212} row".into())
             };
-            let (c_left, c_right, c_del) = if cols_n > 1 {
-                (format!("{cols_n} cols left"), format!("+ {cols_n} cols"), format!("\u{2212} {cols_n} cols"))
+            let (c_left, c_right, c_del) = if sel_cols > 1 {
+                (format!("{sel_cols} cols left"), format!("+ {sel_cols} cols"), format!("\u{2212} {sel_cols} cols"))
             } else {
                 ("Col left".into(), "+ col".into(), "\u{2212} col".into())
             };
             page = page.child(
-                row().key("cell-shift").w_full().gap(4.0).center_y().pl(56.0)
+                row()
+                    .key("cell-shift")
+                    .w_full()
+                    .gap(4.0)
+                    .center_y()
                     .child(shift("row-above", r_above, "Put row(s) in above the selection", true, 0, 1))
                     .child(shift("row-below", r_below, "Put row(s) in below the selection", true, 1, 1))
                     .child(shift("row-del", r_del, "Take the selected row(s) out", true, 0, -1))
@@ -6317,6 +7495,8 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
                     .child(shift("col-right", c_right, "Put column(s) in right of the selection", false, 1, 1))
                     .child(shift("col-del", c_del, "Take the selected column(s) out", false, 0, -1)),
             );
+        } else {
+            page = page.child(tools);
         }
     }
     page.child(grid).child(tabs)
@@ -7820,7 +9000,7 @@ fn sheet_matches(s: &App) -> Vec<(usize, usize)> {
     let fold = rune_kit::search::Fold::default();
     let mut out = Vec::new();
     for (r, row) in v.sheets[v.at].rows.iter().enumerate() {
-        for (c, cell) in row.iter().enumerate().take(SHEET_COLS) {
+        for (c, cell) in row.iter().enumerate().take(sheet::MAX_COLS) {
             if fold.contains(cell, q) {
                 out.push((r, c));
             }
@@ -7894,11 +9074,11 @@ fn find_step(s: &mut App, by: isize, tx: &mut Tx) {
                 tx.scroll_to_y(format!("web-scroll-{}", p.name), (y - 80.0).max(0.0));
             }
         }
-        // the row of the cell is selected and brought into view
+        // the matching cell is selected and its row is brought into view
         FindIn::Sheet => {
-            if let (Some(&(row, _)), Some(v)) = (sheet_matches(s).get(s.find_at), &mut s.sheet) {
-                v.table.select(row.to_string());
-                v.table.reveal(row.to_string(), tx);
+            if let Some(&(row, col)) = sheet_matches(s).get(s.find_at) {
+                pick_cell(s, row, col);
+                tx.scroll_into_view_in("sheet-viewport", format!("sheet-row-{row}"));
             }
         }
         FindIn::Writer => {
@@ -8360,6 +9540,9 @@ fn go_heading(s: &mut App, i: usize, tx: &mut Tx) {
     let heads = outline_of(s);
     let Some(h) = heads.get(i) else { return };
     if s.editing {
+        if s.open.as_ref().is_some_and(|p| p.kind == "fods") {
+            return;
+        }
         // the caret on the heading's line is what the field keeps in view
         s.edit.set_selection(h.at, h.at);
         s.edit.focused = true;
@@ -8367,7 +9550,9 @@ fn go_heading(s: &mut App, i: usize, tx: &mut Tx) {
         editor_reveal(s, tx);
     } else {
         s.outline_at = Some(i);
-        if s.open.as_ref().is_some_and(|p| p.kind == "fodt") {
+        if s.open.as_ref().is_some_and(|p| p.kind == "fods") {
+            switch_sheet_tab(s, h.at);
+        } else if s.open.as_ref().is_some_and(|p| p.kind == "fodt") {
             tx.scroll_into_view(format!("wr-h-{i}"));
         } else {
             tx.scroll_into_view("md-outline");
@@ -8380,16 +9565,20 @@ fn outline_view(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let said = |t: &str| col().key("outline").w_full().padding(12.0).child(text(t.to_owned()).key("outline-none").font(k.ty.small).color(c.text_muted).wrap());
     let Some(p) = &s.open else { return said("Open a page to see its headings.") };
-    if !matches!(p.kind.as_str(), "md" | "gmi" | "fodt") {
+    if !matches!(p.kind.as_str(), "md" | "gmi" | "fodt" | "fods") {
         return said("Nothing here for this kind of page.");
     }
     let heads = outline_of(s);
     if heads.is_empty() {
-        return said("No headings");
+        return said(if p.kind == "fods" { "No sheets" } else { "No headings" });
     }
     let mut rows = col().key("outline-rows").w_full().gap(1.0);
     for (i, h) in heads.iter().enumerate() {
-        let on = !s.editing && s.outline_at == Some(i);
+        let on = if p.kind == "fods" {
+            !s.editing && h.level == 1 && s.sheet.as_ref().is_some_and(|v| v.at == h.at)
+        } else {
+            !s.editing && s.outline_at == Some(i)
+        };
         let mut item = row()
             .key(format!("ol-{i}"))
             .role("button")
@@ -9297,7 +10486,7 @@ fn leave_edit(s: &mut App) -> bool {
         if s.writer.as_ref().is_some_and(|v| v.cursor.is_some() && v.entry.text != v.entry_was) && writer_editable(s) {
             writer_commit(s);
         }
-        if s.sheet.as_ref().is_some_and(|v| v.cursor.is_some() && v.entry.text != v.entry_was) && page_changes(s) {
+        if s.sheet.as_ref().is_some_and(|v| v.cursor.is_some() && v.entry.text != v.entry_was) && sheet_editable(s) {
             commit_cell_in_place(s);
         }
         return true;
@@ -11651,6 +12840,9 @@ fn ask_download(s: &mut App, tx: &mut Tx) {
 /// GeoJSON (`geojson`), LaTeX (`tex`), memories, and remote pages render locally;
 /// own pages use the ship's rendered HTML with same-origin ship images and stylesheets inlined.
 fn ask_pdf(s: &mut App, tx: &mut Tx) {
+    if !s.editing && s.open.as_ref().is_some_and(|p| p.kind == "fods") && !flush_sheet_edit(s) {
+        return;
+    }
     let Some(mut p) = s.open.clone() else { return };
     if s.editing {
         p.body = edited(s);
@@ -11745,6 +12937,9 @@ fn ask_odt(s: &mut App, tx: &mut Tx) {
 
 /// Exports the open spreadsheet (`fods`) page as a LibreOffice `.ods` zip package.
 fn ask_ods(s: &mut App, tx: &mut Tx) {
+    if !s.editing && s.open.as_ref().is_some_and(|p| p.kind == "fods") && !flush_sheet_edit(s) {
+        return;
+    }
     let Some(p) = s.open.clone().filter(|p| p.kind == "fods") else {
         s.note = "only a spreadsheet exports as .ods".into();
         return;
@@ -11764,6 +12959,9 @@ fn ask_ods(s: &mut App, tx: &mut Tx) {
 
 /// Exports the active sheet of the open spreadsheet (`fods`) page as RFC 4180 CSV.
 fn ask_csv(s: &mut App, tx: &mut Tx) {
+    if !s.editing && s.open.as_ref().is_some_and(|p| p.kind == "fods") && !flush_sheet_edit(s) {
+        return;
+    }
     let Some(p) = s.open.clone().filter(|p| p.kind == "fods") else {
         s.note = "only a spreadsheet exports as .csv".into();
         return;
@@ -12295,7 +13493,7 @@ fn beside_sheet(d: usize, sheets: &[sheet::Sheet], at: usize, looks: Option<&(sh
     let mut table = Table::new(get, get_mut, len, |_: &App, i| std::borrow::Cow::Owned(i.to_string()))
         .name("The sheet held beside")
         .column(TableColumn::new("#", "").width(48.0).resizable(false));
-    for i in 0..sheets[at].width().clamp(1, SHEET_COLS) {
+    for i in 0..sheets[at].width().clamp(1, sheet::MAX_COLS) {
         table = table.column(TableColumn::new(sheet::column_name(i), sheet::column_name(i)).width(wide(i).unwrap_or(110.0).clamp(48.0, 600.0)).min(48.0).max(600.0));
     }
     let (ink, font, ground) = (c.text_base, k.ty.ui, c.bg_base);
@@ -15494,6 +16692,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("upload", "Upload a file as a page"),
     ("upload-folder", "Upload a folder of files as pages"),
     ("new-writer", "New Writer document"),
+    ("new-sheet", "New spreadsheet"),
     ("capture", "Capture a page to the inbox"),
     ("today", "Today's journal page"),
     ("open", "Open a page"),
@@ -15566,7 +16765,7 @@ fn usable(s: &App, id: &str) -> bool {
         "open-raw" => own && !s.memory && s.conn.is_some(),
         "duplicate" | "copy-link" => own && !s.memory && !s.editing,
         "pdf" => page,
-        "new-writer" => !s.memory && !s.anon,
+        "new-writer" | "new-sheet" => !s.memory && !s.anon,
         "export-odt" => page && !s.memory && s.open.as_ref().is_some_and(|p| p.kind == "fodt"),
         "export-ods" | "export-csv" => page && !s.memory && s.open.as_ref().is_some_and(|p| p.kind == "fods"),
         "send-ship" => own && !s.memory && !s.editing && s.ships.len() > 1 && !cfg!(target_arch = "wasm32"),
@@ -15622,6 +16821,13 @@ fn run_command(s: &mut App, id: &str, tx: &mut Tx) {
                 let mut t = TextEdit::new("");
                 t.focused = true;
                 s.prompt = Some(Prompt::NewWriter(t));
+            }
+        }
+        "new-sheet" => {
+            if !no_node(s) && leave_edit(s) {
+                let mut t = TextEdit::new("");
+                t.focused = true;
+                s.prompt = Some(Prompt::NewSheet(t));
             }
         }
         "kind" => {
@@ -15990,7 +17196,7 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         TextInput::new(t)
             .placeholder(hint)
             .on_edit(|s: &mut App| match s.prompt.as_mut().expect("a prompt is open") {
-                Prompt::ShipLabel(_, t) | Prompt::Kind(t) | Prompt::New(t) | Prompt::NewWriter(t) | Prompt::WriterLink(t, _) | Prompt::Rename(_, t) | Prompt::Link(t) | Prompt::Ask(_, t) | Prompt::Duplicate(_, t) | Prompt::SendShip { name: t, .. } | Prompt::Token(t) | Prompt::Param(_, _, t) | Prompt::Tag(t) | Prompt::ForumTags(t) | Prompt::MarkMove(_, t) | Prompt::LinkIn(_, t) | Prompt::NewFolder(t) | Prompt::OpenGrub(t) | Prompt::SkillNew(t) | Prompt::SkillNewFile(_, t) => t,
+                Prompt::ShipLabel(_, t) | Prompt::Kind(t) | Prompt::New(t) | Prompt::NewWriter(t) | Prompt::NewSheet(t) | Prompt::RenameSheet(_, t) | Prompt::WriterLink(t, _) | Prompt::Rename(_, t) | Prompt::Link(t) | Prompt::Ask(_, t) | Prompt::Duplicate(_, t) | Prompt::SendShip { name: t, .. } | Prompt::Token(t) | Prompt::Param(_, _, t) | Prompt::Tag(t) | Prompt::ForumTags(t) | Prompt::MarkMove(_, t) | Prompt::LinkIn(_, t) | Prompt::NewFolder(t) | Prompt::OpenGrub(t) | Prompt::SkillNew(t) | Prompt::SkillNewFile(_, t) => t,
                 Prompt::Delete(_) | Prompt::ForumDelete(_) | Prompt::ForumRowDelete(..) | Prompt::CommentRemove(..) | Prompt::GroupDelete(_) | Prompt::BanShip(_) | Prompt::BoardDelete(_) | Prompt::KeyRevoke(..) | Prompt::MarkDrop(..) | Prompt::Forget(_) | Prompt::Publish(..) | Prompt::Restore(_) | Prompt::Feature(..) | Prompt::ShipOut(_) | Prompt::GrubDiscard | Prompt::SkillDelete(_) | Prompt::SkillDeleteFile(..) | Prompt::SkillRestoreRev(..) => unreachable!("it has no field of this kind"),
                 #[cfg(unix)]
                 Prompt::IdOut(..) | Prompt::IdIn(..) | Prompt::IdUse(..) => unreachable!("it has fields of its own"),
@@ -16031,6 +17237,8 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         }
         Prompt::New(t) => ("New page", field(t, "folder/name"), "Create", ButtonVariant::Contrast),
         Prompt::NewWriter(t) => ("New Writer document", field(t, "folder/document-name"), "Create", ButtonVariant::Contrast),
+        Prompt::NewSheet(t) => ("New spreadsheet", field(t, "folder/sheet-name"), "Create", ButtonVariant::Contrast),
+        Prompt::RenameSheet(_, t) => ("Rename sheet", field(t, "Sheet name"), "Rename", ButtonVariant::Contrast),
         Prompt::WriterLink(t, _) => ("Link URL (empty removes link)", field(t, "https:// or urb://"), "Apply", ButtonVariant::Contrast),
         Prompt::NewFolder(t) => ("New folder", field(t, "A folder's name, as notes or notes/sub"), "Create", ButtonVariant::Contrast),
         Prompt::Rename(_, t) => ("Rename or move", field(t, "folder/name"), "Rename", ButtonVariant::Contrast),
@@ -16239,6 +17447,15 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 t.focused = true;
                 s.prompt = Some(Prompt::NewWriter(t));
             }).build(k).key("prompt-new-writer"))
+            .child(Button::new("New spreadsheet").variant(ButtonVariant::Ghost).help("Create a blank spreadsheet (.fods)").on_press(|s: &mut App| {
+                let typed = match &s.prompt {
+                    Some(Prompt::New(t)) => t.text.clone(),
+                    _ => String::new(),
+                };
+                let mut t = TextEdit::new(typed.as_str());
+                t.focused = true;
+                s.prompt = Some(Prompt::NewSheet(t));
+            }).build(k).key("prompt-new-sheet"))
             .child(Button::new("Upload").variant(ButtonVariant::Ghost).help("Make pages from a file on this machine").on_press_tx(|s: &mut App, tx| {
                 s.prompt = None;
                 ask_upload(s, false, tx);
@@ -23597,7 +24814,8 @@ fn chord(s: &App, ev: &KeyEvent) -> Option<Chord> {
         return (!s.editing && !s.memory && s.tabs.len() > 1).then_some(Chord::Tab(!m.shift));
     }
     if ev.key == Key::Delete && m == rune::Mods::default() {
-        return (page_changes(s) && !saving(s) && s.open.is_some() && s.prompt.is_none() && s.palette.is_none() && s.jump.is_none()).then_some(Chord::Delete);
+        let in_sheet_cell = !s.editing && s.sheet.as_ref().is_some_and(|v| v.cursor.is_some());
+        return (!in_sheet_cell && page_changes(s) && !saving(s) && s.open.is_some() && s.prompt.is_none() && s.palette.is_none() && s.jump.is_none()).then_some(Chord::Delete);
     }
     if m.alt {
         return None;
@@ -23826,6 +25044,9 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     if !over && writer_key(s, ev) {
+        return true;
+    }
+    if !over && (ev.mods.cmd || ev.mods.ctrl) && sheet_key(s, ev, tx) {
         return true;
     }
     if ev.is_command('n') && !s.editing {
@@ -28344,6 +29565,277 @@ mod tests {
         let zoom_out = KeyEvent { key: Key::Command('-'), mods: rune::Mods { ctrl: true, ..rune::Mods::default() } };
         assert!(on_key(&mut s, &zoom_out, &mut tx));
         assert_eq!(s.prefs.zoom, 100);
+    }
+
+    #[test]
+    fn phase3a_new_spreadsheet_undo_redo_and_tab_commit() {
+        let mut s = sample("welcome");
+        let mut tx = Tx::default();
+        // Command palette "new-sheet" opens Prompt::NewSheet and creates a blank .fods page
+        assert!(usable(&s, "new-sheet"));
+        run_command(&mut s, "new-sheet", &mut tx);
+        assert!(matches!(&s.prompt, Some(Prompt::NewSheet(_))));
+        if let Some(Prompt::NewSheet(t)) = &mut s.prompt {
+            t.text = "finance/q4".into();
+        }
+        confirm(&mut s);
+        assert_eq!(s.open.as_ref().map(|p| (p.name.as_str(), p.kind.as_str())), Some(("finance/q4", "fods")));
+        assert_eq!(s.open.as_ref().unwrap().body, sheet::BLANK_FODS);
+        assert!(s.sheet.is_some());
+
+        // Edit A1 -> 10, B1 -> =A1*2, check undo/redo via Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z
+        pick_cell(&mut s, 0, 0);
+        s.sheet.as_mut().unwrap().entry.text = "10".into();
+        assert!(commit_cell_in_place(&mut s));
+        assert_eq!(s.sheet.as_ref().unwrap().undo.len(), 1);
+        pick_cell(&mut s, 0, 1);
+        s.sheet.as_mut().unwrap().entry.text = "=A1*2".into();
+        assert!(commit_cell_in_place(&mut s));
+        assert_eq!(s.sheet.as_ref().unwrap().sheets[0].rows[0][1], "20");
+        assert_eq!(s.sheet.as_ref().unwrap().undo.len(), 2);
+
+        // Ctrl+Z undoes B1 edit
+        let ctrl_z = KeyEvent { key: Key::Command('z'), mods: rune::Mods { ctrl: true, ..rune::Mods::default() } };
+        let ctrl_y = KeyEvent { key: Key::Command('y'), mods: rune::Mods { ctrl: true, ..rune::Mods::default() } };
+        let ctrl_shift_z = KeyEvent { key: Key::Command('z'), mods: rune::Mods { ctrl: true, shift: true, ..rune::Mods::default() } };
+        assert!(on_key(&mut s, &ctrl_z, &mut tx));
+        assert_eq!(s.sheet.as_ref().unwrap().sheets[0].rows[0].get(1).map(String::as_str).unwrap_or(""), "");
+        assert_eq!(s.sheet.as_ref().unwrap().redo.len(), 1);
+        // Ctrl+Y redoes B1 edit
+        assert!(on_key(&mut s, &ctrl_y, &mut tx));
+        assert_eq!(s.sheet.as_ref().unwrap().sheets[0].rows[0][1], "20");
+        // Ctrl+Z then Ctrl+Shift+Z also redoes
+        assert!(on_key(&mut s, &ctrl_z, &mut tx));
+        assert!(on_key(&mut s, &ctrl_shift_z, &mut tx));
+        assert_eq!(s.sheet.as_ref().unwrap().sheets[0].rows[0][1], "20");
+
+        // Column resize pushes undo and persists width in .fods
+        let u_before = s.sheet.as_ref().unwrap().undo.len();
+        resize_sheet_col(&mut s, 0, 195.0);
+        assert_eq!(s.sheet.as_ref().unwrap().undo.len(), u_before + 1);
+        assert!((sheet_col_width(s.sheet.as_ref().unwrap(), 0) - 195.0).abs() < 1.0);
+        sheet_undo(&mut s);
+        assert!((sheet_col_width(s.sheet.as_ref().unwrap(), 0) - 195.0).abs() > 10.0);
+
+        // Add sheet, rename sheet, delete sheet all push undo
+        add_sheet(&mut s);
+        assert_eq!(s.sheet.as_ref().unwrap().sheets.len(), 2);
+        assert_eq!(s.sheet.as_ref().unwrap().at, 1);
+        assert!(rename_sheet_to(&mut s, 1, "Totals"));
+        assert_eq!(s.sheet.as_ref().unwrap().sheets[1].name, "Totals");
+
+        // Uncommitted edit is committed when switching sheet tabs (and via Outline click!)
+        pick_cell(&mut s, 0, 0);
+        s.sheet.as_mut().unwrap().entry.text = "uncommitted-val".into();
+        switch_sheet_tab(&mut s, 0);
+        assert_eq!(s.sheet.as_ref().unwrap().at, 0);
+        assert_eq!(s.sheet.as_ref().unwrap().sheets[1].rows[0][0], "uncommitted-val");
+
+        // Outline tab lists both sheets and clicking switches active sheet
+        let ol = outline_of(&s);
+        assert_eq!(ol.len(), 2);
+        assert_eq!(ol[0].text, "Sheet1");
+        assert_eq!(ol[1].text, "Totals");
+        go_heading(&mut s, 1, &mut tx);
+        assert_eq!(s.sheet.as_ref().unwrap().at, 1);
+
+        // Uncommitted edit is flushed before export helpers
+        pick_cell(&mut s, 1, 0);
+        s.sheet.as_mut().unwrap().entry.text = "for-export".into();
+        assert!(flush_sheet_edit(&mut s));
+        assert_eq!(s.sheet.as_ref().unwrap().sheets[1].rows[1][0], "for-export");
+
+        // Delete active sheet + undo brings it back
+        delete_active_sheet(&mut s);
+        assert_eq!(s.sheet.as_ref().unwrap().sheets.len(), 1);
+        sheet_undo(&mut s);
+        assert_eq!(s.sheet.as_ref().unwrap().sheets.len(), 2);
+
+        // External reload clears undo/redo stacks
+        let p = s.open.as_mut().unwrap();
+        p.body = sheet::set_cell(&p.body, 0, 0, 0, "external").unwrap();
+        p.rev += 10;
+        sync_sheet(&mut s);
+        assert!(s.sheet.as_ref().unwrap().undo.is_empty());
+        assert!(s.sheet.as_ref().unwrap().redo.is_empty());
+    }
+
+    #[test]
+    fn phase3a_grid_keyboard_copy_cut_paste_headers_and_guards() {
+        let mut s = sample("budget");
+        let mut tx = Tx::default();
+        pick_cell(&mut s, 0, 0);
+        assert!(!s.sheet.as_ref().unwrap().entry.focused);
+
+        // Window-wide on_key must NOT steal plain Arrows/Tab/Delete/typing when focus is outside the grid.
+        let key = |k: Key, shift: bool, ctrl: bool| KeyEvent { key: k, mods: rune::Mods { shift, ctrl, ..rune::Mods::default() } };
+        assert!(!on_key(&mut s, &key(Key::Down, false, false), &mut tx));
+        assert!(!on_key(&mut s, &key(Key::Tab, false, false), &mut tx));
+        assert!(!on_key(&mut s, &key(Key::Delete, false, false), &mut tx));
+
+        // Grid-focused sheet_key handles Arrow navigation & Shift+Arrow range extension
+        assert!(sheet_key(&mut s, &key(Key::Down, false, false), &mut tx));
+        assert_eq!(s.sheet.as_ref().unwrap().cursor, Some((1, 0)));
+        assert!(sheet_key(&mut s, &key(Key::Right, true, false), &mut tx));
+        assert_eq!(sheet_selection(s.sheet.as_ref().unwrap()), Some((1, 0, 1, 1)));
+        assert!(sheet_key(&mut s, &key(Key::Down, true, false), &mut tx));
+        assert_eq!(sheet_selection(s.sheet.as_ref().unwrap()), Some((1, 0, 2, 1)));
+
+        // Tab / Shift+Tab / Enter / Shift+Enter / PageDown / PageUp / Home / End / Ctrl+Home / Ctrl+End / Ctrl+A
+        assert!(sheet_key(&mut s, &key(Key::Tab, false, false), &mut tx));
+        assert_eq!(s.sheet.as_ref().unwrap().cursor, Some((1, 1)));
+        assert!(sheet_key(&mut s, &key(Key::Tab, true, false), &mut tx));
+        assert_eq!(s.sheet.as_ref().unwrap().cursor, Some((1, 0)));
+        assert!(sheet_key(&mut s, &key(Key::Enter, false, false), &mut tx));
+        assert_eq!(s.sheet.as_ref().unwrap().cursor, Some((2, 0)));
+        assert!(sheet_key(&mut s, &key(Key::Enter, true, false), &mut tx));
+        assert_eq!(s.sheet.as_ref().unwrap().cursor, Some((1, 0)));
+        assert!(sheet_key(&mut s, &key(Key::PageDown, false, false), &mut tx));
+        assert!(s.sheet.as_ref().unwrap().cursor.unwrap().0 >= 15);
+        assert!(sheet_key(&mut s, &key(Key::PageUp, false, false), &mut tx));
+        assert_eq!(s.sheet.as_ref().unwrap().cursor, Some((1, 0)));
+        assert!(sheet_key(&mut s, &key(Key::End, false, false), &mut tx));
+        assert_eq!(s.sheet.as_ref().unwrap().cursor.unwrap().1, 2);
+        assert!(sheet_key(&mut s, &key(Key::Home, false, false), &mut tx));
+        assert_eq!(s.sheet.as_ref().unwrap().cursor, Some((1, 0)));
+        assert!(on_key(&mut s, &key(Key::End, false, true), &mut tx));
+        assert_eq!(s.sheet.as_ref().unwrap().cursor, Some((3, 2)));
+        assert!(on_key(&mut s, &key(Key::Home, false, true), &mut tx));
+        assert_eq!(s.sheet.as_ref().unwrap().cursor, Some((0, 0)));
+        assert!(on_key(&mut s, &key(Key::Command('a'), false, true), &mut tx));
+        assert_eq!(sheet_selection(s.sheet.as_ref().unwrap()), Some((0, 0, 3, 2)));
+
+        // Column/Row/Corner header selection with Shift extension
+        select_sheet_col(&mut s, 1, false);
+        let (r1, c1, r2, c2) = sheet_selection(s.sheet.as_ref().unwrap()).unwrap();
+        assert_eq!((r1, c1, c2), (0, 1, 1));
+        assert!(r2 >= 20);
+        select_sheet_col(&mut s, 2, true);
+        assert_eq!(sheet_selection(s.sheet.as_ref().unwrap()).map(|(_, a, _, b)| (a, b)), Some((1, 2)));
+        select_sheet_row(&mut s, 2, false);
+        assert_eq!(sheet_selection(s.sheet.as_ref().unwrap()).map(|(a, _, b, _)| (a, b)), Some((2, 2)));
+        select_sheet_row(&mut s, 3, true);
+        assert_eq!(sheet_selection(s.sheet.as_ref().unwrap()).map(|(a, _, b, _)| (a, b)), Some((2, 3)));
+
+        // Ctrl+B / Ctrl+I / Ctrl+U toggles formatting on selection
+        pick_cell(&mut s, 1, 0);
+        assert!(on_key(&mut s, &key(Key::Command('b'), false, true), &mut tx));
+        let is_bold = |s: &App| {
+            let v = s.sheet.as_ref().unwrap();
+            let (b, st) = v.looks.as_ref().unwrap();
+            st.look(&b.style_at(v.at, 1, 0)).bold
+        };
+        assert!(is_bold(&s));
+        assert!(on_key(&mut s, &key(Key::Command('b'), false, true), &mut tx));
+        assert!(!is_bold(&s));
+
+        // Direct typing-to-edit enters edit mode with typed char; formula bar focus blocks grid keys
+        assert!(sheet_key(&mut s, &key(Key::Text("9".into()), false, false), &mut tx));
+        assert!(s.sheet.as_ref().unwrap().editing_cell);
+        assert!(s.sheet.as_ref().unwrap().entry.focused);
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "9");
+        assert!(!sheet_key(&mut s, &key(Key::Down, false, false), &mut tx), "grid must not steal Arrow keys while formula bar is focused");
+        assert!(commit_cell_in_place(&mut s));
+        assert!(!s.sheet.as_ref().unwrap().entry.focused);
+
+        // F2 enters edit mode on active cell
+        assert!(sheet_key(&mut s, &key(Key::Function(2), false, false), &mut tx));
+        assert!(s.sheet.as_ref().unwrap().editing_cell);
+        assert!(s.sheet.as_ref().unwrap().entry.focused);
+        s.sheet.as_mut().unwrap().editing_cell = false;
+        s.sheet.as_mut().unwrap().entry.focused = false;
+
+        // Delete clears the selected cell and does NOT open Prompt::Delete for the whole page!
+        assert!(sheet_key(&mut s, &key(Key::Delete, false, false), &mut tx));
+        assert!(s.prompt.is_none(), "Delete in sheet cell must clear cell, not prompt to delete page");
+        assert_eq!(s.sheet.as_ref().unwrap().sheets[0].rows[1][0], "");
+
+        // Copy formula + paste shifts relative refs; Cut + paste moves cleanly
+        pick_cell(&mut s, 0, 0);
+        s.sheet.as_mut().unwrap().entry.text = "7".into();
+        assert!(commit_cell_in_place(&mut s));
+        pick_cell(&mut s, 1, 0);
+        s.sheet.as_mut().unwrap().entry.text = "11".into();
+        assert!(commit_cell_in_place(&mut s));
+        pick_cell(&mut s, 0, 1);
+        s.sheet.as_mut().unwrap().entry.text = "=A1*10".into();
+        assert!(commit_cell_in_place(&mut s));
+        assert_eq!(s.sheet.as_ref().unwrap().sheets[0].rows[0][1], "70");
+        copy_picked(&mut s, false, &mut tx);
+        let tsv = s.sheet.as_ref().unwrap().clip.as_ref().unwrap().tsv.clone();
+        assert_eq!(tsv, "70");
+        pick_cell(&mut s, 1, 1);
+        paste_text_into_sheet(&mut s, &tsv);
+        assert_eq!(s.sheet.as_ref().unwrap().sheets[0].rows[1][1], "110");
+        assert_eq!(formula::to_user(&sheet::formula_at(&s.open.as_ref().unwrap().body, 0, 1, 1).unwrap()), "=A2*10");
+
+        // External TSV paste
+        pick_cell(&mut s, 5, 0);
+        paste_text_into_sheet(&mut s, "alpha\t42\n");
+        assert_eq!(s.sheet.as_ref().unwrap().sheets[0].rows[5][0], "alpha");
+        assert_eq!(s.sheet.as_ref().unwrap().sheets[0].rows[5][1], "42");
+
+        // Merged cells anchor redirection + >52 columns + row heights + tracked-changes / >2 MB read-only guards
+        let special = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:o" xmlns:style="urn:s" xmlns:table="urn:t" xmlns:text="urn:x">
+ <office:automatic-styles>
+  <style:style style:name="ro_h" style:family="table-row"><style:table-row-properties style:row-height="2.000cm"/></style:style>
+ </office:automatic-styles>
+ <office:body><office:spreadsheet>
+  <table:table table:name="Wide">
+   <table:table-row table:style-name="ro_h">
+    <table:table-cell table:number-columns-spanned="2" table:number-rows-spanned="2" office:value-type="string"><text:p>TopLeft</text:p></table:table-cell>
+    <table:covered-table-cell/>
+    <table:table-cell table:number-columns-repeated="58"/>
+    <table:table-cell office:value-type="string"><text:p>Col61</text:p></table:table-cell>
+   </table:table-row>
+   <table:table-row>
+    <table:covered-table-cell table:number-columns-repeated="2"/>
+   </table:table-row>
+  </table:table>
+ </office:spreadsheet></office:body>
+</office:document>"#;
+        s.open = Some(Page { name: "wide".into(), body: special.into(), kind: "fods".into(), rev: 1 });
+        sync_sheet(&mut s);
+        let v = s.sheet.as_ref().unwrap();
+        assert!(sheet_grid_dims(v, true).1 > 60, "52-column cap must be lifted");
+        assert!((sheet_row_height(v, 0) - 75.59).abs() < 0.2, "row 0 height should honor style:row-height");
+        assert!((sheet_row_height(v, 1) - SHEET_DEFAULT_ROW_H).abs() < 0.1);
+        // Find matches past column 52
+        s.find = Some(TextEdit::new("Col61"));
+        assert_eq!(sheet_matches(&s), vec![(0, 60)]);
+        s.find = None;
+        // Clicking covered cell (1,1) redirects to merged anchor (0,0), and Right jumps past span to (0,2)
+        pick_cell(&mut s, 1, 1);
+        assert_eq!(s.sheet.as_ref().unwrap().cursor, Some((0, 0)));
+        assert!(sheet_key(&mut s, &key(Key::Right, false, false), &mut tx));
+        assert_eq!(s.sheet.as_ref().unwrap().cursor, Some((0, 2)));
+
+        // Tracked-changes read-only guard blocks all mutations
+        let tracked = special.replace("<table:table table:name=\"Wide\">", "<table:tracked-changes/><table:table table:name=\"Wide\">");
+        s.open = Some(Page { name: "tracked".into(), body: tracked.clone(), kind: "fods".into(), rev: 1 });
+        sync_sheet(&mut s);
+        assert!(s.sheet.as_ref().unwrap().readonly_why.is_some());
+        assert!(!sheet_editable(&s));
+        pick_cell(&mut s, 0, 2);
+        s.sheet.as_mut().unwrap().entry.text = "blocked".into();
+        assert!(!commit_cell_in_place(&mut s));
+        format_picked(&mut s, calc::Fmt::Bold(true));
+        clear_picked(&mut s);
+        resize_sheet_col(&mut s, 0, 200.0);
+        add_sheet(&mut s);
+        assert_eq!(s.open.as_ref().unwrap().body, tracked);
+
+        // >2 MB read-only guard blocks all mutations
+        let huge = format!("{}{}", sheet::BLANK_FODS, " ".repeat(sheet::BIG_BYTES + 1));
+        s.open = Some(Page { name: "huge".into(), body: huge.clone(), kind: "fods".into(), rev: 1 });
+        sync_sheet(&mut s);
+        assert!(s.sheet.as_ref().unwrap().readonly_why.unwrap().contains("2 MB"));
+        assert!(!sheet_editable(&s));
+        pick_cell(&mut s, 0, 0);
+        s.sheet.as_mut().unwrap().entry.text = "blocked".into();
+        assert!(!commit_cell_in_place(&mut s));
+        assert_eq!(s.open.as_ref().unwrap().body, huge);
     }
 }
 

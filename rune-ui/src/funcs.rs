@@ -126,8 +126,9 @@ fn variance(ns: &[f64], pop: bool) -> Result<f64, V> {
     if n < if pop { 1 } else { 2 } {
         return Err(err(DIV0));
     }
-    let mean = ns.iter().sum::<f64>() / n as f64;
-    Ok(ns.iter().map(|b| (b - mean).powi(2)).sum::<f64>() / if pop { n as f64 } else { n as f64 - 1.0 })
+    let mean = ksum(ns) / n as f64;
+    let sq: Vec<f64> = ns.iter().map(|b| (b - mean).powi(2)).collect();
+    Ok(ksum(&sq) / if pop { n as f64 } else { n as f64 - 1.0 })
 }
 
 /// A text against a pattern where `*` is any run and `?` any one character, without case.
@@ -210,13 +211,21 @@ fn criterion(e: &mut Engine, c: &V) -> Box<dyn Fn(&V) -> bool> {
 /// The most cells one test of a range may walk.
 const WALK_MOST: usize = 5_000_000;
 
-/// SUMIFS and COUNTIFS: every row and column where every criterion holds.
-fn ifs(e: &mut Engine, sum_arg: Option<&V>, tests: &[V], is_sum: bool) -> R {
+#[derive(Clone, Copy, PartialEq)]
+enum IfsOp {
+    Count,
+    Sum,
+    Max,
+    Min,
+}
+
+/// SUMIFS, COUNTIFS, MAXIFS and MINIFS: every row and column where every criterion holds.
+fn ifs(e: &mut Engine, val_arg: Option<&V>, tests: &[V], op: IfsOp) -> R {
     if tests.is_empty() || tests.len() % 2 != 0 {
         return Ok(err(ARG));
     }
-    let sum_rg = if is_sum {
-        match sum_arg {
+    let val_rg = if op != IfsOp::Count {
+        match val_arg {
             Some(V::Range(g)) => {
                 if !g.single_sheet() {
                     return Err(Unsupported);
@@ -238,7 +247,7 @@ fn ifs(e: &mut Engine, sum_arg: Option<&V>, tests: &[V], is_sum: bool) -> R {
         checks.push((g, criterion(e, &pair[1])));
     }
     let f = checks[0].0;
-    if sum_rg.is_some_and(|sr| sr.rows() != f.rows() || sr.cols() != f.cols())
+    if val_rg.is_some_and(|vr| vr.rows() != f.rows() || vr.cols() != f.cols())
         || checks.iter().any(|(g, _)| g.rows() != f.rows() || g.cols() != f.cols())
     {
         return Ok(err(VALUE));
@@ -246,7 +255,7 @@ fn ifs(e: &mut Engine, sum_arg: Option<&V>, tests: &[V], is_sum: bool) -> R {
     let all_match_blank = checks.iter().all(|(_, ok)| ok(&V::Blank));
     let (mut walk_r, mut walk_c) = if all_match_blank { (0usize, 0usize) } else { (f.rows(), f.cols()) };
     if all_match_blank {
-        for g in checks.iter().map(|(g, _)| *g).chain(sum_rg) {
+        for g in checks.iter().map(|(g, _)| *g).chain(val_rg) {
             let (ur, uc) = e.used(g.s);
             walk_r = walk_r.max(ur.saturating_sub(g.r1).min(f.rows()));
             walk_c = walk_c.max(uc.saturating_sub(g.c1).min(f.cols()));
@@ -277,8 +286,8 @@ fn ifs(e: &mut Engine, sum_arg: Option<&V>, tests: &[V], is_sum: bool) -> R {
                 }
             }
             if all {
-                if let Some(sr) = sum_rg {
-                    match e.value((sr.s, sr.r1 + i, sr.c1 + j)) {
+                if let Some(vr) = val_rg {
+                    match e.value((vr.s, vr.r1 + i, vr.c1 + j)) {
                         V::Err(code) => {
                             if bad.is_none() {
                                 bad = Some(V::Err(code));
@@ -294,13 +303,16 @@ fn ifs(e: &mut Engine, sum_arg: Option<&V>, tests: &[V], is_sum: bool) -> R {
             }
         }
     }
-    if is_sum {
-        Ok(bad.unwrap_or_else(|| V::Num(ksum(&ns))))
-    } else {
-        if all_match_blank {
-            hits += f.rows() as f64 * f.cols() as f64 - walk_r as f64 * walk_c as f64;
+    match op {
+        IfsOp::Sum => Ok(bad.unwrap_or_else(|| V::Num(ksum(&ns)))),
+        IfsOp::Max => Ok(bad.unwrap_or_else(|| V::Num(ns.into_iter().reduce(f64::max).unwrap_or(0.0)))),
+        IfsOp::Min => Ok(bad.unwrap_or_else(|| V::Num(ns.into_iter().reduce(f64::min).unwrap_or(0.0)))),
+        IfsOp::Count => {
+            if all_match_blank {
+                hits += f.rows() as f64 * f.cols() as f64 - walk_r as f64 * walk_c as f64;
+            }
+            Ok(V::Num(hits))
         }
-        Ok(V::Num(hits))
     }
 }
 
@@ -692,7 +704,7 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
             }
             best.map_or(err(VALUE), n)
         })?,
-        "VAR" | "VARP" | "STDEV" | "STDEVP" => stat(e, a, |ns| match variance(&ns, name.ends_with('P')) {
+        "VAR" | "VAR.S" | "VARP" | "VAR.P" | "STDEV" | "STDEV.S" | "STDEVP" | "STDEV.P" => stat(e, a, |ns| match variance(&ns, name.ends_with('P')) {
             Ok(v) => n(if name.starts_with('S') { v.sqrt() } else { v }),
             Err(bad) => bad,
         })?,
@@ -757,7 +769,7 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
                     if ok(&v) {
                         hits += 1.0;
                         match w {
-                            V::Err(_) if name == "SUMIF" => {
+                            V::Err(_) if name != "COUNTIF" => {
                                 if bad.is_none() {
                                     bad = Some(w);
                                 }
@@ -775,12 +787,17 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
             match name {
                 "COUNTIF" => n(hits),
                 "SUMIF" => bad.unwrap_or_else(|| n(ksum(&ns))),
-                _ if ns.is_empty() => err(DIV0),
-                _ => n(ksum(&ns) / ns.len() as f64),
+                _ => match bad {
+                    Some(e) => e,
+                    None if ns.is_empty() => err(DIV0),
+                    None => n(ksum(&ns) / ns.len() as f64),
+                },
             }
         }
-        "SUMIFS" => ifs(e, a.first(), a.get(1..).unwrap_or(&[]), true)?,
-        "COUNTIFS" => ifs(e, None, a, false)?,
+        "SUMIFS" => ifs(e, a.first(), a.get(1..).unwrap_or(&[]), IfsOp::Sum)?,
+        "COUNTIFS" => ifs(e, None, a, IfsOp::Count)?,
+        "MAXIFS" => ifs(e, a.first(), a.get(1..).unwrap_or(&[]), IfsOp::Max)?,
+        "MINIFS" => ifs(e, a.first(), a.get(1..).unwrap_or(&[]), IfsOp::Min)?,
         "SUMPRODUCT" => {
             let gs: Vec<Rg> = a.iter().filter_map(|x| if let V::Range(g) = x { Some(*g) } else { None }).collect();
             let Some(f) = gs.first().copied().filter(|_| gs.len() == a.len()) else { return Ok(err(VALUE)) };
