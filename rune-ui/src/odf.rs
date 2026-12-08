@@ -305,6 +305,141 @@ impl Part {
         let to = self.src[..k.end].rfind("</").unwrap_or(k.end);
         elements(&self.src, k.open_end, to).unwrap_or_default().iter().map(|e| (attr(&self.src, e, "style:name").unwrap_or("").to_owned(), &self.src[e.start..e.end])).collect()
     }
+
+    /// Automatic style names grouped by ODF style kind/family (`kind -> set of style:name`),
+    /// matching `ui-src/writer/odt.js::styleNames`.
+    fn style_names(&self, child_name: &str) -> HashMap<String, HashSet<String>> {
+        let mut out: HashMap<String, HashSet<String>> = HashMap::new();
+        let Some(k) = self.child(child_name).filter(|k| k.open_end != k.end) else { return out };
+        let to = self.src[..k.end].rfind("</").unwrap_or(k.end);
+        for e in elements(&self.src, k.open_end, to).unwrap_or_default() {
+            let Some(n) = attr(&self.src, &e, "style:name").filter(|n| !n.is_empty()) else { continue };
+            let kind = style_kind_of(&self.src, &e);
+            out.entry(kind).or_default().insert(n.to_owned());
+        }
+        out
+    }
+}
+
+/// ODF style namespace key: `style:style` is scoped by `style:family`, `number:*`
+/// shares the `data` namespace, and other style elements scope by element name.
+fn style_kind_of(src: &str, el: &El) -> String {
+    if el.name == "style:style" {
+        format!("style:{}", attr(src, el, "style:family").unwrap_or(""))
+    } else if el.name.starts_with("number:") {
+        "data".to_owned()
+    } else {
+        el.name.clone()
+    }
+}
+
+/// What style kind attribute `a` on element `el` refers to:
+/// - `RefTarget::Skip` for common-style or master-page references (never renamed)
+/// - `RefTarget::Kind(k)` for a known style kind
+/// - `RefTarget::Unknown` for an unrecognized `*style-name` attribute
+enum RefTarget {
+    Skip,
+    Kind(String),
+    Unknown,
+}
+
+fn is_style_ref_attr(a: &str) -> bool {
+    a == "style:page-layout-name" || (a.contains(':') && a.ends_with("style-name"))
+}
+
+fn ref_kind(el: &str, a: &str) -> RefTarget {
+    if matches!(a, "style:parent-style-name" | "style:next-style-name" | "style:apply-style-name") {
+        return RefTarget::Skip;
+    }
+    if a == "style:page-layout-name" {
+        return RefTarget::Kind("style:page-layout".to_owned());
+    }
+    if a == "style:data-style-name" {
+        return RefTarget::Kind("data".to_owned());
+    }
+    if a == "style:list-style-name" || (a == "text:style-name" && matches!(el, "text:list" | "text:numbered-paragraph")) {
+        return RefTarget::Kind("text:list-style".to_owned());
+    }
+    if a == "draw:text-style-name" {
+        return RefTarget::Kind("style:paragraph".to_owned());
+    }
+    if a == "table:default-cell-style-name" {
+        return RefTarget::Kind("style:table-cell".to_owned());
+    }
+    if matches!(a, "text:style-name" | "table:style-name") {
+        let fam = match el {
+            "text:p" | "text:h" => Some("paragraph"),
+            "text:span" | "text:a" => Some("text"),
+            "text:section" => Some("section"),
+            "text:ruby" => Some("ruby"),
+            "table:table" => Some("table"),
+            "table:table-column" => Some("table-column"),
+            "table:table-row" => Some("table-row"),
+            "table:table-cell" | "table:covered-table-cell" => Some("table-cell"),
+            _ => None,
+        };
+        if let Some(f) = fam {
+            return RefTarget::Kind(format!("style:{f}"));
+        }
+    }
+    RefTarget::Unknown
+}
+
+/// Rewrites colliding automatic style definitions (when `top_defs` is true, only
+/// on direct children of `el`) and family-matched references within `el`, matching
+/// `ui-src/writer/odt.js::fix`.
+fn rewrite_scoped_styles(src: &str, el: &El, top_defs: bool, ren: &HashMap<String, HashMap<String, String>>) -> String {
+    fn walk(src: &str, parent: &El, defs: bool, ren: &HashMap<String, HashMap<String, String>>, out: &mut String, at: &mut usize) {
+        if parent.open_end == parent.end {
+            return;
+        }
+        let close = src[..parent.end].rfind("</").unwrap_or(parent.end);
+        let Ok(kids) = elements(src, parent.open_end, close) else { return };
+        for e in kids {
+            let tag = &src[e.start..e.open_end];
+            let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+            for (k, range) in attrs(tag) {
+                let v = &tag[range.clone()];
+                let resolved_kind: Option<String> = if k == "style:name" {
+                    defs.then(|| style_kind_of(src, &e))
+                } else if is_style_ref_attr(k) {
+                    match ref_kind(&e.name, k) {
+                        RefTarget::Skip => None,
+                        RefTarget::Kind(kind) => Some(kind),
+                        RefTarget::Unknown => {
+                            let mut hits = ren.iter().filter(|(_, m)| m.contains_key(v));
+                            match (hits.next(), hits.next()) {
+                                (Some((kind, _)), None) => Some(kind.clone()),
+                                _ => None,
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(new_val) = resolved_kind.as_deref().and_then(|kind| ren.get(kind)).and_then(|m| m.get(v)) {
+                    edits.push((range, new_val.clone()));
+                }
+            }
+            if !edits.is_empty() {
+                out.push_str(&src[*at..e.start]);
+                let mut done = 0;
+                for (range, new_val) in edits {
+                    out.push_str(&tag[done..range.start]);
+                    out.push_str(&esc_attr(&new_val));
+                    done = range.end;
+                }
+                out.push_str(&tag[done..]);
+                *at = e.open_end;
+            }
+            walk(src, &e, false, ren, out, at);
+        }
+    }
+    let mut out = String::with_capacity(el.end - el.start);
+    let mut at = el.start;
+    walk(src, el, top_defs, ren, &mut out, &mut at);
+    out.push_str(&src[at..el.end]);
+    out
 }
 
 fn unescape(s: &str) -> String {
@@ -467,27 +602,37 @@ pub fn import(b: &[u8], ext: &str) -> Result<Flat, String> {
     head.push_str(&format!(" office:mimetype=\"{mime}\">\n "));
 
     // styles.xml and content.xml keep their automatic styles in separate name
-    // scopes, so a styles.xml name that content.xml also uses gets a new one
+    // scopes per style family/kind, so a styles.xml name that content.xml also
+    // uses in the same kind gets a new one, without touching unrelated families,
+    // common-style parent/next/apply refs, or master-page names.
     let (mut s_auto, mut s_master) = s.as_ref().map_or((String::new(), String::new()), |s| (s.get("office:automatic-styles").to_owned(), s.get("office:master-styles").to_owned()));
     if let Some(s) = &s {
-        let taken: HashSet<String> = c.named("office:automatic-styles").into_iter().map(|n| n.0).collect();
-        let mine: HashSet<String> = s.named("office:automatic-styles").into_iter().map(|n| n.0).collect();
-        let mut ren: HashMap<&str, String> = HashMap::new();
-        for n in mine.iter().filter(|n| !n.is_empty() && taken.contains(*n)) {
-            let mut k = 1;
-            while taken.contains(&format!("M{n}_{k}")) || mine.contains(&format!("M{n}_{k}")) {
-                k += 1;
+        let taken = c.style_names("office:automatic-styles");
+        let mine = s.style_names("office:automatic-styles");
+        let mut all_used: HashSet<String> = taken.values().chain(mine.values()).flat_map(|set| set.iter().cloned()).collect();
+        let mut ren: HashMap<String, HashMap<String, String>> = HashMap::new();
+        for (kind, names) in &mine {
+            let Some(c_names) = taken.get(kind) else { continue };
+            let mut sorted: Vec<&String> = names.iter().filter(|n| c_names.contains(*n)).collect();
+            sorted.sort();
+            for n in sorted {
+                let mut k = 1;
+                let mut cand = format!("M{n}_{k}");
+                while all_used.contains(&cand) {
+                    k += 1;
+                    cand = format!("M{n}_{k}");
+                }
+                all_used.insert(cand.clone());
+                ren.entry(kind.clone()).or_default().insert(n.clone(), cand);
             }
-            ren.insert(n, format!("M{n}_{k}"));
         }
         if !ren.is_empty() {
-            // every attribute that names a style, the page layout, and the style's own name
-            let fix = |name: &str, v: &str| {
-                let names_style = name == "style:name" || name == "style:page-layout-name" || name.contains(':') && name.ends_with("style-name");
-                ren.get(v).filter(|_| names_style).cloned()
-            };
-            s_auto = rewrite(&s_auto, &fix);
-            s_master = rewrite(&s_master, &fix);
+            if let Some(sa) = s.child("office:automatic-styles") {
+                s_auto = rewrite_scoped_styles(&s.src, sa, true, &ren);
+            }
+            if let Some(sm) = s.child("office:master-styles") {
+                s_master = rewrite_scoped_styles(&s.src, sm, false, &ren);
+            }
         }
     }
     // font faces: styles.xml's, then content.xml's not already there
@@ -717,5 +862,45 @@ End Sub</script:module>"#;
         let flat = import(&z, "odt").expect("single-quoted attrs with quotes must fold cleanly");
         assert!(flat.text.contains("xmlns:office=\"urn:o&amp;&quot;q&quot;\""), "{}", flat.text);
         assert!(flat.text.contains("office:version=\"1.3&quot;x\""), "{}", flat.text);
+    }
+
+    #[test]
+    fn phase3c_style_collision_scopes_by_family_and_preserves_common_and_master_refs() {
+        // content.xml defines automatic paragraph style P1 and automatic text style T1.
+        // styles.xml defines:
+        // - automatic paragraph style P1 (collides in family paragraph -> MP1_1), with parent-style-name="P1" (common style, must NOT be renamed)
+        // - automatic text style P1 (different family from content's paragraph P1 -> must NOT be renamed!)
+        // - master-page style:name="P1" (master page, must NOT be renamed!)
+        // - header paragraph text:style-name="P1" (paragraph ref -> MP1_1) and span text:style-name="P1" (text ref -> stays P1!)
+        let content = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:o" xmlns:style="urn:s" xmlns:text="urn:t" office:version="1.3">
+  <office:automatic-styles><style:style style:name="P1" style:family="paragraph"/></office:automatic-styles>
+  <office:body><office:text><text:p text:style-name="P1">Body</text:p></office:text></office:body>
+</office:document-content>"#;
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-styles xmlns:office="urn:o" xmlns:style="urn:s" xmlns:text="urn:t">
+  <office:styles><style:style style:name="P1" style:family="paragraph"/></office:styles>
+  <office:automatic-styles>
+    <style:style style:name="P1" style:family="paragraph" style:parent-style-name="P1" style:next-style-name="P1"/>
+    <style:style style:name="P1" style:family="text"/>
+    <style:page-layout style:name="Mpm1"/>
+  </office:automatic-styles>
+  <office:master-styles>
+    <style:master-page style:name="P1" style:page-layout-name="Mpm1" style:next-style-name="P1">
+      <style:header><text:p text:style-name="P1"><text:span text:style-name="P1">head</text:span></text:p></style:header>
+    </style:master-page>
+  </office:master-styles>
+</office:document-styles>"#;
+        let z = zip(&[("mimetype", ODT), ("content.xml", content), ("styles.xml", styles)], false);
+        let flat = import(&z, "odt").unwrap();
+        let t = &flat.text;
+        // Colliding paragraph style is renamed, while its parent/next common style refs stay "P1".
+        assert!(t.contains(r#"<style:style style:name="MP1_1" style:family="paragraph" style:parent-style-name="P1" style:next-style-name="P1"/>"#), "{t}");
+        // Non-colliding text-family style named "P1" is NOT renamed.
+        assert!(t.contains(r#"<style:style style:name="P1" style:family="text"/>"#), "{t}");
+        // Master page style:name="P1" and style:next-style-name="P1" are NOT renamed.
+        assert!(t.contains(r#"<style:master-page style:name="P1" style:page-layout-name="Mpm1" style:next-style-name="P1">"#), "{t}");
+        // In header: paragraph ref follows paragraph rename (MP1_1), text span ref stays P1!
+        assert!(t.contains(r#"<text:p text:style-name="MP1_1"><text:span text:style-name="P1">head</text:span></text:p>"#), "{t}");
     }
 }

@@ -47,13 +47,22 @@ pub struct Node {
 }
 
 impl Node {
+    /// Returns the XML local element name, stripping any namespace prefix (e.g. `kml:` or `k:`).
+    fn local_name(&self) -> &str {
+        self.name.rsplit_once(':').map_or(self.name.as_str(), |(_, local)| local)
+    }
+
+    fn matches_name(&self, name: &str) -> bool {
+        self.name == name || self.local_name() == name
+    }
+
     /// Every element under this one with this name, in the file's order.
     /// One inside another of the same name is not looked for: no GPX or
     /// KML file nests them, and a file made to would have its points
     /// counted once for each one round them.
     pub fn all<'a>(&'a self, name: &str, out: &mut Vec<&'a Node>) {
         for k in &self.kids {
-            if k.name == name {
+            if k.matches_name(name) {
                 out.push(k);
             } else {
                 k.all(name, out);
@@ -99,7 +108,7 @@ impl Node {
 
     /// The first element under this one with this name.
     pub fn first(&self, name: &str) -> Option<&Node> {
-        self.kids.iter().find_map(|k| if k.name == name { Some(k) } else { k.first(name) })
+        self.kids.iter().find_map(|k| if k.matches_name(name) { Some(k) } else { k.first(name) })
     }
 
     pub fn attr(&self, name: &str) -> &str {
@@ -335,10 +344,30 @@ fn gpx(root: &Node) -> Vec<Value> {
     out
 }
 
-/// A KML position, `lon,lat` or `lon,lat,height`: what of it is a number, three at most.
+/// A KML position, `lon,lat` or `lon,lat,height`. Empty leading/middle slots
+/// (such as `,1,2` or `1,,2`) are rejected instead of shifting altitude into
+/// latitude, while a trailing empty slot (`1,2,`) keeps `[lon, lat]`.
 fn kml_pos(t: &str) -> Vec<Value> {
     let t: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-    t.split(',').filter_map(parse_float).take(3).map(Value::from).collect()
+    if t.is_empty() {
+        return Vec::new();
+    }
+    let mut parts = t.split(',');
+    let (Some(lon_s), Some(lat_s)) = (parts.next(), parts.next()) else {
+        return Vec::new();
+    };
+    let (Some(lon), Some(lat)) = (parse_float(lon_s), parse_float(lat_s)) else {
+        return Vec::new();
+    };
+    let mut out = vec![Value::from(lon), Value::from(lat)];
+    if let Some(ele_s) = parts.next() {
+        if !ele_s.is_empty() {
+            if let Some(ele) = parse_float(ele_s) {
+                out.push(Value::from(ele));
+            }
+        }
+    }
+    out
 }
 
 /// The positions of a KML `coordinates` element, apart by white space.
@@ -374,7 +403,7 @@ fn kml_line(n: &Node) -> Vec<Value> {
 /// times of each track among them.
 fn kml_geoms(n: &Node, out: &mut Vec<Value>, times: &mut Vec<Vec<String>>) {
     for k in &n.kids {
-        match k.name.as_str() {
+        match k.local_name() {
             "MultiGeometry" | "MultiTrack" | "gx:MultiTrack" => kml_geoms(k, out, times),
             "Point" => {
                 let p = kml_pos(&k.first("coordinates").map_or("".into(), Node::text));
@@ -389,15 +418,43 @@ fn kml_geoms(n: &Node, out: &mut Vec<Value>, times: &mut Vec<Vec<String>>) {
                 }
             }
             "Polygon" => {
-                let mut rings = Vec::new();
-                for r in k.each("LinearRing") {
+                let read_ring = |r: &Node| -> Option<Value> {
                     let mut ring = kml_line(r);
+                    if ring.is_empty() {
+                        return None;
+                    }
                     // a ring that does not end where it began is closed
                     if ring.first() != ring.last() {
                         ring.push(ring[0].clone());
                     }
-                    if ring.len() >= 4 {
-                        rings.push(Value::Array(ring));
+                    (ring.len() >= 4).then(|| Value::Array(ring))
+                };
+                let outers = k.each("outerBoundaryIs");
+                let inners = k.each("innerBoundaryIs");
+                let mut rings = Vec::new();
+                if !outers.is_empty() || !inners.is_empty() {
+                    // KML outerBoundaryIs must always be ring 0, followed by innerBoundaryIs holes.
+                    for ob in &outers {
+                        for r in ob.each("LinearRing") {
+                            if let Some(ring) = read_ring(r) {
+                                rings.push(ring);
+                            }
+                        }
+                    }
+                    if !rings.is_empty() {
+                        for ib in &inners {
+                            for r in ib.each("LinearRing") {
+                                if let Some(ring) = read_ring(r) {
+                                    rings.push(ring);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for r in k.each("LinearRing") {
+                        if let Some(ring) = read_ring(r) {
+                            rings.push(ring);
+                        }
                     }
                 }
                 if !rings.is_empty() {
@@ -409,8 +466,19 @@ fn kml_geoms(n: &Node, out: &mut Vec<Value>, times: &mut Vec<Vec<String>>) {
                 if coords.is_empty() {
                     coords = k.each("gx:coord");
                 }
-                // what is not a number stays as it is, and the check refuses the file for it
-                let mut line: Vec<Value> = coords.iter().map(|c| c.text().split_whitespace().map(|v| parse_float(v).map_or(Value::Null, Value::from)).collect()).collect();
+                // Skip empty/whitespace-only <gx:coord> slots cleanly; non-numeric values stay
+                // as Null so map::check refuses malformed coordinates.
+                let mut line: Vec<Value> = coords
+                    .iter()
+                    .filter_map(|c| {
+                        let txt = c.text();
+                        let parts: Vec<&str> = txt.split_whitespace().collect();
+                        if parts.is_empty() {
+                            return None;
+                        }
+                        Some(Value::Array(parts.into_iter().map(|v| parse_float(v).map_or(Value::Null, Value::from)).collect()))
+                    })
+                    .collect();
                 match line.len() {
                     0 => continue,
                     1 => out.push(json!({"type": "Point", "coordinates": line.remove(0)})),
@@ -1153,5 +1221,59 @@ mod tests {
         assert_eq!(back[0]["properties"]["time"], "2026-11-17T10:00:00Z");
         assert_eq!(serde_json::to_string(&back[0]["geometry"]["coordinates"]).unwrap(), "[[-73.1,40.1,10.0],[-73.2,40.2,20.0]]");
         assert_eq!(serde_json::to_string(&back[1]["geometry"]["coordinates"]).unwrap(), "[-73.5,40.5,123.4]");
+    }
+
+    #[test]
+    fn phase3c_kml_boundary_ordering_namespace_prefixes_and_empty_coord_slots() {
+        // 1. innerBoundaryIs appearing BEFORE outerBoundaryIs still places outer ring at index 0.
+        let swapped = r#"<?xml version="1.0"?><kml xmlns="http://www.opengis.net/kml/2.2"><Document>
+          <Placemark><name>HoleFirst</name><Polygon>
+            <innerBoundaryIs><LinearRing><coordinates>2,2 8,2 8,8 2,8 2,2</coordinates></LinearRing></innerBoundaryIs>
+            <outerBoundaryIs><LinearRing><coordinates>0,0 10,0 10,10 0,10 0,0</coordinates></LinearRing></outerBoundaryIs>
+          </Polygon></Placemark>
+        </Document></kml>"#;
+        let got = import("kml", swapped).unwrap().features;
+        assert_eq!(got.len(), 1);
+        let rings = got[0]["geometry"]["coordinates"].as_array().unwrap();
+        assert_eq!(rings.len(), 2);
+        assert_eq!(rings[0][0], json!([0.0, 0.0]), "outerBoundaryIs must be ring 0");
+        assert_eq!(rings[1][0], json!([2.0, 2.0]), "innerBoundaryIs must be ring 1");
+
+        // 2. kml: namespace prefixes on all KML elements parse cleanly.
+        let prefixed = r#"<?xml version="1.0"?><kml:kml xmlns:kml="http://www.opengis.net/kml/2.2" xmlns:gx="http://www.google.com/kml/ext/2.2">
+          <kml:Document>
+            <kml:Placemark><kml:name>Prefixed</kml:name><kml:description>Note</kml:description>
+              <kml:Point><kml:coordinates>-73.9,40.7,5</kml:coordinates></kml:Point>
+            </kml:Placemark>
+            <kml:Placemark><kml:name>PrefixedPoly</kml:name>
+              <kml:Polygon>
+                <kml:outerBoundaryIs><kml:LinearRing><kml:coordinates>0,0 4,0 4,4 0,4 0,0</kml:coordinates></kml:LinearRing></kml:outerBoundaryIs>
+              </kml:Polygon>
+            </kml:Placemark>
+          </kml:Document>
+        </kml:kml>"#;
+        let p_got = import("kml", prefixed).unwrap().features;
+        assert_eq!(p_got.len(), 2);
+        assert_eq!(p_got[0]["properties"]["name"], "Prefixed");
+        assert_eq!(p_got[0]["geometry"]["coordinates"], json!([-73.9, 40.7, 5.0]));
+        assert_eq!(p_got[1]["geometry"]["type"], "Polygon");
+
+        // Arbitrary namespace prefix bound to KML also parses cleanly.
+        let custom_ns = r#"<?xml version="1.0"?><k:kml xmlns:k="http://www.opengis.net/kml/2.2"><k:Document><k:Placemark><k:name>CustomNS</k:name><k:Point><k:coordinates>10,20</k:coordinates></k:Point></k:Placemark></k:Document></k:kml>"#;
+        let c_got = import("kml", custom_ns).unwrap().features;
+        assert_eq!(c_got.len(), 1);
+        assert_eq!(c_got[0]["properties"]["name"], "CustomNS");
+        assert_eq!(c_got[0]["geometry"]["coordinates"], json!([10.0, 20.0]));
+
+        // 3. Empty coordinate slots: trailing comma keeps [lon, lat], missing middle/leading slots are skipped,
+        // and empty <gx:coord/> entries do not break Track import.
+        let slots = r#"<?xml version="1.0"?><kml xmlns="http://www.opengis.net/kml/2.2" xmlns:gx="http://www.google.com/kml/ext/2.2"><Document>
+          <Placemark><name>Line</name><LineString><coordinates>1,2, ,5,6 7,,8 3,4,</coordinates></LineString></Placemark>
+          <Placemark><name>Track</name><gx:Track><gx:coord></gx:coord><gx:coord>  </gx:coord><gx:coord>1 2</gx:coord><gx:coord>3 4 5</gx:coord></gx:Track></Placemark>
+        </Document></kml>"#;
+        let s_got = import("kml", slots).unwrap().features;
+        assert_eq!(s_got.len(), 2);
+        assert_eq!(s_got[0]["geometry"]["coordinates"], json!([[1.0, 2.0], [3.0, 4.0]]));
+        assert_eq!(s_got[1]["geometry"]["coordinates"], json!([[1.0, 2.0], [3.0, 4.0, 5.0]]));
     }
 }

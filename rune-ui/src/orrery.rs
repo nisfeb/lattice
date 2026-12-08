@@ -169,6 +169,19 @@ pub fn poll_delay_secs(polls: u32) -> Option<u64> {
     }
 }
 
+/// Maximum consecutive transient status errors tolerated before stopping an
+/// active queued poll loop.
+pub const MAX_TRANSIENT_POLL_FAILS: u32 = 5;
+
+/// Exponential backoff delay in seconds for transient polling errors (`1..=5` -> 3, 6, 12, 24, 30 s).
+/// Returns `None` once consecutive failures exceed `MAX_TRANSIENT_POLL_FAILS`.
+pub fn transient_poll_delay_secs(consecutive_fails: u32) -> Option<u64> {
+    if consecutive_fails == 0 || consecutive_fails > MAX_TRANSIENT_POLL_FAILS {
+        return None;
+    }
+    Some((3u64 << (consecutive_fails - 1).min(4)).min(30))
+}
+
 fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -322,5 +335,16 @@ mod tests {
     #[test]
     fn links_handles_triple_opening_brackets() {
         assert_eq!(links("See [[[notes/plan]] and [[prefix [[inner/page]]", "self"), vec!["notes/plan", "inner/page"]);
+    }
+
+    #[test]
+    fn transient_poll_backoff_caps_and_stops_after_limit() {
+        assert_eq!(transient_poll_delay_secs(0), None);
+        assert_eq!(transient_poll_delay_secs(1), Some(3));
+        assert_eq!(transient_poll_delay_secs(2), Some(6));
+        assert_eq!(transient_poll_delay_secs(3), Some(12));
+        assert_eq!(transient_poll_delay_secs(4), Some(24));
+        assert_eq!(transient_poll_delay_secs(5), Some(30));
+        assert_eq!(transient_poll_delay_secs(MAX_TRANSIENT_POLL_FAILS + 1), None);
     }
 }

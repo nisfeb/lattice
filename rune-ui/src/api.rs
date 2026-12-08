@@ -3702,22 +3702,25 @@ impl Conn {
     }
 
     /// A page's status in orrery (`GET /apps/orrery/api/follow?path=...`).
-    pub fn orrery_status(&self, path: &str) -> crate::orrery::Status {
+    /// Returns `Err` on transport, non-200 HTTP, or JSON parse failures so callers
+    /// do not cache transient errors as `Status::None` or abort active polling.
+    pub fn orrery_status(&self, path: &str) -> Result<crate::orrery::Status, String> {
         let full = format!("{}/apps/orrery/api/follow?path={}", self.url, enc(path));
         #[cfg(target_arch = "wasm32")]
         let text = match web::request("GET", &full, None, None, None) {
             Ok((200, t)) => t,
-            _ => return crate::orrery::Status::None,
+            Ok((code, _)) => return Err(format!("orrery status returned HTTP {code}")),
+            Err(e) => return Err(e),
         };
         #[cfg(not(target_arch = "wasm32"))]
         let text = match ship_agent().get(&full).timeout(Duration::from_secs(15)).set("cookie", &self.cookie).call() {
-            Ok(r) if r.status() == 200 => match read_text(r, ANSWER_LIMIT) {
-                Ok(t) => t,
-                Err(_) => return crate::orrery::Status::None,
-            },
-            _ => return crate::orrery::Status::None,
+            Ok(r) if r.status() == 200 => read_text(r, ANSWER_LIMIT)?,
+            Ok(r) => return Err(format!("orrery status returned HTTP {}", r.status())),
+            Err(ureq::Error::Status(code, _)) => return Err(format!("orrery status returned HTTP {code}")),
+            Err(e) => return Err(e.to_string()),
         };
-        serde_json::from_str::<serde_json::Value>(&text).map(|v| crate::orrery::parse_status(&v)).unwrap_or_default()
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("invalid orrery status JSON: {e}"))?;
+        Ok(crate::orrery::parse_status(&v))
     }
 
     /// Sends a page to orrery (`POST /apps/orrery/api/follow`), then reads back its status.
@@ -3751,7 +3754,7 @@ impl Conn {
             Err(_) => crate::orrery::Status::Failed { note: "orrery did not answer".into() },
             Ok((code, body)) if (200..300).contains(&code) => {
                 let _ = body;
-                self.orrery_status(path)
+                self.orrery_status(path).unwrap_or(crate::orrery::Status::Queued)
             }
             Ok((code, body)) => {
                 let note = serde_json::from_str::<serde_json::Value>(&body)

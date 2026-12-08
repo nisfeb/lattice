@@ -42,6 +42,13 @@ pub struct Feature {
     area_holes: Vec<Vec<Vec<P>>>,
 }
 
+impl Feature {
+    /// Interior hole rings for geometry `gi`, or empty if none.
+    pub fn holes(&self, gi: usize) -> &[Vec<P>] {
+        self.area_holes.get(gi).map_or(&[], Vec::as_slice)
+    }
+}
+
 /// The icons a feature may name, each with its glyph, as on the web.
 /// The pin alone differs: the web's U+2316 is in no font Rune falls back to
 /// on Linux and drew as an empty box, so it is the circled plus here.
@@ -382,6 +389,13 @@ const SCALE: (f64, f64) = (200.0, 256.0 * 1_048_576.0);
 const AT: (f64, f64) = (-2.5, 3.5);
 
 impl Camera {
+    /// The camera from saved GeoJSON `lattice.center` (`[lon, lat]`) and `lattice.zoom`.
+    pub fn from_center_zoom(lon: f64, lat: f64, zoom: f64) -> Camera {
+        let z = if zoom.is_finite() { zoom.clamp(0.0, 20.0) } else { 10.0 };
+        let scale = (256.0 * 2.0f64.powf(z)).clamp(SCALE.0, SCALE.1);
+        Camera { at: mercator(lon, lat), scale }
+    }
+
     /// The camera that shows every feature inside a `w` by `h` view with a
     /// margin, or the whole world when there is nothing to show.
     pub fn fit<'a>(feats: impl IntoIterator<Item = &'a Feature>, w: f32, h: f32) -> Camera {
@@ -930,6 +944,10 @@ pub fn drawn(tool: Draw, verts: &[[f64; 2]]) -> Option<Value> {
 /// The most positions a map page may hold, and the most features. The web client's.
 pub const MAX_POSITIONS: usize = 500_000;
 const MAX_FEATURES: usize = 20_000;
+/// Valid longitude and latitude bounds matching the web client (`ui-src/map/core.js`,
+/// which allows unwrapped longitudes up to +-3600 degrees for antimeridian maps).
+pub const MAX_LON: f64 = 3600.0;
+pub const MAX_LAT: f64 = 90.0;
 
 /// How deep the brackets of a JSON text go, those in strings not counted.
 pub fn depth(t: &str) -> usize {
@@ -957,6 +975,14 @@ pub fn check(j: &Value, max_pos: usize) -> Result<(), String> {
         let a = p.as_array().filter(|a| (2..=4).contains(&a.len())).ok_or("a position is not [lon, lat]")?;
         if !a.iter().all(|v| v.as_f64().is_some_and(f64::is_finite)) {
             return Err("a coordinate is not a number".into());
+        }
+        let lon = a[0].as_f64().unwrap();
+        let lat = a[1].as_f64().unwrap();
+        if !(-MAX_LON..=MAX_LON).contains(&lon) {
+            return Err("a longitude is out of range".into());
+        }
+        if !(-MAX_LAT..=MAX_LAT).contains(&lat) {
+            return Err("a latitude is out of range".into());
         }
         *n += 1;
         if *n > max { Err(format!("more than {max} positions")) } else { Ok(()) }
@@ -1031,21 +1057,49 @@ pub fn append(body: &str, feats: Vec<Value>) -> Option<String> {
 pub fn add(body: &str, geometry: Value, properties: Value) -> Option<String> {
     change(body, |d| {
         d.get_mut("features")?.as_array_mut()?.push(serde_json::json!({"type": "Feature", "geometry": geometry, "properties": properties}));
-        Some(())
+        check(&Value::Object(d.clone()), MAX_POSITIONS).ok()
     })
 }
 
 /// A map page with its feature `at` moved by so many degrees, every
-/// position of it. Anything a position has past its first two is kept.
+/// position of it. Computes the feature's bounding box first and clamps
+/// the translation delta so dragging shapes near poles or `+-180` never
+/// flattens or splits vertices. Anything past a position's first two
+/// numbers is kept.
 pub fn shift(body: &str, at: usize, dlon: f64, dlat: f64) -> Option<String> {
     // a move that is not a number would write positions that are not numbers
     if !(dlon.is_finite() && dlat.is_finite()) {
         return None;
     }
+    const POLE_LIMIT: f64 = 89.999_999_9;
+    fn bbox_coords(c: &Value, bounds: &mut Option<[f64; 4]>) {
+        let Value::Array(a) = c else { return };
+        if let [Value::Number(x), Value::Number(y), ..] = a.as_slice() {
+            if let (Some(lon), Some(lat)) = (x.as_f64(), y.as_f64()) {
+                if lon.is_finite() && lat.is_finite() {
+                    *bounds = Some(match *bounds {
+                        Some([lo_x, hi_x, lo_y, hi_y]) => [lo_x.min(lon), hi_x.max(lon), lo_y.min(lat), hi_y.max(lat)],
+                        None => [lon, lon, lat, lat],
+                    });
+                }
+            }
+        } else {
+            a.iter().for_each(|x| bbox_coords(x, bounds));
+        }
+    }
+    fn bbox_geom(g: &Value, bounds: &mut Option<[f64; 4]>) {
+        if let Some(Value::Array(a)) = g.get("geometries") {
+            a.iter().for_each(|h| bbox_geom(h, bounds));
+        }
+        if let Some(c) = g.get("coordinates") {
+            bbox_coords(c, bounds);
+        }
+    }
     fn walk(c: &mut Value, dlon: f64, dlat: f64) {
         let Value::Array(a) = c else { return };
         if let [Value::Number(x), Value::Number(y), ..] = a.as_slice() {
-            let (lon, lat) = ((x.as_f64().unwrap_or(0.0) + dlon + 180.0).rem_euclid(360.0) - 180.0, (y.as_f64().unwrap_or(0.0) + dlat).clamp(-89.999_999_9, 89.999_999_9));
+            let lon = (x.as_f64().unwrap_or(0.0) + dlon).clamp(-MAX_LON, MAX_LON);
+            let lat = (y.as_f64().unwrap_or(0.0) + dlat).clamp(-POLE_LIMIT, POLE_LIMIT);
             (a[0], a[1]) = (lon.into(), lat.into());
         } else {
             a.iter_mut().for_each(|x| walk(x, dlon, dlat));
@@ -1061,7 +1115,27 @@ pub fn shift(body: &str, at: usize, dlon: f64, dlat: f64) -> Option<String> {
     }
     change(body, |d| {
         let g = d.get_mut("features")?.as_array_mut()?.get_mut(at)?.get_mut("geometry").filter(|g| g.is_object())?;
-        geom(g, dlon, dlat);
+        let mut bounds = None;
+        bbox_geom(g, &mut bounds);
+        let Some([min_lon, max_lon, min_lat, max_lat]) = bounds else { return Some(()) };
+        // Clamp latitude delta against the feature's bounding box so shapes stay rigid at poles.
+        let lo_dlat = (-POLE_LIMIT - min_lat).min(0.0);
+        let hi_dlat = (POLE_LIMIT - max_lat).max(0.0);
+        let eff_dlat = dlat.clamp(lo_dlat, hi_dlat);
+        // For longitude: single points within [-180, 180] wrap cleanly across the date line.
+        // Multi-vertex shapes (including antimeridian polygons past +-180, up to +-MAX_LON = 3600)
+        // shift uniformly without splitting, clamped only at +-MAX_LON.
+        let eff_dlon = if (max_lon - min_lon).abs() < 1e-12 && (-180.0..=180.0).contains(&min_lon) && !(-180.0..=180.0).contains(&(min_lon + dlon)) {
+            let wrapped = (min_lon + dlon + 180.0).rem_euclid(360.0) - 180.0;
+            wrapped - min_lon
+        } else if min_lon + dlon >= -MAX_LON && max_lon + dlon <= MAX_LON {
+            dlon
+        } else {
+            let lo_dlon = (-MAX_LON - min_lon).min(0.0);
+            let hi_dlon = (MAX_LON - max_lon).max(0.0);
+            dlon.clamp(lo_dlon, hi_dlon)
+        };
+        geom(g, eff_dlon, eff_dlat);
         Some(())
     })
 }
@@ -1173,6 +1247,110 @@ pub fn layers(body: &str) -> Vec<String> {
     named.map_or(Vec::new(), |a| a.iter().filter_map(Value::as_str).filter(|s| !s.is_empty() && s.encode_utf16().count() < 400).take(20).map(str::to_owned).collect())
 }
 
+/// The saved viewport center (`[lon, lat]`) and zoom from `lattice.center` / `lattice.zoom`.
+pub fn saved_view(body: &str) -> Option<([f64; 2], f64)> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let lat_obj = v.get("lattice")?.as_object()?;
+    let c = lat_obj.get("center")?.as_array()?;
+    if c.len() < 2 {
+        return None;
+    }
+    let lon = c[0].as_f64().filter(|x| x.is_finite() && (-180.0..=180.0).contains(x))?;
+    let lat = c[1].as_f64().filter(|y| y.is_finite() && (-MAX_LAT..=MAX_LAT).contains(y))?;
+    let zoom = lat_obj.get("zoom").and_then(Value::as_f64).filter(|z| z.is_finite()).unwrap_or(10.0).clamp(0.0, 22.0);
+    Some(([lon, lat], zoom))
+}
+
+/// Converts WGS84 `(lon, lat)` in degrees to a standard MGRS grid string with
+/// `precision` digits per axis (`1..=5`, where 5 is 1-metre resolution).
+/// Returns `None` outside UTM latitude bounds (`-80..=84`) or for non-finite inputs.
+pub fn to_mgrs(lon: f64, lat: f64, precision: usize) -> Option<String> {
+    if !lon.is_finite() || !lat.is_finite() || !(-80.0..=84.0).contains(&lat) {
+        return None;
+    }
+    let lon = ((lon + 180.0).rem_euclid(360.0)) - 180.0;
+    let mut zone = (((lon + 180.0) / 6.0).floor() as i32 + 1).clamp(1, 60);
+    if (56.0..64.0).contains(&lat) && (3.0..12.0).contains(&lon) {
+        zone = 32;
+    } else if (72.0..=84.0).contains(&lat) {
+        if (0.0..9.0).contains(&lon) {
+            zone = 31;
+        } else if (9.0..21.0).contains(&lon) {
+            zone = 33;
+        } else if (21.0..33.0).contains(&lon) {
+            zone = 35;
+        } else if (33.0..42.0).contains(&lon) {
+            zone = 37;
+        }
+    }
+    const A: f64 = 6_378_137.0;
+    const F: f64 = 1.0 / 298.257_223_563;
+    const E2: f64 = 2.0 * F - F * F;
+    const EP2: f64 = E2 / (1.0 - E2);
+    const K0: f64 = 0.9996;
+    let lat_r = lat.to_radians();
+    let lon_r = lon.to_radians();
+    let lon0_r = (((zone - 1) * 6 - 180 + 3) as f64).to_radians();
+    let sin_l = lat_r.sin();
+    let cos_l = lat_r.cos();
+    let tan_l = lat_r.tan();
+    let n = A / (1.0 - E2 * sin_l * sin_l).sqrt();
+    let t = tan_l * tan_l;
+    let c = EP2 * cos_l * cos_l;
+    let aa = cos_l * (lon_r - lon0_r);
+    let e4 = E2 * E2;
+    let e6 = e4 * E2;
+    let m = A
+        * ((1.0 - E2 / 4.0 - 3.0 * e4 / 64.0 - 5.0 * e6 / 256.0) * lat_r
+            - (3.0 * E2 / 8.0 + 3.0 * e4 / 32.0 + 45.0 * e6 / 1024.0) * (2.0 * lat_r).sin()
+            + (15.0 * e4 / 256.0 + 45.0 * e6 / 1024.0) * (4.0 * lat_r).sin()
+            - (35.0 * e6 / 3072.0) * (6.0 * lat_r).sin());
+    let easting = K0 * n * (aa + (1.0 - t + c) * aa.powi(3) / 6.0 + (5.0 - 18.0 * t + t * t + 72.0 * c - 58.0 * EP2) * aa.powi(5) / 120.0) + 500_000.0;
+    let mut northing = K0 * (m + n * tan_l * (aa * aa / 2.0 + (5.0 - t + 9.0 * c + 4.0 * c * c) * aa.powi(4) / 24.0 + (61.0 - 58.0 * t + t * t + 600.0 * c - 330.0 * EP2) * aa.powi(6) / 720.0));
+    if lat < 0.0 {
+        northing += 10_000_000.0;
+    }
+    const BANDS: &[u8] = b"CDEFGHJKLMNPQRSTUVWX";
+    let band_idx = (((lat + 80.0) / 8.0).floor() as usize).min(BANDS.len() - 1);
+    let band = BANDS[band_idx] as char;
+    let e_int = (easting + 1e-8).floor().max(0.0) as u64;
+    let n_int = (northing + 1e-8).floor().max(0.0) as u64;
+    const COL_SETS: [&[u8]; 3] = [b"ABCDEFGH", b"JKLMNPQR", b"STUVWXYZ"];
+    const ROW_SETS: [&[u8]; 2] = [b"ABCDEFGHJKLMNPQRSTUV", b"FGHJKLMNPQRSTUVABCDE"];
+    let col_idx = ((e_int / 100_000).saturating_sub(1) as usize).min(7);
+    let row_idx = ((n_int / 100_000) % 20) as usize;
+    let col = COL_SETS[((zone - 1) % 3) as usize][col_idx] as char;
+    let row = ROW_SETS[((zone - 1) % 2) as usize][row_idx] as char;
+    let p = precision.clamp(1, 5);
+    let div = 10u64.pow((5 - p) as u32);
+    let e_d = (e_int % 100_000) / div;
+    let n_d = (n_int % 100_000) / div;
+    Some(format!("{zone}{band}{col}{row}{e_d:0p$}{n_d:0p$}"))
+}
+
+/// Formats `(lon, lat)` as `lat, lon` plus MGRS when inside UTM latitude bounds.
+pub fn format_coord_mgrs(lon: f64, lat: f64) -> String {
+    match to_mgrs(lon, lat, 5) {
+        Some(m) => format!("{lat:.5}, {lon:.5}  {m}"),
+        None => format!("{lat:.5}, {lon:.5}"),
+    }
+}
+
+/// Representative `[lon, lat]` for a feature (point location or first vertex of a line/area).
+pub fn feature_coord(f: &Feature) -> Option<[f64; 2]> {
+    for g in &f.geoms {
+        match g {
+            Geom::Point(p) => return Some(lonlat(*p)),
+            Geom::Line(l) | Geom::Area(l) => {
+                if let Some(p) = l.first() {
+                    return Some(lonlat(*p));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The base map a page asks for (`lattice.base`), or streets.
 pub fn base_style(body: &str) -> &'static str {
     let named = serde_json::from_str::<Value>(body).ok().and_then(|v| v.get("lattice")?.get("base")?.as_str().map(str::to_owned));
@@ -1224,18 +1402,37 @@ pub fn render_html(body: &str, title: &str) -> Result<String, String> {
     }
     for f in &feats {
         let col = if hex_color_ok(&f.color) { f.color.as_str() } else { "#2e86c1" };
-        for g in &f.geoms {
+        for (gi, g) in f.geoms.iter().enumerate() {
             match g {
                 Geom::Area(l) => {
-                    let pts: String = thin(l, 500)
-                        .into_iter()
-                        .map(|p| {
-                            let [x, y] = cam.project(p, w, h);
-                            format!("{x:.1},{y:.1}")
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    svg.push_str(&format!("<polygon points=\"{pts}\" fill=\"{col}\" fill-opacity=\"0.18\" stroke=\"{col}\" stroke-width=\"1.5\"/>\n"));
+                    let holes = f.holes(gi);
+                    if holes.is_empty() {
+                        let pts: String = thin(l, 500)
+                            .into_iter()
+                            .map(|p| {
+                                let [x, y] = cam.project(p, w, h);
+                                format!("{x:.1},{y:.1}")
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        svg.push_str(&format!("<polygon points=\"{pts}\" fill=\"{col}\" fill-opacity=\"0.18\" stroke=\"{col}\" stroke-width=\"1.5\"/>\n"));
+                    } else {
+                        let ring_d = |r: &[P]| -> String {
+                            let mut d = String::new();
+                            for (i, p) in thin(r, 500).into_iter().enumerate() {
+                                let [x, y] = cam.project(p, w, h);
+                                d.push_str(if i == 0 { "M" } else { "L" });
+                                d.push_str(&format!("{x:.1},{y:.1} "));
+                            }
+                            d.push_str("Z ");
+                            d
+                        };
+                        let mut d = ring_d(l);
+                        for hr in holes {
+                            d.push_str(&ring_d(hr));
+                        }
+                        svg.push_str(&format!("<path d=\"{}\" fill=\"{col}\" fill-opacity=\"0.18\" fill-rule=\"evenodd\" stroke=\"{col}\" stroke-width=\"1.5\"/>\n", d.trim_end()));
+                    }
                 }
                 Geom::Line(l) => {
                     let pts: String = thin(l, 500)
@@ -1838,5 +2035,73 @@ mod tests {
         let big = format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, many.join(","));
         let html = render_html(&big, "Many").unwrap();
         assert!(html.contains("Showing 250 of 260 features"), "{html}");
+    }
+
+    #[test]
+    fn phase3c_map_mgrs_saved_view_shift_bbox_check_and_holes() {
+        // 1. WGS84 lat, lon -> MGRS conversion matches standard grid squares & exceptions.
+        let nyc = to_mgrs(-73.9857, 40.7484, 5).unwrap();
+        assert!(nyc.starts_with("18TWL856"), "Empire State Building: {nyc}");
+        assert_eq!(nyc.len(), 15);
+        let london = to_mgrs(-0.1278, 51.5074, 5).unwrap();
+        assert!(london.starts_with("30UXC99"), "London: {london}");
+        let sydney = to_mgrs(151.2093, -33.8688, 5).unwrap();
+        assert!(sydney.starts_with("56HLH34"), "Sydney: {sydney}");
+        let oslo = to_mgrs(10.7522, 59.9139, 5).unwrap();
+        assert!(oslo.starts_with("32VNM"), "Oslo Norway zone 32 exception: {oslo}");
+        let svalbard = to_mgrs(15.63, 78.22, 5).unwrap();
+        assert!(svalbard.starts_with("33X"), "Svalbard zone 33 exception: {svalbard}");
+        assert_eq!(to_mgrs(0.0, 86.0, 5), None, "north of 84 is outside UTM/MGRS");
+        assert_eq!(to_mgrs(0.0, -82.0, 5), None, "south of -80 is outside UTM/MGRS");
+        assert!(format_coord_mgrs(-73.9857, 40.7484).contains("40.74840, -73.98570  18TWL"));
+
+        // 2. saved_view and Camera::from_center_zoom honor lattice.center and lattice.zoom.
+        let with_view = r#"{"type":"FeatureCollection","lattice":{"center":[-73.9857,40.7484],"zoom":14},"features":[]}"#;
+        let ([lon, lat], z) = saved_view(with_view).unwrap();
+        assert!((lon - -73.9857).abs() < 1e-9 && (lat - 40.7484).abs() < 1e-9 && z == 14.0);
+        let cam = Camera::from_center_zoom(lon, lat, z);
+        assert_eq!(cam.at, mercator(lon, lat));
+        assert!((cam.scale - 256.0 * 16384.0).abs() < 1.0);
+        // Missing zoom defaults to 10.
+        let default_z = r#"{"type":"FeatureCollection","lattice":{"center":[10,20]},"features":[]}"#;
+        assert_eq!(saved_view(default_z), Some(([10.0, 20.0], 10.0)));
+        assert_eq!(saved_view(r#"{"type":"FeatureCollection","lattice":{"center":[9999,20]},"features":[]}"#), None);
+
+        // 3. map::shift clamps bbox delta near poles and antimeridian without flattening or splitting.
+        let polar_poly = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[0,82],[4,82],[4,88],[0,88],[0,82]]]},"properties":{}}]}"#;
+        let shifted_north = shift(polar_poly, 0, 0.0, 10.0).unwrap();
+        let doc: Value = serde_json::from_str(&shifted_north).unwrap();
+        let ring = doc["features"][0]["geometry"]["coordinates"][0].as_array().unwrap();
+        let lats: Vec<f64> = ring.iter().map(|p| p[1].as_f64().unwrap()).collect();
+        let span = lats.iter().copied().fold(f64::MIN, f64::max) - lats.iter().copied().fold(f64::MAX, f64::min);
+        assert!((span - 6.0).abs() < 1e-5, "polygon height must stay rigid at pole: {lats:?}");
+        assert!(lats.iter().all(|&y| y <= 90.0));
+
+        let dateline_poly = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[172,10],[178,10],[178,14],[172,14],[172,10]]]},"properties":{}}]}"#;
+        let shifted_east = shift(dateline_poly, 0, 10.0, 0.0).unwrap();
+        let doc_e: Value = serde_json::from_str(&shifted_east).unwrap();
+        let ring_e = doc_e["features"][0]["geometry"]["coordinates"][0].as_array().unwrap();
+        let lons: Vec<f64> = ring_e.iter().map(|p| p[0].as_f64().unwrap()).collect();
+        let lon_span = lons.iter().copied().fold(f64::MIN, f64::max) - lons.iter().copied().fold(f64::MAX, f64::min);
+        assert!((lon_span - 6.0).abs() < 1e-5, "polygon must stay rigid across antimeridian: {lons:?}");
+        assert!(lons.iter().all(|&x| (182.0 - 1e-5..=188.0 + 1e-5).contains(&x)), "{lons:?}");
+
+        // 4. MAX_LON (3600 matching web) / MAX_LAT (90) validation in map::check AND map::add.
+        let blank = r#"{"type":"FeatureCollection","features":[]}"#;
+        assert!(add(blank, serde_json::json!({"type": "Point", "coordinates": [185.0, 0.0]}), serde_json::json!({})).is_some(), "antimeridian longitudes >180 matching web client must be allowed");
+        assert!(add(blank, serde_json::json!({"type": "Point", "coordinates": [3601.0, 0.0]}), serde_json::json!({})).is_none());
+        assert!(add(blank, serde_json::json!({"type": "Point", "coordinates": [-3601.0, 0.0]}), serde_json::json!({})).is_none());
+        assert!(add(blank, serde_json::json!({"type": "Point", "coordinates": [0.0, 91.0]}), serde_json::json!({})).is_none());
+        assert!(add(blank, serde_json::json!({"type": "LineString", "coordinates": [[0.0, 0.0]]}), serde_json::json!({})).is_none());
+        assert!(add(blank, serde_json::json!({"type": "Point", "coordinates": [180.0, -90.0]}), serde_json::json!({})).is_some());
+
+        // 5. Feature::holes exposes interior rings and render_html emits evenodd SVG path.
+        let donut = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[0,0],[10,0],[10,10],[0,10],[0,0]],[[2,2],[8,2],[8,8],[2,8],[2,2]]]},"properties":{"name":"Donut"}}]}"#;
+        let feats = parse(donut).unwrap();
+        assert_eq!(feats[0].holes(0).len(), 1);
+        assert_eq!(feats[0].holes(0)[0].len(), 5);
+        assert_eq!(feature_coord(&feats[0]), Some([0.0, 0.0]));
+        let svg = render_html(donut, "Donut").unwrap();
+        assert!(svg.contains("fill-rule=\"evenodd\""), "{svg}");
     }
 }
