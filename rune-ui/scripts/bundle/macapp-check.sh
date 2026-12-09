@@ -20,6 +20,14 @@ plutil -lint "$plist"
 [ -x "$app/Contents/MacOS/lattice-rune" ]
 [ -s "$app/Contents/Resources/lattice-rune.icns" ]
 codesign --verify --deep --strict "$app"
+# Verify the standalone CLI tarball unpacks a valid self-contained signature (not a
+# bundle executable whose signature demands missing Info.plist/CodeResources).
+cli_tar=$out/lattice-rune-$version-macos-$arch.tar.gz
+[ -s "$cli_tar" ]
+cli_dir=$(mktemp -d)
+tar -C "$cli_dir" -xzf "$cli_tar"
+codesign --verify --strict "$cli_dir/lattice-rune"
+rm -rf "$cli_dir"
 # lipo names arm64 what the target calls aarch64
 kind=$arch
 [ "$arch" != aarch64 ] || kind=arm64
