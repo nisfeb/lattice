@@ -255,7 +255,15 @@ jobs:
       - name: linux build deps
         if: runner.os == 'Linux'
         run: |
-          sh scripts/ci-apt.sh libxkbcommon-dev pkg-config squashfs-tools binutils fonts-dejavu-core
+          sh scripts/ci-apt.sh libfuse3-dev libxkbcommon-dev pkg-config squashfs-tools binutils fonts-dejavu-core
+      - name: macfuse (fuse.pc for fuser's build script)
+        if: runner.os == 'macOS'
+        run: |
+          brew install --cask macfuse
+          pkg-config --exists fuse && echo "fuse.pc found" || {
+            echo "::error::macFUSE installed but fuse.pc is not on the pkg-config path" >&2
+            exit 1
+          }
       # The urb engine (rune-ui/src/engine.rs) is libmesa's C, which is C23:
       # ubuntu-22.04's clang and Xcode's cannot compile it, so each gets a
       # newer one, as the desktop's jobs do. Windows builds without the engine.
@@ -288,6 +296,8 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo check --locked --lib --target wasm32-unknown-unknown
       - name: build and pack (release)
+        env:
+          PKG_CONFIG_ALLOW_CROSS: "1"
         run: sh rune-ui/scripts/bundle/dist.sh ${{ matrix.target }} "$RUNNER_TEMP/rune-dist"
       # the program answers before it opens a window, so this runs with no display
       - name: the packed program starts

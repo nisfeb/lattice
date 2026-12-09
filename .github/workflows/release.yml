@@ -383,13 +383,14 @@ jobs:
   # it from releases/latest/download/latest.json, so it is seen only once
   # this draft is published, and only if it is the newest release.
   #
-  # The experimental Rune client (rune-ui/), beside the desktop app's
-  # bundles in the same release, not in place of them. It has no FUSE in it,
-  # so it is built for Windows too. Nothing here is signed for the updater:
-  # latest.json lists only the desktop app's files, so an installed desktop
-  # app is never offered one of these. The macOS program is signed ad hoc
-  # and not notarized (rune-ui/scripts/bundle/dist.sh). A platform that
-  # fails here does not hold the desktop bundles back.
+  # The Rune desktop client (rune-ui/), beside the legacy desktop app's
+  # bundles in the same release. Linux and macOS bundles include lattice-fs
+  # for FUSE mounts; Windows ships the binary and NSIS installer without FUSE.
+  # latest.json lists only the Tauri desktop app's signed files so an installed
+  # Tauri app is never offered a Rune build; Rune checks GitHub Releases directly
+  # (including macOS .app.tar.gz self-updates). The macOS bundle is signed ad hoc
+  # and not notarized (rune-ui/scripts/bundle/dist.sh). A platform that fails
+  # here does not hold the other release bundles back.
   rune:
     needs: [verify, create-release]
     name: rune client, ${{ matrix.target }}
@@ -428,7 +429,15 @@ jobs:
       - name: linux build deps
         if: runner.os == 'Linux'
         run: |
-          sh scripts/ci-apt.sh libxkbcommon-dev pkg-config squashfs-tools binutils
+          sh scripts/ci-apt.sh libfuse3-dev libxkbcommon-dev pkg-config squashfs-tools binutils
+      - name: macfuse (fuse.pc for fuser's build script)
+        if: runner.os == 'macOS'
+        run: |
+          brew install --cask macfuse
+          pkg-config --exists fuse && echo "fuse.pc found" || {
+            echo "::error::macFUSE installed but fuse.pc is not on the pkg-config path" >&2
+            exit 1
+          }
       # The urb engine (rune-ui/src/engine.rs) is libmesa's C, which is C23:
       # ubuntu-22.04's clang and Xcode's cannot compile it, so each gets a
       # newer one, as the desktop's jobs do. Windows builds without the engine.
@@ -451,6 +460,8 @@ jobs:
         if: runner.os != 'Windows'
         run: sh rune-ui/scripts/mesa-deps.sh
       - name: build and pack
+        env:
+          PKG_CONFIG_ALLOW_CROSS: "1"
         run: sh rune-ui/scripts/bundle/dist.sh ${{ matrix.target }} "$RUNNER_TEMP/rune-dist"
       - name: upload and checksums
         id: sums
@@ -495,8 +506,8 @@ jobs:
       # is pinned by hash. It comes after the upload, and its failure is a
       # warning: the files are out either way, and without a signature the
       # installed copies are only not offered this release.
-      - name: sign the AppImage for the updater
-        if: runner.os == 'Linux'
+      - name: sign the updater bundles
+        if: runner.os == 'Linux' || runner.os == 'macOS'
         continue-on-error: true
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -504,14 +515,15 @@ jobs:
           RID: ${{ needs.create-release.outputs.release_id }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
           if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
-            echo "::warning::no TAURI_SIGNING_PRIVATE_KEY secret: the Rune AppImage is not signed, so installed copies will not be offered this release"
+            echo "::warning::no TAURI_SIGNING_PRIVATE_KEY secret: Rune updater bundles are not signed, so installed copies will not be offered this release"
             exit 0
           fi
           signer="$PWD/rune-ui/scripts/bundle/signer"
           npm ci --prefix "$signer" --ignore-scripts --no-audit --no-fund
           cd "$RUNNER_TEMP/rune-dist"
-          for f in lattice-rune-*.AppImage; do
+          for f in lattice-rune-*.AppImage lattice-rune-*-macos-*.app.tar.gz; do
             "$signer/node_modules/.bin/tauri" signer sign -p "" "$f" > /dev/null
             [ -s "$f.sig" ] || { echo "::warning::no signature was written for $f" >&2; exit 1; }
             old=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RID/assets" --paginate --jq ".[] | select(.name == \"$f.sig\") | .id")

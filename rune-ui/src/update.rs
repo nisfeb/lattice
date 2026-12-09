@@ -44,8 +44,43 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub enum Flavor {
     /// The AppImage at this path is swapped for the new one.
     AppImage(PathBuf),
+    /// The macOS `.app` bundle at this path is atomically replaced and relaunched via `open -n`.
+    MacApp(PathBuf),
     /// Put in by a package manager, or run from a folder: the release page is shown.
     ReleasePage,
+}
+
+/// Returns the enclosing `.app` bundle path if `exe` sits at `<...>.app/Contents/MacOS/<bin>`.
+pub fn mac_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents = macos_dir.parent()?;
+    if contents.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let app = contents.parent()?;
+    (app.extension().and_then(|e| e.to_str()) == Some("app")).then(|| app.to_path_buf())
+}
+
+/// Determines how this copy can self-update given explicit environment inputs and whether it is macOS.
+pub fn flavor_for(appimage: Option<&str>, appdir: Option<&str>, exe: Option<&Path>, trusting: bool, is_macos: bool) -> Flavor {
+    if let Some(p) = appimage.filter(|p| !p.is_empty()) {
+        let ours = match (appdir, exe) {
+            (Some(d), Some(exe)) if !d.is_empty() => exe.starts_with(d),
+            _ => false,
+        };
+        if ours || trusting {
+            return Flavor::AppImage(PathBuf::from(p));
+        }
+    }
+    if is_macos {
+        if let Some(app) = exe.and_then(mac_app_bundle) {
+            return Flavor::MacApp(app);
+        }
+    }
+    Flavor::ReleasePage
 }
 
 /// From the program's own surroundings: the AppImage runtime sets
@@ -53,22 +88,25 @@ pub enum Flavor {
 /// mounted it. `APPIMAGE` alone is not believed: a program started from
 /// another AppImage (a terminal, an editor) is handed that one's, and
 /// would write its update over the other program's file. This program
-/// must itself be running out of the mount. `trusting` is for a test.
+/// must itself be running out of the mount. On macOS, a copy running out
+/// of a `.app` bundle replaces that bundle. `trusting` is for a test.
 pub fn flavor(appimage: Option<&str>, appdir: Option<&str>, exe: Option<&Path>, trusting: bool) -> Flavor {
-    let image = match appimage {
-        Some(p) if !p.is_empty() => PathBuf::from(p),
-        _ => return Flavor::ReleasePage,
-    };
-    let ours = match (appdir, exe) {
-        (Some(d), Some(exe)) if !d.is_empty() => exe.starts_with(d),
-        _ => false,
-    };
-    if ours || trusting { Flavor::AppImage(image) } else { Flavor::ReleasePage }
+    flavor_for(appimage, appdir, exe, trusting, cfg!(target_os = "macos"))
 }
 
 /// The name a release's AppImage goes by for `arch`, as `dist.sh` names it.
 fn file_name_for(version: &str, arch: &str) -> String {
     format!("lattice-rune-{version}-{arch}.AppImage")
+}
+
+/// Accepted macOS `.app` release archive names for `version` and `arch`.
+fn mac_archive_names(version: &str, arch: &str) -> [String; 4] {
+    [
+        format!("lattice-rune-{version}-macos-{arch}.app.tar.gz"),
+        format!("lattice-rune-{version}-macos-{arch}.tar.gz"),
+        format!("lattice-rune-{version}-macos-{arch}.zip"),
+        format!("lattice-rune-{version}-macos-{arch}.dmg"),
+    ]
 }
 
 /// The name a release's AppImage goes by for this machine, as `dist.sh` names it.
@@ -140,6 +178,23 @@ pub fn offer(manifest: &str, current: &str, flavor: &Flavor, platform: &str, any
             match (p["url"].as_str(), p["signature"].as_str()) {
                 (Some(url), Some(sig)) if anywhere => Some((url.to_owned(), sig.to_owned(), None)),
                 (Some(url), Some(sig)) if from_releases(url) && url.ends_with(&format!("/{name}")) => Some((url.to_owned(), sig.to_owned(), Some(name))),
+                _ => None,
+            }
+        }
+        Flavor::MacApp(_) => {
+            // Check `darwin-<arch>-app` first, then `darwin-<arch>` (matching Tauri's manifest layout).
+            let p = if v["platforms"][format!("{platform}-app")].is_object() {
+                &v["platforms"][format!("{platform}-app")]
+            } else {
+                &v["platforms"][platform]
+            };
+            let arch = platform.split_once('-').map(|(_, a)| a).filter(|a| !a.is_empty()).unwrap_or(std::env::consts::ARCH);
+            let names = mac_archive_names(&version, arch);
+            match (p["url"].as_str(), p["signature"].as_str()) {
+                (Some(url), Some(sig)) if anywhere => Some((url.to_owned(), sig.to_owned(), None)),
+                (Some(url), Some(sig)) if from_releases(url) => {
+                    names.into_iter().find(|n| url.ends_with(&format!("/{n}"))).map(|name| (url.to_owned(), sig.to_owned(), Some(name)))
+                }
                 _ => None,
             }
         }
@@ -281,6 +336,252 @@ pub fn install(at: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+/// Validates a relative path from an update archive, rejecting absolute paths,
+/// backslashes, NUL bytes, and parent directory (`..`) components.
+#[cfg(not(target_arch = "wasm32"))]
+fn safe_archive_rel(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim_start_matches("./");
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+        return Err(format!("unsafe archive entry path: {raw}"));
+    }
+    let mut out = PathBuf::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(format!("archive entry climbs out of staging: {raw}"));
+        }
+        out.push(seg);
+    }
+    if out.as_os_str().is_empty() {
+        return Err(format!("empty archive entry path: {raw}"));
+    }
+    Ok(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_tar_octal(field: &[u8]) -> Option<u64> {
+    let s = std::str::from_utf8(field).ok()?.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if s.is_empty() {
+        return Some(0);
+    }
+    u64::from_str_radix(s, 8).ok()
+}
+
+/// Safely extracts a `.tar.gz` archive into `dest`, rejecting path traversal and
+/// preserving Unix mode bits for regular files and directories.
+#[cfg(not(target_arch = "wasm32"))]
+fn extract_targz(archive: &[u8], dest: &Path) -> Result<(), String> {
+    use std::io::Read;
+    let mut gz = flate2::read::GzDecoder::new(archive);
+    let mut raw = Vec::new();
+    gz.by_ref().take(MOST + 1).read_to_end(&mut raw).map_err(|e| format!("could not decompress update archive: {e}"))?;
+    if raw.len() as u64 > MOST {
+        return Err("the decompressed update archive is too large".into());
+    }
+    let mut off = 0usize;
+    let mut long_name: Option<String> = None;
+    let mut entries = 0usize;
+    while off + 512 <= raw.len() {
+        let hdr = &raw[off..off + 512];
+        off += 512;
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        entries += 1;
+        if entries > 10_000 {
+            return Err("the update archive has too many entries".into());
+        }
+        let size = parse_tar_octal(&hdr[124..136]).ok_or("invalid tar entry size")? as usize;
+        let mode = parse_tar_octal(&hdr[100..108]).unwrap_or(0o644) as u32;
+        let kind = hdr[156];
+        let data_end = off.checked_add(size).ok_or("tar entry overflow")?;
+        if data_end > raw.len() {
+            return Err("truncated tar entry in update archive".into());
+        }
+        let data = &raw[off..data_end];
+        let padded = (size + 511) & !511;
+        off = off.checked_add(padded).ok_or("tar padding overflow")?;
+        // GNU long name extension ('L').
+        if kind == b'L' {
+            let s = String::from_utf8_lossy(data).trim_end_matches('\0').to_owned();
+            long_name = Some(s);
+            continue;
+        }
+        // PAX extended header ('x'/'g'): skip metadata blocks.
+        if matches!(kind, b'x' | b'g') {
+            continue;
+        }
+        let name = if let Some(ln) = long_name.take() {
+            ln
+        } else {
+            let n = String::from_utf8_lossy(&hdr[..100]).trim_end_matches('\0').to_owned();
+            let prefix = String::from_utf8_lossy(&hdr[345..500]).trim_end_matches('\0').to_owned();
+            if prefix.is_empty() { n } else { format!("{prefix}/{n}") }
+        };
+        if name.is_empty() || name == "." || name == "./" {
+            continue;
+        }
+        let rel = safe_archive_rel(&name)?;
+        let target = dest.join(&rel);
+        match kind {
+            b'5' => {
+                std::fs::create_dir_all(&target).map_err(|e| format!("could not create {}: {e}", target.display()))?;
+            }
+            0 | b'0' => {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+                }
+                std::fs::write(&target, data).map_err(|e| format!("could not write {}: {e}", target.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let perm = (mode & 0o777) | 0o600;
+                    let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(perm));
+                }
+            }
+            b'2' => {
+                // Relative symlink inside the bundle, validated not to escape dest.
+                let link_raw = String::from_utf8_lossy(&hdr[157..257]).trim_end_matches('\0').to_owned();
+                if link_raw.starts_with('/') || link_raw.contains("..") {
+                    return Err(format!("unsafe symlink in update archive: {link_raw}"));
+                }
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+                }
+                #[cfg(unix)]
+                {
+                    let _ = std::fs::remove_file(&target);
+                    std::os::unix::fs::symlink(&link_raw, &target).map_err(|e| format!("could not link {}: {e}", target.display()))?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Locates a valid `.app` bundle (`Contents/Info.plist` + `Contents/MacOS/lattice-rune`)
+/// inside `stage` (either at the top level or one directory deep).
+#[cfg(not(target_arch = "wasm32"))]
+fn find_staged_app(stage: &Path) -> Option<PathBuf> {
+    let valid = |p: &Path| {
+        p.is_dir()
+            && p.extension().and_then(|e| e.to_str()) == Some("app")
+            && p.join("Contents/Info.plist").is_file()
+            && p.join("Contents/MacOS/lattice-rune").is_file()
+    };
+    let entries = std::fs::read_dir(stage).ok()?;
+    for e in entries.flatten() {
+        let p = e.path();
+        if valid(&p) {
+            return Some(p);
+        }
+        if p.is_dir() {
+            if let Ok(sub) = std::fs::read_dir(&p) {
+                for se in sub.flatten() {
+                    let sp = se.path();
+                    if valid(&sp) {
+                        return Some(sp);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts a verified macOS `.app` update archive (`.tar.gz`, `.zip`, or `.dmg`)
+/// beside `app_path` and atomically swaps the replacement bundle into place,
+/// rolling back if the swap fails.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn install_mac_app(app_path: &Path, archive_bytes: &[u8]) -> Result<(), String> {
+    let parent = app_path.parent().ok_or("the app bundle has no parent folder")?;
+    let name = app_path.file_name().and_then(|n| n.to_str()).ok_or("the app bundle has no name")?;
+    let suffix = crate::api::random_hex(6)?;
+    let stage = parent.join(format!(".{name}.stage-{suffix}"));
+    let backup = parent.join(format!(".{name}.old-{suffix}"));
+    std::fs::create_dir_all(&stage).map_err(|e| format!("could not stage update beside {}: {e}", app_path.display()))?;
+    let work = (|| -> Result<(), String> {
+        if archive_bytes.starts_with(&[0x1f, 0x8b]) {
+            extract_targz(archive_bytes, &stage)?;
+        } else if archive_bytes.starts_with(b"PK\x03\x04") {
+            let zip_file = stage.join("update.zip");
+            std::fs::write(&zip_file, archive_bytes).map_err(|e| e.to_string())?;
+            let out_dir = stage.join("unpacked");
+            std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+            let st = std::process::Command::new("/usr/bin/ditto")
+                .args(["-x", "-k"])
+                .arg(&zip_file)
+                .arg(&out_dir)
+                .status()
+                .map_err(|e| format!("could not unpack zip archive: {e}"))?;
+            if !st.success() {
+                return Err("could not unpack zip archive".into());
+            }
+        } else {
+            // Treat as macOS disk image (.dmg): attach read-only, copy `.app` into stage, detach.
+            let dmg_file = stage.join("update.dmg");
+            let vol = stage.join("vol");
+            std::fs::write(&dmg_file, archive_bytes).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&vol).map_err(|e| e.to_string())?;
+            let attach = std::process::Command::new("/usr/bin/hdiutil")
+                .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
+                .arg(&vol)
+                .arg(&dmg_file)
+                .status()
+                .map_err(|e| format!("could not mount dmg: {e}"))?;
+            if !attach.success() {
+                return Err("could not mount dmg update image".into());
+            }
+            let copied = (|| -> Result<(), String> {
+                let src_app = find_staged_app(&vol).ok_or("no lattice-rune.app found inside dmg")?;
+                let dst_app = stage.join(name);
+                let cp = std::process::Command::new("/bin/cp")
+                    .arg("-R")
+                    .arg(&src_app)
+                    .arg(&dst_app)
+                    .status()
+                    .map_err(|e| format!("could not copy app from dmg: {e}"))?;
+                if !cp.success() {
+                    return Err("could not copy app from dmg".into());
+                }
+                Ok(())
+            })();
+            let _ = std::process::Command::new("/usr/bin/hdiutil").args(["detach", "-force"]).arg(&vol).status();
+            copied?;
+        }
+        let staged_app = find_staged_app(&stage).ok_or("the update archive did not contain a valid lattice-rune.app bundle")?;
+        let had_old = app_path.exists();
+        if had_old {
+            std::fs::rename(app_path, &backup).map_err(|e| format!("could not move old bundle aside: {e}"))?;
+        }
+        if let Err(e) = std::fs::rename(&staged_app, app_path) {
+            if had_old {
+                let _ = std::fs::rename(&backup, app_path);
+            }
+            return Err(format!("could not move new bundle into place: {e}"));
+        }
+        if had_old {
+            let _ = std::fs::remove_dir_all(&backup);
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&stage);
+    work
+}
+
+/// Installs verified update bytes for `flavor` (`AppImage` or `MacApp`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn install_flavor(flavor: &Flavor, bytes: &[u8]) -> Result<(), String> {
+    match flavor {
+        Flavor::AppImage(at) => install(at, bytes),
+        Flavor::MacApp(app) => install_mac_app(app, bytes),
+        Flavor::ReleasePage => Err("this copy cannot self-update".into()),
+    }
+}
+
 #[cfg(unix)]
 unsafe extern "C" {
     // the C library std already links, declared here to save a dependency
@@ -292,7 +593,7 @@ unsafe extern "C" {
 /// open: inside an AppImage both belong to the old image's mount, and a
 /// waiter that kept them would keep the old image mounted under the new app.
 #[cfg(unix)]
-pub fn restart_after_exit(target: &Path) -> std::io::Result<()> {
+fn restart_with_script(script: &str, target: &Path) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
     let cwd = std::env::var_os("OWD").map(PathBuf::from).filter(|d| d.is_dir()).unwrap_or_else(|| PathBuf::from("/"));
     let mut cmd = std::process::Command::new("sh");
@@ -307,7 +608,7 @@ pub fn restart_after_exit(target: &Path) -> std::io::Result<()> {
     }
     cmd.current_dir(cwd)
         .arg("-c")
-        .arg("while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec \"$2\"")
+        .arg(script)
         .arg("lattice-rune-update-waiter")
         .arg(std::process::id().to_string())
         .arg(target)
@@ -322,9 +623,29 @@ pub fn restart_after_exit(target: &Path) -> std::io::Result<()> {
         .map(|_| ())
 }
 
+#[cfg(unix)]
+pub fn restart_after_exit(target: &Path) -> std::io::Result<()> {
+    restart_with_script("while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec \"$2\"", target)
+}
+
+/// Restarts the updated copy for `flavor` (`exec "$2"` for AppImage, `exec open -n "$2"` for macOS `.app`).
+#[cfg(unix)]
+pub fn restart_after_exit_flavor(flavor: &Flavor) -> std::io::Result<()> {
+    match flavor {
+        Flavor::AppImage(at) => restart_after_exit(at),
+        Flavor::MacApp(app) => restart_with_script("while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec open -n \"$2\"", app),
+        Flavor::ReleasePage => Err(std::io::Error::other("this copy cannot restart itself")),
+    }
+}
+
 #[cfg(not(unix))]
 pub fn restart_after_exit(_: &Path) -> std::io::Result<()> {
     Err(std::io::Error::other("no AppImage here"))
+}
+
+#[cfg(not(unix))]
+pub fn restart_after_exit_flavor(_: &Flavor) -> std::io::Result<()> {
+    Err(std::io::Error::other("no self-update restart here"))
 }
 
 #[cfg(test)]
@@ -476,5 +797,87 @@ mod tests {
         // Mismatched arch filename is rejected even when platform key matches.
         let wrong_arch = arm_manifest.replace("aarch64.AppImage", "x86_64.AppImage");
         assert_eq!(offer(&wrong_arch, "1.0.0", &image, "linux-aarch64", false).unwrap().unwrap().file, None);
+    }
+
+    /// Writes a minimal POSIX tar entry (regular file) into `tar`.
+    fn tar_push_file(tar: &mut Vec<u8>, name: &str, mode: u32, body: &[u8]) {
+        let mut hdr = [0u8; 512];
+        hdr[..name.len()].copy_from_slice(name.as_bytes());
+        let mode_s = format!("{mode:07o}\0");
+        hdr[100..108].copy_from_slice(mode_s.as_bytes());
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let size_s = format!("{:011o}\0", body.len());
+        hdr[124..136].copy_from_slice(size_s.as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].copy_from_slice(b"        ");
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let csum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        let csum_s = format!("{csum:06o}\0 ");
+        hdr[148..156].copy_from_slice(csum_s.as_bytes());
+        tar.extend_from_slice(&hdr);
+        tar.extend_from_slice(body);
+        let pad = (512 - (body.len() % 512)) % 512;
+        tar.resize(tar.len() + pad, 0);
+    }
+
+    fn make_targz(files: &[(&str, u32, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut tar = Vec::new();
+        for &(name, mode, body) in files {
+            tar_push_file(&mut tar, name, mode, body);
+        }
+        tar.resize(tar.len() + 1024, 0);
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&tar).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn macos_app_bundle_detection_offer_and_atomic_install() {
+        let exe = Path::new("/Applications/lattice-rune.app/Contents/MacOS/lattice-rune");
+        assert_eq!(mac_app_bundle(exe), Some(PathBuf::from("/Applications/lattice-rune.app")));
+        assert_eq!(mac_app_bundle(Path::new("/usr/local/bin/lattice-rune")), None);
+        assert_eq!(flavor_for(None, None, Some(exe), false, true), Flavor::MacApp(PathBuf::from("/Applications/lattice-rune.app")));
+        assert_eq!(flavor_for(None, None, Some(exe), false, false), Flavor::ReleasePage);
+
+        let mac_flavor = Flavor::MacApp(PathBuf::from("/Applications/lattice-rune.app"));
+        let mac_manifest = r#"{"version":"2.1.0","notes":"- mac fix","platforms":{"darwin-aarch64":{"url":"https://github.com/nisfeb/lattice/releases/download/v2.1.0/lattice-rune-2.1.0-macos-aarch64.app.tar.gz","signature":"sig"}}}"#;
+        let o = offer(mac_manifest, "2.0.0", &mac_flavor, "darwin-aarch64", false).unwrap().unwrap();
+        assert_eq!(
+            o.file,
+            Some((
+                "https://github.com/nisfeb/lattice/releases/download/v2.1.0/lattice-rune-2.1.0-macos-aarch64.app.tar.gz".to_owned(),
+                "sig".to_owned(),
+                Some("lattice-rune-2.1.0-macos-aarch64.app.tar.gz".to_owned()),
+            ))
+        );
+
+        // End-to-end atomic replacement of a staged `.app` bundle from a `.tar.gz` archive.
+        let dir = std::env::temp_dir().join(format!("lattice-rune-mac-upd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = dir.join("lattice-rune.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(app.join("Contents/Info.plist"), b"old-plist").unwrap();
+        std::fs::write(app.join("Contents/MacOS/lattice-rune"), b"old-bin").unwrap();
+
+        let archive = make_targz(&[
+            ("lattice-rune.app/Contents/Info.plist", 0o644, b"new-plist-2.1.0"),
+            ("lattice-rune.app/Contents/MacOS/lattice-rune", 0o755, b"new-bin-2.1.0"),
+        ]);
+        install_mac_app(&app, &archive).unwrap();
+        assert_eq!(std::fs::read(app.join("Contents/Info.plist")).unwrap(), b"new-plist-2.1.0");
+        assert_eq!(std::fs::read(app.join("Contents/MacOS/lattice-rune")).unwrap(), b"new-bin-2.1.0");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "staging and old backup dirs cleaned up");
+
+        // Path traversal archive is refused and leaves the existing bundle untouched.
+        let evil = make_targz(&[("../escape.txt", 0o644, b"bad")]);
+        assert!(install_mac_app(&app, &evil).is_err());
+        assert!(!dir.join("escape.txt").exists());
+        assert_eq!(std::fs::read(app.join("Contents/MacOS/lattice-rune")).unwrap(), b"new-bin-2.1.0");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

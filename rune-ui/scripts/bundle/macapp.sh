@@ -18,6 +18,11 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/lattice-rune"
 chmod 755 "$app/Contents/MacOS/lattice-rune"
+fs_bin=${4:-${LATTICE_FS_BIN:-}}
+if [ -n "$fs_bin" ] && [ -f "$fs_bin" ]; then
+    cp "$fs_bin" "$app/Contents/MacOS/lattice-fs"
+    chmod 755 "$app/Contents/MacOS/lattice-fs"
+fi
 cp "$here/../../../desktop/icons/icon.icns" "$app/Contents/Resources/lattice-rune.icns"
 printf 'APPL????' > "$app/Contents/PkgInfo"
 cat > "$app/Contents/Info.plist" <<PLIST

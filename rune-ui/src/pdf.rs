@@ -388,20 +388,52 @@ pub fn source(body: &str) -> String {
     format!("<pre>{}</pre>", esc(body))
 }
 
+/// Standard relative paths for Chromium-based browsers under Windows install roots
+/// (`ProgramFiles`, `ProgramFiles(x86)`, `LOCALAPPDATA`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+const WIN_BROWSER_RELS: &[&str] = &[
+    "Google/Chrome/Application/chrome.exe",
+    "Chromium/Application/chrome.exe",
+    "BraveSoftware/Brave-Browser/Application/brave.exe",
+    "Microsoft/Edge/Application/msedge.exe",
+];
+
+/// Searches Windows install base directories for a Chromium-based PDF-capable browser.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn browser_in_windows_dirs(bases: &[PathBuf]) -> Option<PathBuf> {
+    for base in bases {
+        for rel in WIN_BROWSER_RELS {
+            let mut cand = base.clone();
+            for seg in rel.split('/') {
+                cand.push(seg);
+            }
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 /// A browser that prints to PDF, found on the path or in standard macOS/Windows install locations.
 pub fn browser() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PATH") {
-        if let Some(found) = [
-            "chromium",
-            "chromium-browser",
-            "google-chrome",
-            "google-chrome-stable",
-            "chrome",
-            "brave",
-            "brave-browser",
-            "microsoft-edge",
-            "microsoft-edge-stable",
-        ]
+        let names: &[&str] = if cfg!(target_os = "windows") {
+            &["chrome.exe", "chromium.exe", "msedge.exe", "brave.exe", "chrome", "chromium", "brave"]
+        } else {
+            &[
+                "chromium",
+                "chromium-browser",
+                "google-chrome",
+                "google-chrome-stable",
+                "chrome",
+                "brave",
+                "brave-browser",
+                "microsoft-edge",
+                "microsoft-edge-stable",
+            ]
+        };
+        if let Some(found) = names
             .iter()
             .find_map(|name| std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file()))
         {
@@ -416,7 +448,7 @@ pub fn browser() -> Option<PathBuf> {
             "Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
             "Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
         ];
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = crate::api::home_dir();
         for rel in MAC_APPS {
             let sys = PathBuf::from("/").join(rel);
             if sys.is_file() {
@@ -431,21 +463,12 @@ pub fn browser() -> Option<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        const WIN_APPS: &[&str] = &[
-            "Google\\Chrome\\Application\\chrome.exe",
-            "Chromium\\Application\\chrome.exe",
-            "BraveSoftware\\Brave-Browser\\Application\\brave.exe",
-            "Microsoft\\Edge\\Application\\msedge.exe",
-        ];
-        for env in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
-            if let Some(base) = std::env::var_os(env).map(PathBuf::from) {
-                for rel in WIN_APPS {
-                    let cand = base.join(rel);
-                    if cand.is_file() {
-                        return Some(cand);
-                    }
-                }
-            }
+        let bases: Vec<PathBuf> = ["ProgramFiles", "PROGRAMFILES", "ProgramFiles(x86)", "PROGRAMFILES(X86)", "LOCALAPPDATA"]
+            .into_iter()
+            .filter_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from))
+            .collect();
+        if let Some(found) = browser_in_windows_dirs(&bases) {
+            return Some(found);
         }
     }
     None
@@ -623,6 +646,40 @@ mod tests {
 
         let md = markdown_html("# Hi\n\n- [x] done\n");
         assert!(md.contains("<h1>Hi</h1>") && md.contains("checkbox"), "{md}");
+    }
+
+    #[test]
+    fn windows_browser_install_path_discovery_finds_chrome_edge_brave_and_chromium() {
+        let dir = std::env::temp_dir().join(format!("lattice-pdf-win-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pf = dir.join("ProgramFiles");
+        let pf86 = dir.join("ProgramFilesX86");
+        let local = dir.join("LocalAppData");
+        std::fs::create_dir_all(&pf).unwrap();
+        std::fs::create_dir_all(&pf86).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+
+        assert_eq!(browser_in_windows_dirs(&[pf.clone(), pf86.clone(), local.clone()]), None);
+
+        // Edge in ProgramFiles(x86) is discovered when Chrome is absent.
+        let edge = pf86.join("Microsoft/Edge/Application/msedge.exe");
+        std::fs::create_dir_all(edge.parent().unwrap()).unwrap();
+        std::fs::write(&edge, b"").unwrap();
+        assert_eq!(browser_in_windows_dirs(&[pf.clone(), pf86.clone(), local.clone()]), Some(edge.clone()));
+
+        // Chrome in ProgramFiles takes precedence over Edge in ProgramFiles(x86).
+        let chrome = pf.join("Google/Chrome/Application/chrome.exe");
+        std::fs::create_dir_all(chrome.parent().unwrap()).unwrap();
+        std::fs::write(&chrome, b"").unwrap();
+        assert_eq!(browser_in_windows_dirs(&[pf.clone(), pf86.clone(), local.clone()]), Some(chrome));
+
+        // User-local Brave in LOCALAPPDATA is found when system dirs are empty.
+        let brave = local.join("BraveSoftware/Brave-Browser/Application/brave.exe");
+        std::fs::create_dir_all(brave.parent().unwrap()).unwrap();
+        std::fs::write(&brave, b"").unwrap();
+        assert_eq!(browser_in_windows_dirs(&[local.clone()]), Some(brave));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// With a browser installed: a document prints, and what it points at outside is not fetched.

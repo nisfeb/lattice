@@ -111,7 +111,7 @@ pub fn locate() -> Option<PathBuf> {
             return Some(p.clone());
         }
         let named = std::env::var_os("LATTICE_OPENSCAD").map(PathBuf::from);
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+        let home = crate::api::home_dir();
         let fixed: &[&str] = if cfg!(target_os = "macos") {
             &["/Applications/OpenSCAD.app/Contents/MacOS/OpenSCAD", "/opt/homebrew/bin/openscad", "/usr/local/bin/openscad"]
         } else if cfg!(target_os = "windows") {
@@ -191,7 +191,7 @@ pub fn locate_wasm_host() -> Option<WasmHost> {
         }
         WASM_HOST_CACHE
             .get_or_init(|| {
-                let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+                let home = crate::api::home_dir();
                 let mut candidates: Vec<PathBuf> = vec![PathBuf::from("deno")];
                 if let Some(h) = &home {
                     candidates.push(h.join(".deno/bin/deno"));

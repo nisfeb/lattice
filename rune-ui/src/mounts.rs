@@ -13,9 +13,16 @@
 //! id kept in a file beside the list.
 
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Whether FUSE folder mounts are supported on this operating system.
+pub const fn supported() -> bool {
+    !cfg!(target_os = "windows") && !cfg!(target_arch = "wasm32")
+}
 
 /// A mount to keep: where, of which ship, and by which socket.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -37,21 +44,47 @@ pub struct MountSpec {
     pub pid: u32,
 }
 
-/// The mounter: the one `LATTICE_FS` names, then beside this program, then on the path.
+/// Locates the `lattice-fs` binary from explicit inputs: `LATTICE_FS` env path,
+/// beside `exe` (including macOS `.app/Contents/MacOS`, `Contents/Helpers`, and
+/// `Contents/Resources`), then `PATH`.
+pub fn locate_from(named: Option<PathBuf>, exe: Option<&Path>, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = named {
+        candidates.push(p);
+    }
+    if let Some(dir) = exe.and_then(|e| e.parent()) {
+        candidates.push(dir.join("lattice-fs"));
+        if let Some(contents) = dir.parent() {
+            // macOS .app bundle layouts: Contents/Helpers/lattice-fs and Contents/Resources/lattice-fs.
+            candidates.push(contents.join("Helpers").join("lattice-fs"));
+            candidates.push(contents.join("Resources").join("lattice-fs"));
+        }
+    }
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+    let path = path_env?;
+    std::env::split_paths(path).map(|d| d.join("lattice-fs")).find(|p| p.is_file())
+}
+
+/// The mounter: the one `LATTICE_FS` names, then beside this program (including
+/// macOS `.app/Contents/MacOS` and `Helpers`), then on the path.
 pub fn locate() -> Option<PathBuf> {
-    let named = std::env::var_os("LATTICE_FS").map(PathBuf::from);
-    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("lattice-fs")));
-    named.into_iter().chain(beside).find(|p| p.is_file()).or_else(|| {
-        let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path).map(|d| d.join("lattice-fs")).find(|p| p.is_file())
-    })
+    if !supported() {
+        return None;
+    }
+    locate_from(
+        std::env::var_os("LATTICE_FS").map(PathBuf::from),
+        std::env::current_exe().ok().as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
 }
 
 /// A folder as typed, with `~` as the home directory.
 pub fn expand(typed: &str, home: &str) -> String {
     let t = typed.trim();
     match t.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
+        Some(rest) if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') => format!("{home}{rest}"),
         _ => t.to_owned(),
     }
 }
@@ -111,13 +144,84 @@ fn resolved(folder: &str) -> String {
     whole.map_or_else(|_| folder.to_owned(), |w| w.to_string_lossy().into_owned())
 }
 
-pub fn mounted(folder: &str) -> bool {
-    // ponytail: Linux's list. A Mac has none at this path and would say no: its `mount` is asked when a Mac is where this runs
-    std::fs::read_to_string("/proc/self/mounts").is_ok_and(|l| in_mounts(&l, &resolved(folder)))
+/// Whether a folder is a mount in macOS `mount` output:
+/// `<device> on <mountpoint> (<fstype>, <flags...>)`.
+/// Mountpoints may contain spaces, so we split on the first `" on "` and the last `" ("`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn in_darwin_mounts(list: &str, folder: &str) -> bool {
+    let want = folder.trim_end_matches('/');
+    let want = if want.is_empty() { "/" } else { want };
+    list.lines().filter_map(|line| {
+        let (_, after_on) = line.split_once(" on ")?;
+        let (mp, _) = after_on.rsplit_once(" (")?;
+        let mp = mp.trim_end_matches('/');
+        Some(if mp.is_empty() { "/" } else { mp })
+    }).any(|mp| mp == want)
 }
 
-/// Why a folder cannot be mounted on, if it cannot: it is a mount already, a file, or has things in it.
+/// Whether a `ps -p <pid> -o command=` output line belongs to a `lattice-fs`
+/// process mounting `folder` (used on macOS where `/proc` does not exist).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn darwin_ps_is_mounter(line: &str, folder: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || folder.is_empty() {
+        return false;
+    }
+    let want = folder.trim_end_matches('/');
+    // Check that the executable (before the first whitespace, or containing `lattice-fs`
+    // in a path with spaces like `/Applications/Lattice Rune.app/.../lattice-fs`) ends
+    // with `lattice-fs` and `mount` appears before the target folder.
+    let Some(mount_pos) = trimmed.find(" mount ") else {
+        return false;
+    };
+    let exe_part = trimmed[..mount_pos].trim();
+    let exe_name = exe_part.rsplit('/').next().unwrap_or(exe_part);
+    if exe_name != "lattice-fs" {
+        return false;
+    }
+    let after_mount = trimmed[mount_pos + " mount ".len()..].trim();
+    // Match exact folder argument (taking care not to match `/Users/a/My` against `/Users/a/My Notes`).
+    let stripped = after_mount.trim_end_matches('/');
+    if stripped == want {
+        return true;
+    }
+    // `lattice-fs mount <folder> --flag ...`: folder followed by whitespace + a `-` option.
+    if after_mount.starts_with(&format!("{want} -")) || after_mount.starts_with(&format!("{want}/ -")) {
+        return true;
+    }
+    // `lattice-fs mount --flag ... <folder>`: folder at the very end after whitespace.
+    stripped.ends_with(&format!(" {want}"))
+}
+
+pub fn mounted(folder: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/mounts").is_ok_and(|l| in_mounts(&l, &resolved(folder)))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(out) = Command::new("/sbin/mount").stdin(Stdio::null()).stderr(Stdio::null()).output() else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let list = String::from_utf8_lossy(&out.stdout);
+        let res = resolved(folder);
+        in_darwin_mounts(&list, &res) || in_darwin_mounts(&list, folder)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = folder;
+        false
+    }
+}
+
+/// Why a folder cannot be mounted on, if it cannot: unsupported OS, already a mount, a file, or has things in it.
 pub fn refusal(folder: &str) -> Option<String> {
+    if !supported() {
+        return Some("FUSE folder mounts are not supported on Windows".into());
+    }
     let p = Path::new(folder);
     if !p.is_absolute() {
         return Some("a folder to mount at is a whole path, or starts with ~".into());
@@ -207,6 +311,9 @@ fn reap_child(mut child: std::process::Child) {
 
 /// Mounts a ship at a folder and answers the mounter's process, once the folder is a mount. A ship reached over HTTP is mounted with the session given.
 pub fn start(spec: &MountSpec, session: Option<&str>) -> Result<u32, String> {
+    if !supported() {
+        return Err("FUSE folder mounts are not supported on Windows".into());
+    }
     let fs = locate().ok_or("the lattice-fs mounter was not found: build it from lattice-fs-rs, and put it on the path or name it in LATTICE_FS")?;
     let lick = !spec.sock.is_empty();
     if lick && !Path::new(&spec.sock).exists() {
@@ -301,24 +408,62 @@ fn said_since(log: &Path, from: u64) -> String {
 }
 
 fn term(pid: u32) {
-    let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
 }
 
 /// Whether a process is a lattice-fs mounter of this folder: asked before it is signalled, since a number kept from a run before may be another program's now.
 fn is_mounter(pid: u32, folder: &str) -> bool {
-    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| {
-        let args: Vec<String> = c.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-        args.first().is_some_and(|a| a.ends_with("lattice-fs")) && args.iter().any(|a| a == folder)
-    })
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| {
+            let args: Vec<String> = c.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+            args.first().is_some_and(|a| a.ends_with("lattice-fs")) && args.iter().any(|a| a == folder)
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(out) = Command::new("/bin/ps")
+            .args(["-p", &pid.to_string(), "-o", "command="])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let line = String::from_utf8_lossy(&out.stdout);
+        darwin_ps_is_mounter(&line, folder) || darwin_ps_is_mounter(&line, &resolved(folder))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = folder;
+        false
+    }
 }
 
 /// Unmounts: the mounter is asked to stop, which drains the socket first, and the folder is waited on.
 pub fn stop(spec: &MountSpec) -> Result<(), String> {
+    if !supported() {
+        return Ok(());
+    }
     if !mounted(&spec.mountpoint) {
         return Ok(());
     }
     if spec.pid == 0 || !is_mounter(spec.pid, &spec.mountpoint) {
-        return Err(format!("{} is mounted, and not by a mounter this app knows: unmount it with fusermount3 -u", spec.mountpoint));
+        let hint = if cfg!(target_os = "macos") { "diskutil unmount" } else { "fusermount3 -u" };
+        return Err(format!("{} is mounted, and not by a mounter this app knows: unmount it with {hint}", spec.mountpoint));
     }
     term(spec.pid);
     let until = Instant::now() + Duration::from_secs(10);
@@ -329,6 +474,187 @@ pub fn stop(spec: &MountSpec) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(100));
     }
     Ok(())
+}
+
+/// Process-wide registry of mounts managed by this running app instance so
+/// signal handlers and exit hooks can unmount them cleanly.
+fn active_registry() -> &'static Mutex<Vec<MountSpec>> {
+    static ACTIVE: OnceLock<Mutex<Vec<MountSpec>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Updates the process-wide registry of active mounts.
+pub fn sync_active(list: &[MountSpec]) {
+    if let Ok(mut g) = active_registry().lock() {
+        *g = list.to_vec();
+    }
+}
+
+/// Cleanly asks every live mounter in `list` to stop (SIGTERM so each drains its
+/// lick socket concurrently) and waits up to `timeout` for them to unmount.
+pub fn stop_all_within(list: &[MountSpec], timeout: Duration) -> usize {
+    if !supported() || list.is_empty() {
+        return 0;
+    }
+    let mut live: Vec<&MountSpec> = Vec::new();
+    for spec in list {
+        if spec.pid != 0 && mounted(&spec.mountpoint) && is_mounter(spec.pid, &spec.mountpoint) {
+            term(spec.pid);
+            live.push(spec);
+        }
+    }
+    if live.is_empty() {
+        return 0;
+    }
+    let until = Instant::now() + timeout;
+    while Instant::now() < until {
+        if live.iter().all(|s| !mounted(&s.mountpoint)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    live.len()
+}
+
+/// Unmounts all registered active mounts cleanly with a bounded 3-second wait.
+pub fn stop_active() -> usize {
+    let specs = active_registry().lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
+    stop_all_within(&specs, Duration::from_secs(3))
+}
+
+#[cfg(unix)]
+static SIGNAL_QUIT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+#[cfg(unix)]
+static SIGNAL_FLUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(unix)]
+static SIGNAL_WAKER: OnceLock<Mutex<Option<Box<dyn Fn() + Send + Sync>>>> = OnceLock::new();
+
+/// Registers a UI-loop waker so `SIGTERM`/`SIGINT` can ask the app to run
+/// `closing()` (flushing queues and recovery drafts) before unmounting and exiting.
+pub fn set_signal_waker(wake: impl Fn() + Send + Sync + 'static) {
+    #[cfg(unix)]
+    if let Ok(mut g) = SIGNAL_WAKER.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some(Box::new(wake));
+    }
+    #[cfg(not(unix))]
+    let _ = wake;
+}
+
+/// True once `SIGTERM` or `SIGINT` has arrived and the UI thread should run `closing()`.
+pub fn signal_quit_pending() -> bool {
+    #[cfg(unix)]
+    {
+        SIGNAL_QUIT.load(std::sync::atomic::Ordering::SeqCst) != 0
+            && !SIGNAL_FLUSHED.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Marks the UI thread's `closing()` flush complete so the signal cleanup thread can exit immediately.
+pub fn mark_signal_flushed() {
+    #[cfg(unix)]
+    SIGNAL_FLUSHED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Installs a signal-safe self-pipe listener for `SIGTERM` and `SIGINT` on Unix
+/// so quitting via signal asks the UI loop to flush `closing()`, cleanly unmounts
+/// active FUSE folders (draining lick sockets first), and exits with `128 + sig`.
+/// Safe to call multiple times (installs once).
+pub fn install_signal_unmount() {
+    #[cfg(unix)]
+    {
+        use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+        static INSTALLED: AtomicBool = AtomicBool::new(false);
+        if INSTALLED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        static PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
+        const SIGINT: i32 = 2;
+        const SIGTERM: i32 = 15;
+        const F_SETFD: i32 = 2;
+        const FD_CLOEXEC: i32 = 1;
+        const SIG_DFL: usize = 0;
+        const SIG_IGN: usize = 1;
+
+        unsafe extern "C" {
+            fn pipe(fds: *mut i32) -> i32;
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+            fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
+            fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+
+        extern "C" fn on_signal(sig: i32) {
+            let fd = PIPE_WRITE.load(Ordering::Relaxed);
+            if fd >= 0 {
+                let b = [sig as u8];
+                // SAFETY: write(2) is async-signal-safe and `b` is a valid 1-byte buffer.
+                unsafe {
+                    let _ = write(fd, b.as_ptr(), 1);
+                }
+            }
+        }
+
+        let mut fds = [-1i32; 2];
+        // SAFETY: plain POSIX pipe/fcntl/signal calls on descriptors owned here.
+        unsafe {
+            if pipe(fds.as_mut_ptr()) != 0 {
+                return;
+            }
+            for fd in fds {
+                let _ = fcntl(fd, F_SETFD, FD_CLOEXEC);
+            }
+            PIPE_WRITE.store(fds[1], Ordering::Release);
+            let handler = on_signal as *const () as usize;
+            for sig in [SIGTERM, SIGINT] {
+                let prev = signal(sig, handler);
+                if prev == SIG_IGN {
+                    signal(sig, SIG_IGN);
+                }
+            }
+        }
+        let read_fd = fds[0];
+        let _ = std::thread::Builder::new().name("mount-signal-cleanup".into()).spawn(move || {
+            let mut b = [0u8; 1];
+            loop {
+                // SAFETY: reading 1 byte from our pipe read end.
+                let n = unsafe { read(read_fd, b.as_mut_ptr(), 1) };
+                if n == 1 {
+                    break;
+                }
+                if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return;
+            }
+            let sig = i32::from(b[0]);
+            for sig_n in [SIGTERM, SIGINT] {
+                // SAFETY: restores default signal disposition so a second signal exits immediately.
+                unsafe {
+                    signal(sig_n, SIG_DFL);
+                }
+            }
+            // Ask the UI thread to run closing() (queue flush + recovery draft + engine close)
+            // with a hard 1.5 s deadline so shutdown can never hang.
+            SIGNAL_QUIT.store(sig, Ordering::SeqCst);
+            if let Some(w) = SIGNAL_WAKER.get() {
+                if let Ok(g) = w.lock() {
+                    if let Some(cb) = g.as_ref() {
+                        cb();
+                    }
+                }
+            }
+            let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+            while !SIGNAL_FLUSHED.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            stop_active();
+            std::process::exit(128 + sig);
+        });
+    }
 }
 
 fn list_path() -> Option<PathBuf> {
@@ -512,6 +838,54 @@ mod tests {
         // a process that is not a mounter of the folder is never signalled
         assert!(!is_mounter(std::process::id(), &spec.mountpoint) && !is_mounter(0, "/"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn darwin_mount_and_ps_parsers_and_bundle_locate_work() {
+        // macOS `mount` output, including mountpoints with spaces and parenthesized options.
+        let mac_list = "\
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n\
+devfs on /dev (devfs, local, nobrowse)\n\
+lattice@macfuse0 on /Users/alice/zod (macfuse, nodev, nosuid, synchronous, mounted by alice)\n\
+lattice@macfuse1 on /Users/alice/My Notes (macfuse, nodev, nosuid)\n";
+        assert!(in_darwin_mounts(mac_list, "/"));
+        assert!(in_darwin_mounts(mac_list, "/Users/alice/zod"));
+        assert!(in_darwin_mounts(mac_list, "/Users/alice/zod/"));
+        assert!(in_darwin_mounts(mac_list, "/Users/alice/My Notes"));
+        assert!(!in_darwin_mounts(mac_list, "/Users/alice"));
+        assert!(!in_darwin_mounts(mac_list, "/Users/alice/zo"));
+
+        // macOS `ps -p <pid> -o command=` output.
+        assert!(darwin_ps_is_mounter("/Applications/lattice-rune.app/Contents/MacOS/lattice-fs mount /Users/alice/zod", "/Users/alice/zod"));
+        assert!(darwin_ps_is_mounter("/usr/local/bin/lattice-fs mount /Users/alice/My Notes --root docs", "/Users/alice/My Notes"));
+        assert!(!darwin_ps_is_mounter("/usr/bin/vim /Users/alice/zod", "/Users/alice/zod"));
+        assert!(!darwin_ps_is_mounter("/usr/local/bin/lattice-fs mount /Users/alice/other", "/Users/alice/zod"));
+
+        // Windows backslash tilde expansion.
+        assert_eq!(expand("~\\zod", "C:\\Users\\alice"), "C:\\Users\\alice\\zod");
+
+        // locate_from finds lattice-fs beside exe (Contents/MacOS) and in Contents/Helpers.
+        let dir = std::env::temp_dir().join(format!("lr-mnt-loc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let macos = dir.join("lattice-rune.app/Contents/MacOS");
+        let helpers = dir.join("lattice-rune.app/Contents/Helpers");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::create_dir_all(&helpers).unwrap();
+        let exe = macos.join("lattice-rune");
+        std::fs::write(&exe, b"").unwrap();
+        let helper_fs = helpers.join("lattice-fs");
+        std::fs::write(&helper_fs, b"").unwrap();
+        assert_eq!(locate_from(None, Some(&exe), None), Some(helper_fs.clone()));
+        let beside_fs = macos.join("lattice-fs");
+        std::fs::write(&beside_fs, b"").unwrap();
+        assert_eq!(locate_from(None, Some(&exe), None), Some(beside_fs.clone()), "beside exe takes precedence over Helpers");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // darwin_ps_is_mounter must not prefix-match `/Users/a/My` against `/Users/a/My Notes`.
+        assert!(!darwin_ps_is_mounter("/usr/local/bin/lattice-fs mount /Users/a/My Notes", "/Users/a/My"));
+        assert!(darwin_ps_is_mounter("/usr/local/bin/lattice-fs mount /Users/a/My Notes", "/Users/a/My Notes"));
+        assert!(darwin_ps_is_mounter("/usr/local/bin/lattice-fs mount /Users/a/My Notes --foreground", "/Users/a/My Notes"));
+        assert!(!darwin_ps_is_mounter("/usr/local/bin/lattice-fs mount /Users/a/My Notes --foreground", "/Users/a/My"));
     }
 
     /// A fake ship's pier mounted over lick, read, and unmounted: `LATTICE_PIERS` names the directory its pier is in, `LATTICE_FS` the mounter.

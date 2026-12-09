@@ -28,6 +28,14 @@ rm -rf "$app" "$out/app.squashfs"
 mkdir -p "$app/usr/bin" "$app/usr/share/applications" "$app/usr/share/icons/hicolor/128x128/apps"
 install -m 755 "$bin" "$app/usr/bin/lattice-rune"
 strip "$app/usr/bin/lattice-rune"
+fs_bin=${LATTICE_FS_BIN:-}
+if [ -z "$fs_bin" ] && [ -x "../lattice-fs-rs/target/release/lattice-fs" ]; then
+    fs_bin="../lattice-fs-rs/target/release/lattice-fs"
+fi
+if [ -n "$fs_bin" ] && [ -f "$fs_bin" ]; then
+    install -m 755 "$fs_bin" "$app/usr/bin/lattice-fs"
+    strip "$app/usr/bin/lattice-fs"
+fi
 install -m 644 scripts/bundle/lattice-rune.desktop "$app/usr/share/applications/lattice-rune.desktop"
 install -m 644 ../desktop/icons/128x128.png "$app/usr/share/icons/hicolor/128x128/apps/lattice-rune.png"
 # what the format asks for at the top: the entry, the icon, and what to run
