@@ -16,6 +16,88 @@
 //! rewrites only those characters, and only while the line still holds
 //! the value the parameter was read from.
 
+/// The starter template for a new OpenSCAD page (`ui-src/scad/blank.scad`).
+pub const BLANK_SCAD: &str = include_str!("../../ui-src/scad/blank.scad");
+
+/// Parses a finite number from user text, rejecting `inf`, `-inf`, and `NaN`.
+pub fn parse_finite_num(s: &str) -> Option<f64> {
+    let n: f64 = s.trim().parse().ok()?;
+    n.is_finite().then_some(n)
+}
+
+/// Formats an OpenSCAD `-D name=value` override argument.
+pub fn define_arg(name: &str, v: &Lit) -> String {
+    format!("{name}={}", fmt_value(v, None))
+}
+
+/// Splits `s` on `sep` bytes outside double quotes, so quoted enum values and
+/// labels may contain commas or colons. An unclosed quote is treated as plain text.
+fn cut_quoted(s: &str, sep: u8) -> Vec<&str> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let (mut from, mut i) = (0usize, 0usize);
+    while i < b.len() {
+        if b[i] == b'"' {
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < b.len() {
+                if b[j] == b'\\' && j + 1 < b.len() {
+                    j += 2;
+                    continue;
+                }
+                if b[j] == b'"' {
+                    closed = true;
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            if closed {
+                i = j;
+                continue;
+            }
+        } else if b[i] == sep {
+            out.push(&s[from..i]);
+            from = i + 1;
+        }
+        i += 1;
+    }
+    out.push(&s[from..]);
+    out
+}
+
+/// Groups parameters in declaration order and distributes `/* [Global] */`
+/// parameters across every non-Global group, matching OpenSCAD Customizer.
+pub fn grouped_params(params: &[Param]) -> Vec<(String, Vec<Param>)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut map: std::collections::HashMap<String, Vec<Param>> = std::collections::HashMap::new();
+    let mut globals: Vec<Param> = Vec::new();
+    for p in params {
+        if p.group.eq_ignore_ascii_case("global") {
+            globals.push(p.clone());
+            continue;
+        }
+        if !map.contains_key(&p.group) {
+            order.push(p.group.clone());
+        }
+        map.entry(p.group.clone()).or_default().push(p.clone());
+    }
+    if order.is_empty() {
+        if globals.is_empty() {
+            return Vec::new();
+        }
+        return vec![("Global".to_owned(), globals)];
+    }
+    order
+        .into_iter()
+        .map(|g| {
+            let mut list = map.remove(&g).unwrap_or_default();
+            list.extend(globals.iter().cloned());
+            (g, list)
+        })
+        .collect()
+}
+
 /// A literal's value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Lit {
@@ -85,7 +167,7 @@ fn is_num(t: &str) -> bool {
 
 fn num(t: &str) -> Option<f64> {
     let t = t.trim();
-    is_num(t).then(|| t.parse().ok()).flatten()
+    is_num(t).then(|| t.parse::<f64>().ok()).flatten().filter(|n| n.is_finite())
 }
 
 fn is_ident(t: &str) -> bool {
@@ -173,7 +255,7 @@ fn unquote(t: &str) -> String {
 pub fn parse_literal(t: &str) -> Option<Lit> {
     let t = t.trim();
     if is_num(t) {
-        return t.parse().ok().map(Lit::Num);
+        return t.parse::<f64>().ok().filter(|n| n.is_finite()).map(Lit::Num);
     }
     match t {
         "true" => return Some(Lit::Bool(true)),
@@ -191,7 +273,8 @@ pub fn parse_literal(t: &str) -> Option<Lit> {
     if parts.len() > 4 || !parts.iter().all(|p| is_num(p)) {
         return None;
     }
-    Some(Lit::Vector(parts.iter().filter_map(|p| p.parse().ok()).collect()))
+    let nums: Vec<f64> = parts.iter().filter_map(|p| p.parse::<f64>().ok().filter(|n| n.is_finite())).collect();
+    (nums.len() == parts.len()).then_some(Lit::Vector(nums))
 }
 
 /// Whether text is one string literal and nothing else: a quote, then characters or escaped pairs, then the closing quote.
@@ -330,19 +413,35 @@ fn widget(p: &mut Param, comment: Option<&str>) {
     if !matches!(p.value, Lit::Num(_) | Lit::Str(_)) {
         return;
     }
+    let is_str_param = matches!(p.value, Lit::Str(_));
     let mut opts = Vec::new();
-    for it in body.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    for it in cut_quoted(body, b',').into_iter().map(str::trim).filter(|s| !s.is_empty()) {
         // a quoted choice is its text
-        let uq = |x: &str| if x.len() >= 2 && x.starts_with('"') && x.ends_with('"') { x[1..x.len() - 1].to_owned() } else { x.to_owned() };
-        let (v, label, labelled) = match it.split_once(':') {
-            Some((v, l)) => (uq(v.trim()), uq(l.trim()), true),
-            None => (uq(it), uq(it), false),
+        let uq = |x: &str| {
+            if is_whole_string(x) {
+                unquote(x)
+            } else if x.len() >= 2 && x.starts_with('"') && x.ends_with('"') {
+                x[1..x.len() - 1].to_owned()
+            } else {
+                x.to_owned()
+            }
         };
-        match num(&v) {
-            Some(n) => opts.push((Lit::Num(n), if labelled { label } else { js_num(n) })),
-            // a number's choices are numbers, or it has none
-            None if matches!(p.value, Lit::Num(_)) => return,
-            None => opts.push((Lit::Str(v), label)),
+        let parts = cut_quoted(it, b':');
+        let (v, label, labelled) = if parts.len() > 1 {
+            let split_at = parts[0].len();
+            (uq(it[..split_at].trim()), uq(it[split_at + 1..].trim()), true)
+        } else {
+            (uq(it), uq(it), false)
+        };
+        if is_str_param {
+            // A string parameter's enum options always stay strings (e.g. "01" stays "01", never 1).
+            opts.push((Lit::Str(v), label));
+        } else {
+            match num(&v) {
+                Some(n) => opts.push((Lit::Num(n), if labelled { label } else { js_num(n) })),
+                // a number's choices are numbers, or it has none
+                None => return,
+            }
         }
     }
     if opts.is_empty() {
@@ -412,7 +511,8 @@ pub fn parse_params(src: &str) -> Vec<Param> {
     out.into_iter().enumerate().filter(|(i, p)| last.get(&p.name) == Some(i)).map(|(_, p)| p).collect()
 }
 
-/// A value as OpenSCAD source. A number is written with as many decimals as its step has, so a 0.1 step writes 2.3 and not 2.3000000000000003.
+/// A value as OpenSCAD source. Numbers preserve typed precision while stripping
+/// IEEE-754 arithmetic noise (so 2.3 + 0.1 + 0.1 writes 2.5 and 2.25 stays 2.25).
 pub fn fmt_value(v: &Lit, step: Option<f64>) -> String {
     match v {
         Lit::Bool(b) => b.to_string(),
@@ -427,13 +527,13 @@ pub fn fmt_value(v: &Lit, step: Option<f64>) -> String {
         Lit::Vector(v) => format!("[{}]", v.iter().map(|x| fmt_value(&Lit::Num(*x), step)).collect::<Vec<_>>().join(", ")),
         Lit::Num(n) if !n.is_finite() => "0".into(),
         Lit::Num(n) => {
-            let decimals = step.filter(|s| s.fract() != 0.0).map_or(0, |s| js_num(s).split_once('.').map_or(0, |(_, d)| d.len()).min(10));
-            let r: f64 = if decimals > 0 {
-                format!("{n:.decimals$}").parse().unwrap_or(*n)
-            } else if n.fract() == 0.0 {
+            if *n == 0.0 {
+                return "0".into();
+            }
+            let r: f64 = if n.fract() == 0.0 && n.abs() < 1e15 {
                 *n
             } else {
-                format!("{n:.11e}").parse().unwrap_or(*n)
+                format!("{n:.14e}").parse().unwrap_or(*n)
             };
             js_num(r)
         }
@@ -470,6 +570,8 @@ pub fn set_param(src: &str, p: &Param, v: &Lit) -> Option<String> {
 pub const ROOT: &str = "/w/";
 /// How deep includes nest, how many files, and how many bytes in all.
 pub const CAPS: (usize, usize, usize) = (8, 64, 4 * 1024 * 1024);
+/// Maximum number of include lines inspected in one collect pass.
+pub const MAX_REFS: usize = 1024;
 
 /// An `include` or `use` in a source: which, the path as written, and its line, counted from one.
 #[derive(Clone, Debug, PartialEq)]
@@ -969,13 +1071,38 @@ pub fn resolve_ref(dir: &str, path: &str) -> Result<(String, String), String> {
     Ok((page, format!("{ROOT}{file}")))
 }
 
+/// Checks whether virtual path `file` clashes with any already-collected file
+/// by being a parent directory of an existing file or living under an existing file.
+fn path_clash<'a>(file: &str, found: &'a [(String, String, String)]) -> Option<&'a str> {
+    let mut cur = file;
+    while let Some((dir, _)) = cur.rsplit_once('/') {
+        if dir.len() < ROOT.len() {
+            break;
+        }
+        if let Some((hit, ..)) = found.iter().find(|(f, ..)| f == dir) {
+            return Some(hit.as_str());
+        }
+        cur = dir;
+    }
+    let prefix = format!("{file}/");
+    found.iter().find(|(f, ..)| f.starts_with(&prefix)).map(|(f, ..)| f.as_str())
+}
+
 /// A page and everything it includes: its own file's name, every file
 /// with its text made safe to run (`tame_among`), and notes on what was
 /// refused or capped. `read`
 /// answers a page's text, or nothing when there is no such page: that
 /// one is left out, and its include is taken out of the text and noted,
 /// so that OpenSCAD does not go looking for it among its own libraries.
-pub fn collect(name: &str, text: &str, mut read: impl FnMut(&str) -> Option<String>) -> (String, Vec<(String, String)>, Vec<String>) {
+#[cfg(test)]
+pub fn collect(name: &str, text: &str, read: impl FnMut(&str) -> Option<String>) -> (String, Vec<(String, String)>, Vec<String>) {
+    let (main, files, notes, _) = collect_tracked(name, text, read);
+    (main, files, notes)
+}
+
+/// Like `collect`, also returning the sorted list of resolved page names
+/// looked up during include collection so callers can invalidate on edits.
+pub fn collect_tracked(name: &str, text: &str, mut read: impl FnMut(&str) -> Option<String>) -> (String, Vec<(String, String)>, Vec<String>, Vec<String>) {
     let (max_depth, max_files, max_bytes) = CAPS;
     let main = format!("{ROOT}{name}.scad");
     // every file as it was read, with the page it is. Each is tamed once all are known: an include stands only when its file is one of these
@@ -985,6 +1112,7 @@ pub fn collect(name: &str, text: &str, mut read: impl FnMut(&str) -> Option<Stri
     let mut bytes = text.len();
     let mut queue: std::collections::VecDeque<(String, String, usize)> = [(name.to_owned(), text.to_owned(), 0)].into();
     let mut asked: std::collections::HashMap<String, Option<String>> = Default::default();
+    let mut looked = 0usize;
     'all: while let Some((page, t, depth)) = queue.pop_front() {
         let dir = page.rsplit_once('/').map_or("", |(d, _)| d);
         // the includes OpenSCAD's own reading would act on, which can be more than those found by this reading
@@ -996,6 +1124,11 @@ pub fn collect(name: &str, text: &str, mut read: impl FnMut(&str) -> Option<Stri
             }
         }
         for inc in incs {
+            looked += 1;
+            if looked > MAX_REFS {
+                said.push(Ok(format!("more than {MAX_REFS} include lines, the rest not looked at")));
+                break 'all;
+            }
             let (p, file) = match resolve_ref(dir, &inc.path) {
                 Ok(r) => r,
                 Err(why) => {
@@ -1017,12 +1150,29 @@ pub fn collect(name: &str, text: &str, mut read: impl FnMut(&str) -> Option<Stri
                 said.push(Ok(format!("more than {max_files} included files, the rest not read")));
                 break 'all;
             }
-            let Some(body) = asked.entry(p.clone()).or_insert_with(|| read(&p)).clone() else {
+            let body = if let Some(cached) = asked.get(&p) {
+                cached.clone()
+            } else {
+                // Missing pages cost a lookup too, so cap total distinct lookups at max_files.
+                if asked.len() >= max_files {
+                    said.push(Ok(format!("more than {max_files} included files, the rest not read")));
+                    break 'all;
+                }
+                let got = read(&p);
+                asked.insert(p.clone(), got.clone());
+                got
+            };
+            let Some(body) = body else {
                 if plain(&inc.path) {
                     said.push(Ok(format!("line {} of {page}: {}: {}", inc.line, inc.path, no_page(&inc.path))));
                 }
                 continue;
             };
+            if let Some(hit) = path_clash(&file, &found) {
+                let shown = hit.strip_prefix(ROOT).unwrap_or(hit);
+                said.push(Ok(format!("{}: not read, {shown} is in its way. Write the .scad on the include of the page above it", inc.path)));
+                continue;
+            }
             if bytes + body.len() > max_bytes {
                 said.push(Ok(format!("{p}: the included files pass {} MB, not read", max_bytes >> 20)));
                 continue;
@@ -1085,7 +1235,9 @@ pub fn collect(name: &str, text: &str, mut read: impl FnMut(&str) -> Option<Stri
         }
     }
     let files = found.iter().zip(&mut tamed).map(|((file, ..), t)| (file.clone(), t.take().map_or(String::new(), |t| t.0))).collect();
-    (main, files, notes)
+    let mut tracked: Vec<String> = asked.into_keys().collect();
+    tracked.sort();
+    (main, files, notes, tracked)
 }
 
 #[cfg(test)]
@@ -1635,5 +1787,131 @@ mod tests {
         let reparsed = parse_params(&updated);
         assert_eq!(reparsed.len(), 1);
         assert_eq!(reparsed[0].value, val);
+    }
+
+    #[test]
+    fn fmt_value_preserves_typed_precision_with_coarse_step() {
+        assert_eq!(fmt_value(&Lit::Num(2.25), Some(0.1)), "2.25");
+        assert_eq!(fmt_value(&Lit::Num(1.2345), Some(0.5)), "1.2345");
+        assert_eq!(fmt_value(&Lit::Num(2.3 + 0.1 + 0.1), Some(0.1)), "2.5");
+        assert_eq!(fmt_value(&Lit::Num(0.1 + 0.2), Some(0.1)), "0.3");
+        assert_eq!(fmt_value(&Lit::Num(f64::INFINITY), Some(1.0)), "0");
+        assert_eq!(fmt_value(&Lit::Num(f64::NAN), Some(1.0)), "0");
+    }
+
+    #[test]
+    fn parse_finite_num_rejects_inf_and_nan() {
+        assert_eq!(parse_finite_num("2.25"), Some(2.25));
+        assert_eq!(parse_finite_num(" -3.5 "), Some(-3.5));
+        assert_eq!(parse_finite_num("inf"), None);
+        assert_eq!(parse_finite_num("-inf"), None);
+        assert_eq!(parse_finite_num("Infinity"), None);
+        assert_eq!(parse_finite_num("-Infinity"), None);
+        assert_eq!(parse_finite_num("NaN"), None);
+        assert_eq!(parse_finite_num("nan"), None);
+    }
+
+    #[test]
+    fn widget_handles_quoted_enum_punctuation_and_numeric_strings() {
+        let src = r#"mode = "a, b"; // ["a, b":"Label: 1", "c:d":"Two, three"]
+code = "01"; // ["01":"First", "02":"Second", 03]
+"#;
+        let ps = parse_params(src);
+        assert_eq!(ps.len(), 2);
+        assert_eq!(
+            ps[0].options,
+            vec![
+                (Lit::Str("a, b".into()), "Label: 1".into()),
+                (Lit::Str("c:d".into()), "Two, three".into()),
+            ]
+        );
+        assert_eq!(
+            ps[1].options,
+            vec![
+                (Lit::Str("01".into()), "First".into()),
+                (Lit::Str("02".into()), "Second".into()),
+                (Lit::Str("03".into()), "03".into()),
+            ]
+        );
+        // Selecting a numeric-looking option on a string param writes a quoted string, never a bare number.
+        let updated = set_param(src, &ps[1], &ps[1].options[1].0).unwrap();
+        assert!(updated.contains("code = \"02\";"), "{updated}");
+    }
+
+    #[test]
+    fn grouped_params_distributes_global_across_groups() {
+        let src = r#"/* [Size] */
+w = 10;
+/* [Global] */
+tol = 0.2;
+/* [Lid] */
+h = 5;
+"#;
+        let ps = parse_params(src);
+        let groups = grouped_params(&ps);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, "Size");
+        assert_eq!(groups[0].1.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["w", "tol"]);
+        assert_eq!(groups[1].0, "Lid");
+        assert_eq!(groups[1].1.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["h", "tol"]);
+
+        // Only Global group stays visible by itself.
+        let only_global = parse_params("/* [Global] */\ntol = 0.2;\n");
+        let g2 = grouped_params(&only_global);
+        assert_eq!(g2.len(), 1);
+        assert_eq!(g2[0].0, "Global");
+        assert_eq!(g2[0].1.len(), 1);
+    }
+
+    #[test]
+    fn collect_detects_file_folder_path_clashes_both_ways() {
+        // File first, then nested path under it.
+        let src1 = "include <foo>\ninclude <foo/bar.scad>\ncube(1);\n";
+        let (_, files1, notes1) = collect("main", src1, |p| match p {
+            "foo" => Some("a = 1;".into()),
+            "foo/bar" => Some("b = 2;".into()),
+            _ => None,
+        });
+        assert_eq!(files1.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), ["/w/main.scad", "/w/foo"]);
+        assert!(notes1.iter().any(|n| n.contains("is in its way")), "{notes1:?}");
+
+        // Nested path first, then file matching its directory prefix.
+        let src2 = "include <foo/bar.scad>\ninclude <foo>\ncube(1);\n";
+        let (_, files2, notes2) = collect("main", src2, |p| match p {
+            "foo" => Some("a = 1;".into()),
+            "foo/bar" => Some("b = 2;".into()),
+            _ => None,
+        });
+        assert_eq!(files2.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), ["/w/main.scad", "/w/foo/bar.scad"]);
+        assert!(notes2.iter().any(|n| n.contains("is in its way")), "{notes2:?}");
+    }
+
+    #[test]
+    fn collect_caps_missing_include_fetches_and_deduplicates() {
+        let mut src = String::new();
+        for i in 0..500 {
+            src.push_str(&format!("include <missing_{i}.scad>\n"));
+        }
+        // Also add duplicates of missing_0.
+        for _ in 0..20 {
+            src.push_str("include <missing_0.scad>\n");
+        }
+        let mut reads = 0usize;
+        let (_, files, notes, tracked) = collect_tracked("main", &src, |_| {
+            reads += 1;
+            None
+        });
+        assert_eq!(reads, CAPS.1, "missing include lookups must be capped at {}", CAPS.1);
+        assert_eq!(tracked.len(), CAPS.1);
+        assert!(notes.iter().any(|n| n.contains("more than 64 included files")), "{notes:?}");
+        assert!(!files[0].1.contains("include <"), "taming still removes every missing include");
+    }
+
+    #[test]
+    fn blank_scad_template_parses_customizer_params() {
+        let ps = parse_params(BLANK_SCAD);
+        assert_eq!(ps.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["width", "depth", "wall"]);
+        assert!(parse_params("huge = 1e999; // [0:10]").is_empty(), "overflowing literal must not parse as infinity");
+        assert_eq!(crate::api::sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 }

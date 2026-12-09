@@ -80,6 +80,131 @@ fn unit(a: [f32; 3]) -> [f32; 3] {
     if l > 0.0 { [a[0] / l, a[1] / l, a[2] / l] } else { a }
 }
 
+/// Smooth per-corner normals in world space: averages normals of triangles
+/// meeting at the same position when their face normals are within 40 degrees,
+/// keeping sharp edges crisp on cubes while smoothing cylinders and spheres.
+/// Past `CROWD` corners at one vertex, normals are bucketed into spherical grid
+/// cells so fan-capped cones stay O(N).
+pub fn smooth_normals(m: &Mesh) -> Vec<f32> {
+    const CROWD: usize = 64;
+    const GRID: f32 = 4.0;
+    let n = m.tris;
+    let mut flat = vec![0.0f32; n * 9];
+    let mut at: std::collections::HashMap<(i64, i64, i64), Vec<usize>> = std::collections::HashMap::new();
+    for t in 0..n {
+        let b = t * 9;
+        let v0 = [m.pos[b], m.pos[b + 1], m.pos[b + 2]];
+        let v1 = [m.pos[b + 3], m.pos[b + 4], m.pos[b + 5]];
+        let v2 = [m.pos[b + 6], m.pos[b + 7], m.pos[b + 8]];
+        let fnor = unit(cross(sub(v1, v0), sub(v2, v0)));
+        for k in 0..3 {
+            let c = t * 3 + k;
+            flat[c * 3] = fnor[0];
+            flat[c * 3 + 1] = fnor[1];
+            flat[c * 3 + 2] = fnor[2];
+            let p = c * 3;
+            let key = (
+                (f64::from(m.pos[p]) * 1e5).round() as i64,
+                (f64::from(m.pos[p + 1]) * 1e5).round() as i64,
+                (f64::from(m.pos[p + 2]) * 1e5).round() as i64,
+            );
+            at.entry(key).or_default().push(c);
+        }
+    }
+    let cos_thresh = 40.0f32.to_radians().cos();
+    let mut out = vec![0.0f32; n * 9];
+    for l in at.values() {
+        let (sums, dirs): (Vec<[f32; 3]>, Vec<[f32; 3]>) = if l.len() <= CROWD {
+            let v: Vec<[f32; 3]> = l.iter().map(|&d| [flat[d * 3], flat[d * 3 + 1], flat[d * 3 + 2]]).collect();
+            (v.clone(), v)
+        } else {
+            let mut cells: std::collections::HashMap<(i32, i32, i32), [f32; 3]> = std::collections::HashMap::new();
+            for &d in l {
+                let g = [flat[d * 3], flat[d * 3 + 1], flat[d * 3 + 2]];
+                let key = ((g[0] * GRID).round() as i32, (g[1] * GRID).round() as i32, (g[2] * GRID).round() as i32);
+                let cell = cells.entry(key).or_insert([0.0; 3]);
+                cell[0] += g[0];
+                cell[1] += g[1];
+                cell[2] += g[2];
+            }
+            let mut s = Vec::with_capacity(cells.len());
+            let mut d = Vec::with_capacity(cells.len());
+            for cell in cells.into_values() {
+                s.push(cell);
+                d.push(unit(cell));
+            }
+            (s, d)
+        };
+        for &c in l {
+            let f = [flat[c * 3], flat[c * 3 + 1], flat[c * 3 + 2]];
+            let mut acc = [0.0f32; 3];
+            for (sum, dir) in sums.iter().zip(&dirs) {
+                if dot(f, *dir) >= cos_thresh {
+                    acc[0] += sum[0];
+                    acc[1] += sum[1];
+                    acc[2] += sum[2];
+                }
+            }
+            let res = if dot(acc, acc) > 0.0 { unit(acc) } else { f };
+            out[c * 3] = res[0];
+            out[c * 3 + 1] = res[1];
+            out[c * 3 + 2] = res[2];
+        }
+    }
+    out
+}
+
+/// Clips a 2D line segment against `[0, wf] x [0, hf]` using Liang-Barsky,
+/// returning the visible `(t0, t1)` parameter range in `[0.0, 1.0]`.
+fn clip_line_2d(x0: f32, y0: f32, x1: f32, y1: f32, wf: f32, hf: f32) -> Option<(f32, f32)> {
+    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+        return None;
+    }
+    let (dx, dy) = (x1 - x0, y1 - y0);
+    let (mut t0, mut t1) = (0.0f32, 1.0f32);
+    for (p, q) in [(-dx, x0), (dx, wf - x0), (-dy, y0), (dy, hf - y0)] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    (t0 <= t1).then_some((t0, t1))
+}
+
+/// Evaluates the two-sided Blinn-Phong lighting model for a view-space normal and view vector.
+#[inline]
+fn shade_rgb(base: [f32; 3], mut n: [f32; 3], toward: [f32; 3], light: [f32; 3], fill: [f32; 3]) -> [u8; 3] {
+    if dot(n, toward) < 0.0 {
+        n = [-n[0], -n[1], -n[2]];
+    }
+    let d = dot(n, light).max(0.0);
+    let shine = dot(n, unit([light[0] + toward[0], light[1] + toward[1], light[2] + toward[2]])).max(0.0).powi(40) * 0.25;
+    let rim = 0.35 + 0.65 * dot(n, fill).max(0.0) * 0.3;
+    [
+        ((base[0] * (0.32 + 0.68 * d) + base[0] * rim * 0.2 + shine).clamp(0.0, 1.0) * 255.0) as u8,
+        ((base[1] * (0.32 + 0.68 * d) + base[1] * rim * 0.2 + shine).clamp(0.0, 1.0) * 255.0) as u8,
+        ((base[2] * (0.32 + 0.68 * d) + base[2] * rim * 0.2 + shine).clamp(0.0, 1.0) * 255.0) as u8,
+    ]
+}
+
 /// The plate's lines and the two axes, as the web client lays them: a
 /// plate a bit past the part, in squares that grow tenfold with it.
 /// Each is two ends and its colour with how strong it is.
@@ -192,19 +317,66 @@ impl Lens {
         [dot(self.axes[0], d), dot(self.axes[1], d), dot(self.axes[2], d)]
     }
 
+    fn view_dir(&self, d: [f32; 3]) -> [f32; 3] {
+        [dot(self.axes[0], d), dot(self.axes[1], d), dot(self.axes[2], d)]
+    }
+
     fn screen(&self, v: [f32; 3]) -> [f32; 3] {
         [(v[0] * self.f / (self.wf / self.hf) / -v[2] + 1.0) / 2.0 * self.wf, (1.0 - v[1] * self.f / -v[2]) / 2.0 * self.hf, 1.0 / -v[2]]
     }
 
-    /// A triangle in the picture, as the camera sees it and as it lies in the picture, with the
-    /// box of pixels round it. Nothing for one that is behind the camera, flat, or out of the picture.
+    /// Clips a view-space triangle (and its per-vertex normals) against the near
+    /// plane `-v[2] >= self.near` using Sutherland-Hodgman, emitting 0, 1, or 2
+    /// clipped triangles.
     #[allow(clippy::type_complexity)]
-    fn triangle(&self, t: &[f32]) -> Option<([[f32; 3]; 3], [[f32; 3]; 3], f32, [usize; 4])> {
-        let v = [self.view([t[0], t[1], t[2]]), self.view([t[3], t[4], t[5]]), self.view([t[6], t[7], t[8]])];
-        // ponytail: a triangle that reaches behind the camera is left out whole. Cut at the near plane if looking from inside a part matters
-        if v.iter().any(|p| -p[2] < self.near) {
-            return None;
+    fn clip_near(&self, v: [[f32; 3]; 3], n: [[f32; 3]; 3]) -> ([([[f32; 3]; 3], [[f32; 3]; 3]); 2], usize) {
+        if v.iter().all(|p| -p[2] >= self.near) {
+            return ([(v, n), Default::default()], 1);
         }
+        if v.iter().all(|p| -p[2] < self.near) {
+            return (Default::default(), 0);
+        }
+        let mut out_v = [[0.0f32; 3]; 4];
+        let mut out_n = [[0.0f32; 3]; 4];
+        let mut count = 0usize;
+        for (ia, ib) in [(0, 1), (1, 2), (2, 0)] {
+            let (va, vb) = (v[ia], v[ib]);
+            let (na, nb) = (n[ia], n[ib]);
+            let da = -va[2] - self.near;
+            let db = -vb[2] - self.near;
+            let a_in = da >= 0.0;
+            let b_in = db >= 0.0;
+            if a_in && count < 4 {
+                out_v[count] = va;
+                out_n[count] = na;
+                count += 1;
+            }
+            if a_in != b_in && count < 4 {
+                let denom = da - db;
+                let t = if denom.abs() > 1e-12 { (da / denom).clamp(0.0, 1.0) } else { 0.5 };
+                let cv = [va[0] + (vb[0] - va[0]) * t, va[1] + (vb[1] - va[1]) * t, -self.near];
+                if !cv[0].is_finite() || !cv[1].is_finite() {
+                    return (Default::default(), 0);
+                }
+                let cn = unit([na[0] + (nb[0] - na[0]) * t, na[1] + (nb[1] - na[1]) * t, na[2] + (nb[2] - na[2]) * t]);
+                out_v[count] = cv;
+                out_n[count] = cn;
+                count += 1;
+            }
+        }
+        match count {
+            3 => ([([out_v[0], out_v[1], out_v[2]], [out_n[0], out_n[1], out_n[2]]), Default::default()], 1),
+            4 => ([
+                ([out_v[0], out_v[1], out_v[2]], [out_n[0], out_n[1], out_n[2]]),
+                ([out_v[0], out_v[2], out_v[3]], [out_n[0], out_n[2], out_n[3]]),
+            ], 2),
+            _ => (Default::default(), 0),
+        }
+    }
+
+    /// Projects a view-space triangle that is already in front of the near plane,
+    /// returning its screen vertices, signed double area, and clipped pixel box.
+    fn project(&self, v: [[f32; 3]; 3]) -> Option<([[f32; 3]; 3], f32, [usize; 4])> {
         let s = [self.screen(v[0]), self.screen(v[1]), self.screen(v[2])];
         let area = (s[1][0] - s[0][0]) * (s[2][1] - s[0][1]) - (s[2][0] - s[0][0]) * (s[1][1] - s[0][1]);
         if area == 0.0 || !area.is_finite() {
@@ -215,7 +387,24 @@ impl Lens {
         if x0 > x1 || y0 > y1 {
             return None;
         }
-        Some((v, s, area, [x0 as usize, x1 as usize, y0 as usize, y1 as usize]))
+        Some((s, area, [x0 as usize, x1 as usize, y0 as usize, y1 as usize]))
+    }
+
+    /// Projects a world-space triangle with near-plane clipping, returning 0, 1, or 2
+    /// projected triangles.
+    #[allow(clippy::type_complexity)]
+    fn triangles(&self, t: &[f32]) -> ([([[f32; 3]; 3], [[f32; 3]; 3], f32, [usize; 4]); 2], usize) {
+        let v = [self.view([t[0], t[1], t[2]]), self.view([t[3], t[4], t[5]]), self.view([t[6], t[7], t[8]])];
+        let (clipped, n) = self.clip_near(v, [[0.0; 3]; 3]);
+        let mut out = [([[0.0; 3]; 3], [[0.0; 3]; 3], 0.0, [0; 4]); 2];
+        let mut k = 0usize;
+        for (cv, _) in clipped.into_iter().take(n) {
+            if let Some((s, area, b)) = self.project(cv) {
+                out[k] = (cv, s, area, b);
+                k += 1;
+            }
+        }
+        (out, k)
     }
 }
 
@@ -231,15 +420,14 @@ pub fn coarse(m: &Mesh, cam: &Cam, w: usize, h: usize) -> usize {
     }
     let lens = Lens::new(cam, w, h);
     // the box round each triangle, or for a wide one its own size and something for each of its rows (`span`)
-    let tests: f64 = m
-        .pos
-        .chunks_exact(9)
-        .filter_map(|t| lens.triangle(t))
-        .map(|(_, _, area, b)| {
+    let mut tests = 0.0f64;
+    for t in m.pos.chunks_exact(9) {
+        let (tris, n) = lens.triangles(t);
+        for (_, _, area, b) in tris.into_iter().take(n) {
             let (wide, high) = ((b[1] - b[0] + 1) as f64, (b[3] - b[2] + 1) as f64);
-            if b[1] - b[0] < NARROW { wide * high } else { (wide * high).min(f64::from(area.abs()) / 2.0 + 8.0 * high) }
-        })
-        .sum();
+            tests += if b[1] - b[0] < NARROW { wide * high } else { (wide * high).min(f64::from(area.abs()) / 2.0 + 8.0 * high) };
+        }
+    }
     let over = tests / (LAYERS * w as f64 * h as f64);
     // no dot is larger than the picture, and a picture of one pixel is one dot
     if over <= 1.0 { 1 } else { (over.sqrt().ceil() as usize).clamp(1, w.max(h)).max(1) }
@@ -251,12 +439,18 @@ pub fn coarse(m: &Mesh, cam: &Cam, w: usize, h: usize) -> usize {
 /// the reader): all of it is still there, with every face before or
 /// behind another as it should be.
 pub fn render(m: &Mesh, cam: &Cam, w: usize, h: usize) -> Vec<u8> {
+    render_with(m, cam, w, h, None)
+}
+
+/// Renders the part with optional precomputed world-space smooth vertex normals
+/// (`smooth_normals(m)`). Passing `None` renders fast flat shading.
+pub fn render_with(m: &Mesh, cam: &Cam, w: usize, h: usize, smooth_nor: Option<&[f32]>) -> Vec<u8> {
     let dot = coarse(m, cam, w, h);
     if dot <= 1 {
-        return draw(m, cam, w, h);
+        return draw_with(m, cam, w, h, smooth_nor);
     }
     let (sw, sh) = (w.div_ceil(dot), h.div_ceil(dot));
-    let small = draw(m, cam, sw, sh);
+    let small = draw_with(m, cam, sw, sh, smooth_nor);
     let mut px = vec![0u8; w * h * 4];
     for (y, row) in px.chunks_exact_mut(w * 4).enumerate() {
         for (x, p) in row.chunks_exact_mut(4).enumerate() {
@@ -268,7 +462,14 @@ pub fn render(m: &Mesh, cam: &Cam, w: usize, h: usize) -> Vec<u8> {
 }
 
 /// The part drawn pixel by pixel into a picture `w` by `h`.
+#[cfg(test)]
 fn draw(m: &Mesh, cam: &Cam, w: usize, h: usize) -> Vec<u8> {
+    draw_with(m, cam, w, h, None)
+}
+
+/// The part drawn pixel by pixel into a picture `w` by `h`, with optional
+/// smooth per-vertex normals.
+fn draw_with(m: &Mesh, cam: &Cam, w: usize, h: usize, smooth_nor: Option<&[f32]>) -> Vec<u8> {
     let mut px = vec![0u8; w * h * 4];
     if w == 0 || h == 0 {
         return px;
@@ -282,34 +483,82 @@ fn draw(m: &Mesh, cam: &Cam, w: usize, h: usize) -> Vec<u8> {
     // without punching depth holes through faces below `z = 0`.
     let base = [0.93f32, 0.72, 0.2];
     let (light, fill) = (unit([0.4, 0.6, 1.0]), unit([-0.5, -0.3, 0.4]));
-    for t in m.pos.chunks_exact(9) {
-        let Some((v, s, area, [x0, x1, y0, y1])) = lens.triangle(t) else { continue };
-        // one light for the whole face, from its own slope: both sides are lit, as the web client lights them
-        let centre = [(v[0][0] + v[1][0] + v[2][0]) / 3.0, (v[0][1] + v[1][1] + v[2][1]) / 3.0, (v[0][2] + v[1][2] + v[2][2]) / 3.0];
-        let mut n = unit(cross(sub(v[1], v[0]), sub(v[2], v[0])));
-        let toward = unit([-centre[0], -centre[1], -centre[2]]);
-        if dot(n, toward) < 0.0 {
-            n = [-n[0], -n[1], -n[2]];
-        }
-        let d = dot(n, light).max(0.0);
-        let shine = dot(n, unit([light[0] + toward[0], light[1] + toward[1], light[2] + toward[2]])).max(0.0).powi(40) * 0.25;
-        let rim = 0.35 + 0.65 * dot(n, fill).max(0.0) * 0.3;
-        let ink: Vec<u8> = base.iter().map(|c| ((c * (0.32 + 0.68 * d) + c * rim * 0.2 + shine).clamp(0.0, 1.0) * 255.0) as u8).collect();
-        for py in y0..=y1 {
-            let Some((x0, x1)) = span(&s, py, x0, x1) else { continue };
-            for pxl in x0..=x1 {
-                let (cx, cy) = (pxl as f32 + 0.5, py as f32 + 0.5);
-                let w0 = ((s[1][0] - cx) * (s[2][1] - cy) - (s[2][0] - cx) * (s[1][1] - cy)) / area;
-                let w1 = ((s[2][0] - cx) * (s[0][1] - cy) - (s[0][0] - cx) * (s[2][1] - cy)) / area;
-                let w2 = 1.0 - w0 - w1;
-                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                    continue;
+    let smooth = smooth_nor.filter(|sn| sn.len() == m.pos.len());
+    for (ti, t) in m.pos.chunks_exact(9).enumerate() {
+        let v_orig = [lens.view([t[0], t[1], t[2]]), lens.view([t[3], t[4], t[5]]), lens.view([t[6], t[7], t[8]])];
+        if let Some(sn) = smooth {
+            let b = ti * 9;
+            let vn_orig = [
+                lens.view_dir([sn[b], sn[b + 1], sn[b + 2]]),
+                lens.view_dir([sn[b + 3], sn[b + 4], sn[b + 5]]),
+                lens.view_dir([sn[b + 6], sn[b + 7], sn[b + 8]]),
+            ];
+            let (clipped, count) = lens.clip_near(v_orig, vn_orig);
+            for (cv, cn) in clipped.into_iter().take(count) {
+                let Some((s, area, [x0, x1, y0, y1])) = lens.project(cv) else { continue };
+                for py in y0..=y1 {
+                    let Some((rx0, rx1)) = span(&s, py, x0, x1) else { continue };
+                    for pxl in rx0..=rx1 {
+                        let (cx, cy) = (pxl as f32 + 0.5, py as f32 + 0.5);
+                        let w0 = ((s[1][0] - cx) * (s[2][1] - cy) - (s[2][0] - cx) * (s[1][1] - cy)) / area;
+                        let w1 = ((s[2][0] - cx) * (s[0][1] - cy) - (s[0][0] - cx) * (s[2][1] - cy)) / area;
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                            continue;
+                        }
+                        let (p0, p1, p2) = (w0 * s[0][2], w1 * s[1][2], w2 * s[2][2]);
+                        let dz = p0 + p1 + p2;
+                        let at = py * w + pxl;
+                        if dz > depth[at] {
+                            depth[at] = dz;
+                            let n = unit([
+                                p0 * cn[0][0] + p1 * cn[1][0] + p2 * cn[2][0],
+                                p0 * cn[0][1] + p1 * cn[1][1] + p2 * cn[2][1],
+                                p0 * cn[0][2] + p1 * cn[1][2] + p2 * cn[2][2],
+                            ]);
+                            let inv = 1.0 / dz;
+                            let vp = [
+                                (p0 * cv[0][0] + p1 * cv[1][0] + p2 * cv[2][0]) * inv,
+                                (p0 * cv[0][1] + p1 * cv[1][1] + p2 * cv[2][1]) * inv,
+                                (p0 * cv[0][2] + p1 * cv[1][2] + p2 * cv[2][2]) * inv,
+                            ];
+                            let toward = unit([-vp[0], -vp[1], -vp[2]]);
+                            let ink = shade_rgb(base, n, toward, light, fill);
+                            px[at * 4..at * 4 + 4].copy_from_slice(&[ink[0], ink[1], ink[2], 255]);
+                        }
+                    }
                 }
-                let dz = w0 * s[0][2] + w1 * s[1][2] + w2 * s[2][2];
-                let at = py * w + pxl;
-                if dz > depth[at] {
-                    depth[at] = dz;
-                    px[at * 4..at * 4 + 4].copy_from_slice(&[ink[0], ink[1], ink[2], 255]);
+            }
+        } else {
+            let (clipped, count) = lens.clip_near(v_orig, [[0.0; 3]; 3]);
+            if count == 0 {
+                continue;
+            }
+            // Compute the flat face normal once from the unclipped triangle so clipped
+            // sub-triangles share identical shading.
+            let face_n = unit(cross(sub(v_orig[1], v_orig[0]), sub(v_orig[2], v_orig[0])));
+            for (cv, _) in clipped.into_iter().take(count) {
+                let Some((s, area, [x0, x1, y0, y1])) = lens.project(cv) else { continue };
+                let centre = [(cv[0][0] + cv[1][0] + cv[2][0]) / 3.0, (cv[0][1] + cv[1][1] + cv[2][1]) / 3.0, (cv[0][2] + cv[1][2] + cv[2][2]) / 3.0];
+                let toward = unit([-centre[0], -centre[1], -centre[2]]);
+                let ink = shade_rgb(base, face_n, toward, light, fill);
+                for py in y0..=y1 {
+                    let Some((rx0, rx1)) = span(&s, py, x0, x1) else { continue };
+                    for pxl in rx0..=rx1 {
+                        let (cx, cy) = (pxl as f32 + 0.5, py as f32 + 0.5);
+                        let w0 = ((s[1][0] - cx) * (s[2][1] - cy) - (s[2][0] - cx) * (s[1][1] - cy)) / area;
+                        let w1 = ((s[2][0] - cx) * (s[0][1] - cy) - (s[0][0] - cx) * (s[2][1] - cy)) / area;
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                            continue;
+                        }
+                        let dz = w0 * s[0][2] + w1 * s[1][2] + w2 * s[2][2];
+                        let at = py * w + pxl;
+                        if dz > depth[at] {
+                            depth[at] = dz;
+                            px[at * 4..at * 4 + 4].copy_from_slice(&[ink[0], ink[1], ink[2], 255]);
+                        }
+                    }
                 }
             }
         }
@@ -321,20 +570,23 @@ fn draw(m: &Mesh, cam: &Cam, w: usize, h: usize) -> Vec<u8> {
         if -a[2] < near && -b[2] < near {
             continue;
         }
-        for (p, q) in [(0, 1), (1, 0)] {
+        for p in [0, 1] {
             let (pv, qv) = if p == 0 { (a, b) } else { (b, a) };
             if -pv[2] < near {
                 let t = (-near - pv[2]) / (qv[2] - pv[2]);
                 let cut = [pv[0] + (qv[0] - pv[0]) * t, pv[1] + (qv[1] - pv[1]) * t, -near];
                 if p == 0 { a = cut } else { b = cut }
             }
-            let _ = q;
         }
         let (sa, sb) = (screen(a), screen(b));
-        let steps = (sb[0] - sa[0]).abs().max((sb[1] - sa[1]).abs()).ceil().clamp(1.0, 16_384.0) as usize;
+        // Clip in 2D viewport space before stepping so zoomed-in lines never fragment or vanish.
+        let Some((t0, t1)) = clip_line_2d(sa[0], sa[1], sb[0], sb[1], wf, hf) else { continue };
+        let ca = [sa[0] + (sb[0] - sa[0]) * t0, sa[1] + (sb[1] - sa[1]) * t0, sa[2] + (sb[2] - sa[2]) * t0];
+        let cb = [sa[0] + (sb[0] - sa[0]) * t1, sa[1] + (sb[1] - sa[1]) * t1, sa[2] + (sb[2] - sa[2]) * t1];
+        let steps = (cb[0] - ca[0]).abs().max((cb[1] - ca[1]).abs()).ceil().clamp(1.0, 16_384.0) as usize;
         for i in 0..=steps {
             let t = i as f32 / steps as f32;
-            let (sx, sy, d) = (sa[0] + (sb[0] - sa[0]) * t, sa[1] + (sb[1] - sa[1]) * t, sa[2] + (sb[2] - sa[2]) * t);
+            let (sx, sy, d) = (ca[0] + (cb[0] - ca[0]) * t, ca[1] + (cb[1] - ca[1]) * t, ca[2] + (cb[2] - ca[2]) * t);
             if !(sx >= 0.0 && sy >= 0.0 && sx < wf && sy < hf) || !d.is_finite() {
                 continue;
             }
@@ -380,16 +632,18 @@ mod tests {
         let lens = Lens::new(cam, w, h);
         let (mut inside, mut lost) = (0, 0);
         for t in m.pos.chunks_exact(9) {
-            let Some((_, s, area, [x0, x1, y0, y1])) = lens.triangle(t) else { continue };
-            for py in y0..=y1 {
-                let row = span(&s, py, x0, x1);
-                for pxl in x0..=x1 {
-                    let (cx, cy) = (pxl as f32 + 0.5, py as f32 + 0.5);
-                    let w0 = ((s[1][0] - cx) * (s[2][1] - cy) - (s[2][0] - cx) * (s[1][1] - cy)) / area;
-                    let w1 = ((s[2][0] - cx) * (s[0][1] - cy) - (s[0][0] - cx) * (s[2][1] - cy)) / area;
-                    if w0 >= 0.0 && w1 >= 0.0 && 1.0 - w0 - w1 >= 0.0 {
-                        inside += 1;
-                        lost += usize::from(!row.is_some_and(|(a, z)| (a..=z).contains(&pxl)));
+            let (tris, n) = lens.triangles(t);
+            for (_, s, area, [x0, x1, y0, y1]) in tris.into_iter().take(n) {
+                for py in y0..=y1 {
+                    let row = span(&s, py, x0, x1);
+                    for pxl in x0..=x1 {
+                        let (cx, cy) = (pxl as f32 + 0.5, py as f32 + 0.5);
+                        let w0 = ((s[1][0] - cx) * (s[2][1] - cy) - (s[2][0] - cx) * (s[1][1] - cy)) / area;
+                        let w1 = ((s[2][0] - cx) * (s[0][1] - cy) - (s[0][0] - cx) * (s[2][1] - cy)) / area;
+                        if w0 >= 0.0 && w1 >= 0.0 && 1.0 - w0 - w1 >= 0.0 {
+                            inside += 1;
+                            lost += usize::from(!row.is_some_and(|(a, z)| (a..=z).contains(&pxl)));
+                        }
                     }
                 }
             }
@@ -556,5 +810,90 @@ mod tests {
                 assert_eq!(at(&px, w, x, y)[3], 255, "grid punched hole at ({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn near_plane_clipping_keeps_partial_triangles_visible() {
+        // Camera at (0, -5, 0) looking along +Y at (0, 0, 0), near = 0.01.
+        let cam = Cam { th: -std::f32::consts::FRAC_PI_2, ph: std::f32::consts::FRAC_PI_2, r: 5.0, t: [0.0, 0.0, 0.0] };
+        let lens = Lens::new(&cam, 120, 80);
+        // 2 vertices in front (-z >= near), 1 behind (-z < near) -> 2 clipped triangles.
+        let (_, n2) = lens.clip_near([[-2.0, -2.0, -5.0], [2.0, -2.0, -5.0], [0.0, 2.0, 5.0]], [[0.0, 0.0, 1.0]; 3]);
+        assert_eq!(n2, 2);
+        // 1 vertex in front, 2 behind -> 1 clipped triangle.
+        let (_, n1) = lens.clip_near([[0.0, 0.0, -5.0], [-2.0, 2.0, 5.0], [2.0, 2.0, 5.0]], [[0.0, 0.0, 1.0]; 3]);
+        assert_eq!(n1, 1);
+        // All 3 behind -> 0 clipped triangles.
+        let (_, n0) = lens.clip_near([[0.0, 0.0, 2.0], [1.0, 0.0, 2.0], [0.0, 1.0, 2.0]], [[0.0, 0.0, 1.0]; 3]);
+        assert_eq!(n0, 0);
+
+        // Render a mesh whose single triangle has 2 vertices in front (y = 5) and 1 behind the camera (y = -10).
+        let m = Mesh {
+            tris: 1,
+            pos: vec![-5.0, 5.0, -5.0, 5.0, 5.0, -5.0, 0.0, -10.0, 5.0],
+            min: [-5.0, -10.0, -5.0],
+            max: [5.0, 5.0, 5.0],
+        };
+        let px = render(&m, &cam, 120, 80);
+        let solid = px.chunks_exact(4).filter(|p| p[3] == 255).count();
+        assert!(solid > 1000, "near-clipped triangle must remain visible, got {solid} pixels");
+    }
+
+    #[test]
+    fn zoomed_in_grid_lines_do_not_fragment() {
+        // Large part offset away from y = 0 so the plate spans ~1000 mm (unclipped screen span > 200k px)
+        // while leaving the red X axis at y = 0 completely unobstructed.
+        let m = Mesh {
+            tris: 1,
+            pos: vec![0.0, 100.0, 0.0, 1000.0, 100.0, 0.0, 500.0, 1100.0, 10.0],
+            min: [0.0, 100.0, 0.0],
+            max: [1000.0, 1100.0, 10.0],
+        };
+        let cam = Cam { th: -std::f32::consts::FRAC_PI_2, ph: 0.35, r: 0.2, t: [5.0, 0.0, 0.0] };
+        let (w, h) = (200, 120);
+        let px = render(&m, &cam, w, h);
+        // The red X axis runs horizontally across the viewport; every column must have a red-tinted pixel.
+        let red_cols = (10..w - 10)
+            .filter(|&x| (0..h).any(|y| {
+                let p = at(&px, w, x, y);
+                p[3] > 0 && p[0] > 180 && p[1] < 100 && p[2] < 100
+            }))
+            .count();
+        assert_eq!(red_cols, w - 20, "zoomed-in axis line must be unbroken across all columns");
+    }
+
+    #[test]
+    fn smooth_shading_keeps_cube_sharp_and_smooths_cylinder() {
+        // Cube has 90-degree edges: smooth normals match flat normals so only 3 distinct face colors appear.
+        let c = cube(20.0, 20.0, 20.0);
+        let mut cam = Cam::default();
+        cam.fit(&c);
+        let sn_cube = smooth_normals(&c);
+        let px_cube = render_with(&c, &cam, 160, 120, Some(&sn_cube));
+        let colors_cube: std::collections::HashSet<[u8; 3]> = px_cube.chunks_exact(4).filter(|p| p[3] == 255).map(|p| [p[0], p[1], p[2]]).collect();
+        assert!(colors_cube.len() <= 6, "cube faces must keep sharp edges under 40-degree crease angle, got {}", colors_cube.len());
+
+        // 16-sided open cylinder: adjacent faces meet at 22.5 degrees (< 40 degrees), so smooth shading
+        // produces far more unique shades (continuous gradient) than flat shading (at most ~8 visible facets).
+        let segs = 16usize;
+        let mut pos = Vec::new();
+        for i in 0..segs {
+            let a0 = i as f32 / segs as f32 * std::f32::consts::TAU;
+            let a1 = (i + 1) as f32 / segs as f32 * std::f32::consts::TAU;
+            let (x0, y0) = (a0.cos() * 10.0, a0.sin() * 10.0);
+            let (x1, y1) = (a1.cos() * 10.0, a1.sin() * 10.0);
+            pos.extend([x0, y0, 0.0, x1, y1, 0.0, x1, y1, 20.0]);
+            pos.extend([x0, y0, 0.0, x1, y1, 20.0, x0, y0, 20.0]);
+        }
+        let cyl = Mesh { tris: segs * 2, pos, min: [-10.0, -10.0, 0.0], max: [10.0, 10.0, 20.0] };
+        let mut cam = Cam::default();
+        cam.fit(&cyl);
+        let px_flat = render(&cyl, &cam, 160, 120);
+        let sn_cyl = smooth_normals(&cyl);
+        let px_smooth = render_with(&cyl, &cam, 160, 120, Some(&sn_cyl));
+        let shades = |px: &[u8]| -> usize {
+            px.chunks_exact(4).filter(|p| p[3] == 255).map(|p| [p[0], p[1], p[2]]).collect::<std::collections::HashSet<_>>().len()
+        };
+        assert!(shades(&px_smooth) > shades(&px_flat) * 2, "smooth shading should produce continuous gradients: smooth={} flat={}", shades(&px_smooth), shades(&px_flat));
     }
 }

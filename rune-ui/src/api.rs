@@ -1722,6 +1722,63 @@ pub(crate) fn make_temp_dir(prefix: &str) -> Result<std::path::PathBuf, String> 
     Err("could not create a temporary folder".into())
 }
 
+/// Pure-Rust FIPS 180-4 SHA-256 hex digest (used on all platforms including Windows and wasm32).
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    h.iter().map(|v| format!("{v:08x}")).collect()
+}
+
 /// Writes a file only its owner reads, whole or not at all: beside it first, then moved into place.
 pub fn write_private(p: &std::path::Path, body: &[u8]) -> Result<(), String> {
     use std::io::Write;
@@ -2142,6 +2199,9 @@ pub struct ScadStatus {
     pub size: u64,
     #[serde(default)]
     pub have: Option<String>,
+    /// Map of installed runtime file name to SHA-256 hex digest.
+    #[serde(default)]
+    pub files: Option<std::collections::HashMap<String, String>>,
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
@@ -2152,6 +2212,14 @@ pub struct ScadStatus {
 }
 
 impl ScadStatus {
+    /// Whether the ship currently has both `openscad.wasm` and `openscad.js` installed.
+    pub fn ready(&self) -> bool {
+        self.have.as_deref().is_some_and(|h| !h.is_empty())
+            && self.files.as_ref().is_some_and(|f| {
+                f.get("openscad.wasm").is_some_and(|h| !h.is_empty())
+                    && f.get("openscad.js").is_some_and(|h| !h.is_empty())
+            })
+    }
     /// The runtime's state in the ship's settings page's words, the label
     /// of the button that installs or updates it when one is offered, and
     /// whether it can be uninstalled.
@@ -3334,6 +3402,70 @@ impl Conn {
     /// Starts the ship fetching the runtime (`install`), or drops it. The install runs on: its state is read with `scad_status`.
     pub fn scad_runtime(&self, install: bool) -> Result<(), String> {
         self.call("POST", if install { "scad-install" } else { "scad-uninstall" }, Some("")).map(drop)
+    }
+
+    /// URL of one installed OpenSCAD runtime asset on this ship (`/apps/lattice/scad/<name>?h=<hash>`).
+    pub fn scad_file_url(&self, name: &str, hash: Option<&str>) -> String {
+        let base = format!("{}/apps/lattice/scad/{}", self.url.trim_end_matches('/'), enc(name));
+        match hash.filter(|h| !h.is_empty()) {
+            Some(h) => format!("{base}?h={}", enc(h)),
+            None => base,
+        }
+    }
+
+    /// Fetches one installed OpenSCAD runtime file from `/apps/lattice/scad/<name>`,
+    /// verifies its SHA-256 against `expected_sha` when provided, and gunzips it
+    /// when served with gzip encoding or gzip magic bytes.
+    pub fn scad_file(&self, name: &str, expected_sha: Option<&str>) -> Result<Vec<u8>, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (name, expected_sha);
+            Err("browser build loads OpenSCAD runtime via Web Worker".into())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            const MAX_WIRE: u64 = 16 * 1024 * 1024;
+            const MAX_RAW: u64 = 32 * 1024 * 1024;
+            let url = self.scad_file_url(name, expected_sha);
+            let res = ship_agent()
+                .get(&url)
+                .timeout(Duration::from_secs(60))
+                .set("cookie", &self.cookie)
+                .call()
+                .map_err(|e| match e {
+                    ureq::Error::Status(code, _) => format!("{name}: HTTP {code}"),
+                    e => format!("{name}: {e}"),
+                })?;
+            if (300..400).contains(&res.status()) {
+                return Err(format!("{name}: HTTP {}", res.status()));
+            }
+            let gzipped = res.header("content-encoding").is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
+            let mut wire = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(res.into_reader(), MAX_WIRE + 1), &mut wire).map_err(|e| format!("{name}: {e}"))?;
+            if wire.len() as u64 > MAX_WIRE {
+                return Err(format!("{name}: exceeds 16 MB download limit"));
+            }
+            if let Some(want) = expected_sha {
+                if want.is_empty() {
+                    return Err(format!("{name}: missing SHA-256 pin"));
+                }
+                let got = sha256_hex(&wire);
+                if got != want {
+                    return Err(format!("{name}: SHA-256 mismatch (expected {want}, got {got})"));
+                }
+            }
+            if gzipped || wire.starts_with(&[0x1f, 0x8b]) {
+                let mut dec = flate2::read::GzDecoder::new(wire.as_slice());
+                let mut out = Vec::new();
+                std::io::Read::read_to_end(&mut std::io::Read::take(&mut dec, MAX_RAW + 1), &mut out).map_err(|e| format!("{name}: gunzip failed: {e}"))?;
+                if out.len() as u64 > MAX_RAW {
+                    return Err(format!("{name}: exceeds 32 MB uncompressed limit"));
+                }
+                Ok(out)
+            } else {
+                Ok(wire)
+            }
+        }
     }
 
     /// Whether %obelisk is installed and the Commons mirror on.
@@ -6611,7 +6743,7 @@ mod tests {
 
     #[test]
     fn the_runtime_and_the_token_are_said_as_the_ships_page_says_them() {
-        let st = |have: Option<&str>, busy, source, error: Option<&str>| ScadStatus { pin: "2026.05".into(), size: 4_260_000, have: have.map(str::to_owned), error: error.map(str::to_owned), busy, source };
+        let st = |have: Option<&str>, busy, source, error: Option<&str>| ScadStatus { pin: "2026.05".into(), size: 4_260_000, have: have.map(str::to_owned), files: None, error: error.map(str::to_owned), busy, source };
         assert_eq!(st(None, false, true, None).says(), ("Not installed.".into(), Some("Install (4.3 MB)".into()), false));
         assert_eq!(st(None, false, true, Some("fetch failed")).says().0, "Not installed: fetch failed");
         assert_eq!(st(None, false, false, None).says(), ("This build of lattice names no address to install from.".into(), None, false));
