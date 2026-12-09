@@ -90,6 +90,9 @@ fn kill_and_reap(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+const PDF_CSP: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:\">";
+const PDF_CSS: &str = "<style>\n@page { margin: 18mm 16mm; }\nbody { font: 11pt/1.5 system-ui, sans-serif; color: #111; max-width: 46em; margin: 0 auto; }\nh1, h2, h3 { line-height: 1.2; break-after: avoid; }\npre, code { font: 9.5pt/1.4 ui-monospace, monospace; }\npre { background: #f4f4f4; padding: 8pt; border-radius: 4pt; white-space: pre-wrap; overflow-wrap: anywhere; break-inside: avoid; }\ntable { border-collapse: collapse; }\nth, td { border: 0.5pt solid #999; padding: 3pt 6pt; text-align: left; }\nimg { max-width: 100%; }\na { color: inherit; }\nblockquote { margin-left: 0; padding-left: 10pt; border-left: 2pt solid #bbb; color: #444; }\n</style>";
+
 /// The document that is printed. A policy comes first in it, so nothing
 /// but the document is loaded: no script runs, and an image on another
 /// site (which would learn the reader's address) or in the reader's own
@@ -98,9 +101,286 @@ fn kill_and_reap(child: &mut std::process::Child) {
 pub fn document(title: &str, html: &str) -> String {
     let body = strip_meta(html);
     format!(
-        "<!doctype html>\n<html><head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:\">\n<meta charset=\"utf-8\"><title>{}</title>\n<style>\n@page {{ margin: 18mm 16mm; }}\nbody {{ font: 11pt/1.5 system-ui, sans-serif; color: #111; max-width: 46em; margin: 0 auto; }}\nh1, h2, h3 {{ line-height: 1.2; break-after: avoid; }}\npre, code {{ font: 9.5pt/1.4 ui-monospace, monospace; }}\npre {{ background: #f4f4f4; padding: 8pt; border-radius: 4pt; white-space: pre-wrap; overflow-wrap: anywhere; break-inside: avoid; }}\ntable {{ border-collapse: collapse; }}\nth, td {{ border: 0.5pt solid #999; padding: 3pt 6pt; text-align: left; }}\nimg {{ max-width: 100%; }}\na {{ color: inherit; }}\nblockquote {{ margin-left: 0; padding-left: 10pt; border-left: 2pt solid #bbb; color: #444; }}\n</style></head>\n<body>\n{body}\n</body></html>\n",
+        "<!doctype html>\n<html><head>{PDF_CSP}\n<meta charset=\"utf-8\"><title>{}</title>\n{PDF_CSS}</head>\n<body>\n{body}\n</body></html>\n",
         esc(title)
     )
+}
+
+/// Strips any leading `<!doctype ...>` declaration so `seal_or_document` can prepend
+/// one canonical `<!doctype html>` followed immediately by `PDF_CSP` before any HTML
+/// content, ensuring browsers always place the CSP `<meta>` inside `<head>` even when
+/// the input contains `<header>`, `<!-- <head> -->`, or markup before `<head>`.
+fn strip_leading_doctype(html: &str) -> &str {
+    let trimmed = html.trim_start();
+    if trimmed.as_bytes().get(..9).is_some_and(|h| h.eq_ignore_ascii_case(b"<!doctype")) {
+        if let Some(gt) = trimmed.find('>') {
+            return trimmed[gt + 1..].trim_start();
+        }
+    }
+    trimmed
+}
+
+/// Seals a fragment or an already-complete HTML document (such as the ship's
+/// `/apps/lattice/f/<name>` output) without nesting a second `<!doctype html>`.
+pub fn seal_or_document(title: &str, html: &str) -> String {
+    let clean = strip_meta(html);
+    let low = clean.to_ascii_lowercase();
+    if low.contains("<!doctype") || low.contains("<html") || low.contains("<head") || low.contains("<body") {
+        let rest = strip_leading_doctype(&clean);
+        return format!("<!doctype html>\n{PDF_CSP}\n<meta charset=\"utf-8\">\n<style>@page {{ margin: 18mm 16mm; }}</style>\n{rest}");
+    }
+    document(title, &clean)
+}
+
+/// Case-insensitively escapes `</style` inside inlined CSS so stylesheets cannot break
+/// out of `<style>` blocks regardless of casing (`</Style`, `</sTyLe`, etc.).
+fn escape_style_close(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut i = 0;
+    let bytes = css.as_bytes();
+    while i < bytes.len() {
+        if i + 7 <= bytes.len() && bytes[i..i + 7].eq_ignore_ascii_case(b"</style") {
+            out.push_str("<\\/");
+            out.push_str(&css[i + 2..i + 7]);
+            i += 7;
+        } else {
+            let ch = css[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Sniffs a safe image MIME type from raw bytes for `data:` URI inlining.
+fn sniff_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"BM") {
+        "image/bmp"
+    } else if std::str::from_utf8(bytes).is_ok_and(|s| s.trim_start().starts_with("<svg") || s.contains("<svg")) {
+        "image/svg+xml"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Extracts the value of an HTML attribute `want` inside a single start tag.
+fn attr_val(tag: &str, want: &str) -> Option<(usize, usize, String)> {
+    let bytes = tag.as_bytes();
+    let mut i = 1;
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+        i += 1;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' {
+            break;
+        }
+        let ns = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'=' | b'>' | b'/') {
+            i += 1;
+        }
+        let name = &tag[ns..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let (vs, ve) = if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let s = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let e = i;
+                if i < bytes.len() {
+                    i += 1;
+                }
+                (s, e)
+            } else {
+                let s = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                (s, i)
+            };
+            if name.eq_ignore_ascii_case(want) {
+                let val = tag[vs..ve].replace("&amp;", "&").replace("&quot;", "\"");
+                return Some((vs, ve, val));
+            }
+        }
+    }
+    None
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// Inlines same-origin ship `<img>` sources as `data:` URIs and same-origin
+/// `<link rel="stylesheet">` tags as `<style>` blocks so headless Chromium can
+/// render them under `default-src 'none'; img-src data:; style-src 'unsafe-inline'`.
+pub fn inline_assets(html: &str, mut fetch: impl FnMut(&str) -> Option<Vec<u8>>) -> String {
+    const MAX_ASSET: usize = 4 << 20;
+    const MAX_COUNT: usize = 24;
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0;
+    let mut fetched = 0usize;
+    while let Some(rel) = html[i..].find('<') {
+        let lt = i + rel;
+        out.push_str(&html[i..lt]);
+        let Some(end) = crate::odf::tag_end(html, lt) else {
+            out.push_str(&html[lt..]);
+            return out;
+        };
+        let tag = &html[lt..end];
+        let tag_name = tag[1..].split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>').next().unwrap_or("");
+        if fetched < MAX_COUNT && tag_name.eq_ignore_ascii_case("img") {
+            if let Some((vs, ve, src)) = attr_val(tag, "src")
+                && crate::md::ship_image_ok(&src)
+            {
+                fetched += 1;
+                if let Some(bytes) = fetch(&src).filter(|b| !b.is_empty() && b.len() <= MAX_ASSET) {
+                    let mime = sniff_image_mime(&bytes);
+                    let b64 = encode_base64(&bytes);
+                    out.push_str(&tag[..vs]);
+                    out.push_str("data:");
+                    out.push_str(mime);
+                    out.push_str(";base64,");
+                    out.push_str(&b64);
+                    out.push_str(&tag[ve..]);
+                    i = end;
+                    continue;
+                }
+            }
+        } else if fetched < MAX_COUNT && tag_name.eq_ignore_ascii_case("link") {
+            let is_css = attr_val(tag, "rel").is_some_and(|(_, _, r)| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet")));
+            if is_css
+                && let Some((_, _, href)) = attr_val(tag, "href")
+                && crate::md::ship_image_ok(&href)
+            {
+                fetched += 1;
+                if let Some(bytes) = fetch(&href).filter(|b| !b.is_empty() && b.len() <= MAX_ASSET)
+                    && let Ok(css) = String::from_utf8(bytes)
+                {
+                    let safe_css = escape_style_close(&css);
+                    out.push_str("<style>\n");
+                    out.push_str(&safe_css);
+                    out.push_str("\n</style>");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        out.push_str(tag);
+        i = end;
+    }
+    out.push_str(&html[i..]);
+    out
+}
+
+/// Renders Markdown text into safe HTML for local PDF export (memories, remote pages,
+/// or offline exports where the ship's `/apps/lattice/f/<name>` route does not apply).
+pub fn markdown_html(src: &str) -> String {
+    use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+    let mut opts = Options::empty();
+    opts.insert(Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS);
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut in_head = false;
+    for ev in Parser::new_ext(src, opts) {
+        match ev {
+            Event::Start(Tag::Paragraph) => out.push_str("<p>"),
+            Event::End(TagEnd::Paragraph) => out.push_str("</p>\n"),
+            Event::Start(Tag::Heading { level, .. }) => out.push_str(&format!("<h{}>", level as u8)),
+            Event::End(TagEnd::Heading(level)) => out.push_str(&format!("</h{}>\n", level as u8)),
+            Event::Start(Tag::BlockQuote(_)) => out.push_str("<blockquote>\n"),
+            Event::End(TagEnd::BlockQuote(_)) => out.push_str("</blockquote>\n"),
+            Event::Start(Tag::CodeBlock(kind)) => {
+                let lang = match kind {
+                    CodeBlockKind::Fenced(l) => l.split_whitespace().next().unwrap_or("").to_owned(),
+                    CodeBlockKind::Indented => String::new(),
+                };
+                if lang.is_empty() {
+                    out.push_str("<pre><code>");
+                } else {
+                    out.push_str(&format!("<pre><code class=\"language-{}\">", esc(&lang)));
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => out.push_str("</code></pre>\n"),
+            Event::Start(Tag::List(None)) => out.push_str("<ul>\n"),
+            Event::End(TagEnd::List(false)) => out.push_str("</ul>\n"),
+            Event::Start(Tag::List(Some(start))) => {
+                if start == 1 {
+                    out.push_str("<ol>\n");
+                } else {
+                    out.push_str(&format!("<ol start=\"{start}\">\n"));
+                }
+            }
+            Event::End(TagEnd::List(true)) => out.push_str("</ol>\n"),
+            Event::Start(Tag::Item) => out.push_str("<li>"),
+            Event::End(TagEnd::Item) => out.push_str("</li>\n"),
+            Event::Start(Tag::Table(_)) => out.push_str("<table>\n"),
+            Event::End(TagEnd::Table) => out.push_str("</table>\n"),
+            Event::Start(Tag::TableHead) => {
+                in_head = true;
+                out.push_str("<thead><tr>");
+            }
+            Event::End(TagEnd::TableHead) => {
+                in_head = false;
+                out.push_str("</tr></thead>\n<tbody>\n");
+            }
+            Event::Start(Tag::TableRow) => out.push_str("<tr>"),
+            Event::End(TagEnd::TableRow) => out.push_str("</tr>\n"),
+            Event::Start(Tag::TableCell) => out.push_str(if in_head { "<th>" } else { "<td>" }),
+            Event::End(TagEnd::TableCell) => out.push_str(if in_head { "</th>" } else { "</td>" }),
+            Event::Start(Tag::Emphasis) => out.push_str("<em>"),
+            Event::End(TagEnd::Emphasis) => out.push_str("</em>"),
+            Event::Start(Tag::Strong) => out.push_str("<strong>"),
+            Event::End(TagEnd::Strong) => out.push_str("</strong>"),
+            Event::Start(Tag::Strikethrough) => out.push_str("<del>"),
+            Event::End(TagEnd::Strikethrough) => out.push_str("</del>"),
+            Event::Start(Tag::Link { dest_url, .. }) => out.push_str(&format!("<a href=\"{}\">", esc(&dest_url))),
+            Event::End(TagEnd::Link) => out.push_str("</a>"),
+            Event::Start(Tag::Image { dest_url, .. }) => out.push_str(&format!("<img src=\"{}\" alt=\"", esc(&dest_url))),
+            Event::End(TagEnd::Image) => out.push_str("\">"),
+            Event::Text(t) => out.push_str(&esc(&t)),
+            Event::Code(t) => out.push_str(&format!("<code>{}</code>", esc(&t))),
+            Event::SoftBreak => out.push('\n'),
+            Event::HardBreak => out.push_str("<br>\n"),
+            Event::Rule => out.push_str("<hr>\n"),
+            Event::TaskListMarker(done) => out.push_str(if done { "<input type=\"checkbox\" checked disabled> " } else { "<input type=\"checkbox\" disabled> " }),
+            _ => {}
+        }
+    }
+    if out.contains("<tbody>\n") && !out.ends_with("</tbody>\n</table>\n") {
+        out = out.replace("</table>\n", "</tbody>\n</table>\n");
+    }
+    out
 }
 
 /// A page with no rendering of its own, as its source.
@@ -108,10 +388,20 @@ pub fn source(body: &str) -> String {
     format!("<pre>{}</pre>", esc(body))
 }
 
-/// A browser that prints to PDF, found on the path or in standard macOS app bundles.
+/// A browser that prints to PDF, found on the path or in standard macOS/Windows install locations.
 pub fn browser() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PATH") {
-        if let Some(found) = ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome"]
+        if let Some(found) = [
+            "chromium",
+            "chromium-browser",
+            "google-chrome",
+            "google-chrome-stable",
+            "chrome",
+            "brave",
+            "brave-browser",
+            "microsoft-edge",
+            "microsoft-edge-stable",
+        ]
             .iter()
             .find_map(|name| std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file()))
         {
@@ -136,6 +426,25 @@ pub fn browser() -> Option<PathBuf> {
                 && user.is_file()
             {
                 return Some(user);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        const WIN_APPS: &[&str] = &[
+            "Google\\Chrome\\Application\\chrome.exe",
+            "Chromium\\Application\\chrome.exe",
+            "BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+            "Microsoft\\Edge\\Application\\msedge.exe",
+        ];
+        for env in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(env).map(PathBuf::from) {
+                for rel in WIN_APPS {
+                    let cand = base.join(rel);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
             }
         }
     }
@@ -265,6 +574,55 @@ mod tests {
         let err = print(&fake, "<p>x</p>", &out).unwrap_err();
         assert!(err.contains("missing-pdf-reason found=1"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seal_or_document_and_inline_assets_handle_full_docs_and_ship_images() {
+        let full = "<!doctype html><html><head><meta http-equiv=\"refresh\" content=\"0;url=https://x.org\"><title>T</title></head><body><img src=\"/apps/lattice/f/pic?data\"><img src=\"/apps/lattice/clip?url=https://evil.example\"><link rel=\"stylesheet\" href=\"/apps/lattice/style.css\"></body></html>";
+        let inlined = inline_assets(full, |src| match src {
+            "/apps/lattice/f/pic?data" => Some(b"\x89PNG\r\n\x1a\nPNGDATA".to_vec()),
+            "/apps/lattice/style.css" => Some(b"body { color: #222; }".to_vec()),
+            other => panic!("must not fetch unsafe URL: {other}"),
+        });
+        assert!(inlined.contains("data:image/png;base64,"), "{inlined}");
+        assert!(inlined.contains("<style>\nbody { color: #222; }\n</style>"), "{inlined}");
+        assert!(!inlined.contains("data:application/octet-stream"), "{inlined}");
+
+        let sealed = seal_or_document("T", &inlined);
+        assert_eq!(sealed.matches("<!doctype html>").count(), 1, "must not double-wrap full HTML docs: {sealed}");
+        assert!(sealed.starts_with(&format!("<!doctype html>\n{PDF_CSP}")), "CSP must precede all document markup: {sealed}");
+        assert!(!sealed.contains("refresh"));
+
+        // Hostile markup trying to push CSP into <body> or a comment must still get CSP first.
+        for hostile in [
+            "<header>hi</header><script>alert(1)</script>",
+            "<!-- <head> --><script>alert(1)</script>",
+            "<img src=\"http://1.2.3.4/x\"><head></head>",
+            "<!DOCTYPE HTML><header></header><script>x()</script>",
+        ] {
+            let s = seal_or_document("Hostile", hostile);
+            let csp_pos = s.find(PDF_CSP).expect("CSP present");
+            let body_pos = s.find("<header").or_else(|| s.find("<!--")).or_else(|| s.find("<img")).unwrap();
+            assert!(csp_pos < body_pos, "CSP must come before hostile markup in: {s}");
+        }
+        // Multi-byte UTF-8 straddling byte 9 must never panic in strip_leading_doctype.
+        let utf8_doc = seal_or_document("UTF-8", "<i>x\u{65e5}\u{672c}</i><body>hi</body>");
+        assert!(utf8_doc.starts_with(&format!("<!doctype html>\n{PDF_CSP}")));
+        assert!(utf8_doc.contains("<i>x\u{65e5}\u{672c}</i>"));
+
+        // Case-insensitive </Style escaping and attempt-based MAX_COUNT cap.
+        let mixed_css = inline_assets("<link rel=\"stylesheet\" href=\"/apps/lattice/a.css\">", |_| Some(b"</Style><script>x</script>".to_vec()));
+        assert!(!mixed_css.contains("</Style>"), "mixed-case </Style must be escaped: {mixed_css}");
+        let mut attempts = 0usize;
+        let many_imgs: String = (0..40).map(|i| format!("<img src=\"/apps/lattice/miss{i}.png\">")).collect();
+        let _ = inline_assets(&many_imgs, |_| {
+            attempts += 1;
+            None
+        });
+        assert_eq!(attempts, 24, "failed fetch attempts must count toward MAX_COUNT");
+
+        let md = markdown_html("# Hi\n\n- [x] done\n");
+        assert!(md.contains("<h1>Hi</h1>") && md.contains("checkbox"), "{md}");
     }
 
     /// With a browser installed: a document prints, and what it points at outside is not fetched.

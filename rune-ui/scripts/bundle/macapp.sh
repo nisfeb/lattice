@@ -53,6 +53,17 @@ cat > "$app/Contents/Info.plist" <<PLIST
 	<true/>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>Urbit address</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>urb</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>
 PLIST

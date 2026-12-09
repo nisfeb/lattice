@@ -16,10 +16,16 @@ impl Sheet {
     }
 }
 
+/// Blank flat ODS template used for new spreadsheets and CSV import.
+pub const BLANK_FODS: &str = include_str!("../../ui-src/sheet/blank.fods");
+
+/// Size threshold above which a spreadsheet opens read-only (2 MB, matching the web client).
+pub const BIG_BYTES: usize = 2 * 1024 * 1024;
+
 /// The most rows and columns read. A sheet "filled" to its last row with
 /// one repeated empty cell is common, and is not a million rows of text.
-const MAX_ROWS: usize = 5000;
-const MAX_COLS: usize = 256;
+pub const MAX_ROWS: usize = 5000;
+pub const MAX_COLS: usize = 1024;
 
 /// A column's letters: A to Z, then AA and on.
 pub fn column_name(mut i: usize) -> String {
@@ -717,14 +723,29 @@ pub struct MCell {
     pub st: Option<String>,
     /// It lies under a merged cell.
     pub covered: bool,
+    /// Columns spanned by a merged cell (1 when not merged).
+    pub cs: usize,
+    /// Rows spanned by a merged cell (1 when not merged).
+    pub rs: usize,
     /// Its formula was entered as an array formula, worked out cell by cell over its ranges.
     pub array: bool,
     /// How far an array formula's results spread from the cell: rows, then columns.
     pub spill: (usize, usize),
 }
 
+impl MCell {
+    pub fn col_span(&self) -> usize {
+        self.cs.max(1)
+    }
+
+    pub fn row_span(&self) -> usize {
+        self.rs.max(1)
+    }
+}
+
 pub struct MRow {
     pub rep: usize,
+    pub style: Option<String>,
     pub cells: Vec<MCell>,
 }
 
@@ -737,6 +758,9 @@ pub struct MSheet {
     pub col_styles: Vec<(usize, Option<String>)>,
     /// The row each run of rows starts at, for finding a row without walking them all.
     starts: Vec<usize>,
+    /// Merged cell rectangles `(anchor_r, anchor_c, row_span, col_span)` stored compactly
+    /// (`O(num_merges)` memory rather than expanding every covered cell into a HashMap).
+    merges: Vec<(usize, usize, usize, usize)>,
 }
 
 /// A named range or named expression stored in `<table:named-expressions>`.
@@ -750,6 +774,8 @@ pub enum Named {
 pub struct Book {
     pub sheets: Vec<MSheet>,
     pub null_date: f64,
+    /// Whether `<table:tracked-changes>` is present on `<office:spreadsheet>`.
+    pub tracked: bool,
     /// Named ranges and expressions keyed by `(scope, lower-case name)` where `Some(si)` is sheet-local and `None` is workbook-global.
     pub names: std::collections::HashMap<(Option<usize>, String), Named>,
 }
@@ -770,16 +796,112 @@ impl Book {
         col.and_then(|(_, st)| st.clone()).unwrap_or_else(|| "Default".to_owned())
     }
 
+    /// The row style name (`table:style-name`) for row `r` on sheet `s`, if any.
+    pub fn row_style_at(&self, s: usize, r: usize) -> Option<&str> {
+        let sh = self.sheets.get(s)?;
+        let idx = sh.starts.partition_point(|at| *at <= r).checked_sub(1)?;
+        let row = sh.rows.get(idx)?;
+        if r < sh.starts[idx].saturating_add(row.rep) {
+            row.style.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// The column style name (`table:style-name`) for column `c` on sheet `s`, if any.
+    pub fn col_style_at(&self, s: usize, c: usize) -> Option<&str> {
+        let sh = self.sheets.get(s)?;
+        let mut seen = 0usize;
+        let run = sh.col_styles.iter().find(|(rep, _)| {
+            seen = seen.saturating_add(*rep);
+            c < seen
+        })?;
+        run.1.as_deref()
+    }
+
+    /// If `(r, c)` is a covered cell inside a merged region, returns the top-left
+    /// anchor `(anchor_r, anchor_c)`. Fast O(1) check on non-covered cells; scans
+    /// the compact merge-rectangle list only when the cell is covered.
+    pub fn merge_anchor(&self, s: usize, r: usize, c: usize) -> (usize, usize) {
+        let Some(sh) = self.sheets.get(s) else { return (r, c) };
+        if sh.merges.is_empty() || !self.at(s, r, c).is_some_and(|cell| cell.covered) {
+            return (r, c);
+        }
+        sh.merges
+            .iter()
+            .find_map(|&(ar, ac, rs, cs)| (r >= ar && r < ar.saturating_add(rs) && c >= ac && c < ac.saturating_add(cs)).then_some((ar, ac)))
+            .unwrap_or((r, c))
+    }
+
+    /// Used extent `(rows, cols)` of sheet `s` (non-empty or spanned cells, bounded by MAX_ROWS/MAX_COLS).
+    pub fn sheet_extent(&self, s: usize) -> (usize, usize) {
+        let Some(sh) = self.sheets.get(s) else { return (0, 0) };
+        let (mut rows, mut cols) = (0usize, 0usize);
+        let mut r_at = 0usize;
+        for row in &sh.rows {
+            if r_at >= MAX_ROWS {
+                break;
+            }
+            let mut c_at = 0usize;
+            let mut row_end = 0usize;
+            let mut max_rs = 1usize;
+            for cell in &row.cells {
+                if c_at >= MAX_COLS {
+                    break;
+                }
+                let rep = cell.rep.min(MAX_COLS - c_at);
+                let cs = cell.col_span();
+                let rs = cell.row_span();
+                let has = !cell.text.is_empty() || cell.f.is_some() || !cell.vt.is_empty() || cs > 1 || rs > 1;
+                if has {
+                    row_end = row_end.max((c_at + rep.max(cs)).min(MAX_COLS));
+                    max_rs = max_rs.max(rs);
+                }
+                c_at += rep;
+            }
+            let r_rep = row.rep.min(MAX_ROWS - r_at);
+            if row_end > 0 {
+                rows = rows.max((r_at + r_rep.max(max_rs)).min(MAX_ROWS));
+                cols = cols.max(row_end);
+            }
+            r_at += r_rep;
+        }
+        (rows, cols)
+    }
+
     /// The cell at a place, or nothing past the stored rows and cells.
     pub fn at(&self, s: usize, r: usize, c: usize) -> Option<&MCell> {
         let sh = self.sheets.get(s)?;
         // the last run that starts at or before the row
-        let row = sh.rows.get(sh.starts.partition_point(|at| *at <= r).checked_sub(1)?).filter(|row| r < sh.starts[sh.starts.partition_point(|at| *at <= r) - 1].saturating_add(row.rep))?;
+        let idx = sh.starts.partition_point(|at| *at <= r).checked_sub(1)?;
+        let row = sh.rows.get(idx).filter(|row| r < sh.starts[idx].saturating_add(row.rep))?;
         let mut seen = 0usize;
         row.cells.iter().find(|cell| {
             seen = seen.saturating_add(cell.rep);
             c < seen
         })
+    }
+}
+
+/// Whether the flat ODS text contains `<table:tracked-changes>` inside `<office:spreadsheet>`.
+pub fn has_tracked_changes(src: &str) -> bool {
+    if !src.contains("tracked-changes") {
+        return false;
+    }
+    match spreadsheet(src).and_then(|(ss, _)| kids(src, &ss)) {
+        Ok(ch) => ch.iter().any(|e| e.name == "table:tracked-changes"),
+        Err(_) => src.contains("<table:tracked-changes"),
+    }
+}
+
+/// Reason a spreadsheet must be opened read-only (>2 MB or tracked changes), if any.
+pub fn readonly_reason(src: &str) -> Option<&'static str> {
+    if src.len() > BIG_BYTES {
+        Some("This spreadsheet is larger than 2 MB, so lattice shows it read-only. Open it in LibreOffice through a mount to change it.")
+    } else if has_tracked_changes(src) {
+        Some("This spreadsheet has tracked changes, which lattice cannot preserve, so it is shown read-only.")
+    } else {
+        None
     }
 }
 
@@ -811,7 +933,9 @@ pub fn book(src: &str) -> Result<Book, String> {
             }
         }
     };
-    let tables: Vec<El> = kids(src, &ss)?.into_iter().filter(|e| e.name == "table:table").collect();
+    let ss_kids = kids(src, &ss)?;
+    let tracked = ss_kids.iter().any(|e| e.name == "table:tracked-changes");
+    let tables: Vec<El> = ss_kids.into_iter().filter(|e| e.name == "table:table").collect();
     for (si, table) in tables.iter().enumerate() {
         read_names(table, Some(si), si);
         let mut rows = Vec::new();
@@ -835,9 +959,23 @@ pub fn book(src: &str) -> Result<Book, String> {
                     "time" => Some(Val::Num(get("office:time-value").and_then(|d| time_serial(&d)).unwrap_or(0.0))),
                     _ => Some(Val::Num(num("office:value").unwrap_or(0.0))),
                 };
-                cells.push(MCell { rep: count(src, cell, COLS), vt, v, f: get("table:formula"), text, err, st: get("table:style-name"), covered: cell.name == "table:covered-table-cell", array: get("table:number-matrix-columns-spanned").is_some() || get("table:number-matrix-rows-spanned").is_some(), spill: (count(src, cell, "table:number-matrix-rows-spanned"), count(src, cell, "table:number-matrix-columns-spanned")) });
+                cells.push(MCell {
+                    rep: count(src, cell, COLS),
+                    vt,
+                    v,
+                    f: get("table:formula"),
+                    text,
+                    err,
+                    st: get("table:style-name"),
+                    covered: cell.name == "table:covered-table-cell",
+                    cs: count(src, cell, "table:number-columns-spanned"),
+                    rs: count(src, cell, "table:number-rows-spanned"),
+                    array: get("table:number-matrix-columns-spanned").is_some() || get("table:number-matrix-rows-spanned").is_some(),
+                    spill: (count(src, cell, "table:number-matrix-rows-spanned"), count(src, cell, "table:number-matrix-columns-spanned")),
+                });
             }
-            out.push(MRow { rep: count(src, row, ROWS), cells });
+            let row_style = attr(&src[row.start + 1..row.open_end], "table:style-name");
+            out.push(MRow { rep: count(src, row, ROWS), style: row_style, cells });
         }
         // the columns, also those in a header or a group
         fn cols_of(src: &str, el: &El, out: &mut Vec<(usize, Option<String>)>) -> Result<(), String> {
@@ -866,15 +1004,30 @@ pub fn book(src: &str) -> Result<Book, String> {
         let mut col_styles = Vec::new();
         col_styles_of(src, table, &mut col_styles)?;
         let mut starts = Vec::with_capacity(out.len());
+        let mut merges = Vec::new();
         let mut at = 0usize;
         for row in &out {
             starts.push(at);
+            if at < MAX_ROWS {
+                let mut c_at = 0usize;
+                for cell in &row.cells {
+                    if c_at >= MAX_COLS {
+                        break;
+                    }
+                    if !cell.covered && (cell.cs > 1 || cell.rs > 1) {
+                        let rs = cell.rs.max(1).min(MAX_ROWS.saturating_sub(at));
+                        let cs = cell.cs.max(1).min(MAX_COLS.saturating_sub(c_at));
+                        merges.push((at, c_at, rs, cs));
+                    }
+                    c_at = c_at.saturating_add(cell.rep);
+                }
+            }
             at = at.saturating_add(row.rep);
         }
-        sheets.push(MSheet { name: attr(&src[table.start + 1..table.open_end], "table:name").unwrap_or_default(), rows: out, cols, col_styles, starts });
+        sheets.push(MSheet { name: attr(&src[table.start + 1..table.open_end], "table:name").unwrap_or_default(), rows: out, cols, col_styles, starts, merges });
     }
     read_names(&ss, None, 0);
-    Ok(Book { sheets, null_date, names })
+    Ok(Book { sheets, null_date, tracked, names })
 }
 
 /// The formula a cell holds, as it is stored, or nothing.
@@ -1136,6 +1289,310 @@ pub fn add_sheet(src: &str, name: &str) -> Result<(String, usize), String> {
     Ok((format!("{}{xml}{}", &src[..at], &src[at..]), tables.len()))
 }
 
+/// Attributes on non-cell elements that carry ODF cell/range addresses or formulas
+/// referencing sheet names (mirrors `MOVES` in `ui-src/sheet/book.js`).
+const ADDR_ATTRS: &[&str] = &[
+    "table:cell-range-address",
+    "table:base-cell-address",
+    "table:target-range-address",
+    "table:print-ranges",
+    "calcext:target-range-address",
+    "calcext:base-cell-address",
+    "draw:notify-on-update-of-ranges",
+    "chart:values-cell-range-address",
+    "chart:label-cell-address",
+];
+const EXPR_ATTRS: &[&str] = &["table:formula", "table:expression", "table:condition", "calcext:value"];
+
+fn rename_expr_attr(val: &str, old_name: &str, new_name: &str) -> Option<String> {
+    if crate::formula::body_of(val).is_some() {
+        return crate::formula::rename_in_formula(val, old_name, new_name);
+    }
+    let wrapped = format!("of:={val}");
+    let renamed = crate::formula::rename_in_formula(&wrapped, old_name, new_name)?;
+    renamed.strip_prefix("of:=").map(str::to_owned)
+}
+
+/// Renames sheet `sheet` to `new_name`, updates cell formulas and all address-bearing
+/// metadata attributes (named ranges, validations, print ranges, conditional formats,
+/// chart ranges), and recalculates cached formula values.
+pub fn rename_sheet(src: &str, sheet: usize, new_name: &str) -> Result<String, String> {
+    let (ss, _) = spreadsheet(src)?;
+    let tables: Vec<El> = kids(src, &ss)?.into_iter().filter(|e| e.name == "table:table").collect();
+    let Some(target) = tables.get(sheet) else { return Err("sheet not found".into()) };
+    let tag = |e: &El| &src[e.start + 1..e.open_end];
+    let old_name = attr(tag(target), "table:name").unwrap_or_default();
+    let new_name = new_name.trim();
+    if old_name == new_name {
+        return Ok(src.to_owned());
+    }
+    let others: Vec<String> = tables.iter().enumerate().filter(|(i, _)| *i != sheet).map(|(_, e)| attr(tag(e), "table:name").unwrap_or_default()).collect();
+    if let Some(why) = bad_sheet_name(new_name, &others) {
+        return Err(why.into());
+    }
+    let mut swaps: Vec<(usize, usize, String)> = Vec::new();
+    let open = &src[target.start..target.open_end];
+    if let Some((_, at)) = attrs(open).into_iter().find(|(k, _)| *k == "table:name") {
+        swaps.push((target.start + at.start, target.start + at.end, esc_attr(new_name)));
+    } else {
+        let ins = target.open_end - if open.ends_with("/>") { 2 } else { 1 };
+        swaps.push((ins, ins, format!(" table:name=\"{}\"", esc_attr(new_name))));
+    }
+    // Walk every opening tag inside `<office:spreadsheet>` to rewrite both cell formulas
+    // and non-cell address/expression attributes (named ranges, print ranges, etc.).
+    let mut pos = ss.open_end;
+    let bytes = src.as_bytes();
+    while pos < ss.end {
+        let Some(rel) = src[pos..ss.end].find('<') else { break };
+        let lt = pos + rel;
+        if lt + 1 >= ss.end {
+            break;
+        }
+        if matches!(bytes[lt + 1], b'/' | b'!' | b'?') {
+            pos = src[lt..ss.end].find('>').map_or(ss.end, |r| lt + r + 1);
+            continue;
+        }
+        let Some(end) = crate::odf::tag_end(src, lt) else { break };
+        let tslice = &src[lt..end];
+        for (k, at) in attrs(tslice) {
+            if ADDR_ATTRS.contains(&k) {
+                if let Some(v) = attr(&tslice[1..], k) {
+                    if let Some(next) = crate::formula::rename_addrs(&v, &old_name, new_name) {
+                        if next != v {
+                            swaps.push((lt + at.start, lt + at.end, esc_attr(&next)));
+                        }
+                    }
+                }
+            } else if EXPR_ATTRS.contains(&k) {
+                if let Some(v) = attr(&tslice[1..], k) {
+                    if let Some(next) = rename_expr_attr(&v, &old_name, new_name) {
+                        if next != v {
+                            swaps.push((lt + at.start, lt + at.end, esc_attr(&next)));
+                        }
+                    }
+                }
+            }
+        }
+        pos = end;
+    }
+    swaps.sort_by_key(|s| s.0);
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut at = 0;
+    for (from, to, with) in swaps {
+        if from < at {
+            continue;
+        }
+        out.push_str(&src[at..from]);
+        out.push_str(&with);
+        at = to;
+    }
+    out.push_str(&src[at..]);
+    Ok(crate::calc::recalc_all_formulas(&out).unwrap_or(out))
+}
+
+/// Deletes sheet `sheet` from the workbook, removes named ranges/expressions targeting it,
+/// invalidates formulas referencing it to `#REF!`, and recalculates affected formulas.
+/// Refuses to delete the last remaining sheet.
+pub fn delete_sheet(src: &str, sheet: usize) -> Result<String, String> {
+    let (ss, _) = spreadsheet(src)?;
+    let ss_kids = kids(src, &ss)?;
+    let tables: Vec<El> = ss_kids.iter().filter(|e| e.name == "table:table").cloned().collect();
+    if tables.len() <= 1 {
+        return Err("a spreadsheet needs at least one sheet".into());
+    }
+    let Some(target) = tables.get(sheet) else { return Err("sheet not found".into()) };
+    let old_name = attr(&src[target.start + 1..target.open_end], "table:name").unwrap_or_default();
+    let mut swaps: Vec<(usize, usize, String)> = Vec::new();
+    // Remove the deleted table element (plus leading indentation/newline).
+    let mut start = target.start;
+    let bytes = src.as_bytes();
+    while start > 0 && bytes[start - 1] == b' ' {
+        start -= 1;
+    }
+    if start > 0 && bytes[start - 1] == b'\n' {
+        start -= 1;
+    }
+    swaps.push((start, target.end, String::new()));
+
+    // Remove named ranges/expressions pointing at the deleted sheet.
+    for ne_wrap in ss_kids.iter().filter(|e| e.name == "table:named-expressions") {
+        for ne in kids(src, ne_wrap)? {
+            let ntag = &src[ne.start + 1..ne.open_end];
+            let hits_addr = attr(ntag, "table:cell-range-address").is_some_and(|v| crate::formula::addrs_names_sheet(&v, &old_name))
+                || attr(ntag, "table:base-cell-address").is_some_and(|v| crate::formula::addrs_names_sheet(&v, &old_name));
+            let hits_expr = attr(ntag, "table:expression").is_some_and(|v| {
+                let wrapped = if crate::formula::body_of(&v).is_some() { v.clone() } else { format!("of:={v}") };
+                crate::formula::delete_in_formula(&wrapped, &old_name).is_some_and(|n| n != wrapped)
+            });
+            if hits_addr || hits_expr {
+                let mut ns = ne.start;
+                while ns > 0 && bytes[ns - 1] == b' ' {
+                    ns -= 1;
+                }
+                if ns > 0 && bytes[ns - 1] == b'\n' {
+                    ns -= 1;
+                }
+                swaps.push((ns, ne.end, String::new()));
+            }
+        }
+    }
+
+    // Invalidate cell formulas on surviving sheets that reference the deleted sheet.
+    for (ti, t) in tables.iter().enumerate() {
+        if ti == sheet {
+            continue;
+        }
+        let mut rows = Vec::new();
+        rows_of(src, t, &mut rows)?;
+        for row in &rows {
+            for cell in kids(src, row)?.into_iter().filter(|k| k.name == "table:table-cell") {
+                let ctag = &src[cell.start..cell.open_end];
+                if let Some((_, at)) = attrs(ctag).into_iter().find(|(k, _)| *k == "table:formula") {
+                    if let Some(f) = attr(&ctag[1..], "table:formula") {
+                        if let Some(next) = crate::formula::delete_in_formula(&f, &old_name) {
+                            if next != f {
+                                swaps.push((cell.start + at.start, cell.start + at.end, esc_attr(&next)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    swaps.sort_by_key(|s| s.0);
+    let mut out = String::with_capacity(src.len());
+    let mut at = 0;
+    for (from, to, with) in swaps {
+        if from < at {
+            continue;
+        }
+        out.push_str(&src[at..from]);
+        out.push_str(&with);
+        at = to;
+    }
+    out.push_str(&src[at..]);
+    Ok(crate::calc::recalc_all_formulas(&out).unwrap_or(out))
+}
+
+/// Persists a column's resized width (in screen points) back into the flat ODS XML
+/// by adding/reusing an automatic `table-column` style and updating `<table:table-column>`.
+pub fn resize_col(src: &str, sheet: usize, col_idx: usize, px_width: f32) -> Result<String, String> {
+    if col_idx >= MAX_COLS {
+        return Err("that column is past the edge of the sheet".into());
+    }
+    let cm_val = px_width.max(12.0) / 37.795;
+    let cm = format!("{cm_val:.3}cm");
+    let digits: String = cm.chars().filter(char::is_ascii_digit).collect();
+    let style_name = format!("Lco{digits}");
+    let style_xml = format!("<style:style style:name=\"{style_name}\" style:family=\"table-column\"><style:table-column-properties fo:break-before=\"auto\" style:column-width=\"{cm}\"/></style:style>");
+    let st = crate::styles::Styles::read(src, -25_569.0);
+    let page = if st.col_width(&style_name).is_none() {
+        crate::styles::add_auto(src, &[style_xml])?
+    } else {
+        src.to_owned()
+    };
+    let (table, rows, _) = sheet_rows(&page, sheet)?;
+    fn col_els(src: &str, el: &El, out: &mut Vec<El>) -> Result<(), String> {
+        for k in kids(src, el)? {
+            match k.name.as_str() {
+                "table:table-column" => out.push(k),
+                "table:table-header-columns" | "table:table-column-group" | "table:table-columns" => col_els(src, &k, out)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    let mut cols = Vec::new();
+    col_els(&page, &table, &mut cols)?;
+    let with_style = |el: &El| -> String {
+        let tag = &page[el.start..el.open_end];
+        let mut out = format!("<{} table:style-name=\"{}\"", el.name, esc_attr(&style_name));
+        for (k, at) in attrs(tag).into_iter().filter(|(k, _)| *k != "table:style-name" && *k != COLS) {
+            let raw = &tag[at];
+            let q = if raw.contains('"') { '\'' } else { '"' };
+            out.push_str(&format!(" {k}={q}{raw}{q}"));
+        }
+        let close = if tag.ends_with("/>") { "/>" } else { ">" };
+        format!("{out}{close}{}", &page[el.open_end..el.end])
+    };
+    let mut seen = 0usize;
+    for col in &cols {
+        let rep = count(&page, col, COLS);
+        if col_idx < seen + rep {
+            let before = col_idx - seen;
+            let after = rep - before - 1;
+            let sep = gap(&page, col.start);
+            let mut parts = Vec::new();
+            if before > 0 {
+                parts.push(copy(&page, col, COLS, before));
+            }
+            parts.push(with_style(col));
+            if after > 0 {
+                parts.push(copy(&page, col, COLS, after));
+            }
+            let repl = parts.join(&sep);
+            return Ok(format!("{}{repl}{}", &page[..col.start], &page[col.end..]));
+        }
+        seen = seen.saturating_add(rep);
+    }
+    // col_idx is past the existing <table:table-column> elements: append gap + resized column
+    let pad = cols.last().map(|l| gap(&page, l.start)).or_else(|| rows.first().map(|r| gap(&page, r.start))).unwrap_or_else(|| "\n    ".to_owned());
+    let mut add = String::new();
+    if col_idx > seen {
+        let gap_n = col_idx - seen;
+        let rep_attr = if gap_n > 1 { format!(" {COLS}=\"{gap_n}\"") } else { String::new() };
+        add.push_str(&format!("{pad}<table:table-column{rep_attr}/>"));
+    }
+    add.push_str(&format!("{pad}<table:table-column table:style-name=\"{}\"/>", esc_attr(&style_name)));
+    if let Some(last) = cols.last() {
+        Ok(format!("{}{add}{}", &page[..last.end], &page[last.end..]))
+    } else if let Some(first_row) = rows.first() {
+        let row_start = first_row.start;
+        Ok(format!("{}{add}\n{}{}", &page[..row_start], &page[row_start..row_start], &page[row_start..]))
+    } else if page[table.start..table.open_end].ends_with("/>") {
+        Ok(format!("{}>{add}</table:table>{}", &page[..table.open_end - 2], &page[table.open_end..]))
+    } else {
+        let ins = table.open_end;
+        Ok(format!("{}{add}{}", &page[..ins], &page[ins..]))
+    }
+}
+
+/// Outline entries for a flat ODS spreadsheet: each sheet (level 1) and any
+/// named ranges scoped to or pointing at that sheet (level 2).
+/// Each tuple is `(level, label, sheet_index)`.
+pub fn fods_outline(src: &str) -> Vec<(usize, String, usize)> {
+    let mut out = Vec::new();
+    match book(src) {
+        Ok(b) => {
+            for (si, sh) in b.sheets.iter().enumerate() {
+                let label = if sh.name.is_empty() { format!("Sheet {}", si + 1) } else { sh.name.clone() };
+                out.push((1, label, si));
+                let mut ranges: Vec<String> = b
+                    .names
+                    .iter()
+                    .filter_map(|((scope, nm), def)| match def {
+                        Named::Range { home, .. } if scope.unwrap_or(*home) == si => Some(nm.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                ranges.sort();
+                ranges.dedup();
+                for nm in ranges {
+                    out.push((2, nm, si));
+                }
+            }
+        }
+        Err(_) => {
+            for (si, sh) in parse(src).into_iter().enumerate() {
+                let label = if sh.name.is_empty() { format!("Sheet {}", si + 1) } else { sh.name };
+                out.push((1, label, si));
+            }
+        }
+    }
+    out
+}
+
 /// The rows of a CSV, as the web client reads one (RFC 4180, forgiving):
 /// quoted fields, doubled quotes, CR LF or LF. A semicolon or a tab is
 /// the separator when the first line has more of them than commas.
@@ -1250,7 +1707,7 @@ pub fn from_csv(src: &str) -> Result<String, String> {
     if cells > CSV_MAX_CELLS {
         return Err(format!("it has {cells} cells, and a spreadsheet page holds about {CSV_MAX_CELLS}"));
     }
-    let blank = include_str!("../../ui-src/sheet/blank.fods");
+    let blank = BLANK_FODS;
     let empty = "    <table:table-row table:style-name=\"ro1\">\n     <table:table-cell/>\n    </table:table-row>\n";
     let at = blank.find(empty).ok_or("the blank sheet is not as expected")?;
     let null_date = -25_569.0;
@@ -1454,11 +1911,23 @@ pub fn render_html(src: &str, title: &str) -> Result<String, String> {
         for (ri, row) in sh.rows.iter().enumerate() {
             out.push_str(&format!("<tr><td style=\"background:#fafafa;color:#777;text-align:right\">{}</td>", ri + 1));
             for c in 0..cols {
+                if model.as_ref().and_then(|b| b.at(si, ri, c)).is_some_and(|mc| mc.covered) {
+                    continue;
+                }
                 let text = row.get(c).map_or("", String::as_str);
                 let mut css = Vec::new();
+                let mut span_attr = String::new();
                 if let (Some(b), Some(st)) = (&model, &styles) {
                     let look = st.look(&b.style_at(si, ri, c));
                     let cell = b.at(si, ri, c);
+                    if let Some(mc) = cell {
+                        if mc.col_span() > 1 {
+                            span_attr.push_str(&format!(" colspan=\"{}\"", mc.col_span().min(cols - c)));
+                        }
+                        if mc.row_span() > 1 {
+                            span_attr.push_str(&format!(" rowspan=\"{}\"", mc.row_span().min(sh.rows.len() - ri)));
+                        }
+                    }
                     let align = look.align.unwrap_or_else(|| {
                         cell.map_or('l', |mc| {
                             if mc.err || mc.vt == "boolean" {
@@ -1507,7 +1976,7 @@ pub fn render_html(src: &str, title: &str) -> Result<String, String> {
                 }
                 let style_attr = if css.is_empty() { String::new() } else { format!(" style=\"{}\"", css.join(";")) };
                 let body = esc_html(text).replace('\n', "<br>");
-                out.push_str(&format!("<td{style_attr}>{body}</td>"));
+                out.push_str(&format!("<td{span_attr}{style_attr}>{body}</td>"));
             }
             out.push_str("</tr>\n");
         }
@@ -1517,7 +1986,7 @@ pub fn render_html(src: &str, title: &str) -> Result<String, String> {
 }
 
 /// The most text one cell's repeats may come to, in bytes. A row's repeats may come to sixteen times it.
-const REPEAT_BYTES: usize = 4 << 20;
+const REPEAT_BYTES: usize = 8 << 20;
 
 fn end_cell(row: &mut Option<(Vec<String>, usize)>, cell: &mut Option<(String, usize)>) {
     let (Some((cells, _)), Some((text, rep))) = (row.as_mut(), cell.take()) else { return };
@@ -1924,7 +2393,7 @@ mod tests {
         assert!(!fods.contains("table:formula"));
         assert!(fods.contains("<text:p>=SUM(A1)</text:p>"));
         // the rest of the document is the blank sheet's, untouched
-        let blank = include_str!("../../ui-src/sheet/blank.fods");
+        let blank = BLANK_FODS;
         assert!(fods.starts_with(&blank[..2000]) && fods.ends_with(&blank[blank.len() - 100..]));
         // nothing in it is still an empty sheet, and too many cells is refused
         assert_eq!(from_csv("").unwrap(), blank);
@@ -2004,7 +2473,7 @@ mod tests {
         // Out-of-range sheet index clamps to last sheet, matching ods.js.
         assert_eq!(export_csv(fods, 99).unwrap(), csv1);
         // Blank sheet exports empty string cleanly.
-        let blank = include_str!("../../ui-src/sheet/blank.fods");
+        let blank = BLANK_FODS;
         assert_eq!(export_csv(blank, 0).unwrap(), "");
         // Invalid XML returns an error.
         assert!(export_csv("not xml", 0).is_err());
@@ -2068,5 +2537,108 @@ mod tests {
         assert_eq!(parse(&fods)[0].rows[1][0], "x\ny");
         // esc_attr preserves XML attribute whitespace characters via numeric entities.
         assert_eq!(esc_attr("a\tb\nc\rd"), "a&#9;b&#10;c&#13;d");
+    }
+
+    #[test]
+    fn merged_cells_row_styles_col_resize_wide_cols_guards_and_outline() {
+        // Wide columns past 52 (col 60 = BI, col 702 = AAA)
+        assert_eq!(column_name(51), "AZ");
+        assert_eq!(column_name(52), "BA");
+        assert_eq!(column_name(60), "BI");
+        assert_eq!(column_name(702), "AAA");
+        let wide_doc = set_cell(BLANK_FODS, 0, 0, 60, "far").unwrap();
+        let parsed = parse(&wide_doc);
+        assert_eq!(parsed[0].width(), 61);
+        assert_eq!(parsed[0].rows[0][60], "far");
+
+        // Merged cells + row styles + named ranges
+        let merged = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:o" xmlns:style="urn:s" xmlns:table="urn:t" xmlns:text="urn:x">
+ <office:automatic-styles>
+  <style:style style:name="co1" style:family="table-column"><style:table-column-properties style:column-width="2.000cm"/></style:style>
+  <style:style style:name="ro_big" style:family="table-row"><style:table-row-properties style:row-height="1.500cm"/></style:style>
+ </office:automatic-styles>
+ <office:body><office:spreadsheet>
+  <table:table table:name="Summary">
+   <table:table-column table:style-name="co1" table:number-columns-repeated="5"/>
+   <table:table-row table:style-name="ro_big">
+    <table:table-cell table:number-columns-spanned="2" table:number-rows-spanned="2" office:value-type="string"><text:p>Merged</text:p></table:table-cell>
+    <table:covered-table-cell/>
+    <table:table-cell office:value-type="string"><text:p>C1</text:p></table:table-cell>
+   </table:table-row>
+   <table:table-row>
+    <table:covered-table-cell table:number-columns-repeated="2"/>
+    <table:table-cell office:value-type="string"><text:p>C2</text:p></table:table-cell>
+   </table:table-row>
+  </table:table>
+  <table:table table:name="Data">
+   <table:table-row><table:table-cell table:formula="of:=[Summary.C1]" office:value-type="string"><text:p>C1</text:p></table:table-cell></table:table-row>
+  </table:table>
+  <table:named-expressions>
+   <table:named-range table:name="Totals" table:cell-range-address="Summary.A1:Summary.C2" table:base-cell-address="Summary.A1"/>
+  </table:named-expressions>
+ </office:spreadsheet></office:body>
+</office:document>"#;
+        let b = book(merged).unwrap();
+        assert!(!b.tracked);
+        assert_eq!(b.row_style_at(0, 0), Some("ro_big"));
+        assert_eq!(b.row_style_at(0, 1), None);
+        let anchor = b.at(0, 0, 0).unwrap();
+        assert_eq!((anchor.col_span(), anchor.row_span()), (2, 2));
+        // Covered cells (0,1), (1,0), (1,1) redirect to (0,0); non-covered (0,2) stays (0,2)
+        assert_eq!(b.merge_anchor(0, 0, 1), (0, 0));
+        assert_eq!(b.merge_anchor(0, 1, 0), (0, 0));
+        assert_eq!(b.merge_anchor(0, 1, 1), (0, 0));
+        assert_eq!(b.merge_anchor(0, 0, 2), (0, 2));
+
+        // render_html emits colspan/rowspan and skips covered cells
+        let html = render_html(merged, "Report").unwrap();
+        assert!(html.contains("colspan=\"2\" rowspan=\"2\""), "{html}");
+
+        // Column width persistence via resize_col (inside repeated run AND past existing runs)
+        let resized = resize_col(merged, 0, 1, 180.0).unwrap();
+        let b2 = book(&resized).unwrap();
+        let st2 = crate::styles::Styles::read(&resized, b2.null_date);
+        let w0 = st2.col_width(b2.col_style_at(0, 0).unwrap()).unwrap();
+        let w1 = st2.col_width(b2.col_style_at(0, 1).unwrap()).unwrap();
+        let w2 = st2.col_width(b2.col_style_at(0, 2).unwrap()).unwrap();
+        assert!((w0 - 75.59).abs() < 0.2, "col 0 unchanged: {w0}");
+        assert!((w1 - 180.0).abs() < 0.5, "col 1 resized: {w1}");
+        assert!((w2 - 75.59).abs() < 0.2, "col 2 unchanged: {w2}");
+
+        let resized_far = resize_col(&resized, 0, 8, 220.0).unwrap();
+        let b3 = book(&resized_far).unwrap();
+        let st3 = crate::styles::Styles::read(&resized_far, b3.null_date);
+        let w8 = st3.col_width(b3.col_style_at(0, 8).unwrap()).unwrap();
+        assert!((w8 - 220.0).abs() < 0.5, "col 8 resized: {w8}");
+
+        // Rename sheet rewrites formulas AND named ranges; delete sheet drops targeting named ranges, invalidates refs to #REF!, and recalculates.
+        let renamed = rename_sheet(merged, 0, "Overview").unwrap();
+        assert_eq!(parse(&renamed)[0].name, "Overview");
+        assert!(renamed.contains("Overview.C1"), "{renamed}");
+        assert!(renamed.contains("table:cell-range-address=\"Overview.A1:Overview.C2\""), "named range must be rewritten on sheet rename: {renamed}");
+        assert!(renamed.contains("table:base-cell-address=\"Overview.A1\""), "named range base address must be rewritten: {renamed}");
+        // Deleting sheet 0 ("Overview") removes named range Totals and turns Data!A1 into #REF!
+        let del_first = delete_sheet(&renamed, 0).unwrap();
+        assert_eq!(parse(&del_first).len(), 1);
+        assert!(!del_first.contains("table:name=\"Totals\""), "named range on deleted sheet must be removed: {del_first}");
+        assert!(del_first.contains("#REF!"), "formula pointing to deleted sheet must become #REF!: {del_first}");
+        assert_eq!(parse(&del_first)[0].rows[0][0], "#REF!", "cached value must be recalculated to #REF!");
+        let deleted = delete_sheet(&renamed, 1).unwrap();
+        assert_eq!(parse(&deleted).len(), 1);
+        assert!(delete_sheet(&deleted, 0).is_err());
+
+        // fods_outline lists sheets and named ranges
+        let ol = fods_outline(merged);
+        assert_eq!(ol, vec![(1, "Summary".into(), 0), (2, "totals".into(), 0), (1, "Data".into(), 1)]);
+
+        // Tracked-changes and >2 MB read-only guards
+        assert!(readonly_reason(merged).is_none());
+        let tracked = merged.replace("<table:table table:name=\"Summary\">", "<table:tracked-changes/><table:table table:name=\"Summary\">");
+        assert!(has_tracked_changes(&tracked));
+        assert!(book(&tracked).unwrap().tracked);
+        assert!(readonly_reason(&tracked).unwrap().contains("tracked changes"));
+        let huge = format!("{}{}", BLANK_FODS, " ".repeat(BIG_BYTES + 1));
+        assert!(readonly_reason(&huge).unwrap().contains("2 MB"));
     }
 }

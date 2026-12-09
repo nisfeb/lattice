@@ -239,11 +239,11 @@ fn calls(n: &Node, names: &[&str]) -> bool {
 /// else would be one value for each of its cells, which is not worked out here.
 fn whole_at(name: &str, i: usize) -> bool {
     match name {
-        "SUM" | "PRODUCT" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA" | "MEDIAN" | "MODE" | "VAR" | "VARP" | "STDEV" | "STDEVP" | "SUMPRODUCT" => true,
+        "SUM" | "PRODUCT" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA" | "MEDIAN" | "MODE" | "VAR" | "VAR.S" | "VARP" | "VAR.P" | "STDEV" | "STDEV.S" | "STDEVP" | "STDEV.P" | "SUMPRODUCT" => true,
         "COUNTBLANK" | "ROWS" | "COLUMNS" | "LARGE" | "SMALL" | "COUNTIF" | "INDEX" => i == 0,
         "RANK" | "VLOOKUP" | "HLOOKUP" | "MATCH" => i == 1,
         "SUMIF" | "AVERAGEIF" => i == 0 || i == 2,
-        "SUMIFS" => i == 0 || i % 2 == 1,
+        "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => i == 0 || i % 2 == 1,
         "COUNTIFS" => i % 2 == 0,
         "TEXTJOIN" => i >= 2,
         _ => false,
@@ -658,7 +658,7 @@ impl<'a> Engine<'a> {
     /// The cell as it stands: what was worked out for it, else what the book holds.
     fn stored(&self, at: Key) -> Option<MCell> {
         match self.over.get(&at) {
-            Some(p) => Some(MCell { rep: 1, vt: p.vt.clone(), v: (!p.vt.is_empty()).then(|| p.v.clone()), f: p.f.clone(), text: p.text.clone(), err: p.err, st: None, covered: false, array: false, spill: (1, 1) }),
+            Some(p) => Some(MCell { rep: 1, vt: p.vt.clone(), v: (!p.vt.is_empty()).then(|| p.v.clone()), f: p.f.clone(), text: p.text.clone(), err: p.err, st: None, covered: false, cs: 1, rs: 1, array: false, spill: (1, 1) }),
             None => self.book.at(at.0, at.1, at.2).cloned(),
         }
     }
@@ -1426,6 +1426,49 @@ pub fn enter(src: &str, s: usize, r: usize, c: usize, typed: &str) -> Result<Ent
     enter_knowing(src, s, r, c, typed, &[])
 }
 
+/// Recalculates all formula cells in a workbook in a single pass (used after sheet
+/// rename or delete so cached display values stay consistent with rewritten or
+/// invalidated formulas). Applies `with_blanks` if the evaluation work budget runs out.
+pub fn recalc_all_formulas(src: &str) -> Result<String, String> {
+    let book = sheet::book(src)?;
+    let styles = Styles::read(src, book.null_date);
+    let mut eng = Engine::new(&book, &styles);
+    let mut all_keys: HashSet<Key> = HashSet::new();
+    for (si, sh) in book.sheets.iter().enumerate() {
+        let mut r = 0usize;
+        for row in &sh.rows {
+            if r >= sheet::MAX_ROWS {
+                break;
+            }
+            let mut c = 0usize;
+            for cell in &row.cells {
+                if c >= sheet::MAX_COLS {
+                    break;
+                }
+                if cell.f.is_some() && !cell.array && !cell.covered {
+                    all_keys.insert((si, r, c));
+                }
+                c = c.saturating_add(cell.rep);
+            }
+            r = r.saturating_add(row.rep);
+        }
+    }
+    if all_keys.is_empty() {
+        return Ok(src.to_owned());
+    }
+    let results = eng.recalc_with(&[], &all_keys);
+    let out_stale: Vec<Key> = {
+        let mut v: Vec<Key> = eng.stale.iter().copied().collect();
+        v.sort_unstable();
+        v
+    };
+    let results = if eng.ran_out.get() { with_blanks(&book, results, &out_stale) } else { results };
+    if results.is_empty() {
+        return Ok(src.to_owned());
+    }
+    write(src.to_owned(), results)
+}
+
 /// The same, told which formulas an earlier change left stale. A formula worked out now
 /// from one of those is stale too, and is not among the done: without this, a formula
 /// that reads a stale one is worked out from its old value the next time something else
@@ -1608,6 +1651,317 @@ pub fn shift_knowing(src: &str, s: usize, rows: bool, at: usize, n: i64, stale: 
     stale.dedup();
     let results = if eng.ran_out.get() { with_blanks(&book, results, &eng_stale) } else { results };
     Ok(Entered { body: write(body, results)?, stale, done })
+}
+
+/// One cell captured for internal copy/cut/paste, keeping formula, typed value, and style.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CopiedCell {
+    pub r: usize,
+    pub c: usize,
+    pub f: Option<String>,
+    pub vt: String,
+    pub v: Val,
+    pub text: String,
+    pub st: Option<String>,
+    pub err: bool,
+}
+
+/// A copied or cut rectangular range from a spreadsheet, with both its TSV text
+/// (for the system clipboard) and structured cell data (for formula shifting).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SheetClip {
+    pub tsv: String,
+    pub sheet: usize,
+    pub sheet_name: String,
+    pub r1: usize,
+    pub c1: usize,
+    pub r2: usize,
+    pub c2: usize,
+    pub cells: Vec<CopiedCell>,
+    pub cut: bool,
+}
+
+/// Copies a rectangular range `(r1..=r2, c1..=c2)` on sheet `s` as TSV plus structured cell data.
+pub fn copy_range(src: &str, s: usize, r1: usize, c1: usize, r2: usize, c2: usize) -> Result<SheetClip, String> {
+    let book = sheet::book(src)?;
+    let Some(sh) = book.sheets.get(s) else { return Err("sheet not found".into()) };
+    let (r1, r2) = (r1.min(r2), r1.max(r2).min(r1.min(r2).saturating_add(4999)));
+    let (c1, c2) = (c1.min(c2), c1.max(c2).min(c1.min(c2).saturating_add(499)));
+    let mut tsv_rows = Vec::with_capacity(r2 - r1 + 1);
+    let mut cells = Vec::with_capacity((r2 - r1 + 1) * (c2 - c1 + 1));
+    for r in r1..=r2 {
+        let mut line = Vec::with_capacity(c2 - c1 + 1);
+        for c in c1..=c2 {
+            let cell = book.at(s, r, c);
+            let text = cell.map_or("", |mc| mc.text.as_str());
+            line.push(text.replace(['\t', '\n', '\r'], " "));
+            cells.push(match cell {
+                Some(mc) if !mc.covered => CopiedCell {
+                    r,
+                    c,
+                    f: mc.f.clone(),
+                    vt: mc.vt.clone(),
+                    v: mc.v.clone().unwrap_or(Val::Blank),
+                    text: mc.text.clone(),
+                    st: mc.st.clone(),
+                    err: mc.err,
+                },
+                _ => CopiedCell {
+                    r,
+                    c,
+                    f: None,
+                    vt: String::new(),
+                    v: Val::Blank,
+                    text: String::new(),
+                    st: None,
+                    err: false,
+                },
+            });
+        }
+        tsv_rows.push(line.join("\t"));
+    }
+    Ok(SheetClip {
+        tsv: tsv_rows.join("\n"),
+        sheet: s,
+        sheet_name: sh.name.clone(),
+        r1,
+        c1,
+        r2,
+        c2,
+        cells,
+        cut: false,
+    })
+}
+
+/// Clears all non-covered, non-empty cells in `(r1..=r2, c1..=c2)` on sheet `s` in one pass
+/// and recalculates all affected formulas.
+pub fn clear_range(src: &str, s: usize, r1: usize, c1: usize, r2: usize, c2: usize, stale: &[(usize, usize, usize)]) -> Result<Entered, String> {
+    let before = sheet::book(src)?;
+    if s >= before.sheets.len() {
+        return Err("sheet not found".into());
+    }
+    let (r1, r2) = (r1.min(r2), r1.max(r2));
+    let (c1, c2) = (c1.min(c2), c1.max(c2));
+    let (er, ec) = before.sheet_extent(s);
+    if er == 0 || ec == 0 || r1 >= er || c1 >= ec {
+        return Ok(Entered { body: src.to_owned(), stale: stale.to_vec(), done: Vec::new() });
+    }
+    let r2 = r2.min(er - 1);
+    let c2 = c2.min(ec - 1);
+    let blank = Put { f: None, vt: String::new(), v: Val::Blank, text: String::new(), err: false, st: None };
+    let mut edits: std::collections::BTreeMap<usize, Vec<(usize, Put)>> = std::collections::BTreeMap::new();
+    let mut edited_keys: Vec<Key> = Vec::new();
+    let mut freed: HashSet<Key> = HashSet::new();
+    for r in r1..=r2 {
+        for c in c1..=c2 {
+            let Some(cell) = before.at(s, r, c) else { continue };
+            if cell.covered {
+                continue;
+            }
+            if cell.f.is_some() || !cell.vt.is_empty() || !cell.text.is_empty() {
+                if cell.array && cell.f.is_some() && cell.spill.0.saturating_mul(cell.spill.1) <= SPILL_MOST {
+                    for i in 0..cell.spill.0 {
+                        for j in 0..cell.spill.1 {
+                            if (i, j) != (0, 0) {
+                                freed.insert((s, r + i, c + j));
+                            }
+                        }
+                    }
+                }
+                edits.entry(r).or_default().push((c, blank.clone()));
+                edited_keys.push((s, r, c));
+            }
+        }
+    }
+    if edits.is_empty() {
+        return Ok(Entered { body: src.to_owned(), stale: stale.to_vec(), done: Vec::new() });
+    }
+    let body = sheet::put_cells(src, s, &edits, Care::Typed)?;
+    let book = sheet::book(&body)?;
+    let styles = Styles::read(&body, book.null_date);
+    let mut eng = Engine::new(&book, &styles);
+    let cleared_set: HashSet<Key> = edited_keys.iter().copied().collect();
+    let known: Vec<Key> = stale.iter().copied().filter(|k| !cleared_set.contains(k) && !freed.contains(k)).collect();
+    eng.distrust(&known);
+    let mut all_edited = edited_keys;
+    all_edited.extend(freed.iter().copied());
+    let results = eng.recalc_with(&all_edited, &HashSet::new());
+    let out_stale: Vec<Key> = {
+        let mut v: Vec<Key> = eng.stale.iter().copied().collect();
+        v.sort_unstable();
+        v
+    };
+    let mut done = std::mem::take(&mut eng.done);
+    done.extend(stale.iter().copied().filter(|k| cleared_set.contains(k) || freed.contains(k)));
+    let results = if eng.ran_out.get() { with_blanks(&book, results, &out_stale) } else { results };
+    Ok(Entered { body: write(body, results)?, stale: out_stale, done })
+}
+
+/// Pastes an internal `SheetClip` into sheet `dest_s` at `(dest_r1..=dest_r2, dest_c1..=dest_c2)`.
+/// Relative formula references shift by `(dest_r - src_r, dest_c - src_c)` on copy (respecting `$` anchors),
+/// or follow cut semantics (`formula::cut_formula`) when `clip.cut` is true.
+/// If `clip` is a single cell and the destination selection is a multi-cell range, fills the entire range.
+#[allow(clippy::too_many_arguments)]
+pub fn paste_clip(
+    src: &str,
+    clip: &SheetClip,
+    dest_s: usize,
+    dest_r1: usize,
+    dest_c1: usize,
+    dest_r2: usize,
+    dest_c2: usize,
+    stale: &[(usize, usize, usize)],
+) -> Result<Entered, String> {
+    let before = sheet::book(src)?;
+    let Some(dest_sh) = before.sheets.get(dest_s) else { return Err("sheet not found".into()) };
+    let dest_name = dest_sh.name.clone();
+    let (dr1, dr2) = (dest_r1.min(dest_r2), dest_r1.max(dest_r2));
+    let (dc1, dc2) = (dest_c1.min(dest_c2), dest_c1.max(dest_c2));
+    let fill_selection = !clip.cut && clip.r1 == clip.r2 && clip.c1 == clip.c2 && clip.cells.len() == 1 && (dr2 > dr1 || dc2 > dc1);
+    let mut edits: std::collections::BTreeMap<usize, Vec<(usize, Put)>> = std::collections::BTreeMap::new();
+    let mut edited_keys: Vec<Key> = Vec::new();
+    let mut formula_keys: HashSet<Key> = HashSet::new();
+    let mut apply_one = |k: &CopiedCell, r: usize, c: usize| {
+        if r >= sheet::MAX_ROWS || c >= sheet::MAX_COLS {
+            return;
+        }
+        if before.at(dest_s, r, c).is_some_and(|mc| mc.covered) {
+            return;
+        }
+        let st = k.st.clone().filter(|name| src.contains(&format!("style:name=\"{name}\"")));
+        let put = if let Some(f) = &k.f {
+            let dr = r as i64 - k.r as i64;
+            let dc = c as i64 - k.c as i64;
+            let shifted = if clip.cut {
+                formula::cut_formula(f, clip.r1, clip.c1, clip.r2, clip.c2, dr, dc, &clip.sheet_name, &dest_name).unwrap_or_else(|| f.clone())
+            } else {
+                formula::offset_formula(f, dr, dc).unwrap_or_else(|| f.clone())
+            };
+            formula_keys.insert((dest_s, r, c));
+            Put { f: Some(shifted), vt: String::new(), v: Val::Blank, text: String::new(), err: false, st }
+        } else {
+            Put { f: None, vt: k.vt.clone(), v: k.v.clone(), text: k.text.clone(), err: k.err, st }
+        };
+        edits.entry(r).or_default().push((c, put));
+        edited_keys.push((dest_s, r, c));
+    };
+    if fill_selection {
+        let cap_r2 = dr2.min(dr1.saturating_add(4999));
+        let cap_c2 = dc2.min(dc1.saturating_add(499));
+        let k = &clip.cells[0];
+        for r in dr1..=cap_r2 {
+            for c in dc1..=cap_c2 {
+                apply_one(k, r, c);
+            }
+        }
+    } else {
+        for k in &clip.cells {
+            let r = dr1 + (k.r - clip.r1);
+            let c = dc1 + (k.c - clip.c1);
+            apply_one(k, r, c);
+        }
+    }
+    if edits.is_empty() {
+        return Ok(Entered { body: src.to_owned(), stale: stale.to_vec(), done: Vec::new() });
+    }
+    let body = sheet::put_cells(src, dest_s, &edits, Care::Formula)?;
+    let book = sheet::book(&body)?;
+    let styles = Styles::read(&body, book.null_date);
+    let mut eng = Engine::new(&book, &styles);
+    let pasted_set: HashSet<Key> = edited_keys.iter().copied().collect();
+    let known: Vec<Key> = stale.iter().copied().filter(|k| !pasted_set.contains(k)).collect();
+    eng.distrust(&known);
+    let results = eng.recalc_with(&edited_keys, &formula_keys);
+    let out_stale: Vec<Key> = {
+        let mut v: Vec<Key> = eng.stale.iter().copied().collect();
+        v.sort_unstable();
+        v
+    };
+    let mut done = std::mem::take(&mut eng.done);
+    done.extend(stale.iter().copied().filter(|k| pasted_set.contains(k) && !formula_keys.contains(k)));
+    let results = if eng.ran_out.get() { with_blanks(&book, results, &out_stale) } else { results };
+    Ok(Entered { body: write(body, results)?, stale: out_stale, done })
+}
+
+/// Pastes external TSV text into sheet `dest_s` starting at `(dest_r, dest_c)`.
+/// Values beginning with `=` are kept as plain text so external clipboard content cannot inject formulas.
+pub fn paste_tsv(src: &str, tsv: &str, dest_s: usize, dest_r: usize, dest_c: usize, stale: &[(usize, usize, usize)]) -> Result<Entered, String> {
+    if tsv.is_empty() {
+        return Ok(Entered { body: src.to_owned(), stale: stale.to_vec(), done: Vec::new() });
+    }
+    let before = sheet::book(src)?;
+    if dest_s >= before.sheets.len() {
+        return Err("sheet not found".into());
+    }
+    let mut styles = Styles::read(src, before.null_date);
+    let mut page = src.to_owned();
+    let normalized = tsv.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.strip_suffix('\n').unwrap_or(&normalized);
+    let mut edits: std::collections::BTreeMap<usize, Vec<(usize, Put)>> = std::collections::BTreeMap::new();
+    let mut edited_keys: Vec<Key> = Vec::new();
+    for (ri, line) in trimmed.split('\n').take(5000).enumerate() {
+        let r = dest_r + ri;
+        if r >= sheet::MAX_ROWS {
+            break;
+        }
+        for (ci, raw) in line.split('\t').take(500).enumerate() {
+            let c = dest_c + ci;
+            if c >= sheet::MAX_COLS {
+                break;
+            }
+            if before.at(dest_s, r, c).is_some_and(|mc| mc.covered) {
+                continue;
+            }
+            let style = before.style_at(dest_s, r, c);
+            let has = styles.kind(&style);
+            let what = if raw.starts_with('=') {
+                Typed::Text(raw.to_owned())
+            } else {
+                sheet::typed_on(raw, before.null_date).unwrap_or_else(|_| Typed::Text(raw.to_owned()))
+            };
+            let mut put: Put = what.clone().into();
+            match what {
+                Typed::Number(n) => {
+                    let n = if has == Some("percentage") { n / 100.0 } else { n };
+                    put = Put { vt: has.unwrap_or("float").to_owned(), v: Val::Num(n), text: styles.text(&style, n, has.unwrap_or("float")), ..put };
+                }
+                Typed::Special(vt, n) => {
+                    let mut st = style;
+                    if has != Some(vt) {
+                        let (name, new) = styles.with_format(&st, vt);
+                        page = crate::styles::add_auto(&page, &new)?;
+                        styles = Styles::read(&page, before.null_date);
+                        put.st = Some(name.clone());
+                        st = name;
+                    }
+                    put.text = styles.text(&st, n, vt);
+                }
+                _ => {}
+            }
+            edits.entry(r).or_default().push((c, put));
+            edited_keys.push((dest_s, r, c));
+        }
+    }
+    if edits.is_empty() {
+        return Ok(Entered { body: src.to_owned(), stale: stale.to_vec(), done: Vec::new() });
+    }
+    let body = sheet::put_cells(&page, dest_s, &edits, Care::Typed)?;
+    let book = sheet::book(&body)?;
+    let styles = Styles::read(&body, book.null_date);
+    let mut eng = Engine::new(&book, &styles);
+    let pasted_set: HashSet<Key> = edited_keys.iter().copied().collect();
+    let known: Vec<Key> = stale.iter().copied().filter(|k| !pasted_set.contains(k)).collect();
+    eng.distrust(&known);
+    let results = eng.recalc_with(&edited_keys, &HashSet::new());
+    let out_stale: Vec<Key> = {
+        let mut v: Vec<Key> = eng.stale.iter().copied().collect();
+        v.sort_unstable();
+        v
+    };
+    let mut done = std::mem::take(&mut eng.done);
+    done.extend(stale.iter().copied().filter(|k| pasted_set.contains(k)));
+    let results = if eng.ran_out.get() { with_blanks(&book, results, &out_stale) } else { results };
+    Ok(Entered { body: write(body, results)?, stale: out_stale, done })
 }
 
 #[cfg(test)]
@@ -2752,5 +3106,116 @@ mod tests {
         let shifted = shift_knowing(bomb, 0, true, 0, 1, &[]).unwrap();
         assert_eq!(shifted.stale, vec![(0, 1, 1)]);
         assert_eq!(sheet::book(&shifted.body).unwrap().at(0, 1, 1).unwrap().text, "");
+    }
+
+    #[test]
+    fn stats_dot_variants_maxifs_minifs_and_averageif_error_propagation() {
+        let eval = |body: &str, f: &str| {
+            let e = enter(body, 0, 10, 0, f).unwrap();
+            let g = grid(&e.body);
+            (g.get(10).and_then(|r| r.first()).cloned().unwrap_or_default(), e.stale)
+        };
+        let data = doc(&[
+            &["A", "10", "x"],
+            &["A", "20", "y"],
+            &["A", "30", "x"],
+            &["B", "40", "x"],
+            &["B", "text", "y"],
+            &["A", "", "x"],
+        ]);
+        // STDEV.S, STDEV.P, VAR.S, VAR.P (plus STDEV/STDEVP/VAR/VARP)
+        let (vs, st1) = eval(&data, "=VAR.S(B1:B4)");
+        assert!(st1.is_empty());
+        assert!((vs.parse::<f64>().unwrap() - 166.66666666666666).abs() < 1e-6, "VAR.S={vs}");
+        let (vp, st2) = eval(&data, "=VAR.P(B1:B4)");
+        assert!(st2.is_empty());
+        assert!((vp.parse::<f64>().unwrap() - 125.0).abs() < 1e-9, "VAR.P={vp}");
+        let (ss, st3) = eval(&data, "=STDEV.S(B1:B4)");
+        assert!(st3.is_empty());
+        assert!((ss.parse::<f64>().unwrap() - (500.0f64 / 3.0).sqrt()).abs() < 1e-6, "STDEV.S={ss}");
+        let (sp, st4) = eval(&data, "=STDEV.P(B1:B4)");
+        assert!(st4.is_empty());
+        assert!((sp.parse::<f64>().unwrap() - 125.0f64.sqrt()).abs() < 1e-6, "STDEV.P={sp}");
+        // Text in range is ignored; direct text arg is #VALUE!
+        assert_eq!(eval(&data, "=VAR.P(B1:B6)").0, vp);
+        assert_eq!(eval(&data, "=STDEV.S(\"bad\",1,2)").0, "#VALUE!");
+        // Insufficient sample count -> #DIV/0!
+        assert_eq!(eval(&data, "=STDEV.S(B1:B1)").0, "#DIV/0!");
+        assert_eq!(eval(&data, "=VAR.S(B1:B1)").0, "#DIV/0!");
+        assert_eq!(eval(&data, "=STDEV.P(B6:B6)").0, "#DIV/0!");
+        assert_eq!(eval(&data, "=VAR.P(B6:B6)").0, "#DIV/0!");
+
+        // MAXIFS & MINIFS: multi-criteria, no match -> 0, mismatched ranges -> #VALUE!, error propagation
+        assert_eq!(eval(&data, "=MAXIFS(B1:B6,A1:A6,\"A\",C1:C6,\"x\")").0, "30");
+        assert_eq!(eval(&data, "=MINIFS(B1:B6,A1:A6,\"A\",C1:C6,\"x\")").0, "10");
+        assert_eq!(eval(&data, "=MAXIFS(B1:B6,A1:A6,\"Z\")").0, "0");
+        assert_eq!(eval(&data, "=MINIFS(B1:B6,A1:A6,\"Z\")").0, "0");
+        assert_eq!(eval(&data, "=MAXIFS(B1:B3,A1:A6,\"A\")").0, "#VALUE!");
+        assert_eq!(eval(&data, "=MINIFS(B1:B3,A1:A6,\"A\")").0, "#VALUE!");
+        assert_eq!(eval(&data, "=MAXIFS(B1:B6,A1:A6)").0, "Err:511");
+
+        // Error propagation in MAXIFS, MINIFS, STDEV.S, and AVERAGEIF
+        let with_err = doc(&[
+            &["yes", "10"],
+            &["yes", "=1/0|#DIV/0!"],
+            &["no", "=1/0|#DIV/0!"],
+            &["no", "20"],
+        ]);
+        assert_eq!(eval(&with_err, "=AVERAGEIF(A1:A4,\"yes\",B1:B4)").0, "#DIV/0!");
+        assert_eq!(eval(&with_err, "=MAXIFS(B1:B4,A1:A4,\"yes\")").0, "#DIV/0!");
+        assert_eq!(eval(&with_err, "=MINIFS(B1:B4,A1:A4,\"yes\")").0, "#DIV/0!");
+        assert_eq!(eval(&with_err, "=STDEV.S(B1:B2)").0, "#DIV/0!");
+        // Non-matching error row does not taint AVERAGEIF / MAXIFS / MINIFS
+        let non_matching_err = doc(&[
+            &["yes", "10"],
+            &["yes", "30"],
+            &["no", "=1/0|#DIV/0!"],
+        ]);
+        assert_eq!(eval(&non_matching_err, "=AVERAGEIF(A1:A3,\"yes\",B1:B3)").0, "20");
+        assert_eq!(eval(&non_matching_err, "=MAXIFS(B1:B3,A1:A3,\"yes\")").0, "30");
+        assert_eq!(eval(&non_matching_err, "=MINIFS(B1:B3,A1:A3,\"yes\")").0, "10");
+
+        // Whole-range handling inside SUMPRODUCT for STDEV.S/P, VAR.S/P, MAXIFS, MINIFS
+        assert_eq!(eval(&data, "=SUMPRODUCT(MAXIFS(B1:B6,A1:A6,\"A\",C1:C6,\"x\"))").0, "30");
+        assert_eq!(eval(&data, "=SUMPRODUCT(MINIFS(B1:B6,A1:A6,\"A\",C1:C6,\"x\"))").0, "10");
+        assert_eq!(eval(&data, "=SUMPRODUCT(VAR.P(B1:B4))").0, vp);
+        assert_eq!(eval(&data, "=SUMPRODUCT(STDEV.S(B1:B4))").0, ss);
+    }
+
+    #[test]
+    fn copy_cut_paste_shifts_relative_formulas_and_handles_tsv() {
+        let mut body = doc(&[
+            &["10", "20", "=A1+$B$1|30"],
+            &["5", "15", ""],
+            &["2", "3", ""],
+        ]);
+        // Copy C1 (formula =A1+$B$1) and paste into C2:C3 (fill selection with shifted relative refs)
+        let clip = copy_range(&body, 0, 0, 2, 0, 2).unwrap();
+        assert_eq!(clip.tsv, "30");
+        let pasted = paste_clip(&body, &clip, 0, 1, 2, 2, 2, &[]).unwrap();
+        body = pasted.body;
+        let g = grid(&body);
+        assert_eq!(g[1][2], "25"); // A2 (5) + $B$1 (20) = 25
+        assert_eq!(g[2][2], "22"); // A3 (2) + $B$1 (20) = 22
+        assert_eq!(formula::to_user(&sheet::formula_at(&body, 0, 1, 2).unwrap()), "=A2+$B$1");
+        assert_eq!(formula::to_user(&sheet::formula_at(&body, 0, 2, 2).unwrap()), "=A3+$B$1");
+
+        // Cut C1 and paste at D2: cut keeps reading original cells A1+$B$1 (not shifted!)
+        let mut cut_clip = copy_range(&body, 0, 0, 2, 0, 2).unwrap();
+        cut_clip.cut = true;
+        body = clear_range(&body, 0, 0, 2, 0, 2, &[]).unwrap().body;
+        assert_eq!(grid(&body)[0].get(2).map(String::as_str).unwrap_or(""), "");
+        body = paste_clip(&body, &cut_clip, 0, 1, 3, 1, 3, &[]).unwrap().body;
+        assert_eq!(grid(&body)[1][3], "30");
+        assert_eq!(formula::to_user(&sheet::formula_at(&body, 0, 1, 3).unwrap()), "=A1+$B$1");
+
+        // External TSV paste: parses numbers/strings and keeps leading '=' as plain text
+        body = paste_tsv(&body, "100\t=SUM(A1:A3)\n200\thello\n", 0, 4, 0, &[]).unwrap().body;
+        let g2 = grid(&body);
+        assert_eq!(g2[4][0], "100");
+        assert_eq!(g2[4][1], "=SUM(A1:A3)");
+        assert_eq!(sheet::formula_at(&body, 0, 4, 1), None, "external TSV must not inject formulas");
+        assert_eq!(g2[5][0], "200");
+        assert_eq!(g2[5][1], "hello");
     }
 }
