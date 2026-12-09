@@ -135,8 +135,8 @@ struct MapView {
     list_query: TextEdit,
     /// Pointer position in view coordinates while a drawing tool is active.
     hover: Option<[f32; 2]>,
-    /// Last press time and view position while drawing, for double-click finish.
-    last_click: Option<(std::time::Instant, [f32; 2])>,
+    /// Last press time (epoch ms) and view position while drawing, for double-click finish.
+    last_click: Option<(u64, [f32; 2])>,
     /// Saved `lattice.center` (`[lon, lat]`) and `lattice.zoom` honored on initial open.
     saved_view: Option<([f64; 2], f64)>,
     /// Live pointer coordinates `[lon, lat]` for the HUD readout.
@@ -488,8 +488,8 @@ struct SheetView {
     clip: Option<calc::SheetClip>,
     /// Live column resize drag state: `(col_idx, start_width, current_width)`.
     col_drag: Option<(usize, f32, f32)>,
-    /// Last cell click for double-click detection to enter edit mode.
-    last_click: Option<(usize, usize, std::time::Instant)>,
+    /// Last cell click (row, col, epoch ms) for double-click detection to enter edit mode.
+    last_click: Option<(usize, usize, u64)>,
     /// Measured vertical viewport height for PageUp/PageDown stepping.
     viewport_h: std::rc::Rc<std::cell::Cell<f32>>,
 }
@@ -921,6 +921,42 @@ enum KDone {
     Sens(KAsk),
 }
 
+/// Maximum viewport width (CSS points) treated as mobile / narrow layout (matches `97-mobar.js`).
+const MOBILE_MAX_W: f32 = 820.0;
+
+/// Slide-over drawer open in narrow-viewport (`<= 820px`) layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MobileDrawer {
+    Left,
+    Right,
+}
+
+/// Returns whether a measured viewport width should use the narrow/mobile drawer + bottom-bar layout.
+pub(crate) fn is_mobile_width(w: f32) -> bool {
+    w > 0.0 && w <= MOBILE_MAX_W
+}
+
+/// Visibility of platform-specific Settings panels (hides desktop-only panels on `wasm32`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SettingsPanels {
+    pub local_piers_and_mounts: bool,
+    pub scheduled_backups: bool,
+    pub desktop_updates: bool,
+    pub fs_vault_paths: bool,
+    pub browser_vault_io: bool,
+}
+
+/// Returns which Settings panels are shown for native desktop vs `wasm32` browser builds.
+pub(crate) fn settings_panels_for(is_wasm: bool) -> SettingsPanels {
+    SettingsPanels {
+        local_piers_and_mounts: !is_wasm,
+        scheduled_backups: !is_wasm,
+        desktop_updates: !is_wasm,
+        fs_vault_paths: !is_wasm,
+        browser_vault_io: is_wasm,
+    }
+}
+
 /// App-wide services and window state that survive ship switches and sign-out.
 struct AppGlobal {
     /// The urb engine, made the first time the app is used with no ship.
@@ -985,6 +1021,10 @@ struct AppGlobal {
     recovery_drafts: Vec<(std::path::PathBuf, RecoveryDraft)>,
     /// Remote recovery draft waiting for its target remote page to finish loading.
     pending_recovery: Option<(std::path::PathBuf, RecoveryDraft)>,
+    /// Last measured root viewport width for responsive narrow/mobile layout (`<= 820px`).
+    viewport_w: f32,
+    /// Active slide-over drawer in narrow/mobile layout.
+    mobile_drawer: Option<MobileDrawer>,
 }
 
 impl Default for AppGlobal {
@@ -1029,6 +1069,8 @@ impl Default for AppGlobal {
             close_confirmed: false,
             recovery_drafts: Vec::new(),
             pending_recovery: None,
+            viewport_w: 0.0,
+            mobile_drawer: None,
         }
     }
 }
@@ -1275,7 +1317,6 @@ struct ShipSession {
     exp_raw: bool,
     exp_view: Option<explorer::View>,
     exp_req: Latest<Result<(String, explorer::View), String>>,
-    #[cfg(not(target_arch = "wasm32"))]
     exp_raw_req: Latest<Result<(String, Vec<u8>), String>>,
     /// Orrery integration (`/apps/orrery/api`): installed check, per-path status cache, queued poll timers, and body facts.
     orrery_up: Option<bool>,
@@ -1798,7 +1839,6 @@ impl Default for ShipSession {
             exp_raw: false,
             exp_view: None,
             exp_req: Latest::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             exp_raw_req: Latest::default(),
             orrery_up: None,
             orrery_up_req: Latest::default(),
@@ -2131,7 +2171,6 @@ impl ShipSession {
         self.following_req.cancel();
         self.follow_act_req.cancel();
         self.exp_req.cancel();
-        #[cfg(not(target_arch = "wasm32"))]
         self.exp_raw_req.cancel();
         self.orrery_up_req.cancel();
         self.orrery_facts_req.cancel();
@@ -2641,11 +2680,11 @@ fn explore_step(s: &mut App, back: bool) {
 
 /// Downloads the raw `?data` bytes of the file currently shown in Explorer.
 fn explore_download_raw(s: &mut App, tx: &mut Tx) {
+    let Some(c) = s.conn.clone() else { return };
+    let Some(x_path) = s.exp_view.as_ref().map(|v| v.x_path().to_owned()) else { return };
+    let suggested = x_path.trim_end_matches('/').rsplit('/').next().unwrap_or("grub").to_owned();
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let Some(c) = s.conn.clone() else { return };
-        let Some(x_path) = s.exp_view.as_ref().map(|v| v.x_path().to_owned()) else { return };
-        let suggested = x_path.trim_end_matches('/').rsplit('/').next().unwrap_or("grub").to_owned();
         let opts = rune::FileDialogOptions { title: "Save raw grub".into(), file_name: Some(suggested), ..Default::default() };
         tx.save_file(opts, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| {
             let dest = match result {
@@ -2669,7 +2708,11 @@ fn explore_download_raw(s: &mut App, tx: &mut Tx) {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = tx;
-        s.note = "raw download is available in the desktop app".into();
+        s.note = format!("downloading {suggested}\u{2026}");
+        s.exp_raw_req.request((c, x_path, suggested), |(c, p, name)| {
+            let bytes = c.explore_raw(&p)?;
+            Ok((name, bytes))
+        });
     }
 }
 
@@ -3791,6 +3834,7 @@ fn confirm(s: &mut App) {
             s.prompt = Some(p);
             return;
         };
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
         let Some((label, target_url)) = targets.get(*picked).cloned() else {
             s.note = "no target ship chosen".into();
             return;
@@ -4374,6 +4418,7 @@ fn applied(s: &mut App, op: Op) {
                 sess.note = "comment sent".into();
                 return;
             };
+            #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
             let (ship, key) = (t.ship.clone(), if t.key.is_empty() { format!("/{}", t.page.trim_start_matches('/')) } else { t.key.clone() });
             sess.note = match outcome {
                 SentOutcome::Confirmed => format!("sent to {ship}"),
@@ -4688,7 +4733,6 @@ fn setup_session(s: &mut App, waker: Waker) {
     s.following_req.set_waker(waker.clone());
     s.follow_act_req.set_waker(waker.clone());
     s.exp_req.set_waker(waker.clone());
-    #[cfg(not(target_arch = "wasm32"))]
     s.exp_raw_req.set_waker(waker.clone());
     s.orrery_up_req.set_waker(waker.clone());
     s.orrery_facts_req.set_waker(waker.clone());
@@ -4702,7 +4746,7 @@ fn setup_session(s: &mut App, waker: Waker) {
     s.theme_put.set_waker(waker.clone());
     s.remote_req.set_waker(waker.clone());
     s.old_req.set_waker(waker.clone());
-    s.op_req.set_waker(waker);
+    s.op_req.set_waker(waker.clone());
     // what an older version kept since the files were named for their ships is taken in where it can be told whose it is, and said where it cannot
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -4713,6 +4757,21 @@ fn setup_session(s: &mut App, waker: Waker) {
         if !left.is_empty() {
             let at: Vec<String> = left.iter().map(|p| p.display().to_string()).collect();
             s.note = format!("an older version of lattice-rune kept edits, deletes or moves that were not sent. Which ship they are for cannot be told, so they are not sent: they are in {}", at.join(", "));
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(c) = s.conn.clone() {
+            (s.ops, s.queue) = (c.ops(), c.queue());
+            api::web::start_session_probe(c.url.clone(), waker.clone());
+            api::web::hydrate_idb(
+                vec![
+                    api::web_storage_key("ops", &c.url, ""),
+                    api::web_storage_key("queue", &c.url, ""),
+                    api::web_storage_key("kept", &c.url, ""),
+                ],
+                waker,
+            );
         }
     }
     load_tree(s);
@@ -4730,20 +4789,18 @@ fn setup_session(s: &mut App, waker: Waker) {
 /// every eighty seconds and is taken up again at once. One that does not
 /// hold is tried again more slowly, up to thirty seconds apart. Each
 /// event is left for the window to take, and the window is woken.
-/// A job off the window's thread. A browser page has the one thread, so there it runs at once.
+/// A job off the window's thread: a native thread on desktop, or a Rune task fiber on `wasm32`.
 fn spawn(f: impl FnOnce() + Send + 'static) {
     #[cfg(target_arch = "wasm32")]
-    f();
+    {
+        let _ = rune::task::spawn("lattice", f);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     drop(std::thread::spawn(f));
 }
 
 fn listen(s: &mut App) {
     use std::sync::atomic::Ordering;
-    // a browser page has one thread and no stream to wait on: the tree is read again on its timer
-    if cfg!(target_arch = "wasm32") {
-        return;
-    }
     // a listener for a session before this one stops at its next event
     s.beacon_stop.store(true, Ordering::Relaxed);
     let (Some(c), Some(waker)) = (s.conn.clone(), s.global.waker.clone()) else { return };
@@ -4751,6 +4808,11 @@ fn listen(s: &mut App) {
     s.beacon_stop = stop.clone();
     s.beacon_state = api::BeaconState::default();
     let heard = s.beacon.clone();
+    #[cfg(target_arch = "wasm32")]
+    {
+        api::web::start_beacon_stream(c.url, stop, heard, waker);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
         let (mut fail, mut base) = (0u32, None::<String>);
         while !stop.load(Ordering::Relaxed) {
@@ -5152,8 +5214,102 @@ fn cancel_scad(s: &mut App) {
 fn export_part(s: &mut App, tx: &mut Tx, ext: &'static str) {
     let Some(p) = s.open.clone().filter(|p| p.kind == "scad") else { return };
     let leaf = p.name.rsplit('/').next().unwrap_or("part").to_owned();
-    let options = rune::FileDialogOptions { title: format!("Download as {}", ext.to_uppercase()), file_name: Some(format!("{leaf}.{ext}")), ..Default::default() };
-    tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = tx;
+        let active_text = scad_active_text(s, &p).to_owned();
+        let key = scad_key_for(s, &p, &active_text);
+        let filename = format!("{leaf}.{ext}");
+        let mime = match ext {
+            "stl" => "model/stl",
+            "3mf" => "model/3mf",
+            "png" => "image/png",
+            _ => "application/octet-stream",
+        };
+        match ext {
+            "stl" => match s.scad.as_ref().filter(|x| x.1 == key).and_then(|x| x.2.stl.clone()) {
+                Some(stl) => {
+                    s.note = match api::web::download_bytes(&filename, mime, &stl) {
+                        Ok(()) => format!("downloaded {filename}"),
+                        Err(e) => format!("download failed: {e}"),
+                    };
+                }
+                None => s.note = "there is no part to save yet".into(),
+            },
+            "png" => {
+                let Some((mesh, cam, smooth_nor)) = s.part.as_ref().filter(|v| v.name == p.name).map(|v| (v.mesh.clone(), v.cam, v.smooth.then(|| v.smooth_nor.clone()).flatten())) else {
+                    s.note = "there is no part to save yet".into();
+                    return;
+                };
+                let (w, h) = ((PART_SIZE.0 * 2.0) as u32, (PART_SIZE.1 * 2.0) as u32);
+                match scadrun::png(w, h, &view3d::render_with(&mesh, &cam, w as usize, h as usize, smooth_nor.as_deref().map(Vec::as_slice))) {
+                    Some(shot) => {
+                        s.note = match api::web::download_bytes(&filename, mime, &shot) {
+                            Ok(()) => format!("downloaded {filename}"),
+                            Err(e) => format!("download failed: {e}"),
+                        };
+                    }
+                    None => s.note = "the picture could not be made".into(),
+                }
+            }
+            _ => {
+                s.note = format!("making the {}\u{2026}", ext.to_uppercase());
+                if let Some(c) = s.scad_export_cancel.take() {
+                    c.cancel();
+                }
+                let cancel = scadrun::Cancel::new();
+                s.scad_export_cancel = Some(cancel.clone());
+                let trust = if s.remote.is_some() { scadrun::Trust::Remote } else { scadrun::Trust::Own };
+                let conn = s.conn.clone();
+                let status = s.settings.as_ref().and_then(|st| st.scad.clone());
+                let defs = scad_active_defs(s);
+                let local: HashMap<String, (u64, String)> = if trust == scadrun::Trust::Remote {
+                    HashMap::new()
+                } else {
+                    s.cache.values().filter(|x| x.kind == "scad").map(|x| (x.name.clone(), (x.rev, x.body.clone()))).collect()
+                };
+                let tree_revs = if trust == scadrun::Trust::Remote { HashMap::new() } else { s.tree_revs.clone() };
+                s.scad_export_req.request((filename, p.name.clone(), active_text, trust, conn, status, defs, local, tree_revs, cancel), move |(filename, name, text, trust, conn, status, defs, local, tree_revs, cancel)| {
+                    let read = |page: &str| {
+                        if trust == scadrun::Trust::Remote {
+                            return None;
+                        }
+                        if let Some((rev, body)) = local.get(page) {
+                            if tree_revs.get(page).is_none_or(|&tr| tr <= *rev) {
+                                return Some(body.clone());
+                            }
+                        }
+                        match &conn {
+                            Some(c) => c.page(page).ok().filter(|p| p.kind == "scad").map(|p| p.body),
+                            None => local.get(page).map(|(_, b)| b.clone()),
+                        }
+                    };
+                    let opts = scadrun::RunOpts {
+                        trust,
+                        defs: &defs,
+                        cancel: &cancel,
+                        conn: conn.as_ref(),
+                        status: status.as_ref(),
+                        wasm_runtime: None,
+                        wasm_host: None,
+                        timeout: scadrun::TIMEOUT,
+                    };
+                    Ok(Op::Said(match scadrun::export_with(&name, &text, read, ext, &opts) {
+                        Err(why) => why,
+                        Ok(file) => match api::web::download_bytes(&filename, mime, &file) {
+                            Ok(()) => format!("downloaded {filename}"),
+                            Err(e) => format!("download failed: {e}"),
+                        },
+                    }))
+                });
+            }
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let options = rune::FileDialogOptions { title: format!("Download as {}", ext.to_uppercase()), file_name: Some(format!("{leaf}.{ext}")), ..Default::default() };
+        tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| {
         let path = match result {
             Ok(Some(path)) => path,
             Ok(None) => return,
@@ -5241,6 +5397,7 @@ fn export_part(s: &mut App, tx: &mut Tx, ext: &'static str) {
             }
         }
     });
+    }
 }
 
 /// Saves a PNG of the current 3D view as a companion `<name>-view` HTML thumbnail
@@ -8609,9 +8766,9 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
                                 .label(format!("{}{}", sheet::column_name(ac), ar + 1))
                                 .on_press_tx(move |s: &mut App, tx: &mut Tx| {
                                     let shift = tx.mods().shift;
-                                    let now = std::time::Instant::now();
+                                    let now = api::now_millis();
                                     let dbl = !shift
-                                        && s.sheet.as_ref().and_then(|v| v.last_click).is_some_and(|(lr, lc, t)| lr == ar && lc == ac && now.duration_since(t).as_millis() < 450);
+                                        && s.sheet.as_ref().and_then(|v| v.last_click).is_some_and(|(lr, lc, t)| lr == ar && lc == ac && now.saturating_sub(t) < 450);
                                     if let Some(v) = &mut s.session.sheet {
                                         v.last_click = if dbl { None } else { Some((ar, ac, now)) };
                                     }
@@ -8697,9 +8854,9 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
                         .child(words)
                         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
                             let shift = tx.mods().shift;
-                            let now = std::time::Instant::now();
+                            let now = api::now_millis();
                             let dbl = !shift
-                                && s.sheet.as_ref().and_then(|v| v.last_click).is_some_and(|(lr, lc, t)| lr == i && lc == at && now.duration_since(t).as_millis() < 450);
+                                && s.sheet.as_ref().and_then(|v| v.last_click).is_some_and(|(lr, lc, t)| lr == i && lc == at && now.saturating_sub(t) < 450);
                             if let Some(v) = &mut s.session.sheet {
                                 v.last_click = if dbl { None } else { Some((i, at, now)) };
                             }
@@ -8989,7 +9146,7 @@ const MAP_DOTS: usize = 400;
 const MAP_KINDS: usize = 12;
 
 fn now_secs() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+    api::since_epoch().map_or(0, |d| d.as_secs() as i64)
 }
 
 fn map_visible(m: &MapView, f: &map::Feature, now: i64) -> bool {
@@ -9205,9 +9362,9 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
                     // with the line or area tool on, each press is a corner; double-click finishes the shape
                     Phase::Up if d.dx.hypot(d.dy) < 5.0 && m.tool.is_some() => {
                         m.cam = m.grab;
-                        let now_t = std::time::Instant::now();
+                        let now_t = api::now_millis();
                         let dbl = matches!(m.tool, Some(map::Draw::Line | map::Draw::Area))
-                            && m.last_click.is_some_and(|(t, p)| now_t.duration_since(t).as_millis() <= 400 && (p[0] - d.x).hypot(p[1] - d.y) <= 8.0);
+                            && m.last_click.is_some_and(|(t, p)| now_t.saturating_sub(t) <= 400 && (p[0] - d.x).hypot(p[1] - d.y) <= 8.0);
                         if dbl && m.verts.len() >= 2 {
                             m.last_click = None;
                             finish_now = true;
@@ -9956,6 +10113,16 @@ fn sync_pics(s: &mut App) {
             continue;
         }
         let (back, waker) = (s.pics_in.clone(), waker.clone());
+        #[cfg(target_arch = "wasm32")]
+        {
+            api::web::fetch_bytes_async(url, cookie.is_some(), move |got| {
+                if let Ok(mut list) = back.lock() {
+                    list.push((src, got));
+                }
+                waker();
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         spawn(move || {
             let got = api::fetch_page_image(&url, cookie.as_deref());
             if let Ok(mut list) = back.lock() {
@@ -10029,12 +10196,65 @@ fn ask_map_import(s: &mut App, tx: &mut Tx) {
         s.note = "this map is not changed here, so nothing was imported".into();
         return;
     }
-    let options = rune::FileDialogOptions { title: "Import into this map".into(), ..Default::default() };
-    tx.open_file(options.filter("Maps", &["gpx", "kml", "geojson", "json"]), |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
-        Ok(Some(path)) => map_import(s, path),
-        Ok(None) => {}
-        Err(e) => s.note = format!("no file dialog could open: {e}"),
-    });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = tx;
+        let Some(waker) = s.global.waker.clone() else { return };
+        if let Err(e) = api::web::pick_files(api::WebPickKind::MapImport, ".gpx,.kml,.geojson,.json", true, false, waker) {
+            s.note = format!("no file picker could open: {e}");
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let options = rune::FileDialogOptions { title: "Import into this map".into(), ..Default::default() };
+        tx.open_file(options.filter("Maps", &["gpx", "kml", "geojson", "json"]), |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
+            Ok(Some(path)) => map_import(s, path),
+            Ok(None) => {}
+            Err(e) => s.note = format!("no file dialog could open: {e}"),
+        });
+    }
+}
+
+/// Imports in-memory `(filename, bytes)` map files picked via the browser `<input type="file">` bridge.
+#[cfg(target_arch = "wasm32")]
+fn map_import_bytes(s: &mut App, files: Vec<(String, Vec<u8>)>) {
+    if files.is_empty() || !map_changes(s) {
+        return;
+    }
+    let Some(target) = s.open.as_ref().filter(|p| p.kind == "geojson").map(|p| p.name.clone()) else {
+        return;
+    };
+    let target_remote = s.remote.as_ref().map(|r| r.host.clone());
+    let mut all_feats = Vec::new();
+    let mut imported_names = Vec::new();
+    let mut errors = Vec::new();
+    let (mut before, mut after) = (0usize, 0usize);
+    for (name, bytes) in files {
+        let read = match mapio::file_kind(&name) {
+            "" => Err("lattice reads .geojson, .json, .gpx and .kml files".to_owned()),
+            _ if bytes.len() > mapio::MAX_TEXT => Err("the file is too large to import".to_owned()),
+            kind => String::from_utf8(bytes).map_err(|_| "the file is not valid UTF-8".to_owned()).and_then(|text| mapio::import(kind, &text)),
+        };
+        match read {
+            Ok(got) => {
+                before += got.before;
+                after += got.after;
+                all_feats.extend(got.features);
+                imported_names.push(name);
+            }
+            Err(why) => errors.push(format!("{name}: {why}")),
+        }
+    }
+    if imported_names.is_empty() {
+        s.note = errors.join("; ");
+        return;
+    }
+    let simplified = if before > 0 { format!(", tracks simplified from {before} to {after} points") } else { String::new() };
+    let label = if imported_names.len() == 1 { imported_names[0].clone() } else { format!("{} files", imported_names.len()) };
+    let err_tail = if errors.is_empty() { String::new() } else { format!(" ({} skipped)", errors.len()) };
+    let say = format!("imported {label}: {} features{simplified}{err_tail}", all_feats.len());
+    applied(s, Op::MapIn { target, target_remote, feats: all_feats, say });
 }
 
 fn map_import(s: &mut App, path: std::path::PathBuf) {
@@ -10093,13 +10313,26 @@ fn ask_geojson(s: &mut App, tx: &mut Tx) {
     let Some(p) = s.open.clone().filter(|p| p.kind == "geojson") else { return };
     let title = p.name.rsplit('/').next().unwrap_or("map").to_owned();
     let body = p.body.clone();
-    let options = rune::FileDialogOptions { title: "Download as GeoJSON".into(), file_name: Some(format!("{title}.geojson")), ..Default::default() }
-        .filter("GeoJSON", &["geojson", "json"]);
-    tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
-        Ok(Some(path)) => write_file(s, path, body.clone()),
-        Ok(None) => {}
-        Err(e) => s.note = format!("no file dialog could open: {e}"),
-    });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = tx;
+        let filename = format!("{title}.geojson");
+        s.note = match api::web::download_bytes(&filename, "application/geo+json", body.as_bytes()) {
+            Ok(()) => format!("downloaded {filename}"),
+            Err(e) => format!("download failed: {e}"),
+        };
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let options = rune::FileDialogOptions { title: "Download as GeoJSON".into(), file_name: Some(format!("{title}.geojson")), ..Default::default() }
+            .filter("GeoJSON", &["geojson", "json"]);
+        tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
+            Ok(Some(path)) => write_file(s, path, body.clone()),
+            Ok(None) => {}
+            Err(e) => s.note = format!("no file dialog could open: {e}"),
+        });
+    }
 }
 
 /// Clears tile error/backoff state and reloads visible map tiles.
@@ -10232,12 +10465,25 @@ fn ask_gpx(s: &mut App, tx: &mut Tx) {
         s.note = "this page is not a map".into();
         return;
     };
-    let options = rune::FileDialogOptions { title: "Download as GPX".into(), file_name: Some(format!("{title}.gpx")), ..Default::default() };
-    tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
-        Ok(Some(path)) => write_file(s, path, gpx.clone()),
-        Ok(None) => {}
-        Err(e) => s.note = format!("no file dialog could open: {e}"),
-    });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = tx;
+        let filename = format!("{title}.gpx");
+        s.note = match api::web::download_bytes(&filename, "application/gpx+xml", gpx.as_bytes()) {
+            Ok(()) => format!("downloaded {filename}"),
+            Err(e) => format!("download failed: {e}"),
+        };
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let options = rune::FileDialogOptions { title: "Download as GPX".into(), file_name: Some(format!("{title}.gpx")), ..Default::default() };
+        tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
+            Ok(Some(path)) => write_file(s, path, gpx.clone()),
+            Ok(None) => {}
+            Err(e) => s.note = format!("no file dialog could open: {e}"),
+        });
+    }
 }
 
 /// Whether a feature's card has somewhere to lead: its orrery body or its source.
@@ -10412,6 +10658,16 @@ fn sync_tiles(s: &mut App) {
         let ship_url = c.tile_url(style, t.z, t.x, t.y);
         let (url, send_cookie) = api::tile_fetch_url(&ship_url, &s.prefs.tile_proxy, style, t.z, t.x, t.y);
         let (cookie, back, waker) = (send_cookie.then(|| c.cookie().to_owned()), s.pics_in.clone(), waker.clone());
+        #[cfg(target_arch = "wasm32")]
+        {
+            api::web::fetch_bytes_async(url, cookie.is_some(), move |got| {
+                if let Ok(mut list) = back.lock() {
+                    list.push((key, got));
+                }
+                waker();
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         spawn(move || {
             let got = api::fetch_bytes(&url, cookie.as_deref());
             if let Ok(mut list) = back.lock() {
@@ -11713,6 +11969,7 @@ fn restore(s: &mut App) {
 }
 
 fn show_page(s: &mut App, name: &str) {
+    s.global.mobile_drawer = None;
     remote_cancel(s);
     clear_wave2_screens(s);
     s.remote_deleted = None;
@@ -12888,7 +13145,9 @@ fn drain(s: &mut App) {
     let links: std::collections::HashSet<String> = s.links.keys().cloned().collect();
     s.drain_req.request((c, links), |(c, links)| {
         // one sender at a time, in this window and across them: the watcher of the ships not in front, a signing out, or another window may be part way through this ship's list
-        let _held = api::send_lock();
+        let Some(_held) = api::try_send_guard() else {
+            return (Vec::new(), Vec::new(), None);
+        };
         let _file = c.sending_lock();
         // each is read from the files just before it is sent, and taken out of them as soon as the ship has it, under the senders' lock. So what another sender sent is not sent again, and one that comes after this (a signing out sends what waits before it ends the session) finds nothing left of what went here
         // the deletes, moves and new folders first, in the order made: what they meant for the saves was settled when they were put by
@@ -13318,6 +13577,64 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     // a formula was set since the last look: the pages that drew its source build again (`math::version`)
     let mut changed = s.global.math.changed();
     s.map_clock = clock;
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(probe) = api::web::take_session_probe() {
+            changed = true;
+            if !probe.authed && !s.sample {
+                s.lapsed = true;
+                s.note = "session expired; redirecting to sign in\u{2026}".into();
+                api::web::redirect_to_login(&probe.origin);
+            } else if let Some(ship) = probe.ship {
+                if let Some(c) = s.conn.as_mut() {
+                    let want_cookie = format!("urbauth-{ship}=the-browsers");
+                    if c.cookie != want_cookie {
+                        c.cookie = want_cookie;
+                    }
+                }
+            }
+        }
+        if let Some(err) = api::web::take_idb_error() {
+            s.note = err;
+            changed = true;
+        }
+        if api::web::take_idb_hydrated() {
+            if let Some(c) = s.conn.clone() {
+                let (ops, q) = (c.ops(), c.queue());
+                if s.ops != ops {
+                    s.ops = ops;
+                    changed = true;
+                }
+                if s.queue != q {
+                    s.queue = q;
+                    changed = true;
+                }
+                if s.names.is_empty() && s.dirs.is_empty() && c.kept_tree().is_some() {
+                    load_tree(s);
+                    changed = true;
+                }
+                if s.offline.is_none() && (!s.ops.is_empty() || !s.queue.is_empty()) {
+                    drain(s);
+                }
+            }
+        }
+        for picked in api::web::drain_picked() {
+            changed = true;
+            match picked.kind {
+                api::WebPickKind::Upload => upload_bytes(s, picked.files),
+                api::WebPickKind::MapImport => map_import_bytes(s, picked.files),
+                api::WebPickKind::VaultRestore => {
+                    if let Some((name, bytes)) = picked.files.into_iter().next() {
+                        s.vault_said = format!("reading {name}\u{2026}");
+                        apply_vault_read(s, vault::read(&bytes));
+                    }
+                }
+                api::WebPickKind::IdentityImport => {
+                    s.note = "anonymous identity import is available in the desktop app".into();
+                }
+            }
+        }
+    }
     // Drain forwarded single-instance events (`urb://` deep links and focus requests).
     #[cfg(not(target_arch = "wasm32"))]
     for ev in instance::drain() {
@@ -13599,6 +13916,14 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 s.font_req.request((c, family, ids), |(c, family, ids)| c.fetch_fonts(&family, &ids));
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        if let (Some(c), Some(theme::Font::Named(family)), ids) = (s.conn.clone(), s.prefs.worn.font(), s.prefs.worn.font_ids()) {
+            for id in ids {
+                let url = format!("{}/grubbery/api/file/talon/fonts/{id}.font", c.url);
+                rune::web::font_url_now(&url);
+                api::web::load_font_face(&family, &url);
+            }
+        }
     }
     // Rune takes font files at launch alone, so one fetched now is worn from the next
     if s.font_req.take().is_some_and(|r| r.is_ok_and(|n| n > 0)) {
@@ -13841,11 +14166,21 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         tx.wake_after(std::time::Duration::from_secs(5));
         check_tree_job(s);
     }
-    #[cfg(not(target_arch = "wasm32"))]
     if let Some(r) = s.exp_raw_req.take() {
         changed = true;
+        #[cfg(not(target_arch = "wasm32"))]
         match r {
             Ok((dest, bytes)) => s.note = format!("saved {} bytes to {dest}", bytes.len()),
+            Err(e) => s.note = format!("raw download failed: {e}"),
+        }
+        #[cfg(target_arch = "wasm32")]
+        match r {
+            Ok((name, bytes)) => {
+                s.note = match api::web::download_bytes(&name, "application/octet-stream", &bytes) {
+                    Ok(()) => format!("downloaded {} bytes as {name}", bytes.len()),
+                    Err(e) => format!("raw download failed: {e}"),
+                };
+            }
             Err(e) => s.note = format!("raw download failed: {e}"),
         }
     }
@@ -15497,12 +15832,24 @@ fn ask_download(s: &mut App, tx: &mut Tx) {
     let Some(p) = &s.open else { return };
     let body = if s.editing { edited(s) } else { p.body.clone() };
     let name = upload::download_name(&p.name, &p.kind, s.memory);
-    let options = rune::FileDialogOptions { title: "Download this page".into(), file_name: Some(name), ..Default::default() };
-    tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
-        Ok(Some(path)) => write_file(s, path, body),
-        Ok(None) => {}
-        Err(e) => s.note = format!("no file dialog could open: {e}"),
-    });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = tx;
+        s.note = match api::web::download_bytes(&name, "text/plain;charset=utf-8", body.as_bytes()) {
+            Ok(()) => format!("downloaded {name}"),
+            Err(e) => format!("download failed: {e}"),
+        };
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let options = rune::FileDialogOptions { title: "Download this page".into(), file_name: Some(name), ..Default::default() };
+        tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
+            Ok(Some(path)) => write_file(s, path, body),
+            Ok(None) => {}
+            Err(e) => s.note = format!("no file dialog could open: {e}"),
+        });
+    }
 }
 
 /// Exports the page in front as a PDF. Writer (`fodt`), spreadsheet (`fods`),
@@ -15526,66 +15873,112 @@ fn ask_pdf(s: &mut App, tx: &mut Tx) {
         s.note = "PDF export prints the page as the ship renders it, so it needs a ship".into();
         return;
     }
-    let Some(browser) = pdf::browser() else {
-        s.note = "PDF export needs Chromium or Chrome installed: this app cannot print by itself".into();
-        return;
-    };
     let conn = s.conn.clone();
     let editing = s.editing;
     let is_link = s.links.contains_key(&p.name);
     let leaf = p.name.rsplit('/').next().unwrap_or(&p.name).to_owned();
     let title = s.dnames.get(&p.name).cloned().unwrap_or_else(|| leaf.clone());
-    let options = rune::FileDialogOptions { title: "Export PDF".into(), file_name: Some(format!("{leaf}.pdf")), ..Default::default() }.filter("PDF", &["pdf"]);
-    tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
-        Ok(Some(path)) => {
-            s.note = format!("printing {} to {}", p.name, path.display());
-            s.op_req.request((conn, p, browser, title, path, is_memory, is_remote, is_link, editing), |(conn, p, browser, title, path, is_memory, is_remote, is_link, editing)| {
-                let inline = |html: &str| {
-                    if let Some(c) = conn.as_ref().filter(|_| !is_remote && !is_link) {
-                        pdf::inline_assets(html, |src| api::fetch_page_image(&c.image_url(src), Some(c.cookie())).ok())
-                    } else {
-                        html.to_owned()
-                    }
-                };
-                let doc = if p.kind == "fodt" {
-                    writer::render_html(&p.body, &title, true).unwrap_or_else(|| pdf::document(&title, &pdf::source(&p.body)))
-                } else if p.kind == "fods" {
-                    let body = sheet::render_html(&p.body, &title).unwrap_or_else(|_| pdf::source(&p.body));
-                    pdf::document(&title, &body)
-                } else if p.kind == "geojson" {
-                    let body = map::render_html(&p.body, &title).unwrap_or_else(|_| pdf::source(&p.body));
-                    pdf::document(&title, &body)
-                } else if p.kind == "tex" {
-                    let html = tex::locate().and_then(|ex| tex::convert(&ex, &p.body).ok());
-                    match html {
-                        Some(h) => pdf::document(&title, &inline(&h)),
-                        None => pdf::document(&title, &pdf::source(&p.body)),
-                    }
-                } else if !is_memory && !is_remote && !editing && conn.is_some() {
-                    let html = conn.as_ref().and_then(|c| c.rendered(&p.name).ok()).unwrap_or_default();
-                    if html.trim().is_empty() {
-                        pdf::document(&title, &pdf::source(&p.body))
-                    } else {
-                        pdf::seal_or_document(&title, &inline(&html))
-                    }
-                } else if is_memory || p.kind == "md" {
-                    pdf::document(&title, &inline(&pdf::markdown_html(&p.body)))
-                } else if p.kind == "gmi" {
-                    pdf::document(&title, &pdf::markdown_html(&html::gemtext(&p.body)))
-                } else if p.kind == "html" {
-                    pdf::seal_or_document(&title, &inline(&p.body))
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = tx;
+        s.note = format!("preparing print view for {}\u{2026}", p.name);
+        s.op_req.request((conn, p, title, is_memory, is_remote, is_link, editing), |(conn, p, title, is_memory, is_remote, is_link, editing)| {
+            let inline = |html: &str| {
+                if let Some(c) = conn.as_ref().filter(|_| !is_remote && !is_link) {
+                    pdf::inline_assets(html, |src| api::fetch_page_image(&c.image_url(src), Some(c.cookie())).ok())
                 } else {
+                    html.to_owned()
+                }
+            };
+            let doc = if p.kind == "fodt" {
+                writer::render_html(&p.body, &title, true).unwrap_or_else(|| pdf::document(&title, &pdf::source(&p.body)))
+            } else if p.kind == "fods" {
+                let body = sheet::render_html(&p.body, &title).unwrap_or_else(|_| pdf::source(&p.body));
+                pdf::document(&title, &body)
+            } else if p.kind == "geojson" {
+                let body = map::render_html(&p.body, &title).unwrap_or_else(|_| pdf::source(&p.body));
+                pdf::document(&title, &body)
+            } else if !is_memory && !is_remote && !editing && conn.is_some() {
+                let html = conn.as_ref().and_then(|c| c.rendered(&p.name).ok()).unwrap_or_default();
+                if html.trim().is_empty() {
                     pdf::document(&title, &pdf::source(&p.body))
-                };
-                Ok(Op::Said(match pdf::print(&browser, &doc, &path) {
-                    Ok(()) => format!("exported to {}", path.display()),
-                    Err(e) => format!("not exported: {e}"),
-                }))
-            });
-        }
-        Ok(None) => {}
-        Err(e) => s.note = format!("no file dialog could open: {e}"),
-    });
+                } else {
+                    pdf::seal_or_document(&title, &inline(&html))
+                }
+            } else if is_memory || p.kind == "md" {
+                pdf::document(&title, &inline(&pdf::markdown_html(&p.body)))
+            } else if p.kind == "gmi" {
+                pdf::document(&title, &pdf::markdown_html(&html::gemtext(&p.body)))
+            } else if p.kind == "html" {
+                pdf::seal_or_document(&title, &inline(&p.body))
+            } else {
+                pdf::document(&title, &pdf::source(&p.body))
+            };
+            Ok(Op::Said(match api::web::print_html(&title, &doc) {
+                Ok(()) => "opened browser print dialog".into(),
+                Err(e) => format!("print failed: {e}"),
+            }))
+        });
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(browser) = pdf::browser() else {
+            s.note = "PDF export needs Chromium or Chrome installed: this app cannot print by itself".into();
+            return;
+        };
+        let options = rune::FileDialogOptions { title: "Export PDF".into(), file_name: Some(format!("{leaf}.pdf")), ..Default::default() }.filter("PDF", &["pdf"]);
+        tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
+            Ok(Some(path)) => {
+                s.note = format!("printing {} to {}", p.name, path.display());
+                s.op_req.request((conn, p, browser, title, path, is_memory, is_remote, is_link, editing), |(conn, p, browser, title, path, is_memory, is_remote, is_link, editing)| {
+                    let inline = |html: &str| {
+                        if let Some(c) = conn.as_ref().filter(|_| !is_remote && !is_link) {
+                            pdf::inline_assets(html, |src| api::fetch_page_image(&c.image_url(src), Some(c.cookie())).ok())
+                        } else {
+                            html.to_owned()
+                        }
+                    };
+                    let doc = if p.kind == "fodt" {
+                        writer::render_html(&p.body, &title, true).unwrap_or_else(|| pdf::document(&title, &pdf::source(&p.body)))
+                    } else if p.kind == "fods" {
+                        let body = sheet::render_html(&p.body, &title).unwrap_or_else(|_| pdf::source(&p.body));
+                        pdf::document(&title, &body)
+                    } else if p.kind == "geojson" {
+                        let body = map::render_html(&p.body, &title).unwrap_or_else(|_| pdf::source(&p.body));
+                        pdf::document(&title, &body)
+                    } else if p.kind == "tex" {
+                        let html = tex::locate().and_then(|ex| tex::convert(&ex, &p.body).ok());
+                        match html {
+                            Some(h) => pdf::document(&title, &inline(&h)),
+                            None => pdf::document(&title, &pdf::source(&p.body)),
+                        }
+                    } else if !is_memory && !is_remote && !editing && conn.is_some() {
+                        let html = conn.as_ref().and_then(|c| c.rendered(&p.name).ok()).unwrap_or_default();
+                        if html.trim().is_empty() {
+                            pdf::document(&title, &pdf::source(&p.body))
+                        } else {
+                            pdf::seal_or_document(&title, &inline(&html))
+                        }
+                    } else if is_memory || p.kind == "md" {
+                        pdf::document(&title, &inline(&pdf::markdown_html(&p.body)))
+                    } else if p.kind == "gmi" {
+                        pdf::document(&title, &pdf::markdown_html(&html::gemtext(&p.body)))
+                    } else if p.kind == "html" {
+                        pdf::seal_or_document(&title, &inline(&p.body))
+                    } else {
+                        pdf::document(&title, &pdf::source(&p.body))
+                    };
+                    Ok(Op::Said(match pdf::print(&browser, &doc, &path) {
+                        Ok(()) => format!("exported to {}", path.display()),
+                        Err(e) => format!("not exported: {e}"),
+                    }))
+                });
+            }
+            Ok(None) => {}
+            Err(e) => s.note = format!("no file dialog could open: {e}"),
+        });
+    }
 }
 
 /// Exports the open Writer (`fodt`) document as a LibreOffice `.odt` zip package.
@@ -15599,15 +15992,28 @@ fn ask_odt(s: &mut App, tx: &mut Tx) {
     };
     let leaf = p.name.rsplit('/').next().unwrap_or(&p.name).to_owned();
     let body = if s.editing { edited(s) } else { p.body.clone() };
-    let options = rune::FileDialogOptions { title: "Export .odt".into(), file_name: Some(format!("{leaf}.odt")), ..Default::default() }.filter("OpenDocument Text", &["odt"]);
-    tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
-        Ok(Some(path)) => match writer::export_odt(&body) {
-            Ok(bytes) => write_file(s, path, bytes),
-            Err(e) => s.note = e,
-        },
-        Ok(None) => {}
-        Err(e) => s.note = format!("no file dialog could open: {e}"),
-    });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = tx;
+        let filename = format!("{leaf}.odt");
+        s.note = match writer::export_odt(&body).and_then(|bytes| api::web::download_bytes(&filename, "application/vnd.oasis.opendocument.text", &bytes)) {
+            Ok(()) => format!("downloaded {filename}"),
+            Err(e) => e,
+        };
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let options = rune::FileDialogOptions { title: "Export .odt".into(), file_name: Some(format!("{leaf}.odt")), ..Default::default() }.filter("OpenDocument Text", &["odt"]);
+        tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
+            Ok(Some(path)) => match writer::export_odt(&body) {
+                Ok(bytes) => write_file(s, path, bytes),
+                Err(e) => s.note = e,
+            },
+            Ok(None) => {}
+            Err(e) => s.note = format!("no file dialog could open: {e}"),
+        });
+    }
 }
 
 /// Exports the open Writer (`fodt`) document as Markdown, flushing uncommitted edits first.
@@ -15622,12 +16028,25 @@ fn ask_writer_md(s: &mut App, tx: &mut Tx) {
     let leaf = p.name.rsplit('/').next().unwrap_or(&p.name).to_owned();
     let body = if s.editing { edited(s) } else { p.body.clone() };
     let md = writer::to_markdown(&body);
-    let options = rune::FileDialogOptions { title: "Export Markdown".into(), file_name: Some(format!("{leaf}.md")), ..Default::default() }.filter("Markdown", &["md"]);
-    tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
-        Ok(Some(path)) => write_file(s, path, md.clone()),
-        Ok(None) => {}
-        Err(e) => s.note = format!("no file dialog could open: {e}"),
-    });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = tx;
+        let filename = format!("{leaf}.md");
+        s.note = match api::web::download_bytes(&filename, "text/markdown;charset=utf-8", md.as_bytes()) {
+            Ok(()) => format!("downloaded {filename}"),
+            Err(e) => format!("download failed: {e}"),
+        };
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let options = rune::FileDialogOptions { title: "Export Markdown".into(), file_name: Some(format!("{leaf}.md")), ..Default::default() }.filter("Markdown", &["md"]);
+        tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
+            Ok(Some(path)) => write_file(s, path, md.clone()),
+            Ok(None) => {}
+            Err(e) => s.note = format!("no file dialog could open: {e}"),
+        });
+    }
 }
 
 /// Exports the open spreadsheet (`fods`) page as a LibreOffice `.ods` zip package.
@@ -15641,15 +16060,28 @@ fn ask_ods(s: &mut App, tx: &mut Tx) {
     };
     let leaf = p.name.rsplit('/').next().unwrap_or(&p.name).to_owned();
     let body = if s.editing { edited(s) } else { p.body.clone() };
-    let options = rune::FileDialogOptions { title: "Export .ods".into(), file_name: Some(format!("{leaf}.ods")), ..Default::default() }.filter("OpenDocument Spreadsheet", &["ods"]);
-    tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
-        Ok(Some(path)) => match writer::export_ods(&body) {
-            Ok(bytes) => write_file(s, path, bytes),
-            Err(e) => s.note = e,
-        },
-        Ok(None) => {}
-        Err(e) => s.note = format!("no file dialog could open: {e}"),
-    });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = tx;
+        let filename = format!("{leaf}.ods");
+        s.note = match writer::export_ods(&body).and_then(|bytes| api::web::download_bytes(&filename, "application/vnd.oasis.opendocument.spreadsheet", &bytes)) {
+            Ok(()) => format!("downloaded {filename}"),
+            Err(e) => e,
+        };
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let options = rune::FileDialogOptions { title: "Export .ods".into(), file_name: Some(format!("{leaf}.ods")), ..Default::default() }.filter("OpenDocument Spreadsheet", &["ods"]);
+        tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
+            Ok(Some(path)) => match writer::export_ods(&body) {
+                Ok(bytes) => write_file(s, path, bytes),
+                Err(e) => s.note = e,
+            },
+            Ok(None) => {}
+            Err(e) => s.note = format!("no file dialog could open: {e}"),
+        });
+    }
 }
 
 /// Exports the active sheet of the open spreadsheet (`fods`) page as RFC 4180 CSV.
@@ -15664,15 +16096,28 @@ fn ask_csv(s: &mut App, tx: &mut Tx) {
     let leaf = p.name.rsplit('/').next().unwrap_or(&p.name).to_owned();
     let body = if s.editing { edited(s) } else { p.body.clone() };
     let sheet_idx = s.sheet.as_ref().filter(|v| v.name == p.name).map_or(0, |v| v.at);
-    let options = rune::FileDialogOptions { title: "Export .csv".into(), file_name: Some(format!("{leaf}.csv")), ..Default::default() }.filter("CSV", &["csv"]);
-    tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
-        Ok(Some(path)) => match sheet::export_csv(&body, sheet_idx) {
-            Ok(text) => write_file(s, path, text.into_bytes()),
-            Err(e) => s.note = e,
-        },
-        Ok(None) => {}
-        Err(e) => s.note = format!("no file dialog could open: {e}"),
-    });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = tx;
+        let filename = format!("{leaf}.csv");
+        s.note = match sheet::export_csv(&body, sheet_idx).and_then(|text| api::web::download_bytes(&filename, "text/csv;charset=utf-8", text.as_bytes())) {
+            Ok(()) => format!("downloaded {filename}"),
+            Err(e) => e,
+        };
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let options = rune::FileDialogOptions { title: "Export .csv".into(), file_name: Some(format!("{leaf}.csv")), ..Default::default() }.filter("CSV", &["csv"]);
+        tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
+            Ok(Some(path)) => match sheet::export_csv(&body, sheet_idx) {
+                Ok(text) => write_file(s, path, text.into_bytes()),
+                Err(e) => s.note = e,
+            },
+            Ok(None) => {}
+            Err(e) => s.note = format!("no file dialog could open: {e}"),
+        });
+    }
 }
 
 /// Converts the LaTeX page in front to an html page beside it, with the
@@ -15733,16 +16178,80 @@ fn ask_upload(s: &mut App, folder: bool, tx: &mut Tx) {
     if s.memory {
         flip(s);
     }
-    let options = rune::FileDialogOptions { title: if folder { "Upload a folder" } else { "Upload a file" }.into(), ..Default::default() };
-    let answer = |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
-        Ok(Some(path)) => upload(s, vec![path]),
-        Ok(None) => {}
-        Err(e) => s.note = format!("no file dialog could open: {e}"),
-    };
-    if folder {
-        tx.open_folder(options, answer);
-    } else {
-        tx.open_file(options.filter("Pages", &["md", "gmi", "html", "htm", "txt", "text", "js", "css", "hoon", "tex", "latex", "fodt", "fods", "geojson", "scad", "csv", "odt", "ods"]), answer);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = tx;
+        let Some(waker) = s.global.waker.clone() else { return };
+        if let Err(e) = api::web::pick_files(
+            api::WebPickKind::Upload,
+            ".md,.gmi,.html,.htm,.txt,.text,.js,.css,.hoon,.tex,.latex,.fodt,.fods,.geojson,.scad,.csv,.odt,.ods",
+            true,
+            folder,
+            waker,
+        ) {
+            s.note = format!("no file picker could open: {e}");
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let options = rune::FileDialogOptions { title: if folder { "Upload a folder" } else { "Upload a file" }.into(), ..Default::default() };
+        let answer = |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
+            Ok(Some(path)) => upload(s, vec![path]),
+            Ok(None) => {}
+            Err(e) => s.note = format!("no file dialog could open: {e}"),
+        };
+        if folder {
+            tx.open_folder(options, answer);
+        } else {
+            tx.open_file(options.filter("Pages", &["md", "gmi", "html", "htm", "txt", "text", "js", "css", "hoon", "tex", "latex", "fodt", "fods", "geojson", "scad", "csv", "odt", "ods"]), answer);
+        }
+    }
+}
+
+/// Uploads in-memory `(filename, bytes)` files picked via the browser `<input type="file">` bridge.
+#[cfg(target_arch = "wasm32")]
+fn upload_bytes(s: &mut App, files: Vec<(String, Vec<u8>)>) {
+    if files.is_empty() || !leave_edit(s) {
+        return;
+    }
+    if s.memory {
+        flip(s);
+    }
+    let dir = upload_dir(s);
+    s.global.dropping = false;
+    s.note = if files.len() == 1 { format!("reading {}", files[0].0) } else { format!("reading {} files", files.len()) };
+    let plan = upload::read_bytes_all(&files, &dir);
+    match s.conn.clone() {
+        Some(c) => s.op_req.request((c, plan), |(c, plan)| {
+            let total = plan.items.len();
+            let items: Vec<(String, &str, String)> = plan.items.into_iter().map(|i| (i.name, i.kind, i.body)).collect();
+            let mut committed: Vec<Page> = Vec::with_capacity(total);
+            for part in items.chunks(50) {
+                match c.save_batch(part) {
+                    Ok(()) => {
+                        for (name, kind, body) in part {
+                            committed.push(Page { name: name.clone(), body: body.clone(), kind: (*kind).to_owned(), rev: 1 });
+                        }
+                    }
+                    Err(e) => {
+                        if committed.is_empty() {
+                            return Err(e);
+                        }
+                        let failed = total.saturating_sub(committed.len());
+                        return Ok(Op::Uploaded { made: committed, skipped: plan.skipped, failed, err: Some(e) });
+                    }
+                }
+            }
+            Ok(Op::Uploaded { made: committed, skipped: plan.skipped, failed: 0, err: None })
+        }),
+        None => {
+            let made: Vec<Page> = plan.items.into_iter().map(|i| Page { name: i.name, body: i.body, kind: i.kind.into(), rev: 1 }).collect();
+            applied(s, Op::Uploaded { made, skipped: plan.skipped, failed: 0, err: None });
+            if let Some(name) = s.land.take() {
+                land_on(s, &name);
+            }
+        }
     }
 }
 
@@ -18269,7 +18778,7 @@ fn forum_view(f: &Forum, ours: &str, anon: bool, pics: &Pics, k: &Kit) -> El {
             page = page.child(row().gap(4.0).flex_wrap().children(p.tags.iter().map(|t| row().px(6.0).py(1.0).radius(k.radius.sm).fill(c.layer_01).child(text(format!("#{t}")).font(k.ty.small).color(c.text_muted)))));
         }
         // what may be done to the thread. The ship holds the rule on who may: what it refuses leaves the thread as it was
-        let act = |label: String, key: &str, help: &str| Button::new(label).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help(help.to_owned());
+        let act = |label: String, _key: &str, help: &str| Button::new(label).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help(help.to_owned());
         let (pinned, tags) = (p.pinned, p.tags.join(" "));
         // only what this ship may do here is offered, as the web shows its buttons by role
         let may = if anon { ForumMay { pin: false, change: false } } else { forum_may(&th.board, th.role.as_deref(), ours, &p.author) };
@@ -18931,18 +19440,25 @@ fn settings_more(s: &App, st: &Settings, k: &Kit) -> El {
                     ),
             )
     });
-    let mut scad = col().key("set-scad").w_full().gap(6.0).child(head("OpenSCAD pages")).child(muted("This app draws a scad page's part with the OpenSCAD on this computer."));
-    scad = scad.child(
-        text(match &st.local_scad {
-            None => "Looking for it\u{2026}".to_owned(),
-            Some(Some(path)) => format!("Found: {path}"),
-            Some(None) => "None was found. Install OpenSCAD, or name one with LATTICE_OPENSCAD. Until then a scad page shows its source.".to_owned(),
-        })
-        .key("scad-local")
-        .font(k.ty.small)
-        .color(c.text_base)
-        .wrap(),
-    );
+    let mut scad = col().key("set-scad").w_full().gap(6.0).child(head("OpenSCAD pages"));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        scad = scad.child(muted("This app draws a scad page's part with the OpenSCAD on this computer.")).child(
+            text(match &st.local_scad {
+                None => "Looking for it\u{2026}".to_owned(),
+                Some(Some(path)) => format!("Found: {path}"),
+                Some(None) => "None was found. Install OpenSCAD, or name one with LATTICE_OPENSCAD. Until then a scad page shows its source.".to_owned(),
+            })
+            .key("scad-local")
+            .font(k.ty.small)
+            .color(c.text_base)
+            .wrap(),
+        );
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        scad = scad.child(muted("In the browser, OpenSCAD pages render inside a sandboxed Web Worker using the runtime stored on your ship."));
+    }
     scad = scad.child(muted("A browser draws with a runtime your ship keeps and never runs. It is optional: until it is installed, a scad page in a browser shows its source."));
     match &st.scad {
         None => scad = scad.child(muted("checking\u{2026}")),
@@ -19131,22 +19647,43 @@ fn vault_export(s: &mut App) {
         s.note = "an export reads the whole store, so it needs the ship".into();
         return;
     };
-    let typed = st.vault_dir.text.trim();
-    let dir = mounts::expand(if typed.is_empty() { "~" } else { typed }, &home_str());
-    s.vault_said = "reading the store\u{2026}".into();
-    s.vault_req.request((c, dir), |(c, dir)| {
-        let now = crate::api::since_epoch().map_or(0, |d| d.as_secs());
-        let built = match c.vault(now) {
-            Ok(b) => b,
-            Err(e) => return (e, false),
-        };
-        let at = std::path::Path::new(&dir).join(vault::file_name(now));
-        // the whole store in one file: only its owner may read it
-        match std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| api::write_private(&at, &built.bytes)) {
-            Ok(()) => (built.says(&at.display().to_string()), false),
-            Err(e) => (format!("export failed: could not write {}: {e}", at.display()), false),
-        }
-    });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = st;
+        s.vault_said = "reading the store\u{2026}".into();
+        s.vault_req.request(c, |c| {
+            let now = crate::api::since_epoch().map_or(0, |d| d.as_secs());
+            let built = match c.vault(now) {
+                Ok(b) => b,
+                Err(e) => return (e, false),
+            };
+            let filename = vault::file_name(now);
+            match api::web::download_bytes(&filename, "application/x-tar", &built.bytes) {
+                Ok(()) => (built.says(&filename), false),
+                Err(e) => (format!("export failed: {e}"), false),
+            }
+        });
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let typed = st.vault_dir.text.trim();
+        let dir = mounts::expand(if typed.is_empty() { "~" } else { typed }, &home_str());
+        s.vault_said = "reading the store\u{2026}".into();
+        s.vault_req.request((c, dir), |(c, dir)| {
+            let now = crate::api::since_epoch().map_or(0, |d| d.as_secs());
+            let built = match c.vault(now) {
+                Ok(b) => b,
+                Err(e) => return (e, false),
+            };
+            let at = std::path::Path::new(&dir).join(vault::file_name(now));
+            // the whole store in one file: only its owner may read it
+            match std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| api::write_private(&at, &built.bytes)) {
+                Ok(()) => (built.says(&at.display().to_string()), false),
+                Err(e) => (format!("export failed: could not write {}: {e}", at.display()), false),
+            }
+        });
+    }
 }
 
 /// A backup written, or not: whose, when, whether it was whole, and what to say.
@@ -19385,18 +19922,47 @@ fn vault_restore(s: &mut App) {
         s.vault_said = "a restore writes many pages, so it needs the ship".into();
         return;
     }
-    let typed = st.vault_file.text.trim();
-    if typed.is_empty() {
-        s.vault_said = "name the archive to restore from".into();
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = st;
+        let Some(waker) = s.global.waker.clone() else { return };
+        if let Err(e) = api::web::pick_files(api::WebPickKind::VaultRestore, ".tar,.tar.gz,.tgz,.gz", false, false, waker) {
+            s.vault_said = format!("could not open file picker: {e}");
+        }
         return;
     }
-    let at = mounts::expand(typed, &home_str());
-    s.vault_said = "reading the archive\u{2026}".into();
-    s.vault_read_req.request(at, |at| load_vault_archive(&at));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let typed = st.vault_file.text.trim();
+        if typed.is_empty() {
+            s.vault_said = "name the archive to restore from".into();
+            return;
+        }
+        let at = mounts::expand(typed, &home_str());
+        s.vault_said = "reading the archive\u{2026}".into();
+        s.vault_read_req.request(at, |at| load_vault_archive(&at));
+    }
 }
 
-fn vault_view(st: &Settings, said: &str, busy: bool, k: &Kit) -> El {
+fn vault_view(#[cfg_attr(target_arch = "wasm32", allow(unused_variables))] st: &Settings, said: &str, busy: bool, k: &Kit) -> El {
     let c = &k.c;
+    let panels = settings_panels_for(cfg!(target_arch = "wasm32"));
+    if panels.browser_vault_io {
+        return col()
+            .key("set-vault")
+            .w_full()
+            .gap(6.0)
+            .child(text("Backup").font(k.ty.body_medium).color(c.text_base))
+            .child(text("Every page and memory as one tar archive. Download a copy to your device or restore from an archive file.").font(k.ty.small).color(c.text_muted).wrap())
+            .child(
+                row()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .child(Button::new(if busy { "Exporting\u{2026}" } else { "Download vault archive" }).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(vault_export).build(k).key("vault-export"))
+                    .child(Button::new("Restore from file\u{2026}").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(vault_restore).build(k).key("vault-restore")),
+            )
+            .child(text(said.to_owned()).key("vault-said").font(k.ty.small).color(c.text_base).wrap());
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let vault_dir_row = row()
         .w_full()
@@ -19424,7 +19990,7 @@ fn vault_view(st: &Settings, said: &str, busy: bool, k: &Kit) -> El {
                 .key("vault-dir-pick"),
         );
     #[cfg(target_arch = "wasm32")]
-    let vault_dir_row = TextInput::new(&st.vault_dir).label("Folder to export to").placeholder("your home directory when left empty").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").vault_dir).build(k).w_full().key("vault-dir");
+    let vault_dir_row = el();
 
     #[cfg(not(target_arch = "wasm32"))]
     let vault_file_row = row()
@@ -19453,7 +20019,7 @@ fn vault_view(st: &Settings, said: &str, busy: bool, k: &Kit) -> El {
                 .key("vault-file-pick"),
         );
     #[cfg(target_arch = "wasm32")]
-    let vault_file_row = TextInput::new(&st.vault_file).label("Archive to restore from").placeholder("a lattice-vault tar on this computer").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").vault_file).build(k).w_full().key("vault-file");
+    let vault_file_row = el();
 
     col()
         .key("set-vault")
@@ -19659,11 +20225,27 @@ fn ship_view(s: &App, st: &Settings, k: &Kit) -> El {
         .child(row().gap(8.0).center_y().child(el().w(8.0).h(8.0).radius(4.0).fill(dot)).child(text(said).key("ship-state").font(k.ty.ui).color(c.text_base)))
         .child(text(conn.url.clone()).key("ship-url").font(k.ty.mono).color(c.text_muted).truncate());
     if !st.connect {
-        let mut acts = row().gap(4.0);
-        if state != api::Link::Connected {
-            acts = acts.child(Button::new("Reconnect").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Sign in to this ship again").on_press(|s: &mut App| connect_form(s, true, false)).build(k).key("ship-reconnect"));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let origin = conn.url.clone();
+            let mut acts = row().gap(4.0);
+            if state == api::Link::SignedOut {
+                acts = acts.child(Button::new("Sign in on ship").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(move |_s: &mut App| api::web::redirect_to_login(&origin)).build(k).key("ship-reconnect"));
+            }
+            acts = acts.child(Button::new("Enable notifications").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Allow browser notifications for new shares").on_press(|s: &mut App| {
+                notify::request_permission();
+                s.note = "browser notification permission requested".into();
+            }).build(k).key("web-notify-perm"));
+            return v.child(acts);
         }
-        return v.child(acts.child(Button::new("Change ship").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Sign in to another ship").on_press(|s: &mut App| connect_form(s, true, true)).build(k).key("ship-change")));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut acts = row().gap(4.0);
+            if state != api::Link::Connected {
+                acts = acts.child(Button::new("Reconnect").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Sign in to this ship again").on_press(|s: &mut App| connect_form(s, true, false)).build(k).key("ship-reconnect"));
+            }
+            return v.child(acts.child(Button::new("Change ship").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Sign in to another ship").on_press(|s: &mut App| connect_form(s, true, true)).build(k).key("ship-change")));
+        }
     }
     let busy = s.login_req.is_pending();
     let mut form = col()
@@ -19846,7 +20428,16 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
         }).build(k).key("publish-ask")));
     }
     let muted = |t: &str| text(t.to_owned()).font(k.ty.small).color(c.text_muted).wrap();
-    let mut page = col().key("settings").w_full().max_w(760.0).padding(28.0).gap(12.0).child(ship).children(stack_view(s, st, k)).child(local_view(st, &s.global.mounts, s.conn.is_some(), s.global.mount_req.is_pending(), s.local_req.is_pending(), k)).child(vault_view(st, &s.vault_said, s.vault_req.is_pending() || s.vault_read_req.is_pending(), k)).child(backups_view(st, &s.global.backups, &s.global.bk_said, s.global.bk_req.is_pending(), k)).child(text("Agent keys").font(k.ty.body_medium).color(c.text_base)).child(muted(
+    let panels = settings_panels_for(cfg!(target_arch = "wasm32"));
+    let mut page = col().key("settings").w_full().max_w(760.0).padding(28.0).gap(12.0).child(ship).children(stack_view(s, st, k));
+    if panels.local_piers_and_mounts {
+        page = page.child(local_view(st, &s.global.mounts, s.conn.is_some(), s.global.mount_req.is_pending(), s.local_req.is_pending(), k));
+    }
+    page = page.child(vault_view(st, &s.vault_said, s.vault_req.is_pending() || s.vault_read_req.is_pending(), k));
+    if panels.scheduled_backups {
+        page = page.child(backups_view(st, &s.global.backups, &s.global.bk_said, s.global.bk_req.is_pending(), k));
+    }
+    page = page.child(text("Agent keys").font(k.ty.body_medium).color(c.text_base)).child(muted(
         "A key lets an agent, such as the lattice plugin for Claude Code or Hermes, use your memory and pages without your login. Everything a key saves is signed with the name it writes as, and its scope says what it may touch. Publishing, sharing and settings stay yours whatever the scope.",
     ));
     if let Some(token) = &st.token {
@@ -22312,6 +22903,7 @@ fn thread_view(t: &Thread, s: &App, k: &Kit) -> El {
                 .child(text(body.clone()).font(k.ty.ui).color(c.text_muted).wrap()),
         );
     }
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     let (url, ship, key) = (t.url.clone(), t.ship.clone(), if t.key.is_empty() { format!("/{}", t.page.trim_start_matches('/')) } else { t.key.clone() });
     let again = Button::new("Refresh").help("Read the thread again").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(s.thread_req.is_pending()).on_press(move |s: &mut App| {
         if let Some(c) = s.conn.clone() {
@@ -23441,26 +24033,54 @@ fn tree_download(s: &mut App, path: &str, tx: &mut Tx) {
         s.note = format!("{path} has no text here to download");
         return;
     }
-    let options = rune::FileDialogOptions { title: "Download this page".into(), file_name: Some(upload::download_name(path, &kind, is_mem)), ..Default::default() };
-    tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
-        Ok(Some(to)) => match (conn.clone(), kept.clone()) {
-            // the ship's copy is the newest
+    let file_name = upload::download_name(path, &kind, is_mem);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = tx;
+        match (conn, kept) {
             (Some(c), _) => {
                 s.note = format!("reading {name}");
-                s.op_req.request((c, name.clone(), to, is_mem), |(c, name, to, is_mem)| {
+                s.op_req.request((c, name, file_name, is_mem), |(c, name, file_name, is_mem)| {
                     let body = if is_mem { c.know_read(&format!("/{name}"))? } else { c.page(&name)?.body };
-                    Ok(Op::Said(match std::fs::write(&to, body) {
-                        Ok(()) => format!("saved to {}", to.display()),
-                        Err(e) => format!("not saved to {}: {e}", to.display()),
+                    Ok(Op::Said(match api::web::download_bytes(&file_name, "text/plain;charset=utf-8", body.as_bytes()) {
+                        Ok(()) => format!("downloaded {file_name}"),
+                        Err(e) => format!("download failed: {e}"),
                     }))
                 });
             }
-            (None, Some(body)) => write_file(s, to, body),
+            (None, Some(body)) => {
+                s.note = match api::web::download_bytes(&file_name, "text/plain;charset=utf-8", body.as_bytes()) {
+                    Ok(()) => format!("downloaded {file_name}"),
+                    Err(e) => format!("download failed: {e}"),
+                };
+            }
             (None, None) => {}
-        },
-        Ok(None) => {}
-        Err(e) => s.note = format!("no file dialog could open: {e}"),
-    });
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let options = rune::FileDialogOptions { title: "Download this page".into(), file_name: Some(file_name), ..Default::default() };
+        tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
+            Ok(Some(to)) => match (conn.clone(), kept.clone()) {
+                // the ship's copy is the newest
+                (Some(c), _) => {
+                    s.note = format!("reading {name}");
+                    s.op_req.request((c, name.clone(), to, is_mem), |(c, name, to, is_mem)| {
+                        let body = if is_mem { c.know_read(&format!("/{name}"))? } else { c.page(&name)?.body };
+                        Ok(Op::Said(match std::fs::write(&to, body) {
+                            Ok(()) => format!("saved to {}", to.display()),
+                            Err(e) => format!("not saved to {}: {e}", to.display()),
+                        }))
+                    });
+                }
+                (None, Some(body)) => write_file(s, to, body),
+                (None, None) => {}
+            },
+            Ok(None) => {}
+            Err(e) => s.note = format!("no file dialog could open: {e}"),
+        });
+    }
 }
 
 /// The left pane with the menu of the tree row that was right-clicked, shown where the pointer was.
@@ -24820,6 +25440,8 @@ fn here_work(s: &mut App) {
 /// from its side too. Said once and not waited for.
 fn here_leave(s: &mut App) {
     s.here_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    api::web::stop_presence_stream();
     if let (Some(c), Some(old)) = (s.conn.clone(), s.here_for.take()) {
         let id = s.global.client_id.clone();
         spawn(move || drop(c.here_say(&old, &id, "", "gone")));
@@ -24827,17 +25449,40 @@ fn here_leave(s: &mut App) {
     (s.here_shown, s.here_now, s.here_tries) = (None, None, 0);
 }
 
-/// Listens on a page's table, on a thread of its own, until told to
-/// stop. A stream that ends is opened again after a wait, as the change
-/// stream is. A ship with no such stream is not asked again by this
-/// thread: it says so and ends.
+/// Listens on a page's table until told to stop. On desktop this runs on a
+/// thread; on `wasm32` it connects a browser `EventSource` to `/apps/lattice/presence-stream`.
 fn here_listen(s: &mut App, page: String) {
+    #[cfg(not(target_arch = "wasm32"))]
     use std::sync::atomic::Ordering;
     let (Some(c), Some(waker)) = (s.conn.clone(), s.global.waker.clone()) else { return };
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let heard = std::sync::Arc::new(std::sync::Mutex::new(HereHeard::default()));
     (s.here_stop, s.here) = (stop.clone(), heard.clone());
     let id = s.global.client_id.clone();
+    #[cfg(target_arch = "wasm32")]
+    {
+        let (heard_t, wake_t) = (heard.clone(), waker.clone());
+        api::web::start_presence_stream(
+            &c.url,
+            &page,
+            &id,
+            stop,
+            move |t| {
+                if let Ok(mut h) = heard_t.lock() {
+                    h.table = Some(t);
+                }
+                wake_t();
+            },
+            move |off| {
+                if let Ok(mut h) = heard.lock() {
+                    (h.table, h.down, h.off) = (None, true, off);
+                }
+                waker();
+            },
+        );
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
         let (mut fail, mut barren) = (0u32, 0u32);
         while !stop.load(Ordering::Relaxed) {
@@ -25848,7 +26493,7 @@ fn body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .fill(k.c.layer_01)
                 .child(text(msg).font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0));
             if !*requested {
-                r = r.child(Button::new("Edit here instead").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(|s: &mut App| {
+                r = r.child(Button::new("Edit here instead").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(|#[cfg_attr(target_arch = "wasm32", allow(unused_variables))] s: &mut App| {
                     #[cfg(not(target_arch = "wasm32"))]
                     if let (Some(key), Some(dir)) = (s.edit_lock_key.clone(), here::lock_dir()) {
                         let now = api::since_epoch().map_or(0, |d| d.as_secs());
@@ -29765,24 +30410,166 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         col().w_full().h_full().min_h(0.0).children(offer).child(head.take().expect("header present")).child(wait_line(busy || web_waiting(s), &k)).child(col().key("groups").w_full().grow(1.0).min_h(0.0).on_layout(|s: &mut App, r| s.groups_room = (r[2], r[3])).child(main))
     };
     let inset = cx.titlebar_inset();
-    let right = IconButton::new(&topbar::PANE_RIGHT).variant(if s.inspector.is_open() { IconButtonVariant::Neutral } else { IconButtonVariant::GhostMuted }).help("Right pane").on_press(toggle_right).build(&k).key("pane-right");
-    let toolbar = if is_split {
-        Toolbar::new().leading(text(format!("{} split groups", s.tgroups.len())).font(k.ty.small).color(k.c.text_muted)).trailing(right)
+    let mobile = is_mobile_width(s.global.viewport_w);
+    let ground = if s.prefs.worn.look().bg.is_some() { k.c.page } else { rune::Color::TRANSPARENT };
+    let shell = if mobile {
+        let vw = s.global.viewport_w;
+        // Compact bottom navigation bar matching 97-mobar.js: sidebar toggle, back/forward, search/quick-open, edit/read (or new), right pane.
+        let waiting = s.waiting.held + s.waiting.unread;
+        let side_label = if waiting > 0 { format!("Files ({waiting})") } else { "Files".into() };
+        let can_back = s.trail_at > 0;
+        let can_fwd = s.trail_at + 1 < s.trail.len();
+        let mob_edit = if page && (can_edit || editing) {
+            Button::new(if editing { "Read" } else { "Edit" })
+                .control_size(ControlSize::Small)
+                .variant(if editing { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                .on_press_tx(|s: &mut App, tx| {
+                    s.global.mobile_drawer = None;
+                    if s.editing {
+                        to_read(s);
+                    } else {
+                        start_edit(s);
+                        tx.focus_when_shown(FIELD, false);
+                    }
+                    tx.instant();
+                })
+                .build(&k)
+                .key("mob-edit")
+        } else {
+            Button::new("New")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .on_press_tx(|s: &mut App, tx| {
+                    s.global.mobile_drawer = None;
+                    run_command(s, "new", tx);
+                })
+                .build(&k)
+                .key("mob-new")
+        };
+        let mob_bar = row()
+            .key("mobile-bar")
+            .role("navigation")
+            .label("Bottom bar")
+            .w_full()
+            .h(48.0)
+            .px(8.0)
+            .gap(4.0)
+            .center_y()
+            .justify_between()
+            .fill(k.c.layer_01)
+            .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
+            .child(
+                Button::new(side_label)
+                    .control_size(ControlSize::Small)
+                    .variant(if s.global.mobile_drawer == Some(MobileDrawer::Left) { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                    .help("Toggle sidebar drawer")
+                    .on_press(|s: &mut App| {
+                        s.global.mobile_drawer = if s.global.mobile_drawer == Some(MobileDrawer::Left) { None } else { Some(MobileDrawer::Left) };
+                    })
+                    .build(&k)
+                    .key("mob-sidebar"),
+            )
+            .child(
+                row()
+                    .gap(2.0)
+                    .center_y()
+                    .child(IconButton::new(&tabhead::LEFT).variant(IconButtonVariant::GhostMuted).help("Back").disabled(!can_back).on_press(|s: &mut App| step(s, -1)).build(&k).key("mob-back"))
+                    .child(IconButton::new(&tabhead::RIGHT).variant(IconButtonVariant::GhostMuted).help("Forward").disabled(!can_fwd).on_press(|s: &mut App| step(s, 1)).build(&k).key("mob-forward")),
+            )
+            .child(
+                Button::new("Search")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .help("Quick open / search")
+                    .on_press(|s: &mut App| {
+                        s.global.mobile_drawer = None;
+                        let mut q = TextEdit::new("");
+                        q.focused = true;
+                        (s.jump, s.jump_at) = (Some(q), 0);
+                    })
+                    .build(&k)
+                    .key("mob-search"),
+            )
+            .child(mob_edit)
+            .child(
+                IconButton::new(&topbar::PANE_RIGHT)
+                    .variant(if s.global.mobile_drawer == Some(MobileDrawer::Right) { IconButtonVariant::Neutral } else { IconButtonVariant::GhostMuted })
+                    .help("Right pane")
+                    .on_press(|s: &mut App| {
+                        let opening = s.global.mobile_drawer != Some(MobileDrawer::Right);
+                        s.global.mobile_drawer = if opening { Some(MobileDrawer::Right) } else { None };
+                        if opening && s.pane == rpane::Tab::Page && s.open.is_some() && !s.memory && s.remote.is_none() {
+                            load_groups(s);
+                            load_sens(s);
+                        }
+                    })
+                    .build(&k)
+                    .key("mob-right"),
+            );
+        if let Some(which) = s.global.mobile_drawer {
+            let scrim = el()
+                .key("mobile-scrim")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(rune::Color::BLACK.alpha(0.45))
+                .on_press(|s: &mut App| s.global.mobile_drawer = None);
+            let drawer_w = match which {
+                MobileDrawer::Left => (vw * 0.85).min(300.0).max(220.0),
+                MobileDrawer::Right => (vw * 0.85).min(320.0).max(220.0),
+            };
+            let drawer = match which {
+                MobileDrawer::Left => row()
+                    .key("mobile-drawer-left")
+                    .absolute(0.0, 0.0)
+                    .w(drawer_w)
+                    .h_full()
+                    .fill(k.c.bg_base)
+                    .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_base)
+                    .child(ribbon_view(s, &k, if inset > 0.0 { 32.0 } else { 0.0 }))
+                    .child(el().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(tree_menu_view(s, &k, sidebar(s, &k), &mut layer))),
+                MobileDrawer::Right => col()
+                    .key("mobile-drawer-right")
+                    .absolute((vw - drawer_w).max(0.0), 0.0)
+                    .w(drawer_w)
+                    .h_full()
+                    .fill(k.c.bg_base)
+                    .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
+                    .child(right_pane(s, &k)),
+            };
+            layer.push(scrim);
+            layer.push(drawer);
+        }
+        col()
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .fill(ground)
+            .child(el().w_full().grow(1.0).min_h(0.0).child(main))
+            .child(status_bar(s, &k, busy))
+            .child(mob_bar)
     } else {
-        Toolbar::new().leading(tab_strip(s, &k)).trailing(right)
+        let right = IconButton::new(&topbar::PANE_RIGHT).variant(if s.inspector.is_open() { IconButtonVariant::Neutral } else { IconButtonVariant::GhostMuted }).help("Right pane").on_press(toggle_right).build(&k).key("pane-right");
+        let toolbar = if is_split {
+            Toolbar::new().leading(text(format!("{} split groups", s.tgroups.len())).font(k.ty.small).color(k.c.text_muted)).trailing(right)
+        } else {
+            Toolbar::new().leading(tab_strip(s, &k)).trailing(right)
+        };
+        let split_shell = SplitView::new(main)
+            .sidebar(&s.global.sidebar, |s: &mut App| &mut s.global.sidebar, tree_menu_view(s, &k, sidebar(s, &k), &mut layer))
+            .inspector(&s.inspector, |s: &mut App| &mut s.inspector, right_pane(s, &k))
+            .toolbar(toolbar)
+            // the left pane's toggle is the ribbon's first icon, as on the web
+            .hide_sidebar_toggle()
+            // the ribbon stands where the window's own buttons would push the toolbar from
+            .titlebar_inset((inset - 40.0).max(0.0))
+            .frame_inset(8.0)
+            .toolbar_in_panel()
+            .reduced_motion(cx.is_reduced_motion())
+            .build(&k);
+        // a theme's ground goes behind the ribbon and the status bar too. The built-in look leaves the window's own there
+        row().w_full().h_full().min_h(0.0).fill(ground).child(ribbon_view(s, &k, if inset > 0.0 { 32.0 } else { 0.0 })).child(col().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(el().w_full().grow(1.0).min_h(0.0).child(split_shell)).child(status_bar(s, &k, busy)))
     };
-    let shell = SplitView::new(main)
-        .sidebar(&s.global.sidebar, |s: &mut App| &mut s.global.sidebar, tree_menu_view(s, &k, sidebar(s, &k), &mut layer))
-        .inspector(&s.inspector, |s: &mut App| &mut s.inspector, right_pane(s, &k))
-        .toolbar(toolbar)
-        // the left pane's toggle is the ribbon's first icon, as on the web
-        .hide_sidebar_toggle()
-        // the ribbon stands where the window's own buttons would push the toolbar from
-        .titlebar_inset((inset - 40.0).max(0.0))
-        .frame_inset(8.0)
-        .toolbar_in_panel()
-        .reduced_motion(cx.is_reduced_motion())
-        .build(&k);
     if s.global.dropping && !s.editing {
         // said in the middle of the window, over whatever is there
         let hint = if s.map.is_some() && map_changes(s) {
@@ -29792,15 +30579,25 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         };
         layer.push(col().key("drop-hint").absolute(0.0, 0.0).w_full().h_full().center().child(text(hint).font(k.ty.body_medium).color(k.c.text_base).padding(16.0).radius(k.radius.md).fill(k.c.layer_01)));
     }
-    // files dropped anywhere on the window are uploaded, or imported into an open map
-    // a theme's ground goes behind the ribbon and the status bar too. The built-in look leaves the window's own there
-    let ground = if s.prefs.worn.look().bg.is_some() { k.c.page } else { rune::Color::TRANSPARENT };
-    let shell = row().w_full().h_full().min_h(0.0).fill(ground).child(ribbon_view(s, &k, if inset > 0.0 { 32.0 } else { 0.0 })).child(col().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(el().w_full().grow(1.0).min_h(0.0).child(shell)).child(status_bar(s, &k, busy)));
     let hung = link_menu_view(s, &k, &mut layer);
     layer.push(hung);
     let tab_hung = tab_menu_view(s, &k, &mut layer);
     layer.push(tab_hung);
     rune_kit::root(shell, layer)
+        .on_layout_tx(|s: &mut App, r, tx| {
+            let was_mobile = is_mobile_width(s.global.viewport_w);
+            let now_mobile = is_mobile_width(r[2]);
+            let changed = (s.global.viewport_w - r[2]).abs() > 0.5;
+            if changed {
+                s.global.viewport_w = r[2];
+                if !now_mobile {
+                    s.global.mobile_drawer = None;
+                }
+            }
+            if !changed || (was_mobile == now_mobile && s.global.mobile_drawer.is_none()) {
+                tx.live_only();
+            }
+        })
         .on_drop_files(|s: &mut App, files, _| {
             if s.map.is_some() && map_changes(s) && !s.editing && !files.is_empty() {
                 let all_maps = files.iter().all(|f| {
@@ -30063,6 +30860,11 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         step(s, if ev.key == Key::Left { -1 } else { 1 });
         return true;
     }
+    if ev.key == Key::Escape && plain && s.global.mobile_drawer.is_some() {
+        s.global.mobile_drawer = None;
+        tx.instant();
+        return true;
+    }
     if ev.key == Key::Escape && plain && s.settings.is_some() && s.tree_menu.is_none() && s.link_menu.is_none() {
         s.settings = None;
         tx.instant();
@@ -30182,10 +30984,13 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-/// The browser's way in: the page's script calls this once the wasm is loaded.
+/// The browser's way in: entered through `WebAssembly.promising` (`#[wasm_bindgen(jspi)]`)
+/// so Rune's JSPI task fibers can suspend on async `fetch()` without blocking the browser UI thread.
 #[cfg(target_arch = "wasm32")]
-#[wasm_bindgen::prelude::wasm_bindgen(start)]
-pub fn start() {
+#[allow(deprecated)]
+#[wasm_bindgen::prelude::wasm_bindgen(jspi)]
+pub fn boot() {
+    rune::task::start_runners();
     run();
 }
 
@@ -36137,6 +36942,69 @@ mod tests {
         sync_merge(&mut sr);
         assert!(sr.stale && sr.auto_held, "sync_merge must keep stale + auto_held instead of silently overwriting theirs");
         assert_eq!(sr.open.as_ref().map(|p| p.rev), Some(1), "conflicting theirs must not bump base rev");
+    }
+
+    #[test]
+    fn phase5_mobile_layout_drawers_and_desktop_settings_visibility() {
+        // 1. Desktop-only Settings panels are hidden on wasm32 while browser vault I/O is enabled.
+        let web_panels = settings_panels_for(true);
+        assert!(!web_panels.local_piers_and_mounts);
+        assert!(!web_panels.scheduled_backups);
+        assert!(!web_panels.desktop_updates);
+        assert!(!web_panels.fs_vault_paths);
+        assert!(web_panels.browser_vault_io);
+
+        let native_panels = settings_panels_for(false);
+        assert!(native_panels.local_piers_and_mounts);
+        assert!(native_panels.scheduled_backups);
+        assert!(native_panels.desktop_updates);
+        assert!(native_panels.fs_vault_paths);
+        assert!(!native_panels.browser_vault_io);
+
+        // 2. Narrow-viewport breakpoint matches 820px (97-mobar.js).
+        assert!(!is_mobile_width(0.0));
+        assert!(is_mobile_width(375.0));
+        assert!(is_mobile_width(820.0));
+        assert!(!is_mobile_width(820.5));
+        assert!(!is_mobile_width(1120.0));
+
+        // 3. Mobile layout renders compact bottom bar and slide-over drawers, and auto-closes drawer on page pick and Escape.
+        let mut s = sample("welcome");
+        s.global.viewport_w = 390.0;
+        let mut rt = rune::Runtime::new(s, view, (390.0, 844.0), rune::Env::default());
+        rt.frame(0.0);
+        let has_key = |rt: &rune::Runtime<App>, k: &str| rt.elements().iter().any(|e| e.key.as_deref() == Some(k));
+        assert!(has_key(&rt, "mobile-bar"), "narrow viewport must render bottom navigation bar");
+        assert!(has_key(&rt, "mob-sidebar"));
+        assert!(has_key(&rt, "mob-search"));
+        assert!(has_key(&rt, "mob-right"));
+        assert!(!has_key(&rt, "mobile-drawer-left"));
+
+        // Opening left drawer shows drawer + scrim.
+        rt.state.global.mobile_drawer = Some(MobileDrawer::Left);
+        rt.frame(0.1);
+        assert!(has_key(&rt, "mobile-drawer-left"));
+        assert!(has_key(&rt, "mobile-scrim"));
+
+        // Picking a page auto-closes the mobile drawer.
+        show_page(&mut rt.state, "notes/today");
+        assert_eq!(rt.state.global.mobile_drawer, None);
+
+        // Opening right drawer and pressing Escape closes it cleanly.
+        rt.state.global.mobile_drawer = Some(MobileDrawer::Right);
+        rt.frame(0.2);
+        assert!(has_key(&rt, "mobile-drawer-right"));
+        let mut tx = Tx::default();
+        let handled = on_key(&mut rt.state, &KeyEvent { key: Key::Escape, mods: rune::Mods::default() }, &mut tx);
+        assert!(handled);
+        assert_eq!(rt.state.global.mobile_drawer, None);
+
+        // Crossing above 820px switches back to desktop layout without mobile-bar.
+        let mut s_wide = sample("welcome");
+        s_wide.global.viewport_w = 1120.0;
+        let mut rt_wide = rune::Runtime::new(s_wide, view, (1120.0, 720.0), rune::Env::default());
+        rt_wide.frame(0.0);
+        assert!(!has_key(&rt_wide, "mobile-bar"));
     }
 }
 

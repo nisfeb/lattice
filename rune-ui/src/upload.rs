@@ -90,19 +90,15 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, ReadFail> {
     Ok(out)
 }
 
-/// Reads one file into the plan. A file too large, or not text, is left out.
-fn take(plan: &mut Plan, path: &Path, rel: &str, dir: &str) {
+fn take_bytes(plan: &mut Plan, rel: &str, dir: &str, bytes: Vec<u8>) {
     let Some((name, kind)) = page_name(rel, dir) else {
         plan.skipped.push(why_not(rel));
         return;
     };
-    let bytes = match read_bounded(path) {
-        Ok(b) => b,
-        Err(ReadFail::TooLarge) => return plan.skipped.push(format!("{rel} (larger than 4 MB)")),
-        Err(ReadFail::NotFile) => return plan.skipped.push(format!("{rel} (not a regular file)")),
-        Err(ReadFail::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData => return plan.skipped.push(format!("{rel} (not text)")),
-        Err(ReadFail::Io(e)) => return plan.skipped.push(format!("{rel} ({e})")),
-    };
+    if bytes.len() as u64 > MAX_BYTES {
+        plan.skipped.push(format!("{rel} (larger than 4 MB)"));
+        return;
+    }
     let ext = rel.rsplit_once('.').map_or("", |p| p.1).to_ascii_lowercase();
     // a package is unpacked into the one flat document a page holds
     if ext == "odt" || ext == "ods" {
@@ -126,6 +122,45 @@ fn take(plan: &mut Plan, path: &Path, rel: &str, dir: &str) {
         Ok(body) => plan.items.push(Item { name, kind, body: if body.is_empty() { "\n".into() } else { body } }),
         Err(_) => plan.skipped.push(format!("{rel} (not text)")),
     }
+}
+
+/// Converts in-memory `(relative_name, bytes)` pairs (such as files picked via
+/// `<input type="file">` in the browser) into an upload plan under `dir`.
+pub fn read_bytes_all(files: &[(String, Vec<u8>)], dir: &str) -> Plan {
+    let mut plan = Plan::default();
+    let mut hit = false;
+    for (rel, bytes) in files {
+        let leaf = rel.rsplit('/').next().unwrap_or(rel);
+        if leaf.starts_with('.') {
+            continue;
+        }
+        if plan.items.len() + plan.skipped.len() >= MAX_FILES {
+            hit = true;
+            break;
+        }
+        take_bytes(&mut plan, rel, dir, bytes.clone());
+    }
+    plan.items.sort_by(|a, b| a.name.cmp(&b.name));
+    if hit {
+        plan.skipped.push(format!("stopped at {MAX_FILES} files"));
+    }
+    plan
+}
+
+/// Reads one file into the plan. A file too large, or not text, is left out.
+fn take(plan: &mut Plan, path: &Path, rel: &str, dir: &str) {
+    if page_name(rel, dir).is_none() {
+        plan.skipped.push(why_not(rel));
+        return;
+    }
+    let bytes = match read_bounded(path) {
+        Ok(b) => b,
+        Err(ReadFail::TooLarge) => return plan.skipped.push(format!("{rel} (larger than 4 MB)")),
+        Err(ReadFail::NotFile) => return plan.skipped.push(format!("{rel} (not a regular file)")),
+        Err(ReadFail::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData => return plan.skipped.push(format!("{rel} (not text)")),
+        Err(ReadFail::Io(e)) => return plan.skipped.push(format!("{rel} ({e})")),
+    };
+    take_bytes(plan, rel, dir, bytes);
 }
 
 fn read_limited(path: &Path, dir: &str, limit: usize) -> (Plan, bool) {
@@ -300,5 +335,22 @@ mod tests {
         assert_eq!(missing.skipped.len(), 1);
         assert!(!missing.skipped[0].contains("(not text)"), "missing file should report I/O error, not (not text): {:?}", missing.skipped);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase5_read_bytes_all_handles_browser_picked_files() {
+        let files = vec![
+            ("note.md".to_owned(), b"# Hello\n".to_vec()),
+            ("data.csv".to_owned(), b"a,b\n1,2\n".to_vec()),
+            (".hidden.md".to_owned(), b"skip me".to_vec()),
+            ("photo.png".to_owned(), vec![0x89, b'P', b'N', b'G']),
+            ("huge.md".to_owned(), vec![b'x'; (MAX_BYTES as usize) + 1]),
+        ];
+        let plan = read_bytes_all(&files, "inbox");
+        let got: Vec<(&str, &str)> = plan.items.iter().map(|i| (i.name.as_str(), i.kind)).collect();
+        assert_eq!(got, [("inbox/data", "fods"), ("inbox/note", "md")]);
+        assert_eq!(plan.skipped.len(), 2);
+        assert!(plan.skipped.iter().any(|s| s.contains("photo.png")));
+        assert!(plan.skipped.iter().any(|s| s.contains("huge.md") && s.contains("larger than 4 MB")));
     }
 }

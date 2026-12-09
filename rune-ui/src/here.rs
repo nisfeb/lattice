@@ -96,14 +96,42 @@ pub fn said(r: &Row, our: &str) -> String {
 }
 
 /// An id for this run of the app, to tell its window from another of the
-/// same ship's: sixteen hex figures from the clock and the process.
+/// same ship's: sixteen hex figures. On native targets this hashes the clock
+/// and process id; on `wasm32` (where `std::process::id()` panics) it draws
+/// a per-tab random id persisted in `sessionStorage`.
 pub fn client_id() -> String {
-    let t = crate::api::since_epoch().map_or(0, |d| d.as_nanos());
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in t.to_le_bytes().into_iter().chain(std::process::id().to_le_bytes()) {
-        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    #[cfg(target_arch = "wasm32")]
+    {
+        const KEY: &str = "lattice-rune.client-id";
+        let storage = web_sys::window().and_then(|w| w.session_storage().ok().flatten());
+        if let Some(id) = storage.as_ref().and_then(|st| st.get_item(KEY).ok().flatten())
+            && id.len() == 16
+            && id.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return id;
+        }
+        let id = crate::api::random_hex(8).unwrap_or_else(|_| {
+            let t = crate::api::since_epoch().map_or(0, |d| d.as_nanos());
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in t.to_le_bytes() {
+                h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+            }
+            format!("{h:016x}")
+        });
+        if let Some(st) = storage {
+            let _ = st.set_item(KEY, &id);
+        }
+        id
     }
-    format!("{h:016x}")
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let t = crate::api::since_epoch().map_or(0, |d| d.as_nanos());
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in t.to_le_bytes().into_iter().chain(std::process::id().to_le_bytes()) {
+            h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+        format!("{h:016x}")
+    }
 }
 
 /// The blocks of a page's text: Markdown's own top blocks, and for any

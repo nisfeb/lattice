@@ -60,10 +60,54 @@ blake3 = { version = "1", features = ["pure"] }
 ring = "0.17"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-# Rune's own, already in the lock: the browser's entry point, clock, requests and storage
+# Rune's own, already in the lock: the browser's entry point, clock, async fetch, streams, storage, file pickers and notifications
 wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["XmlHttpRequest", "Window", "Storage", "Location"] }
+web-sys = { version = "0.3", features = [
+    "AbortController",
+    "AbortSignal",
+    "Blob",
+    "BlobPropertyBag",
+    "BroadcastChannel",
+    "CssStyleDeclaration",
+    "Document",
+    "Element",
+    "Event",
+    "EventSource",
+    "EventSourceInit",
+    "EventTarget",
+    "File",
+    "FileList",
+    "Headers",
+    "HtmlAnchorElement",
+    "HtmlElement",
+    "HtmlIFrameElement",
+    "HtmlInputElement",
+    "IdbDatabase",
+    "IdbFactory",
+    "IdbObjectStore",
+    "IdbOpenDbRequest",
+    "IdbRequest",
+    "IdbTransaction",
+    "IdbTransactionMode",
+    "Location",
+    "MessageEvent",
+    "Node",
+    "Notification",
+    "NotificationOptions",
+    "NotificationPermission",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "Request",
+    "RequestCredentials",
+    "RequestInit",
+    "RequestRedirect",
+    "Response",
+    "Storage",
+    "Url",
+    "Window",
+] }
 
 # Cargo does not inherit a dependency's patches: these are Rune's own, at the same rev.
 [patch.crates-io]

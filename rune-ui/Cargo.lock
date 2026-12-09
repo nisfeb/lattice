@@ -2030,6 +2030,7 @@ dependencies = [
  "urb-gateway",
  "ureq",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
 ]
 

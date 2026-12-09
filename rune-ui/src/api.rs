@@ -1038,9 +1038,7 @@ pub fn fetch_page_image(url: &str, cookie: Option<&str>) -> Result<Vec<u8>, Stri
 pub fn fetch_bytes(url: &str, cookie: Option<&str>) -> Result<Vec<u8>, String> {
     #[cfg(target_arch = "wasm32")]
     {
-        // ponytail: no bytes over a waited-for request. The browser fetches images itself
-        let _ = (url, cookie);
-        Err("not fetched in the browser build".into())
+        web::fetch_bytes_fiber(url, cookie.is_some())
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -1384,6 +1382,39 @@ static BG_SENT: std::sync::Mutex<Vec<(String, String, BgSent)>> = std::sync::Mut
 /// The lock every sender of waiting saves holds.
 pub fn send_lock() -> std::sync::MutexGuard<'static, ()> {
     SENDING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Non-blocking reentrancy guard for `drain()`: holds `SENDING` on native targets,
+/// and uses an `AtomicBool` on `wasm32` so a suspended JSPI fiber never deadlocks on
+/// `std::sync::Mutex` if another fiber enters `drain()`.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct SendGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(target_arch = "wasm32")]
+pub struct SendGuard;
+
+#[cfg(target_arch = "wasm32")]
+static WASM_SENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for SendGuard {
+    fn drop(&mut self) {
+        WASM_SENDING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub fn try_send_guard() -> Option<SendGuard> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Some(SendGuard(send_lock()))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        WASM_SENDING
+            .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
+            .ok()
+            .map(|_| SendGuard)
+    }
 }
 
 /// What the watcher has sent to `(url, ship)` that the window has not yet been told of.
@@ -1797,10 +1828,23 @@ fn keep_at(p: &std::path::Path, nodes: Vec<Node>) -> Result<(), String> {
     write_private(p, &serde_json::to_vec(&Dump { nodes, since: String::new() }).map_err(|e| e.to_string())?)
 }
 
-/// Waits. A browser page cannot: there the wait is skipped.
+/// Waits for `d`. On `wasm32`, suspends the active JSPI task fiber via `setTimeout`
+/// when inside a fiber instead of busy-looping or skipping retry backoffs.
 pub fn pause(d: Duration) {
     #[cfg(target_arch = "wasm32")]
-    let _ = d;
+    {
+        if rune::task::can_wait() {
+            let ms = d.as_millis().min(i32::MAX as u128) as i32;
+            let p = js_sys::Promise::new(&mut |resolve, _| {
+                if let Some(w) = web_sys::window() {
+                    let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+                } else {
+                    let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
+                }
+            });
+            let _ = rune::task::wait(&p);
+        }
+    }
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::sleep(d);
 }
@@ -1813,61 +1857,741 @@ pub fn since_epoch() -> Result<Duration, std::time::SystemTimeError> {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
 }
 
-/// The browser's requests to the ship that served the page. The browser sends its own session with each.
+/// Current epoch timestamp in milliseconds, safe on both native and `wasm32`.
+pub fn now_millis() -> u64 {
+    since_epoch().map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Checks whether a browser fetch response indicates an expired session redirected to `/~/login`.
+/// Browsers follow `307 -> /~/login` transparently and return HTTP 200 HTML; inspecting the
+/// final response URL, `redirected` flag, and HTML login form prevents JSON parse errors and
+/// triggers clean session-expiry handling.
+pub fn is_login_redirect(req_url: &str, final_url: &str, redirected: bool, status: u16, body: &str) -> bool {
+    let req_is_login = req_url.contains("/~/login");
+    if req_is_login {
+        return false;
+    }
+    if final_url.contains("/~/login") {
+        return true;
+    }
+    if (200..300).contains(&status) {
+        let head: String = body.trim_start().chars().take(2048).collect();
+        let lower = head.to_ascii_lowercase();
+        if (lower.starts_with("<!doctype html") || lower.starts_with("<html"))
+            && (lower.contains("action=\"/~/login")
+                || lower.contains("action='/~/login")
+                || (lower.contains("/~/login") && lower.contains("name=\"password\""))
+                || (redirected && lower.contains("name=\"password\"") && lower.contains("<form")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates a browser fetch response, surfacing expired-session `/~/login` redirects as
+/// `401: ...` (which `api::lapsed` recognizes) instead of returning HTML to JSON parsers.
+pub fn check_web_response(req_url: &str, final_url: &str, redirected: bool, status: u16, body: String) -> Result<String, String> {
+    if status == 0 {
+        return Err("the ship could not be reached".into());
+    }
+    if is_login_redirect(req_url, final_url, redirected, status, &body) {
+        return Err("401: session expired (redirected to /~/login)".into());
+    }
+    if status >= 400 {
+        return Err(format!("{status}: {body}"));
+    }
+    Ok(body)
+}
+
+/// Origin- and ship-scoped key for browser `localStorage` and IndexedDB records.
+pub fn web_storage_key(kind: &str, url: &str, ship: &str) -> String {
+    format!("lattice-rune.{kind}.{}", ship_key(url, ship))
+}
+
+/// Cached tree payload stored in browser storage with its save timestamp.
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct WebKeptTree {
+    pub saved_at: u64,
+    pub dump: Dump,
+}
+
+/// Serializes a cached tree dump for browser storage.
+pub fn encode_web_kept(nodes: Vec<Node>, saved_at: u64) -> Result<String, String> {
+    serde_json::to_string(&WebKeptTree { saved_at, dump: Dump { nodes, since: String::new() } }).map_err(|e| e.to_string())
+}
+
+/// Deserializes a cached tree dump from browser storage, returning `(dump, age_secs)`.
+pub fn decode_web_kept(raw: &str, now_secs: u64) -> Option<(Dump, u64)> {
+    let mut rec: WebKeptTree = serde_json::from_str(raw).ok()?;
+    rec.dump.since.clear();
+    Some((rec.dump, now_secs.saturating_sub(rec.saved_at)))
+}
+
+/// Purpose of an asynchronous browser `<input type="file">` pick operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebPickKind {
+    Upload,
+    VaultRestore,
+    MapImport,
+    IdentityImport,
+}
+
+/// Files delivered asynchronously by the browser file picker for draining in `poll()`.
+#[derive(Clone, Debug)]
+pub struct WebPicked {
+    pub kind: WebPickKind,
+    pub files: Vec<(String, Vec<u8>)>,
+}
+
+/// Result of the asynchronous startup session check on `wasm32`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebSessionProbe {
+    pub origin: String,
+    pub authed: bool,
+    pub ship: Option<String>,
+}
+
+/// The browser's async requests, storage, SSE streams, file pickers, downloads and print bridge.
+/// Never uses synchronous `XmlHttpRequest`.
 #[cfg(target_arch = "wasm32")]
 pub mod web {
+    use std::cell::{Cell, RefCell};
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::{JsCast, JsValue};
+
     pub const FORM: &str = "application/x-www-form-urlencoded";
     /// The name the preferences are kept under in the browser's storage.
     pub const PREFS: &str = "lattice-rune.prefs";
+    /// Cached ship name for the current browser origin so `init()` starts without blocking.
+    const SHIP_NAME_KEY: &str = "lattice-rune.ship-name";
+    /// Maximum payload size mirrored into `localStorage` (larger payloads stay in memory + IndexedDB).
+    const LOCAL_STORAGE_MAX: usize = 2 * 1024 * 1024;
+    /// Default request timeout (ms) for fiber API fetches so hung calls cannot wedge the 4 JSPI fibers.
+    const FETCH_TIMEOUT_MS: i32 = 30_000;
+    /// Longer timeout (ms) for binary asset/blob fiber fetches.
+    const FETCH_BYTES_TIMEOUT_MS: i32 = 120_000;
+    /// Maximum cumulative bytes read from `<input type="file">` in one pick operation.
+    const PICK_MAX_BYTES: u64 = 64 * 1024 * 1024;
+    const IDB_NAME: &str = "lattice-rune-db";
+    const IDB_STORE: &str = "kv";
+    const KV_CHANNEL_NAME: &str = "lattice-rune-kv";
 
-    /// The browser's storage for this address, when it lets the page have one.
+    struct PresenceHandle {
+        es: web_sys::EventSource,
+        _on_open: Closure<dyn FnMut(web_sys::Event)>,
+        _on_here: Closure<dyn FnMut(web_sys::MessageEvent)>,
+        _on_err: Closure<dyn FnMut(web_sys::Event)>,
+    }
+
+    struct KvChannelHandle {
+        ch: web_sys::BroadcastChannel,
+        _on_msg: Closure<dyn FnMut(web_sys::MessageEvent)>,
+    }
+
+    /// RAII cross-tab Web Lock guard (`navigator.locks.request`). Releases the lock on drop.
+    pub struct WebLockGuard {
+        release: Option<js_sys::Function>,
+    }
+
+    impl Drop for WebLockGuard {
+        fn drop(&mut self) {
+            if let Some(rel) = self.release.take() {
+                let _ = rel.call0(&JsValue::NULL);
+            }
+        }
+    }
+
+    struct FetchTimeoutGuard {
+        id: i32,
+        _cb: Closure<dyn FnMut()>,
+    }
+
+    impl Drop for FetchTimeoutGuard {
+        fn drop(&mut self) {
+            if let Some(w) = web_sys::window() {
+                w.clear_timeout_with_handle(self.id);
+            }
+        }
+    }
+
+    thread_local! {
+        /// In-memory mirror of browser KV storage (hydrated authoritatively from IndexedDB on startup).
+        static MEM_KV: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+        /// Keys written via `kv_set` during this session (protected from being overwritten by late startup hydration).
+        static DIRTY_KEYS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+        /// Single cached IndexedDB connection reused across reads/writes.
+        static IDB_DB: RefCell<Option<web_sys::IdbDatabase>> = const { RefCell::new(None) };
+        /// Last asynchronous IndexedDB write error, surfaced in `poll()`.
+        static IDB_LAST_ERR: RefCell<Option<String>> = const { RefCell::new(None) };
+        /// Cross-tab BroadcastChannel syncing KV updates between open browser tabs.
+        static KV_CHANNEL: RefCell<Option<KvChannelHandle>> = const { RefCell::new(None) };
+        /// Async startup session probe result, drained in `poll()`.
+        static SESSION_PROBE: RefCell<Option<super::WebSessionProbe>> = const { RefCell::new(None) };
+        /// Async `<input type="file">` picks, drained in `poll()`.
+        static PICKED_QUEUE: RefCell<VecDeque<super::WebPicked>> = const { RefCell::new(VecDeque::new()) };
+        /// Set when IndexedDB hydration or a cross-tab KV update arrives so `poll()` reloads offline ops/queue/tree.
+        static IDB_HYDRATED: Cell<bool> = const { Cell::new(false) };
+        /// Active presence `EventSource` handle (closed cleanly on page change or sign-out).
+        static PRESENCE_ES: RefCell<Option<PresenceHandle>> = const { RefCell::new(None) };
+    }
+
+    /// Acquires an exclusive cross-tab browser Web Lock (`navigator.locks`) while inside a JSPI fiber.
+    pub fn acquire_web_lock(name: &str) -> Option<WebLockGuard> {
+        if !rune::task::can_wait() {
+            return None;
+        }
+        let f = js_sys::Function::new_with_args(
+            "name",
+            r#"
+            return new Promise((resolveAcquired) => {
+              if (!navigator || !navigator.locks || typeof navigator.locks.request !== 'function') {
+                resolveAcquired(null);
+                return;
+              }
+              navigator.locks.request(name, () => new Promise((release) => {
+                resolveAcquired(release);
+              })).catch(() => resolveAcquired(null));
+            });
+            "#,
+        );
+        let p_val = f.call1(&JsValue::NULL, &JsValue::from_str(name)).ok()?;
+        let p = js_sys::Promise::from(p_val);
+        let rel_val = rune::task::wait(&p)?.ok()?;
+        let release = rel_val.dyn_into::<js_sys::Function>().ok()?;
+        Some(WebLockGuard { release: Some(release) })
+    }
+
+    fn broadcast_kv(key: &str, val: &str) {
+        let msg = js_sys::Array::of2(&JsValue::from_str(key), &JsValue::from_str(val));
+        KV_CHANNEL.with(|slot| {
+            if let Some(h) = slot.borrow().as_ref() {
+                let _ = h.ch.post_message(&msg);
+            } else if let Ok(ch) = web_sys::BroadcastChannel::new(KV_CHANNEL_NAME) {
+                let _ = ch.post_message(&msg);
+                ch.close();
+            }
+        });
+    }
+
+    fn ensure_kv_channel(waker: rune::Waker) {
+        KV_CHANNEL.with(|slot| {
+            if slot.borrow().is_some() {
+                return;
+            }
+            let Ok(ch) = web_sys::BroadcastChannel::new(KV_CHANNEL_NAME) else { return };
+            let on_msg = Closure::wrap(Box::new(move |ev: web_sys::MessageEvent| {
+                let data = ev.data();
+                if js_sys::Array::is_array(&data) {
+                    let arr = js_sys::Array::from(&data);
+                    if let (Some(k), Some(v)) = (arr.get(0).as_string(), arr.get(1).as_string()) {
+                        MEM_KV.with(|m| {
+                            m.borrow_mut().insert(k.clone(), v);
+                        });
+                        DIRTY_KEYS.with(|d| {
+                            d.borrow_mut().insert(k);
+                        });
+                        IDB_HYDRATED.with(|f| f.set(true));
+                        waker();
+                    }
+                }
+            }) as Box<dyn FnMut(web_sys::MessageEvent)>);
+            ch.set_onmessage(Some(on_msg.as_ref().unchecked_ref()));
+            *slot.borrow_mut() = Some(KvChannelHandle { ch, _on_msg: on_msg });
+        });
+    }
+
+    /// Returns any asynchronous IndexedDB persistence error recorded since the last poll.
+    pub fn take_idb_error() -> Option<String> {
+        IDB_LAST_ERR.with(|e| e.borrow_mut().take())
+    }
+
+    /// The browser's `localStorage` for this origin, when available.
     pub fn storage() -> Option<web_sys::Storage> {
         web_sys::window()?.local_storage().ok().flatten()
     }
 
-    /// One request, waited for: the answer's status, text, and final response URL.
-    pub(super) fn request_with_url(method: &str, url: &str, content_type: Option<&str>, accept: Option<&str>, body: Option<&str>) -> Result<(u16, String, String), String> {
-        let js = |e: wasm_bindgen::JsValue| e.as_string().unwrap_or_else(|| "the ship could not be reached".into());
-        let x = web_sys::XmlHttpRequest::new().map_err(js)?;
-        x.open_with_async(method, url, false).map_err(js)?;
-        for (name, value) in [("content-type", content_type), ("accept", accept)] {
-            if let Some(v) = value {
-                x.set_request_header(name, v).map_err(js)?;
-            }
+    /// Reads a value from the in-memory mirror or `localStorage`.
+    pub fn kv_get(key: &str) -> Option<String> {
+        if let Some(v) = MEM_KV.with(|m| m.borrow().get(key).cloned()) {
+            return Some(v);
         }
-        x.send_with_opt_str(body).map_err(|_| "the ship could not be reached".to_owned())?;
-        let final_url = x.response_url();
-        Ok((x.status().map_err(js)?, x.response_text().map_err(js)?.unwrap_or_default(), final_url))
+        let v = storage().and_then(|st| st.get_item(key).ok().flatten())?;
+        MEM_KV.with(|m| {
+            m.borrow_mut().insert(key.to_owned(), v.clone());
+        });
+        Some(v)
     }
 
-    /// One request, waited for: the answer's status and text.
-    // ponytail: a waited-for request stops the page until the ship answers. Each is short. An async fetch with its answer taken in `poll` is the step up when the pauses show
+    fn idb_put_fiber(key: &str, val: &str) -> Result<(), String> {
+        let helper = js_sys::Function::new_with_args(
+            "dbName, storeName, key, val",
+            r#"
+            return new Promise((resolve, reject) => {
+              if (!indexedDB) { resolve(); return; }
+              const open = indexedDB.open(dbName, 1);
+              open.onupgradeneeded = () => { try { open.result.createObjectStore(storeName); } catch {} };
+              open.onerror = () => reject(String(open.error || 'IndexedDB open failed'));
+              open.onsuccess = () => {
+                const db = open.result;
+                try {
+                  const tx = db.transaction(storeName, 'readwrite');
+                  tx.oncomplete = () => { db.close(); resolve(); };
+                  tx.onerror = () => { const e = String(tx.error || 'IndexedDB write failed'); db.close(); reject(e); };
+                  tx.onabort = () => { const e = String(tx.error || 'IndexedDB write aborted'); db.close(); reject(e); };
+                  tx.objectStore(storeName).put(val, key);
+                } catch (e) { db.close(); reject(String(e)); }
+              };
+            });
+            "#,
+        );
+        let args = js_sys::Array::new();
+        args.push(&JsValue::from_str(IDB_NAME));
+        args.push(&JsValue::from_str(IDB_STORE));
+        args.push(&JsValue::from_str(key));
+        args.push(&JsValue::from_str(val));
+        let p_val = helper.apply(&JsValue::NULL, &args).map_err(|_| "IndexedDB write could not start".to_owned())?;
+        rune::task::wait(&js_sys::Promise::from(p_val))
+            .ok_or_else(|| "IndexedDB write suspended outside fiber".to_owned())?
+            .map_err(|e| e.as_string().unwrap_or_else(|| "IndexedDB write failed".to_owned()))?;
+        Ok(())
+    }
+
+    /// Synchronously writes a value to the in-memory mirror, `localStorage` (removing any stale
+    /// copy when over budget or quota-exceeded), and broadcasts it to other tabs. Contains zero
+    /// suspension points so callers can perform atomic read-modify-write sequences.
+    pub fn kv_set_sync(key: &str, val: &str) {
+        MEM_KV.with(|m| {
+            m.borrow_mut().insert(key.to_owned(), val.to_owned());
+        });
+        DIRTY_KEYS.with(|d| {
+            d.borrow_mut().insert(key.to_owned());
+        });
+        if let Some(st) = storage() {
+            if val.len() <= LOCAL_STORAGE_MAX {
+                if st.set_item(key, val).is_err() {
+                    // Quota exceeded: remove any stale copy so reload reads IndexedDB, never old localStorage.
+                    let _ = st.remove_item(key);
+                }
+            } else {
+                let _ = st.remove_item(key);
+            }
+        }
+        broadcast_kv(key, val);
+    }
+
+    /// Persists `(key, val)` to IndexedDB (awaited with error reporting inside JSPI fibers,
+    /// queued on the cached `IDBDatabase` connection outside fibers).
+    pub fn kv_flush_idb(key: &str, val: &str) -> Result<(), String> {
+        if rune::task::can_wait() {
+            let mut cur = val.to_owned();
+            for _ in 0..4 {
+                idb_put_fiber(key, &cur)?;
+                // If a main-thread write updated MEM_KV while this IDB transaction was opening/running,
+                // flush the newer value so the older fiber write cannot land last in IndexedDB.
+                match kv_get(key) {
+                    Some(latest) if latest != cur => cur = latest,
+                    _ => break,
+                }
+            }
+        } else {
+            idb_put_async(key.to_owned(), val.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Writes a value to the in-memory mirror, `localStorage`, IndexedDB, and BroadcastChannel.
+    pub fn kv_set(key: &str, val: &str) -> Result<(), String> {
+        kv_set_sync(key, val);
+        kv_flush_idb(key, val)
+    }
+
+    fn write_with_db(db: &web_sys::IdbDatabase, key: &str, val: &str) {
+        let Ok(tx) = db.transaction_with_str_and_mode(IDB_STORE, web_sys::IdbTransactionMode::Readwrite) else {
+            IDB_LAST_ERR.with(|e| *e.borrow_mut() = Some("IndexedDB transaction could not start".into()));
+            return;
+        };
+        let on_err = Closure::once_into_js(move |_ev: web_sys::Event| {
+            IDB_LAST_ERR.with(|e| *e.borrow_mut() = Some("failed to persist offline data to IndexedDB".into()));
+        });
+        tx.set_onerror(Some(on_err.unchecked_ref()));
+        let on_abort = Closure::once_into_js(move |_ev: web_sys::Event| {
+            IDB_LAST_ERR.with(|e| *e.borrow_mut() = Some("offline IndexedDB write was aborted".into()));
+        });
+        tx.set_onabort(Some(on_abort.unchecked_ref()));
+        if let Ok(store) = tx.object_store(IDB_STORE) {
+            let _ = store.put_with_key(&JsValue::from_str(val), &JsValue::from_str(key));
+        }
+    }
+
+    /// Writes `(key, val)` to IndexedDB reusing the cached `IDBDatabase` connection when open.
+    fn idb_put_async(key: String, val: String) {
+        let cached = IDB_DB.with(|slot| slot.borrow().clone());
+        if let Some(db) = cached {
+            write_with_db(&db, &key, &val);
+            return;
+        }
+        let Some(idb) = web_sys::window().and_then(|w| w.indexed_db().ok().flatten()) else { return };
+        let Ok(open_req) = idb.open_with_u32(IDB_NAME, 1) else { return };
+        let on_upgrade = Closure::once_into_js(move |ev: web_sys::Event| {
+            if let Some(target) = ev.target()
+                && let Ok(req) = target.dyn_into::<web_sys::IdbOpenDbRequest>()
+                && let Ok(res) = req.result()
+                && let Ok(db) = res.dyn_into::<web_sys::IdbDatabase>()
+            {
+                let _ = db.create_object_store(IDB_STORE);
+            }
+        });
+        open_req.set_onupgradeneeded(Some(on_upgrade.unchecked_ref()));
+        let on_open_err = Closure::once_into_js(move |_ev: web_sys::Event| {
+            IDB_LAST_ERR.with(|e| *e.borrow_mut() = Some("could not open IndexedDB for offline storage".into()));
+        });
+        open_req.set_onerror(Some(on_open_err.unchecked_ref()));
+        let on_ok = Closure::once_into_js(move |ev: web_sys::Event| {
+            if let Some(target) = ev.target()
+                && let Ok(req) = target.dyn_into::<web_sys::IdbOpenDbRequest>()
+                && let Ok(res) = req.result()
+                && let Ok(db) = res.dyn_into::<web_sys::IdbDatabase>()
+            {
+                write_with_db(&db, &key, &val);
+                IDB_DB.with(|slot| *slot.borrow_mut() = Some(db));
+            }
+        });
+        open_req.set_onsuccess(Some(on_ok.unchecked_ref()));
+    }
+
+    /// Hydrates `keys` authoritatively from IndexedDB into `MEM_KV` on startup (overwriting
+    /// any stale `localStorage` copies for keys not modified in this session), installs the
+    /// cross-tab `BroadcastChannel` listener, and wakes `poll()`.
+    pub fn hydrate_idb(keys: Vec<String>, waker: rune::Waker) {
+        ensure_kv_channel(waker.clone());
+        let finish_all = |wake: &rune::Waker| {
+            IDB_HYDRATED.with(|f| f.set(true));
+            wake();
+        };
+        if keys.is_empty() {
+            finish_all(&waker);
+            return;
+        }
+        let Some(idb) = web_sys::window().and_then(|w| w.indexed_db().ok().flatten()) else {
+            finish_all(&waker);
+            return;
+        };
+        let Ok(open_req) = idb.open_with_u32(IDB_NAME, 1) else {
+            finish_all(&waker);
+            return;
+        };
+        let on_upgrade = Closure::once_into_js(move |ev: web_sys::Event| {
+            if let Some(target) = ev.target()
+                && let Ok(req) = target.dyn_into::<web_sys::IdbOpenDbRequest>()
+                && let Ok(res) = req.result()
+                && let Ok(db) = res.dyn_into::<web_sys::IdbDatabase>()
+            {
+                let _ = db.create_object_store(IDB_STORE);
+            }
+        });
+        open_req.set_onupgradeneeded(Some(on_upgrade.unchecked_ref()));
+        let waker_err = waker.clone();
+        let on_open_err = Closure::once_into_js(move |_ev: web_sys::Event| {
+            IDB_HYDRATED.with(|f| f.set(true));
+            waker_err();
+        });
+        open_req.set_onerror(Some(on_open_err.unchecked_ref()));
+        let on_ok = Closure::once_into_js(move |ev: web_sys::Event| {
+            let done_now = || {
+                IDB_HYDRATED.with(|f| f.set(true));
+                waker();
+            };
+            let Some(target) = ev.target() else { done_now(); return };
+            let Ok(req) = target.dyn_into::<web_sys::IdbOpenDbRequest>() else { done_now(); return };
+            let Ok(res) = req.result() else { done_now(); return };
+            let Ok(db) = res.dyn_into::<web_sys::IdbDatabase>() else { done_now(); return };
+            IDB_DB.with(|slot| *slot.borrow_mut() = Some(db.clone()));
+            let Ok(tx) = db.transaction_with_str_and_mode(IDB_STORE, web_sys::IdbTransactionMode::Readonly) else { done_now(); return };
+            let Ok(store) = tx.object_store(IDB_STORE) else { done_now(); return };
+            let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(keys.len()));
+            for key in keys {
+                let Ok(get_req) = store.get(&JsValue::from_str(&key)) else {
+                    if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        done_now();
+                    }
+                    continue;
+                };
+                let (k, rem, wake) = (key.clone(), remaining.clone(), waker.clone());
+                let on_val = Closure::once_into_js(move |ev: web_sys::Event| {
+                    if let Some(t) = ev.target()
+                        && let Ok(r) = t.dyn_into::<web_sys::IdbRequest>()
+                        && let Ok(v) = r.result()
+                        && let Some(s) = v.as_string()
+                    {
+                        let dirty = DIRTY_KEYS.with(|d| d.borrow().contains(&k));
+                        if !dirty {
+                            // IndexedDB is authoritative over any stale localStorage copy.
+                            MEM_KV.with(|m| {
+                                m.borrow_mut().insert(k, s);
+                            });
+                        }
+                    }
+                    if rem.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        IDB_HYDRATED.with(|f| f.set(true));
+                        wake();
+                    }
+                });
+                let (rem_e, wake_e) = (remaining.clone(), waker.clone());
+                let on_get_err = Closure::once_into_js(move |_ev: web_sys::Event| {
+                    if rem_e.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        IDB_HYDRATED.with(|f| f.set(true));
+                        wake_e();
+                    }
+                });
+                get_req.set_onsuccess(Some(on_val.unchecked_ref()));
+                get_req.set_onerror(Some(on_get_err.unchecked_ref()));
+            }
+        });
+        open_req.set_onsuccess(Some(on_ok.unchecked_ref()));
+    }
+
+    /// Returns true once when IndexedDB startup hydration or a cross-tab KV update arrives.
+    pub fn take_idb_hydrated() -> bool {
+        IDB_HYDRATED.with(|f| f.replace(false))
+    }
+
+    fn build_request_with_signal(
+        method: &str,
+        url: &str,
+        content_type: Option<&str>,
+        accept: Option<&str>,
+        body: Option<&str>,
+        same_origin: bool,
+        signal: Option<&web_sys::AbortSignal>,
+    ) -> Result<web_sys::Request, String> {
+        let js_err = |e: JsValue| e.as_string().unwrap_or_else(|| "the ship could not be reached".into());
+        let init = web_sys::RequestInit::new();
+        init.set_method(method);
+        init.set_credentials(if same_origin { web_sys::RequestCredentials::SameOrigin } else { web_sys::RequestCredentials::Omit });
+        init.set_redirect(web_sys::RequestRedirect::Follow);
+        if let Some(sig) = signal {
+            init.set_signal(Some(sig));
+        }
+        let hdrs = web_sys::Headers::new().map_err(js_err)?;
+        for (name, value) in [("content-type", content_type), ("accept", accept)] {
+            if let Some(v) = value {
+                hdrs.set(name, v).map_err(js_err)?;
+            }
+        }
+        init.set_headers(&hdrs);
+        if let Some(b) = body {
+            init.set_body(&JsValue::from_str(b));
+        }
+        web_sys::Request::new_with_str_and_init(url, &init).map_err(js_err)
+    }
+
+    fn build_request(method: &str, url: &str, content_type: Option<&str>, accept: Option<&str>, body: Option<&str>, same_origin: bool) -> Result<web_sys::Request, String> {
+        build_request_with_signal(method, url, content_type, accept, body, same_origin, None)
+    }
+
+    fn abort_after(win: &web_sys::Window, ms: i32) -> Option<(web_sys::AbortController, FetchTimeoutGuard)> {
+        let ctrl = web_sys::AbortController::new().ok()?;
+        let ctrl_cl = ctrl.clone();
+        let cb = Closure::wrap(Box::new(move || ctrl_cl.abort()) as Box<dyn FnMut()>);
+        let id = win.set_timeout_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), ms).ok()?;
+        Some((ctrl, FetchTimeoutGuard { id, _cb: cb }))
+    }
+
+    async fn fetch_text_future(method: &str, url: &str, content_type: Option<&str>, accept: Option<&str>, body: Option<&str>) -> Result<(u16, String, String, bool), String> {
+        let win = web_sys::window().ok_or_else(|| "no browser window".to_owned())?;
+        let req = build_request(method, url, content_type, accept, body, true)?;
+        let resp_val = wasm_bindgen_futures::JsFuture::from(win.fetch_with_request(&req))
+            .await
+            .map_err(|_| "the ship could not be reached".to_owned())?;
+        let resp: web_sys::Response = resp_val.dyn_into().map_err(|_| "invalid fetch response".to_owned())?;
+        let status = resp.status();
+        let final_url = resp.url();
+        let redirected = resp.redirected();
+        let text_promise = resp.text().map_err(|_| "failed to read response text".to_owned())?;
+        let text_val = wasm_bindgen_futures::JsFuture::from(text_promise)
+            .await
+            .map_err(|_| "failed to decode response text".to_owned())?;
+        Ok((status, text_val.as_string().unwrap_or_default(), final_url, redirected))
+    }
+
+    async fn fetch_bytes_future(url: &str, same_origin: bool) -> Result<Vec<u8>, String> {
+        if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with('/')) {
+            return Err("not a web address".into());
+        }
+        let win = web_sys::window().ok_or_else(|| "no browser window".to_owned())?;
+        let req = build_request("GET", url, None, None, None, same_origin)?;
+        let resp_val = wasm_bindgen_futures::JsFuture::from(win.fetch_with_request(&req))
+            .await
+            .map_err(|_| "could not fetch image".to_owned())?;
+        let resp: web_sys::Response = resp_val.dyn_into().map_err(|_| "invalid fetch response".to_owned())?;
+        let status = resp.status();
+        let final_url = resp.url();
+        let redirected = resp.redirected();
+        if same_origin && super::is_login_redirect(url, &final_url, redirected, status, "") {
+            return Err("401: session expired (redirected to /~/login)".into());
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("{status}"));
+        }
+        let ab_promise = resp.array_buffer().map_err(|_| "failed to read binary response".to_owned())?;
+        let ab = wasm_bindgen_futures::JsFuture::from(ab_promise)
+            .await
+            .map_err(|_| "failed to decode binary response".to_owned())?;
+        let arr = js_sys::Uint8Array::new(&ab);
+        if u64::from(arr.byte_length()) > super::IMAGE_MAX {
+            return Err("image too large".into());
+        }
+        Ok(arr.to_vec())
+    }
+
+    /// Non-blocking async `fetch` executed on a Rune JSPI task fiber (suspending only the
+    /// fiber while the browser UI thread keeps rendering at 60fps), bounded by an
+    /// `AbortController` timeout so hung calls cannot starve the 4 JSPI fibers.
+    pub(super) fn request_with_url(method: &str, url: &str, content_type: Option<&str>, accept: Option<&str>, body: Option<&str>) -> Result<(u16, String, String, bool), String> {
+        if !rune::task::can_wait() {
+            return Err("async fetch requires active task fiber".into());
+        }
+        let win = web_sys::window().ok_or_else(|| "no browser window".to_owned())?;
+        let abort_guard = abort_after(&win, FETCH_TIMEOUT_MS);
+        let sig = abort_guard.as_ref().map(|(c, _)| c.signal());
+        let req = build_request_with_signal(method, url, content_type, accept, body, true, sig.as_ref())?;
+        let fetch_p = win.fetch_with_request(&req);
+        let resp_val = rune::task::wait(&fetch_p)
+            .ok_or_else(|| "async fetch suspended outside fiber".to_owned())?
+            .map_err(|_| "the ship could not be reached".to_owned())?;
+        let resp: web_sys::Response = resp_val.dyn_into().map_err(|_| "invalid fetch response".to_owned())?;
+        let status = resp.status();
+        let final_url = resp.url();
+        let redirected = resp.redirected();
+        let text_p = resp.text().map_err(|_| "failed to read response text".to_owned())?;
+        let text_val = rune::task::wait(&text_p)
+            .ok_or_else(|| "async fetch suspended outside fiber".to_owned())?
+            .map_err(|_| "failed to decode response text".to_owned())?;
+        Ok((status, text_val.as_string().unwrap_or_default(), final_url, redirected))
+    }
+
+    /// Non-blocking async `fetch` on a Rune task fiber, rejecting expired `/~/login` redirects.
     pub fn request(method: &str, url: &str, content_type: Option<&str>, accept: Option<&str>, body: Option<&str>) -> Result<(u16, String), String> {
-        let (code, text, _) = request_with_url(method, url, content_type, accept, body)?;
+        let (code, text, final_url, redirected) = request_with_url(method, url, content_type, accept, body)?;
+        if super::is_login_redirect(url, &final_url, redirected, code, &text) {
+            return Err("401: session expired (redirected to /~/login)".into());
+        }
         Ok((code, text))
     }
 
-    /// The session of a page the ship served: the ship is the page's own
-    /// address and the browser sends its login with every request, so there
-    /// is no code to ask for and nothing to keep. A browser that is not
-    /// signed in is sent to the ship's own login page, to come back here.
+    /// Non-blocking async `fetch` returning raw bytes on a Rune task fiber, bounded by
+    /// an `AbortController` timeout.
+    pub fn fetch_bytes_fiber(url: &str, same_origin: bool) -> Result<Vec<u8>, String> {
+        if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with('/')) {
+            return Err("not a web address".into());
+        }
+        if !rune::task::can_wait() {
+            return Err("async fetch requires active task fiber".into());
+        }
+        let win = web_sys::window().ok_or_else(|| "no browser window".to_owned())?;
+        let abort_guard = abort_after(&win, FETCH_BYTES_TIMEOUT_MS);
+        let sig = abort_guard.as_ref().map(|(c, _)| c.signal());
+        let req = build_request_with_signal("GET", url, None, None, None, same_origin, sig.as_ref())?;
+        let fetch_p = win.fetch_with_request(&req);
+        let resp_val = rune::task::wait(&fetch_p)
+            .ok_or_else(|| "async fetch suspended outside fiber".to_owned())?
+            .map_err(|_| "could not fetch bytes".to_owned())?;
+        let resp: web_sys::Response = resp_val.dyn_into().map_err(|_| "invalid fetch response".to_owned())?;
+        let status = resp.status();
+        let final_url = resp.url();
+        let redirected = resp.redirected();
+        if same_origin && super::is_login_redirect(url, &final_url, redirected, status, "") {
+            return Err("401: session expired (redirected to /~/login)".into());
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("{status}"));
+        }
+        let ab_p = resp.array_buffer().map_err(|_| "failed to read binary response".to_owned())?;
+        let ab = rune::task::wait(&ab_p)
+            .ok_or_else(|| "async fetch suspended outside fiber".to_owned())?
+            .map_err(|_| "failed to decode binary response".to_owned())?;
+        let arr = js_sys::Uint8Array::new(&ab);
+        if u64::from(arr.byte_length()) > super::IMAGE_MAX {
+            return Err("image too large".into());
+        }
+        Ok(arr.to_vec())
+    }
+
+    /// Launches a browser-native async `fetch` for image/tile bytes on the microtask queue
+    /// and invokes `on_done` when resolved (used by `sync_pics` and `sync_tiles` so images
+    /// and tiles fetch concurrently without occupying JSPI fibers).
+    pub fn fetch_bytes_async(url: String, same_origin: bool, on_done: impl FnOnce(Result<Vec<u8>, String>) + 'static) {
+        wasm_bindgen_futures::spawn_local(async move {
+            let res = fetch_bytes_future(&url, same_origin).await;
+            on_done(res);
+        });
+    }
+
+    /// Instant, non-blocking initial session for `init()`: reads the page's own origin and
+    /// any cached ship name from `localStorage`. Actual session validation and `/~/name`
+    /// resolution run asynchronously via `start_session_probe` and drain in `poll()`.
     pub fn session() -> Option<super::Conn> {
         let loc = web_sys::window()?.location();
         let url = loc.origin().ok()?;
-        // an owner's route: the ship answers it only to its owner's browser
-        let (code, text) = request("GET", &format!("{url}/apps/lattice/streams"), None, None, None).ok()?;
-        if code != 200 || !text.trim_start().starts_with('{') {
-            let back = loc.pathname().unwrap_or_default();
-            let _ = loc.set_href(&format!("{url}/~/login?redirect={}", super::enc(&back)));
-            return None;
-        }
-        // the cookie is the browser's and is never seen here. Only its name's part is made up, for `ship` to read
-        let name = request("GET", &format!("{url}/~/name"), None, None, None)
-            .ok()
-            .filter(|(code, _)| (200..300).contains(code))
-            .and_then(|(_, t)| super::ship_name(&t))
+        let name = storage()
+            .and_then(|st| st.get_item(SHIP_NAME_KEY).ok().flatten())
+            .filter(|n| !n.is_empty())
             .unwrap_or_else(|| "ship".into());
         Some(super::Conn { url, cookie: format!("urbauth-{name}=the-browsers") })
+    }
+
+    /// Starts an asynchronous startup probe (`GET /apps/lattice/streams` and `GET /~/name`)
+    /// pushing the outcome into `SESSION_PROBE` and waking `poll()`.
+    pub fn start_session_probe(origin: String, waker: rune::Waker) {
+        wasm_bindgen_futures::spawn_local(async move {
+            let streams_url = format!("{origin}/apps/lattice/streams");
+            let authed = match fetch_text_future("GET", &streams_url, None, None, None).await {
+                Ok((code, body, final_url, redirected)) => {
+                    code == 200
+                        && !super::is_login_redirect(&streams_url, &final_url, redirected, code, &body)
+                        && body.trim_start().starts_with('{')
+                }
+                Err(_) => true, // Network unreachable: stay in offline mode using cached tree.
+            };
+            let ship = if authed {
+                let name_url = format!("{origin}/~/name");
+                fetch_text_future("GET", &name_url, None, None, None)
+                    .await
+                    .ok()
+                    .filter(|(code, body, final_url, redirected)| {
+                        (200..300).contains(code) && !super::is_login_redirect(&name_url, final_url, *redirected, *code, body)
+                    })
+                    .and_then(|(_, body, _, _)| super::ship_name(&body))
+            } else {
+                None
+            };
+            if let Some(ref name) = ship
+                && let Some(st) = storage()
+            {
+                let _ = st.set_item(SHIP_NAME_KEY, name);
+            }
+            SESSION_PROBE.with(|slot| {
+                *slot.borrow_mut() = Some(super::WebSessionProbe { origin, authed, ship });
+            });
+            waker();
+        });
+    }
+
+    /// Takes the startup session probe result once it arrives.
+    pub fn take_session_probe() -> Option<super::WebSessionProbe> {
+        SESSION_PROBE.with(|slot| slot.borrow_mut().take())
+    }
+
+    /// Navigates the browser to the ship's `/~/login?redirect=...` page.
+    pub fn redirect_to_login(origin: &str) {
+        if let Some(loc) = web_sys::window().map(|w| w.location()) {
+            let back = loc.pathname().unwrap_or_default();
+            let _ = loc.set_href(&format!("{origin}/~/login?redirect={}", super::enc(&back)));
+        }
     }
 
     /// The text of an answer the ship did not refuse, or its refusal as the native client words one.
@@ -1877,6 +2601,402 @@ pub mod web {
             (code, text) if code >= 400 => Err(format!("{code}: {text}")),
             (_, text) => Ok(text),
         }
+    }
+
+    /// Triggers a browser file download via `Blob` + `<a download>`.
+    pub fn download_bytes(filename: &str, mime: &str, bytes: &[u8]) -> Result<(), String> {
+        let win = web_sys::window().ok_or_else(|| "no browser window".to_owned())?;
+        let doc = win.document().ok_or_else(|| "no document".to_owned())?;
+        let arr = js_sys::Uint8Array::from(bytes);
+        let parts = js_sys::Array::of1(&arr.into());
+        let bag = web_sys::BlobPropertyBag::new();
+        bag.set_type(mime);
+        let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &bag)
+            .map_err(|_| "could not create download blob".to_owned())?;
+        let url = web_sys::Url::create_object_url_with_blob(&blob)
+            .map_err(|_| "could not create object URL".to_owned())?;
+        let el = doc.create_element("a").map_err(|_| "could not create link element".to_owned())?;
+        let a: web_sys::HtmlAnchorElement = el.dyn_into().map_err(|_| "not an anchor element".to_owned())?;
+        a.set_href(&url);
+        a.set_download(filename);
+        if let Some(body) = doc.body() {
+            let _ = body.append_child(&a);
+            a.click();
+            let _ = body.remove_child(&a);
+        } else {
+            a.click();
+        }
+        let revoke_url = url.clone();
+        let cb = Closure::once_into_js(move || {
+            let _ = web_sys::Url::revoke_object_url(&revoke_url);
+        });
+        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), 60_000);
+        Ok(())
+    }
+
+    /// Opens a browser `<input type="file">` picker (or `webkitdirectory` folder picker when
+    /// `folder` is true) and delivers picked `(relative_or_file_name, Vec<u8>)` items
+    /// asynchronously into `PICKED_QUEUE`, waking `poll()`.
+    pub fn pick_files(kind: super::WebPickKind, accept: &str, multiple: bool, folder: bool, waker: rune::Waker) -> Result<(), String> {
+        let win = web_sys::window().ok_or_else(|| "no browser window".to_owned())?;
+        let doc = win.document().ok_or_else(|| "no document".to_owned())?;
+        let el = doc.create_element("input").map_err(|_| "could not create file input".to_owned())?;
+        let input: web_sys::HtmlInputElement = el.dyn_into().map_err(|_| "not an input element".to_owned())?;
+        input.set_type("file");
+        if !accept.is_empty() && !folder {
+            input.set_accept(accept);
+        }
+        input.set_multiple(multiple || folder);
+        if folder {
+            let _ = input.set_attribute("webkitdirectory", "");
+            let _ = input.set_attribute("directory", "");
+        }
+        let _ = input.style().set_property("display", "none");
+        let input_clone = input.clone();
+        let on_change = Closure::once_into_js(move || {
+            let Some(list) = input_clone.files() else {
+                input_clone.remove();
+                return;
+            };
+            let mut files = Vec::new();
+            for i in 0..list.length() {
+                if let Some(f) = list.get(i) {
+                    files.push(f);
+                }
+            }
+            input_clone.remove();
+            if files.is_empty() {
+                return;
+            }
+            wasm_bindgen_futures::spawn_local(async move {
+                let mut out = Vec::with_capacity(files.len());
+                let mut total_bytes: u64 = 0;
+                for f in files {
+                    let sz = f.size().max(0.0) as u64;
+                    if total_bytes.saturating_add(sz) > PICK_MAX_BYTES {
+                        continue;
+                    }
+                    let rel = js_sys::Reflect::get(&f, &JsValue::from_str("webkitRelativePath"))
+                        .ok()
+                        .and_then(|v| v.as_string())
+                        .filter(|s| !s.is_empty());
+                    let name = rel.unwrap_or_else(|| f.name());
+                    if let Ok(ab) = wasm_bindgen_futures::JsFuture::from(f.array_buffer()).await {
+                        let bytes = js_sys::Uint8Array::new(&ab).to_vec();
+                        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                        out.push((name, bytes));
+                    }
+                }
+                if !out.is_empty() {
+                    PICKED_QUEUE.with(|q| q.borrow_mut().push_back(super::WebPicked { kind, files: out }));
+                    waker();
+                }
+            });
+        });
+        input.set_onchange(Some(on_change.unchecked_ref()));
+        let input_cancel = input.clone();
+        let on_cancel = Closure::once_into_js(move |_ev: web_sys::Event| {
+            input_cancel.remove();
+        });
+        let _ = input.add_event_listener_with_callback("cancel", on_cancel.unchecked_ref());
+        if let Some(body) = doc.body() {
+            let _ = body.append_child(&input);
+        }
+        input.click();
+        Ok(())
+    }
+
+    /// Drains any files picked via `pick_files` since the last `poll()`.
+    pub fn drain_picked() -> Vec<super::WebPicked> {
+        PICKED_QUEUE.with(|q| q.borrow_mut().drain(..).collect())
+    }
+
+    /// Opens a hidden print iframe populated with clean rendered HTML and invokes `print()`
+    /// (falling back to `window.print()` if iframe printing is blocked).
+    pub fn print_html(title: &str, html_doc: &str) -> Result<(), String> {
+        let win = web_sys::window().ok_or_else(|| "no browser window".to_owned())?;
+        let doc = win.document().ok_or_else(|| "no document".to_owned())?;
+        let Some(body) = doc.body() else {
+            let _ = win.print();
+            return Ok(());
+        };
+        let el = doc.create_element("iframe").map_err(|_| "could not create print frame".to_owned())?;
+        let iframe: web_sys::HtmlIFrameElement = el.dyn_into().map_err(|_| "not an iframe".to_owned())?;
+        // Sandbox print iframe WITHOUT `allow-scripts` so untrusted/remote HTML can never
+        // execute script in the app's origin (layered with pdf::seal_or_document's CSP).
+        let _ = iframe.set_attribute("sandbox", "allow-same-origin allow-modals");
+        iframe.set_title(title);
+        let style = iframe.style();
+        let _ = style.set_property("position", "fixed");
+        let _ = style.set_property("right", "0");
+        let _ = style.set_property("bottom", "0");
+        let _ = style.set_property("width", "0");
+        let _ = style.set_property("height", "0");
+        let _ = style.set_property("border", "0");
+        let iframe_for_load = iframe.clone();
+        let on_load = Closure::once_into_js(move || {
+            if let Some(cw) = iframe_for_load.content_window() {
+                let _ = cw.focus();
+                let _ = cw.print();
+            } else if let Some(w) = web_sys::window() {
+                let _ = w.print();
+            }
+            let cleanup_frame = iframe_for_load.clone();
+            if let Some(w) = web_sys::window() {
+                let rm = Closure::once_into_js(move || cleanup_frame.remove());
+                let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(rm.unchecked_ref(), 60_000);
+            }
+        });
+        iframe.set_onload(Some(on_load.unchecked_ref()));
+        iframe.set_srcdoc(html_doc);
+        let _ = body.append_child(&iframe);
+        Ok(())
+    }
+
+    /// Registers a ship-served custom Talon font face via the browser CSS `FontFace` API
+    /// (`document.fonts.add(...)`) in addition to Rune's canvas font loader (`rune::web::font_url_now`).
+    pub fn load_font_face(family: &str, url: &str) {
+        let Ok(ctor) = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("FontFace")) else { return };
+        let Ok(func) = ctor.dyn_into::<js_sys::Function>() else { return };
+        let src = format!("url(\"{}\")", url.replace('"', "%22"));
+        let args = js_sys::Array::of2(&JsValue::from_str(family), &JsValue::from_str(&src));
+        let Ok(face) = js_sys::Reflect::construct(&func, &args) else { return };
+        if let Some(doc) = web_sys::window().and_then(|w| w.document())
+            && let Ok(fonts) = js_sys::Reflect::get(&doc, &JsValue::from_str("fonts"))
+            && let Ok(add_fn) = js_sys::Reflect::get(&fonts, &JsValue::from_str("add")).and_then(|f| f.dyn_into::<js_sys::Function>())
+        {
+            let _ = add_fn.call1(&fonts, &face);
+        }
+        if let Ok(load_fn) = js_sys::Reflect::get(&face, &JsValue::from_str("load")).and_then(|f| f.dyn_into::<js_sys::Function>()) {
+            let _ = load_fn.call0(&face);
+        }
+    }
+
+    async fn sleep_ms(ms: u32) {
+        let p = js_sys::Promise::new(&mut |resolve, _| {
+            if let Some(w) = web_sys::window() {
+                let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms as i32);
+            } else {
+                let _ = resolve.call0(&JsValue::NULL);
+            }
+        });
+        let _ = wasm_bindgen_futures::JsFuture::from(p).await;
+    }
+
+    /// Connects to the ship's live change beacon stream asynchronously on `wasm32`, parsing
+    /// dynamic `old /...` and `upd /...` SSE frames from `/grubbery/api/keep{base}/beacon/rev`
+    /// (with `/apps/lattice/beacon` fallback), pushing `Beacon` events into `heard` and waking
+    /// `poll()`. Reconnects automatically with backoff until `stop` is set or the session lapses.
+    pub fn start_beacon_stream(origin: String, stop: Arc<AtomicBool>, heard: Arc<Mutex<Vec<super::Beacon>>>, waker: rune::Waker) {
+        wasm_bindgen_futures::spawn_local(async move {
+            let (mut fail, mut base) = (0u32, None::<String>);
+            while !stop.load(Ordering::Relaxed) {
+                let began_ms = super::now_millis();
+                if base.is_none() {
+                    let streams_url = format!("{origin}/apps/lattice/streams");
+                    if let Ok((200, body, final_url, redirected)) = fetch_text_future("GET", &streams_url, None, None, None).await {
+                        if super::is_login_redirect(&streams_url, &final_url, redirected, 200, &body) {
+                            if let Ok(mut h) = heard.lock() {
+                                h.push(super::Beacon::Down);
+                            }
+                            waker();
+                            return;
+                        }
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                            base = v["base"].as_str().filter(|b| !b.is_empty()).map(str::to_owned);
+                        }
+                    }
+                }
+                let stream_url = match &base {
+                    Some(b) => format!("{origin}/grubbery/api/keep{b}/beacon/rev"),
+                    None => format!("{origin}/apps/lattice/beacon"),
+                };
+                let (mut registered, mut bumped, mut lapsed) = (false, false, false);
+                let ok_stream = async {
+                    let win = web_sys::window().ok_or(())?;
+                    let ctrl = web_sys::AbortController::new().ok();
+                    let sig = ctrl.as_ref().map(|c| c.signal());
+                    // Abort the in-flight fetch/stream promptly as soon as `stop` flips so
+                    // dead SSE connections do not exhaust the browser's per-origin HTTP/1.1 pool.
+                    let watch_stop = stop.clone();
+                    let watch_ctrl = ctrl.clone();
+                    let watch_cb = Closure::wrap(Box::new(move || {
+                        if watch_stop.load(Ordering::Relaxed)
+                            && let Some(c) = &watch_ctrl
+                        {
+                            c.abort();
+                        }
+                    }) as Box<dyn FnMut()>);
+                    let watch_id = win
+                        .set_interval_with_callback_and_timeout_and_arguments_0(watch_cb.as_ref().unchecked_ref(), 250)
+                        .ok();
+                    struct IntervalGuard(Option<i32>, Closure<dyn FnMut()>);
+                    impl Drop for IntervalGuard {
+                        fn drop(&mut self) {
+                            if let (Some(id), Some(w)) = (self.0, web_sys::window()) {
+                                w.clear_interval_with_handle(id);
+                            }
+                        }
+                    }
+                    let _watch_guard = IntervalGuard(watch_id, watch_cb);
+                    let req = build_request_with_signal("GET", &stream_url, None, Some("text/event-stream"), None, true, sig.as_ref()).map_err(|_| ())?;
+                    let resp_val = wasm_bindgen_futures::JsFuture::from(win.fetch_with_request(&req)).await.map_err(|_| ())?;
+                    let resp: web_sys::Response = resp_val.dyn_into().map_err(|_| ())?;
+                    let status = resp.status();
+                    if status == 401 || status == 403 || super::is_login_redirect(&stream_url, &resp.url(), resp.redirected(), status, "") {
+                        lapsed = true;
+                        return Err(());
+                    }
+                    if status != 200 {
+                        return Err(());
+                    }
+                    let body = resp.body().ok_or(())?;
+                    let reader: web_sys::ReadableStreamDefaultReader = body.get_reader().dyn_into().map_err(|_| ())?;
+                    let mut buf: Vec<u8> = Vec::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        let chunk = wasm_bindgen_futures::JsFuture::from(reader.read()).await.map_err(|_| ())?;
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let done = js_sys::Reflect::get(&chunk, &JsValue::from_str("done"))
+                            .ok()
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        if done {
+                            break;
+                        }
+                        if let Ok(val) = js_sys::Reflect::get(&chunk, &JsValue::from_str("value"))
+                            && !val.is_undefined()
+                            && !val.is_null()
+                        {
+                            let bytes = js_sys::Uint8Array::new(&val).to_vec();
+                            super::push_sse_bytes(&mut buf, &bytes);
+                            let events = super::sse_events_bytes(&mut buf);
+                            if buf.len() > super::SSE_MOST {
+                                break;
+                            }
+                            for (name, data) in events {
+                                if stop.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                if let Some(ev) = super::beacon_of(&name, &data) {
+                                    match &ev {
+                                        super::Beacon::Rev { old: true, .. } => registered = true,
+                                        super::Beacon::Rev { old: false, .. } => bumped = true,
+                                        _ => {}
+                                    }
+                                    if let Ok(mut h) = heard.lock() {
+                                        h.push(ev);
+                                    }
+                                    waker();
+                                }
+                            }
+                        }
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        if let Some(c) = &ctrl {
+                            c.abort();
+                        }
+                        let _ = reader.cancel();
+                    }
+                    Ok(())
+                }
+                .await;
+                if ok_stream.is_err() && !registered && !stop.load(Ordering::Relaxed) {
+                    base = None;
+                    if let Ok(mut h) = heard.lock() {
+                        h.push(super::Beacon::Down);
+                    }
+                    waker();
+                }
+                if lapsed || stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let elapsed_ms = u128::from(super::now_millis().saturating_sub(began_ms));
+                fail = super::beacon_fail(fail, registered, elapsed_ms, bumped);
+                let jitter = f64::from(super::since_epoch().map_or(0, |d| d.subsec_nanos())) / 1e9;
+                let wait_ms = super::beacon_wait(fail, jitter).min(60_000) as u32;
+                sleep_ms(wait_ms.max(250)).await;
+            }
+        });
+    }
+
+    /// Closes any active browser `EventSource` presence stream cleanly and drops its closures.
+    pub fn stop_presence_stream() {
+        PRESENCE_ES.with(|slot| {
+            if let Some(handle) = slot.borrow_mut().take() {
+                handle.es.set_onopen(None);
+                handle.es.set_onerror(None);
+                let _ = handle.es.remove_event_listener_with_callback("here", handle._on_here.as_ref().unchecked_ref());
+                handle.es.close();
+            }
+        });
+    }
+
+    /// Connects a browser `EventSource` to `/apps/lattice/presence-stream` for live page
+    /// presence, invoking `on_table` on each `"here"` event and `on_down` on disconnect.
+    pub fn start_presence_stream(
+        origin: &str,
+        page: &str,
+        client: &str,
+        stop: Arc<AtomicBool>,
+        on_table: impl Fn(crate::here::Table) + 'static,
+        on_down: impl Fn(bool) + 'static,
+    ) {
+        stop_presence_stream();
+        let url = format!("{origin}/apps/lattice/presence-stream?page={}&client={}", super::enc(page), super::enc(client));
+        let init = web_sys::EventSourceInit::new();
+        init.set_with_credentials(true);
+        let Ok(es) = web_sys::EventSource::new_with_event_source_init_dict(&url, &init) else {
+            on_down(true);
+            return;
+        };
+        let fails = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let fails_open = fails.clone();
+        let on_open = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+            fails_open.store(0, Ordering::Release);
+        });
+        es.set_onopen(Some(on_open.as_ref().unchecked_ref()));
+
+        let stop_msg = stop.clone();
+        let fails_here = fails.clone();
+        let on_here = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
+            if stop_msg.load(Ordering::Relaxed) {
+                stop_presence_stream();
+                return;
+            }
+            fails_here.store(0, Ordering::Release);
+            if let Some(data) = ev.data().as_string()
+                && let Some(t) = crate::here::table(&data)
+            {
+                on_table(t);
+            }
+        });
+        let _ = es.add_event_listener_with_callback("here", on_here.as_ref().unchecked_ref());
+
+        let stop_err = stop;
+        let on_err = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+            if stop_err.load(Ordering::Relaxed) {
+                stop_presence_stream();
+                return;
+            }
+            let n = fails.fetch_add(1, Ordering::AcqRel) + 1;
+            let off = n >= 5;
+            if off {
+                stop_presence_stream();
+            }
+            on_down(off);
+        });
+        es.set_onerror(Some(on_err.as_ref().unchecked_ref()));
+
+        PRESENCE_ES.with(|slot| {
+            *slot.borrow_mut() = Some(PresenceHandle {
+                es,
+                _on_open: on_open,
+                _on_here: on_here,
+                _on_err: on_err,
+            });
+        });
     }
 }
 
@@ -1947,6 +3067,7 @@ pub(crate) fn make_temp_dir(prefix: &str) -> Result<std::path::PathBuf, String> 
     for _ in 0..16 {
         let suffix = random_hex(12)?;
         let dir = base.join(format!("{prefix}-{}-{suffix}", std::process::id()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut b = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -2139,7 +3260,6 @@ pub fn sse_events(buf: &mut String) -> Vec<(String, String)> {
 }
 
 /// Appends raw SSE bytes while normalizing `\r\n` pairs to `\n` without splitting UTF-8 sequences.
-#[cfg(not(target_arch = "wasm32"))]
 fn push_sse_bytes(buf: &mut Vec<u8>, chunk: &[u8]) {
     for &b in chunk {
         if b == b'\n' && buf.last() == Some(&b'\r') {
@@ -2152,7 +3272,6 @@ fn push_sse_bytes(buf: &mut Vec<u8>, chunk: &[u8]) {
 
 /// Decodes complete `\n\n`-delimited SSE event frames from a raw byte buffer so multibyte UTF-8
 /// characters split across reads are never corrupted.
-#[cfg(not(target_arch = "wasm32"))]
 fn sse_events_bytes(buf: &mut Vec<u8>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     while let Some(end) = buf.windows(2).position(|w| w == b"\n\n") {
@@ -3700,6 +4819,13 @@ impl Conn {
 
     /// Keeps the tree with every page's text, to read when the ship does not answer. In a file only its owner reads, written whole or not at all.
     pub fn keep_tree(&self, nodes: Vec<Node>) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let now = since_epoch().map_or(0, |d| d.as_secs());
+            let encoded = encode_web_kept(nodes, now)?;
+            web::kv_set(&web_storage_key("kept", &self.url, ""), &encoded)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         keep_at(&kept_path(&self.url, self.ship()).ok_or("no home directory")?, nodes)
     }
 
@@ -3764,10 +4890,23 @@ impl Conn {
 
     /// The deletes and moves that wait for this ship, in the order they were made.
     pub fn ops(&self) -> Vec<QueuedOp> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            web::kv_get(&web_storage_key("ops", &self.url, ""))
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         ops_path(&self.url, self.ship()).and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
     pub fn store_ops(&self, ops: &[QueuedOp]) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let json = serde_json::to_string(ops).map_err(|e| e.to_string())?;
+            web::kv_set(&web_storage_key("ops", &self.url, ""), &json)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         write_private(&ops_path(&self.url, self.ship()).ok_or("no home directory")?, &serde_json::to_vec(ops).map_err(|e| e.to_string())?)
     }
 
@@ -4183,6 +5322,7 @@ impl Conn {
 
     /// Reads an explorer path (`/apps/lattice/x...`), following up to 3 redirects within `/apps/lattice/x`.
     pub fn explore(&self, x_path: &str, raw: bool) -> Result<(String, crate::explorer::View), String> {
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut cur = crate::explorer::normalize_path(x_path)?;
         for _ in 0..4 {
             let path_only = cur.split(['?', '#']).next().unwrap_or(&cur);
@@ -4194,9 +5334,12 @@ impl Conn {
             let full = format!("{}{req_path}", self.url);
             #[cfg(target_arch = "wasm32")]
             {
-                let (code, body, final_url) = web::request_with_url("GET", &full, None, None, None)?;
+                let (code, body, final_url, redirected) = web::request_with_url("GET", &full, None, None, None)?;
                 if code == 0 {
                     return Err("the ship could not be reached".into());
+                }
+                if is_login_redirect(&full, &final_url, redirected, code, &body) {
+                    return Err("401: session expired (redirected to /~/login)".into());
                 }
                 if code >= 400 && code != 403 {
                     return Err(format!("{code}: {body}"));
@@ -4248,27 +5391,33 @@ impl Conn {
     }
 
     /// Fetches the raw `?data` bytes of a file in the explorer.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn explore_raw(&self, x_path: &str) -> Result<Vec<u8>, String> {
         let clean = crate::explorer::normalize_path(x_path)?;
         let full = format!("{}{}", self.url, append_query_param(&clean, "data"));
-        let mut out = Vec::new();
-        match ship_agent().get(&full).timeout(Duration::from_secs(60)).set("cookie", &self.cookie).call() {
-            Ok(r) if (300..400).contains(&r.status()) => {
-                let loc = r.header("location").unwrap_or("");
-                let to = if loc.is_empty() { String::new() } else { format!(" to {loc}") };
-                Err(format!("{}: redirect{to}", r.status()))
-            }
-            Ok(r) => {
-                use std::io::Read;
-                r.into_reader().take(ANSWER_LIMIT.saturating_add(1)).read_to_end(&mut out).map_err(|e| e.to_string())?;
-                if out.len() as u64 > ANSWER_LIMIT {
-                    return Err(format!("the answer is too large to read: over {} MB", ANSWER_LIMIT.div_ceil(1024 * 1024)));
+        #[cfg(target_arch = "wasm32")]
+        {
+            web::fetch_bytes_fiber(&full, true)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut out = Vec::new();
+            match ship_agent().get(&full).timeout(Duration::from_secs(60)).set("cookie", &self.cookie).call() {
+                Ok(r) if (300..400).contains(&r.status()) => {
+                    let loc = r.header("location").unwrap_or("");
+                    let to = if loc.is_empty() { String::new() } else { format!(" to {loc}") };
+                    Err(format!("{}: redirect{to}", r.status()))
                 }
-                Ok(out)
+                Ok(r) => {
+                    use std::io::Read;
+                    r.into_reader().take(ANSWER_LIMIT.saturating_add(1)).read_to_end(&mut out).map_err(|e| e.to_string())?;
+                    if out.len() as u64 > ANSWER_LIMIT {
+                        return Err(format!("the answer is too large to read: over {} MB", ANSWER_LIMIT.div_ceil(1024 * 1024)));
+                    }
+                    Ok(out)
+                }
+                Err(ureq::Error::Status(code, r)) => Err(format!("{code}: {}", r.into_string().unwrap_or_default())),
+                Err(e) => Err(e.to_string()),
             }
-            Err(ureq::Error::Status(code, r)) => Err(format!("{code}: {}", r.into_string().unwrap_or_default())),
-            Err(e) => Err(e.to_string()),
         }
     }
 
@@ -4308,8 +5457,15 @@ impl Conn {
         self.call("POST", &format!("key-revoke?id={}", enc(id)), Some("")).map(drop)
     }
 
-    /// The saves that wait for this ship, from the file they are kept in.
+    /// The saves that wait for this ship, from the file or browser storage they are kept in.
     pub fn queue(&self) -> Queue {
+        #[cfg(target_arch = "wasm32")]
+        {
+            web::kv_get(&web_storage_key("queue", &self.url, ""))
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         queue_path(&self.url, self.ship()).map(|p| queue_at(&p)).unwrap_or_default()
     }
 
@@ -4403,37 +5559,98 @@ impl Conn {
     /// what is there now. Answers the lists as the files then hold them. A failure is one to say:
     /// a save that waits is nowhere else.
     pub fn change_waiting(&self, change: impl FnOnce(&mut Vec<QueuedOp>, &mut Queue)) -> Result<(Vec<QueuedOp>, Queue), String> {
-        let path = queue_path(&self.url, self.ship()).ok_or("no home directory")?;
-        let ops_file = ops_path(&self.url, self.ship()).ok_or("no home directory")?;
-        let _held = waiting_lock(&path);
-        fn load_strict<T: serde::de::DeserializeOwned + Default>(p: &std::path::Path) -> Result<T, String> {
-            match std::fs::read(p) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
-                Err(e) => Err(format!("{}: {e}", p.display())),
-                Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", p.display())),
-            }
-        }
-        let was_ops: Vec<QueuedOp> = load_strict(&ops_file)?;
-        let was: Queue = load_strict(&path)?;
-        let (mut ops, mut q) = (was_ops.clone(), was.clone());
-        change(&mut ops, &mut q);
-        let ops_changed = ops != was_ops;
-        if ops_changed {
-            self.store_ops(&ops)?;
-        }
-        if q != was
-            && let Err(e) = self.store_queue(&q)
+        #[cfg(target_arch = "wasm32")]
         {
-            if ops_changed {
-                let _ = self.store_ops(&was_ops);
+            let lock_name = format!("lattice-rune-wait-{}", web_storage_key("queue", &self.url, ""));
+            let _lock = web::acquire_web_lock(&lock_name);
+            let ops_key = web_storage_key("ops", &self.url, "");
+            let q_key = web_storage_key("queue", &self.url, "");
+            // Read, mutate, and write both keys in memory/localStorage/BroadcastChannel with
+            // zero suspension points in between so a main-thread `queue_save` during an in-flight
+            // drain cannot interleave and be overwritten by a racing `drop_sent`.
+            let was_ops: Vec<QueuedOp> = web::kv_get(&ops_key)
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            let was: Queue = web::kv_get(&q_key)
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            let (mut ops, mut q) = (was_ops.clone(), was.clone());
+            change(&mut ops, &mut q);
+            let ops_changed = ops != was_ops;
+            let q_changed = q != was;
+            let ops_json = if ops_changed {
+                Some(serde_json::to_string(&ops).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            let q_json = if q_changed {
+                Some(serde_json::to_string(&q).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            if let Some(ref raw) = ops_json {
+                web::kv_set_sync(&ops_key, raw);
             }
-            return Err(e);
+            if let Some(ref raw) = q_json {
+                web::kv_set_sync(&q_key, raw);
+            }
+            // Persist to IndexedDB afterward, always flushing the latest in-memory value so
+            // any concurrent main-thread update made while awaiting IDB is preserved.
+            if ops_changed {
+                if let Some(cur) = web::kv_get(&ops_key) {
+                    web::kv_flush_idb(&ops_key, &cur)?;
+                }
+            }
+            if q_changed {
+                if let Some(cur) = web::kv_get(&q_key) {
+                    web::kv_flush_idb(&q_key, &cur)?;
+                }
+            }
+            Ok((ops, q))
         }
-        Ok((ops, q))
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = queue_path(&self.url, self.ship()).ok_or("no home directory")?;
+            let ops_file = ops_path(&self.url, self.ship()).ok_or("no home directory")?;
+            let _held = waiting_lock(&path);
+            fn load_strict<T: serde::de::DeserializeOwned + Default>(p: &std::path::Path) -> Result<T, String> {
+                match std::fs::read(p) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+                    Err(e) => Err(format!("{}: {e}", p.display())),
+                    Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", p.display())),
+                }
+            }
+            let was_ops: Vec<QueuedOp> = load_strict(&ops_file)?;
+            let was: Queue = load_strict(&path)?;
+            let (mut ops, mut q) = (was_ops.clone(), was.clone());
+            change(&mut ops, &mut q);
+            let ops_changed = ops != was_ops;
+            if ops_changed {
+                self.store_ops(&ops)?;
+            }
+            if q != was
+                && let Err(e) = self.store_queue(&q)
+            {
+                if ops_changed {
+                    let _ = self.store_ops(&was_ops);
+                }
+                return Err(e);
+            }
+            Ok((ops, q))
+        }
+    }
+
+    /// Held by a sender of what waits for this ship from before it reads the first to after it has
+    /// sent the last, across windows/tabs: two that sent at once would each send every save.
+    #[cfg(target_arch = "wasm32")]
+    pub fn sending_lock(&self) -> Option<web::WebLockGuard> {
+        let lock_name = format!("lattice-rune-send-{}", web_storage_key("queue", &self.url, ""));
+        web::acquire_web_lock(&lock_name)
     }
 
     /// Held by a sender of what waits for this ship from before it reads the first to after it has
     /// sent the last, across windows: two that sent at once would each send every save.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn sending_lock(&self) -> Option<std::fs::File> {
         file_lock(&queue_path(&self.url, self.ship())?.with_extension("sending"))
     }
@@ -4446,11 +5663,24 @@ impl Conn {
 
     /// Keeps the saves that wait. They are nowhere else, so a failure here is one to say.
     pub fn store_queue(&self, q: &Queue) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let json = serde_json::to_string(q).map_err(|e| e.to_string())?;
+            web::kv_set(&web_storage_key("queue", &self.url, ""), &json)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         write_private(&queue_path(&self.url, self.ship()).ok_or("no home directory")?, &serde_json::to_vec(q).map_err(|e| e.to_string())?)
     }
 
     /// The tree as it was last kept for this ship, and how many seconds ago. Its `since` is empty, so the next read of the ship is a whole one.
     pub fn kept_tree(&self) -> Option<(Dump, u64)> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let raw = web::kv_get(&web_storage_key("kept", &self.url, ""))?;
+            let now = since_epoch().map_or(0, |d| d.as_secs());
+            decode_web_kept(&raw, now)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         kept_at(&kept_path(&self.url, self.ship())?)
     }
 
@@ -4594,7 +5824,8 @@ impl Conn {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = secs;
-            web::text(web::request(method, url, None, None, body))
+            let (code, text, final_url, redirected) = web::request_with_url(method, url, None, None, body)?;
+            check_web_response(url, &final_url, redirected, code, text)
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -8796,5 +10027,83 @@ mod tests {
         assert_eq!(bookmarklets("javascript:alert(1)"), None);
         assert_eq!(bookmarklets("https://evil'quote.example"), None);
         assert_eq!(bookmarklets("https://user@example.com"), None);
+    }
+
+    #[test]
+    fn phase5_web_login_redirect_detection_and_storage_encoding() {
+        // Direct final_url to /~/login triggers session expiry.
+        assert!(is_login_redirect(
+            "https://ship.example/apps/lattice/dump",
+            "https://ship.example/~/login?redirect=%2Fapps%2Flattice%2Fdump",
+            true,
+            200,
+            "<html>login</html>",
+        ));
+        let err = check_web_response(
+            "https://ship.example/apps/lattice/dump",
+            "https://ship.example/~/login",
+            true,
+            200,
+            "<html></html>".into(),
+        )
+        .unwrap_err();
+        assert!(lapsed(&err), "redirect error must trigger api::lapsed: {err}");
+
+        // HTML login form served with 200 (even if final_url is obscured by proxy) is detected.
+        assert!(is_login_redirect(
+            "https://ship.example/apps/lattice/streams",
+            "https://ship.example/apps/lattice/streams",
+            false,
+            200,
+            "<!doctype html><html><body><form action=\"/~/login\" method=\"post\"><input name=\"password\"></form></body></html>",
+        ));
+
+        // Explicit request to /~/login or normal HTML page / JSON response does not false-positive.
+        assert!(!is_login_redirect(
+            "https://ship.example/~/login",
+            "https://ship.example/~/login",
+            false,
+            200,
+            "<!doctype html><form action=\"/~/login\"><input name=\"password\"></form>",
+        ));
+        assert!(!is_login_redirect(
+            "https://ship.example/apps/lattice/page?name=index",
+            "https://ship.example/apps/lattice/page?name=index",
+            false,
+            200,
+            "<!doctype html><html><body><h1>My HTML Page</h1></body></html>",
+        ));
+        assert_eq!(
+            check_web_response(
+                "https://ship.example/apps/lattice/streams",
+                "https://ship.example/apps/lattice/streams",
+                false,
+                200,
+                r#"{"base":"/x"}"#.into(),
+            )
+            .unwrap(),
+            r#"{"base":"/x"}"#
+        );
+        assert!(check_web_response("https://ship.example/a", "", false, 0, String::new()).unwrap_err().contains("could not be reached"));
+        assert!(check_web_response("https://ship.example/a", "", false, 409, "stale".into()).unwrap_err().starts_with("409:"));
+
+        // Origin-scoped browser storage keys isolate ships and kinds cleanly.
+        let k1 = web_storage_key("queue", "https://a.example", "~zod");
+        let k2 = web_storage_key("queue", "https://b.example", "~zod");
+        let k3 = web_storage_key("ops", "https://a.example", "~zod");
+        assert!(k1.starts_with("lattice-rune.queue."));
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+
+        // Cached tree serialization round-trips with age computation and clears `since`.
+        let nodes = vec![Node { path: "notes/a".into(), page: true, kind: "md".into(), rev: 4, body: Some("hello".into()), ..Node::default() }];
+        let encoded = encode_web_kept(nodes, 1000).unwrap();
+        let (dump, age) = decode_web_kept(&encoded, 1125).unwrap();
+        assert_eq!(age, 125);
+        assert!(dump.since.is_empty());
+        assert_eq!(dump.nodes.len(), 1);
+        assert_eq!(dump.nodes[0].path, "notes/a");
+        assert_eq!(dump.nodes[0].body.as_deref(), Some("hello"));
+        assert!(now_millis() > 0);
     }
 }
