@@ -106,26 +106,50 @@ pub fn document(title: &str, html: &str) -> String {
     )
 }
 
+/// Strips any leading `<!doctype ...>` declaration so `seal_or_document` can prepend
+/// one canonical `<!doctype html>` followed immediately by `PDF_CSP` before any HTML
+/// content, ensuring browsers always place the CSP `<meta>` inside `<head>` even when
+/// the input contains `<header>`, `<!-- <head> -->`, or markup before `<head>`.
+fn strip_leading_doctype(html: &str) -> &str {
+    let trimmed = html.trim_start();
+    if trimmed.as_bytes().get(..9).is_some_and(|h| h.eq_ignore_ascii_case(b"<!doctype")) {
+        if let Some(gt) = trimmed.find('>') {
+            return trimmed[gt + 1..].trim_start();
+        }
+    }
+    trimmed
+}
+
 /// Seals a fragment or an already-complete HTML document (such as the ship's
 /// `/apps/lattice/f/<name>` output) without nesting a second `<!doctype html>`.
 pub fn seal_or_document(title: &str, html: &str) -> String {
     let clean = strip_meta(html);
     let low = clean.to_ascii_lowercase();
-    if let Some(pos) = low.find("<head") {
-        if let Some(gt) = clean[pos..].find('>') {
-            let at = pos + gt + 1;
-            let mut out = String::with_capacity(clean.len() + PDF_CSP.len() + 64);
-            out.push_str(&clean[..at]);
-            out.push_str(PDF_CSP);
-            out.push_str("\n<meta charset=\"utf-8\">\n<style>@page { margin: 18mm 16mm; }</style>\n");
-            out.push_str(&clean[at..]);
-            return out;
-        }
-    }
-    if low.contains("<!doctype") || low.contains("<html") {
-        return format!("{PDF_CSP}\n{clean}");
+    if low.contains("<!doctype") || low.contains("<html") || low.contains("<head") || low.contains("<body") {
+        let rest = strip_leading_doctype(&clean);
+        return format!("<!doctype html>\n{PDF_CSP}\n<meta charset=\"utf-8\">\n<style>@page {{ margin: 18mm 16mm; }}</style>\n{rest}");
     }
     document(title, &clean)
+}
+
+/// Case-insensitively escapes `</style` inside inlined CSS so stylesheets cannot break
+/// out of `<style>` blocks regardless of casing (`</Style`, `</sTyLe`, etc.).
+fn escape_style_close(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut i = 0;
+    let bytes = css.as_bytes();
+    while i < bytes.len() {
+        if i + 7 <= bytes.len() && bytes[i..i + 7].eq_ignore_ascii_case(b"</style") {
+            out.push_str("<\\/");
+            out.push_str(&css[i + 2..i + 7]);
+            i += 7;
+        } else {
+            let ch = css[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 /// Sniffs a safe image MIME type from raw bytes for `data:` URI inlining.
@@ -202,11 +226,26 @@ fn attr_val(tag: &str, want: &str) -> Option<(usize, usize, String)> {
     None
 }
 
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
 /// Inlines same-origin ship `<img>` sources as `data:` URIs and same-origin
 /// `<link rel="stylesheet">` tags as `<style>` blocks so headless Chromium can
 /// render them under `default-src 'none'; img-src data:; style-src 'unsafe-inline'`.
 pub fn inline_assets(html: &str, mut fetch: impl FnMut(&str) -> Option<Vec<u8>>) -> String {
-    use base64::Engine;
     const MAX_ASSET: usize = 4 << 20;
     const MAX_COUNT: usize = 24;
     let mut out = String::with_capacity(html.len());
@@ -224,35 +263,38 @@ pub fn inline_assets(html: &str, mut fetch: impl FnMut(&str) -> Option<Vec<u8>>)
         if fetched < MAX_COUNT && tag_name.eq_ignore_ascii_case("img") {
             if let Some((vs, ve, src)) = attr_val(tag, "src")
                 && crate::md::ship_image_ok(&src)
-                && let Some(bytes) = fetch(&src).filter(|b| !b.is_empty() && b.len() <= MAX_ASSET)
             {
                 fetched += 1;
-                let mime = sniff_image_mime(&bytes);
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                out.push_str(&tag[..vs]);
-                out.push_str("data:");
-                out.push_str(mime);
-                out.push_str(";base64,");
-                out.push_str(&b64);
-                out.push_str(&tag[ve..]);
-                i = end;
-                continue;
+                if let Some(bytes) = fetch(&src).filter(|b| !b.is_empty() && b.len() <= MAX_ASSET) {
+                    let mime = sniff_image_mime(&bytes);
+                    let b64 = encode_base64(&bytes);
+                    out.push_str(&tag[..vs]);
+                    out.push_str("data:");
+                    out.push_str(mime);
+                    out.push_str(";base64,");
+                    out.push_str(&b64);
+                    out.push_str(&tag[ve..]);
+                    i = end;
+                    continue;
+                }
             }
         } else if fetched < MAX_COUNT && tag_name.eq_ignore_ascii_case("link") {
             let is_css = attr_val(tag, "rel").is_some_and(|(_, _, r)| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet")));
             if is_css
                 && let Some((_, _, href)) = attr_val(tag, "href")
                 && crate::md::ship_image_ok(&href)
-                && let Some(bytes) = fetch(&href).filter(|b| !b.is_empty() && b.len() <= MAX_ASSET)
-                && let Ok(css) = String::from_utf8(bytes)
             {
                 fetched += 1;
-                let safe_css = css.replace("</style", "<\\/style").replace("</STYLE", "<\\/STYLE");
-                out.push_str("<style>\n");
-                out.push_str(&safe_css);
-                out.push_str("\n</style>");
-                i = end;
-                continue;
+                if let Some(bytes) = fetch(&href).filter(|b| !b.is_empty() && b.len() <= MAX_ASSET)
+                    && let Ok(css) = String::from_utf8(bytes)
+                {
+                    let safe_css = escape_style_close(&css);
+                    out.push_str("<style>\n");
+                    out.push_str(&safe_css);
+                    out.push_str("\n</style>");
+                    i = end;
+                    continue;
+                }
             }
         }
         out.push_str(tag);
@@ -548,8 +590,36 @@ mod tests {
 
         let sealed = seal_or_document("T", &inlined);
         assert_eq!(sealed.matches("<!doctype html>").count(), 1, "must not double-wrap full HTML docs: {sealed}");
-        assert!(sealed.contains("Content-Security-Policy"));
+        assert!(sealed.starts_with(&format!("<!doctype html>\n{PDF_CSP}")), "CSP must precede all document markup: {sealed}");
         assert!(!sealed.contains("refresh"));
+
+        // Hostile markup trying to push CSP into <body> or a comment must still get CSP first.
+        for hostile in [
+            "<header>hi</header><script>alert(1)</script>",
+            "<!-- <head> --><script>alert(1)</script>",
+            "<img src=\"http://1.2.3.4/x\"><head></head>",
+            "<!DOCTYPE HTML><header></header><script>x()</script>",
+        ] {
+            let s = seal_or_document("Hostile", hostile);
+            let csp_pos = s.find(PDF_CSP).expect("CSP present");
+            let body_pos = s.find("<header").or_else(|| s.find("<!--")).or_else(|| s.find("<img")).unwrap();
+            assert!(csp_pos < body_pos, "CSP must come before hostile markup in: {s}");
+        }
+        // Multi-byte UTF-8 straddling byte 9 must never panic in strip_leading_doctype.
+        let utf8_doc = seal_or_document("UTF-8", "<i>x\u{65e5}\u{672c}</i><body>hi</body>");
+        assert!(utf8_doc.starts_with(&format!("<!doctype html>\n{PDF_CSP}")));
+        assert!(utf8_doc.contains("<i>x\u{65e5}\u{672c}</i>"));
+
+        // Case-insensitive </Style escaping and attempt-based MAX_COUNT cap.
+        let mixed_css = inline_assets("<link rel=\"stylesheet\" href=\"/apps/lattice/a.css\">", |_| Some(b"</Style><script>x</script>".to_vec()));
+        assert!(!mixed_css.contains("</Style>"), "mixed-case </Style must be escaped: {mixed_css}");
+        let mut attempts = 0usize;
+        let many_imgs: String = (0..40).map(|i| format!("<img src=\"/apps/lattice/miss{i}.png\">")).collect();
+        let _ = inline_assets(&many_imgs, |_| {
+            attempts += 1;
+            None
+        });
+        assert_eq!(attempts, 24, "failed fetch attempts must count toward MAX_COUNT");
 
         let md = markdown_html("# Hi\n\n- [x] done\n");
         assert!(md.contains("<h1>Hi</h1>") && md.contains("checkbox"), "{md}");

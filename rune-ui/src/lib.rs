@@ -3856,7 +3856,7 @@ fn setup(s: &mut App, waker: Waker) {
     setup_session(s, waker);
     #[cfg(not(target_arch = "wasm32"))]
     if !s.sample && (s.conn.is_some() || s.anon) {
-        if let Some(url) = std::env::args().skip(1).find(|a| a.starts_with("urb://")) {
+        if let Some(url) = std::env::args_os().skip(1).filter_map(|a| a.into_string().ok()).find(|a| a.starts_with("urb://")) {
             urb_go(s, Some(url));
         }
     }
@@ -8904,7 +8904,7 @@ fn editor_key(s: &mut App, ev: &KeyEvent, _: &mut Tx) -> bool {
                     if drop_n > 0 {
                         (s.edit.anchor, s.edit.focus) = (ls, ls + drop_n);
                         s.edit.insert("");
-                        (s.edit.anchor, s.edit.focus) = (a.saturating_sub(drop_n), b.saturating_sub(drop_n));
+                        (s.edit.anchor, s.edit.focus) = (a.saturating_sub(drop_n).max(ls), b.saturating_sub(drop_n).max(ls));
                     }
                 } else {
                     let mut out = String::with_capacity(slice.len());
@@ -8924,7 +8924,7 @@ fn editor_key(s: &mut App, ev: &KeyEvent, _: &mut Tx) -> bool {
                     if removed > 0 {
                         (s.edit.anchor, s.edit.focus) = (ls, b);
                         s.edit.insert(&out);
-                        (s.edit.anchor, s.edit.focus) = (a.saturating_sub(first_drop), b.saturating_sub(removed));
+                        (s.edit.anchor, s.edit.focus) = (a.saturating_sub(first_drop).max(ls), b.saturating_sub(removed).max(ls));
                     }
                 }
             } else if a == b || !s.edit.text[a..b].contains('\n') {
@@ -11602,7 +11602,7 @@ fn switcher(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .width(520.0)
         .fit()
         .on_close(|s: &mut App| s.jump = None)
-        .child(col().w_full().px(16.0).pb(16.0).gap(8.0).child(field).child(col().w_full().max_h(320.0).child(rows).scroll(ScrollSpec { stick_bottom: false })))
+        .child(col().w_full().px(16.0).pb(16.0).gap(8.0).child(field.key("jump-q")).child(col().w_full().max_h(320.0).child(rows).scroll(ScrollSpec { stick_bottom: false })))
         .build(k, layer);
 }
 
@@ -11668,16 +11668,17 @@ fn ask_pdf(s: &mut App, tx: &mut Tx) {
     };
     let conn = s.conn.clone();
     let editing = s.editing;
+    let is_link = s.links.contains_key(&p.name);
     let leaf = p.name.rsplit('/').next().unwrap_or(&p.name).to_owned();
     let title = s.dnames.get(&p.name).cloned().unwrap_or_else(|| leaf.clone());
     let options = rune::FileDialogOptions { title: "Export PDF".into(), file_name: Some(format!("{leaf}.pdf")), ..Default::default() }.filter("PDF", &["pdf"]);
     tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
         Ok(Some(path)) => {
             s.note = format!("printing {} to {}", p.name, path.display());
-            s.op_req.request((conn, p, browser, title, path, is_memory, is_remote, editing), |(conn, p, browser, title, path, is_memory, is_remote, editing)| {
+            s.op_req.request((conn, p, browser, title, path, is_memory, is_remote, is_link, editing), |(conn, p, browser, title, path, is_memory, is_remote, is_link, editing)| {
                 let inline = |html: &str| {
-                    if let Some(c) = conn.as_ref().filter(|_| !is_remote) {
-                        pdf::inline_assets(html, |src| api::fetch_bytes(&c.image_url(src), Some(c.cookie())).ok())
+                    if let Some(c) = conn.as_ref().filter(|_| !is_remote && !is_link) {
+                        pdf::inline_assets(html, |src| api::fetch_page_image(&c.image_url(src), Some(c.cookie())).ok())
                     } else {
                         html.to_owned()
                     }
@@ -15831,7 +15832,7 @@ fn palette_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .width(460.0)
         .fit()
         .on_close(|s: &mut App| s.palette = None)
-        .child(col().w_full().px(16.0).pb(16.0).gap(8.0).child(field).child(col().w_full().max_h(420.0).child(rows).scroll(ScrollSpec { stick_bottom: false })))
+        .child(col().w_full().px(16.0).pb(16.0).gap(8.0).child(field.key("palette-q")).child(col().w_full().max_h(420.0).child(rows).scroll(ScrollSpec { stick_bottom: false })))
         .build(k, layer);
 }
 
@@ -23727,18 +23728,21 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if c == Chord::Delete && (over || input_focused) {
             return false;
         }
-        let ask = |s: &mut App, jump: bool| {
+        let ask = |s: &mut App, jump: bool, tx: &mut Tx| {
+            s.edit.focused = false;
             let mut q = TextEdit::new("");
             q.focused = true;
             if jump {
                 (s.jump, s.jump_at) = (Some(q), 0);
+                tx.focus_when_shown("jump-q", false);
             } else {
                 (s.palette, s.palette_at) = (Some(q), 0);
+                tx.focus_when_shown("palette-q", false);
             }
         };
         match c {
-            Chord::Palette => ask(s, false),
-            Chord::Jump => ask(s, true),
+            Chord::Palette => ask(s, false, tx),
+            Chord::Jump => ask(s, true, tx),
             Chord::Search => open_search(s),
             Chord::Settings => {
                 go_settings(s);
@@ -28322,6 +28326,16 @@ mod tests {
         let shift_tab = KeyEvent { key: Key::Tab, mods: rune::Mods { shift: true, ..rune::Mods::default() } };
         assert!(editor_key(&mut s, &shift_tab, &mut tx));
         assert_eq!(s.edit.text, "line1");
+        // Shift+Tab at column 0 of an indented line after a multi-byte UTF-8 char must stay on line 2 and never panic.
+        s.edit = TextEdit::new("\u{00e9}\n  x");
+        let line2_start = "\u{00e9}\n".len();
+        s.edit.set_selection(line2_start, line2_start);
+        assert!(editor_key(&mut s, &shift_tab, &mut tx));
+        assert_eq!(s.edit.text, "\u{00e9}\nx");
+        assert_eq!(s.edit.anchor, line2_start);
+        assert_eq!(s.edit.focus, line2_start);
+        assert!(editor_key(&mut s, &tab_ev, &mut tx));
+        assert_eq!(s.edit.text, "\u{00e9}\n  x");
         let alt_left = KeyEvent { key: Key::Left, mods: rune::Mods { alt: true, ..rune::Mods::default() } };
         assert!(!on_key(&mut s, &alt_left, &mut tx), "Alt+Left must not navigate back while editing");
         let zoom_in = KeyEvent { key: Key::Command('='), mods: rune::Mods { ctrl: true, ..rune::Mods::default() } };
