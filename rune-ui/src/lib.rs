@@ -123,6 +123,15 @@ struct MapView {
     hover: Option<[f32; 2]>,
     /// Last press time and view position while drawing, for double-click finish.
     last_click: Option<(std::time::Instant, [f32; 2])>,
+    /// Saved `lattice.center` (`[lon, lat]`) and `lattice.zoom` honored on initial open.
+    saved_view: Option<([f64; 2], f64)>,
+    /// Live pointer coordinates `[lon, lat]` for the HUD readout.
+    cursor_ll: Option<[f64; 2]>,
+    /// Undo/redo snapshots of the GeoJSON body for map edits.
+    undo: Vec<String>,
+    redo: Vec<String>,
+    /// Body last written by this view, so `sync_map` keeps undo/redo across own saves.
+    last_saved: Option<String>,
 }
 
 /// An OpenSCAD part on screen: the page it is of, its triangles, where
@@ -448,6 +457,8 @@ struct WriterView {
     draft_dismissed: bool,
     last_saved: Option<String>,
     links: Vec<String>,
+    pstyle_open: bool,
+    cstyle_open: bool,
 }
 
 /// A question the window is asking: a name for a new page, a new name for
@@ -773,7 +784,7 @@ enum Op {
     /// A saved 3D view thumbnail page was written without navigating away from the model.
     SavedView(String, Page, String),
     /// A file was read for the map in front: its features, and what to say of it.
-    MapIn(Vec<serde_json::Value>, String),
+    MapIn { target: String, target_remote: Option<String>, feats: Vec<serde_json::Value>, say: String },
     /// The ship's Mapbox token was set or cleared: what to say.
     Tokened(String),
     /// Something was done that changes nothing here: what to say.
@@ -1172,10 +1183,11 @@ struct ShipSession {
     orrery_up: Option<bool>,
     orrery_up_req: Latest<bool>,
     orrery_st: HashMap<String, orrery::Status>,
-    orrery_in: std::sync::Arc<std::sync::Mutex<Vec<(String, u64, orrery::Status)>>>,
+    orrery_in: std::sync::Arc<std::sync::Mutex<Vec<(String, u64, Result<orrery::Status, String>)>>>,
     orrery_seq: HashMap<String, u64>,
     orrery_inflight: std::collections::HashSet<String>,
     orrery_polls: HashMap<String, (u32, f64)>,
+    orrery_err_count: HashMap<String, u32>,
     orrery_facts: Option<(String, Option<orrery::BodyFacts>)>,
     orrery_facts_req: Latest<(String, Option<orrery::BodyFacts>)>,
     /// The comments of every page show in place of a page.
@@ -1298,11 +1310,19 @@ struct ShipSession {
     /// How many of the pictures had were decoded at the last look.
     pics_ready: usize,
     /// Map tiles: what the ship says it can give, how many are on their
-    /// way, and why none are coming when none are.
+    /// way, per-tile retry backoff, transient pause, and why none are coming.
     tile_status: Option<api::TileStatus>,
     tile_status_req: Latest<Result<api::TileStatus, String>>,
     tiles_flying: usize,
     tiles_off: Option<String>,
+    tile_retry: HashMap<String, (u32, f64)>,
+    tiles_backoff_until: f64,
+    tiles_transient_fails: u32,
+    map_clock: f64,
+    /// On-demand fetched underlay map layers (`lattice.layers`), scoped by remote host.
+    remote_layer_cache: HashMap<(String, String), Page>,
+    map_layer_asked: std::collections::HashSet<(Option<String>, String)>,
+    map_layers_in: std::sync::Arc<std::sync::Mutex<Vec<(Option<String>, String, Result<Page, String>)>>>,
     /// Pages already read this session, so a second visit draws at once.
     cache: HashMap<String, Page>,
     note: String,
@@ -1648,6 +1668,7 @@ impl Default for ShipSession {
             orrery_seq: HashMap::new(),
             orrery_inflight: std::collections::HashSet::new(),
             orrery_polls: HashMap::new(),
+            orrery_err_count: HashMap::new(),
             orrery_facts: None,
             orrery_facts_req: Latest::default(),
             inbox: false,
@@ -1722,6 +1743,13 @@ impl Default for ShipSession {
             tile_status_req: Latest::default(),
             tiles_flying: 0,
             tiles_off: None,
+            tile_retry: HashMap::new(),
+            tiles_backoff_until: 0.0,
+            tiles_transient_fails: 0,
+            map_clock: 0.0,
+            remote_layer_cache: HashMap::new(),
+            map_layer_asked: std::collections::HashSet::new(),
+            map_layers_in: std::sync::Arc::default(),
             cache: HashMap::new(),
             note: String::new(),
             names: Vec::new(),
@@ -1946,6 +1974,13 @@ impl ShipSession {
         self.orrery_in = std::sync::Arc::default();
         self.orrery_seq.clear();
         self.orrery_inflight.clear();
+        self.orrery_polls.clear();
+        self.orrery_err_count.clear();
+        self.tile_retry.clear();
+        self.tiles_backoff_until = 0.0;
+        self.tiles_transient_fails = 0;
+        self.map_layer_asked.clear();
+        self.map_layers_in = std::sync::Arc::default();
         self.beacon_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         self.watch_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         self.here_stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2126,12 +2161,38 @@ fn load_orrery_up(s: &mut App) {
     }
 }
 
+/// Stops background Orrery polling for every path except `keep_path` (if any),
+/// invalidating in-flight requests so stale responses are discarded.
+fn stop_orrery_polling(s: &mut App, keep_path: Option<&str>) {
+    let drop_paths: Vec<String> = s
+        .orrery_polls
+        .keys()
+        .chain(s.orrery_inflight.iter())
+        .filter(|p| Some(p.as_str()) != keep_path)
+        .cloned()
+        .collect();
+    for p in drop_paths {
+        let next = s.orrery_seq.get(&p).copied().unwrap_or(0) + 1;
+        s.orrery_seq.insert(p.clone(), next);
+        s.orrery_polls.remove(&p);
+        s.orrery_inflight.remove(&p);
+        s.orrery_err_count.remove(&p);
+        if s.orrery_st.get(&p) == Some(&orrery::Status::Queued) {
+            s.orrery_st.remove(&p);
+        }
+    }
+    if s.orrery_facts.as_ref().is_some_and(|(fp, _)| Some(fp.as_str()) != keep_path) {
+        s.orrery_facts = None;
+        s.orrery_facts_req.cancel();
+    }
+}
+
 /// Fetches orrery's standing for `path` (cached per session unless `fresh`).
 fn load_orrery_status(s: &mut App, path: &str, fresh: bool) {
     if s.orrery_up != Some(true) || path.is_empty() {
         return;
     }
-    if !fresh && s.orrery_st.contains_key(path) {
+    if !fresh && s.orrery_st.get(path).is_some_and(|st| *st != orrery::Status::Queued) {
         return;
     }
     let Some(c) = s.conn.clone() else { return };
@@ -2160,6 +2221,7 @@ fn send_to_orrery(s: &mut App, path: String, title: String, text: String) {
     let seq = s.orrery_seq.get(&path).copied().unwrap_or(0) + 1;
     s.orrery_seq.insert(path.clone(), seq);
     s.orrery_inflight.remove(&path);
+    s.orrery_err_count.remove(&path);
     s.orrery_st.insert(path.clone(), orrery::Status::Queued);
     s.orrery_polls.insert(path.clone(), (0, 0.0));
     let back = s.orrery_in.clone();
@@ -2167,7 +2229,7 @@ fn send_to_orrery(s: &mut App, path: String, title: String, text: String) {
     spawn(move || {
         let st = c.orrery_send(&path, &title, &text);
         if let Ok(mut list) = back.lock() {
-            list.push((path, seq, st));
+            list.push((path, seq, Ok(st)));
         }
         if let Some(w) = waker {
             w();
@@ -3218,8 +3280,22 @@ fn confirm(s: &mut App) {
     }
     if let Prompt::WriterLink(t, range) = &p {
         let url = t.text.trim().to_owned();
+        if !url.is_empty() && !writer::safe_href(&url) {
+            s.note = format!("unsafe link URL rejected: {url}");
+            s.prompt = Some(p);
+            return;
+        }
         let href = (!url.is_empty()).then_some(url);
         let range = *range;
+        let has_cursor_link = s
+            .writer
+            .as_ref()
+            .and_then(|v| v.cursor.as_ref().and_then(|path| v.doc.link_range_at(path, range.0)))
+            .is_some();
+        if href.is_none() && range.0 == range.1 && !has_cursor_link {
+            s.note = "select text or place cursor on a link first".into();
+            return;
+        }
         writer_apply(s, move |doc, path| doc.set_link(path, range.0, range.1, href.clone()));
         return;
     }
@@ -3454,7 +3530,7 @@ fn confirm(s: &mut App) {
                     Op::Deleted(n) if page => c.delete(n)?,
                     Op::Deleted(n) => c.delete_tree(n)?,
                     Op::Shared(n, mode) => c.share(n, mode)?,
-                    Op::MoveTimedOut(..) | Op::Cored(..) | Op::Restored(..) | Op::Tagged(..) | Op::Granted(..) | Op::Ungranted(..) | Op::Grouped(..) | Op::SharedDir(..) | Op::Sensed(..) | Op::Commented(..) | Op::Posted(..) | Op::SentRemote(..) | Op::Asked(..) | Op::Templated(..) | Op::Uploaded(..) | Op::Said(..) | Op::Wrote(..) | Op::SavedView(..) | Op::Tokened(..) | Op::MapIn(..) | Op::Marks(..) | Op::Linked(..) | Op::Unlinked(..) | Op::Forgot(..) | Op::Know(..) => {}
+                    Op::MoveTimedOut(..) | Op::Cored(..) | Op::Restored(..) | Op::Tagged(..) | Op::Granted(..) | Op::Ungranted(..) | Op::Grouped(..) | Op::SharedDir(..) | Op::Sensed(..) | Op::Commented(..) | Op::Posted(..) | Op::SentRemote(..) | Op::Asked(..) | Op::Templated(..) | Op::Uploaded(..) | Op::Said(..) | Op::Wrote(..) | Op::SavedView(..) | Op::Tokened(..) | Op::MapIn { .. } | Op::Marks(..) | Op::Linked(..) | Op::Unlinked(..) | Op::Forgot(..) | Op::Know(..) => {}
                 }
                 Ok(op)
             });
@@ -3733,13 +3809,23 @@ fn applied(s: &mut App, op: Op) {
             }
             s.note = "folder created".into();
         }
-        Op::MapIn(feats, say) => {
-            // the page may have moved on while the file was read: it is added to what is there now
+        Op::MapIn { target, target_remote, feats, say } => {
+            let still_on_target = s.open.as_ref().is_some_and(|p| p.name == target)
+                && s.remote.as_ref().map(|r| r.host.as_str()) == target_remote.as_deref()
+                && s.map.as_ref().is_some_and(|m| m.name == target);
+            if !still_on_target {
+                s.note = format!("ignored import for {target}: switched to another page");
+                return;
+            }
             let n = feats.len();
+            let old_len = s.map.as_ref().map_or(0, |m| m.feats.len());
             if n > 0 && write_map(s, |body| map::append(body, feats)) {
-                // the view goes to what came in
-                if let Some(m) = s.map.as_mut().filter(|m| m.feats.len() >= n) {
-                    m.cam = map::Camera::fit(&m.feats[m.feats.len() - n..], m.size.0, m.size.1);
+                // Fit the newly imported drawable slice `old_len..new_len`.
+                if let Some(m) = s.map.as_mut() {
+                    let new_len = m.feats.len();
+                    if new_len > old_len {
+                        m.cam = map::Camera::fit(&m.feats[old_len..new_len], m.size.0, m.size.1);
+                    }
                 }
                 s.note = say;
             } else if n == 0 {
@@ -4375,6 +4461,7 @@ fn remote_link(host: &str, page: &str, url: &str) -> Option<String> {
 /// or its text moves, dropped for any other page. The camera is kept
 /// across a new revision of the same page.
 fn sync_map(s: &mut App) {
+    let waker = s.global.waker.clone();
     let sess = &mut s.session;
     let Some(p) = sess.open.as_ref().filter(|p| p.kind == "geojson") else {
         sess.map = None;
@@ -4384,20 +4471,65 @@ fn sync_map(s: &mut App) {
         return;
     }
     let old = sess.map.take().filter(|m| m.name == p.name);
-    // a layer's own layers are not followed, so there is no cycle
-    let under: Vec<_> = map::layers(&p.body).into_iter().map(|n| (n.clone(), sess.cache.get(&n).filter(|l| l.kind == "geojson").and_then(|l| map::parse(&l.body)))).collect();
+    let remote_host = sess.remote.as_ref().map(|r| r.host.clone());
+    // Underlay layers (`lattice.layers`) are scoped strictly to the same origin:
+    // remote maps NEVER read the local owner's private `sess.cache`, and uncached
+    // layers are fetched on demand from the matching ship.
+    let mut under = Vec::new();
+    for n in map::layers(&p.body) {
+        let cached = match &remote_host {
+            None => sess.cache.get(&n),
+            Some(host) => sess.remote_layer_cache.get(&(host.clone(), n.clone())),
+        };
+        let parsed = cached.filter(|l| l.kind == "geojson").and_then(|l| map::parse(&l.body));
+        if cached.is_none() {
+            let key = (remote_host.clone(), n.clone());
+            if let Some(c) = sess.conn.clone() {
+                if sess.map_layer_asked.insert(key) {
+                    let back = sess.map_layers_in.clone();
+                    let waker = waker.clone();
+                    let host_c = remote_host.clone();
+                    let name_c = n.clone();
+                    spawn(move || {
+                        let res = match &host_c {
+                            None => c.page(&name_c),
+                            Some(host) => match c.urb_read(&format!("urb://{host}/{name_c}")) {
+                                Ok(api::Urb::Page { path, kind, body, .. }) => Ok(Page { name: path, body, kind, rev: 0 }),
+                                Ok(_) => Err("not a page".into()),
+                                Err(e) => Err(e),
+                            },
+                        };
+                        if let Ok(mut list) = back.lock() {
+                            list.push((host_c, name_c, res));
+                        }
+                        if let Some(w) = waker {
+                            w();
+                        }
+                    });
+                }
+            }
+        }
+        under.push((n, parsed));
+    }
     // a page too large to draw in full is cut short, and says so once as it opens
     if p.body.len() > 100_000 {
         if let Some(said) = map::parse_cut(&p.body).and_then(|(_, cut)| cut.notice()) {
             sess.note = said;
         }
     }
+    let saved_view = map::saved_view(&p.body);
+    let own_save = old.as_ref().is_some_and(|m| m.last_saved.as_deref() == Some(p.body.as_str()));
     sess.map = map::parse(&p.body).map(|feats| {
         let cam = old.as_ref().map_or(map::Camera { at: [0.5, 0.5], scale: 800.0 }, |m| m.cam);
         let pick_new = old.as_ref().is_some_and(|m| m.pick_new);
         let age = old.as_ref().and_then(|m| m.age);
         let list_open = old.as_ref().is_some_and(|m| m.list_open);
         let list_query = old.as_ref().map_or_else(|| TextEdit::new(""), |m| m.list_query.clone());
+        let cursor_ll = old.as_ref().and_then(|m| m.cursor_ll);
+        let (undo, redo, last_saved) = match &old {
+            Some(m) if own_save => (m.undo.clone(), m.redo.clone(), m.last_saved.clone()),
+            _ => (Vec::new(), Vec::new(), None),
+        };
         MapView {
             name: p.name.clone(),
             rev: p.rev,
@@ -4420,6 +4552,11 @@ fn sync_map(s: &mut App) {
             list_query,
             hover: None,
             last_click: None,
+            saved_view,
+            cursor_ll,
+            undo,
+            redo,
+            last_saved,
         }
     });
 }
@@ -4861,10 +4998,14 @@ fn sync_writer(s: &mut App) {
         return;
     };
     let same_as_saved = old.as_ref().is_some_and(|v| v.last_saved.as_deref() == Some(p.body.as_str()));
-    let (cursor, undo, redo, draft_dismissed, last_saved) = match old {
-        Some(v) if same_as_saved => (v.cursor.filter(|path| doc.block_at(path).is_some()), v.undo, v.redo, v.draft_dismissed, v.last_saved),
-        Some(v) => (v.cursor.filter(|path| doc.block_at(path).is_some()), Vec::new(), Vec::new(), v.draft_dismissed, None),
-        None => (None, Vec::new(), Vec::new(), false, None),
+    let (cursor, undo, redo, draft_dismissed, last_saved, saved_entry) = match old {
+        Some(v) if same_as_saved => {
+            let next_cur = v.cursor.clone().filter(|path| doc.block_at(path).is_some());
+            let keep = (next_cur == v.cursor).then_some((v.entry, v.entry_was));
+            (next_cur, v.undo, v.redo, v.draft_dismissed, v.last_saved, keep)
+        }
+        Some(v) => (v.cursor.filter(|path| doc.block_at(path).is_some()), Vec::new(), Vec::new(), v.draft_dismissed, None, None),
+        None => (None, Vec::new(), Vec::new(), false, None, None),
     };
     let entry_was = cursor
         .as_ref()
@@ -4874,9 +5015,26 @@ fn sync_writer(s: &mut App) {
             _ => String::new(),
         })
         .unwrap_or_default();
-    let entry = TextEdit::new(entry_was.as_str());
+    let entry = match saved_entry {
+        Some((old_entry, old_was)) if old_was == entry_was => old_entry,
+        _ => TextEdit::new(entry_was.as_str()),
+    };
     let links = writer::fodt_links(&p.body);
-    sess.writer = Some(WriterView { name: p.name.clone(), rev: p.rev, doc, cursor, entry, entry_was, undo, redo, draft_dismissed, last_saved, links });
+    sess.writer = Some(WriterView {
+        name: p.name.clone(),
+        rev: p.rev,
+        doc,
+        cursor,
+        entry,
+        entry_was,
+        undo,
+        redo,
+        draft_dismissed,
+        last_saved,
+        links,
+        pstyle_open: false,
+        cstyle_open: false,
+    });
 }
 
 fn writer_editable(s: &App) -> bool {
@@ -4917,6 +5075,7 @@ fn writer_mutate(s: &mut App, f: impl FnOnce(&mut writer::Doc, Option<&writer::B
     }
     let mut next = v.doc.clone();
     let cur = v.cursor.clone();
+    let cur_for_step = cur.clone();
     let pending = cur
         .as_ref()
         .filter(|_| v.entry.text != v.entry_was)
@@ -4926,7 +5085,7 @@ fn writer_mutate(s: &mut App, f: impl FnOnce(&mut writer::Doc, Option<&writer::B
         if let Some((ref pp, ref typed)) = pending {
             text_changed = next.set_block_text(pp, typed);
         }
-        let (changed, next_cursor) = f(&mut next, cur.as_ref());
+        let (changed, next_cursor) = f(&mut next, cur_for_step.as_ref());
         if !text_changed && !changed {
             return Ok(None);
         }
@@ -4947,6 +5106,12 @@ fn writer_mutate(s: &mut App, f: impl FnOnce(&mut writer::Doc, Option<&writer::B
         v.undo.remove(0);
     }
     v.redo.clear();
+    let old_anchor = v.entry.anchor;
+    let old_focus = v.entry.focus;
+    let same_cursor = match &next_cursor {
+        None => true,
+        Some(nc) => cur.as_ref() == Some(nc),
+    };
     if let Some(nc) = next_cursor {
         v.cursor = Some(nc);
     }
@@ -4955,6 +5120,19 @@ fn writer_mutate(s: &mut App, f: impl FnOnce(&mut writer::Doc, Option<&writer::B
             let txt = writer::inlines_text(inlines);
             v.entry_was = txt.clone();
             v.entry = TextEdit::new(txt.as_str());
+            // Keep the current text selection intact across chained formatting shortcuts (e.g. Ctrl+B then Ctrl+I).
+            if same_cursor {
+                let clamp = |mut pos: usize| {
+                    pos = pos.min(txt.len());
+                    while pos > 0 && !txt.is_char_boundary(pos) {
+                        pos -= 1;
+                    }
+                    pos
+                };
+                v.entry.set_selection(clamp(old_anchor), clamp(old_focus));
+            } else {
+                v.entry.set_selection(0, 0);
+            }
             v.entry.focused = true;
         }
     }
@@ -4975,6 +5153,15 @@ fn writer_apply(s: &mut App, f: impl FnOnce(&mut writer::Doc, &writer::BlockPath
 fn writer_commit(s: &mut App) {
     let Some(path) = s.writer.as_ref().and_then(|v| (v.entry.text != v.entry_was).then(|| v.cursor.clone()).flatten()) else { return };
     writer_mutate(s, |_, _| (false, Some(path)));
+}
+
+/// Flushes any uncommitted active-block Writer text edit before export, page switch, or leaving mode.
+fn flush_writer_edit(s: &mut App) -> bool {
+    if !s.editing && s.writer.as_ref().is_some_and(|v| v.cursor.is_some() && v.entry.text != v.entry_was) && writer_editable(s) {
+        writer_commit(s);
+        return s.writer.as_ref().is_none_or(|v| v.entry.text == v.entry_was);
+    }
+    true
 }
 
 fn writer_undo(s: &mut App) {
@@ -5076,10 +5263,43 @@ fn writer_redo(s: &mut App) {
     }
 }
 
-/// Handles Writer keyboard shortcuts (`ui-src/writer/keys.js`):
-/// Ctrl+B/I/U, Ctrl+Shift+X, Ctrl+0..6 / Ctrl+Alt+0..6 (body/headings),
-/// Ctrl+Z (undo), and Ctrl+Shift+Z / Ctrl+Y (redo).
+/// Pastes plain multi-line text or rich HTML into the active Writer block,
+/// splitting multi-paragraph content into separate paragraphs.
+fn writer_paste_text(s: &mut App, raw: &str) {
+    if raw.is_empty() || !writer_editable(s) {
+        return;
+    }
+    let Some((from, to)) = s.writer.as_ref().filter(|v| v.cursor.is_some()).map(|v| v.entry.range()) else {
+        return;
+    };
+    let mut final_caret = None;
+    let raw_owned = raw.to_owned();
+    writer_mutate(s, |doc, cur| {
+        let Some(path) = cur else { return (false, None) };
+        match doc.paste_rich(path, from, to, &raw_owned) {
+            Some((next_path, caret)) => {
+                final_caret = Some(caret);
+                (true, Some(next_path))
+            }
+            None => (false, None),
+        }
+    });
+    if let (Some(caret), Some(v)) = (final_caret, &mut s.session.writer) {
+        let pos = caret.min(v.entry.text.len());
+        v.entry.set_selection(pos, pos);
+    }
+}
+
+#[cfg(test)]
 fn writer_key(s: &mut App, ev: &KeyEvent) -> bool {
+    writer_key_with(s, ev, None)
+}
+
+/// Handles Writer keyboard shortcuts (`ui-src/writer/keys.js`):
+/// Ctrl+B/I/U, Ctrl+Shift+X, Ctrl+0..6 (body/headings), Ctrl+Z / Ctrl+Y,
+/// Enter (split paragraph; Shift+Enter inserts soft line break),
+/// Tab / Shift+Tab inside list items (indent/outdent), and Ctrl+V multi-paragraph/rich paste.
+fn writer_key_with(s: &mut App, ev: &KeyEvent, tx: Option<&mut Tx>) -> bool {
     let over = s.palette.is_some()
         || s.jump.is_some()
         || s.prompt.is_some()
@@ -5134,6 +5354,52 @@ fn writer_key(s: &mut App, ev: &KeyEvent) -> bool {
     }
     if v.cursor.is_none() {
         return false;
+    }
+    // Plain Enter splits the active paragraph/item at the cursor; Shift+Enter inserts a soft line break in TextArea.
+    if ev.key == Key::Enter && !ev.mods.shift && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && v.entry.focused {
+        if saving(s) && !waits_behind(s) {
+            s.note = "wait a moment: saving the last change".into();
+            return true;
+        }
+        let (_, caret) = v.entry.range();
+        writer_mutate(s, |doc, cur| {
+            let Some(path) = cur else { return (false, None) };
+            match doc.split_block(path, caret) {
+                Some(np) => (true, Some(np)),
+                None => (false, None),
+            }
+        });
+        return true;
+    }
+    // Tab / Shift+Tab inside a list item indents or outdents the list item.
+    if ev.key == Key::Tab && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && matches!(v.cursor.as_ref(), Some(writer::BlockPath::ListItem { .. })) {
+        if saving(s) && !waits_behind(s) {
+            s.note = "wait a moment: saving the last change".into();
+            return true;
+        }
+        let outdent = ev.mods.shift;
+        writer_mutate(s, |doc, cur| {
+            let Some(path) = cur else { return (false, None) };
+            let next = if outdent { doc.outdent_list_item(path) } else { doc.indent_list_item(path) };
+            match next {
+                Some(np) => (true, Some(np)),
+                None => (false, None),
+            }
+        });
+        return true;
+    }
+    // Ctrl+V / Cmd+V reads clipboard for multi-paragraph / rich HTML paste.
+    if ev.is_command('v') && !ev.mods.alt && v.entry.focused {
+        let Some(tx) = tx else { return false };
+        if saving(s) && !waits_behind(s) {
+            s.note = "wait a moment: saving the last change".into();
+            return true;
+        }
+        tx.read_clipboard(|s: &mut App, content, _| {
+            let txt = content.text().to_owned();
+            writer_paste_text(s, &txt);
+        });
+        return true;
     }
     let fmt = if ev.is_command('b') && !ev.mods.shift && !ev.mods.alt {
         Some(writer::InlineFmt::Strong)
@@ -5192,6 +5458,7 @@ fn writer_inlines_el(doc: &writer::Doc, inlines: &[writer::Inline], base_font: r
     let mut spans: Vec<Span> = Vec::new();
     let mut strikes: Vec<(usize, usize)> = Vec::new();
     let mut links: Vec<(String, String)> = Vec::new();
+    let mut placeholders: Vec<String> = Vec::new();
     for inl in inlines {
         match inl {
             writer::Inline::Text { text, marks } => {
@@ -5250,17 +5517,22 @@ fn writer_inlines_el(doc: &writer::Doc, inlines: &[writer::Inline], base_font: r
                 }
             }
             writer::Inline::HardBreak { .. } => full.push('\n'),
-            writer::Inline::OpaqueInline { label, .. } if !label.is_empty() => {
-                let start = full.len();
-                full.push_str(label);
-                let end = full.len();
-                spans.push(Span::new(start, end).color(c.text_muted).bg(c.layer_02, 2.0));
+            writer::Inline::OpaqueInline { label, name, raw, .. } => {
+                if !label.is_empty() {
+                    let start = full.len();
+                    full.push_str(label);
+                    let end = full.len();
+                    spans.push(Span::new(start, end).color(c.text_muted).bg(c.layer_02, 2.0));
+                } else if let Some(ph) = writer::opaque_placeholder(name, label, raw, false) {
+                    placeholders.push(ph);
+                }
             }
-            _ => {}
         }
     }
-    let mut el = if full.is_empty() {
+    let mut el = if full.is_empty() && placeholders.is_empty() {
         text(" ").font(base_font).color(c.text_faint)
+    } else if full.is_empty() {
+        col().w_full()
     } else {
         if let Some((q, current)) = find.filter(|(q, _)| !q.is_empty()) {
             let alpha = if current { 0.55 } else { 0.22 };
@@ -5274,6 +5546,22 @@ fn writer_inlines_el(doc: &writer::Doc, inlines: &[writer::Inline], base_font: r
         }
         r
     };
+    if !placeholders.is_empty() {
+        let mut badge_row = row().gap(6.0).flex_wrap();
+        for (pi, ph) in placeholders.into_iter().enumerate() {
+            badge_row = badge_row.child(
+                row()
+                    .key(format!("{key}-ph-{pi}"))
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(k.radius.sm)
+                    .fill(c.layer_02)
+                    .border(1.0, c.border_weak)
+                    .child(text(ph).font(k.ty.small).color(c.text_muted).wrap()),
+            );
+        }
+        el = col().w_full().gap(4.0).child(el).child(badge_row);
+    }
     if !links.is_empty() {
         let mut link_row = row().gap(6.0).flex_wrap();
         for (li, (label, href)) in links.into_iter().enumerate() {
@@ -5477,8 +5765,8 @@ fn writer_blocks_el(v: &WriterView, blocks: &[writer::Block], parent: &dyn Fn(us
                 );
                 out.push(col().key(format!("{prefix}-s-{idx}")).w_full().children(kids));
             }
-            writer::Block::OpaqueBlock { name, label, .. } => {
-                if !label.is_empty() {
+            writer::Block::OpaqueBlock { name, label, raw, .. } => {
+                if let Some(ph) = writer::opaque_placeholder(name, label, raw, true) {
                     let bkey = format!("{prefix}-op-{idx}");
                     let find_cur = find.and_then(|(_, cur)| cur) == Some(bkey.as_str());
                     out.push(
@@ -5489,8 +5777,7 @@ fn writer_blocks_el(v: &WriterView, blocks: &[writer::Block], parent: &dyn Fn(us
                             .radius(k.radius.sm)
                             .fill(if find_cur { k.selection() } else { c.layer_01 })
                             .border(1.0, c.border_weak)
-                            .child(text(format!("{name}")).font(k.ty.small).color(c.text_faint))
-                            .child(text(label.clone()).font(k.ty.small).color(c.text_muted).wrap()),
+                            .child(text(ph).font(k.ty.small).color(c.text_muted).wrap()),
                     );
                 }
             }
@@ -5500,7 +5787,7 @@ fn writer_blocks_el(v: &WriterView, blocks: &[writer::Block], parent: &dyn Fn(us
 }
 
 /// Native Writer (`fodt`) document viewer and rich block editor.
-fn writer_view(v: &WriterView, s: &App, k: &Kit) -> El {
+fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &k.c;
     let editable = writer_editable(s);
     let active_block = v.cursor.as_ref().and_then(|p| v.doc.block_at(p));
@@ -5512,6 +5799,8 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit) -> El {
         Some(writer::Block::Paragraph { style, .. } | writer::Block::Heading { style, .. }) => style.as_deref(),
         _ => None,
     };
+    let cur_range = v.entry.range();
+    let cur_char_style = v.cursor.as_ref().and_then(|p| v.doc.char_style_at(p, cur_range.0, cur_range.1));
     let cur_quote = matches!(active_block, Some(writer::Block::Paragraph { quote: true, .. } | writer::Block::Heading { quote: true, .. }));
     let cur_pb = matches!(active_block, Some(writer::Block::Paragraph { page_break: true, .. } | writer::Block::Heading { page_break: true, .. }));
     let in_table = matches!(v.cursor.as_ref(), Some(writer::BlockPath::TableCell { .. }));
@@ -5520,40 +5809,89 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit) -> El {
 
     let mut bar = row().key("writer-bar").w_full().gap(4.0).px(12.0).py(6.0).center_y().flex_wrap();
     if editable {
-        let styles = v.doc.styles.named_styles("paragraph");
+        let p_styles = v.doc.styles.named_styles("paragraph");
         let style_label = cur_style
-            .and_then(|sn| styles.iter().find(|(n, _)| n == sn).map(|(_, d)| d.clone()))
+            .and_then(|sn| p_styles.iter().find(|(n, _)| n == sn).map(|(_, d)| d.clone()))
             .or_else(|| cur_style.map(String::from))
             .unwrap_or_else(|| "Body".into());
-        bar = bar.child(
-            Button::new(format!("Style: {style_label}"))
-                .control_size(ControlSize::Small)
-                .variant(ButtonVariant::Ghost)
-                .disabled(!has_cur || styles.is_empty())
-                .help("Cycle paragraph style from the document's named styles")
-                .on_press(move |s: &mut App| {
-                    let Some(v) = &s.writer else { return };
-                    let list = v.doc.styles.named_styles("paragraph");
-                    if list.is_empty() {
-                        return;
-                    }
-                    let cur = v.cursor.as_ref().and_then(|p| v.doc.block_at(p)).and_then(|b| match b {
-                        writer::Block::Paragraph { style, .. } | writer::Block::Heading { style, .. } => style.as_deref(),
-                        _ => None,
-                    });
-                    let idx = cur.and_then(|cn| list.iter().position(|(n, _)| n == cn)).map_or(0, |i| (i + 1) % list.len());
-                    let next_name = list[idx].0.clone();
-                    writer_apply(s, move |doc, path| {
-                        let keep_lv = match doc.block_at(path) {
-                            Some(writer::Block::Heading { level, .. }) => Some(*level),
-                            _ => None,
-                        };
-                        doc.set_block_kind(path, keep_lv, Some(next_name.clone()))
-                    });
-                })
-                .build(k)
-                .key("wr-style"),
-        );
+        let p_trigger = Button::new(format!("Style: {style_label} \u{25be}"))
+            .control_size(ControlSize::Small)
+            .variant(ButtonVariant::Ghost)
+            .disabled(!has_cur || p_styles.is_empty())
+            .help("Choose paragraph style from the document's named styles")
+            .on_press(|s: &mut App| {
+                if let Some(v) = &mut s.writer {
+                    v.pstyle_open = !v.pstyle_open;
+                    v.cstyle_open = false;
+                }
+            })
+            .build(k)
+            .key("wr-style");
+        let mut p_menu = Menu::new("wr-pstyle-menu").trigger(p_trigger).open(v.pstyle_open).on_close(|s: &mut App| {
+            if let Some(v) = &mut s.writer {
+                v.pstyle_open = false;
+            }
+        });
+        for (sname, disp) in &p_styles {
+            let sname_c = sname.clone();
+            let mark = if cur_style == Some(sname.as_str()) { "\u{2713} " } else { "" };
+            p_menu = p_menu.item(MenuItem::new(format!("{mark}{disp}")).on_select(move |s: &mut App| {
+                if let Some(v) = &mut s.writer {
+                    v.pstyle_open = false;
+                }
+                let picked = sname_c.clone();
+                writer_apply(s, move |doc, path| {
+                    let lv = doc.styles.outline_level(&picked);
+                    doc.set_block_kind(path, lv, Some(picked.clone()))
+                });
+            }));
+        }
+        bar = bar.child(p_menu.build(k, layer));
+
+        let c_styles = v.doc.styles.named_styles("text");
+        let cstyle_label = cur_char_style
+            .as_deref()
+            .and_then(|sn| c_styles.iter().find(|(n, _)| n == sn).map(|(_, d)| d.clone()))
+            .or(cur_char_style.clone())
+            .unwrap_or_else(|| "None".into());
+        let c_trigger = Button::new(format!("Char: {cstyle_label} \u{25be}"))
+            .control_size(ControlSize::Small)
+            .variant(if cur_char_style.is_some() { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+            .disabled(!has_cur || c_styles.is_empty())
+            .help("Apply or clear a named character style on the selection")
+            .on_press(|s: &mut App| {
+                if let Some(v) = &mut s.writer {
+                    v.cstyle_open = !v.cstyle_open;
+                    v.pstyle_open = false;
+                }
+            })
+            .build(k)
+            .key("wr-cstyle");
+        let mut c_menu = Menu::new("wr-cstyle-menu").trigger(c_trigger).open(v.cstyle_open).on_close(|s: &mut App| {
+            if let Some(v) = &mut s.writer {
+                v.cstyle_open = false;
+            }
+        });
+        c_menu = c_menu.item(MenuItem::new("No character style").on_select(|s: &mut App| {
+            if let Some(v) = &mut s.writer {
+                v.cstyle_open = false;
+            }
+            let range = s.writer.as_ref().map(|v| v.entry.range()).unwrap_or((0, 0));
+            writer_apply(s, move |doc, path| doc.set_char_style(path, range.0, range.1, None));
+        }));
+        for (sname, disp) in &c_styles {
+            let sname_c = sname.clone();
+            let mark = if cur_char_style.as_deref() == Some(sname.as_str()) { "\u{2713} " } else { "" };
+            c_menu = c_menu.item(MenuItem::new(format!("{mark}{disp}")).on_select(move |s: &mut App| {
+                if let Some(v) = &mut s.writer {
+                    v.cstyle_open = false;
+                }
+                let range = s.writer.as_ref().map(|v| v.entry.range()).unwrap_or((0, 0));
+                let picked = sname_c.clone();
+                writer_apply(s, move |doc, path| doc.set_char_style(path, range.0, range.1, Some(picked.clone())));
+            }));
+        }
+        bar = bar.child(c_menu.build(k, layer));
         let h_label = match cur_level {
             Some(lv) => format!("H{lv}"),
             None => "Body".into(),
@@ -5604,10 +5942,19 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit) -> El {
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::Ghost)
                     .disabled(!has_cur)
-                    .help("Set or remove link on selection or block")
+                    .help("Set or remove link on selection or link at cursor")
                     .on_press(|s: &mut App| {
-                        let range = s.writer.as_ref().map(|v| v.entry.range()).unwrap_or((0, 0));
-                        let mut t = TextEdit::new("");
+                        let (range, existing) = s
+                            .writer
+                            .as_ref()
+                            .map(|v| {
+                                let r = v.entry.range();
+                                let cur_href = v.cursor.as_ref().and_then(|p| v.doc.link_at(p, r.0, r.1)).unwrap_or_default();
+                                (r, cur_href)
+                            })
+                            .unwrap_or(((0, 0), String::new()));
+                        let mut t = TextEdit::new(existing.as_str());
+                        t.set_selection(0, t.text.len());
                         t.focused = true;
                         s.prompt = Some(Prompt::WriterLink(t, range));
                     })
@@ -5663,6 +6010,42 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit) -> El {
                     })
                     .build(k)
                     .key("wr-number"),
+            )
+            .child(
+                Button::new("Indent")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(!in_list)
+                    .help("Indent list item (Tab)")
+                    .on_press(|s: &mut App| {
+                        writer_mutate(s, |doc, cur| {
+                            let Some(path) = cur else { return (false, None) };
+                            match doc.indent_list_item(path) {
+                                Some(np) => (true, Some(np)),
+                                None => (false, None),
+                            }
+                        });
+                    })
+                    .build(k)
+                    .key("wr-indent"),
+            )
+            .child(
+                Button::new("Outdent")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(!in_list)
+                    .help("Outdent list item (Shift+Tab)")
+                    .on_press(|s: &mut App| {
+                        writer_mutate(s, |doc, cur| {
+                            let Some(path) = cur else { return (false, None) };
+                            match doc.outdent_list_item(path) {
+                                Some(np) => (true, Some(np)),
+                                None => (false, None),
+                            }
+                        });
+                    })
+                    .build(k)
+                    .key("wr-outdent"),
             )
             .child(
                 Button::new("Page break")
@@ -5753,6 +6136,43 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit) -> El {
                         })
                         .build(k)
                         .key("wr-row-del"),
+                )
+                .child(
+                    Button::new("+ Col")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Ghost)
+                        .help("Add a column after this table column")
+                        .on_press(|s: &mut App| {
+                            writer_mutate(s, |doc, cur| {
+                                let Some(writer::BlockPath::TableCell { path, row, col, .. }) = cur else { return (false, None) };
+                                match doc.table_add_col(path, *col) {
+                                    Some(_) => (true, Some(writer::BlockPath::TableCell { path: path.clone(), row: *row, col: *col + 1, block: 0 })),
+                                    None => (false, None),
+                                }
+                            });
+                        })
+                        .build(k)
+                        .key("wr-col-add"),
+                )
+                .child(
+                    Button::new("- Col")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Ghost)
+                        .help("Remove this table column")
+                        .on_press(|s: &mut App| {
+                            writer_mutate(s, |doc, cur| {
+                                let Some(writer::BlockPath::TableCell { path, row, col, .. }) = cur else { return (false, None) };
+                                match doc.table_del_col(path, *col) {
+                                    Some(writer::BlockPath::TableCell { col: nc, .. }) => {
+                                        (true, Some(writer::BlockPath::TableCell { path: path.clone(), row: *row, col: nc, block: 0 }))
+                                    }
+                                    Some(np) => (true, Some(np)),
+                                    None => (false, None),
+                                }
+                            });
+                        })
+                        .build(k)
+                        .key("wr-col-del"),
                 );
         }
         bar = bar
@@ -5785,6 +6205,15 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit) -> El {
                 .on_press_tx(ask_odt)
                 .build(k)
                 .key("wr-odt"),
+        )
+        .child(
+            Button::new("Export .md")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .help("Export this document as Markdown")
+                .on_press_tx(ask_writer_md)
+                .build(k)
+                .key("wr-md"),
         )
         .child(
             Button::new("Export PDF")
@@ -5878,7 +6307,7 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit) -> El {
                                 .placeholder("Type text for the selected block")
                                 .rows(2)
                                 .on_edit(|s: &mut App| &mut s.writer.as_mut().expect("writer open").entry)
-                                .on_key(|s: &mut App, ev: &KeyEvent, _| writer_key(s, ev))
+                                .on_key(|s: &mut App, ev: &KeyEvent, tx| writer_key_with(s, ev, Some(tx)))
                                 .build(k)
                                 .grow(1.0)
                                 .key("wr-entry"),
@@ -8082,13 +8511,13 @@ fn map_visible(m: &MapView, f: &map::Feature, now: i64) -> bool {
     !m.hidden.contains(&f.kind) && map::matches_age(f.time_epoch, m.age, now)
 }
 
-fn grip_vertex_delta(f: &map::Feature, grip: Option<(usize, f32, f32)>, gi: usize, is_area: bool, vi: usize, len: usize) -> (f32, f32) {
+fn grip_vertex_delta(f: &map::Feature, grip: Option<(usize, f32, f32)>, gi: usize, is_area: bool, ring_idx: usize, vi: usize, len: usize) -> (f32, f32) {
     let Some((grip_idx, dx, dy)) = grip else { return (0.0, 0.0) };
     let Some((path, _)) = f.corners.get(grip_idx) else { return (0.0, 0.0) };
     let hit = if is_area {
         match path.as_slice() {
-            [0, v] => vi == *v || (*v == 0 && len > 1 && vi + 1 == len),
-            [p, 0, v] => gi == *p && (vi == *v || (*v == 0 && len > 1 && vi + 1 == len)),
+            [r, v] => gi == 0 && *r == ring_idx && (vi == *v || (*v == 0 && len > 1 && vi + 1 == len)),
+            [p, r, v] => gi == *p && *r == ring_idx && (vi == *v || (*v == 0 && len > 1 && vi + 1 == len)),
             _ => false,
         }
     } else {
@@ -8099,6 +8528,19 @@ fn grip_vertex_delta(f: &map::Feature, grip: Option<(usize, f32, f32)>, gi: usiz
         }
     };
     if hit { (dx, dy) } else { (0.0, 0.0) }
+}
+
+/// Projects and viewport-culls map dots BEFORE applying the `cap` (`MAP_DOTS`)
+/// limit, so zoomed-in regions always render their points even past index 400.
+fn cull_map_dots<T: Copy>(items: &[(T, map::P)], cam: &map::Camera, w: f32, h: f32, cap: usize) -> Vec<(T, map::P, [f32; 2])> {
+    items
+        .iter()
+        .filter_map(|&(meta, p)| {
+            let xy = cam.project(p, w, h);
+            ((-20.0..=w + 20.0).contains(&xy[0]) && (-20.0..=h + 20.0).contains(&xy[1])).then_some((meta, p, xy))
+        })
+        .take(cap)
+        .collect()
 }
 
 fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
@@ -8156,9 +8598,15 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
             match g {
                 map::Geom::Point(p) => {
                     dots.push((i, *p));
-                    // the ring round it, so many metres across the ground
+                    // the ring round it, so many metres across the ground; tracks live during center-point drag
                     if f.radius > 0.0 {
-                        let ring: Vec<[f32; 2]> = map::circle(map::lonlat(*p), f.radius).into_iter().map(|p| m.cam.project(p, w, h)).collect();
+                        let centre = if hx != 0.0 || hy != 0.0 {
+                            let [px, py] = to(*p);
+                            map::lonlat(m.cam.unproject(px, py, w, h))
+                        } else {
+                            map::lonlat(*p)
+                        };
+                        let ring: Vec<[f32; 2]> = map::circle(centre, f.radius).into_iter().map(|q| m.cam.project(q, w, h)).collect();
                         shape = shape.fill(ring.clone(), ink.alpha(0.12)).stroke(ring, 1.5, ink);
                     }
                 }
@@ -8166,7 +8614,7 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
                     let pts: Vec<[f32; 2]> = if active_grip.is_some() {
                         l.iter().enumerate().map(|(vi, p)| {
                             let [x, y] = to(*p);
-                            let (gx, gy) = grip_vertex_delta(f, active_grip, gi, false, vi, l.len());
+                            let (gx, gy) = grip_vertex_delta(f, active_grip, gi, false, 0, vi, l.len());
                             [x + gx, y + gy]
                         }).collect()
                     } else {
@@ -8178,13 +8626,26 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
                     let ring: Vec<[f32; 2]> = if active_grip.is_some() {
                         l.iter().enumerate().map(|(vi, p)| {
                             let [x, y] = to(*p);
-                            let (gx, gy) = grip_vertex_delta(f, active_grip, gi, true, vi, l.len());
+                            let (gx, gy) = grip_vertex_delta(f, active_grip, gi, true, 0, vi, l.len());
                             [x + gx, y + gy]
                         }).collect()
                     } else {
                         map::thin(l, MAP_LINE).into_iter().map(to).collect()
                     };
                     shape = shape.fill(ring.clone(), ink.alpha(0.18)).stroke(ring, 1.5, ink);
+                    // Render interior hole rings distinctly with cutout fill and matching vertex drag tracking.
+                    for (hi, hr) in f.holes(gi).iter().enumerate() {
+                        let hole_ring: Vec<[f32; 2]> = if active_grip.is_some() {
+                            hr.iter().enumerate().map(|(vi, p)| {
+                                let [x, y] = to(*p);
+                                let (gx, gy) = grip_vertex_delta(f, active_grip, gi, true, hi + 1, vi, hr.len());
+                                [x + gx, y + gy]
+                            }).collect()
+                        } else {
+                            map::thin(hr, MAP_LINE).into_iter().map(to).collect()
+                        };
+                        shape = shape.fill(hole_ring.clone(), c.bg_base.alpha(0.78)).stroke(hole_ring, 1.25, ink.alpha(0.85));
+                    }
                 }
             }
         }
@@ -8199,20 +8660,21 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
             if let Some(m) = &mut s.map {
                 m.size = (r[2].max(1.0), r[3].max(1.0));
                 if !m.fitted {
-                    m.cam = fit_map(m);
+                    m.cam = initial_map_camera(m);
                     m.fitted = true;
                 }
             }
             sync_tiles(s);
         })
-        .on_pointer_move_local(|s: &mut App, at, tx| {
+        .on_pointer_move_local(|s: &mut App, at, _tx| {
             if let Some(m) = &mut s.map {
+                if m.fitted {
+                    m.cursor_ll = Some(map::lonlat(m.cam.unproject(at.x, at.y, m.size.0, m.size.1)));
+                }
                 if m.tool.is_some() {
                     m.hover = Some([at.x, at.y]);
-                    return;
                 }
             }
-            tx.live_only();
         })
         .on_drag(|s: &mut App, d, _| {
             let (mut put, mut props) = (None, serde_json::json!({}));
@@ -8357,63 +8819,95 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
     if !m.fitted {
         return view;
     }
-    for (n, (p, ink)) in faint.iter().take(MAP_DOTS).enumerate() {
-        let [x, y] = to(*p);
-        if (-20.0..=w + 20.0).contains(&x) && (-20.0..=h + 20.0).contains(&y) {
-            view = view.child(el().key(format!("under-{n}")).absolute(x - 5.0, y - 5.0).size(10.0, 10.0).radius(5.0).fill(*ink).a11y_hidden().inert());
-        }
+    // Viewport-cull underlay and feature dots BEFORE applying the MAP_DOTS cap so zoomed-in
+    // regions always render their points even past index 400.
+    let visible_faint: Vec<(rune::Color, map::P, [f32; 2])> = faint
+        .iter()
+        .filter_map(|&(p, ink)| {
+            let xy = to(p);
+            ((-20.0..=w + 20.0).contains(&xy[0]) && (-20.0..=h + 20.0).contains(&xy[1])).then_some((ink, p, xy))
+        })
+        .take(MAP_DOTS)
+        .collect();
+    for (n, (ink, _, [x, y])) in visible_faint.into_iter().enumerate() {
+        view = view.child(el().key(format!("under-{n}")).absolute(x - 5.0, y - 5.0).size(10.0, 10.0).radius(5.0).fill(ink).a11y_hidden().inert());
     }
-    for (n, (i, p)) in dots.iter().take(MAP_DOTS).enumerate() {
-        let [mut x, mut y] = to(*p);
-        if !(-20.0..=w + 20.0).contains(&x) || !(-20.0..=h + 20.0).contains(&y) {
-            continue;
-        }
-        let i = *i;
+    let visible_dots = cull_map_dots(&dots, &m.cam, w, h, MAP_DOTS);
+    let drawing_active = m.tool.is_some();
+    for (n, (i, p, [mut x, mut y])) in visible_dots.into_iter().enumerate() {
         // a point being dragged is drawn where it is held
         if let Some((_, dx, dy)) = m.moving.filter(|(at, ..)| *at == i) {
             (x, y) = (x + dx, y + dy);
         }
-        let (was, scale) = (*p, m.cam.scale);
+        let (was, scale) = (p, m.cam.scale);
         let on = m.picked == Some(i);
         let f = &m.feats[i];
         // its pin: the one chosen for it here, else its own, else its kind's. A point with one is larger, to hold it
         let pin = pins::icon(pins::worn(map::pin_of(f.icon), pin_key(f).and_then(|id| s.prefs.pins.get(id)).map(String::as_str)));
         let r = if pin.is_none() { 6.0 } else { 11.0 } + if on { 2.0 } else { 0.0 };
-        view = view.child(
-            el().key(format!("dot-{n}"))
-                .absolute(x - r, y - r)
-                .size(r * 2.0, r * 2.0)
-                .radius(r)
-                .center()
-                .fill(rune::color::hex(&f.color).unwrap_or(ink))
-                .children(pin.map(|i| rune::icon(i, 14.0).color(rune::Color::WHITE).inert()))
-                .border(2.0, c.bg_base)
-                .label(m.feats[i].name.clone())
-                // its name is said under the pointer, and drawn only for the one picked: every name at once is a crowd
-                .help(m.feats[i].name.clone())
-                .on_drag(move |s: &mut App, d, _| {
-                    let may = map_changes(s);
-                    let Some(m) = &mut s.map else { return };
+        let mut dot = el()
+            .key(format!("dot-{n}"))
+            .absolute(x - r, y - r)
+            .size(r * 2.0, r * 2.0)
+            .radius(r)
+            .center()
+            .fill(rune::color::hex(&f.color).unwrap_or(ink))
+            .children(pin.map(|i| rune::icon(i, 14.0).color(rune::Color::WHITE).inert()))
+            .border(2.0, c.bg_base)
+            .label(m.feats[i].name.clone())
+            // its name is said under the pointer, and drawn only for the one picked: every name at once is a crowd
+            .help(m.feats[i].name.clone());
+        if drawing_active {
+            // While a drawing tool is active, dots are inert so clicks/drags pass through to the map canvas.
+            dot = dot.inert();
+        } else {
+            dot = dot.on_drag(move |s: &mut App, d, _| {
+                let may = map_changes(s);
+                let mut pan_tiles = false;
+                let mut do_shift = None;
+                if let Some(m) = &mut s.map {
+                    if m.tool.is_some() {
+                        return;
+                    }
+                    let drag_point = m.picked == Some(i) && may;
                     match d.phase {
-                        Phase::Down => {}
-                        // a press picks it, or lets it go
-                        Phase::Up if m.moving.is_none() => {
-                            if d.dx.hypot(d.dy) < 5.0 {
-                                m.picked = if m.picked == Some(i) { None } else { Some(i) };
+                        Phase::Down => {
+                            m.grab = m.cam;
+                        }
+                        Phase::Move => {
+                            if drag_point && (m.moving.is_some() || d.dx.hypot(d.dy) >= 5.0) {
+                                m.moving = Some((i, d.dx, d.dy));
+                            } else if !drag_point && d.dx.hypot(d.dy) >= 5.0 {
+                                // Pan drags started over unselected (or read-only) dots pan the map instead of being swallowed.
+                                m.cam = map::Camera::dragged(m.grab, d.dx, d.dy);
+                                pan_tiles = true;
                             }
                         }
-                        // the picked point goes where it is dragged, and is saved there when let go
-                        Phase::Move if m.picked == Some(i) && may && (m.moving.is_some() || d.dx.hypot(d.dy) >= 5.0) => m.moving = Some((i, d.dx, d.dy)),
-                        Phase::Move => {}
                         Phase::Up => {
-                            m.moving = None;
-                            let Some(at) = m.feats.get(i).map(|f| f.at) else { return };
-                            let (from, to) = (map::lonlat(was), map::lonlat([was[0] + d.dx as f64 / scale, was[1] + d.dy as f64 / scale]));
-                            write_map(s, |body| map::shift(body, at, to[0] - from[0], to[1] - from[1]));
+                            if m.moving.take().is_some() {
+                                if let Some(at) = m.feats.get(i).map(|f| f.at) {
+                                    let (from, to) = (map::lonlat(was), map::lonlat([was[0] + d.dx as f64 / scale, was[1] + d.dy as f64 / scale]));
+                                    do_shift = Some((at, to[0] - from[0], to[1] - from[1]));
+                                }
+                            } else if d.dx.hypot(d.dy) < 5.0 {
+                                m.cam = m.grab;
+                                m.picked = if m.picked == Some(i) { None } else { Some(i) };
+                            } else {
+                                m.cam = map::Camera::dragged(m.grab, d.dx, d.dy);
+                                pan_tiles = true;
+                            }
                         }
                     }
-                }),
-        );
+                }
+                if let Some((at, dlon, dlat)) = do_shift {
+                    write_map(s, |body| map::shift(body, at, dlon, dlat));
+                }
+                if pan_tiles {
+                    sync_tiles(s);
+                }
+            });
+        }
+        view = view.child(dot);
         if on && !m.feats[i].name.is_empty() {
             view = view.child(text(m.feats[i].name.clone()).key(format!("name-{n}")).absolute(x + r + 4.0, y - 9.0).font(k.ty.small_medium).color(c.text_base).inert());
         }
@@ -8454,8 +8948,24 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
             _ => "A point",
         };
         card = card.child(text(if f.name.is_empty() { what.to_owned() } else { f.name.clone() }).font(k.ty.ui_medium).color(c.text_base));
+        if let Some([lon, lat]) = map::feature_coord(f) {
+            card = card.child(
+                text(format!("{what}  {}", map::format_coord_mgrs(lon, lat)))
+                    .key("feature-coord")
+                    .font(k.ty.mono)
+                    .color(c.text_faint)
+                    .wrap()
+                    .selectable(true),
+            );
+        }
         if !f.note.is_empty() {
-            card = card.child(text(f.note.clone()).font(k.ty.small).color(c.text_muted).wrap());
+            card = card.child(
+                Markdown::new(md::shallow(&f.note).into_owned())
+                    .selectable(true)
+                    .on_link_tx(follow)
+                    .build(k)
+                    .key("feature-note-md"),
+            );
         }
         let prop = |key: &str| f.props.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
         // orrery's body id shows as its link, not as a loose property
@@ -8499,7 +9009,7 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
             let at = f.at;
             let small = |label: &str| Button::new(label).control_size(ControlSize::Small).variant(ButtonVariant::Ghost);
             // each press here is a change to the page, saved at once, as on the web
-            let set = move |key: &'static str, v: Option<&'static str>| move |s: &mut App| drop(write_map(s, |body| map::set_props(body, at, &[(key, v.map(serde_json::Value::from))])));
+            let set = move |key: &'static str, v: Option<&'static str>| move |s: &mut App| { let _ = write_map(s, |body| map::set_props(body, at, &[(key, v.map(serde_json::Value::from))])); };
             let mut icons = row().key("map-icons").w_full().gap(2.0).flex_wrap();
             for (name, _) in map::ICONS {
                 let b = match pins::icon(name) {
@@ -8728,9 +9238,30 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
         }
     }
     if map_changes(s) {
+        draw.push(
+            Button::new("Undo")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .disabled(m.undo.is_empty())
+                .help("Undo last map edit (Ctrl+Z)")
+                .on_press(map_undo)
+                .build(k)
+                .key("map-undo"),
+        );
+        draw.push(
+            Button::new("Redo")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .disabled(m.redo.is_empty())
+                .help("Redo map edit (Ctrl+Y)")
+                .on_press(map_redo)
+                .build(k)
+                .key("map-redo"),
+        );
         draw.push(Button::new("Import").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Add the features of a GPX, KML or GeoJSON file").on_press_tx(ask_map_import).build(k).key("map-import"));
     }
     draw.push(Button::new("GPX").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Download this map as GPX").on_press_tx(ask_gpx).build(k).key("map-gpx"));
+    draw.push(Button::new("GeoJSON").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Download this map as GeoJSON").on_press_tx(ask_geojson).build(k).key("map-geojson"));
     draw.push(
         Button::new("Features")
             .control_size(ControlSize::Small)
@@ -8745,8 +9276,32 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
             .key("map-list-toggle"),
     );
     let base = Button::new(format!("Base: {}", m.style)).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("The next base map: streets, outdoors, satellite, dark. It is kept in the page").on_press(next_base).build(k).key("map-base");
+    let refresh = s.conn.is_some().then(|| {
+        Button::new("Refresh tiles")
+            .control_size(ControlSize::Small)
+            .variant(ButtonVariant::Ghost)
+            .help("Clear tile errors and reload visible map tiles")
+            .on_press(refresh_tiles)
+            .build(k)
+            .key("map-tiles-refresh")
+    });
     let token = (s.conn.is_some() && s.tile_status.as_ref().is_some_and(|t| !t.token)).then(|| Button::new("Set Mapbox token").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(ask_token).build(k).key("map-token"));
-    view.child(row().key("map-tools").absolute(12.0, h - 40.0).gap(6.0).center_y().child(zoom("zoom-in", "+", 2.0)).child(zoom("zoom-out", "−", 0.5)).child(zoom("zoom-fit", "Fit", 0.0)).children(draw).child(base).children(token).child(count))
+    if let Some([lon, lat]) = m.cursor_ll {
+        let hud = map::format_coord_mgrs(lon, lat);
+        view = view.child(
+            row()
+                .key("map-coords")
+                .absolute((w - 280.0).max(12.0), (h - 72.0).max(12.0))
+                .px(8.0)
+                .py(3.0)
+                .radius(k.radius.sm)
+                .fill(c.layer_01.alpha(0.92))
+                .border(1.0, c.border_weak)
+                .child(text(hud).font(k.ty.mono).color(c.text_base))
+                .inert(),
+        );
+    }
+    view.child(row().key("map-tools").absolute(12.0, h - 40.0).gap(6.0).center_y().flex_wrap().child(zoom("zoom-in", "+", 2.0)).child(zoom("zoom-out", "−", 0.5)).child(zoom("zoom-fit", "Fit", 0.0)).children(draw).child(base).children(refresh).children(token).child(count))
 }
 
 /// Whether a wiki link's target is a page not written yet: no page and
@@ -8905,6 +9460,15 @@ fn sync_pics(s: &mut App) {
     }
 }
 
+/// Initial camera when opening a map: honors saved `lattice.center` and
+/// `lattice.zoom` when present, otherwise auto-fits all features.
+fn initial_map_camera(m: &MapView) -> map::Camera {
+    if let Some(([lon, lat], zoom)) = m.saved_view {
+        return map::Camera::from_center_zoom(lon, lat, zoom);
+    }
+    fit_map(m)
+}
+
 /// The camera that shows the whole map. A map with nothing of its own
 /// is fitted to what lies under it, not to the world.
 fn fit_map(m: &MapView) -> map::Camera {
@@ -8968,26 +9532,190 @@ fn ask_map_import(s: &mut App, tx: &mut Tx) {
 }
 
 fn map_import(s: &mut App, path: std::path::PathBuf) {
-    s.note = "reading the file".into();
-    s.op_req.request(path, |path| {
-        let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-        let read = match mapio::file_kind(&name) {
-            "" => Err("lattice reads .geojson, .json, .gpx and .kml files".to_owned()),
-            kind => match std::fs::metadata(&path) {
-                Err(_) => Err("the file cannot be read".to_owned()),
-                Ok(meta) if meta.len() > mapio::MAX_TEXT as u64 => Err("the file is too large to import".to_owned()),
-                Ok(_) => std::fs::read_to_string(&path).map_err(|_| "the file cannot be read".to_owned()).and_then(|text| mapio::import(kind, &text)),
-            },
-        };
-        Ok(match read {
-            Ok(got) => {
-                let simplified = if got.before > 0 { format!(", tracks simplified from {} to {} points", got.before, got.after) } else { String::new() };
-                let say = format!("imported {name}: {} features{simplified}", got.features.len());
-                Op::MapIn(got.features, say)
+    map_import_files(s, vec![path]);
+}
+
+/// Reads and parses one or more GPX/KML/GeoJSON files off-thread and tags the
+/// resulting `Op::MapIn` with the target map page and origin to prevent races.
+fn map_import_files(s: &mut App, paths: Vec<std::path::PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    let Some(target) = s.open.as_ref().filter(|p| p.kind == "geojson").map(|p| p.name.clone()) else {
+        return;
+    };
+    let target_remote = s.remote.as_ref().map(|r| r.host.clone());
+    s.note = if paths.len() == 1 { "reading the file".into() } else { format!("reading {} files", paths.len()) };
+    s.op_req.request((paths, target, target_remote), |(paths, target, target_remote)| {
+        let mut all_feats = Vec::new();
+        let mut imported_names = Vec::new();
+        let mut errors = Vec::new();
+        let (mut before, mut after) = (0usize, 0usize);
+        for path in paths {
+            let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+            let read = match mapio::file_kind(&name) {
+                "" => Err("lattice reads .geojson, .json, .gpx and .kml files".to_owned()),
+                kind => match std::fs::metadata(&path) {
+                    Err(_) => Err("the file cannot be read".to_owned()),
+                    Ok(meta) if meta.len() > mapio::MAX_TEXT as u64 => Err("the file is too large to import".to_owned()),
+                    Ok(_) => std::fs::read_to_string(&path).map_err(|_| "the file cannot be read".to_owned()).and_then(|text| mapio::import(kind, &text)),
+                },
+            };
+            match read {
+                Ok(got) => {
+                    before += got.before;
+                    after += got.after;
+                    all_feats.extend(got.features);
+                    imported_names.push(name);
+                }
+                Err(why) => errors.push(format!("{name}: {why}")),
             }
-            Err(why) => Op::Said(format!("{name}: {why}")),
-        })
+        }
+        if imported_names.is_empty() {
+            return Ok(Op::Said(errors.join("; ")));
+        }
+        let simplified = if before > 0 { format!(", tracks simplified from {before} to {after} points") } else { String::new() };
+        let label = if imported_names.len() == 1 { imported_names[0].clone() } else { format!("{} files", imported_names.len()) };
+        let err_tail = if errors.is_empty() { String::new() } else { format!(" ({} skipped)", errors.len()) };
+        let say = format!("imported {label}: {} features{simplified}{err_tail}", all_feats.len());
+        Ok(Op::MapIn { target, target_remote, feats: all_feats, say })
     });
+}
+
+/// Saves the map in front as a GeoJSON file named in the save dialog.
+fn ask_geojson(s: &mut App, tx: &mut Tx) {
+    let Some(p) = s.open.clone().filter(|p| p.kind == "geojson") else { return };
+    let title = p.name.rsplit('/').next().unwrap_or("map").to_owned();
+    let body = p.body.clone();
+    let options = rune::FileDialogOptions { title: "Download as GeoJSON".into(), file_name: Some(format!("{title}.geojson")), ..Default::default() }
+        .filter("GeoJSON", &["geojson", "json"]);
+    tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
+        Ok(Some(path)) => write_file(s, path, body.clone()),
+        Ok(None) => {}
+        Err(e) => s.note = format!("no file dialog could open: {e}"),
+    });
+}
+
+/// Clears tile error/backoff state and reloads visible map tiles.
+fn refresh_tiles(s: &mut App) {
+    s.tiles_off = None;
+    s.tiles_backoff_until = 0.0;
+    s.tiles_transient_fails = 0;
+    s.tile_retry.clear();
+    if s.tile_status.as_ref().is_some_and(|t| !t.token) {
+        s.tile_status = None;
+    }
+    s.pics.retain(|k, _| !k.starts_with("tile:"));
+    s.pics_asked.retain(|k| !k.starts_with("tile:"));
+    sync_tiles(s);
+}
+
+/// Maximum map undo snapshots and total byte budget (24 MiB) so large maps cannot balloon RAM.
+const MAP_UNDO_MAX: usize = 64;
+const MAP_UNDO_BYTES: usize = 24 * 1024 * 1024;
+
+fn push_map_snap(stack: &mut Vec<String>, snap: String) {
+    stack.push(snap);
+    while stack.len() > MAP_UNDO_MAX {
+        stack.remove(0);
+    }
+    let mut total: usize = stack.iter().map(String::len).sum();
+    while stack.len() > 1 && total > MAP_UNDO_BYTES {
+        total -= stack.remove(0).len();
+    }
+}
+
+/// Undoes the last map edit on the open GeoJSON page.
+fn map_undo(s: &mut App) {
+    let Some(p) = s.open.clone().filter(|p| p.kind == "geojson") else { return };
+    if !map_changes(s) {
+        return;
+    }
+    let Some(prev) = s.map.as_mut().and_then(|m| m.undo.pop()) else { return };
+    if let Some(m) = &mut s.map {
+        push_map_snap(&mut m.redo, p.body.clone());
+        m.last_saved = Some(prev.clone());
+    }
+    save_body(s, p, prev);
+}
+
+/// Redoes the last undone map edit on the open GeoJSON page.
+fn map_redo(s: &mut App) {
+    let Some(p) = s.open.clone().filter(|p| p.kind == "geojson") else { return };
+    if !map_changes(s) {
+        return;
+    }
+    let Some(next) = s.map.as_mut().and_then(|m| m.redo.pop()) else { return };
+    if let Some(m) = &mut s.map {
+        push_map_snap(&mut m.undo, p.body.clone());
+        m.last_saved = Some(next.clone());
+    }
+    save_body(s, p, next);
+}
+
+/// Handles map keyboard shortcuts: Ctrl+Z (undo), Ctrl+Y / Ctrl+Shift+Z (redo),
+/// Delete / Backspace (delete picked feature), Enter (finish drawing), Escape (cancel tool or clear selection).
+fn map_key(s: &mut App, ev: &KeyEvent) -> bool {
+    if s.editing || s.old.is_some() || page_hidden(s) {
+        return false;
+    }
+    let Some(p) = &s.open else { return false };
+    let (matches_page, line_or_area, picked_at) = match &s.map {
+        Some(m) if p.kind == "geojson" && m.name == p.name && m.rev == p.rev => (
+            true,
+            matches!(m.tool, Some(map::Draw::Line | map::Draw::Area)),
+            m.picked.and_then(|i| m.feats.get(i)).map(|f| f.at),
+        ),
+        _ => (false, false, None),
+    };
+    if !matches_page {
+        return false;
+    }
+    let plain = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift);
+    let is_redo = (ev.is_command('z') && ev.mods.shift && !ev.mods.alt) || (ev.is_command('y') && !ev.mods.shift && !ev.mods.alt);
+    let is_undo = ev.is_command('z') && !ev.mods.shift && !ev.mods.alt;
+    if is_redo && map_changes(s) {
+        map_redo(s);
+        return true;
+    }
+    if is_undo && map_changes(s) {
+        map_undo(s);
+        return true;
+    }
+    if plain && ev.key == Key::Enter && line_or_area {
+        finish_shape(s);
+        return true;
+    }
+    if plain && ev.key == Key::Escape {
+        if let Some(m) = &mut s.map {
+            if m.tool.is_some() {
+                m.tool = None;
+                m.verts.clear();
+                m.hover = None;
+                m.last_click = None;
+                return true;
+            }
+            if m.picked.is_some() {
+                m.picked = None;
+                return true;
+            }
+            if m.list_open {
+                m.list_open = false;
+                return true;
+            }
+        }
+    }
+    if plain && matches!(ev.key, Key::Delete | Key::Backspace) && map_changes(s) {
+        if let Some(at) = picked_at {
+            if write_map(s, |body| map::remove(body, at)) {
+                if let Some(m) = &mut s.map {
+                    m.picked = None;
+                }
+            }
+            return true;
+        }
+    }
+    false
 }
 
 /// Saves the map in front as a GPX file named in the save dialog.
@@ -9066,6 +9794,14 @@ fn write_map(s: &mut App, change: impl FnOnce(&str) -> Option<String>) -> bool {
         s.note = "that change was not made: the map is too large, or is not one lattice writes".into();
         return false;
     };
+    if body == p.body {
+        return false;
+    }
+    if let Some(m) = s.map.as_mut().filter(|m| m.name == p.name) {
+        push_map_snap(&mut m.undo, p.body.clone());
+        m.redo.clear();
+        m.last_saved = Some(body.clone());
+    }
     save_body(s, p, body);
     true
 }
@@ -9086,12 +9822,20 @@ fn tile_key(style: &str, t: &map::Tile) -> String {
     format!("tile:{style}/{}/{}/{}", t.z, t.x, t.y)
 }
 
+/// Maximum per-tile retry attempts before waiting for manual refresh.
+const TILE_MAX_RETRIES: u32 = 4;
+
+/// Exponential backoff in seconds for a failed tile (`1..=TILE_MAX_RETRIES` -> 2, 4, 8, 16 s).
+fn tile_backoff_secs(attempt: u32) -> f64 {
+    (2u64 << attempt.saturating_sub(1).min(4)).min(30) as f64
+}
+
 /// Asks the ship for the tiles the map showing needs and does not have,
 /// eight at a time, and lets go of tiles that are no longer in view once
-/// there are many. The ship fetches each from Mapbox with the owner's
-/// token, so nothing is asked of a ship that has none.
+/// there are many. Respects per-tile retry backoff and transient 502 pauses.
 fn sync_tiles(s: &mut App) {
     let Some(c) = s.conn.clone() else { return };
+    let clock = s.map_clock;
     let front_map = s.map.as_ref().filter(|m| {
         s.open.as_ref().is_some_and(|p| p.name == m.name)
             && !s.editing
@@ -9105,12 +9849,12 @@ fn sync_tiles(s: &mut App) {
     }
     let Some(status) = &s.tile_status else {
         // asked once: the answer brings the first tiles
-        if !s.tile_status_req.is_pending() && s.tiles_off.is_none() {
+        if !s.tile_status_req.is_pending() && s.tiles_off.is_none() && clock >= s.tiles_backoff_until {
             s.tile_status_req.request(c, |c| c.tile_status());
         }
         return;
     };
-    if s.tiles_off.is_some() {
+    if s.tiles_off.is_some() || clock < s.tiles_backoff_until {
         return;
     }
     let Some(waker) = s.global.waker.clone() else { return };
@@ -9135,12 +9879,21 @@ fn sync_tiles(s: &mut App) {
     if s.pics.len() > 160 {
         s.pics.retain(|k, _| !k.starts_with("tile:") || keys.contains(k));
         s.pics_asked.retain(|k| !k.starts_with("tile:") || keys.contains(k));
+        s.tile_retry.retain(|k, _| keys.contains(k));
     }
     for (style, t) in want {
         if s.tiles_flying >= 8 {
             break;
         }
         let key = tile_key(style, &t);
+        if s.pics.contains_key(&key) {
+            continue;
+        }
+        if let Some(&(fails, next_at)) = s.tile_retry.get(&key) {
+            if fails >= TILE_MAX_RETRIES || clock < next_at {
+                continue;
+            }
+        }
         if !s.pics_asked.insert(key.clone()) {
             continue;
         }
@@ -9203,17 +9956,33 @@ fn take_pics(s: &mut App) -> bool {
     for (src, res) in got {
         if src.starts_with("tile:") {
             s.tiles_flying = s.tiles_flying.saturating_sub(1);
-            // a tile that failed is not asked for again, and the first failure says why once
+            // Release failed tile from `pics_asked` and schedule per-tile exponential backoff.
+            // Only permanent config/auth failures (503/403) set `tiles_off`; transient 502/429
+            // responses pause briefly and recover automatically.
             if let Err(e) = &res {
-                if s.tiles_off.is_none() && (e == "503" || e == "502" || e == "403") {
-                    s.tiles_off = Some(match e.as_str() {
-                        "503" => "no Mapbox token is set on the ship".to_owned(),
-                        "403" => "the ship refused the tile".to_owned(),
-                        _ => "the tile server failed or refused the token".to_owned(),
-                    });
+                s.pics_asked.remove(&src);
+                if e == "503" || e == "403" {
+                    if s.tiles_off.is_none() {
+                        s.tiles_off = Some(match e.as_str() {
+                            "503" => "no Mapbox token is set on the ship".to_owned(),
+                            _ => "the ship refused the tile".to_owned(),
+                        });
+                    }
+                } else {
+                    let clock = s.map_clock;
+                    let fails = s.tile_retry.get(&src).map_or(0, |(n, _)| *n) + 1;
+                    let delay = tile_backoff_secs(fails);
+                    s.tile_retry.insert(src, (fails, clock + delay));
+                    if e == "502" || e == "429" {
+                        s.tiles_transient_fails = s.tiles_transient_fails.saturating_add(1);
+                        let pause = tile_backoff_secs(s.tiles_transient_fails.min(4));
+                        s.tiles_backoff_until = s.tiles_backoff_until.max(clock + pause);
+                    }
                 }
                 continue;
             }
+            s.tile_retry.remove(&src);
+            s.tiles_transient_fails = 0;
         }
         match (res, &s.global.image_cache) {
             // a drawing that would read a file from this computer, or a picture that says it is vast, is not decoded
@@ -10417,12 +11186,16 @@ fn show_page(s: &mut App, name: &str) {
     load_links(s);
     // a heading marked in the page before is not this page's
     s.outline_at = None;
+    // Cancel any background Orrery polls for previously viewed pages.
+    stop_orrery_polling(s, Some(name));
     if s.pane == rpane::Tab::Page && s.inspector.is_open() {
         // the Page tab follows the page: readers/groups, whether this one is marked sensitive, and its orrery status
         load_groups(s);
         load_sens(s);
         load_orrery_up(s);
-        load_orrery_status(s, name, false);
+        if s.open.as_ref().is_none_or(|p| p.rev > 0) {
+            load_orrery_status(s, name, false);
+        }
     }
     sync_pics(s);
 }
@@ -10735,6 +11508,9 @@ fn start_edit(s: &mut App) {
     s.old = None;
     if kept_by_orrery(s) {
         s.note = "orrery keeps this map, so it is read-only here. Draw on orrery/map-notes".into();
+        return;
+    }
+    if !flush_writer_edit(s) {
         return;
     }
     let Some(p) = s.open.clone() else { return };
@@ -11056,8 +11832,8 @@ fn leave_edit(s: &mut App) -> bool {
         return false;
     }
     if !s.editing {
-        if s.writer.as_ref().is_some_and(|v| v.cursor.is_some() && v.entry.text != v.entry_was) && writer_editable(s) {
-            writer_commit(s);
+        if !flush_writer_edit(s) {
+            return false;
         }
         if s.sheet.as_ref().is_some_and(|v| v.cursor.is_some() && v.entry.text != v.entry_was) && sheet_editable(s) {
             commit_cell_in_place(s);
@@ -11743,6 +12519,56 @@ fn moved_read(s: &mut App, read: Result<Page, String>, clock: f64, tx: &mut Tx) 
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     // a formula was set since the last look: the pages that drew its source build again (`math::version`)
     let mut changed = s.global.math.changed();
+    s.map_clock = clock;
+    // Drain on-demand underlay map layers (`lattice.layers`).
+    let layers_done: Vec<(Option<String>, String, Result<Page, String>)> = s.map_layers_in.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+    for (host, name, res) in layers_done {
+        s.map_layer_asked.remove(&(host.clone(), name.clone()));
+        if let Ok(page) = res {
+            match &host {
+                None => {
+                    if s.cache.get(&name).is_none_or(|c| c.rev <= page.rev) {
+                        s.cache.insert(name.clone(), page);
+                    }
+                }
+                Some(h) => {
+                    s.remote_layer_cache.insert((h.clone(), name.clone()), page);
+                }
+            }
+            let same_origin = s.remote.as_ref().map(|r| r.host.as_str()) == host.as_deref();
+            if same_origin && s.map.as_ref().is_some_and(|m| m.under.iter().any(|(n, _)| n == &name)) {
+                if let Some(m) = &mut s.map {
+                    m.rev = u64::MAX;
+                }
+                changed = true;
+            }
+        }
+    }
+    // Retry tiles whose per-tile backoff or transient 502 pause has elapsed.
+    if s.tiles_off.is_none() && (s.tiles_backoff_until > 0.0 || !s.tile_retry.is_empty()) {
+        let mut next_due: Option<f64> = None;
+        if s.tiles_backoff_until > 0.0 {
+            if clock >= s.tiles_backoff_until {
+                s.tiles_backoff_until = 0.0;
+                changed = true;
+            } else {
+                next_due = Some(s.tiles_backoff_until);
+            }
+        }
+        for &(fails, at) in s.tile_retry.values() {
+            if fails < TILE_MAX_RETRIES {
+                if clock >= at {
+                    changed = true;
+                } else {
+                    next_due = Some(next_due.map_or(at, |cur| cur.min(at)));
+                }
+            }
+        }
+        if let Some(at) = next_due {
+            let wait = (at - clock).max(0.25);
+            tx.wake_after(std::time::Duration::from_secs_f64(wait));
+        }
+    }
     changed |= sync_scrub(s, clock, tx);
     // a page moved while edited waits for the tree to say its revision. A ship that does not say within twenty seconds is asked for the page itself: the ship answers a read with the revision the moved page has. A save with no claim could replace what someone else wrote there, so one is not sent: while the revision cannot be read the edit waits, and it is said
     if let Some(name) = s.moved_wait.clone() {
@@ -12149,7 +12975,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
         s.orrery_up = Some(up);
         if up {
-            if let Some(name) = s.open.as_ref().filter(|_| !s.memory && s.remote.is_none()).map(|p| p.name.clone()) {
+            if let Some(name) = s.open.as_ref().filter(|p| !s.memory && s.remote.is_none() && p.rev > 0).map(|p| p.name.clone()) {
                 load_orrery_status(s, &name, false);
             }
             if let Some(own_path) = own_browsed_path(s) {
@@ -12158,26 +12984,46 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             }
         }
     }
-    let orrery_done: Vec<(String, u64, orrery::Status)> = s.orrery_in.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
-    for (path, seq, st) in orrery_done {
+    let orrery_done: Vec<(String, u64, Result<orrery::Status, String>)> = s.orrery_in.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+    for (path, seq, res) in orrery_done {
         if s.orrery_seq.get(&path).copied() != Some(seq) {
             continue;
         }
         changed = true;
         s.orrery_inflight.remove(&path);
-        let queued = st.is_queued();
-        s.orrery_st.insert(path.clone(), st);
-        if queued {
-            let count = s.orrery_polls.get(&path).map_or(0, |(n, _)| *n);
-            if let Some(delay) = orrery::poll_delay_secs(count) {
-                let at = clock + delay as f64;
-                s.orrery_polls.insert(path, (count + 1, at));
-                tx.wake_after(std::time::Duration::from_secs(delay));
-            } else {
-                s.orrery_polls.remove(&path);
+        match res {
+            Ok(st) => {
+                s.orrery_err_count.remove(&path);
+                let queued = st.is_queued();
+                s.orrery_st.insert(path.clone(), st);
+                if queued {
+                    let count = s.orrery_polls.get(&path).map_or(0, |(n, _)| *n);
+                    if let Some(delay) = orrery::poll_delay_secs(count) {
+                        let at = clock + delay as f64;
+                        s.orrery_polls.insert(path, (count + 1, at));
+                        tx.wake_after(std::time::Duration::from_secs(delay));
+                    } else {
+                        s.orrery_polls.remove(&path);
+                    }
+                } else {
+                    s.orrery_polls.remove(&path);
+                }
             }
-        } else {
-            s.orrery_polls.remove(&path);
+            Err(_) => {
+                // Do NOT cache failed status lookups in `s.orrery_st`, and do NOT abort
+                // active queued polling on a transient error: retry with exponential backoff.
+                if let Some((count, _)) = s.orrery_polls.get(&path).copied() {
+                    let fails = s.orrery_err_count.get(&path).copied().unwrap_or(0) + 1;
+                    s.orrery_err_count.insert(path.clone(), fails);
+                    if let Some(delay) = orrery::transient_poll_delay_secs(fails) {
+                        let at = clock + delay as f64;
+                        s.orrery_polls.insert(path, (count, at));
+                        tx.wake_after(std::time::Duration::from_secs(delay));
+                    } else {
+                        s.orrery_polls.remove(&path);
+                    }
+                }
+            }
         }
     }
     if s.orrery_up == Some(true) && !s.orrery_polls.is_empty() {
@@ -12242,8 +13088,16 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             Ok(t) => {
                 s.tiles_off = (!t.token).then(|| "no Mapbox token is set on the ship".to_owned());
                 s.tile_status = Some(t);
+                s.tiles_transient_fails = 0;
             }
-            Err(e) => s.tiles_off = Some(e),
+            Err(e) if e.contains("503") || e.contains("403") => s.tiles_off = Some(e),
+            Err(_) => {
+                // Transient tile-status failure: retry after backoff rather than disabling tiles for the session.
+                s.tiles_transient_fails = s.tiles_transient_fails.saturating_add(1);
+                let pause = tile_backoff_secs(s.tiles_transient_fails.min(4));
+                s.tiles_backoff_until = s.tiles_backoff_until.max(clock + pause);
+                tx.wake_after(std::time::Duration::from_secs_f64(pause));
+            }
         }
     }
     if let Some((name, mut key, mut drawn, fetched_status)) = s.scad_req.take() {
@@ -13470,6 +14324,12 @@ fn common_folder(names: &[String]) -> String {
 /// Saves the page in front to a file on this machine: its source as it
 /// stands, with what is being typed if it is being edited.
 fn ask_download(s: &mut App, tx: &mut Tx) {
+    if !s.editing && s.open.as_ref().is_some_and(|p| p.kind == "fodt") && !flush_writer_edit(s) {
+        return;
+    }
+    if !s.editing && s.open.as_ref().is_some_and(|p| p.kind == "fods") && !flush_sheet_edit(s) {
+        return;
+    }
     let Some(p) = &s.open else { return };
     let body = if s.editing { edited(s) } else { p.body.clone() };
     let name = upload::download_name(&p.name, &p.kind, s.memory);
@@ -13485,6 +14345,9 @@ fn ask_download(s: &mut App, tx: &mut Tx) {
 /// GeoJSON (`geojson`), LaTeX (`tex`), memories, and remote pages render locally;
 /// own pages use the ship's rendered HTML with same-origin ship images and stylesheets inlined.
 fn ask_pdf(s: &mut App, tx: &mut Tx) {
+    if !s.editing && s.open.as_ref().is_some_and(|p| p.kind == "fodt") && !flush_writer_edit(s) {
+        return;
+    }
     if !s.editing && s.open.as_ref().is_some_and(|p| p.kind == "fods") && !flush_sheet_edit(s) {
         return;
     }
@@ -13563,6 +14426,9 @@ fn ask_pdf(s: &mut App, tx: &mut Tx) {
 
 /// Exports the open Writer (`fodt`) document as a LibreOffice `.odt` zip package.
 fn ask_odt(s: &mut App, tx: &mut Tx) {
+    if !s.editing && !flush_writer_edit(s) {
+        return;
+    }
     let Some(p) = s.open.clone().filter(|p| p.kind == "fodt") else {
         s.note = "only a Writer document exports as .odt".into();
         return;
@@ -13575,6 +14441,26 @@ fn ask_odt(s: &mut App, tx: &mut Tx) {
             Ok(bytes) => write_file(s, path, bytes),
             Err(e) => s.note = e,
         },
+        Ok(None) => {}
+        Err(e) => s.note = format!("no file dialog could open: {e}"),
+    });
+}
+
+/// Exports the open Writer (`fodt`) document as Markdown, flushing uncommitted edits first.
+fn ask_writer_md(s: &mut App, tx: &mut Tx) {
+    if !s.editing && !flush_writer_edit(s) {
+        return;
+    }
+    let Some(p) = s.open.clone().filter(|p| p.kind == "fodt") else {
+        s.note = "only a Writer document exports as Markdown here".into();
+        return;
+    };
+    let leaf = p.name.rsplit('/').next().unwrap_or(&p.name).to_owned();
+    let body = if s.editing { edited(s) } else { p.body.clone() };
+    let md = writer::to_markdown(&body);
+    let options = rune::FileDialogOptions { title: "Export Markdown".into(), file_name: Some(format!("{leaf}.md")), ..Default::default() }.filter("Markdown", &["md"]);
+    tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
+        Ok(Some(path)) => write_file(s, path, md.clone()),
         Ok(None) => {}
         Err(e) => s.note = format!("no file dialog could open: {e}"),
     });
@@ -13751,6 +14637,7 @@ fn land_on(s: &mut App, name: &str) {
         open_page(s, &index);
     } else if !under(&s.names, name).is_empty() && leave_edit(s) {
         remote_cancel(s);
+        stop_orrery_polling(s, None);
         clear_wave2_screens(s);
         (s.open, s.remote, s.access, s.shared_open, s.inbox, s.exploring) = (None, None, false, false, false, false);
         s.settings = None;
@@ -14479,6 +15366,7 @@ fn load_tab(s: &mut App, to: usize) {
     let Tab { trail, at, kind } = std::mem::take(&mut s.tabs[to]);
     (s.trail, s.trail_at) = (trail, at);
     remote_cancel(s);
+    stop_orrery_polling(s, None);
     clear_wave2_screens(s);
     (s.open, s.folder, s.remote, s.old, s.want) = (None, None, None, None, None);
     (s.access, s.shared_open, s.inbox, s.exploring) = (false, false, false, false);
@@ -14548,6 +15436,8 @@ fn close_tab(s: &mut App, i: usize) {
     if s.tab > i {
         s.tab -= 1;
     }
+    let keep = s.open.as_ref().filter(|_| !s.memory && s.remote.is_none()).map(|p| p.name.clone()).or_else(|| own_browsed_path(s));
+    stop_orrery_polling(s, keep.as_deref());
     keep_tabs(s);
 }
 
@@ -14846,9 +15736,12 @@ fn go_browser(s: &mut App) {
     browse_home(s);
 }
 
-/// If the browser is currently showing a page belonging to the connected ship (`urb://<our>/<path>`),
-/// returns `<path>`.
+/// If the browser is currently showing a page (not a folder) belonging to the
+/// connected ship (`urb://<our>/<path>`), returns `<path>`.
 fn own_browsed_path(s: &App) -> Option<String> {
+    if s.urb_folder.is_some() || s.open.is_none() {
+        return None;
+    }
     let our = s.conn.as_ref()?.ship();
     let cur = s.nav.cur();
     let rest = cur.strip_prefix("urb://")?;
@@ -14952,10 +15845,12 @@ fn browse_show(s: &mut App, url: &str) {
     if url.is_empty() {
         // a read still on its way is for an address left behind
         urb_cancel(s);
+        stop_orrery_polling(s, None);
         (s.remote, s.open, s.urb_folder) = (None, None, None);
         s.shared_open = true;
         browse_home(s);
     } else {
+        stop_orrery_polling(s, None);
         urb_go(s, Some(url.to_owned()));
     }
 }
@@ -18826,15 +19721,18 @@ fn urb_got_with(s: &mut App, url: String, got: api::Urb, meta: Option<AnonPageMe
             show_remote(s, Shared { host: ship, path, mode: "published".into(), ..sh }, Page { name, body, kind, rev: 0 });
             s.note = note;
             if let Some(own_path) = own_browsed_path(s) {
+                stop_orrery_polling(s, Some(&own_path));
                 load_orrery_up(s);
                 load_orrery_status(s, &own_path, false);
                 load_orrery_facts(s, &own_path);
             } else {
+                stop_orrery_polling(s, None);
                 s.orrery_facts = None;
             }
         }
         api::Urb::Folder { path, entries } => {
             s.urb_folder = Some((path, entries));
+            stop_orrery_polling(s, None);
             // a folder is the browser's own page
             if leave_edit(s) {
                 (s.remote, s.open, s.forum, s.settings, s.access, s.inbox, s.exploring) = (None, None, None, None, false, false, false);
@@ -20226,7 +21124,15 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
                 }).build(k).key("share-copy")),
         );
     }
-    if !folder && s.orrery_up == Some(true) {
+    // Hide "Send to orrery" on folders and on unsaved `rev == 0` pages.
+    let page_rev = s
+        .open
+        .as_ref()
+        .filter(|op| op.name == p.name)
+        .map(|op| op.rev)
+        .or_else(|| s.cache.get(&p.name).map(|op| op.rev))
+        .unwrap_or(0);
+    if !folder && page_rev > 0 && s.orrery_up == Some(true) {
         let title = s.dnames.get(&p.name).cloned().unwrap_or_else(|| p.name.rsplit('/').next().unwrap_or(&p.name).to_owned());
         let text_src = if s.editing && s.open.as_ref().is_some_and(|op| op.name == p.name) {
             edited(s)
@@ -21114,6 +22020,7 @@ fn sidebar(s: &App, k: &Kit) -> El {
                 open_page(s, id);
             } else if leave_edit(s) {
                 remote_cancel(s);
+                stop_orrery_polling(s, None);
                 clear_wave2_screens(s);
                 // a folder shows what it holds, and can be renamed, moved or deleted there
                 s.access = false;
@@ -22303,12 +23210,12 @@ fn top_banner(s: &App) -> Option<TopBanner> {
     }
 }
 
-fn body(s: &App, k: &Kit) -> El {
+fn body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     // a history being dragged through stands in the page's place
     if let Some(sc) = s.scrub.as_ref().filter(|sc| !s.editing && s.open.as_ref().is_some_and(|p| p.name == sc.name)) {
         return col().w_full().h_full().min_h(0.0).child(scrub_bar(sc, k)).child(col().w_full().grow(1.0).min_h(0.0).child(scrub_page(s, sc, k)));
     }
-    let inner = page_body(s, k);
+    let inner = page_body(s, k, layer);
     let top = match top_banner(s) {
         Some(TopBanner::Old) => s.old.as_ref().map(|o| {
             // an old revision can be read, restored, or left
@@ -24609,7 +25516,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
     row().key("skills").w_full().h_full().min_h(0.0).child(left_rail).child(Divider::vertical().build(k)).child(right_pane)
 }
 
-fn page_body(s: &App, k: &Kit) -> El {
+fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     if let Some(st) = s.settings.as_ref().filter(|_| !s.editing) {
         return settings_view(s, st, k);
     }
@@ -24726,7 +25633,7 @@ fn page_body(s: &App, k: &Kit) -> El {
         return sheet_view(v, s, k);
     }
     if let Some(v) = s.writer.as_ref().filter(|v| v.name == p.name && v.rev == p.rev) {
-        return writer_view(v, s, k);
+        return writer_view(v, s, k, layer);
     }
     if let Some(m) = s.map.as_ref().filter(|m| m.name == p.name && m.rev == p.rev) {
         return map_view(m, s, k);
@@ -25344,7 +26251,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     } else {
         head
     });
-    let main = body(s, &k);
+    let main = body(s, &k, &mut layer);
     let main = if !is_split {
         main
     } else {
@@ -25439,10 +26346,13 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     layer.push(hung);
     rune_kit::root(shell, layer)
         .on_drop_files(|s: &mut App, files, _| {
-            if s.map.is_some() && map_changes(s) && !s.editing && files.len() == 1 {
-                let name = files[0].file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-                if !mapio::file_kind(&name).is_empty() {
-                    map_import(s, files[0].clone());
+            if s.map.is_some() && map_changes(s) && !s.editing && !files.is_empty() {
+                let all_maps = files.iter().all(|f| {
+                    let name = f.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+                    !mapio::file_kind(&name).is_empty()
+                });
+                if all_maps {
+                    map_import_files(s, files.to_vec());
                     return;
                 }
             }
@@ -25504,7 +26414,8 @@ fn chord(s: &App, ev: &KeyEvent) -> Option<Chord> {
     }
     if ev.key == Key::Delete && m == rune::Mods::default() {
         let in_sheet_cell = !s.editing && s.sheet.as_ref().is_some_and(|v| v.cursor.is_some());
-        return (!in_sheet_cell && page_changes(s) && !saving(s) && s.open.is_some() && s.prompt.is_none() && s.palette.is_none() && s.jump.is_none()).then_some(Chord::Delete);
+        let in_map_picked = !s.editing && s.map.as_ref().is_some_and(|m| m.picked.is_some());
+        return (!in_sheet_cell && !in_map_picked && page_changes(s) && !saving(s) && s.open.is_some() && s.prompt.is_none() && s.palette.is_none() && s.jump.is_none()).then_some(Chord::Delete);
     }
     if m.alt {
         return None;
@@ -25714,25 +26625,10 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => {}
         }
     }
-    if s.map.as_ref().is_some_and(|m| m.tool.is_some()) && !over && !input_focused && plain {
-        match ev.key {
-            Key::Enter if s.map.as_ref().is_some_and(|m| matches!(m.tool, Some(map::Draw::Line | map::Draw::Area))) => {
-                finish_shape(s);
-                return true;
-            }
-            Key::Escape => {
-                if let Some(m) = &mut s.map {
-                    m.tool = None;
-                    m.verts.clear();
-                    m.hover = None;
-                    m.last_click = None;
-                }
-                return true;
-            }
-            _ => {}
-        }
+    if !over && !input_focused && map_key(s, ev) {
+        return true;
     }
-    if !over && writer_key(s, ev) {
+    if !over && writer_key_with(s, ev, Some(tx)) {
         return true;
     }
     if !over && (ev.mods.cmd || ev.mods.ctrl) && sheet_key(s, ev, tx) {
@@ -29566,8 +30462,8 @@ mod tests {
 
         // Rendering body and merge picker views exercises both paths cleanly.
         let k = Kit::neutral(true);
-        let _ = body(&s, &k);
         let mut layer = Vec::new();
+        let _ = body(&s, &k, &mut layer);
         merge_pick_view(&s, &k, &mut layer);
     }
 
@@ -30740,6 +31636,303 @@ mod tests {
         sync_scad(&mut s);
         assert!(active_cancel.is_cancelled(), "navigating away from .scad must cancel running render");
         assert!(s.part.is_none());
+    }
+
+    #[test]
+    fn phase3c_maps_cull_layers_race_tiles_center_undo_shortcuts_and_holes() {
+        let mut s = sample("welcome");
+
+        // 1. Viewport culling runs BEFORE MAP_DOTS cap so zoomed-in points past index 400 still render.
+        let mut pts = Vec::new();
+        for i in 0..450 {
+            pts.push((i, map::mercator(-100.0 + i as f64 * 0.01, -40.0)));
+        }
+        for i in 450..460 {
+            pts.push((i, map::mercator(-73.98 + (i - 450) as f64 * 0.001, 40.75)));
+        }
+        let cam_nyc = map::Camera::from_center_zoom(-73.98, 40.75, 13.0);
+        let culled = cull_map_dots(&pts, &cam_nyc, 800.0, 600.0, MAP_DOTS);
+        assert_eq!(culled.len(), 10);
+        assert!(culled.iter().all(|(idx, _, _)| *idx >= 450));
+
+        // 2. Underlay lattice.layers: remote maps NEVER read local private cache, while same-origin
+        // remote cache and local on-demand layer responses work cleanly.
+        let secret_layer = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{"name":"Secret"}}]}"#;
+        s.cache.insert("private/layer".into(), Page { name: "private/layer".into(), kind: "geojson".into(), body: secret_layer.into(), rev: 1 });
+        let remote_map = r#"{"type":"FeatureCollection","lattice":{"layers":["private/layer"],"center":[-73.9857,40.7484],"zoom":14},"features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[10,10]},"properties":{"name":"Far","note":"See **bold** note"}}]}"#;
+        s.remote = Some(Shared { host: "~zod".into(), path: "pub/map".into(), mode: "published".into(), ..Shared::default() });
+        s.open = Some(Page { name: "~zod/pub/map".into(), kind: "geojson".into(), body: remote_map.into(), rev: 0 });
+        sync_map(&mut s);
+        assert!(s.map.as_ref().unwrap().under[0].1.is_none(), "remote map must never read local private cache");
+        // Same-origin remote layer cache populates underlay cleanly.
+        s.remote_layer_cache.insert(
+            ("~zod".into(), "private/layer".into()),
+            Page { name: "private/layer".into(), kind: "geojson".into(), body: secret_layer.into(), rev: 0 },
+        );
+        s.map.as_mut().unwrap().rev = u64::MAX;
+        sync_map(&mut s);
+        assert!(s.map.as_ref().unwrap().under[0].1.is_some());
+
+        // 3. Saved lattice.center and lattice.zoom are honored by initial_map_camera instead of auto-fitting.
+        let init_cam = initial_map_camera(s.map.as_ref().unwrap());
+        assert_eq!(init_cam.at, map::mercator(-73.9857, 40.7484));
+        assert!((init_cam.scale - 256.0 * 16384.0).abs() < 1.0);
+
+        // 4. Op::MapIn page-switch race discards stale import and slice-fits newly imported drawable features.
+        s.remote = None;
+        let map_a = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{"name":"A"}}]}"#;
+        let map_b = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[10,10]},"properties":{"name":"B"}}]}"#;
+        s.cache.insert("map-a".into(), Page { name: "map-a".into(), kind: "geojson".into(), body: map_a.into(), rev: 1 });
+        s.cache.insert("map-b".into(), Page { name: "map-b".into(), kind: "geojson".into(), body: map_b.into(), rev: 1 });
+        s.names.push("map-a".into());
+        s.names.push("map-b".into());
+        s.open = Some(s.cache["map-b"].clone());
+        sync_map(&mut s);
+        // Stale import targeted at map-a arrives while map-b is open: must be ignored!
+        applied(&mut s, Op::MapIn {
+            target: "map-a".into(),
+            target_remote: None,
+            feats: vec![serde_json::json!({"type": "Feature", "geometry": {"type": "Point", "coordinates": [50, 50]}, "properties": {"name": "Rogue"}})],
+            say: "imported".into(),
+        });
+        assert_eq!(s.map.as_ref().unwrap().feats.len(), 1);
+        assert!(s.note.contains("ignored import"), "{}", s.note);
+        // Import targeted at map-b with 1 null-geometry feature + 1 drawable feature fits [old_len..new_len].
+        applied(&mut s, Op::MapIn {
+            target: "map-b".into(),
+            target_remote: None,
+            feats: vec![
+                serde_json::json!({"type": "Feature", "geometry": null, "properties": {"name": "Null"}}),
+                serde_json::json!({"type": "Feature", "geometry": {"type": "Point", "coordinates": [-73.98, 40.75]}, "properties": {"name": "NYC"}}),
+            ],
+            say: "imported 2".into(),
+        });
+        assert_eq!(s.map.as_ref().unwrap().feats.len(), 2);
+        let fitted_ll = map::lonlat(s.map.as_ref().unwrap().cam.at);
+        assert!((fitted_ll[0] - -73.98).abs() < 0.05 && (fitted_ll[1] - 40.75).abs() < 0.05, "{fitted_ll:?}");
+
+        // 5. Map Undo/Redo, Delete, and Escape shortcuts.
+        let key_plain = |key: Key| KeyEvent { key, mods: rune::Mods::default() };
+        let key_cmd = |ch: char, shift: bool| KeyEvent { key: Key::Command(ch), mods: rune::Mods { ctrl: true, shift, ..Default::default() } };
+        assert!(map_key(&mut s, &key_cmd('z', false)), "Ctrl+Z undoes import");
+        assert_eq!(s.map.as_ref().unwrap().feats.len(), 1);
+        assert!(map_key(&mut s, &key_cmd('y', false)), "Ctrl+Y redoes import");
+        assert_eq!(s.map.as_ref().unwrap().feats.len(), 2);
+        s.map.as_mut().unwrap().picked = Some(1);
+        assert!(chord(&s, &key_plain(Key::Delete)).is_none(), "Delete with picked feature must not fire page-delete chord");
+        assert!(map_key(&mut s, &key_plain(Key::Delete)), "Delete removes picked feature");
+        assert_eq!(s.map.as_ref().unwrap().feats.len(), 1);
+        assert_eq!(s.map.as_ref().unwrap().picked, None);
+        s.map.as_mut().unwrap().tool = Some(map::Draw::Line);
+        s.map.as_mut().unwrap().verts.push([1.0, 2.0]);
+        assert!(map_key(&mut s, &key_plain(Key::Escape)), "Escape cancels active drawing tool");
+        assert!(s.map.as_ref().unwrap().tool.is_none() && s.map.as_ref().unwrap().verts.is_empty());
+        s.map.as_mut().unwrap().picked = Some(0);
+        assert!(map_key(&mut s, &key_plain(Key::Escape)), "Escape clears feature selection");
+        assert!(s.map.as_ref().unwrap().picked.is_none());
+
+        // 6. Tile retry backoff & transient 502 recovery (never permanently poisons tiles_off).
+        s.map_clock = 100.0;
+        let tkey = "tile:streets/5/10/12".to_owned();
+        s.pics_asked.insert(tkey.clone());
+        s.tiles_flying = 1;
+        s.pics_in.lock().unwrap().push((tkey.clone(), Err("502".into())));
+        assert!(take_pics(&mut s));
+        assert!(s.tiles_off.is_none(), "transient 502 must not permanently disable tiles");
+        assert!(!s.pics_asked.contains(&tkey), "failed tile must not stay stuck in pics_asked");
+        assert!(s.tile_retry.get(&tkey).is_some_and(|&(fails, at)| fails == 1 && at > 100.0));
+        assert!(s.tiles_backoff_until > 100.0);
+        // Manual tile refresh clears errors and backoff.
+        s.tiles_off = Some("no Mapbox token is set on the ship".into());
+        refresh_tiles(&mut s);
+        assert!(s.tiles_off.is_none());
+        assert!(s.tile_retry.is_empty());
+        assert_eq!(s.tiles_backoff_until, 0.0);
+
+        // 7. Polygon hole vertex handle delta maps interior ring [1, v] without touching outer ring [0, v].
+        let donut = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[0,0],[10,0],[10,10],[0,10],[0,0]],[[2,2],[8,2],[8,8],[2,8],[2,2]]]},"properties":{"name":"Donut","note":"A **hole**"}}]}"#;
+        let feats = map::parse(donut).unwrap();
+        // Corner index 4 is [1, 0] (first vertex of hole ring 1).
+        assert_eq!(feats[0].corners[4].0, vec![1, 0]);
+        assert_eq!(grip_vertex_delta(&feats[0], Some((4, 7.0, -3.0)), 0, true, 0, 0, 5), (0.0, 0.0), "outer ring vertex must not move");
+        assert_eq!(grip_vertex_delta(&feats[0], Some((4, 7.0, -3.0)), 0, true, 1, 0, 5), (7.0, -3.0), "hole ring vertex 0 moves");
+        assert_eq!(grip_vertex_delta(&feats[0], Some((4, 7.0, -3.0)), 0, true, 1, 4, 5), (7.0, -3.0), "hole closing vertex moves with vertex 0");
+
+        // 8. Multi-file drop import parses multiple map files into one Op::MapIn.
+        let dir = std::env::temp_dir().join(format!("lattice-map-drop-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f1 = dir.join("a.geojson");
+        let f2 = dir.join("b.geojson");
+        std::fs::write(&f1, r#"{"type":"Point","coordinates":[1,2]}"#).unwrap();
+        std::fs::write(&f2, r#"{"type":"Point","coordinates":[3,4]}"#).unwrap();
+        map_import_files(&mut s, vec![f1.clone(), f2.clone()]);
+        let mut got_multi = false;
+        for _ in 0..50 {
+            if let Some(Ok(op)) = s.op_req.take() {
+                if let Op::MapIn { feats, target, .. } = op {
+                    assert_eq!(target, "map-b");
+                    assert_eq!(feats.len(), 2);
+                    got_multi = true;
+                }
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(got_multi, "multi-file drop import should aggregate features from all dropped files");
+
+        // 9. Rendering map_view with cursor_ll, picked feature Markdown note, holes, and drawing tool active builds cleanly.
+        s.open = Some(Page { name: "donut".into(), kind: "geojson".into(), body: donut.into(), rev: 1 });
+        sync_map(&mut s);
+        {
+            let m = s.map.as_mut().unwrap();
+            m.fitted = true;
+            m.cursor_ll = Some([-73.9857, 40.7484]);
+            m.picked = Some(0);
+            m.tool = Some(map::Draw::Point);
+        }
+        let k = Kit::neutral(true);
+        let _ = map_view(s.map.as_ref().unwrap(), &s, &k);
+    }
+
+    #[test]
+    fn phase3c_writer_prompt_selection_flush_and_keys() {
+        let mut s = sample("welcome");
+        s.cache.insert("doc".into(), Page { name: "doc".into(), kind: "fodt".into(), body: writer::BLANK_FODT.into(), rev: 1 });
+        s.names.push("doc".into());
+        s.open = Some(s.cache["doc"].clone());
+        sync_writer(&mut s);
+        let p0 = s.writer.as_ref().unwrap().doc.first_editable_path().unwrap();
+        writer_pick(&mut s, p0.clone());
+        s.writer.as_mut().unwrap().entry.text = "Hello world".into();
+        writer_commit(&mut s);
+
+        // 1. Prompt::WriterLink rejects unsafe schemes and keeps prompt open.
+        s.prompt = Some(Prompt::WriterLink(TextEdit::new("javascript:alert(1)"), (0, 5)));
+        confirm(&mut s);
+        assert!(s.prompt.is_some(), "unsafe URL must keep prompt open");
+        assert!(s.note.contains("unsafe link URL"), "{}", s.note);
+        s.prompt = None;
+
+        // 2. Chained Ctrl+B then Ctrl+I preserves selection so both marks apply to "Hello" only.
+        s.writer.as_mut().unwrap().entry.set_selection(0, 5);
+        let cmd = |ch: char| KeyEvent { key: Key::Command(ch), mods: rune::Mods { ctrl: true, ..Default::default() } };
+        assert!(writer_key(&mut s, &cmd('b')));
+        assert_eq!(s.writer.as_ref().unwrap().entry.range(), (0, 5), "Ctrl+B must preserve selection");
+        assert!(writer_key(&mut s, &cmd('i')));
+        assert_eq!(s.writer.as_ref().unwrap().entry.range(), (0, 5), "Ctrl+I must preserve selection");
+        if let Some(writer::Block::Paragraph { inlines, .. }) = s.writer.as_ref().unwrap().doc.block_at(&p0) {
+            assert!(matches!(&inlines[0], writer::Inline::Text { text, marks } if text == "Hello" && marks.strong.is_some() && marks.em.is_some()));
+            assert!(matches!(&inlines[1], writer::Inline::Text { text, marks } if text == " world" && marks.strong.is_none() && marks.em.is_none()));
+        } else {
+            panic!("expected paragraph");
+        }
+
+        // 3. Uncommitted Writer edits flush before export / entering Source edit mode.
+        s.writer.as_mut().unwrap().entry.text = "Hello updated".into();
+        assert!(flush_writer_edit(&mut s));
+        assert!(s.open.as_ref().unwrap().body.contains("updated"));
+        s.writer.as_mut().unwrap().entry.text = "Hello before source".into();
+        start_edit(&mut s);
+        assert!(s.editing);
+        assert!(s.edit.text.contains("before source"), "start_edit must flush uncommitted Writer edit");
+        cancel_edit(&mut s);
+
+        // 4. Plain Enter splits paragraph, Shift+Enter returns false for soft line break.
+        let init_blocks = s.writer.as_ref().unwrap().doc.blocks.len();
+        writer_pick(&mut s, p0.clone());
+        s.writer.as_mut().unwrap().entry.set_selection(5, 5);
+        let shift_enter = KeyEvent { key: Key::Enter, mods: rune::Mods { shift: true, ..Default::default() } };
+        assert!(!writer_key(&mut s, &shift_enter), "Shift+Enter defers to TextArea soft line break");
+        let plain_enter = KeyEvent { key: Key::Enter, mods: rune::Mods::default() };
+        assert!(writer_key(&mut s, &plain_enter), "plain Enter splits paragraph");
+        assert_eq!(s.writer.as_ref().unwrap().doc.blocks.len(), init_blocks + 1);
+
+        // 5. Multi-paragraph paste splits into paragraphs cleanly.
+        writer_paste_text(&mut s, "Alpha\nBeta\nGamma");
+        assert_eq!(s.writer.as_ref().unwrap().doc.blocks.len(), init_blocks + 3);
+
+        // 6. Writer view builds cleanly with paragraph & character style dropdown menus + placeholders.
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let _ = writer_view(s.writer.as_ref().unwrap(), &s, &k, &mut layer);
+    }
+
+    #[test]
+    fn phase3c_orrery_no_error_cache_transient_poll_cancel_and_visibility() {
+        let mut s = sample("welcome");
+        let mut tx = Tx::default();
+        s.orrery_up = Some(true);
+
+        // 1. Failed status lookup is NOT cached in s.orrery_st.
+        s.orrery_seq.insert("notes/a".into(), 1);
+        s.orrery_inflight.insert("notes/a".into());
+        s.orrery_in.lock().unwrap().push(("notes/a".into(), 1, Err("network timeout".into())));
+        poll(&mut s, 10.0, &mut tx);
+        assert!(!s.orrery_st.contains_key("notes/a"), "failed status lookup must not poison cache");
+        assert!(!s.orrery_inflight.contains("notes/a"));
+
+        // 2. Active queued polling survives transient errors with exponential backoff instead of aborting.
+        s.orrery_st.insert("notes/q".into(), orrery::Status::Queued);
+        s.orrery_polls.insert("notes/q".into(), (1, 0.0));
+        s.orrery_seq.insert("notes/q".into(), 2);
+        s.orrery_inflight.insert("notes/q".into());
+        s.orrery_in.lock().unwrap().push(("notes/q".into(), 2, Err("502 bad gateway".into())));
+        poll(&mut s, 20.0, &mut tx);
+        assert_eq!(s.orrery_st.get("notes/q"), Some(&orrery::Status::Queued));
+        assert!(s.orrery_polls.get("notes/q").is_some_and(|&(count, at)| count == 1 && (at - 23.0).abs() < 1e-6), "transient poll error must schedule backoff");
+        assert_eq!(s.orrery_err_count.get("notes/q"), Some(&1));
+        // Successful response resets error count and advances poll.
+        s.orrery_in.lock().unwrap().push(("notes/q".into(), 2, Ok(orrery::Status::Queued)));
+        poll(&mut s, 25.0, &mut tx);
+        assert!(!s.orrery_err_count.contains_key("notes/q"));
+        assert!(s.orrery_polls.get("notes/q").is_some_and(|&(count, _)| count == 2));
+
+        // 3. Navigating to another page or switching/closing tabs cancels background polling
+        // and clears cached Queued status so returning restarts polling cleanly.
+        show_page(&mut s, "welcome");
+        assert!(!s.orrery_polls.contains_key("notes/q"), "navigating away must cancel background polling");
+        assert_ne!(s.orrery_st.get("notes/q"), Some(&orrery::Status::Queued), "cached Queued must be cleared when polling stops");
+        s.orrery_polls.insert("welcome".into(), (1, 50.0));
+        new_tab(&mut s);
+        assert!(!s.orrery_polls.contains_key("welcome"), "switching tabs must cancel old tab polling");
+        s.orrery_polls.insert("notes/z".into(), (1, 60.0));
+        let cur_tab = s.tab;
+        close_tab(&mut s, cur_tab);
+        assert!(!s.orrery_polls.contains_key("notes/z"), "closing tab must cancel polling");
+
+        // 4. Hide "Send to orrery" on browsed folders and unsaved rev == 0 pages.
+        s.conn = Some(api::Conn { url: "http://127.0.0.1:9".into(), cookie: "urbauth-~zod=abc".into() });
+        s.nav.go("urb://~zod/notes");
+        s.urb_folder = Some(("notes".into(), vec![("a".into(), "a".into(), false)]));
+        s.open = None;
+        assert_eq!(own_browsed_path(&s), None, "browsed folder must hide Send to orrery");
+        s.urb_folder = None;
+        s.open = Some(Page { name: "~zod/notes".into(), kind: "md".into(), body: "hi".into(), rev: 0 });
+        assert_eq!(own_browsed_path(&s).as_deref(), Some("notes"));
+
+        // Page inspector (`share_body`) hides Orrery section on unsaved rev == 0 pages and folders.
+        fn inspector_panel(s: &App, _: &mut Cx<App>) -> El {
+            share_body(s, &Kit::neutral(true)).expect("share_body returns panel").1
+        }
+        let mut s_draft = sample("welcome");
+        s_draft.orrery_up = Some(true);
+        s_draft.open = Some(Page { name: "draft".into(), kind: "md".into(), body: "# Draft".into(), rev: 0 });
+        let draft_keys = keys_drawn(s_draft, inspector_panel);
+        assert!(!draft_keys.iter().any(|k| k == "orrery-sec"), "rev == 0 unsaved page must hide Send to orrery: {draft_keys:?}");
+
+        let mut s_saved = sample("welcome");
+        s_saved.orrery_up = Some(true);
+        s_saved.open = Some(Page { name: "saved".into(), kind: "md".into(), body: "# Saved".into(), rev: 1 });
+        let saved_keys = keys_drawn(s_saved, inspector_panel);
+        assert!(saved_keys.iter().any(|k| k == "orrery-sec"), "saved rev > 0 page shows Orrery section: {saved_keys:?}");
+
+        let mut s_folder = sample("welcome");
+        s_folder.orrery_up = Some(true);
+        s_folder.open = None;
+        s_folder.folder = Some("notes".into());
+        let folder_keys = keys_drawn(s_folder, inspector_panel);
+        assert!(!folder_keys.iter().any(|k| k == "orrery-sec"), "folder must hide Send to orrery: {folder_keys:?}");
     }
 }
 

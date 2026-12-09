@@ -417,6 +417,8 @@ pub struct StyleTable {
     pub auto_empty: Option<(usize, usize)>,
     pub auto_missing: bool,
     pub opaque_raw: HashMap<(String, String), StyleRaw>,
+    /// Synthesized `<text:list-style>` definitions added during editing (e.g. numbered list fallback).
+    pub added_lists: Vec<String>,
 }
 
 fn is_id_attr(k: &str) -> bool {
@@ -681,6 +683,62 @@ impl StyleTable {
         let mut matches: Vec<&String> = self.lists.iter().filter(|(_, k)| **k == kind).map(|(n, _)| n).collect();
         matches.sort();
         matches.first().map(|s| (*s).clone())
+    }
+
+    /// Returns an existing list style of `kind` (`"bullet"` or `"number"`), or
+    /// synthesizes and registers a real ODF `<text:list-style>` definition so
+    /// toggling a numbered list never falls back to a bullet list.
+    pub fn ensure_list_style(&mut self, kind: &str) -> String {
+        if let Some(have) = self.first_list_style(kind) {
+            return have;
+        }
+        let is_num = kind == "number";
+        let prefix = if is_num { "LNum" } else { "LBul" };
+        let mut idx = 1usize;
+        let mut name = format!("{prefix}{idx}");
+        while self.lists.contains_key(&name) {
+            idx += 1;
+            name = format!("{prefix}{idx}");
+        }
+        let stored_kind: &'static str = if is_num { "number" } else { "bullet" };
+        self.lists.insert(name.clone(), stored_kind);
+        let mut xml = format!("  <text:list-style style:name=\"{}\">\n", esc_attr(&name));
+        for lv in 1..=10usize {
+            let indent = format!("{:.2}cm", 0.635 * lv as f64);
+            if is_num {
+                xml.push_str(&format!(
+                    "   <text:list-level-style-number text:level=\"{lv}\" style:num-suffix=\".\" style:num-format=\"1\">\n\
+                     \x20   <style:list-level-properties text:list-level-position-and-space-mode=\"label-alignment\">\n\
+                     \x20    <style:list-level-label-alignment text:label-followed-by=\"listtab\" text:list-tab-stop-position=\"{indent}\" fo:text-indent=\"-0.635cm\" fo:margin-left=\"{indent}\"/>\n\
+                     \x20   </style:list-level-properties>\n\
+                     \x20  </text:list-level-style-number>\n"
+                ));
+            } else {
+                let bullet = match (lv - 1) % 3 {
+                    0 => "\u{2022}",
+                    1 => "\u{25e6}",
+                    _ => "\u{25aa}",
+                };
+                xml.push_str(&format!(
+                    "   <text:list-level-style-bullet text:level=\"{lv}\" text:bullet-char=\"{bullet}\">\n\
+                     \x20   <style:list-level-properties text:list-level-position-and-space-mode=\"label-alignment\">\n\
+                     \x20    <style:list-level-label-alignment text:label-followed-by=\"listtab\" text:list-tab-stop-position=\"{indent}\" fo:text-indent=\"-0.635cm\" fo:margin-left=\"{indent}\"/>\n\
+                     \x20   </style:list-level-properties>\n\
+                     \x20  </text:list-level-style-bullet>\n"
+                ));
+            }
+        }
+        xml.push_str("  </text:list-style>\n");
+        self.added_lists.push(xml);
+        name
+    }
+
+    /// Default outline level (1..=6) declared on a named paragraph style, if any.
+    pub fn outline_level(&self, name: &str) -> Option<u8> {
+        self.lookup("paragraph", name)
+            .and_then(|s| s.extra.iter().find(|(k, _)| k == "style:default-outline-level"))
+            .and_then(|(_, v)| v.parse::<u8>().ok())
+            .filter(|&lv| (1..=6).contains(&lv))
     }
 
     pub fn page_layout(&self) -> PageLayout {
@@ -1828,7 +1886,7 @@ pub fn serialize_fodt(doc: &Doc) -> Result<String, String> {
             return Err(format!("refused: it would leave {short} without its other half"));
         }
     }
-    let mut w = FodtWriter { o: &doc.base, reg: AutoRegistry::new(&doc.base.styles) };
+    let mut w = FodtWriter { o: &doc.base, added_lists: &doc.styles.added_lists, reg: AutoRegistry::new(&doc.base.styles) };
     let indent = w.indent_of(doc.base.text_start) + 1;
     let body = w.children_blocks(&doc.blocks, Some(doc.base.text_start), indent, Some(doc.base.text_open_end));
     Ok(format!("{}{}{}", w.head(), body, doc.base.tail))
@@ -1836,6 +1894,7 @@ pub fn serialize_fodt(doc: &Doc) -> Result<String, String> {
 
 struct FodtWriter<'a> {
     o: &'a BaseDoc,
+    added_lists: &'a [String],
     reg: AutoRegistry<'a>,
 }
 
@@ -1849,10 +1908,11 @@ impl<'a> FodtWriter<'a> {
 
     fn head(&self) -> String {
         let h = &self.o.head;
-        if self.reg.added.is_empty() {
+        if self.reg.added.is_empty() && self.added_lists.is_empty() {
             return h.clone();
         }
-        let add: String = self.reg.added.concat();
+        let mut add = self.added_lists.concat();
+        add.push_str(&self.reg.added.concat());
         let st = &self.o.styles;
         if let Some(close) = st.auto_close.filter(|&c| c <= h.len() && h.is_char_boundary(c)) {
             let ls = h[..close].rfind('\n').map_or(0, |p| p + 1);
@@ -2463,6 +2523,100 @@ pub fn safe_href(href: &str) -> bool {
     !h.starts_with("//")
 }
 
+/// Visible placeholder text for preserved ODF opaque elements (embedded images,
+/// comments/annotations, and opaque blocks) so they are never silently invisible.
+/// Returns `None` for truly invisible metadata and zero-width markers.
+pub fn opaque_placeholder(name: &str, label: &str, raw: &str, is_block: bool) -> Option<String> {
+    if name == "#"
+        || name.starts_with("text:bookmark")
+        || name.starts_with("text:reference-mark")
+        || name.starts_with("text:change")
+        || name.starts_with("text:soft-page-break")
+        || name == "office:annotation-end"
+        || matches!(
+            name,
+            "text:tracked-changes"
+                | "text:sequence-decls"
+                | "text:user-field-decls"
+                | "text:variable-decls"
+                | "text:dde-connection-decls"
+        )
+    {
+        return None;
+    }
+    if name.starts_with("draw:") {
+        let kind = if raw.contains("draw:image") || name == "draw:image" || name == "draw:frame" {
+            "image"
+        } else {
+            "drawing"
+        };
+        let extra = label.trim();
+        return Some(if extra.is_empty() {
+            format!("Kept from LibreOffice ({kind})")
+        } else {
+            format!("Kept from LibreOffice ({kind}): {extra}")
+        });
+    }
+    if name == "office:annotation" {
+        let preview = parse_xml(raw)
+            .ok()
+            .and_then(|root| root.elements().next().map(|el| collapse_ws(&text_of(raw, el)).trim().to_owned()))
+            .unwrap_or_default();
+        let short: String = preview.chars().take(120).collect();
+        return Some(if short.is_empty() {
+            "Kept from LibreOffice (comment)".into()
+        } else {
+            format!("Kept from LibreOffice (comment): {short}")
+        });
+    }
+    if is_block {
+        let extra = label.trim();
+        return Some(if extra.is_empty() {
+            format!("Kept from LibreOffice ({name})")
+        } else {
+            format!("Kept from LibreOffice ({name}): {extra}")
+        });
+    }
+    None
+}
+
+/// Escapes Markdown and raw HTML syntax characters in inline text runs.
+fn esc_md_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '*' | '_' | '`' | '[' | ']' | '~' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Percent-encodes spaces, parentheses, and angle brackets in Markdown link URLs.
+fn enc_md_url(href: &str) -> String {
+    let mut out = String::with_capacity(href.len());
+    for ch in href.trim().chars() {
+        match ch {
+            ' ' => out.push_str("%20"),
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Render a flat ODT document as clean Markdown for split-view preview.
 pub fn to_markdown(src: &str) -> String {
     let Ok(doc) = parse_fodt(src) else { return fodt_text(src) };
@@ -2472,7 +2626,6 @@ pub fn to_markdown(src: &str) -> String {
             match inl {
                 Inline::Text { text, marks } => {
                     let has_emph = marks.strong.is_some() || marks.em.is_some() || marks.strike.is_some();
-                    let has_link = marks.link.as_ref().is_some_and(|lm| safe_href(&lm.href));
                     let (lead, core, trail) = if has_emph {
                         let l_len = text.len() - text.trim_start_matches(' ').len();
                         let rest = &text[l_len..];
@@ -2481,7 +2634,7 @@ pub fn to_markdown(src: &str) -> String {
                     } else {
                         ("", text.as_str(), "")
                     };
-                    let mut piece = if has_link { core.replace(']', "\\]") } else { core.to_owned() };
+                    let mut piece = esc_md_text(core);
                     if !core.is_empty() {
                         if marks.strong.is_some() { piece = format!("**{piece}**"); }
                         if marks.em.is_some() { piece = format!("*{piece}*"); }
@@ -2490,15 +2643,20 @@ pub fn to_markdown(src: &str) -> String {
                     piece = format!("{lead}{piece}{trail}");
                     if let Some(lm) = &marks.link {
                         if safe_href(&lm.href) {
-                            let href = lm.href.replace(')', "\\)");
+                            let href = enc_md_url(&lm.href);
                             piece = format!("[{piece}]({href})");
                         }
                     }
                     s.push_str(&piece);
                 }
                 Inline::HardBreak { .. } => s.push_str(if in_table { "<br>" } else { "  \n" }),
-                Inline::OpaqueInline { label, .. } if !label.is_empty() => s.push_str(label),
-                _ => {}
+                Inline::OpaqueInline { label, name, raw, .. } => {
+                    if !label.is_empty() {
+                        s.push_str(&esc_md_text(label));
+                    } else if let Some(ph) = opaque_placeholder(name, label, raw, false) {
+                        s.push_str(&format!("[{}]", esc_md_text(&ph)));
+                    }
+                }
             }
         }
         s
@@ -2537,7 +2695,13 @@ pub fn to_markdown(src: &str) -> String {
                         }
                     }
                 }
-                Block::OpaqueBlock { label, .. } if !label.is_empty() => parts.push(label.clone()),
+                Block::OpaqueBlock { label, name, raw, .. } => {
+                    if !label.is_empty() {
+                        parts.push(esc_md_text(label));
+                    } else if let Some(ph) = opaque_placeholder(name, label, raw, true) {
+                        parts.push(format!("[{}]", esc_md_text(&ph)));
+                    }
+                }
                 _ => {}
             }
         }
@@ -2609,9 +2773,13 @@ pub fn to_markdown(src: &str) -> String {
                     out.push('\n');
                 }
                 Block::Section { blocks, .. } => walk(doc, blocks, depth, out),
-                Block::OpaqueBlock { label, .. } if !label.is_empty() => {
-                    out.push_str(label);
-                    out.push_str("\n\n");
+                Block::OpaqueBlock { label, name, raw, .. } => {
+                    if !label.is_empty() {
+                        out.push_str(&esc_md_text(label));
+                        out.push_str("\n\n");
+                    } else if let Some(ph) = opaque_placeholder(name, label, raw, true) {
+                        out.push_str(&format!("[{}]\n\n", esc_md_text(&ph)));
+                    }
                 }
                 _ => {}
             }
@@ -2748,9 +2916,11 @@ fn render_inlines_html(doc: &Doc, inlines: &[Inline], out: &mut String) {
                 prev_space = false;
                 at_start = true;
             }
-            Inline::OpaqueInline { label, name, .. } => {
+            Inline::OpaqueInline { label, name, raw, .. } => {
                 if !label.is_empty() {
                     out.push_str(&format!("<span class=\"fodt-op\">{}</span>", esc_text(label)));
+                } else if let Some(ph) = opaque_placeholder(name, label, raw, false) {
+                    out.push_str(&format!("<span class=\"fodt-op\">{}</span>", esc_text(&ph)));
                 }
                 if !is_zero_width(name) {
                     prev_space = false;
@@ -2832,10 +3002,11 @@ fn render_blocks_html(doc: &Doc, blocks: &[Block], out: &mut String) {
                 render_blocks_html(doc, blocks, out);
                 out.push_str("</section>\n");
             }
-            Block::OpaqueBlock { label, .. } if !label.is_empty() => {
-                out.push_str(&format!("<div class=\"fodt-op\">{}</div>\n", esc_text(label)));
+            Block::OpaqueBlock { name, label, raw, .. } => {
+                if let Some(ph) = opaque_placeholder(name, label, raw, true) {
+                    out.push_str(&format!("<div class=\"fodt-op\">{}</div>\n", esc_text(&ph)));
+                }
             }
-            _ => {}
         }
     }
 }
@@ -3130,19 +3301,21 @@ fn default_fmt_props(fmt: InlineFmt) -> Vec<(String, String)> {
 }
 
 /// Apply plain-text edits to an inline run list while preserving marks on
-/// unchanged prefix/suffix and keeping any opaque inline nodes intact.
+/// unchanged prefix/suffix, keeping zero-width opaque markers intact, and
+/// cleanly mapping or removing labeled `OpaqueInline` nodes when edited across
+/// so labels are never duplicated or shifted.
 pub fn replace_inlines_text(inlines: &mut Vec<Inline>, new_text: &str) {
     let old_text = inlines_text(inlines);
     if old_text == new_text {
         return;
     }
-    // Preserve all opaque inlines (footnotes, fields, bookmarks, mixed spans) when clearing text.
-    let opaques: Vec<Inline> = inlines.iter().filter(|i| matches!(i, Inline::OpaqueInline { .. })).cloned().collect();
+    // Preserve zero-width opaque markers (bookmarks, images, annotations, comments) when clearing text,
+    // while dropping labeled opaque nodes whose visible label text was cleared.
     if new_text.is_empty() {
-        *inlines = opaques;
+        inlines.retain(|i| matches!(i, Inline::OpaqueInline { label, .. } if label.is_empty()));
         return;
     }
-    // If the entire block had one uniform mark set (common case), keep those marks!
+    let has_opaque = inlines.iter().any(|i| matches!(i, Inline::OpaqueInline { .. }));
     let uniform_marks = inlines
         .iter()
         .find_map(|i| match i {
@@ -3155,7 +3328,7 @@ pub fn replace_inlines_text(inlines: &mut Vec<Inline>, new_text: &str) {
         _ => true,
     });
     // Fast path when there are no opaque inlines and the entire block shares one mark set.
-    if all_same_marks && opaques.is_empty() {
+    if all_same_marks && !has_opaque {
         let mut next = Vec::new();
         for (li, line) in new_text.split('\n').enumerate() {
             if li > 0 {
@@ -3181,7 +3354,7 @@ pub fn replace_inlines_text(inlines: &mut Vec<Inline>, new_text: &str) {
             }
         }
     };
-    // Diff common prefix and suffix on char boundaries so formatted spans and opaque inlines stay in place!
+    // Diff common prefix and suffix on char boundaries so formatted spans and untouched opaque inlines stay in place.
     let old_bytes = old_text.as_bytes();
     let new_bytes = new_text.as_bytes();
     let mut pre = 0;
@@ -3200,6 +3373,70 @@ pub fn replace_inlines_text(inlines: &mut Vec<Inline>, new_text: &str) {
     while old_suf < old_bytes.len() && (!old_text.is_char_boundary(old_suf) || !new_text.is_char_boundary(new_suf)) {
         old_suf += 1;
         new_suf += 1;
+    }
+    // Record byte spans of labeled opaque inlines in `old_text`.
+    let mut labeled_spans: Vec<(usize, usize)> = Vec::new();
+    {
+        let mut pos = 0usize;
+        for inl in inlines.iter() {
+            match inl {
+                Inline::Text { text, .. } => pos += text.len(),
+                Inline::HardBreak { .. } => pos += 1,
+                Inline::OpaqueInline { label, .. } => {
+                    if !label.is_empty() {
+                        labeled_spans.push((pos, pos + label.len()));
+                        pos += label.len();
+                    }
+                }
+            }
+        }
+    }
+    // If a pure deletion's greedy diff window overlaps a labeled opaque inline, try sliding it left across
+    // identical bytes (e.g. deleting "1" from "2021" right before footnote "1") so the opaque node survives untouched.
+    // Never slide on replacements (`new_suf != pre`), which would read the wrong slice of `new_text`.
+    let overlaps_labeled = |p: usize, s: usize| labeled_spans.iter().any(|&(a, b)| p < b && s > a);
+    if !labeled_spans.is_empty() && new_suf == pre && overlaps_labeled(pre, old_suf) {
+        let (mut tp, mut tos, mut tns) = (pre, old_suf, new_suf);
+        while tp > 0 && tos > tp && old_bytes[tp - 1] == old_bytes[tos - 1] {
+            tp -= 1;
+            tos -= 1;
+            tns -= 1;
+            if old_text.is_char_boundary(tp)
+                && old_text.is_char_boundary(tos)
+                && new_text.is_char_boundary(tp)
+                && new_text.is_char_boundary(tns)
+                && !overlaps_labeled(tp, tos)
+            {
+                (pre, old_suf, new_suf) = (tp, tos, tns);
+                break;
+            }
+        }
+    }
+    // If an edit still starts or ends strictly inside a labeled opaque span (or replaces across it),
+    // expand [pre..old_suf] to encompass the entire overlapped opaque span so it is cleanly replaced
+    // rather than duplicated or shifted.
+    if !labeled_spans.is_empty() {
+        loop {
+            let mut grew = false;
+            for &(a, b) in &labeled_spans {
+                let inside_or_across = (pre > a && pre < b) || (old_suf > a && old_suf < b) || (pre < b && old_suf > a);
+                if inside_or_across {
+                    if pre > a {
+                        pre = a;
+                        grew = true;
+                    }
+                    if old_suf < b {
+                        old_suf = b;
+                        grew = true;
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        let tail_len = old_text.len() - old_suf;
+        new_suf = new_text.len().saturating_sub(tail_len).max(pre);
     }
     let inserted = &new_text[pre..new_suf];
     let mut out = Vec::new();
@@ -3242,17 +3479,38 @@ pub fn replace_inlines_text(inlines: &mut Vec<Inline>, new_text: &str) {
                         inserted_done = true;
                     }
                     out.push(Inline::HardBreak { src, marks });
+                } else if !inserted_done {
+                    push_inserted(&mut out, inserted, &carry_marks);
+                    inserted_done = true;
                 }
                 off = end;
             }
             Inline::OpaqueInline { src, raw, name, label, marks } => {
                 let len = label.len();
-                if off >= old_suf && !inserted_done {
-                    push_inserted(&mut out, inserted, &carry_marks);
-                    inserted_done = true;
+                if len == 0 {
+                    // Zero-width opaque markers (bookmarks, images, annotations) are always preserved.
+                    if off >= old_suf && !inserted_done {
+                        push_inserted(&mut out, inserted, &carry_marks);
+                        inserted_done = true;
+                    }
+                    out.push(Inline::OpaqueInline { src, raw, name, label, marks });
+                } else {
+                    let end = off + len;
+                    if end <= pre {
+                        out.push(Inline::OpaqueInline { src, raw, name, label, marks });
+                    } else if off >= old_suf {
+                        if !inserted_done {
+                            push_inserted(&mut out, inserted, &carry_marks);
+                            inserted_done = true;
+                        }
+                        out.push(Inline::OpaqueInline { src, raw, name, label, marks });
+                    } else if !inserted_done {
+                        // Labeled opaque node was edited across or deleted: emit replacement text instead of duplicating it.
+                        push_inserted(&mut out, inserted, &carry_marks);
+                        inserted_done = true;
+                    }
+                    off = end;
                 }
-                out.push(Inline::OpaqueInline { src, raw, name, label, marks });
-                off += len;
             }
         }
     }
@@ -3508,7 +3766,6 @@ impl Doc {
         true
     }
 
-    #[allow(dead_code)]
     pub fn set_char_style(&mut self, path: &BlockPath, from: usize, to: usize, style: Option<String>) -> bool {
         if !matches!(self.block_at(path), Some(Block::Paragraph { .. } | Block::Heading { .. })) {
             return false;
@@ -3522,20 +3779,169 @@ impl Doc {
         true
     }
 
+    /// Active character style at the selection or cursor in `path`, if any.
+    pub fn char_style_at(&self, path: &BlockPath, from: usize, to: usize) -> Option<String> {
+        let inlines = match self.block_at(path)? {
+            Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. } => inlines,
+            _ => return None,
+        };
+        let mut off = 0usize;
+        for inl in inlines {
+            match inl {
+                Inline::Text { text, marks } => {
+                    let end = off + text.len();
+                    let hit = if from < to { end > from && off < to } else { off <= from && from <= end };
+                    if hit {
+                        if let Some(cs) = &marks.char_style {
+                            return Some(cs.clone());
+                        }
+                    }
+                    off = end;
+                }
+                Inline::HardBreak { .. } => off += 1,
+                Inline::OpaqueInline { label, .. } => off += label.len(),
+            }
+        }
+        None
+    }
+
+    /// Returns the existing link URL overlapping `from..to` or at cursor `from`.
+    pub fn link_at(&self, path: &BlockPath, from: usize, to: usize) -> Option<String> {
+        let inlines = match self.block_at(path)? {
+            Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. } => inlines,
+            _ => return None,
+        };
+        let mut off = 0usize;
+        for inl in inlines {
+            match inl {
+                Inline::Text { text, marks } => {
+                    let end = off + text.len();
+                    let hit = if from < to { end > from && off < to } else { off <= from && from <= end };
+                    if hit {
+                        if let Some(lm) = &marks.link {
+                            return Some(lm.href.clone());
+                        }
+                    }
+                    off = end;
+                }
+                Inline::HardBreak { .. } => off += 1,
+                Inline::OpaqueInline { label, .. } => off += label.len(),
+            }
+        }
+        None
+    }
+
+    /// Returns the contiguous byte range `(start, end)` of the link run containing cursor `pos`.
+    pub fn link_range_at(&self, path: &BlockPath, pos: usize) -> Option<(usize, usize)> {
+        let inlines = match self.block_at(path)? {
+            Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. } => inlines,
+            _ => return None,
+        };
+        let mut off = 0usize;
+        let mut run: Option<(usize, usize, String)> = None;
+        let mut hit: Option<(usize, usize)> = None;
+        for inl in inlines {
+            match inl {
+                Inline::Text { text, marks } => {
+                    let end = off + text.len();
+                    if let Some(lm) = &marks.link {
+                        match &mut run {
+                            Some((_, r_end, href)) if *r_end == off && *href == lm.href => *r_end = end,
+                            _ => run = Some((off, end, lm.href.clone())),
+                        }
+                        if let Some((a, b, _)) = &run {
+                            if *a <= pos && pos <= *b {
+                                hit = Some((*a, *b));
+                            }
+                        }
+                    } else {
+                        run = None;
+                    }
+                    off = end;
+                }
+                Inline::HardBreak { .. } => {
+                    run = None;
+                    off += 1;
+                }
+                Inline::OpaqueInline { label, .. } => {
+                    if !label.is_empty() {
+                        run = None;
+                        off += label.len();
+                    }
+                }
+            }
+        }
+        hit
+    }
+
+    /// Sets or removes a link on `from..to`. Rejects unsafe URLs via `safe_href`.
+    /// When selection is empty (`from == to`), edits/removes the link at cursor
+    /// or inserts the URL as linked text at `from`, never wrapping the whole paragraph.
     pub fn set_link(&mut self, path: &BlockPath, from: usize, to: usize, href: Option<String>) -> bool {
         if !matches!(self.block_at(path), Some(Block::Paragraph { .. } | Block::Heading { .. })) {
             return false;
         }
+        let next_href = match href.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+            Some(h) => {
+                if !safe_href(h) {
+                    return false;
+                }
+                Some(h.to_owned())
+            }
+            None => None,
+        };
+        let existing_range = if from == to { self.link_range_at(path, from) } else { None };
         let Some(b) = self.block_at_mut(path) else { return false };
         let (Block::Paragraph { src, inlines, .. } | Block::Heading { src, inlines, .. }) = b else { return false };
-        *src = None;
-        let next_href = href.as_deref().map(str::trim).filter(|h| !h.is_empty()).map(str::to_owned);
-        map_range_marks(inlines, from, to, |m| {
-            m.link = next_href.as_ref().map(|h| LinkMark {
-                href: h.clone(),
-                xattrs: m.link.as_ref().map(|old| old.xattrs.clone()).unwrap_or_default(),
+        let total = inlines_text(inlines).len();
+        if from < to {
+            let a = from.min(total);
+            let z = to.min(total);
+            if a >= z {
+                return false;
+            }
+            *src = None;
+            map_range_marks(inlines, a, z, |m| {
+                m.link = next_href.as_ref().map(|h| LinkMark {
+                    href: h.clone(),
+                    xattrs: m.link.as_ref().map(|old| old.xattrs.clone()).unwrap_or_default(),
+                });
             });
-        });
+            return true;
+        }
+        if let Some((a, z)) = existing_range.filter(|(a, z)| a < z) {
+            *src = None;
+            map_range_marks(inlines, a, z, |m| {
+                m.link = next_href.as_ref().map(|h| LinkMark {
+                    href: h.clone(),
+                    xattrs: m.link.as_ref().map(|old| old.xattrs.clone()).unwrap_or_default(),
+                });
+            });
+            return true;
+        }
+        let Some(h) = next_href else {
+            return false;
+        };
+        *src = None;
+        let at = from.min(total);
+        let (mut left, right) = split_inlines_at(std::mem::take(inlines), at);
+        let mut marks = left
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                Inline::Text { marks, .. } => Some(marks.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        marks.link = Some(LinkMark { href: h.clone(), xattrs: vec![("xlink:type".into(), "simple".into())] });
+        Parser::push_text(&mut left, strip_not_xml(&h), &marks);
+        for r in right {
+            match r {
+                Inline::Text { text, marks } => Parser::push_text(&mut left, text, &marks),
+                other => left.push(other),
+            }
+        }
+        *inlines = left;
         true
     }
 
@@ -3627,9 +4033,7 @@ impl Doc {
         };
         match action {
             1 => {
-                let Some(next_style) = self.styles.first_list_style(kind) else {
-                    return None;
-                };
+                let next_style = self.styles.ensure_list_style(kind);
                 if let Some(Block::List { src, xattrs, .. }) = self.blocks.get_mut(top_idx) {
                     *src = None;
                     set_attr(xattrs, "text:style-name", Some(next_style.as_str()), 0);
@@ -3648,11 +4052,9 @@ impl Doc {
                 Some(BlockPath::Top(top_idx))
             }
             _ => {
+                let st = self.styles.ensure_list_style(kind);
                 let b = self.blocks.remove(top_idx);
-                let mut xattrs = Vec::new();
-                if let Some(st) = self.styles.first_list_style(kind) {
-                    xattrs.push(("text:style-name".into(), esc_attr(&st)));
-                }
+                let xattrs = vec![("text:style-name".into(), esc_attr(&st))];
                 self.blocks.insert(
                     top_idx,
                     Block::List { src: None, xattrs, items: vec![ListItem { src: None, xattrs: Vec::new(), header: false, blocks: vec![b] }] },
@@ -3660,6 +4062,344 @@ impl Doc {
                 Some(BlockPath::ListItem { path: Box::new(BlockPath::Top(top_idx)), item: 0, block: 0 })
             }
         }
+    }
+
+    /// Indents (sinks) a list item under the preceding sibling list item.
+    pub fn indent_list_item(&mut self, path: &BlockPath) -> Option<BlockPath> {
+        let BlockPath::ListItem { path: list_path, item, block } = path else { return None };
+        let item = *item;
+        let block = *block;
+        if item == 0 {
+            return None;
+        }
+        let Block::List { src, xattrs, items } = self.block_at_mut(list_path)? else { return None };
+        if item >= items.len() {
+            return None;
+        }
+        *src = None;
+        let list_xattrs = xattrs.clone();
+        let mut moved = items.remove(item);
+        moved.src = None;
+        let prev = &mut items[item - 1];
+        prev.src = None;
+        if let Some(Block::List { src: nsrc, items: nitems, .. }) = prev.blocks.last_mut() {
+            *nsrc = None;
+            let new_item_idx = nitems.len();
+            nitems.push(moved);
+            let nested_list_path = BlockPath::ListItem { path: list_path.clone(), item: item - 1, block: prev.blocks.len() - 1 };
+            Some(BlockPath::ListItem { path: Box::new(nested_list_path), item: new_item_idx, block })
+        } else {
+            let nested_block_idx = prev.blocks.len();
+            prev.blocks.push(Block::List { src: None, xattrs: list_xattrs, items: vec![moved] });
+            let nested_list_path = BlockPath::ListItem { path: list_path.clone(), item: item - 1, block: nested_block_idx };
+            Some(BlockPath::ListItem { path: Box::new(nested_list_path), item: 0, block })
+        }
+    }
+
+    /// Outdents (lifts) a list item up one level into its parent list, or out of
+    /// a top-level list into top-level blocks.
+    pub fn outdent_list_item(&mut self, path: &BlockPath) -> Option<BlockPath> {
+        let BlockPath::ListItem { path: list_path, item, block } = path else { return None };
+        let item = *item;
+        let block = *block;
+        match list_path.as_ref() {
+            BlockPath::ListItem { path: outer_list_path, item: outer_item, block: nested_block_idx } => {
+                let outer_item = *outer_item;
+                let nested_block_idx = *nested_block_idx;
+                let Block::List { src: osrc, items: oitems, .. } = self.block_at_mut(outer_list_path)? else { return None };
+                *osrc = None;
+                let parent_it = oitems.get_mut(outer_item)?;
+                parent_it.src = None;
+                let (lifted, remove_nested) = match parent_it.blocks.get_mut(nested_block_idx)? {
+                    Block::List { src: nsrc, xattrs: nx, items: nitems } => {
+                        if item >= nitems.len() {
+                            return None;
+                        }
+                        *nsrc = None;
+                        let mut lifted = nitems.remove(item);
+                        lifted.src = None;
+                        let trailing: Vec<ListItem> = nitems.drain(item..).collect();
+                        if !trailing.is_empty() {
+                            lifted.blocks.push(Block::List { src: None, xattrs: nx.clone(), items: trailing });
+                        }
+                        (lifted, nitems.is_empty())
+                    }
+                    _ => return None,
+                };
+                if remove_nested {
+                    parent_it.blocks.remove(nested_block_idx);
+                }
+                let insert_at = outer_item + 1;
+                oitems.insert(insert_at, lifted);
+                Some(BlockPath::ListItem { path: outer_list_path.clone(), item: insert_at, block })
+            }
+            BlockPath::Top(top_idx) => {
+                let top_idx = *top_idx;
+                let (xattrs, mut items) = match self.blocks.get(top_idx)? {
+                    Block::List { xattrs, items, .. } if item < items.len() => (xattrs.clone(), items.clone()),
+                    _ => return None,
+                };
+                let mut lifted_it = items.remove(item);
+                let after: Vec<ListItem> = items.drain(item..).collect();
+                let before = items;
+                let mut replacement = Vec::new();
+                if !before.is_empty() {
+                    replacement.push(Block::List { src: None, xattrs: xattrs.clone(), items: before });
+                }
+                let lifted_start = top_idx + replacement.len();
+                for b in &mut lifted_it.blocks {
+                    clear_block_src(b);
+                }
+                let lifted_len = lifted_it.blocks.len();
+                replacement.extend(lifted_it.blocks);
+                if !after.is_empty() {
+                    replacement.push(Block::List { src: None, xattrs, items: after });
+                }
+                self.blocks.splice(top_idx..=top_idx, replacement);
+                Some(BlockPath::Top(lifted_start + block.min(lifted_len.saturating_sub(1))))
+            }
+            _ => None,
+        }
+    }
+
+    /// Adds a column after `after_col` across every row of the table at `table_path`.
+    pub fn table_add_col(&mut self, table_path: &BlockPath, after_col: usize) -> Option<BlockPath> {
+        let style = self.styles.body_style();
+        let Block::Table { src, pre, rows, .. } = self.block_at_mut(table_path)? else { return None };
+        if rows.is_empty() {
+            return None;
+        }
+        *src = None;
+        *pre = None;
+        let at = after_col + 1;
+        for r in rows.iter_mut() {
+            r.src = None;
+            let ins = at.min(r.cells.len());
+            r.cells.insert(
+                ins,
+                TableCell {
+                    src: None,
+                    xattrs: vec![("office:value-type".into(), "string".into())],
+                    blocks: vec![Block::Paragraph {
+                        src: None,
+                        xattrs: Vec::new(),
+                        style: style.clone(),
+                        page_break: false,
+                        quote: false,
+                        placeholder: false,
+                        inlines: Vec::new(),
+                    }],
+                },
+            );
+        }
+        let col = at.min(rows[0].cells.len().saturating_sub(1));
+        Some(BlockPath::TableCell { path: Box::new(table_path.clone()), row: 0, col, block: 0 })
+    }
+
+    /// Deletes column `col_idx` across every row of the table at `table_path`
+    /// (refusing if any row has only one column).
+    pub fn table_del_col(&mut self, table_path: &BlockPath, col_idx: usize) -> Option<BlockPath> {
+        let Block::Table { src, pre, rows, .. } = self.block_at_mut(table_path)? else { return None };
+        if rows.is_empty() || rows.iter().any(|r| r.cells.len() <= 1 || col_idx >= r.cells.len()) {
+            return None;
+        }
+        *src = None;
+        *pre = None;
+        for r in rows.iter_mut() {
+            r.src = None;
+            r.cells.remove(col_idx);
+        }
+        let col = col_idx.min(rows[0].cells.len().saturating_sub(1));
+        Some(BlockPath::TableCell { path: Box::new(table_path.clone()), row: 0, col, block: 0 })
+    }
+
+    /// Splits the text block at `path` at `byte_offset` into two sibling blocks
+    /// (or two sibling list items when inside a list item's final block).
+    pub fn split_block(&mut self, path: &BlockPath, byte_offset: usize) -> Option<BlockPath> {
+        let body_style = self.styles.body_style();
+        let (is_heading, style, quote, left_inlines, right_inlines) = match self.block_at(path)? {
+            Block::Paragraph { style, quote, inlines, .. } => {
+                let (l, r) = split_inlines_at(inlines.clone(), byte_offset);
+                (false, style.clone(), *quote, l, r)
+            }
+            Block::Heading { style, quote, inlines, .. } => {
+                let (l, r) = split_inlines_at(inlines.clone(), byte_offset);
+                (true, style.clone(), *quote, l, r)
+            }
+            _ => return None,
+        };
+        let right_block = if is_heading && right_inlines.is_empty() {
+            Block::Paragraph { src: None, xattrs: Vec::new(), style: body_style, page_break: false, quote: false, placeholder: false, inlines: Vec::new() }
+        } else {
+            Block::Paragraph {
+                src: None,
+                xattrs: Vec::new(),
+                style: if is_heading { body_style } else { style },
+                page_break: false,
+                quote: if is_heading { false } else { quote },
+                placeholder: false,
+                inlines: right_inlines,
+            }
+        };
+        if let Some(b) = self.block_at_mut(path) {
+            match b {
+                Block::Paragraph { src, inlines, placeholder, .. } => {
+                    *src = None;
+                    *placeholder = false;
+                    *inlines = left_inlines;
+                }
+                Block::Heading { src, inlines, .. } => {
+                    *src = None;
+                    *inlines = left_inlines;
+                }
+                _ => return None,
+            }
+        }
+        self.insert_sibling_after(path, right_block)
+    }
+
+    fn insert_sibling_after(&mut self, path: &BlockPath, next_block: Block) -> Option<BlockPath> {
+        match path {
+            BlockPath::Top(i) => {
+                let at = (*i + 1).min(self.blocks.len());
+                self.blocks.insert(at, next_block);
+                Some(BlockPath::Top(at))
+            }
+            BlockPath::ListItem { path: lp, item, block } => {
+                let Block::List { src, items, .. } = self.block_at_mut(lp)? else { return None };
+                *src = None;
+                let it = items.get_mut(*item)?;
+                it.src = None;
+                if *block + 1 == it.blocks.len() {
+                    let at = (*item + 1).min(items.len());
+                    items.insert(at, ListItem { src: None, xattrs: Vec::new(), header: false, blocks: vec![next_block] });
+                    Some(BlockPath::ListItem { path: lp.clone(), item: at, block: 0 })
+                } else {
+                    let at = (*block + 1).min(it.blocks.len());
+                    it.blocks.insert(at, next_block);
+                    Some(BlockPath::ListItem { path: lp.clone(), item: *item, block: at })
+                }
+            }
+            BlockPath::TableCell { path: tp, row, col, block } => {
+                let Block::Table { src, rows, .. } = self.block_at_mut(tp)? else { return None };
+                *src = None;
+                let r = rows.get_mut(*row)?;
+                r.src = None;
+                let c = r.cells.get_mut(*col)?;
+                c.src = None;
+                let at = (*block + 1).min(c.blocks.len());
+                c.blocks.insert(at, next_block);
+                Some(BlockPath::TableCell { path: tp.clone(), row: *row, col: *col, block: at })
+            }
+            BlockPath::Section { path: sp, block } => {
+                let Block::Section { src, blocks, .. } = self.block_at_mut(sp)? else { return None };
+                *src = None;
+                let at = (*block + 1).min(blocks.len());
+                blocks.insert(at, next_block);
+                Some(BlockPath::Section { path: sp.clone(), block: at })
+            }
+        }
+    }
+
+    /// Pastes plain multi-line text or rich HTML at `from..to` in the block at `path`,
+    /// splitting multi-paragraph content into separate ODF paragraphs/items and
+    /// preserving inline formatting (`strong`, `em`, `underline`, `strike`, safe links).
+    /// Returns the resulting `(cursor_path, caret_byte_offset)`.
+    pub fn paste_rich(&mut self, path: &BlockPath, from: usize, to: usize, raw: &str) -> Option<(BlockPath, usize)> {
+        if raw.is_empty() {
+            return None;
+        }
+        let body_style = self.styles.body_style();
+        let (style, quote, orig_inlines) = match self.block_at(path)? {
+            Block::Paragraph { style, quote, inlines, .. } => (style.clone(), *quote, inlines.clone()),
+            Block::Heading { style, quote, inlines, .. } => (style.clone(), *quote, inlines.clone()),
+            _ => return None,
+        };
+        let total = inlines_text(&orig_inlines).len();
+        let a = from.min(total);
+        let z = to.max(a).min(total);
+        let (prefix, rest) = split_inlines_at(orig_inlines, a);
+        let (_, suffix) = split_inlines_at(rest, z - a);
+        let base_marks = prefix
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                Inline::Text { marks, .. } => Some(marks.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let mut paras = parse_paste_paragraphs(raw, &base_marks);
+        if paras.is_empty() {
+            return None;
+        }
+        if paras.len() == 1 {
+            let p0 = paras.remove(0);
+            let inserted_len = inlines_text(&p0).len();
+            let mut merged = prefix;
+            append_inlines(&mut merged, p0);
+            append_inlines(&mut merged, suffix);
+            if let Some(b) = self.block_at_mut(path) {
+                match b {
+                    Block::Paragraph { src, inlines, placeholder, .. } => {
+                        *src = None;
+                        *placeholder = false;
+                        *inlines = merged;
+                    }
+                    Block::Heading { src, inlines, .. } => {
+                        *src = None;
+                        *inlines = merged;
+                    }
+                    _ => return None,
+                }
+            }
+            return Some((path.clone(), a + inserted_len));
+        }
+        let first_p = paras.remove(0);
+        let last_p = paras.pop().unwrap();
+        let last_caret = inlines_text(&last_p).len();
+        let mut head_inlines = prefix;
+        append_inlines(&mut head_inlines, first_p);
+        if let Some(b) = self.block_at_mut(path) {
+            match b {
+                Block::Paragraph { src, inlines, placeholder, .. } => {
+                    *src = None;
+                    *placeholder = false;
+                    *inlines = head_inlines;
+                }
+                Block::Heading { src, inlines, .. } => {
+                    *src = None;
+                    *inlines = head_inlines;
+                }
+                _ => return None,
+            }
+        }
+        let mut cur_path = path.clone();
+        let new_style = style.or(body_style);
+        for mid in paras {
+            let blk = Block::Paragraph {
+                src: None,
+                xattrs: Vec::new(),
+                style: new_style.clone(),
+                page_break: false,
+                quote,
+                placeholder: false,
+                inlines: mid,
+            };
+            cur_path = self.insert_sibling_after(&cur_path, blk)?;
+        }
+        let mut tail_inlines = last_p;
+        append_inlines(&mut tail_inlines, suffix);
+        let last_blk = Block::Paragraph {
+            src: None,
+            xattrs: Vec::new(),
+            style: new_style,
+            page_break: false,
+            quote,
+            placeholder: false,
+            inlines: tail_inlines,
+        };
+        let end_path = self.insert_sibling_after(&cur_path, last_blk)?;
+        Some((end_path, last_caret))
     }
 
     pub fn add_list_item(&mut self, list_top: usize, after_item: usize) -> Option<BlockPath> {
@@ -3848,6 +4588,261 @@ pub fn top_index(p: &BlockPath) -> usize {
     }
 }
 
+fn clear_block_src(b: &mut Block) {
+    match b {
+        Block::Paragraph { src, .. }
+        | Block::Heading { src, .. }
+        | Block::List { src, .. }
+        | Block::Table { src, .. }
+        | Block::Section { src, .. }
+        | Block::OpaqueBlock { src, .. } => *src = None,
+    }
+}
+
+fn append_inlines(dst: &mut Vec<Inline>, src: Vec<Inline>) {
+    for inl in src {
+        match inl {
+            Inline::Text { text, marks } => Parser::push_text(dst, text, &marks),
+            other => dst.push(other),
+        }
+    }
+}
+
+/// Splits an inline run list at UTF-8 byte offset `at` into `(left, right)`.
+fn split_inlines_at(inlines: Vec<Inline>, at: usize) -> (Vec<Inline>, Vec<Inline>) {
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let mut off = 0usize;
+    for inl in inlines {
+        match inl {
+            Inline::Text { text, marks } => {
+                let end = off + text.len();
+                if end <= at {
+                    Parser::push_text(&mut left, text, &marks);
+                } else if off >= at {
+                    Parser::push_text(&mut right, text, &marks);
+                } else {
+                    let cut = clamp_char_boundary(&text, at - off);
+                    if cut > 0 {
+                        Parser::push_text(&mut left, text[..cut].to_owned(), &marks);
+                    }
+                    if cut < text.len() {
+                        Parser::push_text(&mut right, text[cut..].to_owned(), &marks);
+                    }
+                }
+                off = end;
+            }
+            Inline::HardBreak { src, marks } => {
+                if off < at {
+                    left.push(Inline::HardBreak { src, marks });
+                } else {
+                    right.push(Inline::HardBreak { src, marks });
+                }
+                off += 1;
+            }
+            Inline::OpaqueInline { src, raw, name, label, marks } => {
+                let len = label.len();
+                if off + len <= at {
+                    left.push(Inline::OpaqueInline { src, raw, name, label, marks });
+                } else {
+                    right.push(Inline::OpaqueInline { src, raw, name, label, marks });
+                }
+                off += len;
+            }
+        }
+    }
+    (left, right)
+}
+
+fn has_closing_tag(haystack: &str, lower_tag: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let tb = lower_tag.as_bytes();
+    let mut i = 0;
+    while i + 2 + tb.len() < hb.len() {
+        if hb[i] == b'<' && hb[i + 1] == b'/' {
+            let start = i + 2;
+            let end = start + tb.len();
+            if hb[start..end].eq_ignore_ascii_case(tb) {
+                let mut k = end;
+                while k < hb.len() && hb[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < hb.len() && hb[k] == b'>' {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns true if `s` contains an actual HTML formatting/block tag (`<tag>...</tag>`,
+/// `<br>`, `<br/>`) rather than ordinary text or code like `Option<Span>`, `Request<B>`,
+/// or `#include <span>`.
+fn looks_like_html_fragment(s: &str) -> bool {
+    const TAGS: &[&str] = &[
+        "p", "div", "br", "li", "ul", "ol", "h1", "h2", "h3", "h4", "h5", "h6",
+        "b", "strong", "i", "em", "u", "s", "del", "a", "span", "blockquote",
+        "pre", "code", "table", "tr", "td", "th",
+    ];
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            let closing = j < bytes.len() && bytes[j] == b'/';
+            if closing {
+                j += 1;
+            }
+            let name_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            if !closing && j > name_start && j < bytes.len() {
+                let delim = bytes[j];
+                if (delim == b'>' || delim == b'/' || delim.is_ascii_whitespace()) && s[j..].contains('>') {
+                    let tag = &s[name_start..j];
+                    let lower = tag.to_ascii_lowercase();
+                    if TAGS.contains(&lower.as_str()) {
+                        // Every tag except void `<br>` must have a matching closing tag so
+                        // code generics (`Option<Span>`, `Request<B>`) and C++ headers
+                        // (`#include <span>`) always paste verbatim as plain text.
+                        if lower == "br" && tag == "br" {
+                            return true;
+                        }
+                        if lower != "br" && has_closing_tag(&s[j..], &lower) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Parses plain multi-line text or simple HTML paste fragments into paragraph inline lists.
+fn parse_paste_paragraphs(raw: &str, base: &Marks) -> Vec<Vec<Inline>> {
+    let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
+    if !looks_like_html_fragment(&norm) {
+        return norm
+            .split('\n')
+            .map(|line| {
+                let mut v = Vec::new();
+                if !line.is_empty() {
+                    Parser::push_text(&mut v, strip_not_xml(line), base);
+                }
+                v
+            })
+            .collect();
+    }
+    // Lightweight HTML fragment parser for clipboard paste: tracks inline formatting
+    // tags and splits block tags into separate paragraphs, discarding scripts/styles.
+    let mut paras: Vec<Vec<Inline>> = vec![Vec::new()];
+    let mut stack: Vec<(String, Marks)> = vec![(String::new(), base.clone())];
+    let mut skip_depth = 0usize;
+    let mut i = 0usize;
+    let bytes = norm.as_bytes();
+    let push_para = |paras: &mut Vec<Vec<Inline>>| {
+        if !paras.last().is_some_and(Vec::is_empty) {
+            paras.push(Vec::new());
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(gt_rel) = norm[i..].find('>') {
+                let tag_raw = &norm[i + 1..i + gt_rel];
+                i += gt_rel + 1;
+                let trimmed = tag_raw.trim();
+                if trimmed.is_empty() || trimmed.starts_with('!') || trimmed.starts_with('?') {
+                    continue;
+                }
+                let closing = trimmed.starts_with('/');
+                let body = trimmed.trim_start_matches('/').trim_end_matches('/').trim();
+                let name = body.split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("").to_ascii_lowercase();
+                if matches!(name.as_str(), "script" | "style" | "head") {
+                    if closing {
+                        skip_depth = skip_depth.saturating_sub(1);
+                    } else if !trimmed.ends_with('/') {
+                        skip_depth += 1;
+                    }
+                    continue;
+                }
+                if skip_depth > 0 {
+                    continue;
+                }
+                if name == "br" {
+                    let m = stack.last().map(|(_, m)| m.clone()).unwrap_or_default();
+                    paras.last_mut().unwrap().push(Inline::HardBreak { src: None, marks: m });
+                    continue;
+                }
+                if matches!(name.as_str(), "p" | "div" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "tr") {
+                    push_para(&mut paras);
+                    continue;
+                }
+                if closing {
+                    if let Some(pos) = stack.iter().rposition(|(n, _)| n == &name) {
+                        if pos > 0 {
+                            stack.truncate(pos);
+                        }
+                    }
+                } else if !trimmed.ends_with('/') {
+                    let mut m = stack.last().map(|(_, m)| m.clone()).unwrap_or_default();
+                    match name.as_str() {
+                        "b" | "strong" => m.strong = Some(default_fmt_props(InlineFmt::Strong)),
+                        "i" | "em" => m.em = Some(default_fmt_props(InlineFmt::Em)),
+                        "u" => m.underline = Some(default_fmt_props(InlineFmt::Underline)),
+                        "s" | "del" | "strike" => m.strike = Some(default_fmt_props(InlineFmt::Strike)),
+                        "a" => {
+                            if let Some(href) = html_attr_href(body).filter(|h| safe_href(h)) {
+                                m.link = Some(LinkMark { href, xattrs: vec![("xlink:type".into(), "simple".into())] });
+                            }
+                        }
+                        _ => {}
+                    }
+                    stack.push((name, m));
+                }
+                continue;
+            }
+        }
+        let next_lt = if bytes[i] == b'<' {
+            // Unclosed '<' with no matching '>': emit '<' as literal text and advance past it.
+            norm[i + 1..].find('<').map_or(bytes.len(), |r| i + 1 + r)
+        } else {
+            norm[i..].find('<').map_or(bytes.len(), |r| i + r)
+        };
+        if skip_depth == 0 {
+            let chunk = decode(&norm[i..next_lt]);
+            let cleaned = strip_not_xml(&collapse_ws(&chunk));
+            if !cleaned.is_empty() && !(cleaned == " " && paras.last().is_some_and(Vec::is_empty)) {
+                let m = stack.last().map(|(_, m)| m.clone()).unwrap_or_default();
+                Parser::push_text(paras.last_mut().unwrap(), cleaned, &m);
+            }
+        }
+        i = next_lt;
+    }
+    if paras.len() > 1 && paras.last().is_some_and(Vec::is_empty) {
+        paras.pop();
+    }
+    paras
+}
+
+fn html_attr_href(tag_body: &str) -> Option<String> {
+    let lower = tag_body.to_ascii_lowercase();
+    let idx = lower.find("href=")?;
+    let rest = tag_body[idx + 5..].trim_start();
+    if let Some(q) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+        let after = &rest[1..];
+        let end = after.find(q)?;
+        Some(decode(&after[..end]))
+    } else {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        Some(decode(&rest[..end]))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3971,6 +4966,29 @@ mod tests {
         assert!(matches!(&inlines[0], Inline::Text { text, .. } if text == "Hi"));
         assert!(matches!(&inlines[1], Inline::OpaqueInline { label, .. } if label == "1"));
         assert!(matches!(&inlines[2], Inline::Text { text, .. } if text == " world"));
+
+        // Replacing a labeled opaque inline adjacent to identical characters must not drop user text.
+        let mut rep = vec![
+            Inline::Text { text: "ab".into(), marks: Marks::default() },
+            Inline::OpaqueInline { src: None, raw: "<text:note><text:note-citation>b</text:note-citation></text:note>".into(), name: "text:note".into(), label: "b".into(), marks: Marks::default() },
+            Inline::Text { text: "c".into(), marks: Marks::default() },
+        ];
+        replace_inlines_text(&mut rep, "abZc");
+        let joined: String = rep.iter().map(|inl| match inl {
+            Inline::Text { text, .. } => text.as_str(),
+            Inline::HardBreak { .. } => "\n",
+            Inline::OpaqueInline { label, .. } => label.as_str(),
+        }).collect();
+        assert_eq!(joined, "abZc", "replacing a labeled opaque inline must not drop replacement text");
+
+        // Plain code with angle brackets must not be mistaken for HTML during paste.
+        let plain_code = parse_paste_paragraphs("Vec<String> v;\nlet x = 1;", &Marks::default());
+        assert_eq!(plain_code.len(), 2, "newlines must be preserved for plain text with generics");
+        assert!(matches!(&plain_code[0][0], Inline::Text { text, .. } if text == "Vec<String> v;"));
+        assert!(matches!(&plain_code[1][0], Inline::Text { text, .. } if text == "let x = 1;"));
+        let c_inc = parse_paste_paragraphs("#include <stdio.h>\nint main() {}", &Marks::default());
+        assert_eq!(c_inc.len(), 2);
+        assert!(matches!(&c_inc[0][0], Inline::Text { text, .. } if text == "#include <stdio.h>"));
     }
 
     #[test]
@@ -4080,7 +5098,8 @@ mod tests {
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs.get("text:bookmark \"real\""), Some(&1));
 
-        // 3. replace_inlines_text preserves opaque inlines (footnotes, fields) across edits and clearing.
+        // 3. replace_inlines_text preserves opaque inlines on adjacent edits and cleanly drops
+        // labeled opaque nodes when edited across or cleared, while always keeping zero-width markers.
         let mut inlines = vec![
             Inline::Text { text: "in 2021".into(), marks: Marks::default() },
             Inline::OpaqueInline {
@@ -4091,11 +5110,26 @@ mod tests {
                 marks: Marks::default(),
             },
             Inline::Text { text: " world".into(), marks: Marks::default() },
+            Inline::OpaqueInline {
+                src: None,
+                raw: "<text:bookmark text:name=\"bm1\"/>".into(),
+                name: "text:bookmark".into(),
+                label: String::new(),
+                marks: Marks::default(),
+            },
         ];
+        // Deleting the text '1' from "2021" (leaving the footnote '1') keeps the footnote intact.
+        replace_inlines_text(&mut inlines, "in 2021 world");
+        assert_eq!(inlines_text(&inlines), "in 2021 world");
+        assert!(inlines.iter().any(|i| matches!(i, Inline::OpaqueInline { name, .. } if name == "text:note")), "footnote must survive adjacent edit");
+        // Deleting across the footnote removes it cleanly without duplicating its label.
         replace_inlines_text(&mut inlines, "in 202 world");
-        assert!(inlines.iter().any(|i| matches!(i, Inline::OpaqueInline { name, .. } if name == "text:note")), "footnote must not be dropped");
+        assert_eq!(inlines_text(&inlines), "in 202 world");
+        assert!(!inlines.iter().any(|i| matches!(i, Inline::OpaqueInline { name, .. } if name == "text:note")), "deleted footnote must not be duplicated");
+        // Clearing text preserves zero-width opaque markers (bookmarks, images, annotations).
         replace_inlines_text(&mut inlines, "");
-        assert!(inlines.iter().any(|i| matches!(i, Inline::OpaqueInline { name, .. } if name == "text:note")), "clearing text preserves opaque inlines");
+        assert_eq!(inlines_text(&inlines), "");
+        assert!(inlines.iter().any(|i| matches!(i, Inline::OpaqueInline { name, .. } if name == "text:bookmark")), "clearing text preserves zero-width opaque inlines");
 
         // 4. toggle_top_list converts between bullet and numbered instead of unwrapping.
         let mut doc = parse_fodt(BLANK_FODT).unwrap();
@@ -4169,11 +5203,168 @@ mod tests {
             );
         let md = to_markdown(&md_src);
         assert!(md.contains("A **bold** "), "{md}");
-        assert!(md.contains("[x\\]y](https://ex.org/a(1\\))"), "{md}");
+        assert!(md.contains("[x\\]y](https://ex.org/a%281%29)"), "{md}");
         assert!(md.contains("| L1<br>L2<br>- a\\|b |"), "{md}");
         // 8. render_html honors quote on Heading and preserves repeated spaces/tabs.
         let html = render_html(&md_src, "T", false).unwrap();
         assert!(html.contains("lw-quote"), "{html}");
         assert!(html.contains("&nbsp;"), "{html}");
+    }
+
+    #[test]
+    fn phase3c_writer_links_opaques_markdown_lists_tables_split_and_paste() {
+        // 1. set_link rejects unsafe URLs, never wraps whole paragraph on empty selection,
+        // and edits existing link at cursor; link_at pre-fills existing href.
+        let mut doc = parse_fodt(BLANK_FODT).unwrap();
+        let p0 = doc.first_editable_path().unwrap();
+        assert!(doc.set_block_text(&p0, "Hello world"));
+        assert!(!doc.set_link(&p0, 0, 5, Some("javascript:alert(1)".into())));
+        assert!(!doc.set_link(&p0, 0, 5, Some("file:///etc/passwd".into())));
+        assert!(!doc.set_link(&p0, 0, 5, Some("data:text/html,hi".into())));
+        // Empty selection inserts URL at cursor instead of wrapping the entire paragraph.
+        assert!(doc.set_link(&p0, 6, 6, Some("https://example.org".into())));
+        if let Some(Block::Paragraph { inlines, .. }) = doc.block_at(&p0) {
+            assert_eq!(inlines_text(inlines), "Hello https://example.orgworld");
+            assert!(inlines[0] == Inline::Text { text: "Hello ".into(), marks: Marks::default() });
+        }
+        assert_eq!(doc.link_at(&p0, 8, 8).as_deref(), Some("https://example.org"));
+        // Updating link at empty cursor inside the link replaces its href without wrapping surrounding text.
+        assert!(doc.set_link(&p0, 8, 8, Some("https://urbit.org".into())));
+        assert_eq!(doc.link_at(&p0, 8, 8).as_deref(), Some("https://urbit.org"));
+        assert_eq!(doc.link_at(&p0, 0, 0), None);
+
+        // 2. replace_inlines_text with multi-char labeled OpaqueInline never duplicates or shifts.
+        let mut inlines = vec![
+            Inline::Text { text: "See ".into(), marks: Marks::default() },
+            Inline::OpaqueInline {
+                src: None,
+                raw: "<text:sequence>Fig 1</text:sequence>".into(),
+                name: "text:sequence".into(),
+                label: "Fig 1".into(),
+                marks: Marks::default(),
+            },
+            Inline::Text { text: " now".into(), marks: Marks::default() },
+        ];
+        replace_inlines_text(&mut inlines, "See Fig 2 now");
+        assert_eq!(inlines_text(&inlines), "See Fig 2 now");
+        assert!(!inlines.iter().any(|i| matches!(i, Inline::OpaqueInline { .. })));
+
+        // 3. to_markdown escapes Markdown/HTML special characters and percent-encodes URL spaces & parens.
+        let md_esc_src = BLANK_FODT.replace(
+            "<text:p text:style-name=\"Text_20_body\"/>",
+            r#"<text:p>*star* _under_ `code` &lt;script&gt; <text:a xlink:href="https://ex.org/a b(1)">[lbl]</text:a></text:p>"#,
+        );
+        let md = to_markdown(&md_esc_src);
+        assert!(md.contains("\\*star\\* \\_under\\_ \\`code\\` &lt;script&gt;"), "{md}");
+        assert!(md.contains("[\\[lbl\\]](https://ex.org/a%20b%281%29)"), "{md}");
+
+        // 4. toggle_top_list synthesizes a real numbered list style when document has no list styles.
+        let bare = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" office:version="1.4" office:mimetype="application/vnd.oasis.opendocument.text">
+ <office:automatic-styles/>
+ <office:body><office:text><text:p>One</text:p></office:text></office:body>
+</office:document>"#;
+        let mut bare_doc = parse_fodt(bare).unwrap();
+        assert!(bare_doc.styles.first_list_style("number").is_none());
+        let lp = bare_doc.toggle_top_list(0, "number").expect("must synthesize numbered list style");
+        assert!(matches!(lp, BlockPath::ListItem { .. }));
+        let saved_bare = serialize_fodt(&bare_doc).unwrap();
+        assert!(saved_bare.contains("style:num-format=\"1\""), "{saved_bare}");
+        let reparsed = parse_fodt(&saved_bare).unwrap();
+        assert!(reparsed.styles.first_list_style("number").is_some());
+
+        // 5. Visible "Kept from LibreOffice" placeholders for embedded images and annotations.
+        let media_src = BLANK_FODT.replace(
+            "<text:p text:style-name=\"Text_20_body\"/>",
+            r#"<text:p>Before<draw:frame draw:name="Pic1"><draw:image xlink:href="Pictures/a.png"/></draw:frame><office:annotation><text:p>Review me</text:p></office:annotation> after</text:p>"#,
+        );
+        let media_doc = parse_fodt(&media_src).unwrap();
+        let mp = media_doc.first_editable_path().unwrap();
+        if let Some(Block::Paragraph { inlines, .. }) = media_doc.block_at(&mp) {
+            assert_eq!(inlines_text(inlines), "Before after", "placeholders must not pollute editable text");
+        }
+        let media_html = render_html(&media_src, "Media", false).unwrap();
+        assert!(media_html.contains("Kept from LibreOffice (image)"), "{media_html}");
+        assert!(media_html.contains("Kept from LibreOffice (comment): Review me"), "{media_html}");
+
+        // 6. List indent / outdent.
+        let mut ldoc = parse_fodt(BLANK_FODT).unwrap();
+        let p0 = ldoc.first_editable_path().unwrap();
+        ldoc.set_block_text(&p0, "First");
+        let li0 = ldoc.toggle_top_list(top_index(&p0), "bullet").unwrap();
+        let li1 = ldoc.add_list_item(top_index(&li0), 0).unwrap();
+        ldoc.set_block_text(&li1, "Second");
+        let indented = ldoc.indent_list_item(&li1).expect("second item indents under first");
+        assert!(matches!(indented, BlockPath::ListItem { ref path, .. } if matches!(path.as_ref(), BlockPath::ListItem { .. })));
+        let outdented = ldoc.outdent_list_item(&indented).expect("nested item outdents back to parent list");
+        assert!(matches!(outdented, BlockPath::ListItem { ref path, item: 1, .. } if matches!(path.as_ref(), BlockPath::Top(_))));
+        let lifted = ldoc.outdent_list_item(&outdented).expect("top-level item outdents out of list");
+        assert!(matches!(lifted, BlockPath::Top(_)));
+
+        // 7. Table column add / delete.
+        let mut tdoc = parse_fodt(BLANK_FODT).unwrap();
+        let tp_cell = tdoc.insert_table_after(0, 2, 2);
+        let tbl_path = match &tp_cell {
+            BlockPath::TableCell { path, .. } => (**path).clone(),
+            _ => panic!("expected table cell"),
+        };
+        let added_c = tdoc.table_add_col(&tbl_path, 0).expect("add col");
+        assert!(matches!(added_c, BlockPath::TableCell { col: 1, .. }));
+        if let Some(Block::Table { rows, .. }) = tdoc.block_at(&tbl_path) {
+            assert_eq!(rows[0].cells.len(), 3);
+            assert_eq!(rows[1].cells.len(), 3);
+        }
+        assert!(tdoc.table_del_col(&tbl_path, 1).is_some());
+        assert!(tdoc.table_del_col(&tbl_path, 0).is_some());
+        assert!(tdoc.table_del_col(&tbl_path, 0).is_none(), "cannot delete last column");
+        let t_xml = serialize_fodt(&tdoc).unwrap();
+        assert!(t_xml.contains("<table:table-column/>"), "{t_xml}");
+
+        // 8. split_block and paste_rich (multi-paragraph plain text and rich HTML).
+        let mut sdoc = parse_fodt(BLANK_FODT).unwrap();
+        let init_blocks = sdoc.blocks.len();
+        let sp0 = sdoc.first_editable_path().unwrap();
+        let sp0_idx = top_index(&sp0);
+        sdoc.set_block_text(&sp0, "Hello world");
+        let sp1 = sdoc.split_block(&sp0, 5).expect("split at offset 5");
+        assert_eq!(sdoc.blocks.len(), init_blocks + 1);
+        if let (Some(Block::Paragraph { inlines: a, .. }), Some(Block::Paragraph { inlines: b, .. })) = (sdoc.block_at(&sp0), sdoc.block_at(&sp1)) {
+            assert_eq!(inlines_text(a), "Hello");
+            assert_eq!(inlines_text(b), " world");
+        }
+        let (pasted_end, caret) = sdoc.paste_rich(&sp0, 5, 5, "<p> <b>one</b></p><p><i>two</i> <a href=\"https://ok.example\">ok</a> <a href=\"javascript:bad\">bad</a></p>").unwrap();
+        assert_eq!(sdoc.blocks.len(), init_blocks + 2);
+        assert_eq!(pasted_end, BlockPath::Top(sp0_idx + 1));
+        assert!(caret > 0);
+        let pasted_xml = serialize_fodt(&sdoc).unwrap();
+        assert!(pasted_xml.contains("https://ok.example") && !pasted_xml.contains("javascript:bad"), "{pasted_xml}");
+        assert!(pasted_xml.contains("fo:font-weight=\"bold\"") && pasted_xml.contains("fo:font-style=\"italic\""), "{pasted_xml}");
+
+        // 9. Stray unclosed '<' in HTML paste must terminate without looping.
+        let paras_lt = parse_paste_paragraphs("<strong>a</strong> < b", &Marks::default());
+        assert_eq!(paras_lt.len(), 1);
+        assert_eq!(inlines_text(&paras_lt[0]), "a < b");
+
+        // 10. Code generics and headers (<B>, <S>, <a>, Option<Span>, Vec<Table>, #include <span>)
+        // must not trigger HTML paste mode without a matching closing tag.
+        let rust_generics = parse_paste_paragraphs(
+            "fn call(req: Request<B>) {\n    serialize::<S>();\n}",
+            &Marks::default(),
+        );
+        assert_eq!(rust_generics.len(), 3);
+        assert_eq!(inlines_text(&rust_generics[0]), "fn call(req: Request<B>) {");
+        assert_eq!(inlines_text(&rust_generics[1]), "    serialize::<S>();");
+        assert_eq!(inlines_text(&rust_generics[2]), "}");
+        let lower_generic = parse_paste_paragraphs("fn id<a>(x: a) -> a", &Marks::default());
+        assert_eq!(lower_generic.len(), 1);
+        assert_eq!(inlines_text(&lower_generic[0]), "fn id<a>(x: a) -> a");
+        let span_code = parse_paste_paragraphs(
+            "fn span(&self) -> Option<Span> {\n    self.span\n}\n#include <span>\nVec<Table>",
+            &Marks::default(),
+        );
+        assert_eq!(span_code.len(), 5);
+        assert_eq!(inlines_text(&span_code[0]), "fn span(&self) -> Option<Span> {");
+        assert_eq!(inlines_text(&span_code[3]), "#include <span>");
+        assert_eq!(inlines_text(&span_code[4]), "Vec<Table>");
     }
 }
