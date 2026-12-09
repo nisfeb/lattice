@@ -82,7 +82,10 @@ pub fn untar_end(u: &[u8]) -> Result<(Vec<(String, String)>, bool), String> {
     while let Some(head_end) = off.checked_add(512).filter(|&e| e <= u.len()) {
         let h = &u[off..head_end];
         if h.iter().all(|&b| b == 0) {
-            end = true;
+            // POSIX tar requires two consecutive 512-byte zero blocks as EOF.
+            if u.get(head_end..head_end + 512).is_some_and(|h2| h2.iter().all(|&b| b == 0)) {
+                end = true;
+            }
             break;
         }
         let sum: u64 = h.iter().enumerate().map(|(i, &b)| if (148..156).contains(&i) { 32 } else { u64::from(b) }).sum();
@@ -277,16 +280,57 @@ pub struct Archive {
     pub warnings: Vec<String>,
 }
 
+/// What an archive lacks of what its export (`manifest.json`) meant to write.
+pub fn shortfall(manifest_json: Option<&str>, npages: usize, know_json: Option<&str>) -> Vec<String> {
+    let Some(raw) = manifest_json else { return Vec::new() };
+    let Ok(m) = serde_json::from_str::<Value>(raw) else {
+        return vec!["manifest.json is unreadable, so the archive cannot be checked against its export".into()];
+    };
+    let Some(obj) = m.as_object() else {
+        return vec!["manifest.json is unreadable, so the archive cannot be checked against its export".into()];
+    };
+    let mut out = Vec::new();
+    let missing: Vec<&str> = obj
+        .get("missing")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let page_missing = missing.iter().filter(|&&x| x != "the memories" && x != "the share modes").count();
+    if let Some(pages) = obj.get("pages").and_then(Value::as_u64) {
+        let meant = (pages as usize).saturating_sub(page_missing);
+        if npages < meant {
+            out.push(format!("it holds {npages} of the {meant} pages its export wrote"));
+        }
+    }
+    if let Some(mems) = obj.get("memories").and_then(Value::as_u64) {
+        let have = know_json
+            .and_then(|kj| serde_json::from_str::<Value>(kj).ok())
+            .and_then(|v| v.get("items").and_then(Value::as_array).map(Vec::len))
+            .unwrap_or(0);
+        if have < mems as usize {
+            out.push(format!("it holds {have} of the {mems} memories its export wrote"));
+        }
+    }
+    if !missing.is_empty() {
+        let more = if missing.len() > 5 { format!(" and {} more", missing.len() - 5) } else { String::new() };
+        out.push(format!("its export could not read: {}{more}", missing.iter().take(5).copied().collect::<Vec<_>>().join(", ")));
+    }
+    out
+}
+
 /// Builds an `Archive` from already-extracted tar `(name, text)` entries.
 pub(crate) fn read_entries(entries: Vec<(String, String)>) -> Result<Archive, String> {
     let mut a = Archive::default();
+    let mut manifest: Option<String> = None;
     for (name, text) in entries {
-        let mut json = |what: &str, lost: &str| serde_json::from_str::<Value>(&text).unwrap_or_else(|_| {
+        let bare = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let mut json = |what: &str, lost: &str| serde_json::from_str::<Value>(bare).unwrap_or_else(|_| {
             a.warnings.push(format!("{what} is unreadable, so {lost}"));
             Value::Null
         });
         match name.as_str() {
-            "know.json" => a.know = Some(text),
+            "know.json" => a.know = Some(bare.to_owned()),
+            "manifest.json" => manifest = Some(bare.to_owned()),
             "share.json" => a.share = json("share.json", "pages will come back private"),
             "names.json" => a.names = json("names.json", "display names will not come back"),
             "sensitive.json" => a.sensitive = json("sensitive.json", "sensitive marks will not come back"),
@@ -308,6 +352,7 @@ pub(crate) fn read_entries(entries: Vec<(String, String)>) -> Result<Archive, St
     if a.page_files == 0 && a.know.is_none() {
         return Err("that archive has no pages/ and no know.json in it".into());
     }
+    a.warnings.extend(shortfall(manifest.as_deref(), a.page_files, a.know.as_deref()));
     Ok(a)
 }
 
@@ -370,6 +415,9 @@ pub fn question(a: &Archive) -> String {
     let publish = would_publish(a);
     let mut msg = format!("Restore {} page(s){}?", a.page_files, if a.know.is_some() { " and the memories" } else { "" });
     msg += " Anything already there is overwritten, and the version replaced stays in that page's history.";
+    if !a.warnings.is_empty() {
+        msg += &format!("\n\nArchive warnings:\n{}", a.warnings.iter().map(|w| format!("  - {w}")).collect::<Vec<_>>().join("\n"));
+    }
     if !publish.is_empty() {
         msg += &format!("\n\nThis will publish {} page(s):\n{}", publish.len(), publish.iter().map(|(n, m)| format!("  {n} ({m})")).collect::<Vec<_>>().join("\n"));
         msg += "\n\nOnce published, deletion is not assured. Anyone who has read these pages can keep a copy, and the network may go on serving them after you unpublish or delete them.";
@@ -533,6 +581,37 @@ mod tests {
         // huge year or time fields do not panic in da_to_unix
         assert_eq!(da_to_unix("~9223372036854775807.1.1..0.0.0", 42), 42);
         assert_eq!(da_to_unix("~2026.1.1..9223372036854775807.0.0", 42), 42);
+    }
+
+    #[test]
+    fn phase3d_vault_manifest_shortfall_bom_and_double_zero_eof() {
+        let f = |name: &str, text: &str| File { name: name.into(), body: text.as_bytes().to_vec(), mtime: 0 };
+        // UTF-8 BOM on control JSON files is stripped cleanly, and manifest shortfall is flagged in warnings.
+        let t = tar(&[
+            f("pages/only.md", "hi"),
+            f("manifest.json", "\u{feff}{\"pages\":3,\"memories\":2,\"missing\":[\"lost/a\"]}"),
+            f("know.json", "\u{feff}{\"items\":[{\"key\":\"/k/one\",\"body\":\"b\",\"tags\":[\"t\"],\"updated\":\"\"}]}"),
+            f("share.json", "\u{feff}{\"only\":\"urbit\"}"),
+            f("names.json", "\u{feff}{\"only\":\"Only\"}"),
+            f("sensitive.json", "\u{feff}[\"only\"]"),
+        ]);
+        let a = read(&t).unwrap();
+        assert_eq!(a.pages.len(), 1);
+        assert!(a.know.is_some());
+        assert_eq!(a.share["only"], "urbit");
+        assert_eq!(a.names["only"], "Only");
+        assert_eq!(a.sensitive, json!(["only"]));
+        assert!(!a.warnings.is_empty(), "manifest shortfall must emit warnings");
+        let joined = a.warnings.join("\n");
+        assert!(joined.contains("1 of the 2 pages"), "{joined}");
+        assert!(joined.contains("1 of the 2 memories"), "{joined}");
+        assert!(joined.contains("lost/a"), "{joined}");
+        assert!(question(&a).contains("1 of the 2 pages"));
+
+        // Single 512-byte zero block EOF (truncated mid-EOF) must be rejected; two 512-byte zero blocks pass.
+        let single_zero_eof = &t[..t.len() - 512];
+        assert!(untar(single_zero_eof).unwrap_err().contains("truncated"));
+        assert!(read(single_zero_eof).unwrap_err().contains("truncated"));
     }
 
     /// Against a ship seeded with `notes/a` (named Alpha Page), `notes/plain`

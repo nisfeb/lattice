@@ -246,6 +246,137 @@ pub fn place_said(place: &str) -> String {
     }
 }
 
+/// Seconds without a heartbeat before another window's local edit lock is considered stale.
+pub const LOCK_STALE_SECS: u64 = 15;
+
+/// On-disk record for a same-device multi-window edit lock (matching `36-editlock.js`).
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct LockFile {
+    pub holder: String,
+    #[serde(default)]
+    pub ts: u64,
+    #[serde(default)]
+    pub give_to: String,
+}
+
+/// Result of attempting to acquire or heartbeat a local edit lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LockStatus {
+    /// This window holds the lock.
+    Held,
+    /// This window holds the lock, and another window requested handover.
+    GiveRequested(String),
+    /// Another live window on this device holds the lock.
+    Busy { holder: String, requested: bool },
+}
+
+/// Default directory for same-device edit locks (inside the app config dir).
+pub fn lock_dir() -> Option<std::path::PathBuf> {
+    crate::api::config_dir().map(|d| d.join("edit-locks"))
+}
+
+/// Deterministic filename for a `(ship_url, ship, page)` edit lock.
+pub fn lock_key(url: &str, ship: &str, page: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [url, "\0", ship, "\0", page] {
+        for b in part.bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    format!("{h:016x}.json")
+}
+
+fn lock_path(dir: &std::path::Path, key: &str) -> std::path::PathBuf {
+    dir.join(key)
+}
+
+fn read_lock(path: &std::path::Path) -> Option<LockFile> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_lock(dir: &std::path::Path, key: &str, rec: &LockFile) -> bool {
+    let _ = std::fs::create_dir_all(dir);
+    let path = lock_path(dir, key);
+    let tmp = dir.join(format!("{key}.{}.tmp", rec.holder));
+    let Ok(body) = serde_json::to_string(rec) else { return false };
+    if std::fs::write(&tmp, body).is_err() {
+        return false;
+    }
+    std::fs::rename(&tmp, &path).is_ok()
+}
+
+/// Acquires or refreshes the local edit lock for `key` on behalf of window `me`.
+pub fn lock_poll(dir: &std::path::Path, key: &str, me: &str, now: u64) -> LockStatus {
+    let path = lock_path(dir, key);
+    match read_lock(&path) {
+        Some(cur) if cur.holder == me => {
+            if !cur.give_to.is_empty() && cur.give_to != me {
+                // Keep the holder's heartbeat fresh while a handover request is pending
+                // so the requester does not treat the lock as abandoned while we flush a save.
+                let _ = write_lock(dir, key, &LockFile { holder: me.to_owned(), ts: now, give_to: cur.give_to.clone() });
+                return LockStatus::GiveRequested(cur.give_to);
+            }
+            let _ = write_lock(dir, key, &LockFile { holder: me.to_owned(), ts: now, give_to: String::new() });
+            LockStatus::Held
+        }
+        Some(cur) if now.saturating_sub(cur.ts) <= LOCK_STALE_SECS => {
+            LockStatus::Busy { holder: cur.holder, requested: cur.give_to == me }
+        }
+        _ => {
+            let _ = write_lock(dir, key, &LockFile { holder: me.to_owned(), ts: now, give_to: String::new() });
+            LockStatus::Held
+        }
+    }
+}
+
+/// Asks the current holder of `key` to save and release the edit lock to window `me`.
+pub fn lock_ask_takeover(dir: &std::path::Path, key: &str, me: &str, now: u64) -> LockStatus {
+    let path = lock_path(dir, key);
+    match read_lock(&path) {
+        Some(mut cur) if cur.holder != me && now.saturating_sub(cur.ts) <= LOCK_STALE_SECS => {
+            cur.give_to = me.to_owned();
+            let _ = write_lock(dir, key, &cur);
+            LockStatus::Busy { holder: cur.holder, requested: true }
+        }
+        _ => {
+            let _ = write_lock(dir, key, &LockFile { holder: me.to_owned(), ts: now, give_to: String::new() });
+            LockStatus::Held
+        }
+    }
+}
+
+/// Releases the local edit lock for `key` if held by window `me`.
+pub fn lock_release(dir: &std::path::Path, key: &str, me: &str) {
+    let path = lock_path(dir, key);
+    if let Some(cur) = read_lock(&path) {
+        if cur.holder == me {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Hands the local edit lock over to `to` (called by the holder after saving).
+pub fn lock_handover(dir: &std::path::Path, key: &str, me: &str, to: &str, now: u64) {
+    let path = lock_path(dir, key);
+    if let Some(cur) = read_lock(&path) {
+        if cur.holder == me {
+            let _ = write_lock(dir, key, &LockFile { holder: to.to_owned(), ts: now, give_to: String::new() });
+        }
+    }
+}
+
+/// Refuses a pending handover request, clearing the one-shot `give_to` flag and refreshing
+/// the holder's heartbeat timestamp so the requester does not treat the lock as abandoned.
+pub fn lock_refuse_handover(dir: &std::path::Path, key: &str, me: &str, now: u64) {
+    let path = lock_path(dir, key);
+    if let Some(cur) = read_lock(&path) {
+        if cur.holder == me {
+            let _ = write_lock(dir, key, &LockFile { holder: me.to_owned(), ts: now, give_to: String::new() });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,5 +461,45 @@ mod tests {
         assert_eq!([said(&o[0], "~zod"), said(&o[1], "~zod")], ["~nec \u{b7} editing", "another window"]);
         assert_eq!(table("not json"), None);
         assert_ne!(client_id(), "");
+    }
+
+    #[test]
+    fn phase3d_same_device_edit_lock_lifecycle() {
+        let dir = std::env::temp_dir().join(format!("lattice-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = lock_key("http://localhost:8080", "~zod", "notes/plan");
+
+        // Window A acquires lock.
+        assert_eq!(lock_poll(&dir, &key, "win-a", 100), LockStatus::Held);
+        // Window B sees it busy.
+        assert_eq!(lock_poll(&dir, &key, "win-b", 101), LockStatus::Busy { holder: "win-a".into(), requested: false });
+        // Window B requests takeover.
+        assert_eq!(lock_ask_takeover(&dir, &key, "win-b", 102), LockStatus::Busy { holder: "win-a".into(), requested: true });
+        // Window A polls while waiting on a save: heartbeat advances and request stays live.
+        assert_eq!(lock_poll(&dir, &key, "win-a", 100 + LOCK_STALE_SECS), LockStatus::GiveRequested("win-b".into()));
+        // Window B must still see it busy (not stale) because A's heartbeat moved forward.
+        assert_eq!(
+            lock_poll(&dir, &key, "win-b", 100 + LOCK_STALE_SECS + 5),
+            LockStatus::Busy { holder: "win-a".into(), requested: true }
+        );
+        // Window A refuses handover: clears one-shot request and refreshes heartbeat.
+        lock_refuse_handover(&dir, &key, "win-a", 100 + LOCK_STALE_SECS + 6);
+        assert_eq!(
+            lock_poll(&dir, &key, "win-b", 100 + LOCK_STALE_SECS + 10),
+            LockStatus::Busy { holder: "win-a".into(), requested: false }
+        );
+        // Window B asks again and Window A hands over lock to Window B.
+        assert_eq!(lock_ask_takeover(&dir, &key, "win-b", 100 + LOCK_STALE_SECS + 11), LockStatus::Busy { holder: "win-a".into(), requested: true });
+        assert_eq!(lock_poll(&dir, &key, "win-a", 100 + LOCK_STALE_SECS + 12), LockStatus::GiveRequested("win-b".into()));
+        lock_handover(&dir, &key, "win-a", "win-b", 100 + LOCK_STALE_SECS + 13);
+        let b_ts = 100 + LOCK_STALE_SECS + 14;
+        assert_eq!(lock_poll(&dir, &key, "win-b", b_ts), LockStatus::Held);
+        // Stale lock after LOCK_STALE_SECS is automatically taken over by Window C.
+        assert_eq!(lock_poll(&dir, &key, "win-c", b_ts + LOCK_STALE_SECS + 1), LockStatus::Held);
+        // Window C releases lock; Window A can acquire immediately.
+        lock_release(&dir, &key, "win-c");
+        assert_eq!(lock_poll(&dir, &key, "win-a", 200), LockStatus::Held);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

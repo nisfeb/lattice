@@ -801,6 +801,7 @@ fn autosave_goes_on_after_a_refusal_once_theirs_is_merged_in() {
     let ship = Ship::start();
     ship.write("notes/a", "md", "# One\n\nfirst\n\n# Two\n\nsecond\n");
     let mut r = Run::new(&ship);
+    r.s.prefs.auto_merge = false;
     r.open("notes/a");
     start_edit(&mut r.s);
     r.typ("mine");
@@ -1503,6 +1504,7 @@ fn a_write_by_someone_else_to_the_moved_page_is_not_replaced_by_a_save_made_afte
     let _one = one();
     let ship = Ship::start();
     let mut r = renamed_while_edited(&ship);
+    r.s.prefs.auto_merge = false;
     ship.write("notes/b", "md", "someone else wrote this\n");
     let c = r.clock() + 30.0;
     poll(&mut r.s, c, &mut Tx::default());

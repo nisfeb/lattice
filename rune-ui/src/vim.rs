@@ -325,14 +325,19 @@ impl Buf {
         clamp(i, 0, self.len())
     }
 
-    /// `f F t T`, within the line.
-    fn find_char(&self, p: i64, ch: char, forward: bool, till: bool) -> Option<i64> {
+    /// `f F t T`, within the line, finding the `n`-th match of `ch` and applying `till` once at the end.
+    fn find_char_n(&self, p: i64, ch: char, forward: bool, till: bool, n: i64) -> Option<i64> {
         let (ls, le) = (self.line_start(p), self.line_end(p));
-        if forward {
-            (p + 1..le).find(|&i| self.at(i) == Some(ch)).map(|i| if till { i - 1 } else { i })
-        } else {
-            (ls..p).rev().find(|&j| self.at(j) == Some(ch)).map(|j| if till { j + 1 } else { j })
+        let mut cur = p;
+        for _ in 0..n {
+            let hit = if forward {
+                (cur + 1..le).find(|&i| self.at(i) == Some(ch))?
+            } else {
+                (ls..cur).rev().find(|&j| self.at(j) == Some(ch))?
+            };
+            cur = hit;
         }
+        Some(if till { if forward { cur - 1 } else { cur + 1 } } else { cur })
     }
 
     fn last_line_start(&self) -> i64 {
@@ -410,6 +415,13 @@ impl Vim {
     /// Keeps the cursor where the mode lets it be: when vim is turned on, and when the editor is entered.
     pub fn settle(&mut self, b: &mut Buf) {
         self.fix_caret(b);
+    }
+
+    /// Leaves Visual mode back to Normal mode (e.g. after a pointer click) while preserving the yank register.
+    pub fn exit_visual(&mut self) {
+        self.mode = Mode::Normal;
+        self.cmd = None;
+        self.reset();
     }
 
     fn parse_count(s: &str) -> i64 {
@@ -703,17 +715,7 @@ impl Vim {
             self.pending = None;
             if let Some(c) = one {
                 let base = if self.mode == Mode::Visual { self.vis_caret } else { b.pos() };
-                let mut target = base;
-                for _ in 0..n {
-                    match b.find_char(target, c, fwd, till) {
-                        Some(r) => target = r,
-                        None => {
-                            target = base;
-                            break;
-                        }
-                    }
-                }
-                if target != base {
+                if let Some(target) = b.find_char_n(base, c, fwd, till, n).filter(|&t| t != base) {
                     if self.mode == Mode::Visual {
                         self.vis_caret = target;
                         self.vis_sync(b);
@@ -784,8 +786,8 @@ impl Vim {
             "e" => Some(b.word_end(vc, n)),
             "0" => Some(b.line_start(vc)),
             "^" => Some(b.first_non_blank(vc)),
-            // on the last character, not the newline, so v$d keeps the line's break
-            "$" => Some(b.line_last_col(vc)),
+            // on the last character, not the newline, so v$d keeps the line's break; honors count like Normal $
+            "$" => Some(b.line_last_col(b.vertical(vc, n - 1, true))),
             "{" => Some(b.para_back(vc, n)),
             "}" => Some(b.para_fwd(vc, n)),
             "G" => Some(if self.count.is_empty() { b.first_non_blank(b.last_line_start()) } else { b.goto_line(n) }),
@@ -1156,5 +1158,40 @@ mod tests {
             v.key(&mut b, k, false);
         }
         assert_eq!((v.mode, b.a, b.b), (Mode::Normal, 6, 6));
+    }
+
+    #[test]
+    fn phase3d_counted_till_visual_dollar_and_exit_visual_register() {
+        // 2ta advances to the second 'a' instead of getting stuck before the first 'a'
+        let (mut b, mut v) = (Buf::new("xaxaxax", 0), Vim::default());
+        for k in ["2", "t", "a"] {
+            v.key(&mut b, k, false);
+        }
+        assert_eq!(b.a, 2, "2ta lands immediately before second 'a' (index 3)");
+
+        // 2Ta moves backward to immediately after the second 'a' to the left
+        let (mut b, mut v) = (Buf::new("xaxaxax", 6), Vim::default());
+        for k in ["2", "T", "a"] {
+            v.key(&mut b, k, false);
+        }
+        assert_eq!(b.a, 4, "2Ta lands immediately after the second 'a' left of 6 (index 3)");
+
+        // Visual 2$ extends selection across two lines to end of second line
+        let (mut b, mut v) = (Buf::new("one\ntwo\nthree", 0), Vim::default());
+        for k in ["v", "2", "$", "d"] {
+            v.key(&mut b, k, false);
+        }
+        assert_eq!(b.string(), "\nthree");
+
+        // exit_visual returns to Normal mode while preserving the yank register
+        let (mut b, mut v) = (Buf::new("alpha beta", 0), Vim::default());
+        for k in ["y", "w", "v", "w"] {
+            v.key(&mut b, k, false);
+        }
+        assert_eq!(v.mode, Mode::Visual);
+        v.exit_visual();
+        assert_eq!(v.mode, Mode::Normal);
+        v.key(&mut b, "p", false);
+        assert!(b.string().contains("alpha "), "yank register must survive exit_visual: {}", b.string());
     }
 }

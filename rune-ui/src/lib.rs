@@ -547,6 +547,14 @@ enum Prompt {
     SkillDeleteFile(String, String),
     /// Restore a historical revision of a skill (`name, rev, updated, body`).
     SkillRestoreRev(String, u64, String, String),
+    /// Confirm discarding unsaved edits in the open skill editor.
+    SkillDiscard,
+    /// Mark a memory as superseded by another memory key (`old, new_key_input`).
+    KnowSupersede(String, TextEdit),
+    /// Prune old revisions of a memory (`key, keep_count_input`).
+    KnowPrune(String, TextEdit),
+    /// One-time offer to import memories and pages from the retired `%lattice` gall agent.
+    LegacyImport,
 }
 
 /// Arbitrary local ball grub open in the grub editor (`40-grub.js`).
@@ -564,6 +572,8 @@ struct GrubState {
 struct SkillOpen {
     detail: skills::SkillDetail,
     file: String,
+    /// Last-known `updated` timestamp for the currently open auxiliary file (non-`SKILL.md`).
+    file_updated: String,
     text: String,
     was: String,
     edit: bool,
@@ -604,11 +614,12 @@ impl SkillsState {
 /// Response variants from background skill API calls.
 enum SkillGot {
     List(Vec<skills::SkillRow>),
-    Open { detail: skills::SkillDetail, edit: bool, list: Option<Vec<skills::SkillRow>>, note: String },
-    File { name: String, path: String, body: String, edit: bool },
-    Saved { name: String, path: String, body: String, detail: skills::SkillDetail, list: Vec<skills::SkillRow>, note: String },
-    Deleted { name: String, list: Vec<skills::SkillRow> },
-    Restored { name: String, list: Vec<skills::SkillRow>, trash: Vec<skills::SkillTrashRow> },
+    Refreshed(Vec<skills::SkillRow>, Option<Vec<skills::SkillTrashRow>>),
+    Open { detail: skills::SkillDetail, edit: bool, list: Option<Vec<skills::SkillRow>>, note: String, keep_file: bool },
+    File { name: String, path: String, body: String, updated: String, edit: bool },
+    Saved { name: String, path: String, body: String, updated: String, detail: skills::SkillDetail, list: Option<Vec<skills::SkillRow>>, note: String },
+    Deleted { name: String, list: Option<Vec<skills::SkillRow>>, trash: Option<Vec<skills::SkillTrashRow>> },
+    Restored { name: String, list: Option<Vec<skills::SkillRow>>, trash: Option<Vec<skills::SkillTrashRow>> },
     Trash(Vec<skills::SkillTrashRow>),
     History { name: String, revs: Vec<skills::SkillRev> },
     Rev { name: String, rev: u64, updated: String, body: String },
@@ -641,30 +652,44 @@ struct ExplorerTab {
 enum TabKind {
     #[default]
     Page,
+    /// A Knowledge (memory) tab: `trail` holds memory keys.
+    Know,
     Browser(Box<BrowserTab>),
     Explorer(Box<ExplorerTab>),
 }
 
 /// A tab that is not in front: the pages it went through, and which of
-/// them it shows (or its parked browser/explorer state).
+/// them it shows (or its parked browser/explorer/memory state).
 #[derive(Clone, Default)]
 struct Tab {
     trail: Vec<String>,
     at: usize,
     kind: TabKind,
+    pinned: bool,
 }
 
 impl Tab {
     fn page(&self) -> Option<&str> {
         match self.kind {
             TabKind::Page => self.trail.get(self.at).map(String::as_str),
-            TabKind::Browser(_) | TabKind::Explorer(_) => None,
+            TabKind::Know | TabKind::Browser(_) | TabKind::Explorer(_) => None,
+        }
+    }
+
+    fn know(&self) -> Option<&str> {
+        match self.kind {
+            TabKind::Know => self.trail.get(self.at).map(String::as_str),
+            _ => None,
         }
     }
 
     /// Whether this tab holds content worth keeping when parked in a split group or moved between groups.
     fn keep(&self) -> bool {
-        !matches!(self.kind, TabKind::Page) || self.page().is_some()
+        match self.kind {
+            TabKind::Page => self.page().is_some(),
+            TabKind::Know => self.know().is_some(),
+            TabKind::Browser(_) | TabKind::Explorer(_) => true,
+        }
     }
 
     /// Display label for a parked tab in a split group's strip.
@@ -675,6 +700,7 @@ impl Tab {
                 Some(p) => p.name.rsplit('/').next().unwrap_or(&p.name).to_owned(),
                 None => "Browser".to_owned(),
             },
+            TabKind::Know => self.know().map_or_else(|| "Knowledge".to_owned(), |k| k.rsplit('/').next().unwrap_or(k).to_owned()),
             TabKind::Page => self.page().map_or_else(String::new, |page| dnames.get(page).cloned().unwrap_or_else(|| page.rsplit('/').next().unwrap_or(page).to_owned())),
         }
     }
@@ -770,14 +796,19 @@ enum Op {
     /// remaps open pages, tabs, folders, and waiting saves if the move landed on the ship.
     MoveTimedOut(String, String),
     Deleted(String),
-    /// A page's share mode was set, or a folder's.
+    /// A page's share mode was set, or a folder's, or cleared back to folder setting.
     Shared(String, String),
     SharedDir(String, String),
+    ShareCleared(String),
+    /// A memory was verified, superseded, or had old revisions pruned.
+    KnowVerified(String),
+    KnowSuperseded(String, String),
+    KnowPruned(String, u64, u64),
     /// A page or folder was marked sensitive or unmarked, and whether its
     /// own share still stands.
     Sensed(String, bool, bool),
-    /// Files were uploaded: the pages made, and the files left out with why.
-    Uploaded(Vec<String>, Vec<String>),
+    /// Files were uploaded: the pages made, skipped files, and optional partial failure count + error.
+    Uploaded { made: Vec<Page>, skipped: Vec<String>, failed: usize, err: Option<String> },
     /// A page was written beside the one in front: its name, its text when
     /// there is no ship to read it from, and what to say.
     Wrote(String, Option<Page>, String),
@@ -1086,6 +1117,7 @@ struct ShipSession {
     scad_ok: Option<String>,
     /// A LaTeX page being read by pandoc: its name, its revision, and the Markdown or why there is none.
     tex_req: Latest<(String, u64, Result<String, String>)>,
+    tex_preview_req: Latest<(String, Result<String, String>)>,
     /// The LaTeX page pandoc was last asked to read, and why the open one shows as its source when it does.
     tex_for: Option<(String, u64)>,
     tex_why: Option<(String, u64, String)>,
@@ -1200,9 +1232,13 @@ struct ShipSession {
     ban_who: TextEdit,
     /// The group whose ships are being changed, and the ships as typed.
     group_edit: Option<(String, TextEdit)>,
+    /// Per-group path grant input in the Access screen (`group_name -> TextEdit`).
+    group_path_edit: HashMap<String, TextEdit>,
     /// True while an optimistic `save_group` mutation is in flight, so a failed
     /// op reloads the ship's true groups instead of leaving stale grants on screen.
     group_dirty: bool,
+    /// For pages inheriting their share mode from a folder (`Node.via`).
+    vias: HashMap<String, String>,
     /// Showing memories, not pages. The tree, the names and the kept texts
     /// are those of what is showing, and `other` holds the same three for
     /// what is not (+flip swaps them).
@@ -1210,6 +1246,9 @@ struct ShipSession {
     other: (Files, Vec<String>, HashMap<String, Page>),
     /// Each memory's tags and date, by its name in the tree.
     know_meta: HashMap<String, (Vec<String>, String)>,
+    /// Memory Tidy (`/know-lint`) panel: `Some(None)` while loading, `Some(Some(report))` when ready.
+    know_tidy: Option<Option<api::KnowLint>>,
+    know_tidy_req: Latest<Result<api::KnowLint, String>>,
     /// The deleted memories still in the trash, when the trash is showing: nothing yet while it is read.
     trash: Option<Option<Vec<String>>>,
     trash_req: Latest<Result<Vec<String>, String>>,
@@ -1414,6 +1453,25 @@ struct ShipSession {
     /// The ship's word on themes, and when it is asked next.
     theme_req: Latest<Result<theme::Worn, String>>,
     next_theme: f64,
+    /// Generation counter bumped on every local theme edit so in-flight theme poll responses cannot revert it.
+    theme_gen: u64,
+    theme_poll_gen: u64,
+    /// Recently sent bodies per page (last 4), ported from commit 199ab92f `ownSent`, to avoid bogus self-conflicts.
+    own_sent: HashMap<String, Vec<String>>,
+    /// Same-device multi-window local edit lock state (`36-editlock.js` / `here.rs`).
+    edit_lock_key: Option<String>,
+    edit_lock_busy: Option<(String, bool)>,
+    edit_lock_at: f64,
+    /// Non-empty when tree sync observed the currently open page was deleted remotely.
+    remote_deleted: Option<String>,
+    /// Tab strip context menu `(tab_index, pointer_press)`.
+    tab_menu: Option<(usize, rune::PointerPress)>,
+    /// Legacy `%lattice` gall agent migration check and import state (`98-legacy.js`).
+    legacy_status_req: Latest<Result<api::LegacyStatus, String>>,
+    legacy_migrate_req: Latest<Result<api::LegacyMigrate, String>>,
+    legacy_checked: bool,
+    legacy_declined: bool,
+    legacy_banner: Option<String>,
     /// Joined Tlon groups and channels scried from `%groups`, for rendering and opening group/channel links.
     tlon_groups: tlon::GroupsIndex,
     tlon_groups_rev: u64,
@@ -1575,6 +1633,7 @@ impl Default for ShipSession {
             back: None,
             back_req: Latest::default(),
             tex_req: Latest::default(),
+            tex_preview_req: Latest::default(),
             scad_req: Latest::default(),
             scad_status: None,
             scad_cancel: None,
@@ -1678,10 +1737,14 @@ impl Default for ShipSession {
             bans_req: Latest::default(),
             ban_who: TextEdit::new(""),
             group_edit: None,
+            group_path_edit: HashMap::new(),
             group_dirty: false,
+            vias: HashMap::new(),
             memory: false,
             other: Default::default(),
             know_meta: HashMap::new(),
+            know_tidy: None,
+            know_tidy_req: Latest::default(),
             know_tag: None,
             core_agents: Vec::new(),
             core_req: Latest::default(),
@@ -1803,6 +1866,19 @@ impl Default for ShipSession {
             folds_req: Latest::default(),
             theme_req: Latest::default(),
             next_theme: 0.0,
+            theme_gen: 0,
+            theme_poll_gen: 0,
+            own_sent: HashMap::new(),
+            edit_lock_key: None,
+            edit_lock_busy: None,
+            edit_lock_at: 0.0,
+            remote_deleted: None,
+            tab_menu: None,
+            legacy_status_req: Latest::default(),
+            legacy_migrate_req: Latest::default(),
+            legacy_checked: false,
+            legacy_declined: false,
+            legacy_banner: None,
             tlon_groups: tlon::GroupsIndex::default(),
             tlon_groups_rev: 0,
             tlon_groups_req: Latest::default(),
@@ -1910,6 +1986,7 @@ impl ShipSession {
         self.scad_export_req.cancel();
         self.part_req.cancel();
         self.tex_req.cancel();
+        self.tex_preview_req.cancel();
         self.comments_req.cancel();
         self.comments_on_req.cancel();
         self.thread_req.cancel();
@@ -1934,6 +2011,9 @@ impl ShipSession {
         self.trash_req.cancel();
         self.core_req.cancel();
         self.know_req.cancel();
+        self.know_tidy_req.cancel();
+        self.legacy_status_req.cancel();
+        self.legacy_migrate_req.cancel();
         self.forum_req.cancel();
         self.board_theme_req.cancel();
         self.keys_req.cancel();
@@ -2615,9 +2695,7 @@ fn flip(s: &mut App) {
     if !leave_edit(s) {
         return;
     }
-    if !s.memory {
-        park_tab(s);
-    }
+    park_tab(s);
     remote_cancel(s);
     clear_wave2_screens(s);
     s.settings = None;
@@ -2641,10 +2719,18 @@ fn flip(s: &mut App) {
     s.query = TextEdit::new("");
     refilter(s);
     s.inspector = s.inspector.clone().collapsed();
-    if !s.memory && s.tab < s.tabs.len() {
-        let front = s.tab;
-        load_tab(s, front);
+    if let Some(dest) = s.tabs.iter().position(|t| matches!(t.kind, TabKind::Know) == s.memory && (!s.memory || t.know().is_some())) {
+        load_tab(s, dest);
     } else {
+        let new_kind = if s.memory { TabKind::Know } else { TabKind::Page };
+        let cur_tab = s.tab;
+        let cur_other = s.tabs.get(cur_tab).is_some_and(|t| matches!(t.kind, TabKind::Know) != s.memory && (t.page().is_some() || t.know().is_some() || !matches!(t.kind, TabKind::Page | TabKind::Know)));
+        if cur_other {
+            s.tabs.push(Tab { kind: new_kind, ..Tab::default() });
+            s.tab = s.tabs.len() - 1;
+        } else if let Some(t) = s.tabs.get_mut(cur_tab) {
+            t.kind = new_kind;
+        }
         sync_map(s);
         sync_sheet(s);
     }
@@ -3058,6 +3144,49 @@ fn confirm(s: &mut App) {
         skill_restore_rev(s, name.clone(), *rev, updated.clone(), body.clone());
         return;
     }
+    if let Prompt::SkillDiscard = &p {
+        if let Some(cur) = s.skills.as_mut().and_then(|sk| sk.cur.as_mut()) {
+            cur.editor = TextEdit::new(&cur.was);
+            cur.edit = false;
+        }
+        return;
+    }
+    if let Prompt::KnowSupersede(old, t) = &p {
+        let new_raw = t.text.trim().trim_start_matches('/').to_owned();
+        if !new_raw.is_empty() && new_raw == *old {
+            s.note = "a memory cannot supersede itself".into();
+            s.prompt = Some(p);
+            return;
+        }
+        let old = old.clone();
+        let new_arg = if new_raw.is_empty() { String::new() } else { format!("/{new_raw}") };
+        if let Some(c) = s.conn.clone() {
+            s.op_req.request((c, old, new_raw, new_arg), |(c, old, new_raw, new_arg)| {
+                c.know_supersede(&format!("/{old}"), &new_arg)?;
+                Ok(Op::KnowSuperseded(old, new_raw))
+            });
+        }
+        return;
+    }
+    if let Prompt::KnowPrune(key, t) = &p {
+        let Some(keep) = t.text.trim().parse::<u64>().ok().filter(|&n| n >= 1) else {
+            s.note = "enter a whole number of revisions to keep (at least 1)".into();
+            s.prompt = Some(p);
+            return;
+        };
+        let key = key.clone();
+        if let Some(c) = s.conn.clone() {
+            s.op_req.request((c, key, keep), |(c, key, keep)| {
+                let res = c.know_prune(&format!("/{key}"), keep)?;
+                Ok(Op::KnowPruned(key, res.dropped, res.kept))
+            });
+        }
+        return;
+    }
+    if let Prompt::LegacyImport = &p {
+        start_legacy_migrate(s);
+        return;
+    }
     if let Prompt::MarkMove(url, t) = &p {
         mark_change(s, marks::Change::Move(url.clone(), t.text.trim().to_owned()));
         return;
@@ -3393,7 +3522,8 @@ fn confirm(s: &mut App) {
             s.edit.focused = true;
             return;
         }
-        s.edit.set_link(Some(url));
+        let safe_url = linkedit::escape_url(url);
+        s.edit.set_link(Some(&safe_url));
         s.edit.focused = true;
         return;
     }
@@ -3530,7 +3660,8 @@ fn confirm(s: &mut App) {
                     Op::Deleted(n) if page => c.delete(n)?,
                     Op::Deleted(n) => c.delete_tree(n)?,
                     Op::Shared(n, mode) => c.share(n, mode)?,
-                    Op::MoveTimedOut(..) | Op::Cored(..) | Op::Restored(..) | Op::Tagged(..) | Op::Granted(..) | Op::Ungranted(..) | Op::Grouped(..) | Op::SharedDir(..) | Op::Sensed(..) | Op::Commented(..) | Op::Posted(..) | Op::SentRemote(..) | Op::Asked(..) | Op::Templated(..) | Op::Uploaded(..) | Op::Said(..) | Op::Wrote(..) | Op::SavedView(..) | Op::Tokened(..) | Op::MapIn { .. } | Op::Marks(..) | Op::Linked(..) | Op::Unlinked(..) | Op::Forgot(..) | Op::Know(..) => {}
+                    Op::ShareCleared(n) => c.share_clear(n)?,
+                    Op::KnowVerified(..) | Op::KnowSuperseded(..) | Op::KnowPruned(..) | Op::MoveTimedOut(..) | Op::Cored(..) | Op::Restored(..) | Op::Tagged(..) | Op::Granted(..) | Op::Ungranted(..) | Op::Grouped(..) | Op::SharedDir(..) | Op::Sensed(..) | Op::Commented(..) | Op::Posted(..) | Op::SentRemote(..) | Op::Asked(..) | Op::Templated(..) | Op::Uploaded { .. } | Op::Said(..) | Op::Wrote(..) | Op::SavedView(..) | Op::Tokened(..) | Op::MapIn { .. } | Op::Marks(..) | Op::Linked(..) | Op::Unlinked(..) | Op::Forgot(..) | Op::Know(..) => {}
                 }
                 Ok(op)
             });
@@ -3657,8 +3788,15 @@ fn applied(s: &mut App, op: Op) {
         Op::Created(n, shown) => {
             if !s.memory {
                 s.dnames.extend(shown);
+            } else {
+                // Populate know_meta immediately so the tags bar renders right away without waiting for reload.
+                s.know_meta.entry(n.clone()).or_insert_with(|| (Vec::new(), String::new()));
             }
-            if s.conn.is_none() || s.memory {
+            if s.memory {
+                let title = n.rsplit('/').next().unwrap_or(&n).to_owned();
+                // Matches know_save body (`format!("{title}\n")`), without a bogus `# ` prefix.
+                s.cache.insert(n.clone(), Page { name: n.clone(), body: format!("{title}\n"), kind: "md".into(), rev: 1 });
+            } else if s.conn.is_none() {
                 let title = n.rsplit('/').next().unwrap_or(&n).to_owned();
                 s.cache.insert(n.clone(), Page { name: n.clone(), body: format!("# {title}\n"), kind: "md".into(), rev: 1 });
             }
@@ -3710,6 +3848,7 @@ fn applied(s: &mut App, op: Op) {
                 s.dnames.extend(shown);
                 remap_map(&mut s.shares);
                 remap_map(&mut s.dshares);
+                remap_map(&mut s.vias);
                 if !pruned.is_empty() {
                     let safe_pruned: Vec<&String> = pruned
                         .iter()
@@ -3745,7 +3884,39 @@ fn applied(s: &mut App, op: Op) {
                 "shared" => "readable by any ship over Urbit".into(),
                 _ => "private again".into(),
             };
+            s.vias.remove(&n);
             s.shares.insert(n, mode);
+        }
+        Op::ShareCleared(n) => {
+            s.note = format!("{n} now uses its folder's share setting");
+            if s.conn.is_some() {
+                load_tree(s);
+            }
+        }
+        Op::KnowVerified(n) => {
+            s.note = format!("verified {n}");
+            load_know(s);
+            if s.know_tidy.is_some() {
+                load_know_tidy(s);
+            }
+            return;
+        }
+        Op::KnowSuperseded(old, new_key) => {
+            s.note = if new_key.is_empty() {
+                format!("cleared superseded-by on {old}")
+            } else {
+                format!("{old} is now superseded by {new_key}")
+            };
+            load_know(s);
+            if s.know_tidy.is_some() {
+                load_know_tidy(s);
+            }
+            return;
+        }
+        Op::KnowPruned(n, dropped, kept) => {
+            s.note = format!("pruned {dropped} old revision(s) of {n} ({kept} kept)");
+            load_history(s);
+            return;
         }
         Op::Granted(n, ship, edit, told) => {
             // the message names its page: the open one may have changed since
@@ -3754,11 +3925,24 @@ fn applied(s: &mut App, op: Op) {
             load_groups(s);
             return;
         }
-        Op::Uploaded(made, skipped) => {
-            s.note = upload_note(made.len(), &skipped);
+        Op::Uploaded { made, skipped, failed, err } => {
+            let names: Vec<String> = made.iter().map(|p| p.name.clone()).collect();
+            for p in made {
+                if !s.names.contains(&p.name) {
+                    s.names.push(p.name.clone());
+                }
+                s.cache.insert(p.name.clone(), p);
+            }
+            let base_note = upload_note(names.len(), &skipped);
+            s.note = if failed > 0 {
+                let why = err.as_deref().unwrap_or("request failed");
+                format!("uploaded {} file(s), {} failed ({why})", names.len(), failed)
+            } else {
+                base_note
+            };
             s.resync = true;
             // what was made is shown when the tree has it: the one page, or the folder they share
-            s.land = match made.as_slice() {
+            s.land = match names.as_slice() {
                 [] => None,
                 [one] => Some(one.clone()),
                 many => Some(common_folder(many)).filter(|f| !f.is_empty()),
@@ -4163,6 +4347,9 @@ fn setup_session(s: &mut App, waker: Waker) {
     s.login_req.set_waker(waker.clone());
     s.hist_req.set_waker(waker.clone());
     s.know_req.set_waker(waker.clone());
+    s.know_tidy_req.set_waker(waker.clone());
+    s.legacy_status_req.set_waker(waker.clone());
+    s.legacy_migrate_req.set_waker(waker.clone());
     s.groups_req.set_waker(waker.clone());
     s.old_groups_req.set_waker(waker.clone());
     s.base_req.set_waker(waker.clone());
@@ -4190,6 +4377,7 @@ fn setup_session(s: &mut App, waker: Waker) {
     s.core_req.set_waker(waker.clone());
     s.trash_req.set_waker(waker.clone());
     s.tex_req.set_waker(waker.clone());
+    s.tex_preview_req.set_waker(waker.clone());
     s.scad_req.set_waker(waker.clone());
     s.scad_export_req.set_waker(waker.clone());
     s.part_req.set_waker(waker.clone());
@@ -4393,27 +4581,27 @@ fn follow_in(s: &mut App, url: &str, aside: bool, tx: &mut Tx) {
     match md::page_of(url) {
         Some(name) if s.names.contains(&name) => {
             s.files.reveal(&name, tx);
-            if aside && !s.memory { tab_for(s, &name) } else { open_page(s, &name) }
+            if aside { tab_for(s, &name) } else { open_page(s, &name) }
         }
         Some(name) if s.other.1.iter().any(|n| n == &name) => {
             let was = s.memory;
             flip(s);
             if s.memory != was {
                 s.files.reveal(&name, tx);
-                if aside && !s.memory { tab_for(s, &name) } else { open_page(s, &name) }
+                if aside { tab_for(s, &name) } else { open_page(s, &name) }
             }
         }
         Some(raw) => match api::wiki_target(&raw) {
             Some(rn) if s.names.contains(&rn.name) => {
                 s.files.reveal(&rn.name, tx);
-                if aside && !s.memory { tab_for(s, &rn.name) } else { open_page(s, &rn.name) }
+                if aside { tab_for(s, &rn.name) } else { open_page(s, &rn.name) }
             }
             Some(rn) if s.other.1.iter().any(|n| n == &rn.name) => {
                 let was = s.memory;
                 flip(s);
                 if s.memory != was {
                     s.files.reveal(&rn.name, tx);
-                    if aside && !s.memory { tab_for(s, &rn.name) } else { open_page(s, &rn.name) }
+                    if aside { tab_for(s, &rn.name) } else { open_page(s, &rn.name) }
                 }
             }
             // a link to a page not written yet starts it, named, ready to type in
@@ -5312,7 +5500,8 @@ fn writer_key_with(s: &mut App, ev: &KeyEvent, tx: Option<&mut Tx>) -> bool {
         || s.kshare.is_some()
         || s.tmpl.is_some()
         || s.tree_menu.is_some()
-        || s.link_menu.is_some();
+        || s.link_menu.is_some()
+        || s.tab_menu.is_some();
     let other_input_focused = s.urb.focused
         || s.query.focused
         || s.squery.focused
@@ -7124,7 +7313,8 @@ fn sheet_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         || s.kshare.is_some()
         || s.tmpl.is_some()
         || s.tree_menu.is_some()
-        || s.link_menu.is_some();
+        || s.link_menu.is_some()
+        || s.tab_menu.is_some();
     let input_focused = s.query.focused
         || s.squery.focused
         || s.marks_q.focused
@@ -7922,6 +8112,12 @@ fn save_body(s: &mut App, p: Page, body: String) {
     }
     match s.conn.clone() {
         Some(c) => {
+            if own && !memory {
+                note_sent(s, &page.name, &page.body);
+            }
+            if s.remote_deleted.as_deref() == Some(page.name.as_str()) {
+                s.remote_deleted = None;
+            }
             let at = api::since_epoch().map_or(0, |d| d.as_secs());
             s.save_sent = own.then(|| (page.clone(), claimed, memory, at));
             (s.save_for, s.save_half) = (Some(page.name.clone()), own.then_some(memory));
@@ -9369,7 +9565,11 @@ fn held_back(s: &App) -> usize {
     if let Some(p) = web_page(s) {
         return if s.web.laid.as_ref().is_some_and(|l| l.0.key.name == p.name) { s.web.held } else { 0 };
     }
-    match s.open.as_ref().filter(|_| !s.memory && !s.editing).and_then(|p| read_md(s, p)) {
+    // Live split preview on Markdown pages (and memories) checks outside images on preview_text too.
+    if s.editing && !s.rich && s.preview && s.open.as_ref().is_some_and(|p| p.kind == "md" || s.memory) {
+        return if !outside_ok(s) { md::images(&s.preview_text).iter().filter(|u| md::remote(u)).count() } else { 0 };
+    }
+    match s.open.as_ref().filter(|_| !s.editing).and_then(|p| if s.memory { Some(p.body.as_str()) } else { read_md(s, p) }) {
         Some(body) if !outside_ok(s) => md::images(body).iter().filter(|u| md::remote(u)).count(),
         _ => 0,
     }
@@ -9380,7 +9580,24 @@ fn held_back(s: &App) -> usize {
 /// let to load outside content, since that site then learns the reader's
 /// address. One on the ship is fetched with the session, and nowhere else is.
 fn sync_pics(s: &mut App) {
-    let Some((now, imgs)) = s.open.as_ref().filter(|_| !s.memory).and_then(|p| read_md(s, p).map(|md| ((p.name.clone(), p.rev), md::images(md)))) else {
+    let preview_imgs = s
+        .editing
+        .then(|| {
+            (!s.rich && s.preview).then(|| {
+                s.open.as_ref().filter(|p| p.kind == "md" || s.memory).map(|p| {
+                    let key = format!("{}#preview:{}", p.name, s.preview_text.len());
+                    ((key, p.rev), md::images(&s.preview_text))
+                })
+            })
+        })
+        .flatten()
+        .flatten();
+    let Some((now, imgs)) = preview_imgs.or_else(|| {
+        s.open.as_ref().and_then(|p| {
+            let md_src = if s.memory { Some(p.body.as_str()) } else { read_md(s, p) };
+            md_src.map(|md| ((p.name.clone(), p.rev), md::images(md)))
+        })
+    }) else {
         if s.pics_for.is_some() {
             s.pics_for = None;
             s.session.cancel_drawings();
@@ -10044,6 +10261,35 @@ fn toggle_md_task(s: &mut App, rendered: &str, marker_offset: usize, new_checked
     }
 }
 
+/// Toggles a Markdown task checkbox clicked inside the live split preview, updating the underlying editor buffer.
+fn toggle_preview_task(s: &mut App, rendered: &str, marker_offset: usize, new_checked: bool) {
+    if !s.editing || s.rich {
+        return;
+    }
+    let rendered_tasks = md::task_states(rendered);
+    let raw_tasks = md::task_states(&s.edit.text);
+    if rendered_tasks.len() != raw_tasks.len() {
+        return;
+    }
+    let Some(idx) = rendered_tasks.iter().position(|&(off, _)| off == marker_offset) else { return };
+    if raw_tasks.get(idx).is_none_or(|&(_, was)| was == new_checked) {
+        return;
+    }
+    let Some(next) = md::toggle_task(&s.edit.text, idx) else { return };
+    if next != s.edit.text {
+        let (a, b) = (s.edit.anchor.min(next.len()), s.edit.focus.min(next.len()));
+        let old_len = s.edit.text.len();
+        s.edit.undo_group(|ed| {
+            ed.set_selection(0, old_len);
+            ed.insert(&next);
+        });
+        let a = (0..=a).rev().find(|i| s.edit.text.is_char_boundary(*i)).unwrap_or(0);
+        let b = (0..=b).rev().find(|i| s.edit.text.is_char_boundary(*i)).unwrap_or(0);
+        s.edit.set_selection(a, b);
+        sync_preview(s);
+    }
+}
+
 /// Styles `lattice-tlon:` links in `Markdown` as Talon-style clickable pill references with tooltips.
 fn style_tlon_links(view: Markdown, groups: &tlon::GroupsIndex, k: &Kit) -> Markdown {
     let (rest_bg, hover_bg, rest_fg, hover_fg, rest_ring, hover_ring) = (k.c.layer_02, k.c.layer_03, k.c.text_base, k.c.text_accent, k.c.border_weak, k.c.border_strong);
@@ -10071,6 +10317,19 @@ fn reader_src(body: &str, s: &App) -> String {
 /// the pictures had so far. Memoized by `id` so virtual-scroll commits in
 /// the sidebar tree (or unrelated chrome updates) never re-parse or rebuild
 /// the open page's Markdown element tree.
+/// Order-independent fingerprint of `dnames` for use in `rune::memo` version keys.
+fn dnames_hash(dnames: &HashMap<String, String>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut acc = dnames.len() as u64;
+    for (k, v) in dnames {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        k.hash(&mut h);
+        v.hash(&mut h);
+        acc = acc.wrapping_add(h.finish().rotate_left(7));
+    }
+    acc
+}
+
 fn reader(id: &str, body: &str, s: &App, k: &Kit, found: bool) -> El {
     let style = page_style(k);
     let find_key = s.find.as_ref().filter(|_| found).map(|q| (q.text.as_str(), s.find_at));
@@ -10090,7 +10349,18 @@ fn reader(id: &str, body: &str, s: &App, k: &Kit, found: bool) -> El {
     } else {
         Vec::new()
     };
-    let version = (body, &s.names, &s.other.1, s.pics_gen, s.tlon_groups_rev, found, find_key, s.outline_at, interactive_tasks, &remote_blocks, &style, rune_kit::math::version(id));
+    let version = (
+        body,
+        &s.names,
+        &s.other.1,
+        dnames_hash(&s.dnames),
+        s.pics_gen,
+        s.tlon_groups_rev,
+        (found, find_key, s.outline_at, interactive_tasks),
+        &remote_blocks,
+        &style,
+        rune_kit::math::version(id),
+    );
     rune::memo(id, version, || {
         let pics = s.pics.clone();
         let src = reader_src(body, s);
@@ -11141,13 +11411,15 @@ fn restore(s: &mut App) {
         return;
     }
     let cur = cur.clone();
-    let p = Page { name: old.name, body: cur.body, kind: cur.kind, rev: cur.rev };
+    let kind = if old.kind.is_empty() { cur.kind } else { old.kind };
+    let p = Page { name: old.name, body: cur.body, kind, rev: cur.rev };
     save_body(s, p, old.body);
 }
 
 fn show_page(s: &mut App, name: &str) {
     remote_cancel(s);
     clear_wave2_screens(s);
+    s.remote_deleted = None;
     s.page_err = None;
     s.page_err_req.cancel();
     s.remote = None;
@@ -11233,19 +11505,64 @@ const FIELD: &str = "page-field";
 /// paragraph submits, and only Shift-Return breaks the line. A page is a
 /// document, so Return starts a new line there. Lists, quotes and code keep
 /// Rune's own Return, which continues or leaves them.
-/// The pages offered for the wiki link being typed at the caret, and
+/// Candidate wikilink offer in `[[` autocomplete: `(path, is_memory)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LinkOffer {
+    path: String,
+    is_memory: bool,
+}
+
+/// The pages and memories offered for the wiki link being typed at the caret, and
 /// where what is typed of it starts. A whole date offers that day's
-/// journal page first, written or not.
-fn link_offers(s: &App) -> Option<(usize, Vec<String>)> {
-    if !s.editing || s.memory || s.edit.anchor != s.edit.focus {
+/// journal page first, written or not. Works in both Pages and Memories.
+fn link_offers(s: &App) -> Option<(usize, Vec<LinkOffer>)> {
+    if !s.editing || s.edit.anchor != s.edit.focus {
         return None;
     }
     let (start, q) = md::link_query(&s.edit.text, s.edit.focus)?;
     if s.ac_off == Some(start) {
         return None;
     }
-    let mut offers: Vec<String> = md::journal_day(q).into_iter().collect();
-    offers.extend(matches_named(&s.names, &s.dnames, q).into_iter().map(str::to_owned).filter(|n| !offers.contains(n)).take(8 - offers.len()).collect::<Vec<_>>());
+    let cur_name = s.open.as_ref().map(|p| p.name.as_str());
+    let (pages, memories) = if s.memory { (&s.other.1, &s.names) } else { (&s.names, &s.other.1) };
+    let mut offers: Vec<LinkOffer> = Vec::new();
+    if let Some(day) = md::journal_day(q) {
+        if s.memory || cur_name != Some(day.as_str()) {
+            offers.push(LinkOffer { path: day, is_memory: false });
+        }
+    }
+    let q_clean = q.trim_start_matches('/');
+    let page_hits: Vec<LinkOffer> = matches_named(pages, &s.dnames, q_clean)
+        .into_iter()
+        .filter(|n| s.memory || cur_name != Some(*n))
+        .map(|n| LinkOffer { path: n.to_owned(), is_memory: false })
+        .collect();
+    let empty_dnames = HashMap::new();
+    let mem_hits: Vec<LinkOffer> = matches_named(memories, &empty_dnames, q_clean)
+        .into_iter()
+        .filter(|n| !s.memory || cur_name != Some(*n))
+        .map(|n| LinkOffer { path: n.to_owned(), is_memory: true })
+        .collect();
+    // Current half first, then the other half so both pages and memories appear in suggestions.
+    let (primary, secondary) = if s.memory { (mem_hits, page_hits) } else { (page_hits, mem_hits) };
+    let mut seen: std::collections::HashSet<String> = offers.iter().map(|o| o.path.clone()).collect();
+    let primary_cap = if secondary.is_empty() { 8 } else { 5 };
+    for o in primary {
+        if offers.len() >= primary_cap {
+            break;
+        }
+        if seen.insert(o.path.clone()) {
+            offers.push(o);
+        }
+    }
+    for o in secondary {
+        if offers.len() >= 8 {
+            break;
+        }
+        if seen.insert(o.path.clone()) {
+            offers.push(o);
+        }
+    }
     (!offers.is_empty()).then_some((start, offers))
 }
 
@@ -11339,10 +11656,11 @@ fn vim_key(ev: &KeyEvent) -> (String, bool) {
 /// Gives a key to vim. `true` when vim took it. What vim asks for beside the text (a save, an undo) is done here.
 fn vim_take(s: &mut App, ev: &KeyEvent) -> bool {
     let (name, held) = vim_key(ev);
-    // visual mode keeps its own ends of what is selected. A press of the pointer moves the field's and not vim's, and the next key would then act on a selection no longer shown, perhaps out of view: the mode is left first
+    // visual mode keeps its own ends of what is selected. A press of the pointer moves the field's and not vim's, and the next key would then act on a selection no longer shown, perhaps out of view: the mode is left first while preserving the yank register
     if s.vim.mode == vim::Mode::Visual && (s.edit.anchor, s.edit.focus) != s.vim_seen {
-        s.vim = vim::Vim::default();
+        s.vim.exit_visual();
     }
+    let was_mode = s.vim.mode;
     let mut b = vim_buf(&s.edit);
     let out = s.vim.key(&mut b, &name, held);
     if !out.taken {
@@ -11350,6 +11668,16 @@ fn vim_take(s: &mut App, ev: &KeyEvent) -> bool {
     }
     vim_put(&mut s.edit, &b);
     s.vim_seen = (s.edit.anchor, s.edit.focus);
+    // Entering Insert mode starts a fresh undo group so subsequent typing undoes cleanly as one Insert session.
+    if was_mode != vim::Mode::Insert && s.vim.mode == vim::Mode::Insert {
+        s.edit.break_history_group();
+    }
+    // Leaving Insert mode with Escape or Ctrl+[ also dismisses any open [[ wikilink autocomplete menu.
+    if was_mode == vim::Mode::Insert && s.vim.mode != vim::Mode::Insert {
+        if let Some((start, _)) = link_offers(s) {
+            s.ac_off = Some(start);
+        }
+    }
     if out.undo || out.redo {
         if out.undo {
             s.edit.undo();
@@ -11370,6 +11698,30 @@ fn vim_take(s: &mut App, ev: &KeyEvent) -> bool {
 }
 
 fn editor_key(s: &mut App, ev: &KeyEvent, _: &mut Tx) -> bool {
+    // Rich Markdown formatting shortcuts: Ctrl/Cmd+B (bold), Ctrl/Cmd+I (italic), Ctrl/Cmd+K (link).
+    if s.rich && !ev.mods.alt && !ev.mods.shift {
+        if ev.is_command('b') {
+            close_rich_link(s);
+            s.edit.toggle_mark(Mark::Bold);
+            return true;
+        }
+        if ev.is_command('i') {
+            close_rich_link(s);
+            s.edit.toggle_mark(Mark::Italic);
+            return true;
+        }
+        if ev.is_command('k') {
+            close_rich_link(s);
+            if s.edit.active_link().is_some() {
+                s.edit.set_link(None);
+            } else {
+                let mut t = TextEdit::new("https://");
+                t.focused = true;
+                s.prompt = Some(Prompt::Link(t));
+            }
+            return true;
+        }
+    }
     // vim reads the key first, as its listener on the web runs before any other
     if s.prefs.vim && !s.rich && vim_take(s, ev) {
         return true;
@@ -11379,7 +11731,7 @@ fn editor_key(s: &mut App, ev: &KeyEvent, _: &mut Tx) -> bool {
         let at = s.ac_at.min(offers.len() - 1);
         match ev.key {
             Key::Tab | Key::Enter => {
-                accept_link(s, start, &offers[at]);
+                accept_link(s, start, &offers[at].path);
                 return true;
             }
             Key::Down | Key::Up => {
@@ -11493,12 +11845,44 @@ fn kept_by_orrery(s: &App) -> bool {
     s.open.as_ref().is_some_and(|p| p.name == ORRERY_MAP && p.kind == "geojson") && !s.memory && s.remote.is_none() && s.kept != Some(false)
 }
 
-/// Synchronizes the debounced live-preview buffer and rendered Markdown source with the editor.
+/// Whether a page kind supports the live split text/document preview pane.
+fn preview_kind(s: &App) -> bool {
+    s.memory || s.open.as_ref().is_some_and(|p| matches!(p.kind.as_str(), "md" | "gmi" | "html" | "tex" | "text"))
+}
+
+/// Computes the synchronous preview representation for `kind` and `src`.
+/// Returns `None` for `tex` (which runs pandoc asynchronously via `tex_preview_req`).
+fn render_preview_for_kind(kind: &str, src: &str) -> Option<String> {
+    match kind {
+        "md" => Some(md::html_shown(&md::shallow(src))),
+        "gmi" => Some(html::gemtext(src)),
+        "html" => Some(html::to_markdown(src)),
+        "text" => Some(src.to_owned()),
+        "tex" => None,
+        _ => Some(md::html_shown(&md::shallow(src))),
+    }
+}
+
+/// Synchronizes the debounced live-preview buffer and rendered document source with the editor.
 fn sync_preview(s: &mut App) {
     s.preview_text = s.edit.text.clone();
     s.preview_seen = s.edit.text.clone();
-    s.preview_html = md::html_shown(&md::shallow(&s.edit.text));
+    let kind = if s.memory { "md" } else { s.open.as_ref().map_or("md", |p| p.kind.as_str()) };
+    match render_preview_for_kind(kind, &s.edit.text) {
+        Some(rendered) => s.preview_html = rendered,
+        None => {
+            // LaTeX preview renders off the UI thread so typing never blocks on pandoc.
+            let src = s.edit.text.clone();
+            s.tex_preview_req.request(src, |src| {
+                let got = tex::read(&src);
+                (src, got)
+            });
+        }
+    }
     s.preview_at = 0.0;
+    if s.editing && !s.rich && s.preview {
+        sync_pics(s);
+    }
 }
 
 fn start_edit(s: &mut App) {
@@ -11534,6 +11918,7 @@ fn start_edit(s: &mut App) {
     s.scad_edit_text = p.body.clone();
     s.scad_edit_at = 0.0;
     s.editing = true;
+    edit_lock_acquire(s);
     if p.kind == "scad" && !s.memory && s.scad_preview {
         sync_scad(s);
     }
@@ -11581,6 +11966,58 @@ fn heading(e: &mut TextEdit, level: usize) {
     e.set_caret(end);
 }
 
+/// Parses a CommonMark opening code fence (` ``` `, ```` ```` ````, `~~~`, etc.) returning
+/// `(fence_byte, fence_len, optional_lang_token)`.
+fn rich_fence_open(line: &str) -> Option<(u8, usize, Option<&str>)> {
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let first = *rest.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let n = rest.bytes().take_while(|&b| b == first).count();
+    if n < 3 {
+        return None;
+    }
+    let info = rest[n..].trim();
+    if first == b'`' && info.contains('`') {
+        return None;
+    }
+    let lang = info.split_whitespace().next().filter(|l| !l.is_empty());
+    Some((first, n, lang))
+}
+
+fn rich_fence_close(line: &str, ch: u8, min_len: usize) -> bool {
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return false;
+    }
+    let rest = &line[indent..];
+    let n = rest.bytes().take_while(|&b| b == ch).count();
+    n >= min_len && rest[n..].trim().is_empty()
+}
+
+/// Highlights a fenced code block using `code.rs` for lattice languages (`hoon`, `scad`, `tex`, `gmi`)
+/// and Rune's built-in syntax highlighter for all others.
+fn rich_code_highlights(lang: Option<&str>, code: &str) -> std::rc::Rc<[syntax::Highlight]> {
+    if let Some(l) = lang {
+        let lower = l.to_ascii_lowercase();
+        let mapped = match lower.as_str() {
+            "latex" => "tex",
+            "gemtext" | "gemini" => "gmi",
+            "openscad" => "scad",
+            other => other,
+        };
+        if code::knows(mapped) {
+            return code::highlight(mapped, code).into_iter().map(|(r, s)| (r, syntax::Paint::Kind(s))).collect::<Vec<_>>().into();
+        }
+    }
+    syntax::highlight(lang, code)
+}
+
 /// How the rich field draws what stays as text: headings larger with their
 /// `#` dimmed, and fenced code coloured by its language. Cached by text and
 /// block structure so cursor/hover/blink frames never re-lex code blocks.
@@ -11604,15 +12041,29 @@ fn rich_spans(e: &TextEdit, k: &Kit) -> Vec<Span> {
                 let p = &paras[i];
                 let text = &e.text[p.range.clone()];
                 if p.block == Block::Code {
-                    let lang = text.strip_prefix("```").map(str::trim).filter(|l| !l.is_empty());
-                    let start = if text.starts_with("```") { p.range.end + 1 } else { p.range.start };
-                    let mut end = p.range.end;
-                    while i + 1 < paras.len() && paras[i + 1].block == Block::Code && !e.text[paras[i + 1].range.clone()].starts_with("```") {
+                    let fence = rich_fence_open(text);
+                    let lang = fence.and_then(|(_, _, l)| l);
+                    let start = if fence.is_some() { p.range.end + 1 } else { p.range.start };
+                    let mut end = if fence.is_some() { start } else { p.range.end };
+                    while i + 1 < paras.len() && paras[i + 1].block == Block::Code {
+                        let next_text = &e.text[paras[i + 1].range.clone()];
+                        if let Some((fch, flen, _)) = fence {
+                            if rich_fence_close(next_text, fch, flen) {
+                                i += 1;
+                                break;
+                            }
+                        } else if rich_fence_open(next_text).is_some() {
+                            break;
+                        }
                         i += 1;
                         end = paras[i].range.end;
                     }
-                    if let Some(code) = e.text.get(start.min(end)..end) {
-                        items.push(RichItem::Code(start.min(end), syntax::highlight(lang, code)));
+                    let from = start.min(e.text.len());
+                    let to = end.min(e.text.len());
+                    if from < to {
+                        if let Some(code) = e.text.get(from..to) {
+                            items.push(RichItem::Code(from, rich_code_highlights(lang, code)));
+                        }
                     }
                 } else if p.block == Block::Paragraph {
                     let hashes = text.len() - text.trim_start_matches('#').len();
@@ -11690,10 +12141,22 @@ fn format_bar(s: &App, k: &Kit) -> El {
         .gap(4.0)
         .center_y()
         .flex_wrap()
-        .child(b("bold", "B", e.has_mark(&Mark::Bold), |s| s.edit.toggle_mark(Mark::Bold)))
-        .child(b("italic", "I", e.has_mark(&Mark::Italic), |s| s.edit.toggle_mark(Mark::Italic)))
-        .child(b("strike", "S", e.has_mark(&Mark::Strike), |s| s.edit.toggle_mark(Mark::Strike)))
-        .child(b("code", "<>", e.has_mark(&Mark::Code), |s| s.edit.toggle_mark(Mark::Code)))
+        .child(b("bold", "B", e.has_mark(&Mark::Bold), |s| {
+            close_rich_link(s);
+            s.edit.toggle_mark(Mark::Bold);
+        }))
+        .child(b("italic", "I", e.has_mark(&Mark::Italic), |s| {
+            close_rich_link(s);
+            s.edit.toggle_mark(Mark::Italic);
+        }))
+        .child(b("strike", "S", e.has_mark(&Mark::Strike), |s| {
+            close_rich_link(s);
+            s.edit.toggle_mark(Mark::Strike);
+        }))
+        .child(b("code", "<>", e.has_mark(&Mark::Code), |s| {
+            close_rich_link(s);
+            s.edit.toggle_mark(Mark::Code);
+        }))
         .child(b("link", "Link", e.active_link().is_some() || s.link_open.is_some(), |s| {
             close_rich_link(s);
             if s.edit.active_link().is_some() {
@@ -11718,10 +12181,22 @@ fn format_bar(s: &App, k: &Kit) -> El {
             heading(&mut s.edit, 3);
         }))
         .child(el().w(8.0))
-        .child(b("bullet", "• List", matches!(blk, Block::Bullet(_)), |s| s.edit.toggle_block(Block::Bullet(0))))
-        .child(b("numbered", "1. List", matches!(blk, Block::Numbered(_)), |s| s.edit.toggle_block(Block::Numbered(0))))
-        .child(b("quote", "Quote", blk == Block::Quote, |s| s.edit.toggle_block(Block::Quote)))
-        .child(b("codeblock", "Code", blk == Block::Code, |s| s.edit.toggle_block(Block::Code)))
+        .child(b("bullet", "• List", matches!(blk, Block::Bullet(_)), |s| {
+            close_rich_link(s);
+            s.edit.toggle_block(Block::Bullet(0));
+        }))
+        .child(b("numbered", "1. List", matches!(blk, Block::Numbered(_)), |s| {
+            close_rich_link(s);
+            s.edit.toggle_block(Block::Numbered(0));
+        }))
+        .child(b("quote", "Quote", blk == Block::Quote, |s| {
+            close_rich_link(s);
+            s.edit.toggle_block(Block::Quote);
+        }))
+        .child(b("codeblock", "Code", blk == Block::Code, |s| {
+            close_rich_link(s);
+            s.edit.toggle_block(Block::Code);
+        }))
 }
 
 /// Starts a page with no question asked: named in the inbox by the
@@ -11792,6 +12267,7 @@ fn open_today(s: &mut App) {
 
 /// Leaves the editor without saving. A capture never saved is dropped.
 fn cancel_edit(s: &mut App) {
+    release_edit_lock(s);
     s.editing = false;
     s.auto_held = false;
     (s.moved_wait, s.moved_save, s.moved_changed) = (None, false, false);
@@ -11860,8 +12336,8 @@ fn leave_edit(s: &mut App) -> bool {
         s.note = "the page was just moved: try again in a moment".into();
         return false;
     }
-    // another ship's page, and one that changed elsewhere, are saved on purpose only
-    if s.remote.is_some() || s.stale {
+    // another ship's page, one that changed elsewhere, a remotely deleted page, and one locked in another window are saved on purpose only
+    if s.remote.is_some() || s.stale || s.edit_lock_busy.is_some() || s.remote_deleted.as_deref() == Some(p.name.as_str()) {
         s.note = "Save or cancel this edit first: it is not saved by itself".into();
         return false;
     }
@@ -11878,6 +12354,7 @@ fn leave_edit(s: &mut App) -> bool {
         // it could not be kept on this device: the editor stays, and says so
         return false;
     }
+    release_edit_lock(s);
     // sent now, unless what follows will send it: a sign out or a change of ship lets go of this window's send before its answer, and what waited would then be sent again from the file
     if s.offline.is_none() && !s.no_drain {
         drain(s);
@@ -11901,8 +12378,14 @@ fn autosave_tick(s: &mut App, clock: f64) -> bool {
         return false;
     }
     s.next_auto = clock + AUTOSAVE_AFTER;
-    // another ship's page saves on purpose only, and so does a page that changed elsewhere
-    if s.prefs.no_autosave || s.auto_held || s.stale || s.remote.is_some() {
+    // another ship's page, a page that changed elsewhere, a remotely deleted page, or one held by another local window saves on purpose only
+    if s.prefs.no_autosave
+        || s.auto_held
+        || s.stale
+        || s.remote.is_some()
+        || s.edit_lock_busy.is_some()
+        || s.remote_deleted.as_deref() == s.open.as_ref().map(|p| p.name.as_str())
+    {
         return false;
     }
     let body = edited(s);
@@ -12014,6 +12497,12 @@ fn write(s: &mut App) {
     let fresh_rn = if fresh { s.start_rn.clone().filter(|r| r.name == p.name) } else { None };
     match s.conn.clone() {
         Some(c) => {
+            if own && !memory {
+                note_sent(s, &p.name, &p.body);
+            }
+            if s.remote_deleted.as_deref() == Some(p.name.as_str()) {
+                s.remote_deleted = None;
+            }
             let at = api::since_epoch().map_or(0, |d| d.as_secs());
             s.save_sent = own.then(|| (p.clone(), claimed, memory, at));
             (s.save_for, s.save_half) = (Some(p.name.clone()), own.then_some(memory));
@@ -12443,6 +12932,7 @@ fn landed(s: &mut App, p: Page) {
         s.dnames.extend(rn.shown());
     }
     s.capture = false;
+    s.remote_deleted = None;
     s.open = Some(p);
     (s.stale, s.moved_changed) = (false, false);
     s.auto_held = false;
@@ -12465,6 +12955,7 @@ fn landed(s: &mut App, p: Page) {
         s.note = "saved. What you typed since is still in the editor".into();
         return;
     }
+    release_edit_lock(s);
     s.editing = false;
     sync_map(s);
     sync_sheet(s);
@@ -12508,7 +12999,7 @@ fn moved_read(s: &mut App, read: Result<Page, String>, clock: f64, tx: &mut Tx) 
                 }
             }
             s.cache.insert(page.name.clone(), page);
-            s.stale = s.moved_changed || s.open.as_ref().is_some_and(|p| s.cache.get(&p.name).is_some_and(|c| c.rev > p.rev));
+            s.stale = s.moved_changed || s.open.as_ref().is_some_and(|p| s.cache.get(&p.name).is_some_and(|c| page_diverged(p, c)));
             if std::mem::take(&mut s.moved_save) && !s.stale {
                 write(s);
             }
@@ -12590,6 +13081,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     changed |= sync_away(s, clock, tx);
     sync_idle(s, was_away, clock, tx);
     changed |= sync_here(s, clock, tx);
+    changed |= sync_edit_lock(s, clock, tx);
     changed |= sync_draft(s);
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -12622,9 +13114,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             s.edit_reveal_pending = false;
             changed = true;
         }
-        // debounce live Markdown preview so held keys (like Backspace) never rebuild the full
+        // debounce live preview so held keys (like Backspace) never rebuild the full
         // preview tree on every key repeat
-        if !s.rich && s.preview {
+        if !s.rich && s.preview && preview_kind(s) {
             const PREVIEW_DEBOUNCE: f64 = 0.15;
             if s.edit.text != s.preview_seen {
                 s.preview_seen = s.edit.text.clone();
@@ -12633,7 +13125,24 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             }
             if s.preview_text != s.edit.text && clock >= s.preview_at {
                 s.preview_text = s.edit.text.clone();
-                s.preview_html = md::html_shown(&md::shallow(&s.preview_text));
+                let kind = if s.memory { "md" } else { s.open.as_ref().map_or("md", |p| p.kind.as_str()) };
+                match render_preview_for_kind(kind, &s.preview_text) {
+                    Some(rendered) => s.preview_html = rendered,
+                    None => {
+                        let src = s.preview_text.clone();
+                        s.tex_preview_req.request(src, |src| {
+                            let got = tex::read(&src);
+                            (src, got)
+                        });
+                    }
+                }
+                sync_pics(s);
+                changed = true;
+            }
+        }
+        if let Some((src, got)) = s.tex_preview_req.take() {
+            if src == s.preview_text {
+                s.preview_html = got.unwrap_or(src);
                 changed = true;
             }
         }
@@ -12740,6 +13249,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         // changed in Talon shows within five minutes. Watch %settings if that is too slow.
         if let Some(c) = s.conn.clone().filter(|_| clock >= s.next_theme) {
             s.next_theme = clock + 60.0;
+            s.theme_poll_gen = s.theme_gen;
             let had = s.prefs.worn.clone();
             s.theme_req.request(c, move |c| c.worn(had));
         }
@@ -12781,11 +13291,64 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         // ponytail: a fetched font is worn only from the next launch. Rune taking fonts while it runs is the fix
         s.note = "Talon\u{2019}s font was fetched from your ship. It is worn the next time lattice starts.".to_owned();
     }
-    // a ship that could not be asked leaves the look it had
-    if let Some(Ok(worn)) = s.theme_req.take().filter(|r| r.as_ref().is_ok_and(|w| *w != s.prefs.worn)) {
+    // a ship that could not be asked leaves the look it had; a stale poll must not overwrite a newer local change
+    if let Some(Ok(worn)) = s.theme_req.take() {
+        if s.theme_poll_gen == s.theme_gen && worn != s.prefs.worn {
+            changed = true;
+            s.prefs.worn = worn;
+            save_prefs(s);
+        }
+    }
+    if let Some(r) = s.know_tidy_req.take() {
         changed = true;
-        s.prefs.worn = worn;
-        save_prefs(s);
+        match r {
+            Ok(report) => s.know_tidy = Some(Some(report)),
+            Err(e) => {
+                s.know_tidy = None;
+                s.note = format!("memory tidy: {e}");
+            }
+        }
+    }
+    if let Some(r) = s.legacy_status_req.take() {
+        changed = true;
+        if let Ok(st) = r {
+            if st.reason == "resolved" {
+                s.prefs.legacy_done = true;
+                save_prefs(s);
+            } else if st.prompt && !s.legacy_declined && !s.prefs.legacy_done {
+                if s.prompt.is_none() {
+                    s.prompt = Some(Prompt::LegacyImport);
+                } else {
+                    s.legacy_banner = Some("Memories from the old %lattice desk are waiting to be imported.".into());
+                }
+            }
+        }
+    }
+    if let Some(r) = s.legacy_migrate_req.take() {
+        changed = true;
+        match r {
+            Ok(res) => {
+                let mut msg = format!("Imported {} memories ({} skipped)", res.imported, res.skipped);
+                if res.pages_imported > 0 || res.pages_collided > 0 {
+                    msg.push_str(&format!(", {} pages imported ({} collided)", res.pages_imported, res.pages_collided));
+                }
+                if res.complete {
+                    s.prefs.legacy_done = true;
+                    save_prefs(s);
+                } else {
+                    msg.push_str(". Some entries did not import; do not uninstall %lattice yet.");
+                }
+                s.legacy_banner = Some(msg.clone());
+                s.note = msg;
+                load_know(s);
+                load_tree(s);
+            }
+            Err(e) => {
+                let msg = format!("Legacy %lattice import failed ({e}). Your old memories are untouched.");
+                s.legacy_banner = Some(msg.clone());
+                s.note = msg;
+            }
+        }
     }
     match s.tlon_groups_req.take() {
         Some(Ok(groups)) => {
@@ -13482,6 +14045,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 let keep = (s.offline.is_none() && news).then(|| nodes.clone());
                 s.since = since;
                 s.shares = nodes.iter().filter(|n| n.page && !n.share.is_empty()).map(|n| (n.path.clone(), n.share.clone())).collect();
+                s.vias = nodes.iter().filter(|n| n.page && !n.via.is_empty()).map(|n| (n.path.clone(), n.via.clone())).collect();
+                if s.offline.is_none() {
+                    check_legacy_status(s);
+                }
                 if !s.groups_primed && !s.groups_req.is_pending() {
                     s.groups_primed = true;
                     if let Some(c) = s.conn.clone() {
@@ -13525,18 +14092,65 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                         sess.unclaimed = sess.cache.get(&p.name).is_none().then(|| p.name.clone());
                     }
                 }
-                // a page being edited that was written elsewhere: say so, since its save would be refused
+                // Detect remote deletion of the currently open local page so autosave never silently resurrects it.
+                if !away && s.remote.is_none() && !s.memory {
+                    if let Some(p) = s.open.as_ref() {
+                        if live.contains(p.name.as_str()) {
+                            if s.remote_deleted.as_deref() == Some(p.name.as_str()) {
+                                s.remote_deleted = None;
+                            }
+                        } else if p.rev > 0 && !s.queue.contains_key(&p.name) && waited.as_deref() != Some(p.name.as_str()) {
+                            if s.remote_deleted.as_deref() != Some(p.name.as_str()) {
+                                s.remote_deleted = Some(p.name.clone());
+                                s.auto_held = true;
+                                s.note = "This page was deleted elsewhere. Save to recreate it, or close it.".into();
+                            }
+                        }
+                    }
+                }
+                // a page being edited that was written elsewhere: check ownSent first to avoid self-conflict,
+                // and detect recreated pages (lower rev) or kind-only changes too
                 if s.editing && !away {
-                    s.stale = s.moved_changed || s.open.as_ref().is_some_and(|p| s.cache.get(&p.name).is_some_and(|c| c.rev > p.rev));
+                    let mut own_echo: Option<(u64, String, String)> = None;
+                    let mut diverged = false;
+                    let mut diverged_name: Option<String> = None;
+                    if let Some(p) = s.open.as_ref() {
+                        if let Some(c) = s.cache.get(&p.name) {
+                            if page_diverged(p, c) {
+                                if c.kind == p.kind && was_sent(s, &p.name, &c.body) {
+                                    own_echo = Some((c.rev, c.body.clone(), c.kind.clone()));
+                                } else {
+                                    diverged = true;
+                                    diverged_name = Some(p.name.clone());
+                                }
+                            }
+                        }
+                    }
+                    if let Some((rev, body, kind)) = own_echo {
+                        if let Some(p) = s.open.as_mut() {
+                            p.rev = rev;
+                            p.body = body;
+                            p.kind = kind;
+                        }
+                        s.stale = s.moved_changed;
+                        if !s.stale {
+                            s.auto_held = false;
+                        }
+                    } else {
+                        if let Some(name) = diverged_name {
+                            s.own_sent.remove(&name);
+                        }
+                        s.stale = s.moved_changed || diverged;
+                    }
                 }
                 // a save asked for while the page's revision was not known is made now, unless it turned out to have changed
                 if std::mem::take(&mut s.moved_save) && waited.is_some() && s.editing && !s.stale {
                     write(s);
                 }
-                // the open page follows a write made elsewhere, unless it is being edited
+                // the open page follows any write made elsewhere (including lower-rev recreate or kind change), unless it is being edited
                 if !s.editing && !away {
-                    if let Some(fresh) = s.open.as_ref().and_then(|p| s.cache.get(&p.name)).filter(|c| s.open.as_ref().is_some_and(|p| c.rev > p.rev)) {
-                        s.open = Some(fresh.clone());
+                    if let Some(fresh) = s.open.as_ref().and_then(|p| s.cache.get(&p.name).filter(|c| page_diverged(p, c))).cloned() {
+                        s.open = Some(fresh);
                     }
                 }
                 if let Some((c, mut all)) = s.conn.clone().zip(keep) {
@@ -13572,18 +14186,21 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 // the page that was open last run opens again, once
                 if !s.restored && !away {
                     s.restored = true;
-                    // the page held beside last run is held again, if it is still there, with its shares
-                    if s.names.contains(&s.prefs.split) && s.tgroups.is_empty() {
-                        (s.tgroups, s.front_at) = (vec![TabGroup::default(), TabGroup { tabs: vec![Tab { trail: vec![s.prefs.split.clone()], at: 0, kind: TabKind::Page }], at: 0, view: None }], 0);
-                        s.split_down = s.prefs.split_down;
-                        let sum: f32 = s.prefs.split_shares.iter().sum();
-                        if s.prefs.split_shares.len() == s.tgroups.len() && (0.9..=1.1).contains(&sum) {
-                            s.group_share = s.prefs.split_shares.clone();
+                    let restored_panes = restore_panes(s);
+                    if !restored_panes {
+                        // Legacy single-split fallback from older preferences.
+                        if s.names.contains(&s.prefs.split) && s.tgroups.is_empty() {
+                            (s.tgroups, s.front_at) = (vec![TabGroup::default(), TabGroup { tabs: vec![Tab { trail: vec![s.prefs.split.clone()], at: 0, kind: TabKind::Page, pinned: false }], at: 0, view: None }], 0);
+                            s.split_down = s.prefs.split_down;
+                            let sum: f32 = s.prefs.split_shares.iter().sum();
+                            if s.prefs.split_shares.len() == s.tgroups.len() && (0.9..=1.1).contains(&sum) {
+                                s.group_share = s.prefs.split_shares.clone();
+                            }
                         }
-                    }
-                    let last = s.prefs.last.clone();
-                    if s.open.is_none() && !restore_tabs(s) && s.names.contains(&last) {
-                        open_page(s, &last);
+                        let last = s.prefs.last.clone();
+                        if s.open.is_none() && !restore_tabs(s) && s.names.contains(&last) {
+                            open_page(s, &last);
+                        }
                     }
                 }
                 // a page just made or moved is shown where it now is. One that was there already is
@@ -14599,25 +15216,33 @@ fn upload(s: &mut App, paths: Vec<std::path::PathBuf>) {
     match s.conn.clone() {
         Some(c) => s.op_req.request((c, paths, dir), |(c, paths, dir)| {
             let plan = upload::read_all(&paths, &dir);
-            let made: Vec<String> = plan.items.iter().map(|i| i.name.clone()).collect();
+            let total = plan.items.len();
             let items: Vec<(String, &str, String)> = plan.items.into_iter().map(|i| (i.name, i.kind, i.body)).collect();
-            // fifty to a request, as the web client sends them: each is all or nothing
+            let mut committed: Vec<Page> = Vec::with_capacity(total);
+            // fifty to a request, as the web client sends them: if a later chunk fails, commit what landed and report exact counts
             for part in items.chunks(50) {
-                c.save_batch(part)?;
+                match c.save_batch(part) {
+                    Ok(()) => {
+                        for (name, kind, body) in part {
+                            committed.push(Page { name: name.clone(), body: body.clone(), kind: (*kind).to_owned(), rev: 1 });
+                        }
+                    }
+                    Err(e) => {
+                        if committed.is_empty() {
+                            return Err(e);
+                        }
+                        let failed = total.saturating_sub(committed.len());
+                        return Ok(Op::Uploaded { made: committed, skipped: plan.skipped, failed, err: Some(e) });
+                    }
+                }
             }
-            Ok(Op::Uploaded(made, plan.skipped))
+            Ok(Op::Uploaded { made: committed, skipped: plan.skipped, failed: 0, err: None })
         }),
         // sample pages: kept for the session
         None => {
             let plan = upload::read_all(&paths, &dir);
-            let made: Vec<String> = plan.items.iter().map(|i| i.name.clone()).collect();
-            for i in plan.items {
-                if !s.names.contains(&i.name) {
-                    s.names.push(i.name.clone());
-                }
-                s.cache.insert(i.name.clone(), Page { name: i.name, body: i.body, kind: i.kind.into(), rev: 1 });
-            }
-            applied(s, Op::Uploaded(made, plan.skipped));
+            let made: Vec<Page> = plan.items.into_iter().map(|i| Page { name: i.name, body: i.body, kind: i.kind.into(), rev: 1 }).collect();
+            applied(s, Op::Uploaded { made, skipped: plan.skipped, failed: 0, err: None });
             if let Some(name) = s.land.take() {
                 land_on(s, &name);
             }
@@ -14753,7 +15378,7 @@ fn split_page(s: &App) -> Option<&str> {
 /// front, which gives it half its share of the room. The first one makes the split.
 fn add_group(s: &mut App) {
     let Some(name) = s.open.as_ref().filter(|_| s.remote.is_none() && !s.capture && !s.memory).map(|p| p.name.clone()) else { return };
-    let made = TabGroup { tabs: vec![Tab { trail: vec![name], at: 0, kind: TabKind::Page }], at: 0, view: None };
+    let made = TabGroup { tabs: vec![Tab { trail: vec![name], at: 0, kind: TabKind::Page, pinned: false }], at: 0, view: None };
     if s.tgroups.is_empty() {
         // the group in front has a place among them, left empty: its tabs are the window's own
         (s.tgroups, s.front_at) = (vec![TabGroup::default(), made], 0);
@@ -14945,6 +15570,9 @@ fn close_group_tab(s: &mut App, d: usize, i: usize) {
         return;
     }
     let Some(g) = s.tgroups.get_mut(d).filter(|g| i < g.tabs.len()) else { return };
+    if g.tabs[i].pinned {
+        return;
+    }
     g.tabs.remove(i);
     if g.at > i {
         g.at -= 1;
@@ -14968,16 +15596,10 @@ fn save_prefs(s: &App) {
     }
 }
 
-/// Notes the page held beside and the split shares in the preferences, to hold again next run.
+/// Notes the page held beside, all split panes, and the split shares in the preferences.
 fn keep_split(s: &mut App) {
     sync_beside(s);
-    let held = split_page(s).unwrap_or_default().to_owned();
-    let shares = if s.tgroups.len() >= 2 { s.group_share.clone() } else { Vec::new() };
-    if s.prefs.split != held || s.prefs.split_shares != shares {
-        s.prefs.split = held;
-        s.prefs.split_shares = shares;
-        save_prefs(s);
-    }
+    keep_tabs(s);
 }
 
 /// The sheet held beside, to be read: its cells with styles and number formats,
@@ -15186,11 +15808,14 @@ fn split_view(d: usize, s: &App, k: &Kit) -> El {
         2 => drag::<2>,
         _ => drag::<3>,
     };
-    let labels: Vec<String> = group.tabs.iter().map(|tab| tab.label(&s.dnames)).collect();
+    let labels: Vec<String> = group.tabs.iter().map(|tab| {
+        let base = tab.label(&s.dnames);
+        if tab.pinned { format!("\u{1f4cc} {base}") } else { base }
+    }).collect();
     let ids: Vec<String> = (0..group.tabs.len()).map(|i| format!("g{d}-{i}")).collect();
     let at_of = |id: &str| id.rsplit('-').next().and_then(|i| i.parse::<usize>().ok());
     let tabs = rune_kit::shell::TabStrip::new(format!("g{d}-tabs"), rune_kit::shell::TabOrientation::Horizontal)
-        .tabs(labels.iter().zip(&ids).enumerate().map(|(i, (label, id))| rune_kit::shell::TabItem::new(id.as_str(), label.as_str()).closable(true).decorate(move |tab, _| tab.on_layout_tx(move |s: &mut App, r, tx| note_tab(s, d, i, r, tx)))))
+        .tabs(labels.iter().zip(&ids).enumerate().map(|(i, (label, id))| rune_kit::shell::TabItem::new(id.as_str(), label.as_str()).closable(!group.tabs[i].pinned).decorate(move |tab, _| tab.on_layout_tx(move |s: &mut App, r, tx| note_tab(s, d, i, r, tx)))))
         .active(ids.get(group.at).map(String::as_str))
         .select_on_drag_start(false)
         .drag_state(&s.group_drag[d.min(splits::MOST - 1)], access)
@@ -15228,6 +15853,16 @@ fn split_view(d: usize, s: &App, k: &Kit) -> El {
             let said = format!("Explorer: {}", et.view.as_ref().map_or(et.input.text.as_str(), explorer::View::x_path));
             text(said).font(k.ty.small).color(c.text_muted).wrap()
         }
+        Some(TabKind::Know) => {
+            let key = active_tab.and_then(Tab::know).unwrap_or("");
+            let mem = if key.is_empty() { None } else if s.memory { s.cache.get(key) } else { s.other.2.get(key) };
+            if let Some(p) = mem {
+                reader(&format!("reader-group-{d}"), &p.body, s, k, false)
+            } else {
+                let said = if key.is_empty() { "Knowledge".to_owned() } else { format!("Memory: {key}") };
+                text(said).font(k.ty.small).color(c.text_muted).wrap()
+            }
+        }
         _ => match (s.cache.get(name), beside) {
             (Some(p), _) if p.kind == "md" => reader(&format!("reader-group-{d}"), &p.body, s, k, false),
             (_, Some(Beside::Read(md))) => reader(&format!("reader-group-{d}"), md, s, k, false),
@@ -15255,14 +15890,197 @@ fn split_view(d: usize, s: &App, k: &Kit) -> El {
         .child(pane_body)
 }
 
-/// Notes the tabs' pages in the preferences, to open again next run.
+/// Converts one tab (either live in front or parked in a group) into its persisted `SavedTab`.
+fn tab_to_saved(s: &App, tab: &Tab, is_live_front: bool) -> api::SavedTab {
+    let pinned = tab.pinned;
+    if is_live_front {
+        if s.exploring {
+            let target = s.exp_view.as_ref().map_or_else(|| s.exp_input.text.clone(), |v| v.x_path().to_owned());
+            return api::SavedTab { kind: "explorer".into(), target, pinned };
+        }
+        if browsing(s) {
+            let target = if !s.urb.text.trim().is_empty() { s.urb.text.clone() } else { s.nav.cur().to_owned() };
+            return api::SavedTab { kind: "browser".into(), target, pinned };
+        }
+        if s.memory {
+            let target = s.open.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+            return api::SavedTab { kind: "know".into(), target, pinned };
+        }
+        let target = s.open.as_ref().filter(|_| s.remote.is_none() && !s.capture).map(|p| p.name.clone()).unwrap_or_default();
+        return api::SavedTab { kind: "page".into(), target, pinned };
+    }
+    match &tab.kind {
+        TabKind::Explorer(et) => api::SavedTab {
+            kind: "explorer".into(),
+            target: et.view.as_ref().map_or_else(|| et.input.text.clone(), |v| v.x_path().to_owned()),
+            pinned,
+        },
+        TabKind::Browser(bt) => api::SavedTab {
+            kind: "browser".into(),
+            target: if !bt.urb.text.trim().is_empty() { bt.urb.text.clone() } else { bt.nav.cur().to_owned() },
+            pinned,
+        },
+        TabKind::Know => api::SavedTab { kind: "know".into(), target: tab.know().unwrap_or_default().to_owned(), pinned },
+        TabKind::Page => api::SavedTab { kind: "page".into(), target: tab.page().unwrap_or_default().to_owned(), pinned },
+    }
+}
+
+/// Rebuilds a parked `Tab` from a persisted `SavedTab`.
+fn saved_to_tab(st: &api::SavedTab, page_names: &[String], know_names: &[String]) -> Tab {
+    match st.kind.as_str() {
+        "explorer" => {
+            let path = if st.target.is_empty() { "/apps/lattice/x".to_owned() } else { st.target.clone() };
+            Tab {
+                trail: Vec::new(),
+                at: 0,
+                kind: TabKind::Explorer(Box::new(ExplorerTab {
+                    nav: browse::Nav::default(),
+                    input: TextEdit::new(&path),
+                    raw: false,
+                    view: None,
+                })),
+                pinned: st.pinned,
+            }
+        }
+        "browser" => {
+            let mut nav = browse::Nav::default();
+            if !st.target.is_empty() {
+                nav.go(&st.target);
+            }
+            Tab {
+                trail: Vec::new(),
+                at: 0,
+                kind: TabKind::Browser(Box::new(BrowserTab {
+                    nav,
+                    urb: TextEdit::new(&st.target),
+                    urb_folder: None,
+                    remote: None,
+                    open: None,
+                    thread: None,
+                })),
+                pinned: st.pinned,
+            }
+        }
+        "know" => {
+            let trail = if !st.target.is_empty() && (know_names.is_empty() || know_names.contains(&st.target)) {
+                vec![st.target.clone()]
+            } else {
+                Vec::new()
+            };
+            Tab { trail, at: 0, kind: TabKind::Know, pinned: st.pinned }
+        }
+        _ => {
+            if !st.target.is_empty() && page_names.contains(&st.target) {
+                Tab { trail: vec![st.target.clone()], at: 0, kind: TabKind::Page, pinned: st.pinned }
+            } else {
+                Tab { pinned: st.pinned, ..Tab::default() }
+            }
+        }
+    }
+}
+
+/// Notes all tabs and split panes (including pins, Knowledge, Browser, and Explorer tabs) in preferences.
 fn keep_tabs(s: &mut App) {
     let front = s.open.as_ref().filter(|_| s.remote.is_none() && !s.capture && !s.memory).map(|p| p.name.clone());
     let pages: Vec<String> = (0..s.tabs.len()).map(|i| if i == s.tab { front.clone() } else { s.tabs[i].page().map(str::to_owned) }.unwrap_or_default()).collect();
-    if s.prefs.tabs != pages || s.prefs.tab != s.tab {
-        (s.prefs.tabs, s.prefs.tab) = (pages, s.tab);
+    let front_pane = api::SavedPane {
+        tabs: s.tabs.iter().enumerate().map(|(i, t)| tab_to_saved(s, t, i == s.tab)).collect(),
+        active: s.tab,
+    };
+    let panes: Vec<api::SavedPane> = if s.tgroups.len() >= 2 {
+        s.tgroups
+            .iter()
+            .enumerate()
+            .map(|(d, g)| {
+                if d == s.front_at {
+                    front_pane.clone()
+                } else {
+                    api::SavedPane {
+                        tabs: g.tabs.iter().map(|t| tab_to_saved(s, t, false)).collect(),
+                        active: g.at,
+                    }
+                }
+            })
+            .collect()
+    } else {
+        vec![front_pane]
+    };
+    let active_pane = if s.tgroups.len() >= 2 { s.front_at } else { 0 };
+    let held = split_page(s).unwrap_or_default().to_owned();
+    let shares = if s.tgroups.len() >= 2 { s.group_share.clone() } else { Vec::new() };
+    if s.prefs.tabs != pages
+        || s.prefs.tab != s.tab
+        || s.prefs.panes != panes
+        || s.prefs.active_pane != active_pane
+        || s.prefs.split != held
+        || s.prefs.split_shares != shares
+        || s.prefs.split_down != s.split_down
+    {
+        s.prefs.tabs = pages;
+        s.prefs.tab = s.tab;
+        s.prefs.panes = panes;
+        s.prefs.active_pane = active_pane;
+        s.prefs.split = held;
+        s.prefs.split_shares = shares;
+        s.prefs.split_down = s.split_down;
         save_prefs(s);
     }
+}
+
+/// Restores full multi-pane split groups, pinned tabs, and Page/Know/Browser/Explorer tabs from `s.prefs.panes`.
+fn restore_panes(s: &mut App) -> bool {
+    if s.prefs.panes.is_empty() {
+        return false;
+    }
+    let has_content = s.prefs.panes.len() >= 2
+        || s.prefs.panes[0].tabs.len() >= 2
+        || s.prefs.panes[0].tabs.iter().any(|t| t.pinned || t.kind != "page" || (!t.target.is_empty() && s.names.contains(&t.target)));
+    if !has_content {
+        return false;
+    }
+    let page_names = s.names.clone();
+    let know_names = s.other.1.clone();
+    let saved_panes = s.prefs.panes.clone();
+    let pane_count = saved_panes.len().min(splits::MOST);
+    let active_pane = s.prefs.active_pane.min(pane_count.saturating_sub(1));
+    if saved_panes.len() >= 2 {
+        let mut groups: Vec<TabGroup> = Vec::with_capacity(pane_count);
+        for (d, sp) in saved_panes.iter().take(splits::MOST).enumerate() {
+            let mut tabs: Vec<Tab> = sp.tabs.iter().map(|t| saved_to_tab(t, &page_names, &know_names)).collect();
+            if tabs.is_empty() {
+                tabs.push(Tab::default());
+            }
+            let at = sp.active.min(tabs.len().saturating_sub(1));
+            if d == active_pane {
+                s.tabs = tabs;
+                s.tab = at;
+                groups.push(TabGroup::default());
+            } else {
+                groups.push(TabGroup { tabs, at, view: None });
+            }
+        }
+        s.tgroups = groups;
+        s.front_at = active_pane.min(s.tgroups.len().saturating_sub(1));
+        s.split_down = s.prefs.split_down;
+        let sum: f32 = s.prefs.split_shares.iter().sum();
+        if s.prefs.split_shares.len() == s.tgroups.len() && (0.9..=1.1).contains(&sum) {
+            s.group_share = s.prefs.split_shares.clone();
+        } else {
+            s.group_share = splits::even(s.tgroups.len());
+        }
+    } else {
+        let sp = &saved_panes[0];
+        let mut tabs: Vec<Tab> = sp.tabs.iter().map(|t| saved_to_tab(t, &page_names, &know_names)).collect();
+        if tabs.is_empty() {
+            tabs.push(Tab::default());
+        }
+        s.tabs = tabs;
+        s.tab = sp.active.min(s.tabs.len().saturating_sub(1));
+    }
+    let front_tab = s.tab;
+    load_tab(s, front_tab);
+    sync_groups(s);
+    true
 }
 
 /// Opens the tabs kept from the last run, each on its page if the page
@@ -15272,10 +16090,11 @@ fn restore_tabs(s: &mut App) -> bool {
     if s.prefs.tabs.len() < 2 {
         return false;
     }
-    s.tabs = s.prefs.tabs.iter().map(|n| if s.names.contains(n) { Tab { trail: vec![n.clone()], at: 0, kind: TabKind::Page } } else { Tab::default() }).collect();
+    s.tabs = s.prefs.tabs.iter().map(|n| if s.names.contains(n) { Tab { trail: vec![n.clone()], at: 0, kind: TabKind::Page, pinned: false } } else { Tab::default() }).collect();
     s.tab = s.prefs.tab.min(s.tabs.len() - 1);
     let tab = s.tab;
-    let Tab { trail, at, .. } = std::mem::take(&mut s.tabs[tab]);
+    let Tab { trail, at, pinned, .. } = std::mem::take(&mut s.tabs[tab]);
+    s.tabs[tab].pinned = pinned;
     (s.trail, s.trail_at) = (trail, at);
     if let Some(name) = s.trail.first().cloned() {
         s.files.expand_to(&name);
@@ -15285,17 +16104,13 @@ fn restore_tabs(s: &mut App) -> bool {
     true
 }
 
-/// A page asked for in a tab of its own, by Ctrl or a middle click: marked in the tree and opened
-/// there. Memories have no tabs, so one opens where it is.
+/// A page or memory asked for in a tab of its own, by Ctrl or a middle click: marked in the tree and opened there.
 fn tab_for(s: &mut App, name: &str) {
-    if s.memory {
-        return open_page(s, name);
-    }
     s.files.select(name);
     open_in_tab(s, name);
 }
 
-/// Opens a page in a new tab, in front.
+/// Opens a page or memory in a new tab, in front.
 fn open_in_tab(s: &mut App, name: &str) {
     if !leave_edit(s) {
         return;
@@ -15304,12 +16119,13 @@ fn open_in_tab(s: &mut App, name: &str) {
     open_page(s, name);
 }
 
-/// Puts the tab in front away, as it stands (local page, browser tab, or explorer tab).
+/// Puts the tab in front away, as it stands (local page, memory, browser tab, or explorer tab).
 fn park_tab(s: &mut App) {
     let is_browse = browsing(s);
     let on_page = s.open.is_some() && s.remote.is_none() && !s.capture;
     let sess = &mut s.session;
     sess.exp_req.cancel();
+    let pinned = sess.tabs.get(sess.tab).is_some_and(|t| t.pinned);
     sess.tabs[sess.tab] = if sess.exploring {
         Tab {
             trail: Vec::new(),
@@ -15320,6 +16136,7 @@ fn park_tab(s: &mut App) {
                 raw: sess.exp_raw,
                 view: sess.exp_view.take(),
             })),
+            pinned,
         }
     } else if is_browse {
         Tab {
@@ -15333,11 +16150,22 @@ fn park_tab(s: &mut App) {
                 open: sess.open.take(),
                 thread: sess.thread.take(),
             })),
+            pinned,
         }
+    } else if sess.memory {
+        let mut trail = std::mem::take(&mut sess.trail);
+        let mut at = sess.trail_at;
+        if trail.is_empty() {
+            if let Some(p) = &sess.open {
+                trail.push(p.name.clone());
+                at = 0;
+            }
+        }
+        Tab { trail, at, kind: TabKind::Know, pinned }
     } else if on_page {
-        Tab { trail: std::mem::take(&mut sess.trail), at: sess.trail_at, kind: TabKind::Page }
+        Tab { trail: std::mem::take(&mut sess.trail), at: sess.trail_at, kind: TabKind::Page, pinned }
     } else {
-        Tab::default()
+        Tab { pinned, ..Tab::default() }
     };
 }
 
@@ -15352,18 +16180,20 @@ fn switch_tab(s: &mut App, to: usize) {
     if to >= s.tabs.len() || !leave_edit(s) {
         return;
     }
-    if s.memory {
-        flip(s);
-    }
     park_tab(s);
     load_tab(s, to);
     keep_tabs(s);
 }
 
-/// Shows tab `to` of the group in front: its history, and the page, browser, or explorer it held.
+/// Shows tab `to` of the group in front: its history, and the page, memory, browser, or explorer it held.
 fn load_tab(s: &mut App, to: usize) {
     s.tab = to;
-    let Tab { trail, at, kind } = std::mem::take(&mut s.tabs[to]);
+    let Tab { trail, at, kind, pinned } = std::mem::take(&mut s.tabs[to]);
+    s.tabs[to].pinned = pinned;
+    let want_memory = matches!(kind, TabKind::Know);
+    if s.memory != want_memory {
+        flip_quiet(s);
+    }
     (s.trail, s.trail_at) = (trail, at);
     remote_cancel(s);
     stop_orrery_polling(s, None);
@@ -15380,6 +16210,10 @@ fn load_tab(s: &mut App, to: usize) {
             s.exp_input = et.input;
             s.exp_raw = et.raw;
             s.exp_view = et.view;
+            if s.exp_view.is_none() && s.conn.is_some() && !s.exp_input.text.trim().is_empty() {
+                let path = s.exp_input.text.clone();
+                explore_go(s, Some(path), false);
+            }
         }
         TabKind::Browser(bt) => {
             s.nav = bt.nav;
@@ -15393,10 +16227,29 @@ fn load_tab(s: &mut App, to: usize) {
                 sync_map(s);
                 sync_sheet(s);
                 sync_pics(s);
+            } else if !s.urb.text.trim().is_empty() && s.conn.is_some() {
+                let url = s.urb.text.clone();
+                urb_go(s, Some(url));
             } else {
                 browse_home(s);
             }
         }
+        TabKind::Know => match s.trail.get(s.trail_at).cloned() {
+            Some(name) if s.names.contains(&name) || s.cache.contains_key(&name) => {
+                s.files.select(&name);
+                show_page(s, &name);
+                if s.open.is_none() {
+                    open_page(s, &name);
+                }
+            }
+            Some(name) if s.conn.is_some() => {
+                open_page(s, &name);
+            }
+            _ => {
+                s.trail.clear();
+                s.trail_at = 0;
+            }
+        },
         TabKind::Page => match s.trail.get(s.trail_at).cloned() {
             Some(name) if s.names.contains(&name) => {
                 s.files.select(&name);
@@ -15410,19 +16263,28 @@ fn load_tab(s: &mut App, to: usize) {
     }
 }
 
-/// A new, empty tab, in front.
+/// A new, empty tab, in front (keeping the current half: Pages or Knowledge).
 fn new_tab(s: &mut App) {
-    if s.memory || !leave_edit(s) {
+    if !leave_edit(s) {
         return;
     }
-    s.tabs.push(Tab::default());
+    let kind = if s.memory { TabKind::Know } else { TabKind::Page };
+    s.tabs.push(Tab { kind, ..Tab::default() });
     let to = s.tabs.len() - 1;
     switch_tab(s, to);
 }
 
-/// Closes a tab. The last one stays.
+/// Toggles pinned state on tab `i` of the active group.
+fn toggle_pin_tab(s: &mut App, i: usize) {
+    if let Some(tab) = s.tabs.get_mut(i) {
+        tab.pinned = !tab.pinned;
+        keep_tabs(s);
+    }
+}
+
+/// Closes a tab. Pinned tabs and the last remaining tab stay open.
 fn close_tab(s: &mut App, i: usize) {
-    if s.memory || s.tabs.len() < 2 || i >= s.tabs.len() {
+    if s.tabs.len() < 2 || i >= s.tabs.len() || s.tabs[i].pinned {
         return;
     }
     if i == s.tab {
@@ -15441,46 +16303,118 @@ fn close_tab(s: &mut App, i: usize) {
     keep_tabs(s);
 }
 
-/// What a tab is called: its page's last name, browser page, explorer path, or that it is empty.
-fn tab_label(s: &App, i: usize) -> String {
-    if i == s.tab && s.exploring {
-        return s.exp_view.as_ref().map_or_else(|| "Explorer".to_owned(), explorer::View::title);
+/// Closes all unpinned tabs except `keep_i` in the active group.
+fn close_other_tabs(s: &mut App, keep_i: usize) {
+    if keep_i >= s.tabs.len() {
+        return;
     }
-    // the browser in front names its tab by the page it is on, as the web client's does
-    if i == s.tab && browsing(s) {
-        return match s.open.as_ref().filter(|_| s.remote.is_some() && !s.shared_open) {
-            Some(p) => p.name.rsplit('/').next().unwrap_or(&p.name).to_owned(),
-            None => "Browser".to_owned(),
-        };
+    if s.tab != keep_i {
+        if !leave_edit(s) {
+            return;
+        }
+        switch_tab(s, keep_i);
     }
-    if i != s.tab {
-        match &s.tabs[i].kind {
-            TabKind::Explorer(et) => return et.view.as_ref().map_or_else(|| "Explorer".to_owned(), explorer::View::title),
-            TabKind::Browser(bt) => {
-                return match bt.open.as_ref() {
-                    Some(p) => p.name.rsplit('/').next().unwrap_or(&p.name).to_owned(),
-                    None => "Browser".to_owned(),
-                };
+    let mut idx = s.tabs.len();
+    while idx > 0 {
+        idx -= 1;
+        if idx != s.tab && !s.tabs[idx].pinned {
+            s.tabs.remove(idx);
+            if s.tab > idx {
+                s.tab -= 1;
             }
-            TabKind::Page => {}
         }
     }
-    let name = if i == s.tab { s.open.as_ref().filter(|_| s.remote.is_none()).map(|p| p.name.as_str()) } else { s.tabs[i].page() };
-    name.map_or("New tab".to_owned(), |n| {
-        s.dnames
-            .get(n)
-            .cloned()
-            .or_else(|| s.start_rn.as_ref().filter(|r| r.name == n && !r.dname.is_empty()).map(|r| r.dname.clone()))
-            .unwrap_or_else(|| n.rsplit('/').next().unwrap_or(n).to_owned())
-    })
+    keep_tabs(s);
+}
+
+/// True when tab `i` has unsaved local edits in the active editor.
+fn tab_is_dirty(s: &App, i: usize) -> bool {
+    i == s.tab
+        && s.editing
+        && s.open.as_ref().is_some_and(|p| {
+            let cur = edited(s);
+            if s.capture { !cur.trim().is_empty() } else { cur != p.body }
+        })
+}
+
+/// What a tab is called: its page/memory's last name, browser page, explorer path, or that it is empty.
+fn tab_label(s: &App, i: usize) -> String {
+    let base = if i == s.tab && s.exploring {
+        s.exp_view.as_ref().map_or_else(|| "Explorer".to_owned(), explorer::View::title)
+    } else if i == s.tab && browsing(s) {
+        match s.open.as_ref().filter(|_| s.remote.is_some() && !s.shared_open) {
+            Some(p) => p.name.rsplit('/').next().unwrap_or(&p.name).to_owned(),
+            None => "Browser".to_owned(),
+        }
+    } else if i == s.tab && s.memory {
+        s.open.as_ref().map_or_else(|| "Knowledge".to_owned(), |p| p.name.rsplit('/').next().unwrap_or(&p.name).to_owned())
+    } else if i != s.tab {
+        match &s.tabs[i].kind {
+            TabKind::Explorer(et) => et.view.as_ref().map_or_else(|| "Explorer".to_owned(), explorer::View::title),
+            TabKind::Browser(bt) => match bt.open.as_ref() {
+                Some(p) => p.name.rsplit('/').next().unwrap_or(&p.name).to_owned(),
+                None => "Browser".to_owned(),
+            },
+            TabKind::Know => s.tabs[i].know().map_or_else(|| "Knowledge".to_owned(), |n| n.rsplit('/').next().unwrap_or(n).to_owned()),
+            TabKind::Page => s.tabs[i].page().map_or_else(|| "New tab".to_owned(), |n| {
+                s.dnames
+                    .get(n)
+                    .cloned()
+                    .or_else(|| s.start_rn.as_ref().filter(|r| r.name == n && !r.dname.is_empty()).map(|r| r.dname.clone()))
+                    .unwrap_or_else(|| n.rsplit('/').next().unwrap_or(n).to_owned())
+            }),
+        }
+    } else {
+        let name = s.open.as_ref().filter(|_| s.remote.is_none()).map(|p| p.name.as_str());
+        name.map_or("New tab".to_owned(), |n| {
+            s.dnames
+                .get(n)
+                .cloned()
+                .or_else(|| s.start_rn.as_ref().filter(|r| r.name == n && !r.dname.is_empty()).map(|r| r.dname.clone()))
+                .unwrap_or_else(|| n.rsplit('/').next().unwrap_or(n).to_owned())
+        })
+    };
+    let mut out = String::new();
+    if s.tabs.get(i).is_some_and(|t| t.pinned) {
+        out.push_str("\u{1f4cc} ");
+    }
+    if tab_is_dirty(s, i) {
+        out.push_str("\u{2022} ");
+    }
+    out.push_str(&base);
+    out
+}
+
+/// Context menu for a tab in the tab strip (Pin/Unpin, Close, Close others).
+fn tab_menu_view(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
+    let mut menu = rune_kit::context_menu("tab-menu", el().w(0.0).h(0.0), s.tab_menu.map(|(_, p)| p)).on_close(|s: &mut App| s.tab_menu = None);
+    if let Some((i, _)) = s.tab_menu.filter(|(i, _)| *i < s.tabs.len()) {
+        let pinned = s.tabs[i].pinned;
+        menu = menu.item(MenuItem::new(if pinned { "Unpin tab" } else { "Pin tab" }).on_select(move |s: &mut App| {
+            s.tab_menu = None;
+            toggle_pin_tab(s, i);
+        }));
+        if !pinned && s.tabs.len() > 1 {
+            menu = menu.item(MenuItem::new("Close tab").on_select(move |s: &mut App| {
+                s.tab_menu = None;
+                close_tab(s, i);
+            }));
+        }
+        let has_other_unpinned = s.tabs.iter().enumerate().any(|(j, t)| j != i && !t.pinned);
+        if has_other_unpinned {
+            menu = menu.item(MenuItem::new("Close others").on_select(move |s: &mut App| {
+                s.tab_menu = None;
+                close_other_tabs(s, i);
+            }));
+        }
+    }
+    menu.build(k, layer)
 }
 
 /// The top bar's strip: the tabs, always shown, then new tab and split.
 fn tab_strip(s: &App, k: &Kit) -> El {
     let labels: Vec<String> = (0..s.tabs.len()).map(|i| tab_label(s, i)).collect();
-    let memory = s.memory.then(|| s.open.as_ref().map_or("", |p| p.name.as_str()));
-    let can_new = !s.memory;
-    let can_split = can_new && usable(s, "split");
+    let can_split = !s.memory && usable(s, "split");
     let button = |down: bool, icon: &'static rune::Icon, key: &str, keys: Option<&str>| {
         let split = !s.tgroups.is_empty();
         let on = split && s.split_down == down;
@@ -15501,20 +16435,21 @@ fn tab_strip(s: &App, k: &Kit) -> El {
         }
         b.build(k).key(key.to_owned())
     };
-    let tools = row().gap(2.0).center_y().child(IconButton::new(&head::PLUS).variant(IconButtonVariant::GhostMuted).help("New tab").shortcut("Ctrl+T").disabled(!can_new).on_press(new_tab).build(k).key("tab-new")).child(button(false, &topbar::SPLIT, "split-toggle", Some("Ctrl+\\"))).child(button(true, &topbar::SPLIT_DOWN, "split-down", Some("Ctrl+Shift+\\")));
-    // rune-kit's strip: a tab is dragged along it to another place, and a strip too long for the bar scrolls
-    // the pages have their tabs, the last one left with no cross. The memories have none: one cell names the memory in front
-    let (cells, ids, front_i, closes): (Vec<String>, Vec<String>, usize, bool) = match memory {
-        Some(name) => (vec![if name.is_empty() { "Knowledge".to_owned() } else { name.to_owned() }], vec!["memory".to_owned()], 0, false),
-        None => (labels.clone(), (0..labels.len()).map(|i| i.to_string()).collect(), s.tab, labels.len() > 1),
-    };
-    let front = ids.get(front_i).map(String::as_str);
+    let tools = row().gap(2.0).center_y().child(IconButton::new(&head::PLUS).variant(IconButtonVariant::GhostMuted).help("New tab").shortcut("Ctrl+T").on_press(new_tab).build(k).key("tab-new")).child(button(false, &topbar::SPLIT, "split-toggle", Some("Ctrl+\\"))).child(button(true, &topbar::SPLIT_DOWN, "split-down", Some("Ctrl+Shift+\\")));
+    let ids: Vec<String> = (0..labels.len()).map(|i| i.to_string()).collect();
+    let front = ids.get(s.tab).map(String::as_str);
     let at = |id: &str| id.parse::<usize>().ok();
     rune_kit::shell::TabStrip::new("tabs", rune_kit::shell::TabOrientation::Horizontal)
-        .tabs(cells.iter().zip(&ids).enumerate().map(|(i, (c, id))| {
+        .tabs(labels.iter().zip(&ids).enumerate().map(|(i, (c, id))| {
             let d = s.front_at;
-            // where each tab stands is noted, for a tab of another group let go among them
-            rune_kit::shell::TabItem::new(id.as_str(), c.as_str()).closable(closes).decorate(move |tab, _| tab.on_layout_tx(move |s: &mut App, r, tx| note_tab(s, d, i, r, tx)))
+            let closable = labels.len() > 1 && !s.tabs[i].pinned;
+            // where each tab stands is noted, for a tab of another group let go among them; right-click opens the tab menu
+            rune_kit::shell::TabItem::new(id.as_str(), c.as_str())
+                .closable(closable)
+                .decorate(move |tab, _| {
+                    tab.on_layout_tx(move |s: &mut App, r, tx| note_tab(s, d, i, r, tx))
+                        .on_secondary_press(move |s: &mut App, p, _| s.tab_menu = Some((i, p)))
+                })
         }))
         .active(front)
         .drag_state(&s.tab_drag, |s: &mut App| &mut s.tab_drag)
@@ -15644,7 +16579,7 @@ fn drop_tab(s: &mut App, i: usize, at: Option<[f32; 2]>) {
 
 /// A tab dragged along the strip to another place: the tabs make way, and the one in front stays the one in front.
 fn move_tab(s: &mut App, from: usize, to: usize) {
-    if s.memory || from >= s.tabs.len() {
+    if from >= s.tabs.len() {
         return;
     }
     topbar::move_in(&mut s.tabs, from, to);
@@ -18326,9 +19261,9 @@ fn usable(s: &App, id: &str) -> bool {
         "map-base" => own && !s.editing && s.map.as_ref().is_some_and(|m| s.open.as_ref().is_some_and(|p| p.name == m.name)),
         "map-import" => map_changes(s),
         "map-gpx" => page && s.map.is_some(),
-        "tab" => !s.memory,
-        "tab-close" => !s.memory && s.tabs.len() > 1,
-        "tab-copy" => own && !s.memory,
+        "tab" => true,
+        "tab-close" => s.tabs.len() > 1,
+        "tab-copy" => own,
         "split" => !s.tgroups.is_empty() || (own && !s.memory),
         _ => true,
     }
@@ -18597,10 +19532,14 @@ fn offers_bar(s: &App, k: &Kit) -> Option<El> {
     let (start, offers) = link_offers(s)?;
     let mut bar = row().key("link-offers").w_full().min_h(28.0).py(2.0).gap(4.0).center_y().flex_wrap();
     let at = s.ac_at.min(offers.len() - 1);
-    for (i, name) in offers.iter().enumerate() {
-        let pick = name.clone();
-        let shown = display_path(&s.dnames, name);
-        let label = if ghost(s, name) { format!("{shown}  (not written)") } else { shown };
+    for (i, offer) in offers.iter().enumerate() {
+        let pick = offer.path.clone();
+        let shown = if offer.is_memory {
+            format!("memory \u{b7} {}", offer.path)
+        } else {
+            display_path(&s.dnames, &offer.path)
+        };
+        let label = if !offer.is_memory && ghost(s, &offer.path) { format!("{shown}  (not written)") } else { shown };
         bar = bar.child(Button::new(label).control_size(ControlSize::Small).variant(if i == at { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).on_press_tx(move |s: &mut App, tx| {
             accept_link(s, start, &pick);
             tx.focus_when_shown(FIELD, false);
@@ -18744,8 +19683,8 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         TextInput::new(t)
             .placeholder(hint)
             .on_edit(|s: &mut App| match s.prompt.as_mut().expect("a prompt is open") {
-                Prompt::ShipLabel(_, t) | Prompt::Kind(t) | Prompt::New(t) | Prompt::NewWriter(t) | Prompt::NewSheet(t) | Prompt::NewScad(t) | Prompt::RenameSheet(_, t) | Prompt::WriterLink(t, _) | Prompt::Rename(_, t) | Prompt::Link(t) | Prompt::Ask(_, t) | Prompt::Duplicate(_, t) | Prompt::SendShip { name: t, .. } | Prompt::Token(t) | Prompt::Param(_, _, t) | Prompt::Tag(t) | Prompt::ForumTags(t) | Prompt::MarkMove(_, t) | Prompt::LinkIn(_, t) | Prompt::NewFolder(t) | Prompt::OpenGrub(t) | Prompt::SkillNew(t) | Prompt::SkillNewFile(_, t) => t,
-                Prompt::Delete(_) | Prompt::ForumDelete(_) | Prompt::ForumRowDelete(..) | Prompt::CommentRemove(..) | Prompt::GroupDelete(_) | Prompt::BanShip(_) | Prompt::BoardDelete(_) | Prompt::KeyRevoke(..) | Prompt::MarkDrop(..) | Prompt::Forget(_) | Prompt::Publish(..) | Prompt::Restore(_) | Prompt::Feature(..) | Prompt::ShipOut(_) | Prompt::GrubDiscard | Prompt::SkillDelete(_) | Prompt::SkillDeleteFile(..) | Prompt::SkillRestoreRev(..) => unreachable!("it has no field of this kind"),
+                Prompt::ShipLabel(_, t) | Prompt::Kind(t) | Prompt::New(t) | Prompt::NewWriter(t) | Prompt::NewSheet(t) | Prompt::NewScad(t) | Prompt::RenameSheet(_, t) | Prompt::WriterLink(t, _) | Prompt::Rename(_, t) | Prompt::Link(t) | Prompt::Ask(_, t) | Prompt::Duplicate(_, t) | Prompt::SendShip { name: t, .. } | Prompt::Token(t) | Prompt::Param(_, _, t) | Prompt::Tag(t) | Prompt::ForumTags(t) | Prompt::MarkMove(_, t) | Prompt::LinkIn(_, t) | Prompt::NewFolder(t) | Prompt::OpenGrub(t) | Prompt::SkillNew(t) | Prompt::SkillNewFile(_, t) | Prompt::KnowSupersede(_, t) | Prompt::KnowPrune(_, t) => t,
+                Prompt::Delete(_) | Prompt::ForumDelete(_) | Prompt::ForumRowDelete(..) | Prompt::CommentRemove(..) | Prompt::GroupDelete(_) | Prompt::BanShip(_) | Prompt::BoardDelete(_) | Prompt::KeyRevoke(..) | Prompt::MarkDrop(..) | Prompt::Forget(_) | Prompt::Publish(..) | Prompt::Restore(_) | Prompt::Feature(..) | Prompt::ShipOut(_) | Prompt::GrubDiscard | Prompt::SkillDelete(_) | Prompt::SkillDeleteFile(..) | Prompt::SkillRestoreRev(..) | Prompt::SkillDiscard | Prompt::LegacyImport => unreachable!("it has no field of this kind"),
                 #[cfg(unix)]
                 Prompt::IdOut(..) | Prompt::IdIn(..) | Prompt::IdUse(..) => unreachable!("it has fields of its own"),
             })
@@ -18981,6 +19920,41 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         Prompt::SkillDelete(name) => ("Delete this skill?", text(format!("{name} will be moved to the skills trash and can be restored later.")).font(k.ty.ui).color(k.c.text_muted).wrap(), "Delete", ButtonVariant::Danger),
         Prompt::SkillDeleteFile(name, path) => ("Delete this skill file?", text(format!("Remove {path} from skill {name}?")).font(k.ty.ui).color(k.c.text_muted).wrap(), "Delete", ButtonVariant::Danger),
         Prompt::SkillRestoreRev(name, rev, updated, _) => ("Restore skill revision?", text(format!("Restore {name} SKILL.md to revision #{rev} ({updated})?")).font(k.ty.ui).color(k.c.text_muted).wrap(), "Restore", ButtonVariant::Contrast),
+        Prompt::SkillDiscard => ("Discard unsaved skill edits?", text("You have unsaved changes in this skill. Cancelling will discard them.").key("skill-discard-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Discard", ButtonVariant::Danger),
+        Prompt::KnowSupersede(old, t) => ("Supersede memory", col().w_full().gap(6.0).child(text(format!("Mark {old} as replaced by another memory key (leave empty to clear):")).font(k.ty.small).color(k.c.text_muted).wrap()).child(field(t, "project/lattice/new-key")), "Supersede", ButtonVariant::Contrast),
+        Prompt::KnowPrune(key, t) => ("Prune memory history", col().w_full().gap(6.0).child(text(format!("Drop older revisions of {key}. Keep how many newest revisions? (min 1)")).font(k.ty.small).color(k.c.text_muted).wrap()).child(field(t, "10")), "Prune", ButtonVariant::Danger),
+        Prompt::LegacyImport => (
+            "Import from older %lattice agent?",
+            col()
+                .w_full()
+                .gap(10.0)
+                .child(text("An older %lattice agent is still installed on this ship, from before this store existed. Import the memories and pages it holds?\n\nAnything already here is left untouched, and nothing is removed from the old agent.").key("legacy-import-ask").font(k.ty.ui).color(k.c.text_muted).wrap())
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(
+                            Button::new("Not now")
+                                .control_size(ControlSize::Small)
+                                .variant(ButtonVariant::Ghost)
+                                .on_press(|s: &mut App| {
+                                    s.legacy_declined = true;
+                                    s.prompt = None;
+                                })
+                                .build(k)
+                                .key("legacy-not-now"),
+                        )
+                        .child(
+                            Button::new("Never ask again")
+                                .control_size(ControlSize::Small)
+                                .variant(ButtonVariant::GhostMuted)
+                                .on_press(dismiss_legacy_migrate)
+                                .build(k)
+                                .key("legacy-never-ask"),
+                        ),
+                ),
+            "Import now",
+            ButtonVariant::Contrast,
+        ),
     };
     let extra = (matches!(p, Prompt::New(_)) && !s.memory).then(|| {
         row()
@@ -20511,8 +21485,31 @@ fn published_pages(pages: &[String], shares: &HashMap<String, String>, conn: Opt
     (shared, clearweb)
 }
 
-/// The access screen: every group, its ships and how many pages it reads,
-/// and a form for a new one. A group's pages are set from a page's share dialog.
+/// Shortens a ball path against `base` for display in the Access screen (`72-acl.js` `shortPath`).
+fn acl_short_path(base: &str, path: &str) -> String {
+    if !base.is_empty() {
+        let page_pre = format!("{base}/page/");
+        if let Some(rest) = path.strip_prefix(&page_pre) {
+            return rest.to_owned();
+        }
+        if let Some(rest) = path.strip_prefix(base).filter(|r| !r.is_empty()) {
+            return rest.to_owned();
+        }
+    }
+    path.to_owned()
+}
+
+/// Normalizes a typed path in the Access screen: a relative page path becomes `{base}/page/{path}` when `base` is known.
+fn acl_resolve_path(base: &str, typed: &str) -> String {
+    let t = typed.trim();
+    if t.is_empty() || t.starts_with('/') || base.is_empty() {
+        return t.to_owned();
+    }
+    format!("{base}/page/{}", t.trim_start_matches('/'))
+}
+
+/// The access screen: every group, its ships, path-level read/edit ACL grants,
+/// read-only poke/opaque weir rules, and a form for a new group.
 fn access_view(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let mut list = col().key("groups").w_full().gap(6.0);
@@ -20542,36 +21539,155 @@ fn access_view(s: &App, k: &Kit) -> El {
             continue;
         }
         let (edit_name, edit_ships) = (g.name.clone(), g.ships.join(" "));
-        list = list.child(
+        let head = row()
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .child(
+                col()
+                    .gap(2.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(text(g.name.clone()).font(k.ty.ui_medium).color(c.text_base))
+                    .child(text(ships).font(k.ty.mono).color(c.text_muted).truncate())
+                    .child(text(format!("reads {} paths, edits {}", api::Group::shown(&g.peek), api::Group::shown(&g.make))).font(k.ty.small).color(c.text_faint)),
+            )
+            .child(Button::new("Ships").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
+                let mut t = TextEdit::new(edit_ships.clone());
+                t.focused = true;
+                s.group_edit = Some((edit_name.clone(), t));
+            }).build(k).key(format!("group-ships-{}", g.name)))
+            .child(Button::new("Delete").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
+                if s.conn.is_some() {
+                    s.prompt = Some(Prompt::GroupDelete(name.clone()));
+                }
+            }).build(k).key(format!("group-del-{}", g.name)));
+
+        let mut card = col()
+            .key(format!("group-{}", g.name))
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .gap(6.0)
+            .radius(k.radius.md)
+            .border(1.0, c.border_weak)
+            .child(head);
+
+        // Path-level read ACL chips
+        let visible_peek = g.visible_peek();
+        let mut read_chips = row().w_full().gap(4.0).flex_wrap().center_y().child(text("Read:").font(k.ty.small_medium).color(c.text_muted));
+        if visible_peek.is_empty() {
+            read_chips = read_chips.child(text("none").font(k.ty.small).color(c.text_faint));
+        } else {
+            for (pi, p) in visible_peek.iter().enumerate() {
+                let (gname, full, short) = (g.name.clone(), (*p).to_owned(), acl_short_path(&s.base, p));
+                read_chips = read_chips.child(
+                    Button::new(format!("{short} \u{d7}"))
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::GhostMuted)
+                        .help(format!("Remove read grant for {full}"))
+                        .on_press(move |s: &mut App| {
+                            if let Some(cur) = s.groups.iter().find(|x| x.name == gname).cloned() {
+                                let next = cur.without_read_path(&full);
+                                save_group(s, next, format!("removed read grant {full} from {gname}"));
+                            }
+                        })
+                        .build(k)
+                        .key(format!("acl-peek-{}-{pi}", g.name)),
+                );
+            }
+        }
+        card = card.child(read_chips);
+
+        // Path-level edit ACL chips
+        let mut edit_chips = row().w_full().gap(4.0).flex_wrap().center_y().child(text("Edit:").font(k.ty.small_medium).color(c.text_muted));
+        if g.make.is_empty() {
+            edit_chips = edit_chips.child(text("none").font(k.ty.small).color(c.text_faint));
+        } else {
+            for (mi, p) in g.make.iter().enumerate() {
+                let (gname, full, short) = (g.name.clone(), p.clone(), acl_short_path(&s.base, p));
+                edit_chips = edit_chips.child(
+                    Button::new(format!("{short} \u{d7}"))
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::GhostMuted)
+                        .help(format!("Remove edit grant for {full}"))
+                        .on_press(move |s: &mut App| {
+                            if let Some(cur) = s.groups.iter().find(|x| x.name == gname).cloned() {
+                                let next = cur.without_edit_path(&full);
+                                save_group(s, next, format!("removed edit grant {full} from {gname}"));
+                            }
+                        })
+                        .build(k)
+                        .key(format!("acl-make-{}-{mi}", g.name)),
+                );
+            }
+        }
+        card = card.child(edit_chips);
+
+        // Add path grant row (+ Read / + Edit)
+        let empty_ed = TextEdit::new("");
+        let path_ed = s.group_path_edit.get(&g.name).unwrap_or(&empty_ed);
+        let placeholder = if s.base.is_empty() { "/page/path or page-name".to_owned() } else { format!("{}/page/path or page-name", s.base) };
+        let (gn_ed, gn_r, gn_e) = (g.name.clone(), g.name.clone(), g.name.clone());
+        let grant_path = |s: &mut App, gname: &str, edit: bool| {
+            let typed = s.group_path_edit.get(gname).map(|e| e.text.clone()).unwrap_or_default();
+            let resolved = acl_resolve_path(&s.base, &typed);
+            if resolved.is_empty() {
+                s.note = "enter a path to grant".into();
+                return;
+            }
+            if let Some(cur) = s.groups.iter().find(|x| x.name == gname).cloned() {
+                let next = cur.with_path_grant(&resolved, edit);
+                s.group_path_edit.remove(gname);
+                save_group(s, next, format!("granted {} {} on {resolved}", gname, if edit { "edit" } else { "read" }));
+            }
+        };
+        let gn_sub = g.name.clone();
+        card = card.child(
             row()
-                .key(format!("group-{}", g.name))
                 .w_full()
-                .px(12.0)
-                .py(8.0)
-                .gap(10.0)
+                .gap(6.0)
                 .center_y()
-                .radius(k.radius.md)
-                .border(1.0, c.border_weak)
                 .child(
-                    col()
-                        .gap(2.0)
+                    TextInput::new(path_ed)
+                        .placeholder(placeholder)
+                        .on_edit(move |s: &mut App| s.group_path_edit.entry(gn_ed.clone()).or_insert_with(|| TextEdit::new("")))
+                        .on_submit(move |s: &mut App, _| grant_path(s, &gn_sub, false))
+                        .build(k)
                         .grow(1.0)
                         .min_w(0.0)
-                        .child(text(g.name.clone()).font(k.ty.ui_medium).color(c.text_base))
-                        .child(text(ships).font(k.ty.mono).color(c.text_muted).truncate())
-                        .child(text(format!("reads {} paths, edits {}", api::Group::shown(&g.peek), api::Group::shown(&g.make))).font(k.ty.small).color(c.text_faint)),
+                        .key(format!("acl-path-in-{}", g.name)),
                 )
-                .child(Button::new("Ships").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
-                    let mut t = TextEdit::new(edit_ships.clone());
-                    t.focused = true;
-                    s.group_edit = Some((edit_name.clone(), t));
-                }).build(k).key(format!("group-ships-{}", g.name)))
-                .child(Button::new("Delete").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
-                    if s.conn.is_some() {
-                        s.prompt = Some(Prompt::GroupDelete(name.clone()));
-                    }
-                }).build(k).key(format!("group-del-{}", g.name))),
+                .child(Button::new("+ Read").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| grant_path(s, &gn_r, false)).build(k).key(format!("acl-add-read-{}", g.name)))
+                .child(Button::new("+ Edit").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| grant_path(s, &gn_e, true)).build(k).key(format!("acl-add-edit-{}", g.name))),
         );
+
+        // Read-only poke and opaque weir rules (preserved verbatim by the ship on save)
+        if !g.poke.is_empty() || g.opaque > 0 {
+            let mut parts = Vec::new();
+            if !g.poke.is_empty() {
+                parts.push(format!("{} poke grant(s)", g.poke.len()));
+            }
+            if g.opaque > 0 {
+                parts.push(format!("{} advanced weir rule(s)", g.opaque));
+            }
+            let summary = format!("Not editable here: {}. Preserved verbatim on save. Poke grants eval power and stays a dojo-level act.", parts.join(" + "));
+            let mut ro = col()
+                .key(format!("acl-weir-ro-{}", g.name))
+                .w_full()
+                .gap(2.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(k.radius.sm)
+                .fill(c.layer_01)
+                .child(text(summary).font(k.ty.small).color(c.text_muted).wrap());
+            if !g.poke.is_empty() {
+                ro = ro.child(text(format!("Poke paths: {}", g.poke.join(", "))).font(k.ty.mono).color(c.text_faint).wrap().selectable(true));
+            }
+            card = card.child(ro);
+        }
+
+        list = list.child(card);
     }
     if s.groups.iter().all(|g| g.name == "public") {
         list = list.child(text(if s.conn.is_some() { "No groups yet." } else { "Sample pages have no groups." }).font(k.ty.small).color(c.text_muted));
@@ -20989,6 +22105,35 @@ fn share_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
     }
 }
 
+/// Nearest ancestor folder of `path` that carries a folder share mode (`s.dshares`).
+fn shared_ancestor_folder(s: &App, path: &str) -> Option<(String, String)> {
+    let mut cur = path;
+    while let Some((dir, _)) = cur.rsplit_once('/') {
+        if let Some(mode) = s.dshares.get(dir).filter(|m| !m.is_empty() && m.as_str() != "private") {
+            return Some((dir.to_owned(), mode.clone()));
+        }
+        cur = dir;
+    }
+    None
+}
+
+/// Clears a page's own share override so it inherits its ancestor folder's share mode (`/page-share-clear`).
+fn share_use_folder(s: &mut App, name: String) {
+    match s.conn.clone() {
+        Some(c) => s.op_req.request((c, name), |(c, n)| {
+            c.share_clear(&n)?;
+            Ok(Op::ShareCleared(n))
+        }),
+        None => {
+            if let Some((anc, mode)) = shared_ancestor_folder(s, &name) {
+                s.shares.insert(name.clone(), mode);
+                s.vias.insert(name.clone(), anc.clone());
+                s.note = format!("{name} now uses folder {anc}'s setting");
+            }
+        }
+    }
+}
+
 /// Who reads the open page or the folder showing, and the ways to change it: its name, and the controls.
 fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
     let (name, folder) = share_target(s)?;
@@ -21018,6 +22163,57 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
         .child(choice("private", "Private", if folder { "The folder shares nothing of its own. A page in it keeps its own setting." } else { "Only you, and the ships or groups you grant below." }))
         .child(choice("shared", "Over Urbit", if folder { "Every page in it, and pages added later, readable by any Urbit ship." } else { "Any Urbit ship, at a urb:// address." }))
         .child(choice("clearweb", "On the web", if folder { "Every page in it, and pages added later, for anyone with the link." } else { "Anyone with the link, with no sign-in." }));
+    // Shared-via-folder banner, or "Use folder setting" reset when a page overrides a shared folder.
+    if !folder {
+        if let Some(via) = s.vias.get(&p.name).filter(|v| !v.is_empty()) {
+            let via_dir = via.clone();
+            body = body.child(
+                row()
+                    .key("share-via-banner")
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .fill(c.layer_01)
+                    .child(text(format!("Shared via folder {via_dir}/. Pick a mode above to give this page its own setting.")).font(k.ty.small).color(c.text_muted).wrap().grow(1.0).min_w(0.0))
+                    .child(
+                        Button::new("Folder settings")
+                            .control_size(ControlSize::Small)
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(move |s: &mut App| {
+                                s.open = None;
+                                s.folder = Some(via_dir.clone());
+                            })
+                            .build(k)
+                            .key("share-via-open"),
+                    ),
+            );
+        } else if let Some((anc, anc_mode)) = shared_ancestor_folder(s, &p.name) {
+            let reset_name = p.name.clone();
+            body = body.child(
+                row()
+                    .key("share-via-override")
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .fill(c.layer_01)
+                    .child(text(format!("Its own setting. Folder {anc}/ is {anc_mode}.")).font(k.ty.small).color(c.text_muted).wrap().grow(1.0).min_w(0.0))
+                    .child(
+                        Button::new("Use folder setting")
+                            .control_size(ControlSize::Small)
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(move |s: &mut App| share_use_folder(s, reset_name.clone()))
+                            .build(k)
+                            .key("share-use-folder"),
+                    ),
+            );
+        }
+    }
     // the sensitive mark, known once the ship has answered
     let marked = s.sens.get(&p.name).copied();
     body = body.child(
@@ -21109,20 +22305,44 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
         }
         body = body.child(rows);
     }
-    if let Some(addr) = s.conn.as_ref().and_then(|c| if folder { c.dir_address(&p.name, now) } else { c.address(&p.name, now) }) {
-        let copy = addr.clone();
-        body = body.child(
-            row()
-                .key("share-address")
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(text(addr).font(k.ty.mono).color(c.text_base).truncate().grow(1.0).min_w(0.0).selectable(true))
-                .child(Button::new("Copy").control_size(ControlSize::Small).on_press_tx(move |s: &mut App, tx| {
-                    tx.copy(copy.clone());
-                    s.note = "address copied".into();
-                }).build(k).key("share-copy")),
-        );
+    // Copyable links: private pages get their urb:// link (for granted ships), shared gets urb://,
+    // and clearweb displays and allows copying BOTH its urb:// address and its HTTPS clearweb URL.
+    if let Some(conn) = s.conn.as_ref() {
+        let show_urb = !folder || now != "private";
+        if show_urb {
+            if let Some(urb_addr) = conn.urb_address(&p.name, folder) {
+                let copy = urb_addr.clone();
+                body = body.child(
+                    row()
+                        .key("share-address-urb")
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(text(urb_addr).font(k.ty.mono).color(c.text_base).truncate().grow(1.0).min_w(0.0).selectable(true))
+                        .child(Button::new("Copy urb://").control_size(ControlSize::Small).on_press_tx(move |s: &mut App, tx| {
+                            tx.copy(copy.clone());
+                            s.note = format!("link copied: {copy}");
+                        }).build(k).key("share-copy-urb")),
+                );
+            }
+        }
+        if now == "clearweb" {
+            if let Some(web_addr) = conn.clearweb_url(&p.name, folder) {
+                let copy = web_addr.clone();
+                body = body.child(
+                    row()
+                        .key("share-address")
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(text(web_addr).font(k.ty.mono).color(c.text_base).truncate().grow(1.0).min_w(0.0).selectable(true))
+                        .child(Button::new("Copy HTTPS").control_size(ControlSize::Small).on_press_tx(move |s: &mut App, tx| {
+                            tx.copy(copy.clone());
+                            s.note = format!("link copied: {copy}");
+                        }).build(k).key("share-copy")),
+                );
+            }
+        }
     }
     // Hide "Send to orrery" on folders and on unsaved `rev == 0` pages.
     let page_rev = s
@@ -21174,6 +22394,9 @@ fn tree_menu_items(dir: bool, memory: bool) -> Vec<(&'static str, &'static str)>
         return vec![("share", "Share")];
     }
     let mut out = vec![("rename", "Rename"), ("move", "Move")];
+    if memory {
+        out.push(("share", "Share"));
+    }
     if !dir {
         out.push(("download", "Download"));
     }
@@ -21213,7 +22436,10 @@ fn tree_menu_run(s: &mut App, path: &str, id: &str, tx: &mut Tx) {
             }
         }
         "download" => tree_download(s, path, tx),
-        "share" if s.memory => ask_know_share(s, format!("/{path}"), true),
+        "share" if s.memory => {
+            let is_dir = s.files.get(path).is_some_and(|n| n.dir);
+            ask_know_share(s, format!("/{path}"), is_dir);
+        }
         _ => {}
     }
 }
@@ -22065,23 +23291,51 @@ fn sidebar(s: &App, k: &Kit) -> El {
         new = new.child(b.on_press_tx(move |s: &mut App, tx| head_go(s, act, tx)).build(k).key(tool.key));
     }
     let heading = text(if s.memory { "KNOWLEDGE" } else { "FILES" }).key("tree-sec").font(k.ty.text_xsmall_medium).color(k.c.text_muted).pl(4.0);
-    // the memories' tags, to show only those that carry one: said even when folded away, as on the web
-    let mut chips = row().key("know-tags").w_full().gap(2.0).flex_wrap();
+    // Collapsible tag chips cloud for memories (collapsed by default, remembered in prefs.know_tags_open).
     let tags = if s.memory { know_tags(s) } else { Vec::new() };
-    if !tags.is_empty() {
-        let chip = |label: String, val: Option<String>, key: String| {
-            let on = s.know_tag == val;
-            Button::new(label).control_size(ControlSize::Small).variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).on_press(move |s: &mut App| {
-                s.know_tag = val.clone();
-                refilter(s);
-            }).build(k).key(key)
+    let tags_sec = (!tags.is_empty()).then(|| {
+        let open = s.prefs.know_tags_open;
+        let arrow = if open { "\u{25be}" } else { "\u{25b8}" };
+        let summary = match &s.know_tag {
+            Some(t) => format!("{arrow} tags \u{b7} #{t}"),
+            None => format!("{arrow} tags \u{b7} {}", tags.len()),
         };
-        chips = chips.child(chip("all".into(), None, "ktag-all".into()));
-        for t in &tags {
-            chips = chips.child(chip(format!("#{t}"), Some(t.clone()), format!("ktag-{t}")));
+        let mut sec = col().key("know-tags-sec").w_full().gap(4.0).child(
+            Button::new(summary)
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::GhostMuted)
+                .on_press(|s: &mut App| {
+                    s.prefs.know_tags_open = !s.prefs.know_tags_open;
+                    save_prefs(s);
+                })
+                .build(k)
+                .key("know-tags-toggle"),
+        );
+        if open {
+            let mut chips = row().key("know-tags").w_full().gap(2.0).flex_wrap();
+            let chip = |label: String, val: Option<String>, key: String| {
+                let on = s.know_tag == val;
+                Button::new(label).control_size(ControlSize::Small).variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).on_press(move |s: &mut App| {
+                    s.know_tag = val.clone();
+                    refilter(s);
+                }).build(k).key(key)
+            };
+            chips = chips.child(chip("all".into(), None, "ktag-all".into()));
+            for t in &tags {
+                chips = chips.child(chip(format!("#{t}"), Some(t.clone()), format!("ktag-{t}")));
+            }
+            sec = sec.child(chips);
         }
-    }
-    // the trash: the deleted memories the ship still holds, each to be brought back
+        sec
+    });
+    // Tidy (/know-lint) and Trash buttons in the Knowledge sidebar.
+    let tidy_toggle = Button::new("Tidy").control_size(ControlSize::Small).variant(if s.know_tidy.is_some() { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).help("Inspect memory lint findings (duplicates, stale, broken links, untagged)").on_press(|s: &mut App| {
+        if s.know_tidy.is_some() {
+            s.know_tidy = None;
+        } else {
+            open_know_tidy(s);
+        }
+    }).build(k).key("tidy-toggle");
     let trash_toggle = Button::new("Trash").control_size(ControlSize::Small).variant(if s.trash.is_some() { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).help("Deleted memories, to bring back").on_press(|s: &mut App| {
         s.trash = if s.trash.is_some() { None } else { Some(None) };
         load_trash(s);
@@ -22140,7 +23394,7 @@ fn sidebar(s: &App, k: &Kit) -> El {
         list
     });
     // what is said, the offline state and what waits are the status bar's, along the bottom of the window
-    raised(side.children(core).child(filter).child(new).children((!tags.is_empty()).then_some(chips)).child(heading).child(tree).children(trash).children(s.memory.then_some(row().child(trash_toggle))).child(foot))
+    raised(side.children(core).child(filter).child(new).children(tags_sec).child(heading).child(tree).children(trash).children(s.memory.then_some(row().gap(6.0).child(tidy_toggle).child(trash_toggle))).child(foot))
 }
 
 /// The history pane: the open page's revisions, newest first.
@@ -22262,19 +23516,257 @@ fn sync_idle(s: &mut App, was_away: bool, clock: f64, tx: &mut Tx) {
 }
 
 /// The page whose table this window is on: the open page, when it is
-/// one of this ship's that is shared (published, or granted to named
-/// ships or groups) and someone is at the window. Not a memory, not
-/// another ship's page, not a private page with no grants.
+/// Any local page of this ship's (private or shared) when someone is at the window:
+/// enables multi-window coordination and presence on private pages as well as shared pages.
+/// Not a memory, not another ship's page, not anonymous or sample mode.
 fn here_page(s: &App) -> Option<String> {
     if s.global.away || s.memory || s.anon || s.sample || s.remote.is_some() || s.conn.is_none() || cfg!(target_arch = "wasm32") {
         return None;
     }
+    s.open.as_ref().map(|p| p.name.clone())
+}
+
+/// Returns the `Shared` target for "Ask to edit" when viewing:
+/// 1. A direct read-only remote shared page (`s.remote` with `!sh.editable() && sh.mode != "published" && !sh.know()`),
+/// 2. A read-only page inside a shared folder (`s.remote` with `sh.mode == "published"` matching a read-only folder in `s.shared`), or
+/// 3. A read-only linked page in the user's own tree (`s.links` with `mode != "edit"`).
+fn ask_edit_target(s: &App) -> Option<Shared> {
+    if s.memory || s.anon {
+        return None;
+    }
+    if let Some(sh) = &s.remote {
+        if sh.know() || sh.editable() {
+            return None;
+        }
+        if sh.mode != "published" {
+            return Some(sh.clone());
+        }
+        // Page opened inside a read-only shared folder via urb:// browsing: match against `s.shared`.
+        let p = s.open.as_ref()?;
+        for entry in &s.shared {
+            if entry.host != sh.host || entry.editable() || entry.know() {
+                continue;
+            }
+            if let Some(raw_folder) = swm::folder(entry) {
+                let folder = raw_folder.trim_start_matches('/');
+                let pname = p.name.trim_start_matches('/');
+                if !folder.is_empty() && (pname == folder || is_under(pname, folder)) {
+                    let needle = format!("/page/{folder}/dir-index");
+                    if let Some(prefix) = entry.path.strip_suffix(&needle) {
+                        return Some(Shared {
+                            host: entry.host.clone(),
+                            path: format!("{prefix}/page/{pname}/code"),
+                            mode: entry.mode.clone(),
+                            kind: p.kind.clone(),
+                            rel: pname.to_owned(),
+                            when: String::new(),
+                            dir: false,
+                        });
+                    }
+                }
+            }
+        }
+        return None;
+    }
     let p = s.open.as_ref()?;
-    // a page made private again keeps its name here, as private
-    let published = s.shares.get(&p.name).is_some_and(|mode| mode != "private");
-    let granted = !api::readers(&s.groups, &p.name).is_empty()
-        || (!s.base.is_empty() && s.groups.iter().any(|g| g.name != "public" && !g.ships.is_empty() && g.level(&s.base, &p.name) != Level::None));
-    (published || granted).then(|| p.name.clone())
+    let lk = s.links.get(&p.name)?;
+    if lk.mode == "edit" {
+        return None;
+    }
+    Some(Shared {
+        host: lk.host.clone(),
+        path: lk.path.clone(),
+        mode: lk.mode.clone(),
+        kind: p.kind.clone(),
+        rel: p.name.clone(),
+        when: String::new(),
+        dir: false,
+    })
+}
+
+/// Records a body this window just sent for `name` (keeping the last 4 entries) so our own
+/// echoed save coming back over tree sync never triggers a bogus self-conflict.
+fn note_sent(s: &mut App, name: &str, body: &str) {
+    let norm = if body.is_empty() { "\n".to_owned() } else { body.to_owned() };
+    let list = s.own_sent.entry(name.to_owned()).or_default();
+    if list.last().map(String::as_str) != Some(norm.as_str()) {
+        list.push(norm);
+        if list.len() > 4 {
+            list.remove(0);
+        }
+    }
+}
+
+/// True when `body` matches a save recently sent by this window for `name`.
+fn was_sent(s: &App, name: &str, body: &str) -> bool {
+    let norm = if body.is_empty() { "\n" } else { body };
+    s.own_sent.get(name).is_some_and(|list| list.iter().any(|b| b == norm || b == body))
+}
+
+/// True when the cached ship version `c` has diverged from the open version `p`,
+/// including recreated pages at a lower revision or kind-only changes.
+fn page_diverged(p: &Page, c: &Page) -> bool {
+    c.rev != p.rev || c.kind != p.kind || (c.rev > 0 && c.body != p.body)
+}
+
+/// Acquires (or checks) the same-device multi-window local edit lock for the currently edited local page.
+fn edit_lock_acquire(s: &mut App) {
+    release_edit_lock(s);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !s.editing || s.memory || s.remote.is_some() || s.anon || s.sample {
+            return;
+        }
+        let (Some(c), Some(p)) = (s.conn.as_ref(), s.open.as_ref()) else { return };
+        let Some(dir) = here::lock_dir() else { return };
+        let key = here::lock_key(&c.url, c.ship(), &p.name);
+        let now = api::since_epoch().map_or(0, |d| d.as_secs());
+        s.edit_lock_key = Some(key.clone());
+        match here::lock_poll(&dir, &key, &s.global.client_id, now) {
+            here::LockStatus::Held => s.edit_lock_busy = None,
+            here::LockStatus::Busy { holder, requested } => {
+                s.edit_lock_busy = Some((holder, requested));
+            }
+            here::LockStatus::GiveRequested(_) => s.edit_lock_busy = None,
+        }
+    }
+}
+
+/// Releases any local same-device edit lock currently held by this window.
+fn release_edit_lock(s: &mut App) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(key) = s.edit_lock_key.take() {
+        if let Some(dir) = here::lock_dir() {
+            here::lock_release(&dir, &key, &s.global.client_id);
+        }
+    }
+    s.edit_lock_busy = None;
+}
+
+/// Polls the same-device multi-window edit lock every 3 seconds while editing a local page.
+fn sync_edit_lock(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (s, clock, tx);
+        return false;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !s.editing || s.memory || s.remote.is_some() || s.anon || s.sample || s.conn.is_none() {
+            if s.edit_lock_key.is_some() || s.edit_lock_busy.is_some() {
+                release_edit_lock(s);
+                return true;
+            }
+            return false;
+        }
+        const LOCK_POLL_EVERY: f64 = 3.0;
+        if s.edit_lock_key.is_none() {
+            edit_lock_acquire(s);
+            s.edit_lock_at = clock + LOCK_POLL_EVERY;
+            tx.wake_after(std::time::Duration::from_secs_f64(LOCK_POLL_EVERY));
+            return s.edit_lock_busy.is_some();
+        }
+        if clock < s.edit_lock_at {
+            return false;
+        }
+        s.edit_lock_at = clock + LOCK_POLL_EVERY;
+        tx.wake_after(std::time::Duration::from_secs_f64(LOCK_POLL_EVERY));
+        let Some(key) = s.edit_lock_key.clone() else { return false };
+        let Some(dir) = here::lock_dir() else { return false };
+        let now = api::since_epoch().map_or(0, |d| d.as_secs());
+        let prev = s.edit_lock_busy.clone();
+        match here::lock_poll(&dir, &key, &s.global.client_id, now) {
+            here::LockStatus::Held => {
+                s.edit_lock_busy = None;
+                // If we just received handover from another window, refresh the page so we see
+                // any save that window flushed before yielding the lock.
+                if prev.is_some() {
+                    if let (Some(c), Some(p)) = (s.conn.clone(), s.open.clone()) {
+                        let name = p.name.clone();
+                        s.page_req.request((c, name), |(c, n)| c.page(&n));
+                    }
+                    return true;
+                }
+                false
+            }
+            here::LockStatus::Busy { holder, requested } => {
+                s.edit_lock_busy = Some((holder, requested));
+                s.edit_lock_busy != prev
+            }
+            here::LockStatus::GiveRequested(requester) => {
+                // Another window on this device asked to take over. Mirror the web client
+                // (`ui-src/lattice/36-editlock.js:87-92`): never discard unsaved changes that
+                // cannot be saved (stale conflict, remote deletion, offline, or pending move),
+                // and wait for any in-flight save to land before handing over the lock.
+                if let Some(p) = s.open.clone() {
+                    let body = edited(s);
+                    let dirty = body != p.body;
+                    let page_queued = s.queue.contains_key(&p.name) || s.drain_req.is_pending();
+                    if dirty {
+                        if s.stale
+                            || s.remote_deleted.as_deref() == Some(p.name.as_str())
+                            || s.moved_wait.as_deref() == Some(p.name.as_str())
+                            || s.offline.is_some()
+                        {
+                            here::lock_refuse_handover(&dir, &key, &s.global.client_id, now);
+                            s.note = "Another window asked to edit this page; save or resolve your changes first".into();
+                            return true;
+                        }
+                        if !saving(s) && !page_queued {
+                            let base = claim(s, &p);
+                            let mut save_p = p;
+                            save_p.body = body;
+                            queue_save(s, save_p, base, false);
+                            drain(s);
+                        }
+                        // Wait for the save to finish landing before releasing the lock.
+                        s.edit_lock_at = clock + 0.5;
+                        tx.wake_after(std::time::Duration::from_millis(500));
+                        return false;
+                    }
+                    if saving(s) || page_queued {
+                        s.edit_lock_at = clock + 0.5;
+                        tx.wake_after(std::time::Duration::from_millis(500));
+                        return false;
+                    }
+                }
+                here::lock_handover(&dir, &key, &s.global.client_id, &requester, now);
+                s.edit_lock_key = None;
+                s.edit_lock_busy = None;
+                s.editing = false;
+                s.note = "Page is being edited in another window now".into();
+                true
+            }
+        }
+    }
+}
+
+/// Checks `/legacy-status` once per session when the user has not already completed or dismissed migration.
+fn check_legacy_status(s: &mut App) {
+    if s.prefs.legacy_done || s.legacy_checked || s.legacy_declined || s.anon || s.sample {
+        return;
+    }
+    let Some(c) = s.conn.clone() else { return };
+    s.legacy_checked = true;
+    s.legacy_status_req.request(c, |c| c.legacy_status());
+}
+
+/// Starts importing memories from the legacy `%lattice` desk (`POST /legacy-migrate`).
+fn start_legacy_migrate(s: &mut App) {
+    let Some(c) = s.conn.clone() else { return };
+    s.note = "Importing memories from %lattice\u{2026}".into();
+    s.legacy_migrate_req.request(c, |c| c.legacy_migrate());
+}
+
+/// Permanently dismisses the legacy `%lattice` migration prompt (`POST /legacy-dismiss`).
+fn dismiss_legacy_migrate(s: &mut App) {
+    s.prompt = None;
+    s.legacy_banner = None;
+    s.prefs.legacy_done = true;
+    save_prefs(s);
+    if let Some(c) = s.conn.clone() {
+        spawn(move || drop(c.legacy_dismiss()));
+    }
 }
 
 /// Active remote-editor block places to tint in the reader view when another window is editing this page.
@@ -22527,7 +24019,7 @@ fn here_collides(s: &App) -> Option<String> {
 /// The page as it was saved somewhere else since this window began to edit it.
 fn stale_theirs(s: &App) -> Option<&Page> {
     let p = s.open.as_ref()?;
-    s.cache.get(&p.name).filter(|c| c.rev > p.rev)
+    s.cache.get(&p.name).filter(|c| page_diverged(p, c))
 }
 
 /// Side-by-side merge conflict picker state for a page changed elsewhere while editing.
@@ -22543,14 +24035,26 @@ struct MergePick {
 /// how many parts both changed, worked out again when the text, the
 /// caret or their revision moves, and let go when the page is no longer
 /// behind. When `auto_merge` is enabled and changes do not conflict,
-/// merges them automatically.
+/// merges them automatically (using commit `199ab92f` line-level 3-way merge).
 // ponytail: worked out on the window's thread, a merge of the whole page each time the text changes while the banner shows. A thread of its own if a long page stutters there
 fn sync_merge(s: &mut App) -> bool {
-    let Some(rev) = stale_theirs(s).filter(|_| s.editing && s.stale).map(|t| t.rev) else {
+    let Some(theirs) = stale_theirs(s).filter(|_| s.editing && s.stale).cloned() else {
         let had = s.merge_said.is_some() || s.merge_pick.is_some();
         (s.merge_said, s.merge_key, s.merge_pick) = (None, (0, 0, 0), None);
         return had;
     };
+    let rev = theirs.rev;
+    // If theirs matches a save this window recently sent, adopt its rev/body cleanly without any conflict.
+    if let Some(p) = s.open.as_ref() {
+        if theirs.kind == p.kind && was_sent(s, &p.name, &theirs.body) {
+            if let Some(op) = s.open.as_mut() {
+                op.rev = theirs.rev;
+                op.body = theirs.body;
+            }
+            (s.stale, s.moved_changed, s.auto_held, s.merge_said, s.merge_pick) = (false, false, false, None, None);
+            return true;
+        }
+    }
     let mut changed = false;
     if s.merge_pick.as_ref().is_some_and(|mp| s.open.as_ref().map(|p| p.name.as_str()) != Some(mp.page.as_str()) || mp.theirs_rev != rev) {
         s.merge_pick = None;
@@ -22563,7 +24067,17 @@ fn sync_merge(s: &mut App) -> bool {
     }
     s.merge_key = key;
     let prev = s.merge_said;
-    s.merge_said = s.open.as_ref().zip(stale_theirs(s)).map(|(p, theirs)| merge::safe(&p.kind, &p.body, &edited(s), &theirs.body).map_or(NO_MERGE, |m| m.conflicts.len()));
+    let mine = edited(s);
+    s.merge_said = s.open.as_ref().map(|p| {
+        if theirs.kind != p.kind {
+            // Never auto-merge across a page kind change (matches web mergeOpen).
+            NO_MERGE
+        } else if merge::merge_lines(&p.kind, &p.body, &mine, &theirs.body).is_some() {
+            0
+        } else {
+            merge::safe(&p.kind, &p.body, &mine, &theirs.body).map_or(NO_MERGE, |m| m.conflicts.len())
+        }
+    });
     changed |= s.merge_said != prev;
     if s.prefs.auto_merge && s.merge_said == Some(0) && s.merge_pick.is_none() && s.link_open.is_none() && !saving(s) {
         merge_theirs_with(s, true);
@@ -22640,7 +24154,20 @@ fn merge_theirs(s: &mut App) {
 
 fn merge_theirs_with(s: &mut App, auto: bool) {
     let (Some(p), Some(theirs)) = (s.open.clone(), stale_theirs(s).cloned()) else { return };
-    let Some(m) = merge::safe(&p.kind, &p.body, &edited(s), &theirs.body) else { return };
+    if theirs.kind != p.kind {
+        return;
+    }
+    let mine = edited(s);
+    if let Some(clean) = merge::merge_lines(&p.kind, &p.body, &mine, &theirs.body) {
+        let note = if auto {
+            "Auto-merged changes from elsewhere".to_owned()
+        } else {
+            "Merged: their changes are in, and yours are kept".to_owned()
+        };
+        apply_merged_text(s, clean, theirs.body, theirs.rev, note, auto);
+        return;
+    }
+    let Some(m) = merge::safe(&p.kind, &p.body, &mine, &theirs.body) else { return };
     let note = match m.conflicts.as_slice() {
         [] if auto => "Auto-merged changes from elsewhere".to_owned(),
         [] => "Merged: their changes are in, and yours are kept".to_owned(),
@@ -22921,8 +24448,8 @@ fn start_scrub(s: &mut App) {
                         continue;
                     }
                 };
-                // ponytail: every revision is read as the kind the page is now. A page whose kind was changed shows its older revisions wrongly. The kind kept with each revision is the fix
-                let src = scrub_src(&kind, &p.body, &|n| !names.iter().any(|x| x == n) && !other.iter().any(|x| x == n));
+                let rev_kind = if p.kind.is_empty() { kind.as_str() } else { p.kind.as_str() };
+                let src = scrub_src(rev_kind, &p.body, &|n| !names.iter().any(|x| x == n) && !other.iter().any(|x| x == n));
                 film.push(r.rev, r.when(), src);
                 if let Ok(mut l) = load.lock() {
                     (l.got, l.of) = (i + 1, revs.len());
@@ -23183,12 +24710,15 @@ fn banner(key: &str, say: String, verb: &str, act: fn(&mut App), k: &Kit) -> El 
 }
 
 /// Which top banner stands over the page body right now, enforcing banner precedence
-/// (old revision > stale conflict > presence soft-lock warning > find bar > outside content).
+/// (old revision > remote deleted > local edit lock > stale conflict > presence soft-lock warning > legacy notice > find bar > outside content).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TopBanner {
     Old,
+    RemoteDeleted,
+    EditLock,
     Stale,
     HereWarn,
+    Legacy,
     Find,
     Outside,
 }
@@ -23197,10 +24727,16 @@ fn top_banner(s: &App) -> Option<TopBanner> {
     let page_clear = !page_hidden(s) && s.folder.is_none();
     if s.old.is_some() && !s.editing && page_clear {
         Some(TopBanner::Old)
+    } else if page_clear && s.remote_deleted.is_some() && s.open.as_ref().is_some_and(|p| s.remote_deleted.as_deref() == Some(p.name.as_str())) {
+        Some(TopBanner::RemoteDeleted)
+    } else if s.editing && s.edit_lock_busy.is_some() {
+        Some(TopBanner::EditLock)
     } else if s.editing && s.stale {
         Some(TopBanner::Stale)
     } else if here_collides(s).is_some() {
         Some(TopBanner::HereWarn)
+    } else if s.legacy_banner.is_some() {
+        Some(TopBanner::Legacy)
     } else if s.find.is_some() && page_clear && find_where(s) != FindIn::Nothing {
         Some(TopBanner::Find)
     } else if held_back(s) > 0 && page_clear {
@@ -23233,7 +24769,9 @@ fn body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         }),
         Some(TopBanner::Stale) => {
             // their text can be merged into what is typed here, by the page's blocks, or written over
+            let kind_changed = s.open.as_ref().and_then(|p| s.cache.get(&p.name).map(|c| c.kind != p.kind)).unwrap_or(false);
             let say = match s.merge_said {
+                Some(NO_MERGE) if kind_changed => "This page's format changed somewhere else while you were editing, so the two cannot be merged safely. Copy what you need, or save over theirs: their version stays in the history.".to_owned(),
                 Some(NO_MERGE) => "This page was changed somewhere else while you were editing. Parts were moved or stand twice, so the two cannot be merged safely. Copy what you need, or save over theirs: their text stays in the history.".to_owned(),
                 Some(0) => "This page was changed somewhere else while you were editing. Their changes are in other parts of it than yours.".to_owned(),
                 Some(1) => "This page was changed somewhere else while you were editing. One part was changed both here and there.".to_owned(),
@@ -23280,6 +24818,79 @@ fn body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             };
             Some(row().key("stale").w_full().px(16.0).py(8.0).gap(8.0).center_y().fill(k.c.layer_01).child(text(say).font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0)).children(merge_btns).child(over))
         }
+        Some(TopBanner::RemoteDeleted) => Some(
+            row()
+                .key("remote-deleted-banner")
+                .w_full()
+                .px(16.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .fill(k.c.layer_01)
+                .child(text("This page was deleted elsewhere. Autosave is paused so it is not silently recreated.").font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0))
+                .children(s.editing.then(|| {
+                    Button::new("Recreate page").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(|s: &mut App| {
+                        s.remote_deleted = None;
+                        if let Some(p) = s.open.as_mut() {
+                            p.rev = 0;
+                        }
+                        s.unclaimed = s.open.as_ref().map(|p| p.name.clone());
+                        save(s);
+                    }).build(k).key("recreate-deleted")
+                }))
+                .child(Button::new("Close page").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| {
+                    cancel_edit(s);
+                    s.remote_deleted = None;
+                    s.open = None;
+                }).build(k).key("close-deleted")),
+        ),
+        Some(TopBanner::EditLock) => s.edit_lock_busy.as_ref().map(|(_, requested)| {
+            let msg = if *requested {
+                "Waiting for the other window on this device to hand over editing\u{2026}"
+            } else {
+                "This page is already being edited in another window on this device. Autosave is paused here."
+            };
+            let mut r = row()
+                .key("edit-lock-banner")
+                .w_full()
+                .px(16.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .fill(k.c.layer_01)
+                .child(text(msg).font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0));
+            if !*requested {
+                r = r.child(Button::new("Edit here instead").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(|s: &mut App| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let (Some(key), Some(dir)) = (s.edit_lock_key.clone(), here::lock_dir()) {
+                        let now = api::since_epoch().map_or(0, |d| d.as_secs());
+                        match here::lock_ask_takeover(&dir, &key, &s.global.client_id, now) {
+                            here::LockStatus::Held => s.edit_lock_busy = None,
+                            here::LockStatus::Busy { holder, requested } => s.edit_lock_busy = Some((holder, requested)),
+                            here::LockStatus::GiveRequested(_) => s.edit_lock_busy = None,
+                        }
+                    }
+                }).build(k).key("edit-lock-takeover"));
+            }
+            r
+        }),
+        Some(TopBanner::Legacy) => s.legacy_banner.as_ref().map(|msg| {
+            row()
+                .key("legacy-banner")
+                .w_full()
+                .px(16.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .fill(k.c.layer_01)
+                .child(text(msg.clone()).font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0))
+                .children((!s.prefs.legacy_done).then(|| {
+                    Button::new("Import memories").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(|s: &mut App| {
+                        s.prompt = Some(Prompt::LegacyImport);
+                    }).build(k).key("legacy-open")
+                }))
+                .child(Button::new("Dismiss").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| s.legacy_banner = None).build(k).key("legacy-close"))
+        }),
         Some(TopBanner::HereWarn) => here_collides(s).map(|who| {
             // a warning and not a lock: the typing is not stopped
             row().key("here-warn").w_full().px(16.0).py(8.0).gap(12.0).center_y().fill(k.c.layer_01).child(text(format!("{who} is editing this section too. What you both type here may not both be kept.")).font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0))
@@ -23688,15 +25299,31 @@ fn update_later(s: &mut App) {
     }
 }
 
-/// Starts the new version in this one's place, once what is being written has been sent.
+/// Returns the reason restart must wait if a save, backup, vault export/restore, or mount operation is active.
+#[cfg(not(target_arch = "wasm32"))]
+fn restart_busy_reason(s: &App) -> Option<&'static str> {
+    if saving(s) || s.drain_req.is_pending() {
+        Some("Saving first. Press Restart again in a moment")
+    } else if s.global.bk_req.is_pending() {
+        Some("A backup is running. Press Restart again once it finishes")
+    } else if s.vault_req.is_pending() || s.vault_read_req.is_pending() {
+        Some("A vault export or restore is running. Press Restart again once it finishes")
+    } else if s.global.mount_req.is_pending() {
+        Some("A local folder mount operation is running. Press Restart again once it finishes")
+    } else {
+        None
+    }
+}
+
+/// Starts the new version in this one's place, once what is being written or backed up has finished.
 #[cfg(not(target_arch = "wasm32"))]
 fn update_restart(s: &mut App) {
     let update::Flavor::AppImage(at) = s.global.upd.flavor.clone() else { return };
     if !leave_edit(s) {
         return;
     }
-    if saving(s) || s.drain_req.is_pending() {
-        s.note = "Saving first. Press Restart again in a moment".into();
+    if let Some(why) = restart_busy_reason(s) {
+        s.note = why.into();
         return;
     }
     match update::restart_after_exit(&at) {
@@ -23712,6 +25339,7 @@ fn update_restart(s: &mut App) {
 /// What is done before the program goes, however it goes: the reader's engine closes its store, so
 /// what libmesa holds is written.
 fn closing(s: &mut App) {
+    release_edit_lock(s);
     // what is typed is kept on this device, to be sent when the app is next opened. A window cannot be held open to ask
     // ponytail: any other edit that cannot be left by itself (another ship's page, a page changed elsewhere, a save on its way) is still lost at a close. A close that can be refused, when Rune has one, is the fix
     if !leave_edit(s) {
@@ -24149,6 +25777,7 @@ fn clear_other_screens_for_wave2(s: &mut App) {
     s.conflicts_open = false;
     s.grub = None;
     s.skills = None;
+    s.know_tidy = None;
 }
 
 /// Fetches ship-side page errors (`GET /page-errors?name=...`) for an own non-memory page.
@@ -24526,7 +26155,7 @@ fn skill_open(s: &mut App, name: String) {
             s.note = format!("opening skill {name}\u{2026}");
             s.skills_req.request((c, name), |(c, n)| {
                 let detail = c.skill_read(&n)?;
-                Ok(SkillGot::Open { detail, edit: false, list: None, note: String::new() })
+                Ok(SkillGot::Open { detail, edit: false, list: None, note: String::new(), keep_file: false })
             });
         }
         None => {
@@ -24546,6 +26175,7 @@ fn skill_open(s: &mut App, name: String) {
                 sk.cur = Some(SkillOpen {
                     detail,
                     file: "SKILL.md".into(),
+                    file_updated: String::new(),
                     text: body.clone(),
                     was: body.clone(),
                     edit: false,
@@ -24574,6 +26204,7 @@ fn skill_open_file(s: &mut App, path: String) {
     cur.rev_view = None;
     if path == "SKILL.md" {
         cur.file = "SKILL.md".into();
+        cur.file_updated.clear();
         cur.text = cur.detail.body.clone();
         cur.was = cur.detail.body.clone();
         cur.editor = TextEdit::new(&cur.text);
@@ -24584,8 +26215,8 @@ fn skill_open_file(s: &mut App, path: String) {
     if let Some(c) = s.conn.clone() {
         s.note = format!("loading {path}\u{2026}");
         s.skills_req.request((c, name, path), |(c, n, p)| {
-            let (body, _) = c.skill_file(&n, &p)?;
-            Ok(SkillGot::File { name: n, path: p, body, edit: false })
+            let (body, updated) = c.skill_file(&n, &p)?;
+            Ok(SkillGot::File { name: n, path: p, body, updated, edit: false })
         });
     }
 }
@@ -24609,20 +26240,26 @@ fn skill_save(s: &mut App) {
     if cur.saving {
         return;
     }
-    let (name, path, body, expected) = (cur.detail.name.clone(), cur.file.clone(), cur.editor.text.clone(), cur.detail.updated.clone());
+    let expected = if cur.file == "SKILL.md" { cur.detail.updated.clone() } else { cur.file_updated.clone() };
+    let (name, path, body) = (cur.detail.name.clone(), cur.file.clone(), cur.editor.text.clone());
     cur.saving = true;
     s.note = format!("saving {name}/{path}\u{2026}");
     s.skills_req.request((c, name, path, body, expected), |(c, name, path, body, expected)| {
-        let exp = (path == "SKILL.md" && !expected.is_empty()).then_some(expected.as_str());
+        let exp = (!expected.is_empty()).then_some(expected.as_str());
         let conflicted = c.skill_save(&name, &path, &body, exp, None)?;
         let detail = c.skill_read(&name)?;
-        let list = c.skills_list().unwrap_or_default();
+        let updated = if path == "SKILL.md" {
+            detail.updated.clone()
+        } else {
+            c.skill_file(&name, &path).map(|(_, u)| u).unwrap_or_default()
+        };
+        let list = c.skills_list().ok();
         let note = if conflicted {
             format!("saved {name}/{path} (concurrent edit detected; conflict kept)")
         } else {
             format!("saved {name}/{path}")
         };
-        Ok(SkillGot::Saved { name, path, body, detail, list, note })
+        Ok(SkillGot::Saved { name, path, body, updated, detail, list, note })
     });
 }
 
@@ -24656,9 +26293,9 @@ fn skill_toggle_tag(s: &mut App, name: String, tag: String, on: bool) {
     s.skills_req.request((c, name, tag, on), |(c, name, tag, on)| {
         c.skill_tag(&name, &tag, on)?;
         let detail = c.skill_read(&name)?;
-        let list = c.skills_list().unwrap_or_default();
+        let list = c.skills_list().ok();
         let note = if on { format!("tagged {name} with #{tag}") } else { format!("removed #{tag} from {name}") };
-        Ok(SkillGot::Open { detail, edit: false, list: Some(list), note })
+        Ok(SkillGot::Open { detail, edit: false, list, note, keep_file: true })
     });
 }
 
@@ -24692,9 +26329,9 @@ fn skill_toggle_sensitive(s: &mut App, name: String) {
         let exp = (!updated.is_empty()).then_some(updated.as_str());
         let _ = c.skill_save(&name, "SKILL.md", &body, exp, Some(next))?;
         let detail = c.skill_read(&name)?;
-        let list = c.skills_list().unwrap_or_default();
+        let list = c.skills_list().ok();
         let note = if next { format!("marked {name} sensitive") } else { format!("unmarked {name} sensitive") };
-        Ok(SkillGot::Open { detail, edit: false, list: Some(list), note })
+        Ok(SkillGot::Open { detail, edit: false, list, note, keep_file: true })
     });
 }
 
@@ -24717,6 +26354,7 @@ fn skill_create(s: &mut App, name: String) {
             sk.cur = Some(SkillOpen {
                 detail: skills::SkillDetail { name: name.clone(), body: body.clone(), ..Default::default() },
                 file: "SKILL.md".into(),
+                file_updated: String::new(),
                 text: body.clone(),
                 was: body.clone(),
                 edit: true,
@@ -24732,13 +26370,13 @@ fn skill_create(s: &mut App, name: String) {
     s.note = format!("creating skill {name}\u{2026}");
     s.skills_req.request((c, name), |(c, name)| {
         match c.skill_read(&name) {
-            Ok(detail) => Ok(SkillGot::Open { detail, edit: false, list: None, note: format!("opened existing skill {name}") }),
+            Ok(detail) => Ok(SkillGot::Open { detail, edit: false, list: None, note: format!("opened existing skill {name}"), keep_file: false }),
             Err(e) if e.starts_with("404") => {
                 let body = skills::new_skill_template(&name);
                 c.skill_save(&name, "SKILL.md", &body, None, None)?;
                 let detail = c.skill_read(&name)?;
-                let list = c.skills_list().unwrap_or_default();
-                Ok(SkillGot::Open { detail, edit: true, list: Some(list), note: format!("created skill {name}") })
+                let list = c.skills_list().ok();
+                Ok(SkillGot::Open { detail, edit: true, list, note: format!("created skill {name}"), keep_file: false })
             }
             Err(e) => Err(e),
         }
@@ -24773,12 +26411,13 @@ fn skill_create_file(s: &mut App, name: String, path: String) {
     s.skills_req.request((c, name, path, body), |(c, name, path, body)| {
         c.skill_save(&name, &path, &body, None, None)?;
         let detail = c.skill_read(&name)?;
-        let list = c.skills_list().unwrap_or_default();
-        Ok(SkillGot::Saved { name: name.clone(), path: path.clone(), body, detail, list, note: format!("created {name}/{path}") })
+        let updated = c.skill_file(&name, &path).map(|(_, u)| u).unwrap_or_default();
+        let list = c.skills_list().ok();
+        Ok(SkillGot::Saved { name: name.clone(), path: path.clone(), body, updated, detail, list, note: format!("created {name}/{path}") })
     });
 }
 
-/// Soft-deletes a skill to the trash.
+/// Soft-deletes a skill to the trash and refreshes the trash list.
 fn skill_delete(s: &mut App, name: String) {
     if skill_saving(s) {
         s.note = "saving skill; please wait".into();
@@ -24794,13 +26433,17 @@ fn skill_delete(s: &mut App, name: String) {
             if sk.cur.as_ref().is_some_and(|c| c.detail.name == name) {
                 sk.cur = None;
             }
+            if let Some(trash) = &mut sk.trash {
+                trash.push(skills::SkillTrashRow { name, updated: String::new() });
+            }
         }
         return;
     };
     s.skills_req.request((c, name), |(c, name)| {
         c.skill_delete(&name)?;
-        let list = c.skills_list().unwrap_or_default();
-        Ok(SkillGot::Deleted { name, list })
+        let list = c.skills_list().ok();
+        let trash = c.skill_trash().ok();
+        Ok(SkillGot::Deleted { name, list, trash })
     });
 }
 
@@ -24818,8 +26461,8 @@ fn skill_delete_file(s: &mut App, name: String, path: String) {
     s.skills_req.request((c, name, path), |(c, name, path)| {
         c.skill_file_delete(&name, &path)?;
         let detail = c.skill_read(&name)?;
-        let list = c.skills_list().unwrap_or_default();
-        Ok(SkillGot::Open { detail, edit: false, list: Some(list), note: format!("deleted {path}") })
+        let list = c.skills_list().ok();
+        Ok(SkillGot::Open { detail, edit: false, list, note: format!("deleted {path}"), keep_file: false })
     });
 }
 
@@ -24854,8 +26497,8 @@ fn skill_restore(s: &mut App, name: String) {
     let Some(c) = s.conn.clone() else { return };
     s.skills_req.request((c, name), |(c, name)| {
         c.skill_restore(&name)?;
-        let list = c.skills_list().unwrap_or_default();
-        let trash = c.skill_trash().unwrap_or_default();
+        let list = c.skills_list().ok();
+        let trash = c.skill_trash().ok();
         Ok(SkillGot::Restored { name, list, trash })
     });
 }
@@ -24905,9 +26548,29 @@ fn skill_restore_rev(s: &mut App, name: String, rev: u64, expected_updated: Stri
         let exp = (!expected_updated.is_empty()).then_some(expected_updated.as_str());
         let _ = c.skill_save(&name, "SKILL.md", &body, exp, None)?;
         let detail = c.skill_read(&name)?;
-        let list = c.skills_list().unwrap_or_default();
-        Ok(SkillGot::Saved { name: name.clone(), path: "SKILL.md".into(), body, detail, list, note: format!("restored {name} to revision #{rev}") })
+        let updated = detail.updated.clone();
+        let list = c.skills_list().ok();
+        Ok(SkillGot::Saved { name: name.clone(), path: "SKILL.md".into(), body, updated, detail, list, note: format!("restored {name} to revision #{rev}") })
     });
+}
+
+/// Refreshes the skills list from the ship (and trash if open).
+fn skill_refresh(s: &mut App) {
+    if skill_saving(s) {
+        s.note = "saving skill; please wait".into();
+        return;
+    }
+    if let Some(c) = s.conn.clone() {
+        let want_trash = s.skills.as_ref().is_some_and(|sk| sk.trash_open);
+        if let Some(sk) = &mut s.skills {
+            sk.loading = true;
+        }
+        s.skills_req.request((c, want_trash), |(c, want_trash)| {
+            let list = c.skills_list()?;
+            let trash = if want_trash { Some(c.skill_trash()?) } else { None };
+            Ok(SkillGot::Refreshed(list, trash))
+        });
+    }
 }
 
 /// Applies the result of a background Skills manager request.
@@ -24925,10 +26588,34 @@ fn handle_skill_got(s: &mut App, r: Result<SkillGot, String>) {
             sk.list = list;
             sk.loaded = true;
         }
-        Ok(SkillGot::Open { detail, edit, list, note }) => {
+        Ok(SkillGot::Refreshed(list, trash)) => {
+            sk.list = list;
+            sk.loaded = true;
+            if let Some(t) = trash {
+                sk.trash = Some(t);
+            }
+        }
+        Ok(SkillGot::Open { detail, edit, list, note, keep_file }) => {
             if let Some(l) = list {
                 sk.list = l;
                 sk.loaded = true;
+            }
+            if keep_file {
+                if let Some(cur) = sk.cur.as_mut().filter(|c| c.detail.name == detail.name) {
+                    let on_main = cur.file == "SKILL.md";
+                    cur.detail = detail;
+                    cur.tag_input = TextEdit::new("");
+                    cur.saving = false;
+                    if on_main {
+                        cur.text = cur.detail.body.clone();
+                        cur.was = cur.detail.body.clone();
+                        cur.editor = TextEdit::new(&cur.text);
+                    }
+                    if !note.is_empty() {
+                        s.note = note;
+                    }
+                    return;
+                }
             }
             let body = detail.body.clone();
             let mut editor = TextEdit::new(&body);
@@ -24936,6 +26623,7 @@ fn handle_skill_got(s: &mut App, r: Result<SkillGot, String>) {
             sk.cur = Some(SkillOpen {
                 detail,
                 file: "SKILL.md".into(),
+                file_updated: String::new(),
                 text: body.clone(),
                 was: body,
                 edit,
@@ -24951,9 +26639,10 @@ fn handle_skill_got(s: &mut App, r: Result<SkillGot, String>) {
                 s.note.clear();
             }
         }
-        Ok(SkillGot::File { name, path, body, edit }) => {
+        Ok(SkillGot::File { name, path, body, updated, edit }) => {
             if let Some(cur) = sk.cur.as_mut().filter(|c| c.detail.name == name) {
                 cur.file = path;
+                cur.file_updated = updated;
                 cur.text = body.clone();
                 cur.was = body.clone();
                 cur.editor = TextEdit::new(&body);
@@ -24965,13 +26654,17 @@ fn handle_skill_got(s: &mut App, r: Result<SkillGot, String>) {
                 s.note.clear();
             }
         }
-        Ok(SkillGot::Saved { name, path, body, detail, list, note }) => {
-            sk.list = list;
-            sk.loaded = true;
+        Ok(SkillGot::Saved { name, path, body, updated, detail, list, note }) => {
+            if let Some(l) = list {
+                sk.list = l;
+                sk.loaded = true;
+            }
             let text = if path == "SKILL.md" { detail.body.clone() } else { body };
+            let file_updated = if path == "SKILL.md" { String::new() } else { updated };
             sk.cur = Some(SkillOpen {
                 detail,
                 file: path,
+                file_updated,
                 text: text.clone(),
                 was: text.clone(),
                 edit: false,
@@ -24984,16 +26677,27 @@ fn handle_skill_got(s: &mut App, r: Result<SkillGot, String>) {
             let _ = name;
             s.note = note;
         }
-        Ok(SkillGot::Deleted { name, list }) => {
-            sk.list = list;
+        Ok(SkillGot::Deleted { name, list, trash }) => {
+            if let Some(l) = list {
+                sk.list = l;
+            } else {
+                sk.list.retain(|r| r.name != name);
+            }
+            if let Some(t) = trash {
+                sk.trash = Some(t);
+            }
             if sk.cur.as_ref().is_some_and(|c| c.detail.name == name) {
                 sk.cur = None;
             }
             s.note = format!("deleted skill {name}");
         }
         Ok(SkillGot::Restored { name, list, trash }) => {
-            sk.list = list;
-            sk.trash = Some(trash);
+            if let Some(l) = list {
+                sk.list = l;
+            }
+            if let Some(t) = trash {
+                sk.trash = Some(t);
+            }
             s.note = format!("restored skill {name}");
         }
         Ok(SkillGot::Trash(trash)) => {
@@ -25039,6 +26743,15 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                         })
                         .build(k)
                         .key("skill-new"),
+                )
+                .child(
+                    Button::new("Refresh")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Ghost)
+                        .help("Reload skills from ship")
+                        .on_press(skill_refresh)
+                        .build(k)
+                        .key("skill-refresh"),
                 )
                 .child(
                     Button::new(if sk.trash_open { "List" } else { "Trash" })
@@ -25132,6 +26845,9 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
             if row_item.sensitive {
                 title_row = title_row.child(text("sensitive").font(k.ty.text_xsmall_medium).color(c.warning.icon).px(4.0).radius(k.radius.sm).fill(c.layer_02));
             }
+            if let Some(sup) = row_item.superseded_by.as_deref().filter(|s| !s.is_empty()) {
+                title_row = title_row.child(text(format!("superseded by {sup}")).font(k.ty.text_xsmall_medium).color(c.danger.icon).px(4.0).radius(k.radius.sm).fill(c.layer_02));
+            }
             let mut card = col()
                 .key(format!("skill-row-{i}"))
                 .role("button")
@@ -25146,6 +26862,20 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                 .child(title_row);
             if !row_item.description.is_empty() {
                 card = card.child(text(row_item.description.clone()).font(k.ty.small).color(c.text_muted).wrap());
+            }
+            // Row metadata: tags, updated date, and file count.
+            let mut meta_parts: Vec<String> = Vec::new();
+            if !row_item.tags.is_empty() {
+                meta_parts.push(row_item.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" "));
+            }
+            if !row_item.updated.is_empty() {
+                meta_parts.push(Rev { rev: 0, updated: row_item.updated.clone() }.when());
+            }
+            if row_item.files > 1 {
+                meta_parts.push(format!("{} files", row_item.files));
+            }
+            if !meta_parts.is_empty() {
+                card = card.child(text(meta_parts.join(" \u{b7} ")).font(k.ty.text_xsmall_medium).color(c.text_faint).truncate());
             }
             list_col = list_col.child(card);
         }
@@ -25168,6 +26898,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
         let is_core = cur.detail.tags.iter().any(|t| t == "core");
         let is_sens = cur.detail.sensitive;
         let dirty = cur.edit && cur.editor.text != cur.was;
+        let mut_locked = cur.edit || cur.saving || cur.rev_view.is_some();
 
         let mut actions = row().gap(6.0).flex_wrap().center_y();
         if cur.edit {
@@ -25186,7 +26917,9 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                         .control_size(ControlSize::Small)
                         .variant(ButtonVariant::Ghost)
                         .on_press(|s: &mut App| {
-                            if let Some(cur) = s.skills.as_mut().and_then(|sk| sk.cur.as_mut()) {
+                            if skill_dirty(s) {
+                                s.prompt = Some(Prompt::SkillDiscard);
+                            } else if let Some(cur) = s.skills.as_mut().and_then(|sk| sk.cur.as_mut()) {
                                 cur.editor = TextEdit::new(&cur.was);
                                 cur.edit = false;
                             }
@@ -25199,6 +26932,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                 Button::new("Edit")
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::Contrast)
+                    .disabled(cur.saving || cur.rev_view.is_some())
                     .on_press(|s: &mut App| {
                         if let Some(cur) = s.skills.as_mut().and_then(|sk| sk.cur.as_mut()) {
                             cur.rev_view = None;
@@ -25220,7 +26954,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                 Button::new(if is_core { "Core: on" } else { "Core" })
                     .control_size(ControlSize::Small)
                     .variant(if is_core { ButtonVariant::Contrast } else { ButtonVariant::GhostMuted })
-                    .disabled(cur.edit || cur.saving)
+                    .disabled(mut_locked)
                     .on_press(move |s: &mut App| skill_toggle_tag(s, core_name.clone(), "core".into(), !is_core))
                     .build(k)
                     .key("skill-core"),
@@ -25229,7 +26963,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                 Button::new(if is_sens { "Sensitive: on" } else { "Sensitive" })
                     .control_size(ControlSize::Small)
                     .variant(if is_sens { ButtonVariant::Danger } else { ButtonVariant::GhostMuted })
-                    .disabled(cur.edit || cur.saving)
+                    .disabled(mut_locked)
                     .on_press(move |s: &mut App| skill_toggle_sensitive(s, sens_name.clone()))
                     .build(k)
                     .key("skill-sensitive"),
@@ -25238,6 +26972,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                 Button::new("History")
                     .control_size(ControlSize::Small)
                     .variant(if cur.hist.is_some() { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                    .disabled(cur.edit || cur.saving)
                     .on_press(move |s: &mut App| {
                         let open = s.skills.as_ref().and_then(|sk| sk.cur.as_ref()).is_some_and(|c| c.hist.is_some());
                         if open {
@@ -25256,6 +26991,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                 Button::new("Delete")
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::Danger)
+                    .disabled(mut_locked)
                     .on_press(move |s: &mut App| s.prompt = Some(Prompt::SkillDelete(del_name.clone())))
                     .build(k)
                     .key("skill-delete"),
@@ -25286,7 +27022,15 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
             .child(
                 col()
                     .gap(2.0)
-                    .child(text(cur.detail.name.clone()).font(k.ty.body_medium).color(c.text_base))
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(text(cur.detail.name.clone()).font(k.ty.body_medium).color(c.text_base))
+                            .children(cur.detail.superseded_by.as_deref().filter(|s| !s.is_empty()).map(|sup| {
+                                text(format!("superseded by {sup}")).key("skill-superseded-badge").font(k.ty.text_xsmall_medium).color(c.danger.icon).px(6.0).py(2.0).radius(k.radius.sm).fill(c.layer_02)
+                            })),
+                    )
                     .child(
                         text(format!(
                             "{}{}",
@@ -25307,6 +27051,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                 Button::new(format!("#{t} x"))
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::GhostMuted)
+                    .disabled(mut_locked)
                     .help("Remove tag")
                     .on_press(move |s: &mut App| skill_toggle_tag(s, rm_name.clone(), rm_tag.clone(), false))
                     .build(k)
@@ -25332,6 +27077,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                 Button::new("+ Tag")
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::Ghost)
+                    .disabled(mut_locked)
                     .on_press(move |s: &mut App| {
                         let t = s.skills.as_ref().and_then(|sk| sk.cur.as_ref()).map(|c| c.tag_input.text.clone()).unwrap_or_default();
                         skill_toggle_tag(s, add_tag_name2.clone(), t, true);
@@ -25344,6 +27090,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
             Button::new("SKILL.md")
                 .control_size(ControlSize::Small)
                 .variant(if cur.file == "SKILL.md" { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                .disabled(cur.edit || cur.saving)
                 .on_press(|s: &mut App| skill_open_file(s, "SKILL.md".into()))
                 .build(k)
                 .key("skill-file-main"),
@@ -25357,6 +27104,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                 Button::new(f.path.clone())
                     .control_size(ControlSize::Small)
                     .variant(if cur.file == f.path { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                    .disabled(cur.edit || cur.saving)
                     .on_press(move |s: &mut App| skill_open_file(s, fp.clone()))
                     .build(k)
                     .key(format!("skill-file-{i}")),
@@ -25367,6 +27115,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
             Button::new("+ File")
                 .control_size(ControlSize::Small)
                 .variant(ButtonVariant::GhostMuted)
+                .disabled(mut_locked)
                 .on_press(move |s: &mut App| {
                     let mut t = TextEdit::new("");
                     t.focused = true;
@@ -25382,6 +27131,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                 Button::new("Delete file")
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::Danger)
+                    .disabled(mut_locked)
                     .on_press(move |s: &mut App| s.prompt = Some(Prompt::SkillDeleteFile(df_skill.clone(), df_path.clone())))
                     .build(k)
                     .key("skill-file-del"),
@@ -25483,9 +27233,9 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                 if !fm.is_empty() {
                     body_col = body_col.child(text(fm.to_owned()).font(k.ty.mono).color(c.text_muted).padding(10.0).radius(k.radius.sm).fill(c.layer_01).wrap().selectable(true));
                 }
-                body_col = body_col.child(Markdown::new(md_body.to_owned()).style(page_style(k)).build(k));
+                body_col = body_col.child(Markdown::new(md_body.to_owned()).selectable(true).on_link_tx(follow).style(page_style(k)).build(k));
             } else if cur.file.to_ascii_lowercase().ends_with(".md") {
-                body_col = body_col.child(Markdown::new(shown_text.to_owned()).style(page_style(k)).build(k));
+                body_col = body_col.child(Markdown::new(shown_text.to_owned()).selectable(true).on_link_tx(follow).style(page_style(k)).build(k));
             } else {
                 let kind = if cur.file.ends_with(".json") { "json" } else { "txt" };
                 let spans = code_spans(kind, shown_text, k);
@@ -25516,9 +27266,247 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
     row().key("skills").w_full().h_full().min_h(0.0).child(left_rail).child(Divider::vertical().build(k)).child(right_pane)
 }
 
+/// Opens the Memory Tidy panel and fetches `/know-lint` findings from the ship.
+fn open_know_tidy(s: &mut App) {
+    if !leave_edit(s) {
+        return;
+    }
+    clear_other_screens_for_wave2(s);
+    s.know_tidy = Some(None);
+    load_know_tidy(s);
+}
+
+fn load_know_tidy(s: &mut App) {
+    match s.conn.clone() {
+        Some(c) => s.know_tidy_req.request(c, |c| c.know_lint()),
+        None => s.know_tidy = Some(Some(api::KnowLint::default())),
+    }
+}
+
+/// Triggers `POST /know-verify` on a memory key (without leading slash).
+fn verify_memory(s: &mut App, name: String) {
+    if let Some(c) = s.conn.clone() {
+        s.op_req.request((c, name), |(c, n)| {
+            c.know_verify(&format!("/{n}"), None)?;
+            Ok(Op::KnowVerified(n))
+        });
+    } else {
+        s.note = format!("verified {name}");
+    }
+}
+
+/// Opens a memory key from the Tidy panel.
+fn open_memory_from_tidy(s: &mut App, raw_key: &str) {
+    let key = raw_key.trim_start_matches('/').to_owned();
+    s.know_tidy = None;
+    if !s.memory {
+        flip(s);
+    }
+    if s.memory {
+        s.files.select(&key);
+        open_page(s, &key);
+    }
+}
+
+/// Memory Tidy (`/know-lint`) view showing duplicates, broken links, bad supersedes,
+/// untagged, oversized, stale (with Verify), and orphan memories.
+fn know_tidy_view(_s: &App, report: Option<&api::KnowLint>, k: &Kit) -> El {
+    let c = &k.c;
+    let header = row()
+        .w_full()
+        .justify_between()
+        .center_y()
+        .gap(8.0)
+        .child(text("Tidy memories").font(k.ty.body_medium).color(c.text_base))
+        .child(
+            row()
+                .gap(6.0)
+                .child(Button::new("Refresh").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(load_know_tidy).build(k).key("tidy-refresh"))
+                .child(Button::new("Close").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| s.know_tidy = None).build(k).key("tidy-close")),
+        );
+    let mut body = col().key("know-tidy").w_full().max_w(760.0).padding(24.0).gap(14.0).child(header);
+    let Some(rep) = report else {
+        body = body.child(row().gap(8.0).center_y().child(Spinner::new().build(k)).child(text("Checking memories\u{2026}").font(k.ty.small).color(c.text_muted)));
+        return col().w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(body)).scroll(ScrollSpec { stick_bottom: false });
+    };
+    let total = rep.counts.total();
+    body = body.child(
+        text(if total == 0 {
+            "Everything looks tidy: no issues found.".to_owned()
+        } else {
+            format!(
+                "{total} finding(s): {} duplicate(s), {} broken link(s), {} bad supersede(s), {} untagged, {} oversized, {} stale, {} orphan(s).",
+                rep.counts.duplicates, rep.counts.broken_links, rep.counts.bad_supersede, rep.counts.untagged, rep.counts.oversized, rep.counts.stale, rep.counts.orphans
+            )
+        })
+        .key("tidy-summary")
+        .font(k.ty.small)
+        .color(c.text_muted)
+        .wrap(),
+    );
+    let open_btn = |key_raw: &str, id: String| {
+        let kstr = key_raw.trim_start_matches('/').to_owned();
+        let label = kstr.clone();
+        Button::new(label).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| open_memory_from_tidy(s, &kstr)).build(k).key(id)
+    };
+    if !rep.duplicates.is_empty() {
+        let mut sec = col().key("tidy-dups").w_full().gap(4.0).child(text(format!("Possible duplicates ({})", rep.duplicates.len())).font(k.ty.ui_medium).color(c.text_base));
+        for (i, d) in rep.duplicates.iter().take(50).enumerate() {
+            let old = d.a.trim_start_matches('/').to_owned();
+            let newer = d.b.trim_start_matches('/').to_owned();
+            sec = sec.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(open_btn(&d.a, format!("tidy-dup-a-{i}")))
+                    .child(text("vs").font(k.ty.small).color(c.text_faint))
+                    .child(open_btn(&d.b, format!("tidy-dup-b-{i}")))
+                    .child(text(format!("({}% overlap)", d.overlap)).font(k.ty.small).color(c.text_muted))
+                    .child(
+                        Button::new("Supersede first")
+                            .control_size(ControlSize::Small)
+                            .variant(ButtonVariant::GhostMuted)
+                            .on_press(move |s: &mut App| {
+                                let mut t = TextEdit::new(&newer);
+                                t.focused = true;
+                                s.prompt = Some(Prompt::KnowSupersede(old.clone(), t));
+                            })
+                            .build(k)
+                            .key(format!("tidy-dup-sup-{i}")),
+                    ),
+            );
+        }
+        body = body.child(sec);
+    }
+    if !rep.stale.is_empty() {
+        let mut sec = col().key("tidy-stale").w_full().gap(4.0).child(text(format!("Stale code memories ({})", rep.stale.len())).font(k.ty.ui_medium).color(c.text_base));
+        for (i, st) in rep.stale.iter().take(50).enumerate() {
+            let key_clean = st.key.trim_start_matches('/').to_owned();
+            let vkey = key_clean.clone();
+            sec = sec.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(open_btn(&st.key, format!("tidy-stale-open-{i}")))
+                    .child(text(format!("{}d since checked", st.days)).font(k.ty.small).color(c.text_muted).grow(1.0).min_w(0.0))
+                    .child(Button::new("Verify").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(move |s: &mut App| verify_memory(s, vkey.clone())).build(k).key(format!("tidy-stale-verify-{i}"))),
+            );
+        }
+        body = body.child(sec);
+    }
+    if !rep.broken_links.is_empty() {
+        let mut sec = col().key("tidy-broken").w_full().gap(4.0).child(text(format!("Broken links ({})", rep.broken_links.len())).font(k.ty.ui_medium).color(c.text_base));
+        for (i, b) in rep.broken_links.iter().take(50).enumerate() {
+            sec = sec.child(row().w_full().gap(6.0).center_y().child(open_btn(&b.from, format!("tidy-broken-{i}"))).child(text(format!("-> missing {}", b.to)).font(k.ty.small).color(c.text_muted).truncate().grow(1.0).min_w(0.0)));
+        }
+        body = body.child(sec);
+    }
+    if !rep.bad_supersede.is_empty() {
+        let mut sec = col().key("tidy-badsuper").w_full().gap(4.0).child(text(format!("Broken supersedes ({})", rep.bad_supersede.len())).font(k.ty.ui_medium).color(c.text_base));
+        for (i, bs) in rep.bad_supersede.iter().take(50).enumerate() {
+            let old = bs.key.trim_start_matches('/').to_owned();
+            sec = sec.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(open_btn(&bs.key, format!("tidy-bs-open-{i}")))
+                    .child(text(format!("-> {}", bs.to)).font(k.ty.small).color(c.text_muted).grow(1.0).min_w(0.0).truncate())
+                    .child(
+                        Button::new("Clear")
+                            .control_size(ControlSize::Small)
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(move |s: &mut App| {
+                                if let Some(c) = s.conn.clone() {
+                                    s.op_req.request((c, old.clone()), |(c, old)| {
+                                        c.know_supersede(&format!("/{old}"), "")?;
+                                        Ok(Op::KnowSuperseded(old, String::new()))
+                                    });
+                                }
+                            })
+                            .build(k)
+                            .key(format!("tidy-bs-clear-{i}")),
+                    ),
+            );
+        }
+        body = body.child(sec);
+    }
+    if !rep.untagged.is_empty() {
+        let sec = col().key("tidy-untagged").w_full().gap(4.0).child(text(format!("Untagged ({})", rep.untagged.len())).font(k.ty.ui_medium).color(c.text_base));
+        let mut chips = row().w_full().gap(4.0).flex_wrap();
+        for (i, key) in rep.untagged.iter().take(50).enumerate() {
+            chips = chips.child(open_btn(key, format!("tidy-untag-{i}")));
+        }
+        body = body.child(sec.child(chips));
+    }
+    if !rep.oversized.is_empty() {
+        let mut sec = col().key("tidy-big").w_full().gap(4.0).child(text(format!("Oversized ({})", rep.oversized.len())).font(k.ty.ui_medium).color(c.text_base));
+        for (i, b) in rep.oversized.iter().take(50).enumerate() {
+            sec = sec.child(row().w_full().gap(6.0).center_y().child(open_btn(&b.key, format!("tidy-big-{i}"))).child(text(format!("{} bytes", b.bytes)).font(k.ty.small).color(c.text_muted)));
+        }
+        body = body.child(sec);
+    }
+    if !rep.orphans.is_empty() {
+        let sec = col().key("tidy-orphans").w_full().gap(4.0).child(text(format!("Orphans ({})", rep.orphans.len())).font(k.ty.ui_medium).color(c.text_base));
+        let mut chips = row().w_full().gap(4.0).flex_wrap();
+        for (i, key) in rep.orphans.iter().take(50).enumerate() {
+            chips = chips.child(open_btn(key, format!("tidy-orphan-{i}")));
+        }
+        body = body.child(sec.child(chips));
+    }
+    col().w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(body)).scroll(ScrollSpec { stick_bottom: false })
+}
+
+/// Memory metadata bar (tags, + tag, Verify, Supersede, Prune), rendered in both Read and Edit modes.
+fn know_meta_bar(s: &App, p: &Page, k: &Kit) -> Option<El> {
+    if !s.memory {
+        return None;
+    }
+    let c = &k.c;
+    let (tags, updated) = s.know_meta.get(&p.name).cloned().unwrap_or_default();
+    let when = Rev { rev: 0, updated }.when();
+    let mut meta = row().key("know-meta").w_full().gap(6.0).center_y().flex_wrap();
+    if !when.is_empty() {
+        meta = meta.child(text(when).font(k.ty.small).color(c.text_faint));
+    }
+    let mut sorted = tags;
+    sorted.sort();
+    for t in sorted {
+        let tag = t.clone();
+        meta = meta.child(Button::new(format!("#{t} \u{d7}")).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Take this tag off").on_press(move |s: &mut App| set_tag(s, tag.clone(), false)).build(k).key(format!("tag-{t}")));
+    }
+    meta = meta.child(Button::new("+ tag").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).help("Put a tag on this memory").on_press(|s: &mut App| {
+        let mut t = TextEdit::new("");
+        t.focused = true;
+        s.prompt = Some(Prompt::Tag(t));
+    }).build(k).key("tag-add"));
+    let v_name = p.name.clone();
+    let sup_name = p.name.clone();
+    let pr_name = p.name.clone();
+    meta = meta
+        .child(Button::new("Verify").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).help("Confirm this memory still holds today").on_press(move |s: &mut App| verify_memory(s, v_name.clone())).build(k).key("know-verify"))
+        .child(Button::new("Supersede").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).help("Mark this memory as replaced by another").on_press(move |s: &mut App| {
+            let mut t = TextEdit::new("");
+            t.focused = true;
+            s.prompt = Some(Prompt::KnowSupersede(sup_name.clone(), t));
+        }).build(k).key("know-supersede"))
+        .child(Button::new("Prune").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).help("Drop older revisions of this memory").on_press(move |s: &mut App| {
+            let mut t = TextEdit::new("10");
+            t.focused = true;
+            s.prompt = Some(Prompt::KnowPrune(pr_name.clone(), t));
+        }).build(k).key("know-prune"));
+    Some(meta)
+}
+
 fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     if let Some(st) = s.settings.as_ref().filter(|_| !s.editing) {
         return settings_view(s, st, k);
+    }
+    if let Some(tidy) = s.know_tidy.as_ref().filter(|_| !s.editing) {
+        return know_tidy_view(s, tidy.as_ref(), k);
     }
     if let Some(sk) = s.skills.as_ref().filter(|_| !s.editing) {
         return skills_view(s, sk, k);
@@ -25568,7 +27556,7 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             .items_center()
             .px(16.0)
             .pt(16.0)
-            .child(col().w_full().min_w(0.0).max_w(788.0).gap(8.0).child(format_bar(s, k)).child(Divider::horizontal().build(k)));
+            .child(col().w_full().min_w(0.0).max_w(788.0).gap(8.0).children(know_meta_bar(s, p, k)).child(format_bar(s, k)).child(Divider::horizontal().build(k)));
         let offers = offers_bar(s, k).map(|b| col().w_full().items_center().px(16.0).child(col().w_full().min_w(0.0).max_w(788.0).child(b)));
         return col().key("editor").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(top).child(field).children(offers);
     }
@@ -25587,31 +27575,57 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         }
         // the font is the one chosen in settings: the text area takes its style from the kit it is built with
         let source = fill_editor(s, "Page source", marks, None, &editor_kit(k, &s.prefs.font));
-        let mut panes = row().key("editor").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).px(16.0).gap(16.0).child(col().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(source).children(offers_bar(s, k)));
-        if s.preview && p.kind == "md" {
-            let style = page_style(k);
-            let md_el = rune::memo(
-                "preview-md",
-                (s.preview_html.as_str(), &s.names, &s.other.1, s.pics_gen, s.tlon_groups_rev, &style, rune_kit::math::version("preview-md")),
-                || {
-                    let pics = s.pics.clone();
-                    let dname = |n: &str| (!s.memory && s.remote.is_none()).then(|| s.dnames.get(n).map(String::as_str)).flatten();
-                    let preview_md = tlon::rewrite_markdown(&md::wikilinks_named(&s.preview_html, &|n| ghost(s, n), &dname), &s.tlon_groups);
-                    let md = style_tlon_links(
-                        Markdown::new(preview_md)
-                            .selectable(true)
-                            .on_link_tx(follow)
-                            .on_link_secondary(|s: &mut App, url, p, _| s.link_menu = Some((url.to_owned(), p)))
-                            .images(move |src| pics.get(src).cloned())
-                            .tasks_read_only()
-                            .style(style.clone()),
-                        &s.tlon_groups,
-                        k,
-                    );
-                    rune_kit::math::collect("preview-md", || md.build(k))
-                },
-            );
-            let shown = col().key("preview-page").w_full().px(12.0).pt(12.0).pb(16.0).child(md_el);
+        let left_col = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .children(know_meta_bar(s, p, k).map(|b| col().w_full().pt(8.0).pb(4.0).child(b)))
+            .child(source)
+            .children(offers_bar(s, k));
+        let mut panes = row().key("editor").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).px(16.0).gap(16.0).child(left_col);
+        if s.preview && preview_kind(s) {
+            let kind = if s.memory { "md" } else { p.kind.as_str() };
+            let preview_el = if kind == "text" {
+                text(s.preview_html.clone()).key("preview-text").font(k.ty.mono).color(c.text_base).wrap().selectable(true)
+            } else {
+                let style = page_style(k);
+                let interactive = kind == "md";
+                rune::memo(
+                    "preview-md",
+                    (kind, s.preview_html.as_str(), &s.names, &s.other.1, dnames_hash(&s.dnames), s.pics_gen, s.tlon_groups_rev, interactive, &style, rune_kit::math::version("preview-md")),
+                    || {
+                        let pics = s.pics.clone();
+                        let dname = |n: &str| (!s.memory && s.remote.is_none()).then(|| s.dnames.get(n).map(String::as_str)).flatten();
+                        let preview_md = if kind == "md" {
+                            tlon::rewrite_markdown(&md::wikilinks_named(&s.preview_html, &|n| ghost(s, n), &dname), &s.tlon_groups)
+                        } else {
+                            s.preview_html.clone()
+                        };
+                        let tasks_aligned = interactive && md::task_states(&preview_md).len() == md::task_states(&s.edit.text).len();
+                        let src_for_task = preview_md.clone();
+                        let mut md = style_tlon_links(
+                            Markdown::new(preview_md)
+                                .selectable(true)
+                                .on_link_tx(follow)
+                                .on_link_secondary(|s: &mut App, url, p, _| s.link_menu = Some((url.to_owned(), p)))
+                                .images(move |src| pics.get(src).cloned())
+                                .style(style.clone()),
+                            &s.tlon_groups,
+                            k,
+                        );
+                        if tasks_aligned {
+                            md = md.on_task(move |s: &mut App, _block_key, marker_offset, new_checked| {
+                                toggle_preview_task(s, &src_for_task, marker_offset, new_checked);
+                            });
+                        } else {
+                            md = md.tasks_read_only();
+                        }
+                        rune_kit::math::collect("preview-md", || md.build(k))
+                    },
+                )
+            };
+            let shown = col().key("preview-page").w_full().px(12.0).pt(12.0).pb(16.0).child(preview_el);
             panes = panes
                 .child(Divider::vertical().build(k))
                 .child(col().key("preview").grow(1.0).min_w(0.0).h_full().min_h(0.0).child(shown).scroll(ScrollSpec { stick_bottom: false }));
@@ -25686,22 +27700,8 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             page = page.child(card);
         }
     }
-    if let Some((tags, updated)) = s.know_meta.get(&p.name).filter(|_| s.memory) {
-        let when = Rev { rev: 0, updated: updated.clone() }.when();
-        let mut meta = row().key("know-meta").gap(6.0).center_y().child(text(when).font(k.ty.small).color(c.text_faint));
-        let mut sorted = tags.clone();
-        sorted.sort();
-        // a tag is pressed to take it off, and one is added from the button after them
-        for t in sorted {
-            let tag = t.clone();
-            meta = meta.child(Button::new(format!("#{t} \u{d7}")).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Take this tag off").on_press(move |s: &mut App| set_tag(s, tag.clone(), false)).build(k).key(format!("tag-{t}")));
-        }
-        meta = meta.child(Button::new("+ tag").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).help("Put a tag on this memory").on_press(|s: &mut App| {
-            let mut t = TextEdit::new("");
-            t.focused = true;
-            s.prompt = Some(Prompt::Tag(t));
-        }).build(k).key("tag-add"));
-        page = page.child(meta.flex_wrap());
+    if let Some(meta) = know_meta_bar(s, p, k) {
+        page = page.child(meta);
     }
     // An OpenSCAD page's parameters stand over its source, both when editable and
     // on read-only/remote pages (where tweaks run ephemerally via -D).
@@ -25809,9 +27809,9 @@ fn draft_view(s: &App, d: &theme::Draft, k: &Kit) -> El {
 
 /// Makes a change to what lattice wears: here at once, kept for the next
 /// run, and written to the ship, where the web client and every other
-/// window read it.
-// ponytail: a read of the ship already on its way can put the old look back for a moment. Count the changes, as the web client does, if that is seen
+/// window read it. Bumps `theme_gen` so any older in-flight poll cannot revert this edit.
 fn theme_change(s: &mut App, change: impl FnOnce(&mut theme::Worn) -> theme::Put) {
+    s.theme_gen = s.theme_gen.wrapping_add(1);
     let put = change(&mut s.prefs.worn);
     save_prefs(s);
     if let Some(c) = s.conn.clone() {
@@ -26085,7 +28085,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 tx.focus_when_shown(FIELD, false);
             }).build(&k).key("mode"));
         }
-        if !s.rich && is_md {
+        if !s.rich && preview_kind(s) {
             trailing = trailing.child(Button::new(if s.preview { "Hide preview" } else { "Preview" }).control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).on_press_tx(|s: &mut App, tx| {
                 s.preview ^= true;
                 if s.preview {
@@ -26119,10 +28119,12 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         // the reader's star: kept on the ship, and listed in the pane's Bookmarks tab
         let kept = s.marks.as_deref().is_some_and(|m| marks::has(m, &mark_url(sh)));
         trailing = trailing.child(Button::new(if kept { "Bookmarked" } else { "Bookmark" }).control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).help(if kept { "Drop the bookmark of this page" } else { "Keep this page as a bookmark" }).on_press(star).build(&k).key("star"));
-        // a page read by its address was published, not shared with this ship: there is no edit to ask for
-        if !sh.editable() && sh.mode != "published" && !sh.know() {
-            // read only: the host can be asked for more
-            let (to, asked) = (sh.clone(), s.asks.sent.iter().any(|a| a.ship == sh.host && a.path == sh.path));
+    }
+    // "Ask to edit" works on direct read-only shared pages, read-only pages inside shared folders,
+    // and read-only linked pages in the user's own tree.
+    if !s.editing {
+        if let Some(to) = ask_edit_target(s) {
+            let asked = s.asks.sent.iter().any(|a| a.ship == to.host && a.path == to.path);
             trailing = trailing.child(Button::new(if asked { "Ask again" } else { "Ask to edit" }).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help(if asked { "You asked already. Asking again replaces that request" } else { "Ask its ship to let you edit it" }).on_press(move |s: &mut App| {
                 let mut t = TextEdit::new("");
                 t.focused = true;
@@ -26344,6 +28346,8 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let shell = row().w_full().h_full().min_h(0.0).fill(ground).child(ribbon_view(s, &k, if inset > 0.0 { 32.0 } else { 0.0 })).child(col().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(el().w_full().grow(1.0).min_h(0.0).child(shell)).child(status_bar(s, &k, busy)));
     let hung = link_menu_view(s, &k, &mut layer);
     layer.push(hung);
+    let tab_hung = tab_menu_view(s, &k, &mut layer);
+    layer.push(tab_hung);
     rune_kit::root(shell, layer)
         .on_drop_files(|s: &mut App, files, _| {
             if s.map.is_some() && map_changes(s) && !s.editing && !files.is_empty() {
@@ -26410,7 +28414,7 @@ fn ship_figure(ev: &KeyEvent) -> Option<usize> {
 fn chord(s: &App, ev: &KeyEvent) -> Option<Chord> {
     let m = ev.mods;
     if ev.key == Key::Tab && m.ctrl && !m.alt {
-        return (!s.editing && !s.memory && s.tabs.len() > 1).then_some(Chord::Tab(!m.shift));
+        return (!s.editing && s.tabs.len() > 1).then_some(Chord::Tab(!m.shift));
     }
     if ev.key == Key::Delete && m == rune::Mods::default() {
         let in_sheet_cell = !s.editing && s.sheet.as_ref().is_some_and(|v| v.cursor.is_some());
@@ -26436,8 +28440,8 @@ fn chord(s: &App, ev: &KeyEvent) -> Option<Chord> {
             None
         };
     }
-    if ev.is_command('k') || (ev.is_command('p') && !(s.editing && s.prefs.vim && !s.rich)) {
-        // with vim on, Ctrl+P in its editor is vim's own
+    if (ev.is_command('k') && !(s.editing && s.rich)) || (ev.is_command('p') && !(s.editing && s.prefs.vim && !s.rich)) {
+        // in rich Markdown mode Ctrl+K inserts/edits a link; with vim on, Ctrl+P in its editor is vim's own
         Some(Chord::Palette)
     } else if ev.is_command('o') {
         Some(Chord::Jump)
@@ -26478,7 +28482,9 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             | Prompt::GrubDiscard
             | Prompt::SkillDelete(_)
             | Prompt::SkillDeleteFile(_, _)
-            | Prompt::SkillRestoreRev(..) => true,
+            | Prompt::SkillRestoreRev(..)
+            | Prompt::SkillDiscard
+            | Prompt::LegacyImport => true,
             #[cfg(unix)]
             Prompt::IdUse(_, _) => true,
             _ => false,
@@ -26509,7 +28515,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     let modal_open = s.palette.is_some() || s.jump.is_some() || s.ships_open || s.sharing || s.kshare.is_some() || s.tmpl.is_some();
-    let popup_open = modal_open || s.find.is_some() || s.tree_menu.is_some() || s.link_menu.is_some();
+    let popup_open = modal_open || s.find.is_some() || s.tree_menu.is_some() || s.link_menu.is_some() || s.tab_menu.is_some();
     let over = popup_open || s.settings.is_some() || s.grub.is_some() || s.skills.is_some();
     let input_focused = s.query.focused
         || s.squery.focused
@@ -26682,11 +28688,11 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         set_zoom(s, 100);
         return true;
     }
-    if ev.is_command('t') && !s.editing && !s.memory {
+    if ev.is_command('t') && !s.editing {
         new_tab(s);
         return true;
     }
-    if ev.is_command('w') && !s.editing && !s.memory && s.tabs.len() > 1 {
+    if ev.is_command('w') && !s.editing && s.tabs.len() > 1 {
         close_tab(s, s.tab);
         return true;
     }
@@ -26876,7 +28882,7 @@ mod tests {
         s.names.push("vault/doc".into());
         s.open = Some(Page { name: "vault/doc".into(), body: "# Doc\n".into(), kind: "md".into(), rev: 1 });
         s.editing = true;
-        s.tabs = vec![Tab { trail: vec!["vault/doc".into()], at: 0, kind: TabKind::Page }];
+        s.tabs = vec![Tab { trail: vec!["vault/doc".into()], at: 0, kind: TabKind::Page, pinned: false }];
         s.folder = Some("vault".into());
         applied(&mut s, Op::MoveTimedOut("vault".into(), "kept".into()));
         assert_eq!(s.timed_out_moves, vec![("vault".into(), "kept".into())]);
@@ -27358,7 +29364,7 @@ mod tests {
         let mut s = sample("welcome");
         // a split of two, with the named page in the group that is not in front
         fn hold(s: &mut App, name: &str) {
-            (s.tgroups, s.front_at) = (vec![TabGroup::default(), TabGroup { tabs: vec![Tab { trail: vec![name.to_owned()], at: 0, kind: TabKind::Page }], at: 0, view: None }], 0);
+            (s.tgroups, s.front_at) = (vec![TabGroup::default(), TabGroup { tabs: vec![Tab { trail: vec![name.to_owned()], at: 0, kind: TabKind::Page, pinned: false }], at: 0, view: None }], 0);
             sync_beside(s);
         }
         hold(&mut s, "budget");
@@ -28085,7 +30091,7 @@ mod tests {
         s.edit = TextEdit::new("see [[tod");
         s.edit.set_caret(9);
         let (start, offers) = link_offers(&s).unwrap();
-        assert_eq!((start, offers[0].as_str()), (6, "notes/today"));
+        assert_eq!((start, offers[0].path.as_str()), (6, "notes/today"));
         accept_link(&mut s, start, "notes/today");
         assert_eq!((s.edit.text.as_str(), s.edit.focus), ("see [[notes/today]]", 19));
         assert!(link_offers(&s).is_none(), "a closed link offers nothing");
@@ -28099,8 +30105,8 @@ mod tests {
         s.edit = TextEdit::new("[[2031-01-02");
         s.edit.set_caret(12);
         let (_, offers) = link_offers(&s).unwrap();
-        assert_eq!(offers[0], "journal/2031-01-02");
-        assert!(ghost(&s, &offers[0]));
+        assert_eq!(offers[0].path, "journal/2031-01-02");
+        assert!(ghost(&s, &offers[0].path));
         // dismissed, it stays away for that link and comes back for the next
         s.ac_off = Some(2);
         assert!(link_offers(&s).is_none());
@@ -29584,7 +31590,7 @@ mod tests {
         // Park a split group and focus it: Browser tab in the group left behind must survive.
         s.tgroups = vec![
             TabGroup::default(),
-            TabGroup { tabs: vec![Tab { trail: vec!["welcome".into()], at: 0, kind: TabKind::Page }], at: 0, view: None },
+            TabGroup { tabs: vec![Tab { trail: vec!["welcome".into()], at: 0, kind: TabKind::Page, pinned: false }], at: 0, view: None },
         ];
         s.front_at = 0;
         focus_group(&mut s, 1, 0);
@@ -30396,18 +32402,13 @@ mod tests {
         s.cache.insert("notes/plan".into(), page);
         s.base = "/x".into();
 
-        // Private page with no grants has no presence.
-        assert_eq!(here_page(&s), None);
+        // Private pages now participate in presence too (for multi-window coordination).
+        assert_eq!(here_page(&s), Some("notes/plan".into()));
 
-        // Private page granted only to an empty group (0 members) must not activate presence.
-        s.groups = vec![Group {
-            name: "empty".into(),
-            ships: vec![],
-            peek: vec!["/x/page/notes/plan/code".into()],
-            make: vec![],
-            ..Group::default()
-        }];
+        // Memories and remote pages still do not activate local page presence.
+        s.memory = true;
         assert_eq!(here_page(&s), None);
+        s.memory = false;
 
         // Private page granted to a named ship (via personal group) activates presence.
         s.groups = vec![Group {
@@ -30455,6 +32456,7 @@ mod tests {
         assert_eq!(top_banner(&s), Some(TopBanner::HereWarn), "soft-lock banner shows when not stale");
 
         // Stale banner takes precedence over soft-lock warning when both hold.
+        s.prefs.auto_merge = false;
         s.cache.insert("notes/plan".into(), Page { name: "notes/plan".into(), kind: "md".into(), body: page_body.replace("First block.", "First remote."), rev: 2 });
         s.stale = true;
         sync_merge(&mut s);
@@ -30983,8 +32985,8 @@ mod tests {
         s.rich = false;
         s.edit = TextEdit::new("see [[personal wo");
         let (start, offers) = link_offers(&s).expect("offers for display name with space");
-        assert_eq!(offers[0], "personal-work");
-        accept_link(&mut s, start, &offers[0]);
+        assert_eq!(offers[0].path, "personal-work");
+        accept_link(&mut s, start, &offers[0].path);
         assert_eq!(s.edit.text, "see [[personal-work]]");
 
         // Switcher and search find pages by display name.
@@ -31933,6 +33935,578 @@ mod tests {
         s_folder.folder = Some("notes".into());
         let folder_keys = keys_drawn(s_folder, inspector_panel);
         assert!(!folder_keys.iter().any(|k| k == "orrery-sec"), "folder must hide Send to orrery: {folder_keys:?}");
+    }
+
+    #[test]
+    fn phase3d_sharing_acl_via_ask_to_edit_and_clearweb_urls() {
+        // A.1 & A.2: ACL path resolution + Access screen renders path ACLs, poke, and opaque weir rules.
+        assert_eq!(acl_short_path("/apps/lattice", "/apps/lattice/page/notes/plan/code"), "notes/plan/code");
+        assert_eq!(acl_resolve_path("/apps/lattice", "notes/plan"), "/apps/lattice/page/notes/plan");
+        assert_eq!(acl_resolve_path("/apps/lattice", "/apps/lattice/page/notes"), "/apps/lattice/page/notes");
+
+        let mut s = sample("welcome");
+        s.conn = Some(api::Conn { url: "https://ship.example".into(), cookie: "urbauth-~zod=abc".into() });
+        s.base = "/apps/lattice".into();
+        s.access = true;
+        s.groups = vec![Group {
+            name: "friends".into(),
+            ships: vec!["~nec".into()],
+            peek: vec!["/apps/lattice/page/notes/code".into()],
+            make: vec!["/apps/lattice/page/notes/code".into()],
+            poke: vec!["/apps/lattice/comment".into()],
+            opaque: 3,
+            ..Group::default()
+        }];
+        let acc_keys = keys_drawn(s, |s, _| access_view(s, &Kit::neutral(true)));
+        assert!(acc_keys.iter().any(|k| k == "acl-peek-friends-0"), "path-level read ACL chip missing: {acc_keys:?}");
+        assert!(acc_keys.iter().any(|k| k == "acl-make-friends-0"), "path-level edit ACL chip missing: {acc_keys:?}");
+        assert!(acc_keys.iter().any(|k| k == "acl-path-in-friends"), "path-level ACL add input missing: {acc_keys:?}");
+        assert!(acc_keys.iter().any(|k| k == "acl-weir-ro-friends"), "poke/opaque weir rules section missing: {acc_keys:?}");
+
+        // A.3 & A.5: Private page still gets Copy urb://, clearweb shows BOTH urb:// and HTTPS,
+        // and folder-inherited page shows Shared via folder banner + Use folder setting when overridden.
+        fn share_panel(s: &App, _: &mut Cx<App>) -> El {
+            share_body(s, &Kit::neutral(true)).expect("share_body").1
+        }
+        let mut sp = sample("welcome");
+        sp.conn = Some(api::Conn { url: "https://ship.example".into(), cookie: "urbauth-~zod=abc".into() });
+        sp.open = Some(Page { name: "docs/a".into(), kind: "md".into(), body: "hi".into(), rev: 1 });
+        let priv_keys = keys_drawn(sp, share_panel);
+        assert!(priv_keys.iter().any(|k| k == "share-copy-urb"), "private page must offer Copy urb:// link: {priv_keys:?}");
+        assert!(!priv_keys.iter().any(|k| k == "share-copy"), "private page must not show HTTPS clearweb link");
+
+        // Folder-inherited page shows Shared via folder banner.
+        let mut svia = sample("welcome");
+        svia.conn = Some(api::Conn { url: "https://ship.example".into(), cookie: "urbauth-~zod=abc".into() });
+        svia.open = Some(Page { name: "docs/a".into(), kind: "md".into(), body: "hi".into(), rev: 1 });
+        svia.dshares.insert("docs".into(), "urbit".into());
+        svia.vias.insert("docs/a".into(), "docs".into());
+        let via_keys = keys_drawn(svia, share_panel);
+        assert!(via_keys.iter().any(|k| k == "share-via-banner"), "Shared via folder banner missing: {via_keys:?}");
+
+        // Overridden clearweb page inside a shared folder shows BOTH urb:// and HTTPS URLs + Use folder setting.
+        let mut sc = sample("welcome");
+        sc.conn = Some(api::Conn { url: "https://ship.example".into(), cookie: "urbauth-~zod=abc".into() });
+        sc.open = Some(Page { name: "docs/a".into(), kind: "md".into(), body: "hi".into(), rev: 1 });
+        sc.shares.insert("docs/a".into(), "clearweb".into());
+        sc.dshares.insert("docs".into(), "urbit".into());
+        let cw_keys = keys_drawn(sc, share_panel);
+        assert!(cw_keys.iter().any(|k| k == "share-copy-urb"), "clearweb page must show urb:// link: {cw_keys:?}");
+        assert!(cw_keys.iter().any(|k| k == "share-copy"), "clearweb page must show HTTPS link: {cw_keys:?}");
+        assert!(cw_keys.iter().any(|k| k == "share-use-folder"), "Use folder setting button missing: {cw_keys:?}");
+
+        // A.4: ask_edit_target covers direct read-only shares, read-only shared-folder pages, and read-only linked pages.
+        let mut sa = sample("welcome");
+        sa.open = Some(Page { name: "docs/sub/page".into(), kind: "md".into(), body: "hi".into(), rev: 1 });
+        sa.remote = Some(Shared {
+            host: "~nec".into(),
+            path: "/apps/lattice/x/page/docs/sub/page/code".into(),
+            mode: "read".into(),
+            ..Shared::default()
+        });
+        assert!(ask_edit_target(&sa).is_some(), "direct read-only share supports Ask to edit");
+        sa.remote.as_mut().unwrap().mode = "edit".into();
+        assert!(ask_edit_target(&sa).is_none(), "editable share hides Ask to edit");
+
+        // Shared-folder page opened as mode == "published" matches read-only folder in s.shared.
+        sa.remote.as_mut().unwrap().mode = "published".into();
+        sa.shared = vec![Shared {
+            host: "~nec".into(),
+            path: "/apps/lattice/x/page/docs/dir-index".into(),
+            mode: "read".into(),
+            dir: true,
+            ..Shared::default()
+        }];
+        let folder_target = ask_edit_target(&sa).expect("read-only shared-folder page supports Ask to edit");
+        assert_eq!(folder_target.path, "/apps/lattice/x/page/docs/sub/page/code");
+
+        // Linked page in own tree (read-only vs edit).
+        sa.remote = None;
+        sa.links.insert("docs/sub/page".into(), api::LinkTo { host: "~nec".into(), path: "/x/page/p/code".into(), mode: "read".into() });
+        assert_eq!(ask_edit_target(&sa).map(|t| t.host), Some("~nec".into()));
+        sa.links.insert("docs/sub/page".into(), api::LinkTo { host: "~nec".into(), path: "/x/page/p/code".into(), mode: "edit".into() });
+        assert!(ask_edit_target(&sa).is_none());
+    }
+
+    #[test]
+    fn phase3d_memory_tidy_autocomplete_tags_context_menu_and_skills() {
+        // B.2: [[ wikilink autocomplete works in Memories and suggests memories in Pages.
+        let mut s = sample("welcome");
+        s.names = vec!["notes/alpha".into()];
+        s.other.1 = vec!["project/lattice/memory-one".into()];
+        s.open = Some(Page { name: "notes/alpha".into(), kind: "md".into(), body: String::new(), rev: 1 });
+        s.editing = true;
+        s.rich = false;
+        s.edit = TextEdit::new("see [[memory-o");
+        let (_, page_offers) = link_offers(&s).expect("page mode suggests memories");
+        assert!(page_offers.iter().any(|o| o.path == "project/lattice/memory-one" && o.is_memory));
+
+        s.memory = true;
+        s.names = vec!["project/lattice/memory-one".into()];
+        s.other.1 = vec!["notes/alpha".into()];
+        s.edit = TextEdit::new("ref [[alp");
+        let (_, mem_offers) = link_offers(&s).expect("memory mode supports [[ autocomplete and suggests pages");
+        assert!(mem_offers.iter().any(|o| o.path == "notes/alpha" && !o.is_memory));
+
+        // B.3 & B.4 & B.5: Newly created memory populates know_meta & cache without `# ` prefix,
+        // tags bar stays visible while editing, and context menu has Share.
+        s.memory = true;
+        s.editing = false;
+        applied(&mut s, Op::Created("project/fresh".into(), Vec::new()));
+        assert!(s.know_meta.contains_key("project/fresh"), "newly created memory populates know_meta");
+        assert_eq!(s.cache.get("project/fresh").map(|p| p.body.as_str()), Some("fresh\n"), "cache matches know_save body without # prefix");
+        s.open = s.cache.get("project/fresh").cloned();
+        let meta_read = know_meta_bar(&s, s.open.as_ref().unwrap(), &Kit::neutral(true));
+        assert!(meta_read.is_some());
+        s.editing = true;
+        let meta_edit = know_meta_bar(&s, s.open.as_ref().unwrap(), &Kit::neutral(true));
+        assert!(meta_edit.is_some(), "memory tags bar stays visible while editing");
+        s.editing = false;
+        let menu = tree_menu_items(false, true);
+        assert!(menu.iter().any(|(id, _)| *id == "share"), "individual memory context menu includes Share: {menu:?}");
+
+        // B.1: Memory Tidy renders lint findings.
+        s.know_tidy = Some(Some(api::KnowLint {
+            counts: api::KnowLintCounts { duplicates: 1, broken_links: 1, bad_supersede: 1, untagged: 1, oversized: 1, stale: 1, orphans: 1 },
+            duplicates: vec![api::KnowLintDup { a: "/k/a".into(), b: "/k/b".into(), overlap: 88 }],
+            broken_links: vec![api::KnowLintBroken { from: "/k/a".into(), to: "missing".into() }],
+            bad_supersede: vec![api::KnowLintBadSuper { key: "/k/old".into(), to: "/k/gone".into() }],
+            untagged: vec!["/k/u".into()],
+            oversized: vec![api::KnowLintBig { key: "/k/big".into(), bytes: 12000 }],
+            stale: vec![api::KnowLintStale { key: "/k/s".into(), days: 120 }],
+            orphans: vec!["/k/o".into()],
+        }));
+        let tidy_keys = keys_drawn(s, |s, _| know_tidy_view(s, s.know_tidy.as_ref().and_then(|o| o.as_ref()), &Kit::neutral(true)));
+        assert!(tidy_keys.iter().any(|k| k == "tidy-stale") && tidy_keys.iter().any(|k| k == "tidy-dups"));
+
+        // B.6: Skills preserve existing list on transient GET error (list: None), preserve cur.file on tag toggle,
+        // and confirm discarding dirty edits via Prompt::SkillDiscard.
+        let mut ss = sample("welcome");
+        let existing_item = skills::SkillRow {
+            name: "deploy".into(),
+            description: "Deploy".into(),
+            tags: vec!["ops".into()],
+            sensitive: false,
+            superseded_by: Some("deploy-v2".into()),
+            updated: "2026-12-01".into(),
+            author: "~zod".into(),
+            files: 2,
+        };
+        let detail = skills::SkillDetail {
+            name: "deploy".into(),
+            description: "Deploy".into(),
+            body: "# Deploy".into(),
+            tags: vec!["ops".into()],
+            sensitive: false,
+            superseded_by: Some("deploy-v2".into()),
+            updated: "2026-12-01".into(),
+            author: "~zod".into(),
+            files: vec![
+                skills::SkillFile { path: "SKILL.md".into(), bytes: 8 },
+                skills::SkillFile { path: "notes.txt".into(), bytes: 4 },
+            ],
+        };
+        let mut sk = SkillsState::new();
+        sk.list = vec![existing_item];
+        sk.cur = Some(SkillOpen {
+            detail: detail.clone(),
+            file: "notes.txt".into(),
+            file_updated: "2026-12-01".into(),
+            text: "orig".into(),
+            was: "orig".into(),
+            edit: true,
+            editor: TextEdit::new("dirty edit"),
+            tag_input: TextEdit::new(""),
+            hist: None,
+            rev_view: None,
+            saving: false,
+        });
+        ss.skills = Some(sk);
+        assert!(skill_dirty(&ss));
+        ss.prompt = Some(Prompt::SkillDiscard);
+        confirm(&mut ss);
+        assert!(!ss.skills.as_ref().unwrap().cur.as_ref().unwrap().edit, "Prompt::SkillDiscard exits edit mode");
+        assert_eq!(ss.skills.as_ref().unwrap().cur.as_ref().unwrap().editor.text, "orig");
+        // Verify transient GET failure (list: None) does not wipe existing sk.list and keep_file preserves cur.file.
+        let tx_got = SkillGot::Open {
+            detail,
+            edit: false,
+            list: None,
+            note: "tag added".into(),
+            keep_file: true,
+        };
+        let mut dummy_tx = Tx::default();
+        ss.skills_req.request(tx_got, |v| Ok(v));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while ss.skills_req.is_pending() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        poll(&mut ss, 1.0, &mut dummy_tx);
+        let sk_after = ss.skills.as_ref().unwrap();
+        assert_eq!(sk_after.list.len(), 1, "transient list fetch error must not wipe existing skills list");
+        assert_eq!(sk_after.cur.as_ref().unwrap().file, "notes.txt", "keep_file preserves open auxiliary file");
+    }
+
+    #[test]
+    fn phase3d_sync_automerge_ownsent_remote_delete_restore_and_legacy() {
+        // C.1: ownSent avoids self-conflict, and disjoint line edits auto-merge cleanly via merge::merge_lines.
+        let mut s = sample("welcome");
+        let base = "line one\nline two\nline three\n";
+        let mine = "line one mine\nline two\nline three\n";
+        let theirs = "line one\nline two\nline three theirs\n";
+        s.open = Some(Page { name: "doc".into(), kind: "md".into(), body: base.into(), rev: 2 });
+        s.editing = true;
+        s.rich = false;
+        s.edit = TextEdit::new(mine);
+        s.stale = true;
+        s.cache.insert("doc".into(), Page { name: "doc".into(), kind: "md".into(), body: mine.into(), rev: 3 });
+        note_sent(&mut s, "doc", mine);
+        assert!(was_sent(&s, "doc", mine));
+        assert!(sync_merge(&mut s));
+        assert!(!s.stale, "own echoed body clears stale without conflict");
+        assert_eq!(s.open.as_ref().unwrap().rev, 3);
+
+        // Now test line-level auto-merge with default Prefs::default().auto_merge == true.
+        assert!(api::Prefs::default().auto_merge);
+        s.prefs.auto_merge = true;
+        s.open = Some(Page { name: "doc".into(), kind: "md".into(), body: base.into(), rev: 2 });
+        s.edit = TextEdit::new(mine);
+        s.stale = true;
+        s.own_sent.clear();
+        s.cache.insert("doc".into(), Page { name: "doc".into(), kind: "md".into(), body: theirs.into(), rev: 3 });
+        assert!(sync_merge(&mut s));
+        assert!(!s.stale, "disjoint line edits auto-merge cleanly");
+        assert_eq!(s.edit.text, "line one mine\nline two\nline three theirs\n");
+
+        // Kind change from elsewhere must NOT auto-merge (would silently revert remote kind).
+        s.open = Some(Page { name: "doc".into(), kind: "md".into(), body: base.into(), rev: 2 });
+        s.edit = TextEdit::new(mine);
+        s.stale = true;
+        s.merge_key = (0, 0, 0);
+        s.cache.insert("doc".into(), Page { name: "doc".into(), kind: "gmi".into(), body: theirs.into(), rev: 4 });
+        assert!(sync_merge(&mut s));
+        assert!(s.stale, "remote kind change must refuse auto-merge");
+        assert_eq!(s.merge_said, Some(NO_MERGE));
+
+        // Edit lock handover must refuse and keep unsaved text when stale or remotely deleted.
+        let lock_dir = api::make_temp_dir("lattice-lock-handover").unwrap();
+        let mut slock = sample("welcome");
+        slock.sample = false;
+        slock.conn = Some(api::Conn { url: "http://127.0.0.1:9".into(), cookie: "urbauth-~zod=abc".into() });
+        slock.open = Some(Page { name: "doc".into(), kind: "md".into(), body: "saved".into(), rev: 2 });
+        slock.editing = true;
+        slock.edit = TextEdit::new("unsaved precious edits");
+        slock.stale = true;
+        if let Some(real_dir) = here::lock_dir() {
+            let key = here::lock_key("http://127.0.0.1:9", "~zod", "doc-handover-test");
+            let now = api::since_epoch().map_or(1000, |d| d.as_secs());
+            let _ = here::lock_poll(&real_dir, &key, &slock.global.client_id, now);
+            let _ = here::lock_ask_takeover(&real_dir, &key, "other-window", now);
+            slock.edit_lock_key = Some(key.clone());
+            slock.edit_lock_at = 0.0;
+            let mut tx = Tx::default();
+            sync_edit_lock(&mut slock, 10.0, &mut tx);
+            assert!(slock.editing, "stale dirty editor must refuse handover instead of losing unsaved text");
+            assert_eq!(slock.edit.text, "unsaved precious edits");
+            assert!(slock.note.contains("save or resolve your changes first"), "{}", slock.note);
+            here::lock_release(&real_dir, &key, &slock.global.client_id);
+        }
+        let _ = std::fs::remove_dir_all(&lock_dir);
+
+        // Prompt::KnowPrune rejects typos and 0 instead of silently pruning to 10.
+        let mut spr = sample("welcome");
+        spr.prompt = Some(Prompt::KnowPrune("user/a".into(), TextEdit::new("5o")));
+        confirm(&mut spr);
+        assert!(matches!(spr.prompt, Some(Prompt::KnowPrune(..))), "typo in prune count must keep prompt open");
+        assert!(spr.note.contains("whole number"), "{}", spr.note);
+        spr.prompt = Some(Prompt::KnowPrune("user/a".into(), TextEdit::new("0")));
+        confirm(&mut spr);
+        assert!(matches!(spr.prompt, Some(Prompt::KnowPrune(..))), "0 revisions must be rejected");
+
+        // C.2 & C.3: page_diverged detects lower-rev recreate and kind-only changes;
+        // edit_lock_busy and remote_deleted pause autosave and show top banners.
+        let p = Page { name: "doc".into(), kind: "md".into(), body: "x".into(), rev: 5 };
+        assert!(page_diverged(&p, &Page { name: "doc".into(), kind: "md".into(), body: "x".into(), rev: 1 }), "lower rev recreate detected");
+        assert!(page_diverged(&p, &Page { name: "doc".into(), kind: "gmi".into(), body: "x".into(), rev: 5 }), "kind-only change detected");
+        assert!(!page_diverged(&p, &p));
+
+        s.open = Some(p.clone());
+        s.editing = true;
+        s.edit = TextEdit::new("edited");
+        s.auto_seen = Some("edited".into());
+        s.remote_deleted = Some("doc".into());
+        assert_eq!(top_banner(&s), Some(TopBanner::RemoteDeleted));
+        assert!(!autosave_tick(&mut s, 100.0), "autosave paused on remotely deleted page");
+        s.remote_deleted = None;
+        s.edit_lock_busy = Some(("other-win".into(), false));
+        assert_eq!(top_banner(&s), Some(TopBanner::EditLock));
+        assert!(!autosave_tick(&mut s, 200.0), "autosave paused when another local window holds edit lock");
+        s.edit_lock_busy = None;
+
+        // C.4: restore() uses old.kind instead of cur.kind (verified via queued save when offline).
+        let mut sr = sample("welcome");
+        sr.conn = Some(api::Conn { url: "http://127.0.0.1:9".into(), cookie: "urbauth-~zod=abc".into() });
+        sr.offline = Some("now".into());
+        sr.open = Some(Page { name: "doc".into(), kind: "text".into(), body: "now".into(), rev: 3 });
+        sr.old = Some(Page { name: "doc".into(), kind: "md".into(), body: "# old".into(), rev: 1 });
+        restore(&mut sr);
+        assert_eq!(sr.queue.get("doc").map(|q| q.kind.as_str()), Some("md"), "restore must use old revision's kind");
+
+        // C.5: dismiss_legacy_migrate marks legacy_done and clears prompt/banner.
+        let mut sl = sample("welcome");
+        sl.prompt = Some(Prompt::LegacyImport);
+        sl.legacy_banner = Some("pending".into());
+        dismiss_legacy_migrate(&mut sl);
+        assert!(sl.prefs.legacy_done);
+        assert!(sl.prompt.is_none());
+        assert!(sl.legacy_banner.is_none());
+    }
+
+    #[test]
+    fn phase3d_tabs_splits_preview_vim_rich_images_upload_theme_restart() {
+        // C.6: Tab pinning, dirty dot, Knowledge tabs, and multi-pane + Browser/Explorer persistence.
+        let mut s = sample("welcome");
+        s.names = vec!["a".into(), "b".into(), "c".into()];
+        for n in ["a", "b", "c"] {
+            s.cache.insert(n.into(), Page { name: n.into(), kind: "md".into(), body: format!("body {n}"), rev: 1 });
+        }
+        s.other.1 = vec!["k/one".into()];
+        open_page(&mut s, "a");
+        toggle_pin_tab(&mut s, 0);
+        assert!(s.tabs[0].pinned);
+        assert!(tab_label(&s, 0).contains('\u{1f4cc}'));
+        new_tab(&mut s);
+        open_page(&mut s, "b");
+        close_tab(&mut s, 0);
+        assert_eq!(s.tabs.len(), 2, "pinned tab cannot be closed");
+        new_tab(&mut s);
+        open_page(&mut s, "c");
+        close_other_tabs(&mut s, 2);
+        assert_eq!(s.tabs.len(), 2, "close_other_tabs preserves pinned tab 0 and kept tab");
+        assert!(s.tabs[0].pinned);
+
+        // Dirty dot appears on active edited tab when modified.
+        start_edit(&mut s);
+        s.edit.insert(" changed");
+        assert!(tab_is_dirty(&s, s.tab));
+        assert!(tab_label(&s, s.tab).contains('\u{2022}'));
+        cancel_edit(&mut s);
+
+        // Knowledge-mode tabs work via new_tab, flip, usable, move_tab, and switch_tab.
+        flip(&mut s);
+        assert!(s.memory);
+        s.cache.insert("k/one".into(), Page { name: "k/one".into(), kind: "md".into(), body: "fact".into(), rev: 1 });
+        open_page(&mut s, "k/one");
+        assert!(usable(&s, "tab") && usable(&s, "tab-close") && usable(&s, "tab-copy"));
+        new_tab(&mut s);
+        assert!(s.memory, "new_tab in Knowledge mode opens a Knowledge tab");
+        let last = s.tabs.len() - 1;
+        move_tab(&mut s, last, 0);
+        assert_eq!(s.tab, 0, "move_tab reorders tabs in Knowledge mode");
+        flip(&mut s);
+        assert!(!s.memory, "flip back returns to Pages mode with parked Page tab");
+        assert!(s.tabs.iter().any(|t| matches!(t.kind, TabKind::Know) && t.know() == Some("k/one")), "flip preserves parked Knowledge tab");
+        switch_tab(&mut s, 0);
+        if s.memory {
+            flip(&mut s);
+        }
+
+        // Pinned tabs in inactive split panes cannot be closed.
+        s.tgroups = vec![
+            TabGroup::default(),
+            TabGroup {
+                tabs: vec![Tab { trail: vec!["a".into()], at: 0, kind: TabKind::Page, pinned: true }],
+                at: 0,
+                view: None,
+            },
+        ];
+        s.front_at = 0;
+        close_group_tab(&mut s, 1, 0);
+        assert_eq!(s.tgroups[1].tabs.len(), 1, "pinned tab in inactive split pane must not close");
+
+        // Multi-pane persistence (3 panes including Browser, Explorer, and pinned tab).
+        s.tgroups = vec![
+            TabGroup::default(),
+            TabGroup {
+                tabs: vec![Tab {
+                    trail: Vec::new(),
+                    at: 0,
+                    kind: TabKind::Browser(Box::new(BrowserTab {
+                        nav: browse::Nav::default(),
+                        urb: TextEdit::new("urb://~nec/home"),
+                        urb_folder: None,
+                        remote: None,
+                        open: None,
+                        thread: None,
+                    })),
+                    pinned: true,
+                }],
+                at: 0,
+                view: None,
+            },
+            TabGroup {
+                tabs: vec![Tab {
+                    trail: Vec::new(),
+                    at: 0,
+                    kind: TabKind::Explorer(Box::new(ExplorerTab {
+                        nav: browse::Nav::default(),
+                        input: TextEdit::new("/apps/lattice/x"),
+                        raw: false,
+                        view: None,
+                    })),
+                    pinned: false,
+                }],
+                at: 0,
+                view: None,
+            },
+        ];
+        s.front_at = 0;
+        s.group_share = splits::even(3);
+        keep_tabs(&mut s);
+        assert_eq!(s.prefs.panes.len(), 3);
+        let saved_prefs = s.prefs.clone();
+        let mut s2 = sample("welcome");
+        s2.names = vec!["a".into(), "b".into(), "c".into()];
+        s2.other.1 = vec!["k/one".into()];
+        s2.prefs = saved_prefs;
+        assert!(restore_panes(&mut s2));
+        assert_eq!(s2.tgroups.len(), 3, "3 split panes restored");
+        assert!(matches!(s2.tgroups[1].tabs[0].kind, TabKind::Browser(_)));
+        assert!(s2.tgroups[1].tabs[0].pinned);
+        assert!(matches!(s2.tgroups[2].tabs[0].kind, TabKind::Explorer(_)));
+
+        // C.7: Live split preview for gmi/html/tex/text + interactive preview checkbox toggle.
+        let mut sp = sample("welcome");
+        for kind in ["md", "gmi", "html", "tex", "text"] {
+            sp.open = Some(Page { name: "p".into(), kind: kind.into(), body: "hello".into(), rev: 1 });
+            assert!(preview_kind(&sp), "{kind} must support live split preview");
+        }
+        assert!(render_preview_for_kind("gmi", "# Heading\n=> https://x.y Link").unwrap().contains("# Heading"));
+        assert!(render_preview_for_kind("html", "<p><b>Bold</b></p>").unwrap().contains("Bold"));
+        assert_eq!(render_preview_for_kind("text", "plain").as_deref(), Some("plain"));
+        assert_eq!(render_preview_for_kind("tex", "\\section{A}"), None, "tex renders asynchronously");
+
+        sp.open = Some(Page { name: "todo".into(), kind: "md".into(), body: "- [ ] one\n- [x] two\n".into(), rev: 1 });
+        start_edit(&mut sp);
+        sp.preview = true;
+        sync_preview(&mut sp);
+        let rendered = sp.preview_html.clone();
+        let first_off = md::task_states(&rendered)[0].0;
+        toggle_preview_task(&mut sp, &rendered, first_off, true);
+        assert_eq!(sp.edit.text, "- [x] one\n- [x] two\n");
+        sp.edit.undo();
+        assert_eq!(sp.edit.text, "- [ ] one\n- [x] two\n", "preview task toggle is undoable");
+
+        // C.8: Vim visual click preserves yank register, Insert Escape closes [[ autocomplete, Insert breaks undo group.
+        let mut sv = sample("welcome");
+        sv.prefs.vim = true;
+        sv.names = vec!["notes/one".into()];
+        sv.open = Some(Page { name: "doc".into(), kind: "md".into(), body: "alpha beta".into(), rev: 1 });
+        start_edit(&mut sv);
+        let mut tx = Tx::default();
+        let plain = |ch: char| KeyEvent { key: Key::Text(ch.to_string()), mods: rune::Mods::default() };
+        editor_key(&mut sv, &plain('y'), &mut tx);
+        editor_key(&mut sv, &plain('w'), &mut tx);
+        editor_key(&mut sv, &plain('v'), &mut tx);
+        assert_eq!(sv.vim.mode, vim::Mode::Visual);
+        // Simulate pointer click changing editor selection in Visual mode.
+        sv.edit.set_caret(6);
+        editor_key(&mut sv, &plain('p'), &mut tx);
+        assert_eq!(sv.vim.mode, vim::Mode::Normal);
+        assert!(sv.edit.text.contains("alpha "), "yank register preserved across visual click: {}", sv.edit.text);
+
+        // Insert Escape dismisses [[ autocomplete.
+        sv.edit = TextEdit::new("see [[notes");
+        sv.edit.set_caret(11);
+        sv.vim.mode = vim::Mode::Insert;
+        assert!(link_offers(&sv).is_some());
+        editor_key(&mut sv, &KeyEvent { key: Key::Escape, mods: rune::Mods::default() }, &mut tx);
+        assert!(link_offers(&sv).is_none(), "Escape in Vim Insert mode closes [[ autocomplete");
+
+        // C.9: Rich Markdown Ctrl+B / Ctrl+I / Ctrl+K shortcuts + ~~~ & 4-backtick fences + hoon/scad/tex/gmi highlighting.
+        let mut sr = sample("welcome");
+        sr.open = Some(Page { name: "doc".into(), kind: "md".into(), body: "hello".into(), rev: 1 });
+        start_edit(&mut sr);
+        flip_mode(&mut sr);
+        assert!(sr.rich);
+        sr.edit.set_selection(0, 5);
+        let cmd_key = |ch: char| KeyEvent {
+            key: Key::Command(ch),
+            mods: rune::Mods { ctrl: true, ..rune::Mods::default() },
+        };
+        assert_eq!(chord(&sr, &cmd_key('k')), None, "Ctrl+K yields to Rich Markdown link shortcut");
+        assert!(editor_key(&mut sr, &cmd_key('b'), &mut tx));
+        assert!(sr.edit.has_mark(&Mark::Bold));
+        assert!(editor_key(&mut sr, &cmd_key('i'), &mut tx));
+        assert!(sr.edit.has_mark(&Mark::Italic));
+        assert!(editor_key(&mut sr, &cmd_key('k'), &mut tx));
+        assert!(matches!(sr.prompt, Some(Prompt::Link(_))));
+
+        assert_eq!(rich_fence_open("~~~hoon"), Some((b'~', 3, Some("hoon"))));
+        assert_eq!(rich_fence_open("````scad"), Some((b'`', 4, Some("scad"))));
+        assert!(!rich_fence_close("```", b'`', 4));
+        assert!(rich_fence_close("````", b'`', 4));
+        assert!(!rich_code_highlights(Some("hoon"), "=/  a  1").is_empty());
+        assert!(!rich_code_highlights(Some("scad"), "cube([1, 2, 3]);").is_empty());
+        assert!(!rich_code_highlights(Some("tex"), "\\section{Hi}").is_empty());
+        assert!(!rich_code_highlights(Some("gmi"), "=> https://x.y link").is_empty());
+
+        // C.10: dnames_hash invalidates memo on dname change; outside_count works on memories and live preview.
+        let mut dn = HashMap::new();
+        let h0 = dnames_hash(&dn);
+        dn.insert("notes/a".into(), "Alpha".into());
+        let h1 = dnames_hash(&dn);
+        assert_ne!(h0, h1);
+        let mut sm = sample("welcome");
+        sm.memory = true;
+        sm.open = Some(Page { name: "k/pic".into(), kind: "md".into(), body: "![x](https://remote.example/a.png)".into(), rev: 1 });
+        assert_eq!(held_back(&sm), 1, "memories report outside images for consent");
+        sm.editing = true;
+        sm.rich = false;
+        sm.preview = true;
+        sm.preview_text = "![x](https://remote.example/a.png)".into();
+        assert_eq!(held_back(&sm), 1, "live split preview reports outside images for consent");
+
+        // C.12: Batch upload partial failure commits landed chunks and reports exact counts.
+        let mut su = sample("welcome");
+        applied(&mut su, Op::Uploaded {
+            made: vec![Page { name: "up/1".into(), kind: "md".into(), body: "a".into(), rev: 1 }],
+            skipped: Vec::new(),
+            failed: 2,
+            err: Some("500 boom".into()),
+        });
+        assert!(su.names.contains(&"up/1".to_owned()));
+        assert!(su.cache.contains_key("up/1"));
+        assert!(su.note.contains("uploaded 1 file(s), 2 failed"), "{}", su.note);
+
+        // C.14: Theme poll generation counter prevents stale poll from reverting newer local theme change.
+        let mut st = sample("welcome");
+        st.theme_poll_gen = st.theme_gen;
+        let stale_worn = st.prefs.worn.clone();
+        theme_change(&mut st, |w| w.set_own(true));
+        assert!(st.prefs.worn.own);
+        assert_ne!(st.theme_poll_gen, st.theme_gen);
+        st.theme_req.request(stale_worn, Ok);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while st.theme_req.is_pending() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        poll(&mut st, 1.0, &mut tx);
+        assert!(st.prefs.worn.own, "stale theme poll must not revert newer local theme change");
+
+        // C.15: restart_busy_reason blocks update_restart while backups, vault ops, or mounts are active.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let sb = sample("welcome");
+            assert_eq!(restart_busy_reason(&sb), None);
+            let (tx_hold, rx_hold) = std::sync::mpsc::channel::<()>();
+            sb.vault_req.request(rx_hold, |rx| {
+                let _ = rx.recv();
+                (String::new(), false)
+            });
+            assert!(restart_busy_reason(&sb).is_some_and(|m| m.contains("vault")));
+            drop(tx_hold);
+        }
     }
 }
 
