@@ -699,7 +699,7 @@ struct Granted {
 
 /// A page another ship shared with this one: a notice it sent, not proof.
 /// Opening it is what shows the grant still holds.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Shared {
     pub host: String,
     /// The page's whole path on the host.
@@ -1735,8 +1735,39 @@ thread_local! {
     pub(crate) static TEST_CONFIG: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Resolves the user's home directory from environment variables:
+/// `HOME`, then `USERPROFILE`, then `HOMEDRIVE` + `HOMEPATH` (Windows).
+pub(crate) fn home_dir_from(
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+    homedrive: Option<std::ffi::OsString>,
+    homepath: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    let non_empty = |v: Option<std::ffi::OsString>| v.filter(|s| !s.is_empty());
+    if let Some(h) = non_empty(home) {
+        return Some(std::path::PathBuf::from(h));
+    }
+    if let Some(up) = non_empty(userprofile) {
+        return Some(std::path::PathBuf::from(up));
+    }
+    if let (Some(mut drive), Some(path)) = (non_empty(homedrive), non_empty(homepath)) {
+        drive.push(path);
+        return Some(std::path::PathBuf::from(drive));
+    }
+    None
+}
+
+/// The current user's home directory across Linux, macOS, and Windows.
+pub(crate) fn home_dir() -> Option<std::path::PathBuf> {
+    home_dir_from(
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+        std::env::var_os("HOMEDRIVE"),
+        std::env::var_os("HOMEPATH"),
+    )
+}
+
 /// The app's own folder for what it keeps between runs.
-// ponytail: XDG_CONFIG_HOME, then HOME. Windows sets neither, so nothing is kept there. The system's own folder for it is the fix
 pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
     #[cfg(test)]
     if let Some(dir) = TEST_CONFIG.with(|t| t.borrow().clone()) {
@@ -1749,10 +1780,10 @@ pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
     if var("XDG_CONFIG_HOME").is_none() {
         return Some(std::env::temp_dir().join("lattice-rune-tests").join("lattice-rune"));
     }
-    let base = var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|h| h.join(".config")));
+    let base = var("XDG_CONFIG_HOME");
     #[cfg(target_os = "windows")]
     let base = base.or_else(|| var("APPDATA")).or_else(|| var("LOCALAPPDATA"));
-    let base = base?;
+    let base = base.or_else(|| home_dir().map(|h| h.join(".config")))?;
     Some(base.join("lattice-rune"))
 }
 
@@ -1849,28 +1880,65 @@ pub mod web {
     }
 }
 
-/// Random hex bytes for unpredictable temporary file and folder names.
+/// Random hex bytes for unpredictable temporary file and folder names,
+/// drawn from each platform's OS CSPRNG (ring SystemRandom on Unix,
+/// BCryptGenRandom on Windows, Web Crypto getRandomValues on wasm32).
 pub(crate) fn random_hex(n: usize) -> Result<String, String> {
     let mut buf = vec![0u8; n];
+    fill_csprng(&mut buf)?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn fill_csprng(buf: &mut [u8]) -> Result<(), String> {
+    if buf.is_empty() {
+        return Ok(());
+    }
     #[cfg(unix)]
     {
         use ring::rand::{SecureRandom, SystemRandom};
-        SystemRandom::new().fill(&mut buf).map_err(|_| "could not draw random bytes".to_owned())?;
+        SystemRandom::new().fill(buf).map_err(|_| "could not draw random bytes".to_owned())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-        static STEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        for chunk in buf.chunks_mut(8) {
-            let mut h = RandomState::new().build_hasher();
-            h.write_u64(STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-            h.write_u128(since_epoch().map_or(0, |d| d.as_nanos()));
-            let v = h.finish().to_le_bytes();
-            chunk.copy_from_slice(&v[..chunk.len()]);
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(h_algorithm: *mut core::ffi::c_void, pb_buffer: *mut u8, cb_buffer: u32, dw_flags: u32) -> i32;
         }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let len = u32::try_from(buf.len()).map_err(|_| "random request too large".to_owned())?;
+        // SAFETY: `buf` is valid for `len` writable bytes; null algorithm handle with
+        // BCRYPT_USE_SYSTEM_PREFERRED_RNG requests the Windows OS CSPRNG.
+        let status = unsafe { BCryptGenRandom(core::ptr::null_mut(), buf.as_mut_ptr(), len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+        if status < 0 {
+            return Err(format!("could not draw random bytes (NTSTATUS 0x{:08x})", status as u32));
+        }
+        Ok(())
     }
-    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        let global = js_sys::global();
+        let crypto = js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("crypto"))
+            .map_err(|_| "Web Crypto API unavailable".to_owned())?;
+        let get_rv = js_sys::Reflect::get(&crypto, &wasm_bindgen::JsValue::from_str("getRandomValues"))
+            .map_err(|_| "crypto.getRandomValues unavailable".to_owned())?
+            .dyn_into::<js_sys::Function>()
+            .map_err(|_| "crypto.getRandomValues is not a function".to_owned())?;
+        // Web Crypto caps a single getRandomValues call at 65536 bytes.
+        for chunk in buf.chunks_mut(65536) {
+            let arr = js_sys::Uint8Array::new_with_length(chunk.len() as u32);
+            get_rv
+                .call1(&crypto, &arr)
+                .map_err(|_| "crypto.getRandomValues failed".to_owned())?;
+            arr.copy_to(chunk);
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows, target_arch = "wasm32")))]
+    {
+        let _ = buf;
+        Err("no CSPRNG available on this target".to_owned())
+    }
 }
 
 /// Creates a private temporary directory non-recursively with an unpredictable name (0700 on Unix).
@@ -2358,6 +2426,70 @@ pub fn tiles_say(t: &TileStatus) -> &'static str {
         (true, false) => "A token is set. It is never shown again.",
         _ => "No token is set.",
     }
+}
+
+/// Validates a configured local or custom Mapbox tile proxy URL.
+/// Must be an http:// or https:// URL without control characters, whitespace, or userinfo.
+pub fn tile_proxy_ok(raw: &str) -> bool {
+    let t = raw.trim();
+    let Some(rest) = t.strip_prefix("http://").or_else(|| t.strip_prefix("https://")) else {
+        return false;
+    };
+    if rest.is_empty() || t.len() > 1024 {
+        return false;
+    }
+    if t.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !authority.is_empty() && !authority.contains('@')
+}
+
+/// Builds the actual fetch URL for a map tile, routing through `tile_proxy` when configured.
+/// Returns `(url, send_ship_cookie)`: external/local tile proxies never receive the ship's session cookie.
+pub fn tile_fetch_url(ship_tile_url: &str, tile_proxy: &str, style: &str, z: u32, x: u32, y: u32) -> (String, bool) {
+    let proxy = tile_proxy.trim();
+    if proxy.is_empty() || !tile_proxy_ok(proxy) {
+        return (ship_tile_url.to_owned(), true);
+    }
+    let style_enc = enc(style);
+    if proxy.contains("{z}") || proxy.contains("{x}") || proxy.contains("{y}") || proxy.contains("{style}") {
+        let url = proxy
+            .replace("{style}", &style_enc)
+            .replace("{z}", &z.to_string())
+            .replace("{x}", &x.to_string())
+            .replace("{y}", &y.to_string());
+        return (url, false);
+    }
+    let base = proxy.trim_end_matches('/');
+    (format!("{base}/{style_enc}/{z}/{x}/{y}"), false)
+}
+
+/// Extracts the clean `scheme://host[:port]` origin from a ship URL and builds
+/// the two Web Clipping bookmarklets matching `app.hoon` (`+settings-html`):
+/// `(clip_to_lattice, send_page_to_lattice)`.
+pub fn bookmarklets(ship_url: &str) -> Option<(String, String)> {
+    let trimmed = ship_url.trim();
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | '<' | '>')) {
+        return None;
+    }
+    let origin = format!("{scheme}://{authority}");
+    let clip = format!(
+        "javascript:(function(){{location.href='{origin}/apps/lattice/clip?url='+encodeURIComponent(location.href)}})()"
+    );
+    let origin_json = serde_json::to_string(&origin).ok()?;
+    let send = format!(
+        "javascript:(function(){{var h=document.documentElement.outerHTML;var o={origin_json};var w=window.open(o+\"/apps/lattice/clip-paste?url=\"+encodeURIComponent(location.href),\"_blank\");if(!w){{alert(\"Allow popups for this site to send the page to lattice.\");return}}var n=0;var t=setInterval(function(){{n++;try{{w.postMessage({{lattice:1,html:h}},o)}}catch(e){{}}if(n>40)clearInterval(t)}},250);window.addEventListener(\"message\",function(e){{if(e.data&&e.data.lattice===\"ready\"){{try{{w.postMessage({{lattice:1,html:h}},o)}}catch(x){{}}}}}})}})()"
+    );
+    Some((clip, send))
 }
 
 /// The OpenSCAD runtime the ship keeps for browsers (`GET /scad-status`):
@@ -2993,6 +3125,10 @@ pub struct Prefs {
     /// Whether the Knowledge sidebar tag chips cloud is expanded (expanded by default).
     #[serde(default = "default_true")]
     pub know_tags_open: bool,
+    /// Optional local or custom Mapbox tile proxy URL (for example `http://127.0.0.1:8090/tile`
+    /// or a template containing `{style}`, `{z}`, `{x}`, `{y}`). Kept on this computer.
+    #[serde(default)]
+    pub tile_proxy: String,
     /// The address of the ship these are kept for. Empty with no ship: the computer's own alone.
     #[serde(skip)]
     pub of: String,
@@ -3035,6 +3171,7 @@ impl Default for Prefs {
             last_dropped_job: String::new(),
             legacy_done: false,
             know_tags_open: true,
+            tile_proxy: String::new(),
             of: String::new(),
             ship: String::new(),
         }
@@ -3058,6 +3195,7 @@ impl Prefs {
         (self.html_plain, self.sort_desc, self.split_down) = (from.html_plain, from.sort_desc, from.split_down);
         (self.edit_size, self.no_wrap) = (from.edit_size, from.no_wrap);
         (self.zoom, self.auto_merge, self.pub_ok) = (from.zoom, from.auto_merge, from.pub_ok);
+        self.tile_proxy = from.tile_proxy.clone();
     }
 
     /// The kept preferences with no ship in front.
@@ -3780,13 +3918,20 @@ impl Conn {
         Ok(Stack { mcp, grubbery, lattice })
     }
 
-    /// Asks the ship, through its %mcp, to install %grubbery from the ship that publishes it. The ship answers when it has taken the ask: the desk arrives over minutes.
-    pub fn install_grubbery(&self, from: &str) -> Result<(), String> {
+    /// Asks the ship, through its %mcp, to install %grubbery from the ship that publishes it.
+    /// Returns any dojo output lines reported by the MCP call. The desk arrives over minutes.
+    pub fn install_grubbery(&self, from: &str) -> Result<Vec<String>, String> {
         let r = self.mcp_rpc("tools/call", serde_json::json!({ "name": "mcp/install-app", "arguments": { "ship": from, "desk": "grubbery" } }))?;
         if r["isError"].as_bool() == Some(true) {
             return Err(format!("%mcp could not install it: {}", r["content"]));
         }
-        Ok(())
+        let lines = r
+            .get("structuredContent")
+            .and_then(|s| s.get("dojo-output"))
+            .and_then(|s| s.as_str())
+            .map(|out| out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
+            .unwrap_or_default();
+        Ok(lines)
     }
 
     /// Where this ship's lattice lives in its tree, which the change stream's address is under.
@@ -8595,5 +8740,61 @@ mod tests {
         let p_partial: Prefs = serde_json::from_str(r#"{"zoom":110}"#).unwrap();
         assert!(p_partial.auto_merge);
         assert!(p_partial.know_tags_open);
+    }
+
+    #[test]
+    fn phase4_home_dir_random_hex_tile_proxy_and_bookmarklets() {
+        use std::ffi::OsString;
+        let os = |s: &str| Some(OsString::from(s));
+        // HOME takes precedence, then USERPROFILE, then HOMEDRIVE+HOMEPATH.
+        assert_eq!(home_dir_from(os("/home/a"), os("C:\\Users\\b"), os("C:"), os("\\Users\\c")), Some(std::path::PathBuf::from("/home/a")));
+        assert_eq!(home_dir_from(None, os("C:\\Users\\b"), os("C:"), os("\\Users\\c")), Some(std::path::PathBuf::from("C:\\Users\\b")));
+        assert_eq!(home_dir_from(os(""), os(""), os("D:"), os("\\Users\\c")), Some(std::path::PathBuf::from("D:\\Users\\c")));
+        assert_eq!(home_dir_from(None, None, os("C:"), None), None);
+        assert_eq!(home_dir_from(None, None, None, None), None);
+
+        // CSPRNG random_hex returns exact byte length * 2 hex chars and produces distinct outputs.
+        let a = random_hex(16).unwrap();
+        let b = random_hex(16).unwrap();
+        assert_eq!(a.len(), 32);
+        assert_eq!(b.len(), 32);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+        assert_eq!(random_hex(0).unwrap(), "");
+
+        // Tile proxy URL validation and rewriting never leaks the ship cookie.
+        assert!(tile_proxy_ok("http://127.0.0.1:8090/tile"));
+        assert!(tile_proxy_ok("https://tiles.example.com/{style}/{z}/{x}/{y}?key=abc"));
+        assert!(!tile_proxy_ok(""));
+        assert!(!tile_proxy_ok("ftp://127.0.0.1/tile"));
+        assert!(!tile_proxy_ok("http://user:pass@127.0.0.1/tile"));
+        assert!(!tile_proxy_ok("http://127.0.0.1/tile with space"));
+        let ship_u = "https://ship.example.com/apps/lattice/tile/streets/10/123/456";
+        assert_eq!(tile_fetch_url(ship_u, "", "streets", 10, 123, 456), (ship_u.to_owned(), true));
+        assert_eq!(
+            tile_fetch_url(ship_u, "http://127.0.0.1:8090/tile/", "streets", 10, 123, 456),
+            ("http://127.0.0.1:8090/tile/streets/10/123/456".to_owned(), false)
+        );
+        assert_eq!(
+            tile_fetch_url(ship_u, "https://proxy.example/m/{style}/{z}/{x}/{y}.png", "dark", 5, 1, 2),
+            ("https://proxy.example/m/dark/5/1/2.png".to_owned(), false)
+        );
+        // Invalid proxy falls back to the ship URL with cookie.
+        assert_eq!(tile_fetch_url(ship_u, "javascript:alert(1)", "streets", 1, 0, 0), (ship_u.to_owned(), true));
+
+        // Prefs::take_device preserves tile_proxy across ships.
+        let src = Prefs { tile_proxy: "http://127.0.0.1:8090/tile".into(), ..Prefs::default() };
+        let mut dst = Prefs::default();
+        dst.take_device(&src);
+        assert_eq!(dst.tile_proxy, "http://127.0.0.1:8090/tile");
+
+        // Bookmarklets match app.hoon origin format and reject invalid/unsafe URLs.
+        let (clip, send) = bookmarklets("https://urbit.example.com:8443/apps/lattice").unwrap();
+        assert!(clip.starts_with("javascript:") && clip.contains("'https://urbit.example.com:8443/apps/lattice/clip?url='"), "{clip}");
+        assert!(send.starts_with("javascript:") && send.contains("var o=\"https://urbit.example.com:8443\";"), "{send}");
+        assert!(send.contains("/apps/lattice/clip-paste?url="));
+        assert_eq!(bookmarklets("javascript:alert(1)"), None);
+        assert_eq!(bookmarklets("https://evil'quote.example"), None);
+        assert_eq!(bookmarklets("https://user@example.com"), None);
     }
 }

@@ -7,5 +7,11 @@ fn main() {
         println!("lattice-rune {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    // Single-instance check: if another lattice-rune is already running for this
+    // config directory, forward any `urb://` argument (or a focus signal) and exit.
+    let _instance_guard = match lattice_rune::acquire_single_instance() {
+        Some(lattice_rune::InstanceLock::Forwarded) => return,
+        other => other,
+    };
     lattice_rune::run();
 }

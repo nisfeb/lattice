@@ -6,6 +6,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod accounts;
+mod anon;
 mod api;
 mod away;
 mod backups;
@@ -18,6 +19,8 @@ mod follow;
 mod fonts;
 mod formula;
 mod html;
+#[cfg(not(target_arch = "wasm32"))]
+mod instance;
 mod inturn;
 mod listedit;
 mod local;
@@ -68,6 +71,17 @@ mod engine;
 #[cfg(unix)]
 mod cometid;
 mod vim;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use instance::Acquire as InstanceLock;
+
+/// Acquires the single-instance IPC lock for this `config_dir()`, forwarding any
+/// `urb://` CLI argument (or a focus signal) to an already-running primary instance.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn acquire_single_instance() -> Option<InstanceLock> {
+    let url = instance::extract_urb_arg(std::env::args());
+    instance::acquire(url.as_deref())
+}
 
 use std::collections::HashMap;
 
@@ -202,6 +216,34 @@ enum Beside {
     Read(String),
 }
 
+/// Live `%grubbery` install polling state and streaming progress log.
+#[derive(Clone, Debug, Default)]
+struct GrubberyInstall {
+    active: bool,
+    from: String,
+    started_at: f64,
+    next_poll: f64,
+    /// `"running"` | `"ok"` | `"failed"` | `""`
+    status: &'static str,
+    last_line: String,
+    logs: Vec<String>,
+}
+
+impl GrubberyInstall {
+    fn push(&mut self, secs: u64, line: impl Into<String>) {
+        let msg = line.into();
+        if msg == self.last_line {
+            return;
+        }
+        self.last_line = msg.clone();
+        self.logs.push(format!("[{secs}s] {msg}"));
+        if self.logs.len() > 60 {
+            let over = self.logs.len() - 60;
+            self.logs.drain(..over);
+        }
+    }
+}
+
 /// The settings on screen: the agent keys once read, and the key being
 /// asked for. Its fields in order: the name, the name it writes as, the
 /// page paths it reads and writes, a ship, and that ship's paths it
@@ -217,9 +259,10 @@ struct Settings {
     /// The secret of the key just made, shown this once.
     token: Option<String>,
     sending: bool,
-    /// The map token as the ship has it, the token typed to set, the ship's OpenSCAD runtime, and the openscad this computer draws with (read once: `Some(None)` when there is none).
+    /// The map token as the ship has it, the token typed to set, local tile proxy URL, the ship's OpenSCAD runtime, and the openscad this computer draws with (read once: `Some(None)` when there is none).
     tiles: Option<api::TileStatus>,
     map_token: TextEdit,
+    tile_proxy: TextEdit,
     scad: Option<api::ScadStatus>,
     local_scad: Option<Option<String>>,
     /// When the runtime's state is read next, while an install runs.
@@ -249,14 +292,21 @@ struct Settings {
     mount_root: TextEdit,
     /// The piers found on this machine, once looked for.
     local: Option<Vec<local::LocalShip>>,
-    /// What of lattice's software the ship has, once asked, and the ship to install %grubbery from.
+    /// What of lattice's software the ship has, once asked, the ship to install %grubbery from, and live install progress.
     stack: Option<api::Stack>,
     dist: TextEdit,
+    grubbery: GrubberyInstall,
+    /// Open interactive color picker target: `Some(0)` = custom accent, `Some(1..=11)` = theme draft field.
+    color_picker: Option<usize>,
 }
 
 impl Settings {
     fn new() -> Self {
-        Settings { keys: None, f: Box::new(std::array::from_fn(|_| TextEdit::new(""))), memory: "write", pages: "read", web: "off", skills: "none", sensitive: false, token: None, sending: false, tiles: None, map_token: TextEdit::new(""), scad: None, local_scad: None, scad_next: 0.0, obelisk: None, ob_tries: 0, ob_next: 0.0, ob_asked: false, reindex: String::new(), connect: false, mount_at: TextEdit::new(""), vault_dir: TextEdit::new(""), vault_file: TextEdit::new(""), bk_label: TextEdit::new(""), bk_dir: TextEdit::new(""), bk_keep: TextEdit::new("7"), bk_every: 24, mount_root: TextEdit::new(""), local: None, stack: None, dist: TextEdit::new("~nisfeb") }
+        Self::new_with_proxy("")
+    }
+
+    fn new_with_proxy(tile_proxy: &str) -> Self {
+        Settings { keys: None, f: Box::new(std::array::from_fn(|_| TextEdit::new(""))), memory: "write", pages: "read", web: "off", skills: "none", sensitive: false, token: None, sending: false, tiles: None, map_token: TextEdit::new(""), tile_proxy: TextEdit::new(tile_proxy), scad: None, local_scad: None, scad_next: 0.0, obelisk: None, ob_tries: 0, ob_next: 0.0, ob_asked: false, reindex: String::new(), connect: false, mount_at: TextEdit::new(""), vault_dir: TextEdit::new(""), vault_file: TextEdit::new(""), bk_label: TextEdit::new(""), bk_dir: TextEdit::new(""), bk_keep: TextEdit::new("7"), bk_every: 24, mount_root: TextEdit::new(""), local: None, stack: None, dist: TextEdit::new("~nisfeb"), grubbery: GrubberyInstall::default(), color_picker: None }
     }
 
     fn ask(&self) -> api::KeyAsk {
@@ -555,6 +605,8 @@ enum Prompt {
     KnowPrune(String, TextEdit),
     /// One-time offer to import memories and pages from the retired `%lattice` gall agent.
     LegacyImport,
+    /// Close-window guard warning when closing with unsaved remote or conflicted edits.
+    CloseGuard(String),
 }
 
 /// Arbitrary local ball grub open in the grub editor (`40-grub.js`).
@@ -924,6 +976,15 @@ struct AppGlobal {
     bk_tried: HashMap<String, u64>,
     /// Whether the Search tab scans every signed-in ship's cached pages.
     search_all_ships: bool,
+    /// Native window handle for raising on single-instance forwarding or re-opening on close guard.
+    #[cfg(not(target_arch = "wasm32"))]
+    app_handle: Option<rune::AppHandle<App>>,
+    /// Set once the user explicitly confirmed closing with unsaved remote/conflicted edits.
+    close_confirmed: bool,
+    /// Unsaved recovery drafts saved during an earlier forced close or OS logout, keyed per page.
+    recovery_drafts: Vec<(std::path::PathBuf, RecoveryDraft)>,
+    /// Remote recovery draft waiting for its target remote page to finish loading.
+    pending_recovery: Option<(std::path::PathBuf, RecoveryDraft)>,
 }
 
 impl Default for AppGlobal {
@@ -963,6 +1024,11 @@ impl Default for AppGlobal {
             upd: Updater::new(),
             bk_tried: HashMap::new(),
             search_all_ships: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            app_handle: None,
+            close_confirmed: false,
+            recovery_drafts: Vec::new(),
+            pending_recovery: None,
         }
     }
 }
@@ -1559,6 +1625,20 @@ struct ShipSession {
     job_poll_at: f64,
     /// True when `/tree-job` was triggered by a timed-out save so an empty job answer drains immediately.
     job_from_timeout: bool,
+    /// Shipless/anonymous followed folders (`anon-follows.json`) and background check channel.
+    anon_follows: Vec<anon::AnonFollow>,
+    anon_follow_req: Latest<Vec<(String, String, Option<Vec<(String, i64, String)>>)>>,
+    /// Anonymous comet posts tracked for reply notifications (`anon-posts.json`) and poll channel.
+    anon_posts: Vec<anon::AnonPost>,
+    anon_unseen: Vec<anon::UnseenReply>,
+    anon_replies_req: Latest<Vec<anon::UnseenReply>>,
+    /// Next app-clock timestamp for periodic anonymous follow/reply polling.
+    next_anon_poll: f64,
+    /// Cached start directory (`start.gmi`) for the anonymous home view.
+    anon_start_gmi: Vec<anon::GmiLine>,
+    /// Live `%grubbery` install start and 5-second stack poll channels.
+    grubbery_start_req: Latest<Result<Vec<String>, String>>,
+    grubbery_poll_req: Latest<Result<api::Stack, String>>,
 }
 
 impl Default for ShipSession {
@@ -1932,6 +2012,15 @@ impl Default for ShipSession {
             job_req: Latest::default(),
             job_poll_at: 0.0,
             job_from_timeout: false,
+            anon_follows: Vec::new(),
+            anon_follow_req: Latest::default(),
+            anon_posts: Vec::new(),
+            anon_unseen: Vec::new(),
+            anon_replies_req: Latest::default(),
+            next_anon_poll: 0.0,
+            anon_start_gmi: Vec::new(),
+            grubbery_start_req: Latest::default(),
+            grubbery_poll_req: Latest::default(),
         }
     }
 }
@@ -2186,10 +2275,144 @@ fn graft_following(s: &mut App, was: &[(String, bool)]) {
     m.set_expanded(follow::ROOT, open(follow::ROOT, true));
 }
 
-/// Loads the ship's followed folders list (`/folder-follows`).
+/// Refreshes `s.following` from `s.anon_follows` (used in shipless/anonymous mode).
+fn sync_anon_following(s: &mut App) {
+    s.following = s.anon_follows.iter().map(anon::AnonFollow::to_fold).collect();
+    redraw_tree(s, false);
+}
+
+/// Triggers a background engine check of all anonymous followed folders.
+#[cfg(unix)]
+fn check_anon_follows(s: &mut App) {
+    let Some(e) = s.global.engine.clone() else { return };
+    if s.anon_follows.is_empty() || s.anon_follow_req.is_pending() {
+        return;
+    }
+    let targets: Vec<(String, String)> = s.anon_follows.iter().map(|f| (f.ship.clone(), f.folder.clone())).collect();
+    s.anon_follow_req.request((e, targets), |(e, targets)| {
+        let mut results = Vec::new();
+        for (ship, folder) in targets {
+            let titles = e.titles(&ship, engine::PEEK_BUDGET);
+            let mut pages: Vec<(String, i64, String)> = titles
+                .as_deref()
+                .map(|ts| ts.iter().map(|t| (t.key.clone(), t.secs, t.title.clone())).collect())
+                .unwrap_or_default();
+            let f_segs: Vec<&str> = folder.split('/').filter(|x| !x.is_empty()).collect();
+            let has_in_folder = pages.iter().any(|(k, _, _)| {
+                let k_segs: Vec<&str> = k.split('/').filter(|x| !x.is_empty()).collect();
+                k_segs.len() > f_segs.len() && k_segs.starts_with(&f_segs)
+            });
+            if !has_in_folder {
+                match e.dir_index(&ship, &folder, engine::PEEK_BUDGET) {
+                    engine::DirIndex::Got(dt) => {
+                        pages = dt.into_iter().map(|t| (t.key, t.secs, t.title)).collect();
+                    }
+                    engine::DirIndex::Refused => {
+                        results.push((ship, folder, None));
+                        continue;
+                    }
+                    engine::DirIndex::Silent => {
+                        if titles.is_none() {
+                            continue;
+                        }
+                        results.push((ship, folder, None));
+                        continue;
+                    }
+                }
+            }
+            results.push((ship, folder, Some(pages)));
+        }
+        results
+    });
+}
+
+/// Polls tracked anonymous comet posts/comments for unseen replies via the urb engine.
+#[cfg(unix)]
+fn check_anon_replies(s: &mut App) {
+    let Some(e) = s.global.engine.clone() else { return };
+    let Some(our) = e.our() else { return };
+    if s.anon_posts.is_empty() || s.anon_replies_req.is_pending() {
+        return;
+    }
+    let posts: Vec<anon::AnonPost> = s.anon_posts.iter().take(40).cloned().collect();
+    s.anon_replies_req.request((e, our, posts), |(e, our, posts)| {
+        let mut out = Vec::new();
+        let mut failed_hosts = std::collections::HashSet::new();
+        for p in posts {
+            if failed_hosts.contains(&p.host) {
+                continue;
+            }
+            match p.kind {
+                anon::AnonPostKind::PageComment => {
+                    let Some(key) = p.page.as_deref() else { continue };
+                    match e.thread(&p.host, key, engine::PEEK_BUDGET) {
+                        Some(cs) => {
+                            let tuples: Vec<(String, String, i64)> = cs.into_iter().map(|c| (c.id, c.author, c.when)).collect();
+                            let replies = anon::page_replies(&our, &tuples);
+                            let unseen = anon::unseen_replies(&replies, p.seen);
+                            if !unseen.is_empty() {
+                                let latest_at = unseen.iter().map(|r| r.at).max().unwrap_or(0);
+                                out.push(anon::UnseenReply {
+                                    url: p.url.clone(),
+                                    title: if p.title.is_empty() { p.url.clone() } else { p.title.clone() },
+                                    count: unseen.len(),
+                                    latest_at,
+                                });
+                            }
+                        }
+                        None => {
+                            failed_hosts.insert(p.host.clone());
+                        }
+                    }
+                }
+                anon::AnonPostKind::ForumPost | anon::AnonPostKind::ForumComment => {
+                    let (Some(board), Some(post_id)) = (p.board.as_deref(), p.post) else { continue };
+                    let place = engine::BoardPlace {
+                        app: engine::BoardApp::Forum,
+                        host: p.host.clone(),
+                        board: board.to_owned(),
+                        post: Some(post_id.to_string()),
+                    };
+                    let got = e.boards(
+                        vec![engine::BoardAsk::ForumThread {
+                            host: p.host.clone(),
+                            board: board.to_owned(),
+                            post: engine::int_of_u64(post_id),
+                        }],
+                        engine::PEEK_BUDGET,
+                    );
+                    if let Some(Ok(js)) = got.into_iter().next() {
+                        if let Some(th) = engine::js_to_forum_thread(&place, &js) {
+                            let replies = anon::forum_replies(&our, &th.post.author, &th.comments);
+                            let unseen = anon::unseen_replies(&replies, p.seen);
+                            if !unseen.is_empty() {
+                                let latest_at = unseen.iter().map(|r| r.at).max().unwrap_or(0);
+                                out.push(anon::UnseenReply {
+                                    url: p.url.clone(),
+                                    title: if th.post.title.is_empty() { p.title.clone() } else { th.post.title },
+                                    count: unseen.len(),
+                                    latest_at,
+                                });
+                            }
+                        }
+                    } else {
+                        failed_hosts.insert(p.host.clone());
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| b.latest_at.cmp(&a.latest_at).then_with(|| a.url.cmp(&b.url)));
+        out
+    });
+}
+
+/// Loads the ship's followed folders list (`/folder-follows`), or local `anon-follows.json` in anonymous mode.
 fn load_following(s: &mut App) {
     if let Some(c) = s.conn.clone() {
         s.following_req.request(c, |c| c.folder_follows());
+    } else if s.anon {
+        s.anon_follows = anon::load_follows();
+        sync_anon_following(s);
     }
 }
 
@@ -2202,6 +2425,12 @@ fn open_following(s: &mut App, id: &str, new_tab_wanted: bool) {
         if let Some(c) = s.conn.clone() {
             let (host, path, key) = (f.host.clone(), f.path.clone(), p.key.clone());
             spawn(move || drop(c.folder_seen(&host, &path, &key)));
+        } else if s.anon {
+            let norm = f.path.trim_end_matches('/');
+            if let Some(af) = s.anon_follows.iter_mut().find(|x| x.ship == f.host && x.folder.trim_end_matches('/') == norm) {
+                af.mark_seen(&p.key);
+            }
+            anon::save_follows(&s.anon_follows);
         }
     }
     let url = follow::fold_url(&f.host, &p.key);
@@ -2212,8 +2441,27 @@ fn open_following(s: &mut App, id: &str, new_tab_wanted: bool) {
     }
 }
 
-/// Follows or unfollows a peer folder (`host`, `path`).
+/// Follows or unfollows a peer folder (`host`, `path`), supporting both ship and shipless anonymous modes.
 fn follow_set(s: &mut App, host: String, path: String, follow_it: bool) {
+    if s.anon && s.conn.is_none() {
+        let norm = format!("/{}", path.trim_matches('/'));
+        if follow_it {
+            if !s.anon_follows.iter().any(|x| x.ship == host && x.folder == norm) && s.anon_follows.len() < anon::MAX_FOLLOWS {
+                s.anon_follows.push(anon::AnonFollow::new(&host, &norm));
+            }
+            s.note = format!("following {host}{norm}");
+        } else {
+            s.anon_follows.retain(|x| !(x.ship == host && x.folder == norm));
+            s.note = format!("unfollowed {host}{norm}");
+        }
+        anon::save_follows(&s.anon_follows);
+        sync_anon_following(s);
+        #[cfg(unix)]
+        if follow_it {
+            check_anon_follows(s);
+        }
+        return;
+    }
     let Some(c) = s.conn.clone() else { return };
     if !follow_it {
         s.following.retain(|x| !(x.host == host && x.path == path));
@@ -3284,6 +3532,15 @@ fn confirm(s: &mut App) {
         s.ships_open = true;
         return;
     }
+    if let Prompt::CloseGuard(_) = &p {
+        s.global.close_confirmed = true;
+        closing(s);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(h) = s.global.app_handle.clone() {
+            h.quit();
+        }
+        return;
+    }
     if let Prompt::ShipOut(all) = &p {
         let all = *all;
         // the folders are let go of first, so the next start finds none to make again with a session that is gone
@@ -3291,6 +3548,7 @@ fn confirm(s: &mut App) {
         let rest: Vec<mounts::MountSpec> = s.global.mounts.iter().filter(|m| !gone.contains(m)).cloned().collect();
         let _ = mounts::save(&rest);
         s.global.mounts = rest;
+        mounts::sync_active(&s.global.mounts);
         spawn(move || {
             for m in gone {
                 let _ = mounts::stop(&m);
@@ -4134,6 +4392,23 @@ fn applied(s: &mut App, op: Op) {
             } else {
                 #[cfg(unix)]
                 if s.anon {
+                    let now_ms = api::since_epoch().map_or(0, |d| d.as_millis() as i64);
+                    let title = s.open.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| url.clone());
+                    anon::record_post(
+                        &mut s.anon_posts,
+                        anon::AnonPost {
+                            kind: anon::AnonPostKind::PageComment,
+                            host: ship.clone(),
+                            url: url.clone(),
+                            board: None,
+                            post: None,
+                            page: Some(key.clone()),
+                            title,
+                            at: now_ms,
+                            seen: now_ms,
+                        },
+                    );
+                    anon::save_posts(&s.anon_posts);
                     if let Some(e) = s.global.engine.clone() {
                         s.thread_req.request((e, url, ship, key), |(e, url, ship, key)| {
                             api::pause(std::time::Duration::from_millis(2500));
@@ -4299,21 +4574,31 @@ fn setup(s: &mut App, waker: Waker) {
         s.global.upd.get_req.set_waker(waker.clone());
     }
     s.global.waker = Some(waker.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let wake_sig = waker.clone();
+        mounts::set_signal_waker(move || wake_sig());
+    }
     s.global.math.set_waker(waker.clone());
     s.global.mount_req.set_waker(waker.clone());
     s.global.bk_req.set_waker(waker.clone());
     s.global.backups = backups::load();
     setup_session(s, waker);
     #[cfg(not(target_arch = "wasm32"))]
-    if !s.sample && (s.conn.is_some() || s.anon) {
-        if let Some(url) = std::env::args_os().skip(1).filter_map(|a| a.into_string().ok()).find(|a| a.starts_with("urb://")) {
-            urb_go(s, Some(url));
+    if !s.sample {
+        if let Some(url) = instance::extract_urb_arg(std::env::args_os().filter_map(|a| a.into_string().ok())) {
+            open_incoming_urb(s, url);
         }
+    }
+    // Load any recovery drafts saved during an earlier forced close or OS logout.
+    if !cfg!(test) {
+        s.global.recovery_drafts = load_recovery_drafts();
     }
     // the mounts kept from the run before: still there, or made again. Only once at startup, and not on sample pages
     if !s.global.mounts_resumed && !s.sample {
         s.global.mounts_resumed = true;
         let kept = mounts::load();
+        mounts::sync_active(&kept);
         if !kept.is_empty() {
             s.global.mount_req.request((kept, s.conn.clone()), |(kept, conn)| {
                 let (mut list, mut said) = (Vec::new(), Vec::new());
@@ -4370,6 +4655,10 @@ fn setup_session(s: &mut App, waker: Waker) {
     s.urb_req.set_waker(waker.clone());
     s.set_req.set_waker(waker.clone());
     s.stack_req.set_waker(waker.clone());
+    s.grubbery_start_req.set_waker(waker.clone());
+    s.grubbery_poll_req.set_waker(waker.clone());
+    s.anon_follow_req.set_waker(waker.clone());
+    s.anon_replies_req.set_waker(waker.clone());
     s.local_req.set_waker(waker.clone());
     s.vault_req.set_waker(waker.clone());
     s.vault_read_req.set_waker(waker.clone());
@@ -10064,18 +10353,23 @@ fn sync_tiles(s: &mut App) {
     if front_map.is_none() && !has_parked_map {
         return;
     }
-    let Some(status) = &s.tile_status else {
-        // asked once: the answer brings the first tiles
-        if !s.tile_status_req.is_pending() && s.tiles_off.is_none() && clock >= s.tiles_backoff_until {
-            s.tile_status_req.request(c, |c| c.tile_status());
+    let proxy_on = api::tile_proxy_ok(&s.prefs.tile_proxy);
+    let max = match &s.tile_status {
+        Some(status) if status.token || proxy_on => status.max.max(if proxy_on { 17 } else { 0 }),
+        Some(_) => return,
+        None if proxy_on => 17,
+        None => {
+            // asked once: the answer brings the first tiles
+            if !s.tile_status_req.is_pending() && s.tiles_off.is_none() && clock >= s.tiles_backoff_until {
+                s.tile_status_req.request(c, |c| c.tile_status());
+            }
+            return;
         }
-        return;
     };
     if s.tiles_off.is_some() || clock < s.tiles_backoff_until {
         return;
     }
     let Some(waker) = s.global.waker.clone() else { return };
-    let max = status.max;
     let mut want: Vec<(&'static str, map::Tile)> = Vec::new();
     if let Some(m) = front_map {
         for t in map::tiles(&m.cam, m.size.0, m.size.1, max) {
@@ -10115,9 +10409,11 @@ fn sync_tiles(s: &mut App) {
             continue;
         }
         s.tiles_flying += 1;
-        let (url, cookie, back, waker) = (c.tile_url(style, t.z, t.x, t.y), c.cookie().to_owned(), s.pics_in.clone(), waker.clone());
+        let ship_url = c.tile_url(style, t.z, t.x, t.y);
+        let (url, send_cookie) = api::tile_fetch_url(&ship_url, &s.prefs.tile_proxy, style, t.z, t.x, t.y);
+        let (cookie, back, waker) = (send_cookie.then(|| c.cookie().to_owned()), s.pics_in.clone(), waker.clone());
         spawn(move || {
-            let got = api::fetch_bytes(&url, Some(&cookie));
+            let got = api::fetch_bytes(&url, cookie.as_deref());
             if let Ok(mut list) = back.lock() {
                 list.push((key, got));
             }
@@ -12902,6 +13198,10 @@ fn stale_views(s: &mut App, name: &str) {
 }
 
 fn landed(s: &mut App, p: Page) {
+    // Any recovered draft for this ship+page is now superseded by the landed save.
+    let ship_url = s.conn.as_ref().map(|c| c.url.clone());
+    let remote_host = s.remote.as_ref().map(|r| r.host.clone());
+    clear_recovery_draft(s, ship_url.as_deref(), remote_host.as_deref(), &p.name);
     // a page of another ship is not one of this ship's kept texts
     if s.remote.is_none() {
         // a capture's first save is what makes the page
@@ -13008,9 +13308,24 @@ fn moved_read(s: &mut App, read: Result<Page, String>, clock: f64, tx: &mut Tx) 
 }
 
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
+    // If SIGTERM/SIGINT arrived, flush edit queues / recovery drafts cleanly before unmount + exit.
+    #[cfg(not(target_arch = "wasm32"))]
+    if mounts::signal_quit_pending() {
+        closing(s);
+        mounts::mark_signal_flushed();
+        return true;
+    }
     // a formula was set since the last look: the pages that drew its source build again (`math::version`)
     let mut changed = s.global.math.changed();
     s.map_clock = clock;
+    // Drain forwarded single-instance events (`urb://` deep links and focus requests).
+    #[cfg(not(target_arch = "wasm32"))]
+    for ev in instance::drain() {
+        changed = true;
+        if let instance::Event::Open(url) = ev {
+            open_incoming_urb(s, url);
+        }
+    }
     // Drain on-demand underlay map layers (`lattice.layers`).
     let layers_done: Vec<(Option<String>, String, Result<Page, String>)> = s.map_layers_in.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
     for (host, name, res) in layers_done {
@@ -13610,10 +13925,21 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             Ok((sh, p)) if !s.editing => {
                 if !gone_since(s) {
                     show_remote(s, sh, p);
+                } else if let Some(pending) = s.global.pending_recovery.take() {
+                    s.global.recovery_drafts.insert(0, pending);
                 }
             }
-            Ok(_) => {}
-            Err(e) => s.note = format!("could not read it: {e}"),
+            Ok(_) => {
+                if let Some(pending) = s.global.pending_recovery.take() {
+                    s.global.recovery_drafts.insert(0, pending);
+                }
+            }
+            Err(e) => {
+                if let Some(pending) = s.global.pending_recovery.take() {
+                    s.global.recovery_drafts.insert(0, pending);
+                }
+                s.note = format!("could not read it: {e}");
+            }
         }
     }
     if let Some(r) = s.comments_req.take() {
@@ -13927,30 +14253,104 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 }
             }
             (Ok(ForumGot::AnonBoard(b, url, open)), Some(f)) => {
+                let was_sending = std::mem::take(&mut f.sending);
+                let draft_title = f.draft.as_ref().map(|d| d[0].text.trim().to_owned()).unwrap_or_default();
+                let (board_name, board_host) = (b.board.clone(), b.board.split('/').next().unwrap_or("").to_owned());
+                let our = if let Some(c) = &s.session.conn {
+                    c.ship().to_owned()
+                } else {
+                    #[cfg(unix)]
+                    { s.global.engine.as_ref().and_then(engine::Engine::our).unwrap_or_default() }
+                    #[cfg(not(unix))]
+                    { String::new() }
+                };
+                let matched_post_id = if was_sending && !draft_title.is_empty() {
+                    b.posts.iter().find(|p| p.author == our && p.title.trim() == draft_title).map(|p| p.id)
+                } else {
+                    None
+                };
                 (f.board, f.thread, f.anon_url, f.anon_open) = (Some(b), None, Some(url.clone()), open);
                 s.session.nav.go(&url);
                 s.session.urb = TextEdit::new(url.as_str());
                 if s.session.note.starts_with("reading ") {
                     s.session.note.clear();
                 }
-                if std::mem::take(&mut f.sending) {
+                if was_sending {
                     f.draft = None;
                     s.session.note = "sent to the board's ship".into();
+                    if let Some(pid) = matched_post_id {
+                        let now_ms = api::since_epoch().map_or(0, |d| d.as_millis() as i64);
+                        let clean_board = board_name.split_once('/').map(|(_, b)| b).unwrap_or(&board_name).to_owned();
+                        let thread_url = format!("{}/{pid}", url.trim_end_matches('/'));
+                        anon::record_post(
+                            &mut s.session.anon_posts,
+                            anon::AnonPost {
+                                kind: anon::AnonPostKind::ForumPost,
+                                host: board_host,
+                                url: thread_url,
+                                board: Some(clean_board),
+                                post: Some(pid),
+                                page: None,
+                                title: draft_title,
+                                at: now_ms,
+                                seen: now_ms,
+                            },
+                        );
+                        anon::save_posts(&s.session.anon_posts);
+                    }
                 }
             }
             (Ok(ForumGot::AnonThread(th, url, open)), Some(f)) => {
                 if !f.thread.as_ref().is_some_and(|was| (was.board.as_str(), was.post.id) == (th.board.as_str(), th.post.id)) {
                     f.reply = None;
                 }
+                let was_sending = std::mem::take(&mut f.sending);
+                let (th_board, th_pid, th_title, th_author, th_comments) = (th.board.clone(), th.post.id, th.post.title.clone(), th.post.author.clone(), th.comments.clone());
                 (f.thread, f.anon_url, f.anon_open) = (Some(th), Some(url.clone()), open);
                 s.session.nav.go(&url);
                 s.session.urb = TextEdit::new(url.as_str());
                 if s.session.note.starts_with("reading ") {
                     s.session.note.clear();
                 }
-                if std::mem::take(&mut f.sending) {
+                if was_sending {
                     (f.comment, f.reply) = (TextEdit::new(""), None);
                     s.session.note = "sent to the board's ship".into();
+                    let now_ms = api::since_epoch().map_or(0, |d| d.as_millis() as i64);
+                    let (host, clean_board) = th_board.split_once('/').map(|(h, b)| (h.to_owned(), b.to_owned())).unwrap_or_else(|| (String::new(), th_board.clone()));
+                    if host.starts_with('~') {
+                        anon::record_post(
+                            &mut s.session.anon_posts,
+                            anon::AnonPost {
+                                kind: anon::AnonPostKind::ForumComment,
+                                host,
+                                url: url.clone(),
+                                board: Some(clean_board),
+                                post: Some(th_pid),
+                                page: None,
+                                title: th_title,
+                                at: now_ms,
+                                seen: now_ms,
+                            },
+                        );
+                        anon::save_posts(&s.session.anon_posts);
+                    }
+                }
+                // Viewing a tracked forum thread marks its unseen replies as seen.
+                let our = if let Some(c) = &s.session.conn {
+                    c.ship().to_owned()
+                } else {
+                    #[cfg(unix)]
+                    { s.global.engine.as_ref().and_then(engine::Engine::our).unwrap_or_default() }
+                    #[cfg(not(unix))]
+                    { String::new() }
+                };
+                if !our.is_empty() {
+                    let replies = anon::forum_replies(&our, &th_author, &th_comments);
+                    let wm = anon::seen_after(&replies, 0);
+                    if anon::mark_post_seen(&mut s.session.anon_posts, &url, wm) {
+                        anon::save_posts(&s.session.anon_posts);
+                    }
+                    s.session.anon_unseen.retain(|u| u.url != url);
                 }
             }
             // what was written stays, to be sent again or changed
@@ -14465,6 +14865,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if let Some((list, said)) = s.global.mount_req.take() {
         changed = true;
         s.global.mounts = list;
+        mounts::sync_active(&s.global.mounts);
         if !said.is_empty() {
             s.note = said;
         }
@@ -14482,6 +14883,143 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             st.stack = Some(stack);
         }
     }
+    // Live %grubbery install start & 5-second progress polling (up to 600 seconds).
+    if let Some(res) = s.grubbery_start_req.take() {
+        changed = true;
+        if let Some(st) = &mut s.settings {
+            let secs = (clock - st.grubbery.started_at).max(0.0) as u64;
+            match res {
+                Ok(lines) => {
+                    for line in lines {
+                        st.grubbery.push(secs, line);
+                    }
+                    st.grubbery.push(secs, "|install accepted, waiting for %grubbery to arrive over Ames");
+                    st.grubbery.next_poll = clock + 5.0;
+                    tx.wake_after(std::time::Duration::from_secs(5));
+                }
+                Err(e) => {
+                    st.grubbery.active = false;
+                    st.grubbery.status = "failed";
+                    st.grubbery.push(secs, e.clone());
+                    s.note = e;
+                }
+            }
+        }
+    }
+    if let Some(res) = s.grubbery_poll_req.take() {
+        changed = true;
+        if let Some(st) = &mut s.settings {
+            let secs = (clock - st.grubbery.started_at).max(0.0) as u64;
+            match res {
+                Ok(stack) => {
+                    let arrived = stack.grubbery;
+                    st.stack = Some(stack);
+                    if arrived {
+                        st.grubbery.active = false;
+                        st.grubbery.status = "ok";
+                        st.grubbery.push(secs, "%grubbery is up and answering");
+                        s.note = "%grubbery is installed and answering".into();
+                    } else if secs >= 600 {
+                        st.grubbery.active = false;
+                        st.grubbery.status = "failed";
+                        st.grubbery.push(secs, format!("%grubbery has not arrived after {secs}s; check |vats on the ship"));
+                    } else {
+                        st.grubbery.push(secs, "still waiting for %grubbery");
+                        st.grubbery.next_poll = clock + 5.0;
+                        tx.wake_after(std::time::Duration::from_secs(5));
+                    }
+                }
+                Err(e) => {
+                    if secs >= 600 {
+                        st.grubbery.active = false;
+                        st.grubbery.status = "failed";
+                        st.grubbery.push(secs, format!("ship unreachable after {secs}s: {e}"));
+                    } else {
+                        st.grubbery.push(secs, format!("ship unreachable: {e}"));
+                        st.grubbery.next_poll = clock + 5.0;
+                        tx.wake_after(std::time::Duration::from_secs(5));
+                    }
+                }
+            }
+        }
+    }
+    let grub_busy = s.grubbery_start_req.is_pending() || s.grubbery_poll_req.is_pending();
+    let grub_conn = s.conn.clone();
+    let mut fire_grub_poll = false;
+    if let Some(st) = s.settings.as_mut() {
+        if st.grubbery.active && !grub_busy {
+            if clock >= st.grubbery.next_poll {
+                st.grubbery.next_poll = clock + 5.0;
+                fire_grub_poll = true;
+            } else {
+                tx.wake_after(std::time::Duration::from_secs_f64((st.grubbery.next_poll - clock).max(0.5)));
+            }
+        }
+    }
+    if fire_grub_poll {
+        if let Some(c) = grub_conn {
+            s.grubbery_poll_req.request(c, |c| c.stack());
+        }
+    }
+    // Anonymous-mode background folder follow checks and comet reply polling.
+    if let Some(results) = s.anon_follow_req.take() {
+        changed = true;
+        let now = api::since_epoch().map_or(0, |d| d.as_secs());
+        let mut grew: Vec<(String, String, usize)> = Vec::new();
+        for (ship, folder, found) in results {
+            if let Some(af) = s.anon_follows.iter_mut().find(|x| x.ship == ship && x.folder == folder) {
+                let before = af.new_count();
+                match found {
+                    Some(pages) => {
+                        let after = af.merge_pages(&pages, now);
+                        if after > before {
+                            grew.push((ship, folder, after));
+                        }
+                    }
+                    None => af.mark_gone(now),
+                }
+            }
+        }
+        anon::save_follows(&s.anon_follows);
+        sync_anon_following(s);
+        for (ship, folder, count) in grew {
+            let key = format!("anon-follow:{ship}{folder}:{count}");
+            if notify::once(&mut s.noted, &key) {
+                let title = format!("{count} new {} in {ship}{folder}", if count == 1 { "page" } else { "pages" });
+                s.note = title.clone();
+                if clock >= s.noted_at + 5.0 {
+                    s.noted_at = clock;
+                    notify::show(&title, "In followed folders");
+                }
+            }
+        }
+    }
+    if let Some(unseen) = s.anon_replies_req.take() {
+        changed = true;
+        for u in &unseen {
+            let key = format!("anon-reply:{}:{}", u.url, u.latest_at);
+            if notify::once(&mut s.noted, &key) {
+                let title = format!("{} new {} on {}", u.count, if u.count == 1 { "reply" } else { "replies" }, u.title);
+                s.note = title.clone();
+                if clock >= s.noted_at + 5.0 {
+                    s.noted_at = clock;
+                    notify::show(&title, &u.url);
+                }
+            }
+        }
+        s.anon_unseen = unseen;
+    }
+    #[cfg(unix)]
+    if s.anon && !s.global.away && (!s.anon_follows.is_empty() || !s.anon_posts.is_empty()) && clock >= s.next_anon_poll {
+        if s.next_anon_poll > 0.0 || s.global.engine.as_ref().is_some_and(|e| e.our().is_some()) {
+            check_anon_follows(s);
+            check_anon_replies(s);
+            s.next_anon_poll = clock + 15.0 * 60.0;
+        } else {
+            s.next_anon_poll = clock + 30.0;
+            tx.wake_after(std::time::Duration::from_secs(30));
+        }
+    }
     if let Some(r) = s.sugg_req.take() {
         changed = true;
         // offered only while the field is being typed into
@@ -14495,9 +15033,18 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if let Some(r) = s.urb_req.take() {
         changed = true;
         match r {
-            Ok(_) if gone_since(s) => {}
+            Ok(_) if gone_since(s) => {
+                if let Some(pending) = s.global.pending_recovery.take() {
+                    s.global.recovery_drafts.insert(0, pending);
+                }
+            }
             Ok((url, got)) => urb_got(s, url, got),
-            Err(e) => s.note = format!("address: {e}"),
+            Err(e) => {
+                if let Some(pending) = s.global.pending_recovery.take() {
+                    s.global.recovery_drafts.insert(0, pending);
+                }
+                s.note = format!("address: {e}");
+            }
         }
     }
     // the engine's reads, each from a thread of its own: only the one last asked for is wanted
@@ -18204,7 +18751,8 @@ fn go_settings(s: &mut App) {
     if !s.editing {
         clear_wave2_screens(s);
         (s.forum, s.access, s.inbox, s.shared_open, s.exploring) = (None, false, false, false, false);
-        s.settings = Some(Settings::new());
+        let proxy = s.prefs.tile_proxy.clone();
+        s.settings = Some(Settings::new_with_proxy(&proxy));
         keys_do(s, None, None);
         settings_do(s, SetAct::Read);
         stack_ask(s);
@@ -18282,12 +18830,50 @@ fn settings_do(s: &mut App, act: SetAct) {
     });
 }
 
-/// The map tiles and OpenSCAD parts of the settings.
-fn settings_more(st: &Settings, k: &Kit) -> El {
+/// Saves or clears the local/custom Mapbox tile proxy URL in device preferences
+/// and invalidates cached tiles so open maps immediately fetch through the new setting.
+fn save_tile_proxy(s: &mut App, clear: bool) {
+    let val = if clear {
+        String::new()
+    } else {
+        let Some(st) = s.settings.as_ref() else { return };
+        let typed = st.tile_proxy.text.trim().to_owned();
+        if !typed.is_empty() && !api::tile_proxy_ok(&typed) {
+            s.note = "tile proxy must be an http:// or https:// URL without spaces".into();
+            return;
+        }
+        typed
+    };
+    if let Some(st) = s.settings.as_mut() {
+        st.tile_proxy = TextEdit::new(val.as_str());
+    }
+    s.prefs.tile_proxy = val.clone();
+    save_prefs(s);
+    // Clear cached tiles and backoff so open maps re-fetch through the updated proxy/ship route.
+    s.pics.retain(|k, _| !k.starts_with("tile:"));
+    s.pics_asked.retain(|k| !k.starts_with("tile:"));
+    s.tile_retry.clear();
+    s.tiles_off = None;
+    s.tiles_backoff_until = 0.0;
+    s.tiles_transient_fails = 0;
+    s.note = if val.is_empty() {
+        "local tile proxy cleared; map tiles now come through your ship".into()
+    } else {
+        format!("local tile proxy saved: {val}")
+    };
+}
+
+/// The map tiles, Web Clipping bookmarklets, and OpenSCAD parts of the settings.
+fn settings_more(s: &App, st: &Settings, k: &Kit) -> El {
     let c = &k.c;
     let muted = |t: &str| text(t.to_owned()).font(k.ty.small).color(c.text_muted).wrap();
     let head = |t: &str| text(t.to_owned()).font(k.ty.body_medium).color(c.text_base);
     let small = |label: String, key: &str, act: fn() -> SetAct| Button::new(label).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| settings_do(s, act())).build(k).key(key.to_owned());
+    let proxy_state = if s.prefs.tile_proxy.trim().is_empty() {
+        "Local tile proxy: off (tiles fetched through your ship).".to_owned()
+    } else {
+        format!("Local tile proxy active: {}", s.prefs.tile_proxy)
+    };
     let tiles = col()
         .key("set-tiles")
         .w_full()
@@ -18296,7 +18882,55 @@ fn settings_more(st: &Settings, k: &Kit) -> El {
         .child(muted("Map pages draw their features on Mapbox's base maps. Your ship fetches each tile with your own Mapbox token and passes it on without keeping it, so Mapbox sees your ship and not this computer. With no token here, the one set in orrery is used. With neither, maps draw on a plain grid."))
         .child(text(st.tiles.as_ref().map_or("Checking\u{2026}", api::tiles_say).to_owned()).key("tiles-state").font(k.ty.small).color(c.text_base).wrap())
         .child(TextInput::new(&st.map_token).label("Mapbox token").placeholder("pk\u{2026}").secure().on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").map_token).build(k).w_full().key("tiles-token"))
-        .child(row().gap(4.0).child(small("Save".into(), "tiles-save", || SetAct::Token(true))).child(small("Remove".into(), "tiles-remove", || SetAct::Token(false))));
+        .child(row().gap(4.0).child(small("Save".into(), "tiles-save", || SetAct::Token(true))).child(small("Remove".into(), "tiles-remove", || SetAct::Token(false))))
+        .child(muted("Optional local tile proxy: route tile fetches directly to a local or custom tile proxy URL on this computer instead of through your ship (your ship cookie is never sent to the proxy)."))
+        .child(text(proxy_state).key("tiles-proxy-state").font(k.ty.small).color(c.text_base).wrap())
+        .child(TextInput::new(&st.tile_proxy).label("Local tile proxy URL").placeholder("http://127.0.0.1:8090/tile or https://.../{style}/{z}/{x}/{y}").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").tile_proxy).on_submit(|s: &mut App, _| save_tile_proxy(s, false)).build(k).w_full().key("tiles-proxy"))
+        .child(
+            row()
+                .gap(4.0)
+                .child(Button::new("Save proxy").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| save_tile_proxy(s, false)).build(k).key("tiles-proxy-save"))
+                .child(Button::new("Clear proxy").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| save_tile_proxy(s, true)).build(k).key("tiles-proxy-clear")),
+        );
+    let clipping = s.conn.as_ref().and_then(|conn| api::bookmarklets(&conn.url)).map(|(clip_bm, send_bm)| {
+        let clip_copy = clip_bm.clone();
+        let send_copy = send_bm.clone();
+        col()
+            .key("set-clipping")
+            .w_full()
+            .gap(6.0)
+            .child(head("Web clipping"))
+            .child(muted("Copy a bookmarklet below into a browser bookmark URL. Clicking it on any web page archives it privately under clips/ on your ship."))
+            .child(
+                row()
+                    .gap(6.0)
+                    .flex_wrap()
+                    .child(
+                        Button::new("Copy 'Clip to lattice'")
+                            .control_size(ControlSize::Small)
+                            .variant(ButtonVariant::Contrast)
+                            .help("Your ship fetches the page URL directly and converts it to Markdown")
+                            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                                tx.copy(clip_copy.clone());
+                                s.note = "copied 'Clip to lattice' bookmarklet to clipboard".into();
+                            })
+                            .build(k)
+                            .key("clip-bm-copy"),
+                    )
+                    .child(
+                        Button::new("Copy 'Send page to lattice'")
+                            .control_size(ControlSize::Small)
+                            .variant(ButtonVariant::Ghost)
+                            .help("Sends the page already loaded in your browser (works behind paywalls and logins)")
+                            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                                tx.copy(send_copy.clone());
+                                s.note = "copied 'Send page to lattice' bookmarklet to clipboard".into();
+                            })
+                            .build(k)
+                            .key("send-bm-copy"),
+                    ),
+            )
+    });
     let mut scad = col().key("set-scad").w_full().gap(6.0).child(head("OpenSCAD pages")).child(muted("This app draws a scad page's part with the OpenSCAD on this computer."));
     scad = scad.child(
         text(match &st.local_scad {
@@ -18365,7 +18999,7 @@ fn settings_more(st: &Settings, k: &Kit) -> El {
         .child(head("Advanced"))
         .child(muted("The explorer browses the files lattice keeps on your ship: each page's source, data and history, as grubbery stores them."))
         .child(row().child(Button::new("Open explorer").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| open_explorer(s, None)).build(k).key("open-explorer")));
-    col().w_full().gap(20.0).child(tiles).child(scad).child(ob).child(search).child(advanced)
+    col().w_full().gap(20.0).child(tiles).children(clipping).child(scad).child(ob).child(search).child(advanced)
 }
 
 /// Reads the agent keys, after making one (`mint`) or revoking one (`revoke`, by its id) when asked.
@@ -18426,18 +19060,22 @@ fn editor_kit(k: &Kit, pref: &str) -> Kit {
 
 /// Looks for piers on this machine. Asked for, not done on opening the settings: it walks a few levels of the home directory.
 fn local_look(s: &mut App) {
-    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+    let Some(home) = api::home_dir() else {
         s.note = "this computer names no home directory to look under".into();
         return;
     };
     s.local_req.request(home, |home| local::discover(&home));
 }
 
+fn home_str() -> String {
+    api::home_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
 /// Mounts the ship found at `i` at the folder typed, or under the home directory by its name.
 fn mount_ship(s: &mut App, i: usize) {
     let Some(st) = &s.settings else { return };
     let Some(ship) = st.local.as_ref().and_then(|l| l.get(i)).filter(|x| x.lick).cloned() else { return };
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = home_str();
     let typed = st.mount_at.text.trim();
     let named = mounts::default_mountpoint(&ship.ship);
     let at = mounts::expand(if typed.is_empty() { &named } else { typed }, &home);
@@ -18448,7 +19086,7 @@ fn mount_ship(s: &mut App, i: usize) {
 /// Mounts the ship this window is signed in to, over HTTP with its session: every page, or the part of the tree typed.
 fn mount_conn(s: &mut App) {
     let Some((c, st)) = s.conn.clone().zip(s.settings.as_ref()) else { return };
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = home_str();
     let (typed, ship) = (st.mount_at.text.trim(), if c.ship().is_empty() { "ship" } else { c.ship() });
     let named = mounts::default_mountpoint(ship);
     let at = mounts::expand(if typed.is_empty() { &named } else { typed }, &home);
@@ -18494,7 +19132,7 @@ fn vault_export(s: &mut App) {
         return;
     };
     let typed = st.vault_dir.text.trim();
-    let dir = mounts::expand(if typed.is_empty() { "~" } else { typed }, &std::env::var("HOME").unwrap_or_default());
+    let dir = mounts::expand(if typed.is_empty() { "~" } else { typed }, &home_str());
     s.vault_said = "reading the store\u{2026}".into();
     s.vault_req.request((c, dir), |(c, dir)| {
         let now = crate::api::since_epoch().map_or(0, |d| d.as_secs());
@@ -18600,7 +19238,7 @@ fn backup_do(s: &mut App, act: BkAct) {
         BkAct::Add => {
             let (ship, url) = s.conn.as_ref().map(|c| (c.ship().to_owned(), c.url.clone())).unwrap_or_default();
             let Some(st) = s.session.settings.as_mut() else { return };
-            let dir = mounts::expand(&st.bk_dir.text, &std::env::var("HOME").unwrap_or_default());
+            let dir = mounts::expand(&st.bk_dir.text, &home_str());
             let id = format!("bk{:x}", crate::api::since_epoch().map_or(0, |d| d.as_nanos()));
             match backups::new_schedule(&s.global.backups, &st.bk_label.text, &dir, st.bk_every, &st.bk_keep.text, id, &ship, &url) {
                 Ok(b) => {
@@ -18667,10 +19305,37 @@ fn backups_view(st: &Settings, list: &[backups::Schedule], said: &str, busy: boo
             }
         }).build(k).key(format!("bk-every-{hours}")));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let bk_dir_row = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(TextInput::new(&st.bk_dir).label("Folder on this computer").placeholder("~/backups").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").bk_dir).build(k).grow(1.0).key("bk-dir"))
+        .child(
+            Button::new("Browse\u{2026}")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .on_press_tx(|_s: &mut App, tx: &mut Tx| {
+                    let opts = rune::FileDialogOptions { title: "Choose backup folder".into(), ..Default::default() };
+                    tx.open_folder(opts, |s: &mut App, res: rune::FileDialogResult, _: &mut Tx| match res {
+                        Ok(Some(path)) => {
+                            if let Some(st) = s.settings.as_mut() {
+                                st.bk_dir = TextEdit::new(path.to_string_lossy().as_ref());
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => s.note = format!("could not open folder picker: {e}"),
+                    });
+                })
+                .build(k)
+                .key("bk-dir-pick"),
+        );
+    #[cfg(target_arch = "wasm32")]
+    let bk_dir_row = field(&st.bk_dir, "Folder on this computer", "~/backups", "bk-dir", |st| &mut st.bk_dir);
     v.child(field(&st.bk_label, "Name", "daily", "bk-label", |st| &mut st.bk_label))
         .child(every)
         .child(field(&st.bk_keep, "How many to keep", "0 keeps every one", "bk-keep", |st| &mut st.bk_keep))
-        .child(field(&st.bk_dir, "Folder on this computer", "~/backups", "bk-dir", |st| &mut st.bk_dir))
+        .child(bk_dir_row)
         .child(row().child(small("Add schedule", "bk-add".into(), BkAct::Add)))
         .child(text(said.to_owned()).key("bk-said").font(k.ty.small).color(c.text_base).wrap())
 }
@@ -18725,22 +19390,80 @@ fn vault_restore(s: &mut App) {
         s.vault_said = "name the archive to restore from".into();
         return;
     }
-    let at = mounts::expand(typed, &std::env::var("HOME").unwrap_or_default());
+    let at = mounts::expand(typed, &home_str());
     s.vault_said = "reading the archive\u{2026}".into();
     s.vault_read_req.request(at, |at| load_vault_archive(&at));
 }
 
 fn vault_view(st: &Settings, said: &str, busy: bool, k: &Kit) -> El {
     let c = &k.c;
+    #[cfg(not(target_arch = "wasm32"))]
+    let vault_dir_row = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(TextInput::new(&st.vault_dir).label("Folder to export to").placeholder("your home directory when left empty").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").vault_dir).build(k).grow(1.0).key("vault-dir"))
+        .child(
+            Button::new("Browse\u{2026}")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .disabled(busy)
+                .on_press_tx(|_s: &mut App, tx: &mut Tx| {
+                    let opts = rune::FileDialogOptions { title: "Choose vault export folder".into(), ..Default::default() };
+                    tx.open_folder(opts, |s: &mut App, res: rune::FileDialogResult, _: &mut Tx| match res {
+                        Ok(Some(path)) => {
+                            if let Some(st) = s.settings.as_mut() {
+                                st.vault_dir = TextEdit::new(path.to_string_lossy().as_ref());
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => s.note = format!("could not open folder picker: {e}"),
+                    });
+                })
+                .build(k)
+                .key("vault-dir-pick"),
+        );
+    #[cfg(target_arch = "wasm32")]
+    let vault_dir_row = TextInput::new(&st.vault_dir).label("Folder to export to").placeholder("your home directory when left empty").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").vault_dir).build(k).w_full().key("vault-dir");
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let vault_file_row = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(TextInput::new(&st.vault_file).label("Archive to restore from").placeholder("a lattice-vault tar on this computer").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").vault_file).build(k).grow(1.0).key("vault-file"))
+        .child(
+            Button::new("Browse\u{2026}")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .disabled(busy)
+                .on_press_tx(|_s: &mut App, tx: &mut Tx| {
+                    let opts = rune::FileDialogOptions { title: "Choose vault archive to restore".into(), ..Default::default() }.filter("Vault archive", &["tar", "gz", "tgz"]);
+                    tx.open_file(opts, |s: &mut App, res: rune::FileDialogResult, _: &mut Tx| match res {
+                        Ok(Some(path)) => {
+                            if let Some(st) = s.settings.as_mut() {
+                                st.vault_file = TextEdit::new(path.to_string_lossy().as_ref());
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => s.note = format!("could not open file picker: {e}"),
+                    });
+                })
+                .build(k)
+                .key("vault-file-pick"),
+        );
+    #[cfg(target_arch = "wasm32")]
+    let vault_file_row = TextInput::new(&st.vault_file).label("Archive to restore from").placeholder("a lattice-vault tar on this computer").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").vault_file).build(k).w_full().key("vault-file");
+
     col()
         .key("set-vault")
         .w_full()
         .gap(6.0)
         .child(text("Backup").font(k.ty.body_medium).color(c.text_base))
         .child(text("Every page and memory as one tar. The archive is plain files, readable without lattice.").font(k.ty.small).color(c.text_muted).wrap())
-        .child(TextInput::new(&st.vault_dir).label("Folder to export to").placeholder("your home directory when left empty").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").vault_dir).build(k).w_full().key("vault-dir"))
+        .child(vault_dir_row)
         .child(row().gap(8.0).child(Button::new(if busy { "Exporting\u{2026}" } else { "Export vault" }).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(vault_export).build(k).key("vault-export")))
-        .child(TextInput::new(&st.vault_file).label("Archive to restore from").placeholder("a lattice-vault tar on this computer").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").vault_file).build(k).w_full().key("vault-file"))
+        .child(vault_file_row)
         .child(row().gap(8.0).child(Button::new("Restore vault\u{2026}").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(vault_restore).build(k).key("vault-restore")))
         .child(text(said.to_owned()).key("vault-said").font(k.ty.small).color(c.text_base).wrap())
 }
@@ -18752,8 +19475,11 @@ fn local_view(st: &Settings, held: &[mounts::MountSpec], signed_in: bool, busy: 
         .key("set-local")
         .w_full()
         .gap(6.0)
-        .child(text("On this machine").font(k.ty.body_medium).color(c.text_base))
-        .child(muted("Ships running here can be reached directly over lick, with no URL and no +code. The socket lives inside the pier, so being able to open it is the permission."));
+        .child(text("On this machine").font(k.ty.body_medium).color(c.text_base));
+    if !mounts::supported() {
+        return v.child(muted("Mounting a ship's pages as a local folder is available on Linux (FUSE) and macOS (macFUSE)."));
+    }
+    v = v.child(muted("Ships running here can be reached directly over lick, with no URL and no +code. The socket lives inside the pier, so being able to open it is the permission."));
     match &st.local {
         None => {}
         Some(found) if found.is_empty() => v = v.child(text("no piers found under your home directory.").key("local-none").font(k.ty.small).color(c.text_muted)),
@@ -18809,25 +19535,38 @@ fn stack_ask(s: &mut App) {
     }
 }
 
-/// Asks the ship to install %grubbery from the ship typed, through its %mcp.
+/// Asks the ship to install %grubbery from the ship typed, through its %mcp,
+/// and starts live 5-second progress polling until %grubbery answers or times out.
 fn grubbery_install(s: &mut App) {
-    let Some((c, st)) = s.conn.clone().zip(s.settings.as_ref()) else { return };
+    let clock = s.map_clock;
+    let Some(c) = s.conn.clone() else { return };
+    let Some(st) = s.settings.as_mut() else { return };
+    if st.grubbery.active {
+        return;
+    }
     // the ship typed is the one asked: it is never swapped for another
     let Some(from) = api::ship_name(&st.dist.text).filter(|_| st.dist.text.trim().starts_with('~')) else {
         s.note = "that is not a ship's name: try ~nisfeb".into();
         return;
     };
+    st.grubbery = GrubberyInstall {
+        active: true,
+        from: from.clone(),
+        started_at: clock,
+        next_poll: clock + 5.0,
+        status: "running",
+        last_line: String::new(),
+        logs: Vec::new(),
+    };
+    st.grubbery.push(0, format!("asking {from} for %grubbery"));
     s.note = format!("asking {from} for %grubbery\u{2026}");
-    s.op_req.request((c, from), |(c, from)| {
-        c.install_grubbery(&from)?;
-        Ok(Op::Said("the ship took the install. %grubbery comes over the network in a few minutes: check again then".into()))
-    });
+    s.grubbery_start_req.request((c, from), |(c, from)| c.install_grubbery(&from));
 }
 
 /// What the ship lacks of lattice's software, shown only when it lacks something, with what to do about it.
-fn stack_view(st: &Settings, k: &Kit) -> Option<El> {
+fn stack_view(s: &App, st: &Settings, k: &Kit) -> Option<El> {
     let c = &k.c;
-    let stack = st.stack.as_ref().filter(|x| x.missing())?;
+    let stack = st.stack.as_ref().filter(|x| x.missing() || !st.grubbery.logs.is_empty())?;
     let muted = |t: &str| text(t.to_owned()).font(k.ty.small).color(c.text_muted).wrap();
     let mut v = col().key("set-stack").w_full().gap(6.0).child(text("Ship software").font(k.ty.body_medium).color(c.text_base));
     for (on, name, word) in stack.lines() {
@@ -18841,9 +19580,49 @@ fn stack_view(st: &Settings, k: &Kit) -> Option<El> {
             .child(muted("Then press check again."));
     } else if !stack.grubbery {
         // %grubbery needs %mcp to install it, so this is never offered first
+        let busy = st.grubbery.active;
         v = v
             .child(muted("%grubbery is missing. lattice runs as a nexus inside it, so it is installed first, over Ames from a publishing ship. This takes a few minutes: the whole desk transfers over Ames."))
-            .child(row().gap(6.0).center_y().child(TextInput::new(&st.dist).label("Ship to install from").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").dist).build(k).grow(1.0).key("stack-dist")).child(Button::new("Install %grubbery").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(grubbery_install).build(k).key("stack-install")));
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(TextInput::new(&st.dist).label("Ship to install from").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").dist).build(k).grow(1.0).key("stack-dist"))
+                    .child(
+                        Button::new(if busy { "Installing\u{2026}" } else { "Install %grubbery" })
+                            .control_size(ControlSize::Small)
+                            .variant(ButtonVariant::Contrast)
+                            .disabled(busy)
+                            .on_press(grubbery_install)
+                            .build(k)
+                            .key("stack-install"),
+                    ),
+            );
+    }
+    if !st.grubbery.logs.is_empty() {
+        let elapsed = if st.grubbery.active {
+            (s.map_clock - st.grubbery.started_at).max(0.0) as u64
+        } else {
+            0
+        };
+        let (chip_label, chip_color) = match st.grubbery.status {
+            "running" => (format!("Installing %grubbery from {} ({elapsed}s)\u{2026}", st.grubbery.from), c.text_accent),
+            "ok" => ("%grubbery installed".to_owned(), c.success.icon),
+            "failed" => ("Install failed".to_owned(), c.danger.icon),
+            _ => (String::new(), c.text_muted),
+        };
+        let mut log_box = col()
+            .key("grubbery-log")
+            .w_full()
+            .gap(3.0)
+            .padding(8.0)
+            .radius(k.radius.md)
+            .fill(c.layer_01)
+            .child(text(chip_label).key("grubbery-status").font(k.ty.small_medium).color(chip_color));
+        for (i, line) in st.grubbery.logs.iter().enumerate() {
+            log_box = log_box.child(text(line.clone()).key(format!("grubbery-log-{i}")).font(k.ty.mono).color(c.text_muted).wrap());
+        }
+        v = v.child(log_box);
     }
     Some(v.child(row().child(Button::new("Check again").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(stack_ask).build(k).key("stack-check"))))
 }
@@ -18989,11 +19768,38 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
                     theme_change(s, |w| w.set_accent(theme::Accent::Custom(hex)));
                 }).build(k).key("accent-custom"));
             if custom {
-                accents = accents.child(TextInput::new(&s.accent_hex).label("The accent's colour").placeholder("#RRGGBB, then Return").on_edit(|s: &mut App| &mut s.accent_hex).on_submit(|s: &mut App, _| match theme::hex_of(&s.accent_hex.text) {
-                    Some(hex) => theme_change(s, |w| w.set_accent(theme::Accent::Custom(hex))),
-                    None => s.note = "A colour is six hex figures, as #4A7C59".into(),
-                }).build(k).w(170.0).key("accent-hex"));
+                let shown = theme::hex_of(&s.accent_hex.text).and_then(|h| rune::color::hex(&h.to_lowercase()));
+                let invalid = !s.accent_hex.text.trim().is_empty() && shown.is_none();
+                let open = st.color_picker == Some(0);
+                let swatch = el()
+                    .key("accent-swatch")
+                    .role("button")
+                    .label("Pick accent colour")
+                    .size(22.0, 22.0)
+                    .radius(4.0)
+                    .fill(shown.unwrap_or(rune::Color::TRANSPARENT))
+                    .border(if open || invalid { 2.0 } else { 1.0 }, if invalid { c.danger.icon } else if open { c.text_accent } else { c.border_base })
+                    .on_press(|s: &mut App| {
+                        if let Some(st) = s.settings.as_mut() {
+                            st.color_picker = if st.color_picker == Some(0) { None } else { Some(0) };
+                        }
+                    });
+                accents = accents
+                    .child(swatch)
+                    .child(TextInput::new(&s.accent_hex).label("The accent's colour").placeholder("#RRGGBB, then Return").on_edit(|s: &mut App| &mut s.accent_hex).on_submit(|s: &mut App, _| match theme::hex_of(&s.accent_hex.text) {
+                        Some(hex) => theme_change(s, |w| w.set_accent(theme::Accent::Custom(hex))),
+                        None => s.note = "A colour is six hex figures, as #4A7C59".into(),
+                    }).build(k).w(150.0).key("accent-hex"));
+                if invalid {
+                    accents = accents.child(text("Invalid hex (#RRGGBB)").font(k.ty.small).color(c.danger.icon));
+                }
             }
+            let accent_picker = (custom && st.color_picker == Some(0)).then(|| {
+                color_palette_widget(0, &s.accent_hex.text, k, |s: &mut App, hex: String| {
+                    s.accent_hex = TextEdit::new(hex.as_str());
+                    theme_change(s, |w| w.set_accent(theme::Accent::Custom(hex)));
+                })
+            });
             // a new theme starts light or dark as the window is now
             let dark_now = k.c.text_base.luminance() > k.c.bg_base.luminance();
             let mut tools = row().key("theme-tools").gap(4.0).child(Button::new("New theme").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
@@ -19015,7 +19821,8 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
                 .child(tools)
                 .children(draft_now(s).map(|d| draft_view(s, &d, k)))
                 .child(text("An accent: one colour over whichever theme is in use, as in Talon.").font(k.ty.small).color(c.text_muted).wrap())
-                .child(accents);
+                .child(accents)
+                .children(accent_picker);
         }
         let own_font = worn.own_font;
         theme = theme
@@ -19039,7 +19846,7 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
         }).build(k).key("publish-ask")));
     }
     let muted = |t: &str| text(t.to_owned()).font(k.ty.small).color(c.text_muted).wrap();
-    let mut page = col().key("settings").w_full().max_w(760.0).padding(28.0).gap(12.0).child(ship).children(stack_view(st, k)).child(local_view(st, &s.global.mounts, s.conn.is_some(), s.global.mount_req.is_pending(), s.local_req.is_pending(), k)).child(vault_view(st, &s.vault_said, s.vault_req.is_pending() || s.vault_read_req.is_pending(), k)).child(backups_view(st, &s.global.backups, &s.global.bk_said, s.global.bk_req.is_pending(), k)).child(text("Agent keys").font(k.ty.body_medium).color(c.text_base)).child(muted(
+    let mut page = col().key("settings").w_full().max_w(760.0).padding(28.0).gap(12.0).child(ship).children(stack_view(s, st, k)).child(local_view(st, &s.global.mounts, s.conn.is_some(), s.global.mount_req.is_pending(), s.local_req.is_pending(), k)).child(vault_view(st, &s.vault_said, s.vault_req.is_pending() || s.vault_read_req.is_pending(), k)).child(backups_view(st, &s.global.backups, &s.global.bk_said, s.global.bk_req.is_pending(), k)).child(text("Agent keys").font(k.ty.body_medium).color(c.text_base)).child(muted(
         "A key lets an agent, such as the lattice plugin for Claude Code or Hermes, use your memory and pages without your login. Everything a key saves is signed with the name it writes as, and its scope says what it may touch. Publishing, sharing and settings stay yours whatever the scope.",
     ));
     if let Some(token) = &st.token {
@@ -19130,7 +19937,7 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
         }).build(k).key("key-sensitive"))
         .child(muted("A memory with sensitive: yes in its front matter (health, money, family) is invisible to a key without this. A key with it can read them, but for 12 hours after reading one, everything it writes is marked sensitive too, so it cannot pass what it read to a key without clearance. Clearance is set here, when the key is made."))
         .child(row().child(Button::new(if st.sending { "Making\u{2026}" } else { "Make key" }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(st.sending).on_press(key_make).build(k).key("key-make")));
-    col().key("settings-pane").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(page.child(form).child(settings_more(st, k)).child(publishing).child(theme).child(editor))).scroll(ScrollSpec { stick_bottom: false })
+    col().key("settings-pane").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(page.child(form).child(settings_more(s, st, k)).child(publishing).child(theme).child(editor))).scroll(ScrollSpec { stick_bottom: false })
 }
 
 fn next_theme(s: &mut App) {
@@ -19684,7 +20491,7 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
             .placeholder(hint)
             .on_edit(|s: &mut App| match s.prompt.as_mut().expect("a prompt is open") {
                 Prompt::ShipLabel(_, t) | Prompt::Kind(t) | Prompt::New(t) | Prompt::NewWriter(t) | Prompt::NewSheet(t) | Prompt::NewScad(t) | Prompt::RenameSheet(_, t) | Prompt::WriterLink(t, _) | Prompt::Rename(_, t) | Prompt::Link(t) | Prompt::Ask(_, t) | Prompt::Duplicate(_, t) | Prompt::SendShip { name: t, .. } | Prompt::Token(t) | Prompt::Param(_, _, t) | Prompt::Tag(t) | Prompt::ForumTags(t) | Prompt::MarkMove(_, t) | Prompt::LinkIn(_, t) | Prompt::NewFolder(t) | Prompt::OpenGrub(t) | Prompt::SkillNew(t) | Prompt::SkillNewFile(_, t) | Prompt::KnowSupersede(_, t) | Prompt::KnowPrune(_, t) => t,
-                Prompt::Delete(_) | Prompt::ForumDelete(_) | Prompt::ForumRowDelete(..) | Prompt::CommentRemove(..) | Prompt::GroupDelete(_) | Prompt::BanShip(_) | Prompt::BoardDelete(_) | Prompt::KeyRevoke(..) | Prompt::MarkDrop(..) | Prompt::Forget(_) | Prompt::Publish(..) | Prompt::Restore(_) | Prompt::Feature(..) | Prompt::ShipOut(_) | Prompt::GrubDiscard | Prompt::SkillDelete(_) | Prompt::SkillDeleteFile(..) | Prompt::SkillRestoreRev(..) | Prompt::SkillDiscard | Prompt::LegacyImport => unreachable!("it has no field of this kind"),
+                Prompt::Delete(_) | Prompt::ForumDelete(_) | Prompt::ForumRowDelete(..) | Prompt::CommentRemove(..) | Prompt::GroupDelete(_) | Prompt::BanShip(_) | Prompt::BoardDelete(_) | Prompt::KeyRevoke(..) | Prompt::MarkDrop(..) | Prompt::Forget(_) | Prompt::Publish(..) | Prompt::Restore(_) | Prompt::Feature(..) | Prompt::ShipOut(_) | Prompt::GrubDiscard | Prompt::SkillDelete(_) | Prompt::SkillDeleteFile(..) | Prompt::SkillRestoreRev(..) | Prompt::SkillDiscard | Prompt::LegacyImport | Prompt::CloseGuard(_) => unreachable!("it has no field of this kind"),
                 #[cfg(unix)]
                 Prompt::IdOut(..) | Prompt::IdIn(..) | Prompt::IdUse(..) => unreachable!("it has fields of its own"),
             })
@@ -19955,6 +20762,12 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
             "Import now",
             ButtonVariant::Contrast,
         ),
+        Prompt::CloseGuard(why) => (
+            "Unsaved changes",
+            text(format!("{why}\n\nClose anyway and discard unsaved edits, or stay to finish saving?")).key("close-guard-ask").font(k.ty.ui).color(k.c.text_muted).wrap(),
+            "Close anyway",
+            ButtonVariant::Danger,
+        ),
     };
     let extra = (matches!(p, Prompt::New(_)) && !s.memory).then(|| {
         row()
@@ -20073,6 +20886,32 @@ fn show_remote(s: &mut App, sh: Shared, p: Page) {
     sync_map(s);
     sync_sheet(s);
     sync_writer(s);
+    if let Some((path, draft)) = s.global.pending_recovery.take() {
+        let target_host = draft.remote.as_ref().map(|r| r.host.as_str()).or(draft.remote_host.as_deref());
+        let host_matches = target_host == s.remote.as_ref().map(|r| r.host.as_str());
+        let page_matches = s.open.as_ref().is_some_and(|o| o.name == draft.page)
+            || draft.remote.as_ref().zip(s.remote.as_ref()).is_some_and(|(a, b)| a.path == b.path);
+        if host_matches && page_matches {
+            if s.remote.as_ref().is_some_and(Shared::editable) {
+                start_edit(s);
+                if s.editing {
+                    let _ = std::fs::remove_file(&path);
+                    s.rich = false;
+                    s.edit = TextEdit::new(draft.body);
+                    s.edit.focused = true;
+                    s.auto_held = true;
+                    s.note = format!("Restored recovered draft for {}. Review and save when ready.", draft.page);
+                } else {
+                    s.global.recovery_drafts.insert(0, (path, draft));
+                }
+            } else {
+                s.global.recovery_drafts.insert(0, (path, draft));
+                s.note = "This remote page is read-only; recovered draft was kept in the banner.".into();
+            }
+        } else {
+            s.global.recovery_drafts.insert(0, (path, draft));
+        }
+    }
 }
 
 /// Asks where in the tree the shared page in front goes, seeded with its own name.
@@ -20124,9 +20963,14 @@ fn link_back(s: &mut App) {
 #[cfg(unix)]
 fn browse_anon(s: &mut App) {
     (s.sample, s.anon) = (true, true);
-    // what was starred and what was read with no ship are kept on this computer
+    // what was starred, read, followed, and posted with no ship are kept on this computer
     s.marks = Some(anon_marks_load());
     s.visits = anon_visits_load();
+    s.anon_follows = anon::load_follows();
+    s.anon_posts = anon::load_posts();
+    s.anon_start_gmi = anon::parse_gmi(&anon::load_start_gmi());
+    s.next_anon_poll = 0.0;
+    sync_anon_following(s);
     if s.global.engine.is_none() {
         s.global.engine = api::config_dir().map(|d| engine::Engine::new(d.join("urb")));
     }
@@ -20685,6 +21529,15 @@ fn urb_got_with(s: &mut App, url: String, got: api::Urb, meta: Option<AnonPageMe
             settle_sent(&mut thread, &current_actor(s));
             // a memory has no comments, and so no Comments tab
             if rel.is_none() {
+                if s.anon {
+                    let now_ms = api::since_epoch().map_or(0, |d| d.as_millis() as i64);
+                    let remote_max = s.anon_unseen.iter().filter(|u| u.url == url).map(|u| u.latest_at).max().unwrap_or(0);
+                    let seen_ms = now_ms.max(remote_max);
+                    if anon::mark_post_seen(&mut s.anon_posts, &url, seen_ms) {
+                        anon::save_posts(&s.anon_posts);
+                    }
+                    s.anon_unseen.retain(|u| u.url != url);
+                }
                 s.thread = Some(thread);
             }
             let note = std::mem::take(&mut s.note);
@@ -20726,7 +21579,9 @@ fn shared_view(s: &App, k: &Kit) -> El {
     let mut page = col().w_full().max_w(760.0).padding(28.0).gap(16.0);
     if let Some((path, entries)) = &s.urb_folder {
         let mut head_row = row().w_full().center_y().justify_between().gap(8.0).child(text(format!("{path} \u{b7} {} in it", entries.len())).font(k.ty.small).color(c.text_muted));
-        if let Some((host, fpath)) = s.conn.as_ref().and_then(|c| follow::folder_target(s.nav.cur(), c.ship())) {
+        let our_actor = current_actor(s);
+        let follow_allowed = s.conn.is_some() || s.anon;
+        if let Some((host, fpath)) = follow_allowed.then(|| follow::folder_target(s.nav.cur(), &our_actor)).flatten() {
             let is_on = follow::is_following(&s.following, &host, &fpath);
             head_row = head_row.child(
                 Button::new(if is_on { "Following" } else { "Follow" })
@@ -20818,6 +21673,136 @@ fn shared_view(s: &App, k: &Kit) -> El {
                     )
                     .child(IconButton::new(&head::X).control_size(ControlSize::Small).variant(IconButtonVariant::GhostMuted).label(format!("Forget the visit to {}", v.url)).help("Forget this visit").on_press(move |s: &mut App| forget_visit(s, Some(gone.clone()))).build(k).key(format!("visited-forget-{i}"))),
             );
+        }
+        if s.anon {
+            // Render the start directory (`start.gmi`) at the top of the anonymous home screen.
+            let lines = if s.anon_start_gmi.is_empty() {
+                anon::parse_gmi(anon::DEFAULT_START_GMI)
+            } else {
+                s.anon_start_gmi.clone()
+            };
+            let mut start_col = col().key("anon-start-gmi").w_full().gap(6.0);
+            for (i, gl) in lines.into_iter().enumerate() {
+                match gl {
+                    anon::GmiLine::Heading(1, h) => {
+                        start_col = start_col.child(text(h).font(k.ty.body_medium).color(c.text_base).wrap());
+                    }
+                    anon::GmiLine::Heading(_, h) => {
+                        start_col = start_col.child(text(h).font(k.ty.body_medium).color(c.text_base).wrap());
+                    }
+                    anon::GmiLine::Link { url, label } => {
+                        let to = url.clone();
+                        start_col = start_col.child(
+                            row().child(
+                                Button::new(label)
+                                    .control_size(ControlSize::Small)
+                                    .variant(ButtonVariant::Ghost)
+                                    .help(url)
+                                    .on_press_tx(move |s: &mut App, tx| browse_to(s, Some(to.clone()), tx))
+                                    .build(k)
+                                    .key(format!("start-gmi-link-{i}")),
+                            ),
+                        );
+                    }
+                    anon::GmiLine::Bullet(b) => {
+                        start_col = start_col.child(text(format!("\u{2022} {b}")).font(k.ty.small).color(c.text_muted).wrap());
+                    }
+                    anon::GmiLine::Quote(q) => {
+                        start_col = start_col.child(text(q).font(k.ty.small).color(c.text_muted).wrap().pl(10.0));
+                    }
+                    anon::GmiLine::Text(t) => {
+                        start_col = start_col.child(text(t).font(k.ty.small).color(c.text_muted).wrap());
+                    }
+                }
+            }
+            page = page.child(start_col);
+
+            // Unseen comet reply notifications on tracked threads/pages.
+            if !s.anon_unseen.is_empty() || !s.anon_posts.is_empty() {
+                let mut replies_box = col().key("anon-replies").w_full().gap(4.0).child(
+                    row().w_full().center_y().justify_between().child(head("Replies")).children({
+                        #[cfg(unix)]
+                        {
+                            Some(
+                                Button::new("Check now")
+                                    .control_size(ControlSize::Small)
+                                    .variant(ButtonVariant::Ghost)
+                                    .on_press(|s: &mut App| {
+                                        check_anon_follows(s);
+                                        check_anon_replies(s);
+                                    })
+                                    .build(k)
+                                    .key("anon-replies-check"),
+                            )
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            None::<El>
+                        }
+                    }),
+                );
+                for (i, u) in s.anon_unseen.iter().enumerate() {
+                    let to = u.url.clone();
+                    let label = format!("{} ({} new)", u.title, u.count);
+                    replies_box = replies_box.child(
+                        row()
+                            .key(format!("anon-reply-{i}"))
+                            .role("button")
+                            .label(label.clone())
+                            .w_full()
+                            .px(8.0)
+                            .py(4.0)
+                            .radius(k.radius.sm)
+                            .hover(c.hover)
+                            .on_press_tx(move |s: &mut App, tx| browse_to(s, Some(to.clone()), tx))
+                            .child(line(&label, &u.url)),
+                    );
+                }
+                page = page.child(replies_box);
+            }
+
+            // Shipless followed folders list with unread/new counts.
+            if !s.following.is_empty() {
+                let mut fbox = col().key("anon-following").w_full().gap(4.0).child(head("Following"));
+                for (i, f) in s.following.iter().enumerate() {
+                    let to = follow::index_url(f);
+                    let title = if f.new > 0 {
+                        format!("{} ({} new)", follow::fold_name(f), f.new)
+                    } else {
+                        follow::fold_name(f)
+                    };
+                    let (uh, up) = (f.host.clone(), f.path.clone());
+                    fbox = fbox.child(
+                        row()
+                            .key(format!("anon-follow-{i}"))
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                row()
+                                    .role("button")
+                                    .label(title.clone())
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .px(8.0)
+                                    .py(4.0)
+                                    .radius(k.radius.sm)
+                                    .hover(c.hover)
+                                    .on_press_tx(move |s: &mut App, tx| browse_to(s, Some(to.clone()), tx))
+                                    .child(line(&title, &follow::index_url(f))),
+                            )
+                            .child(
+                                Button::new("Unfollow")
+                                    .control_size(ControlSize::Small)
+                                    .variant(ButtonVariant::GhostMuted)
+                                    .on_press(move |s: &mut App| follow_set(s, uh.clone(), up.clone(), false))
+                                    .build(k)
+                                    .key(format!("anon-unfollow-{i}")),
+                            ),
+                    );
+                }
+                page = page.child(fbox);
+            }
         }
         page = page
             .child(text(if s.anon { "Type an address above, as urb://~sampel-palnet/notes, to read what a ship publishes." } else { "Type an address above, as urb://~sampel-palnet/notes, to read what another ship publishes or shares with you. Anything else is looked for among your own pages." }).font(k.ty.small).color(c.text_muted).wrap())
@@ -24717,6 +25702,7 @@ enum TopBanner {
     RemoteDeleted,
     EditLock,
     Stale,
+    RecoveryDraft,
     HereWarn,
     Legacy,
     Find,
@@ -24733,6 +25719,8 @@ fn top_banner(s: &App) -> Option<TopBanner> {
         Some(TopBanner::EditLock)
     } else if s.editing && s.stale {
         Some(TopBanner::Stale)
+    } else if !s.global.recovery_drafts.is_empty() {
+        Some(TopBanner::RecoveryDraft)
     } else if here_collides(s).is_some() {
         Some(TopBanner::HereWarn)
     } else if s.legacy_banner.is_some() {
@@ -24890,6 +25878,34 @@ fn body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                     }).build(k).key("legacy-open")
                 }))
                 .child(Button::new("Dismiss").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| s.legacy_banner = None).build(k).key("legacy-close"))
+        }),
+        Some(TopBanner::RecoveryDraft) => current_recovery_draft_idx(s).and_then(|idx| s.global.recovery_drafts.get(idx)).map(|(_, draft)| {
+            let target = match &draft.remote_host {
+                Some(h) if draft.page.starts_with(&format!("{h}/")) => draft.page.clone(),
+                Some(h) => format!("{h}/{}", draft.page),
+                None => draft.page.clone(),
+            };
+            let on_ship = if draft.remote_host.is_none() && !draft.ship.is_empty() {
+                format!(" on {}", draft.ship)
+            } else {
+                String::new()
+            };
+            let label = format!("Recovered unsaved edits for {target}{on_ship} from last session.");
+            row()
+                .key("recovery-draft-banner")
+                .w_full()
+                .px(16.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .fill(k.c.layer_01)
+                .child(text(label).font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0))
+                .child(Button::new("Restore draft").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(|s: &mut App| {
+                    restore_recovery_draft(s);
+                }).build(k).key("recovery-draft-restore"))
+                .child(Button::new("Dismiss").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| {
+                    dismiss_recovery_draft(s);
+                }).build(k).key("recovery-draft-dismiss"))
         }),
         Some(TopBanner::HereWarn) => here_collides(s).map(|who| {
             // a warning and not a lock: the typing is not stopped
@@ -25268,15 +26284,18 @@ fn update_fetched(u: &mut Updater, got: Result<(), String>) {
 #[cfg(not(target_arch = "wasm32"))]
 fn update_now(s: &mut App) {
     let Some((url, sig, named)) = s.global.upd.offer.as_ref().and_then(|o| o.file.clone()) else { return };
-    let update::Flavor::AppImage(at) = s.global.upd.flavor.clone() else { return };
+    let flavor = s.global.upd.flavor.clone();
+    if matches!(flavor, update::Flavor::ReleasePage) {
+        return;
+    }
     let (key, pct) = (s.global.upd.key.clone(), s.global.upd.pct.clone());
     // how far is not known until the first of it comes
     pct.store(UNKNOWN, std::sync::atomic::Ordering::Relaxed);
     (s.global.upd.stage, s.global.upd.tick) = (UpdStage::Fetching, 0.0);
     // fetched, checked and written on the worker's thread: the window does not wait on the disk
-    s.global.upd.get_req.request((url, sig, key, named, at), move |(url, sig, key, named, at)| {
+    s.global.upd.get_req.request((url, sig, key, named, flavor), move |(url, sig, key, named, flavor)| {
         let bytes = update::fetch(&url, &sig, &key, named.as_deref(), &|p| pct.store(p, std::sync::atomic::Ordering::Relaxed))?;
-        update::install(&at, &bytes)
+        update::install_flavor(&flavor, &bytes)
     });
 }
 
@@ -25318,7 +26337,10 @@ fn restart_busy_reason(s: &App) -> Option<&'static str> {
 /// Starts the new version in this one's place, once what is being written or backed up has finished.
 #[cfg(not(target_arch = "wasm32"))]
 fn update_restart(s: &mut App) {
-    let update::Flavor::AppImage(at) = s.global.upd.flavor.clone() else { return };
+    let flavor = s.global.upd.flavor.clone();
+    if matches!(flavor, update::Flavor::ReleasePage) {
+        return;
+    }
     if !leave_edit(s) {
         return;
     }
@@ -25326,7 +26348,7 @@ fn update_restart(s: &mut App) {
         s.note = why.into();
         return;
     }
-    match update::restart_after_exit(&at) {
+    match update::restart_after_exit_flavor(&flavor) {
         Ok(()) => {
             // what a window closed by hand would do first
             closing(s);
@@ -25336,12 +26358,337 @@ fn update_restart(s: &mut App) {
     }
 }
 
-/// What is done before the program goes, however it goes: the reader's engine closes its store, so
-/// what libmesa holds is written.
+/// Recovery draft written on forced close when unsaved remote or conflicted edits
+/// cannot be queued normally.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct RecoveryDraft {
+    page: String,
+    /// Owning ship URL (`Conn.url`) so multi-ship users never restore or delete across ships.
+    #[serde(default)]
+    ship_url: String,
+    /// Owning ship patp (`Conn.ship()`) for display in the recovery banner.
+    #[serde(default)]
+    ship: String,
+    /// Page revision when the draft was saved so restored local drafts detect conflicts.
+    #[serde(default)]
+    base_rev: Option<u64>,
+    /// Original page body at `base_rev` so three-way merge uses the true ancestor rather than `theirs`.
+    #[serde(default)]
+    base_body: Option<String>,
+    remote_host: Option<String>,
+    /// Full remote descriptor when the draft came from an editable remote page.
+    #[serde(default)]
+    remote: Option<Shared>,
+    /// True when the draft came from a local memory rather than a page.
+    #[serde(default)]
+    memory: bool,
+    body: String,
+    saved_at: u64,
+}
+
+fn recovery_drafts_dir() -> Option<std::path::PathBuf> {
+    Some(api::config_dir()?.join("recovery-drafts"))
+}
+
+fn recovery_draft_path_for(ship_url: &str, remote_host: Option<&str>, page: &str) -> Option<std::path::PathBuf> {
+    let key = match remote_host {
+        Some(h) => format!("{ship_url}\0{h}/{page}"),
+        None => format!("{ship_url}\0{page}"),
+    };
+    let hash = api::sha256_hex(key.as_bytes());
+    Some(recovery_drafts_dir()?.join(format!("{}.json", &hash[..16])))
+}
+
+fn legacy_recovery_draft_path() -> Option<std::path::PathBuf> {
+    Some(api::config_dir()?.join("recovery-draft.json"))
+}
+
+/// Returns a human-readable warning if closing the window now would lose unsaved
+/// remote, conflicted, or unsaveable dirty edits.
+fn unsaved_close_warning(s: &App) -> Option<String> {
+    if let Some(g) = &s.grub {
+        if g.edit.text != g.was {
+            return Some(format!("You have unsaved edits in grub {}.", g.path));
+        }
+    }
+    if let Some(cur) = s.skills.as_ref().and_then(|sk| sk.cur.as_ref()) {
+        if cur.edit && cur.editor.text != cur.was {
+            return Some(format!("You have unsaved edits in skill {} ({}).", cur.detail.name, cur.file));
+        }
+    }
+    if s.editing {
+        let dirty = s.open.as_ref().is_some_and(|p| edited(s) != p.body);
+        if dirty && s.remote.is_some() {
+            let name = s.open.as_ref().map(|p| p.name.as_str()).unwrap_or("remote page");
+            return Some(format!("You have unsaved edits on shared remote page {name}."));
+        }
+        if dirty && (s.stale || s.auto_held) {
+            let name = s.open.as_ref().map(|p| p.name.as_str()).unwrap_or("this page");
+            return Some(format!("You have conflicted unsaved edits on {name}."));
+        }
+        if saving(s) {
+            let name = s.open.as_ref().map(|p| p.name.as_str()).unwrap_or("this page");
+            return Some(format!("A save is still in flight for {name}."));
+        }
+    }
+    None
+}
+
+/// Persists any unsaved remote or conflicted edit under `recovery-drafts/<hash>.json`
+/// (keyed per ship and page so multiple ships and pages never overwrite each other).
+fn save_recovery_draft(s: &App) -> bool {
+    if !s.editing {
+        return false;
+    }
+    let Some(c) = &s.conn else { return false };
+    let Some(p) = &s.open else { return false };
+    let body = edited(s);
+    if body == p.body {
+        return false;
+    }
+    let needs_recovery = s.remote.is_some() || s.stale || s.auto_held;
+    if !needs_recovery {
+        return false;
+    }
+    let remote_host = s.remote.as_ref().map(|r| r.host.clone());
+    let Some(path) = recovery_draft_path_for(&c.url, remote_host.as_deref(), &p.name) else { return false };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let draft = RecoveryDraft {
+        page: p.name.clone(),
+        ship_url: c.url.clone(),
+        ship: c.ship().to_owned(),
+        base_rev: (s.remote.is_none()).then_some(p.rev),
+        base_body: (s.remote.is_none()).then(|| p.body.clone()),
+        remote_host,
+        remote: s.remote.clone(),
+        memory: s.memory,
+        body,
+        saved_at: api::since_epoch().map_or(0, |d| d.as_secs()),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&draft) {
+        return api::write_private(&path, &bytes).is_ok();
+    }
+    false
+}
+
+/// Loads all pending recovery drafts from `recovery-drafts/*.json` (and any legacy `recovery-draft.json`).
+fn load_recovery_drafts() -> Vec<(std::path::PathBuf, RecoveryDraft)> {
+    let mut out = Vec::new();
+    if let Some(dir) = recovery_drafts_dir() {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                    if let Ok(bytes) = std::fs::read(&p) {
+                        if let Ok(draft) = serde_json::from_slice::<RecoveryDraft>(&bytes) {
+                            out.push((p, draft));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(legacy) = legacy_recovery_draft_path() {
+        if let Ok(bytes) = std::fs::read(&legacy) {
+            if let Ok(draft) = serde_json::from_slice::<RecoveryDraft>(&bytes) {
+                out.push((legacy, draft));
+            }
+        }
+    }
+    out.sort_by(|a, b| b.1.saved_at.cmp(&a.1.saved_at));
+    out
+}
+
+/// Removes any saved recovery draft for `(ship_url, remote_host, page)` after a normal save lands.
+fn clear_recovery_draft(s: &mut App, ship_url: Option<&str>, remote_host: Option<&str>, page: &str) {
+    let Some(su) = ship_url else { return };
+    if !cfg!(test) {
+        if let Some(path) = recovery_draft_path_for(su, remote_host, page) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    s.global.recovery_drafts.retain(|(_, d)| {
+        let ship_ok = d.ship_url.is_empty() || d.ship_url == su;
+        !(ship_ok && d.page == page && d.remote_host.as_deref() == remote_host)
+    });
+}
+
+/// Picks the first recovery draft matching the active ship (falling back to index 0)
+/// so another ship's draft never hides the current ship's drafts.
+fn current_recovery_draft_idx(s: &App) -> Option<usize> {
+    if s.global.recovery_drafts.is_empty() {
+        return None;
+    }
+    if let Some(cur_url) = s.conn.as_ref().map(|c| c.url.as_str()) {
+        if let Some(i) = s.global.recovery_drafts.iter().position(|(_, d)| d.ship_url == cur_url) {
+            return Some(i);
+        }
+    }
+    Some(0)
+}
+
+/// Restores the active pending recovery draft into its proper ship and local or remote target
+/// without overwriting active unsaved edits, silently autosaving over remote changes, or
+/// deleting the draft file before the editor successfully opens.
+fn restore_recovery_draft(s: &mut App) {
+    let Some(idx) = current_recovery_draft_idx(s) else {
+        return;
+    };
+    if s.editing {
+        let dirty = s.open.as_ref().is_some_and(|p| edited(s) != p.body);
+        if dirty || !leave_edit(s) {
+            s.note = "Save or cancel your current edits before restoring the recovered draft.".into();
+            return;
+        }
+    } else if !leave_edit(s) {
+        return;
+    }
+    let (path, draft) = s.global.recovery_drafts.remove(idx);
+    if !draft.ship_url.is_empty() {
+        if let Some(cur_url) = s.conn.as_ref().map(|c| c.url.as_str()) {
+            if cur_url != draft.ship_url {
+                let who = if !draft.ship.is_empty() { draft.ship.clone() } else { draft.ship_url.clone() };
+                s.global.recovery_drafts.insert(idx, (path, draft));
+                s.note = format!("Switch to {who} before restoring this draft.");
+                return;
+            }
+        }
+    }
+    if draft.remote.is_some() || draft.remote_host.is_some() {
+        let host = draft.remote.as_ref().map(|r| r.host.clone()).or_else(|| draft.remote_host.clone()).unwrap_or_default();
+        let already_open = s.remote.as_ref().is_some_and(|r| {
+            r.host == host
+                && (draft.remote.as_ref().is_some_and(|dr| dr.path == r.path)
+                    || s.open.as_ref().is_some_and(|p| p.name == draft.page))
+        });
+        if already_open && s.open.is_some() {
+            if s.remote.as_ref().is_some_and(Shared::editable) {
+                start_edit(s);
+                if s.editing {
+                    let _ = std::fs::remove_file(&path);
+                    s.rich = false;
+                    s.edit = TextEdit::new(draft.body);
+                    s.edit.focused = true;
+                    s.auto_held = true;
+                    s.note = format!("Restored recovered draft for {}. Review and save when ready.", draft.page);
+                } else {
+                    s.global.recovery_drafts.insert(idx, (path, draft));
+                }
+            } else {
+                s.global.recovery_drafts.insert(idx, (path, draft));
+                s.note = "This remote page is read-only; recovered draft was kept in the banner.".into();
+            }
+            return;
+        }
+        if s.conn.is_none() {
+            s.global.recovery_drafts.insert(idx, (path, draft));
+            s.note = format!("Connect to your ship to restore the remote draft for {host}.");
+            return;
+        }
+        // Keep the draft file on disk until the remote page finishes loading in `show_remote`.
+        if let Some(sh) = draft.remote.clone() {
+            s.global.pending_recovery = Some((path, draft));
+            open_remote(s, sh);
+        } else {
+            let rel = draft.page.strip_prefix(&format!("{host}/")).unwrap_or(&draft.page).to_owned();
+            s.global.pending_recovery = Some((path, draft));
+            urb_go(s, Some(format!("urb://{host}/{rel}")));
+        }
+        return;
+    }
+    // Local draft: must belong to the currently connected ship (never restore across ships or into sample/anon mode).
+    if s.conn.is_none() {
+        let who = if !draft.ship.is_empty() { draft.ship.clone() } else { "your ship".into() };
+        s.global.recovery_drafts.insert(idx, (path, draft));
+        s.note = format!("Connect to {who} before restoring this draft.");
+        return;
+    }
+    if s.memory != draft.memory {
+        flip(s);
+    }
+    show_page(s, &draft.page);
+    if s.open.as_ref().is_none_or(|p| p.name != draft.page) {
+        s.open = Some(Page {
+            name: draft.page.clone(),
+            kind: "md".into(),
+            body: draft.base_body.clone().unwrap_or_default(),
+            rev: draft.base_rev.unwrap_or(0),
+        });
+    }
+    start_edit(s);
+    if !s.editing {
+        s.global.recovery_drafts.insert(idx, (path, draft));
+        return;
+    }
+    let _ = std::fs::remove_file(&path);
+    // Hold autosave so the user explicitly reviews before overwriting, and restore the stored
+    // base revision and base body so three-way merge compares against the true ancestor rather
+    // than treating `theirs` as unchanged.
+    s.auto_held = true;
+    if let Some(br) = draft.base_rev {
+        let moved = s.open.as_mut().is_some_and(|o| {
+            if o.rev != br {
+                o.rev = br;
+                o.body = draft.base_body.clone().unwrap_or_default();
+                true
+            } else {
+                if let Some(bb) = draft.base_body.as_ref() {
+                    o.body = bb.clone();
+                }
+                false
+            }
+        });
+        if moved {
+            s.stale = true;
+        }
+    } else if let (Some(bb), Some(o)) = (draft.base_body.as_ref(), s.open.as_mut()) {
+        o.body = bb.clone();
+    }
+    s.rich = false;
+    s.edit = TextEdit::new(draft.body);
+    s.edit.focused = true;
+    s.note = format!("Restored recovered draft for {}. Review and save when ready.", draft.page);
+}
+
+/// Dismisses the active pending recovery draft and deletes its file so it does not reappear.
+fn dismiss_recovery_draft(s: &mut App) {
+    let Some(idx) = current_recovery_draft_idx(s) else {
+        return;
+    };
+    let (path, draft) = s.global.recovery_drafts.remove(idx);
+    let _ = std::fs::remove_file(&path);
+    s.note = format!("Dismissed recovered draft for {}.", draft.page);
+}
+
+/// Opens a `urb://` deep link forwarded from another launch or OS URL event.
+fn open_incoming_urb(s: &mut App, url: String) {
+    if s.conn.is_some() || s.anon {
+        urb_go(s, Some(url));
+        return;
+    }
+    #[cfg(unix)]
+    {
+        browse_anon(s);
+        urb_go(s, Some(url));
+        return;
+    }
+    #[cfg(not(unix))]
+    {
+        s.urb = TextEdit::new(url.as_str());
+        s.note = format!("Connect to a ship to open {url}");
+    }
+}
+
+/// What is done before the program goes, however it goes: flushes drafts, unmounts
+/// active FUSE folders cleanly, releases edit locks, and closes the reader engine.
 fn closing(s: &mut App) {
     release_edit_lock(s);
-    // what is typed is kept on this device, to be sent when the app is next opened. A window cannot be held open to ask
-    // ponytail: any other edit that cannot be left by itself (another ship's page, a page changed elsewhere, a save on its way) is still lost at a close. A close that can be refused, when Rune has one, is the fix
+    // Persist recovery draft for remote or conflicted edits that `leave_edit` cannot auto-queue.
+    if !cfg!(test) {
+        let _ = save_recovery_draft(s);
+    }
     if !leave_edit(s) {
         // a page just moved does not know its revision yet, and its editor is not left while it waits to. At a close there is no later moment: what is typed is kept all the same, claiming no revision, as a save carried by a move made with the ship away claims none
         if let Some(mut p) = s.open.clone().filter(|p| s.editing && s.remote.is_none() && !s.memory && s.moved_wait.as_deref() == Some(p.name.as_str())) {
@@ -25349,6 +26696,10 @@ fn closing(s: &mut App) {
             let at = api::since_epoch().map_or(0, |d| d.as_secs());
             let _ = change_waiting(s, |_, q| api::enqueue(q, &p, None, false, at));
         }
+    }
+    // Cleanly unmount active FUSE folders so lick sockets drain before exit.
+    if !cfg!(test) {
+        mounts::stop_active();
     }
     #[cfg(unix)]
     if let Some(e) = s.global.engine.take() {
@@ -27757,19 +29108,116 @@ fn draft_save(s: &mut App) {
     theme_change(s, |w| w.save_theme(&d));
 }
 
+/// Interactive color swatch palette widget with curated hue/neutral swatches,
+/// Darker/Lighter adjustments, and live hex preview.
+fn color_palette_widget(slot: usize, current: &str, k: &Kit, apply: fn(&mut App, String)) -> El {
+    let c = &k.c;
+    let cur_norm = theme::hex_of(current);
+    let mut grid = row().key(format!("color-grid-{slot}")).gap(4.0).flex_wrap();
+    for &(label, swatch_hex) in theme::PICKER_SWATCHES {
+        let active = cur_norm.as_deref() == Some(swatch_hex);
+        let fill = rune::color::hex(&swatch_hex.to_lowercase()).unwrap_or(rune::Color::TRANSPARENT);
+        let pick_hex = swatch_hex.to_owned();
+        grid = grid.child(
+            el()
+                .key(format!("swatch-{slot}-{swatch_hex}"))
+                .role("button")
+                .label(format!("{label} {swatch_hex}"))
+                .size(22.0, 22.0)
+                .radius(4.0)
+                .fill(fill)
+                .border(if active { 2.0 } else { 1.0 }, if active { c.text_accent } else { c.border_base })
+                .on_press(move |s: &mut App| apply(s, pick_hex.clone())),
+        );
+    }
+    let darker_hex = cur_norm.as_deref().and_then(|h| theme::adjust_hex(h, -0.15));
+    let lighter_hex = cur_norm.as_deref().and_then(|h| theme::adjust_hex(h, 0.15));
+    let mut controls = row().gap(6.0).center_y();
+    if let Some(d) = darker_hex {
+        controls = controls.child(
+            Button::new("Darker")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |s: &mut App| apply(s, d.clone()))
+                .build(k)
+                .key(format!("color-darker-{slot}")),
+        );
+    }
+    if let Some(l) = lighter_hex {
+        controls = controls.child(
+            Button::new("Lighter")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |s: &mut App| apply(s, l.clone()))
+                .build(k)
+                .key(format!("color-lighter-{slot}")),
+        );
+    }
+    controls = controls.child(
+        Button::new("Done")
+            .control_size(ControlSize::Small)
+            .variant(ButtonVariant::Ghost)
+            .on_press(|s: &mut App| {
+                if let Some(st) = s.settings.as_mut() {
+                    st.color_picker = None;
+                }
+            })
+            .build(k)
+            .key(format!("color-done-{slot}")),
+    );
+    col()
+        .key(format!("color-picker-{slot}"))
+        .w_full()
+        .gap(6.0)
+        .padding(8.0)
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(grid)
+        .child(controls)
+}
+
+/// Applies a picked hex color to the active theme draft field `slot` (`1..=11`).
+fn apply_draft_color(s: &mut App, hex: String) {
+    let Some(slot) = s.settings.as_ref().and_then(|st| st.color_picker).filter(|&i| (1..=11).contains(&i)) else {
+        return;
+    };
+    if let Some(t) = s.theme_draft.as_mut() {
+        t.2[slot] = TextEdit::new(hex.as_str());
+    }
+}
+
 /// The theme editor, as the web client's: a name, light or dark, five
-/// colours, six more that are derived unless named, and how it would look.
+/// colours, six more that are derived unless named, interactive colour
+/// pickers, and how it would look.
 fn draft_view(s: &App, d: &theme::Draft, k: &Kit) -> El {
     let c = &k.c;
     let pick = |label: &str, on: bool| Button::new(label).control_size(ControlSize::Small).variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Ghost });
     let fields = &s.theme_draft.as_ref().expect("the theme editor is open").2;
-    // a colour as typed, with what it is beside it
+    let open_slot = s.settings.as_ref().and_then(|st| st.color_picker);
+    // a colour as typed, with an interactive swatch button beside it
     let colour = |i: usize, label: &str, hint: &str| {
         let shown = theme::hex_of(&fields[i].text).and_then(|h| rune::color::hex(&h.to_lowercase()));
+        let invalid = !fields[i].text.trim().is_empty() && shown.is_none();
+        let active = open_slot == Some(i);
         row().gap(6.0).center_y()
-            .child(el().size(18.0, 18.0).radius(4.0).fill(shown.unwrap_or(rune::Color::TRANSPARENT)).border(1.0, c.border_base).a11y_hidden())
+            .child(
+                el()
+                    .key(format!("draft-swatch-{i}"))
+                    .role("button")
+                    .label(format!("Pick {label} colour"))
+                    .size(20.0, 20.0)
+                    .radius(4.0)
+                    .fill(shown.unwrap_or(rune::Color::TRANSPARENT))
+                    .border(if active || invalid { 2.0 } else { 1.0 }, if invalid { c.danger.icon } else if active { c.text_accent } else { c.border_base })
+                    .on_press(move |s: &mut App| {
+                        if let Some(st) = s.settings.as_mut() {
+                            st.color_picker = if st.color_picker == Some(i) { None } else { Some(i) };
+                        }
+                    }),
+            )
             .child(TextInput::new(&fields[i]).label(label).placeholder(hint).on_edit(move |s: &mut App| theme_field(s, i)).build(k).w(120.0).key(format!("draft-{i}")))
-            .child(text(label.to_owned()).font(k.ty.small).color(c.text_muted))
+            .child(text(if invalid { format!("{label} (invalid hex)") } else { label.to_owned() }).font(k.ty.small).color(if invalid { c.danger.icon } else { c.text_muted }))
     };
     let mut five = row().key("draft-five").gap(12.0).flex_wrap();
     for (i, label) in ["Primary", "Secondary", "Tertiary", "Background", "Surface"].into_iter().enumerate() {
@@ -27779,6 +29227,9 @@ fn draft_view(s: &App, d: &theme::Draft, k: &Kit) -> El {
     for (i, label) in ["Text", "Muted text", "Raised", "Error", "Selection", "Links"].into_iter().enumerate() {
         more = more.child(colour(6 + i, label, "Auto"));
     }
+    let active_picker = open_slot
+        .filter(|&slot| (1..=11).contains(&slot))
+        .map(|slot| color_palette_widget(slot, &fields[slot].text, k, apply_draft_color));
     // how it would look: the background, with a card of its surface on it, as Talon's editor shows
     let l = d.look();
     let bg = theme::hex_of(&d.five[3]).and_then(|h| rune::color::hex(&h.to_lowercase())).unwrap_or(c.bg_base);
@@ -27801,6 +29252,7 @@ fn draft_view(s: &App, d: &theme::Draft, k: &Kit) -> El {
         .child(five)
         .child(text("More colours. Left empty, each is worked out from the five.").font(k.ty.small).color(c.text_muted).wrap())
         .child(more)
+        .children(active_picker)
         .child(demo)
         .child(row().gap(6.0)
             .child(Button::new("Save and use").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(!d.valid()).on_press(draft_save).build(k).key("draft-save"))
@@ -28484,7 +29936,8 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             | Prompt::SkillDeleteFile(_, _)
             | Prompt::SkillRestoreRev(..)
             | Prompt::SkillDiscard
-            | Prompt::LegacyImport => true,
+            | Prompt::LegacyImport
+            | Prompt::CloseGuard(_) => true,
             #[cfg(unix)]
             Prompt::IdUse(_, _) => true,
             _ => false,
@@ -28715,6 +30168,12 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus_when_shown(FIELD, false);
         return true;
     }
+    if ev.is_command('q') && !over {
+        if let Some(why) = unsaved_close_warning(s) {
+            s.prompt = Some(Prompt::CloseGuard(why));
+            return true;
+        }
+    }
     if ev.is_command('r') && !(s.editing && s.prefs.vim && !s.rich) {
         load_know(s);
         load_tree(s);
@@ -28753,6 +30212,8 @@ pub fn run() {
     let fonts: &'static [&'static [u8]] = &[];
     // the id the desktop matches to `lattice-rune.desktop`, which names the icon: the window wears lattice's logo by it
     rune::set_app_id("lattice-rune");
+    #[cfg(not(target_arch = "wasm32"))]
+    mounts::install_signal_unmount();
     let app = rune::App::new(AppSpec {
         setup: Some(setup),
         poll: Some(poll),
@@ -28801,7 +30262,49 @@ pub fn run() {
         ..AppSpec::new("lattice", (1120.0, 720.0), init, view)
     })
     .chrome(chrome)
-    .on_close(|s: &mut App, _| closing(s));
+    .keep_running()
+    .on_open_url(|s: &mut App, url: &str, _| {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(valid) = instance::validate_urb_url(url) {
+            open_incoming_urb(s, valid);
+            if let Some(h) = s.global.app_handle.clone() {
+                h.open();
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (s, url);
+    })
+    .on_quit(|s: &mut App, _| {
+        s.global.close_confirmed = true;
+        closing(s);
+    })
+    .on_close(|s: &mut App, tx| {
+        if !s.global.close_confirmed && !rune::quitting() {
+            if let Some(why) = unsaved_close_warning(s) {
+                s.prompt = Some(Prompt::CloseGuard(why));
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(h) = s.global.app_handle.clone() {
+                    h.open();
+                    return;
+                }
+            }
+        }
+        closing(s);
+        tx.quit();
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    let handle = app.handle();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let h_ipc = handle.clone();
+        instance::set_on_event(move || {
+            h_ipc.open();
+        });
+        let h_store = handle.clone();
+        handle.update(move |s: &mut App, _| {
+            s.global.app_handle = Some(h_store);
+        });
+    }
     menu_items().into_iter().fold(app, |app, item| app.menu_item(item)).run();
 }
 
@@ -34507,6 +36010,133 @@ mod tests {
             assert!(restart_busy_reason(&sb).is_some_and(|m| m.contains("vault")));
             drop(tx_hold);
         }
+    }
+
+    #[test]
+    fn phase4_cross_platform_and_desktop_extras() {
+        // 1. Tile proxy save/clear validates URL, persists in prefs, and clears tile caches.
+        let mut s = sample("welcome");
+        s.settings = Some(Settings::new());
+        s.pics_asked.insert("tile:streets/1/0/0".into());
+        s.tiles_off = Some("old error".into());
+        s.settings.as_mut().unwrap().tile_proxy = TextEdit::new("not a url");
+        save_tile_proxy(&mut s, false);
+        assert!(s.prefs.tile_proxy.is_empty());
+        assert!(s.note.contains("http:// or https://"));
+
+        s.settings.as_mut().unwrap().tile_proxy = TextEdit::new("http://127.0.0.1:8090/tile");
+        save_tile_proxy(&mut s, false);
+        assert_eq!(s.prefs.tile_proxy, "http://127.0.0.1:8090/tile");
+        assert!(s.tiles_off.is_none());
+        assert!(!s.pics_asked.contains("tile:streets/1/0/0"));
+        save_tile_proxy(&mut s, true);
+        assert!(s.prefs.tile_proxy.is_empty());
+
+        // 2. Live %grubbery install log deduplicates repeated wait lines and transitions cleanly.
+        let mut gi = GrubberyInstall::default();
+        gi.push(0, "asking ~nisfeb for %grubbery");
+        gi.push(5, "still waiting for %grubbery");
+        gi.push(10, "still waiting for %grubbery");
+        gi.push(25, "%grubbery is up and answering");
+        assert_eq!(gi.logs, vec!["[0s] asking ~nisfeb for %grubbery", "[5s] still waiting for %grubbery", "[25s] %grubbery is up and answering"]);
+
+        // 3. Interactive color picker applies chosen swatch to active theme draft slot.
+        let mut sd = sample("welcome");
+        sd.settings = Some(Settings::new());
+        draft_open(&mut sd, theme::Draft::new("t1".into(), false));
+        sd.settings.as_mut().unwrap().color_picker = Some(1);
+        apply_draft_color(&mut sd, "#2563EB".into());
+        assert_eq!(sd.theme_draft.as_ref().unwrap().2[1].text, "#2563EB");
+
+        // 4. Close-window guard warns for unsaved remote or conflicted edits, and stays quiet for clean pages.
+        let mut sc = sample("welcome");
+        assert_eq!(unsaved_close_warning(&sc), None);
+        sc.open = Some(Page { name: "notes/a".into(), kind: "md".into(), body: "orig".into(), rev: 2 });
+        start_edit(&mut sc);
+        assert_eq!(unsaved_close_warning(&sc), None, "unmodified open edit triggers no warning");
+        sc.edit = TextEdit::new("edited locally");
+        assert_eq!(unsaved_close_warning(&sc), None, "normal own-page edit is auto-queued on close");
+        sc.stale = true;
+        assert!(unsaved_close_warning(&sc).is_some_and(|m| m.contains("conflicted")));
+        sc.stale = false;
+        sc.remote = Some(Shared { host: "~nec".into(), path: "notes/a".into(), mode: "edit".into(), ..Shared::default() });
+        assert!(unsaved_close_warning(&sc).is_some_and(|m| m.contains("remote page")));
+
+        // 5. Shipless anonymous folder follow updates s.following cleanly without a ship connection.
+        let mut sa = sample("welcome");
+        sa.anon = true;
+        follow_set(&mut sa, "~nisfeb".into(), "/site/lattice".into(), true);
+        assert_eq!(sa.anon_follows.len(), 1);
+        assert!(follow::is_following(&sa.following, "~nisfeb", "/site/lattice"));
+        follow_set(&mut sa, "~nisfeb".into(), "/site/lattice".into(), false);
+        assert!(sa.anon_follows.is_empty());
+        assert!(!follow::is_following(&sa.following, "~nisfeb", "/site/lattice"));
+
+        // 6. Recovery draft restore never targets the wrong ship, silently autosaves, or drops unsaved edits.
+        let mut sr = sample("welcome");
+        let sh = Shared { host: "~nec".into(), path: "/page/notes/shared".into(), mode: "edit".into(), ..Shared::default() };
+        let remote_draft = RecoveryDraft {
+            page: "~nec/notes/shared".into(),
+            ship_url: "http://127.0.0.1:8080".into(),
+            ship: "~zod".into(),
+            base_rev: None,
+            base_body: None,
+            remote_host: Some("~nec".into()),
+            remote: Some(sh.clone()),
+            memory: false,
+            body: "unsaved remote text".into(),
+            saved_at: 42,
+        };
+        sr.global.recovery_drafts.push((std::path::PathBuf::from("/tmp/nonexistent-remote-draft.json"), remote_draft.clone()));
+        // Without a ship connection, restoring a remote draft must NOT open it as a local page.
+        restore_recovery_draft(&mut sr);
+        assert!(!sr.editing, "remote draft must not open as local edit when disconnected");
+        assert!(sr.remote.is_none());
+        assert_eq!(sr.global.recovery_drafts.len(), 1, "draft kept in banner until connected");
+        // When the matching remote page is already open, restoring applies it onto that remote page.
+        show_remote(&mut sr, sh.clone(), Page { name: "~nec/notes/shared".into(), kind: "md".into(), body: "old".into(), rev: 1 });
+        restore_recovery_draft(&mut sr);
+        assert!(sr.editing);
+        assert!(sr.auto_held, "restored draft must hold autosave for explicit review");
+        assert_eq!(sr.remote.as_ref().map(|r| r.host.as_str()), Some("~nec"));
+        assert_eq!(sr.edit.text, "unsaved remote text");
+        // While editing unsaved remote text, restoring a second draft must refuse instead of discarding edits.
+        let local_draft = RecoveryDraft {
+            page: "welcome".into(),
+            ship_url: "http://127.0.0.1:8080".into(),
+            ship: "~zod".into(),
+            base_rev: Some(1),
+            base_body: Some("original line\n".into()),
+            remote_host: None,
+            remote: None,
+            memory: false,
+            body: "recovered local welcome\n".into(),
+            saved_at: 43,
+        };
+        sr.global.recovery_drafts.push((std::path::PathBuf::from("/tmp/nonexistent-local-draft.json"), local_draft));
+        restore_recovery_draft(&mut sr);
+        assert_eq!(sr.edit.text, "unsaved remote text", "active unsaved remote edits must not be discarded");
+        assert_eq!(sr.global.recovery_drafts.len(), 1);
+        // Once not editing, restoring a local draft on the WRONG ship must refuse and keep the draft in banner.
+        sr.editing = false;
+        sr.conn = Some(Conn { url: "http://127.0.0.1:9090".into(), cookie: "urbauth-~bus=x".into() });
+        restore_recovery_draft(&mut sr);
+        assert!(!sr.editing, "must refuse restoring ship A's draft while connected to ship B");
+        assert_eq!(sr.global.recovery_drafts.len(), 1);
+        assert!(sr.note.contains("~zod"), "note should name the draft's owning ship: {}", sr.note);
+        // Switching to the matching ship restores the local draft, clears s.remote, holds autosave,
+        // restores the true base body/rev, and survives `sync_merge` without silently auto-merging
+        // over conflicting changes from elsewhere.
+        sr.conn = Some(Conn { url: "http://127.0.0.1:8080".into(), cookie: "urbauth-~zod=x".into() });
+        sr.cache.insert("welcome".into(), Page { name: "welcome".into(), kind: "md".into(), body: "newer ship body\n".into(), rev: 5 });
+        restore_recovery_draft(&mut sr);
+        assert!(sr.editing);
+        assert!(sr.remote.is_none(), "local draft must clear s.remote so saves target own ship");
+        assert_eq!(sr.open.as_ref().map(|p| (p.name.as_str(), p.rev, p.body.as_str())), Some(("welcome", 1, "original line\n")));
+        assert_eq!(sr.edit.text, "recovered local welcome\n");
+        sync_merge(&mut sr);
+        assert!(sr.stale && sr.auto_held, "sync_merge must keep stale + auto_held instead of silently overwriting theirs");
+        assert_eq!(sr.open.as_ref().map(|p| p.rev), Some(1), "conflicting theirs must not bump base rev");
     }
 }
 

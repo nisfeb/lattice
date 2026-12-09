@@ -23,7 +23,7 @@ pub fn locate() -> Option<PathBuf> {
     if let Some(p) = FOUND.get() {
         return Some(p.clone());
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::api::home_dir();
     let fixed: &[&str] = if cfg!(target_os = "macos") { &["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin"] } else { &["/usr/local/bin", "/usr/bin", "/bin", "/snap/bin"] };
     let path = std::iter::once(PathBuf::from("pandoc"))
         .chain(fixed.iter().map(|d| PathBuf::from(d).join("pandoc")))

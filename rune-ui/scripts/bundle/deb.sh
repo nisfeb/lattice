@@ -18,6 +18,14 @@ rm -rf "$stage"
 mkdir -p "$stage/data/usr/bin" "$stage/data/usr/share/applications" "$stage/control"
 install -m 755 "$bin" "$stage/data/usr/bin/lattice-rune"
 strip "$stage/data/usr/bin/lattice-rune"
+fs_bin=${LATTICE_FS_BIN:-}
+if [ -z "$fs_bin" ] && [ -x "../lattice-fs-rs/target/release/lattice-fs" ]; then
+    fs_bin="../lattice-fs-rs/target/release/lattice-fs"
+fi
+if [ -n "$fs_bin" ] && [ -f "$fs_bin" ]; then
+    install -m 755 "$fs_bin" "$stage/data/usr/bin/lattice-fs"
+    strip "$stage/data/usr/bin/lattice-fs"
+fi
 install -m 644 scripts/bundle/lattice-rune.desktop "$stage/data/usr/share/applications/lattice-rune.desktop"
 # the icon is the desktop app's
 for size in 32x32 128x128; do

@@ -20,8 +20,13 @@ cargo build --release --locked --target "$target"
 rel=target/$target/release
 case $target in
     x86_64-unknown-linux-gnu)
-        LATTICE_RUNE_BIN=$rel/lattice-rune sh scripts/bundle/deb.sh
-        LATTICE_RUNE_BIN=$rel/lattice-rune sh scripts/bundle/appimage.sh
+        fs_bin=${LATTICE_FS_BIN:-}
+        if [ -z "$fs_bin" ] && [ -z "${LATTICE_FS_SKIP:-}" ] && [ -f "../lattice-fs-rs/Cargo.toml" ]; then
+            cargo build --release --locked --manifest-path ../lattice-fs-rs/Cargo.toml --target "$target"
+            fs_bin="../lattice-fs-rs/target/$target/release/lattice-fs"
+        fi
+        LATTICE_RUNE_BIN=$rel/lattice-rune LATTICE_FS_BIN=$fs_bin sh scripts/bundle/deb.sh
+        LATTICE_RUNE_BIN=$rel/lattice-rune LATTICE_FS_BIN=$fs_bin sh scripts/bundle/appimage.sh
         cp "target/bundle/lattice-rune_${version}_amd64.deb" "target/bundle/lattice-rune-$version-x86_64.AppImage" "$out/"
         ;;
     *-apple-darwin)
@@ -31,11 +36,21 @@ case $target in
         cp "$rel/lattice-rune" "$stage/lattice-rune"
         strip "$stage/lattice-rune"
         codesign --force -s - "$stage/lattice-rune"
-        tar -C "$stage" -czf "$out/lattice-rune-$version-macos-$arch.tar.gz" lattice-rune
+        COPYFILE_DISABLE=1 tar -C "$stage" -czf "$out/lattice-rune-$version-macos-$arch.tar.gz" lattice-rune
+        fs_bin=${LATTICE_FS_BIN:-}
+        if [ -z "$fs_bin" ] && [ -z "${LATTICE_FS_SKIP:-}" ] && [ -f "../lattice-fs-rs/Cargo.toml" ]; then
+            cargo build --release --locked --manifest-path ../lattice-fs-rs/Cargo.toml --target "$target"
+            cp "../lattice-fs-rs/target/$target/release/lattice-fs" "$stage/lattice-fs"
+            strip "$stage/lattice-fs"
+            codesign --force -s - "$stage/lattice-fs"
+            fs_bin="$stage/lattice-fs"
+        fi
         # the bundle, signed as one thing after the program inside it
-        sh scripts/bundle/macapp.sh "$stage/lattice-rune" "$version" "$stage"
+        LATTICE_FS_BIN=$fs_bin sh scripts/bundle/macapp.sh "$stage/lattice-rune" "$version" "$stage"
         codesign --force --deep -s - "$stage/lattice-rune.app"
         codesign --verify --deep --strict "$stage/lattice-rune.app"
+        # tar.gz of the signed .app bundle for macOS self-updates
+        COPYFILE_DISABLE=1 tar -C "$stage" -czf "$out/lattice-rune-$version-macos-$arch.app.tar.gz" lattice-rune.app
         # the dmg: the bundle, and Applications to drag it to
         rm -rf "$stage/dmg" && mkdir -p "$stage/dmg"
         cp -R "$stage/lattice-rune.app" "$stage/dmg/"
@@ -57,6 +72,10 @@ case $target in
         cp "$rel/lattice-rune.exe" "$stage/lattice-rune.exe"
         rm -f "$out/lattice-rune-$version-windows-$arch.zip"
         (cd "$stage" && 7z a -bso0 -bsp0 "$out/lattice-rune-$version-windows-$arch.zip" lattice-rune.exe)
+        if command -v makensis >/dev/null 2>&1; then
+            LATTICE_RUNE_BIN="$stage/lattice-rune.exe" LATTICE_ARCH="$arch" sh scripts/bundle/win.sh
+            cp "target/bundle/lattice-rune-$version-windows-$arch-setup.exe" "$out/"
+        fi
         ;;
     *)
         echo "dist.sh: no packing for $target" >&2

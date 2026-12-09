@@ -538,6 +538,54 @@ pub fn hex_of(typed: &str) -> Option<String> {
     Some(format!("#{}", typed.trim().trim_start_matches('#').to_uppercase()))
 }
 
+/// Curated palette swatches for the interactive color picker in Settings (accents,
+/// neutrals, light paper backgrounds, and dark ink surfaces).
+pub const PICKER_SWATCHES: &[(&str, &str)] = &[
+    ("Forest", "#4A7C59"),
+    ("Emerald", "#2E8B57"),
+    ("Teal", "#0F766E"),
+    ("Ocean", "#1D4ED8"),
+    ("Cobalt", "#2563EB"),
+    ("Sky", "#0284C7"),
+    ("Indigo", "#4F46E5"),
+    ("Violet", "#7C3AED"),
+    ("Plum", "#9333EA"),
+    ("Rose", "#E11D48"),
+    ("Crimson", "#DC2626"),
+    ("Terracotta", "#C2410C"),
+    ("Amber", "#D97706"),
+    ("Gold", "#CA8A04"),
+    ("Olive", "#65A30D"),
+    ("Paper", "#FAF9F5"),
+    ("Warm white", "#F5F2EB"),
+    ("Mist", "#E5E7EB"),
+    ("Slate", "#64748B"),
+    ("Charcoal", "#334155"),
+    ("Graphite", "#262626"),
+    ("Obsidian", "#18181B"),
+    ("Midnight", "#0F172A"),
+    ("Ink", "#111111"),
+];
+
+/// Lightens (`delta > 0.0`) or darkens (`delta < 0.0`) a `#RRGGBB` hex color by blending
+/// toward white or black, returning a canonical uppercase `#RRGGBB` string.
+pub fn adjust_hex(typed: &str, delta: f32) -> Option<String> {
+    let norm = hex_of(typed)?;
+    let r = u8::from_str_radix(&norm[1..3], 16).ok()? as f32;
+    let g = u8::from_str_radix(&norm[3..5], 16).ok()? as f32;
+    let b = u8::from_str_radix(&norm[5..7], 16).ok()? as f32;
+    let t = delta.clamp(-1.0, 1.0);
+    let mix = |ch: f32| -> u8 {
+        let out = if t >= 0.0 {
+            ch + (255.0 - ch) * t
+        } else {
+            ch * (1.0 + t)
+        };
+        out.round().clamp(0.0, 255.0) as u8
+    };
+    Some(format!("#{:02X}{:02X}{:02X}", mix(r), mix(g), mix(b)))
+}
+
 impl Worn {
     /// Lattice's own themes that are whole, as id and name, in the order kept.
     pub fn themes(&self) -> Vec<(String, String)> {
@@ -1072,5 +1120,21 @@ mod tests {
             { "id": a, "family": "Mono" },
         ] });
         assert_eq!(w.font_ids(), [a, b]);
+    }
+
+    #[test]
+    fn color_picker_swatches_and_adjust_hex_validate_cleanly() {
+        assert!(PICKER_SWATCHES.len() >= 16);
+        for &(label, swatch) in PICKER_SWATCHES {
+            assert!(!label.is_empty());
+            assert_eq!(hex_of(swatch).as_deref(), Some(swatch), "swatch {label} must be canonical #RRGGBB");
+        }
+        let lighter = adjust_hex("#4A7C59", 0.25).unwrap();
+        let darker = adjust_hex("#4A7C59", -0.25).unwrap();
+        assert_ne!(lighter, "#4A7C59");
+        assert_ne!(darker, "#4A7C59");
+        assert_eq!(adjust_hex("#000000", 1.0).as_deref(), Some("#FFFFFF"));
+        assert_eq!(adjust_hex("#FFFFFF", -1.0).as_deref(), Some("#000000"));
+        assert_eq!(adjust_hex("not-a-color", 0.2), None);
     }
 }

@@ -8,9 +8,15 @@
 
 /// Where a table of a font file is: its `(offset, length)`, validated to lie within `font`.
 fn table(font: &[u8], tag: &[u8; 4]) -> Option<(usize, usize)> {
-    let n = u16::from_be_bytes(font.get(4..6)?.try_into().ok()?) as usize;
+    table_at(font, 0, tag)
+}
+
+/// Where a table of a font face starting at `face_off` is: its `(offset, length)`, validated to lie within `font`.
+fn table_at(font: &[u8], face_off: usize, tag: &[u8; 4]) -> Option<(usize, usize)> {
+    let n = u16::from_be_bytes(font.get(face_off.checked_add(4)?..face_off.checked_add(6)?)?.try_into().ok()?) as usize;
+    let dir_base = face_off.checked_add(12)?;
     (0..n).find_map(|i| {
-        let start = 12usize.checked_add(16usize.checked_mul(i)?)?;
+        let start = dir_base.checked_add(16usize.checked_mul(i)?)?;
         let end = start.checked_add(16)?;
         let rec = font.get(start..end)?;
         if &rec[..4] != tag {
@@ -21,6 +27,247 @@ fn table(font: &[u8], tag: &[u8; 4]) -> Option<(usize, usize)> {
         let table_end = off.checked_add(len)?;
         (table_end <= font.len()).then_some((off, len))
     })
+}
+
+/// Normalizes a family name for case- and spacing-insensitive comparison.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+fn norm_family(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Parses family names (nameID 1 and 16) from a standalone `name` table slice.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+fn parse_name_table_slice(name_tbl: &[u8], out: &mut Vec<String>) {
+    if name_tbl.len() < 6 {
+        return;
+    }
+    let count = u16::from_be_bytes([name_tbl[2], name_tbl[3]]) as usize;
+    let storage_base = u16::from_be_bytes([name_tbl[4], name_tbl[5]]) as usize;
+    let max_records = count.min(256);
+    for i in 0..max_records {
+        let Some(rec_start) = 6usize.checked_add(i * 12) else {
+            break;
+        };
+        let Some(rec) = name_tbl.get(rec_start..rec_start + 12) else {
+            break;
+        };
+        let platform_id = u16::from_be_bytes([rec[0], rec[1]]);
+        let name_id = u16::from_be_bytes([rec[6], rec[7]]);
+        // nameID 1 = Font Family, nameID 16 = Typographic (Preferred) Family.
+        if !matches!(name_id, 1 | 16) {
+            continue;
+        }
+        let str_len = u16::from_be_bytes([rec[8], rec[9]]) as usize;
+        let str_off = u16::from_be_bytes([rec[10], rec[11]]) as usize;
+        let Some(s_start) = storage_base.checked_add(str_off) else {
+            continue;
+        };
+        let Some(s_end) = s_start.checked_add(str_len) else {
+            continue;
+        };
+        let Some(raw) = name_tbl.get(s_start..s_end) else {
+            continue;
+        };
+        let decoded = match platform_id {
+            // Unicode (0) and Windows (3) store UTF-16BE.
+            0 | 3 if raw.len() % 2 == 0 => {
+                let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+                String::from_utf16(&units).ok()
+            }
+            // Macintosh (1) stores single-byte MacRoman (ASCII subset matches UTF-8).
+            1 => Some(raw.iter().map(|&b| b as char).collect()),
+            _ => None,
+        };
+        if let Some(name) = decoded.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+            out.push(name);
+        }
+    }
+}
+
+/// Extracts family names (nameID 1 and 16) from an OpenType/TrueType `name` table.
+#[cfg(test)]
+fn name_table_families(font: &[u8], face_off: usize, out: &mut Vec<String>) {
+    let Some((off, len)) = table_at(font, face_off, b"name") else {
+        return;
+    };
+    if let Some(slice) = font.get(off..off + len) {
+        parse_name_table_slice(slice, out);
+    }
+}
+
+/// Reads only the SFNT/TTC header, table directory, and `name` table (capped at 256 KiB)
+/// from disk via `Seek`, avoiding reading multi-MB glyph tables for non-matching system fonts.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+fn font_file_families(path: &std::path::Path) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_NAME_TABLE: usize = 256 * 1024;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(file_len) = f.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    let mut head = [0u8; 12];
+    if f.read_exact(&mut head).is_err() {
+        return Vec::new();
+    }
+    let mut face_offs: Vec<u64> = Vec::new();
+    if &head[..4] == b"ttcf" {
+        let count = (u32::from_be_bytes([head[8], head[9], head[10], head[11]]) as usize).min(64);
+        let mut offs_buf = vec![0u8; count * 4];
+        if f.read_exact(&mut offs_buf).is_ok() {
+            for chunk in offs_buf.chunks_exact(4) {
+                face_offs.push(u64::from(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])));
+            }
+        }
+    } else if matches!(&head[..4], b"\x00\x01\x00\x00" | b"OTTO" | b"true") {
+        face_offs.push(0);
+    }
+    let mut out = Vec::new();
+    for face_off in face_offs {
+        if f.seek(SeekFrom::Start(face_off)).is_err() {
+            continue;
+        }
+        let mut sfnt = [0u8; 12];
+        if f.read_exact(&mut sfnt).is_err() {
+            continue;
+        }
+        let num_tables = (u16::from_be_bytes([sfnt[4], sfnt[5]]) as usize).min(512);
+        let mut dir = vec![0u8; num_tables * 16];
+        if f.read_exact(&mut dir).is_err() {
+            continue;
+        }
+        for rec in dir.chunks_exact(16) {
+            if &rec[..4] != b"name" {
+                continue;
+            }
+            let off = u64::from(u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]));
+            let len = u32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]]) as usize;
+            if len < 6 || len > MAX_NAME_TABLE || off.saturating_add(len as u64) > file_len {
+                break;
+            }
+            if f.seek(SeekFrom::Start(off)).is_ok() {
+                let mut tbl = vec![0u8; len];
+                if f.read_exact(&mut tbl).is_ok() {
+                    parse_name_table_slice(&tbl, &mut out);
+                }
+            }
+            break;
+        }
+    }
+    out
+}
+
+/// Checks whether a font file on disk matches `family` by reading only its `name` table
+/// (or filename stem as fallback when no `name` table is readable).
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+fn font_file_matches_family(path: &std::path::Path, family: &str) -> bool {
+    let want_norm = norm_family(family);
+    if want_norm.is_empty() {
+        return false;
+    }
+    let names = font_file_families(path);
+    if !names.is_empty() {
+        return names.iter().any(|n| n.eq_ignore_ascii_case(family) || norm_family(n) == want_norm);
+    }
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let stem_norm = norm_family(stem);
+    stem_norm == want_norm || stem_norm.starts_with(&want_norm)
+}
+
+/// Extracts all family names declared inside a font file (single SFNT face or TTC collection).
+#[cfg(test)]
+pub fn font_families(font: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    if font.get(..4) == Some(b"ttcf") {
+        let Some(hdr) = font.get(8..12) else {
+            return out;
+        };
+        let count = (u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize).min(64);
+        for i in 0..count {
+            let Some(off_bytes) = font.get(12 + i * 4..16 + i * 4) else {
+                break;
+            };
+            let face_off = u32::from_be_bytes([off_bytes[0], off_bytes[1], off_bytes[2], off_bytes[3]]) as usize;
+            name_table_families(font, face_off, &mut out);
+        }
+    } else if matches!(font.get(..4), Some(b"\x00\x01\x00\x00" | b"OTTO" | b"true")) {
+        name_table_families(font, 0, &mut out);
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+fn collect_font_files(dir: &std::path::Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
+            if depth > 0 {
+                collect_font_files(&p, depth - 1, out);
+            }
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        let is_font_ext = p
+            .extension()
+            .and_then(|x| x.to_str())
+            .is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc" | "otc"));
+        if is_font_ext {
+            out.push(p);
+        }
+    }
+}
+
+/// Scans `dirs` (up to depth 2) for TrueType/OpenType font faces matching `family`,
+/// reading up to 24 faces under 16 MiB and mending each one. Used directly on macOS
+/// and Windows (where `fc-list` is absent) and tested on all platforms.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+pub fn find_family_in_dirs(family: &str, dirs: &[std::path::PathBuf]) -> Vec<Vec<u8>> {
+    if family.is_empty() || family.contains([':', ',', '\\', '\0']) {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    for dir in dirs {
+        if dir.is_dir() {
+            collect_font_files(dir, 2, &mut files);
+        }
+    }
+    files.sort();
+    files.dedup();
+    let mut out = Vec::new();
+    for p in files {
+        if out.len() >= 24 {
+            break;
+        }
+        if !std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() < (16 << 20)) {
+            continue;
+        }
+        // Inspect only the SFNT header + `name` table before reading the full file.
+        if !font_file_matches_family(&p, family) {
+            continue;
+        }
+        let Ok(mut bytes) = std::fs::read(&p) else {
+            continue;
+        };
+        if bytes.len() >= (16 << 20) {
+            continue;
+        }
+        mend(&mut bytes);
+        out.push(bytes);
+    }
+    out
 }
 
 /// Marks a slanted face as slanted, when its tables do not: a face with a
@@ -65,42 +312,74 @@ pub fn mend(font: &mut [u8]) -> bool {
     true
 }
 
-/// The files of a family installed on this computer, as fontconfig lists
-/// them, each read and mended. Nothing when there is no fontconfig to
-/// ask, or the family is not installed: Rune then looks for it itself.
+/// The files of a family installed on this computer, each read and mended.
+/// On Linux this asks `fc-list`; on macOS and Windows it scans the OS font
+/// directories directly and matches TrueType/OpenType `name` tables.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn of_family(family: &str) -> Vec<Vec<u8>> {
     // Reject fontconfig pattern syntax marks while allowing hyphens in family names.
     if family.is_empty() || family.contains([':', ',', '\\', '\0']) {
         return Vec::new();
     }
-    let Ok(out) = std::process::Command::new("fc-list")
-        .arg("--format=%{file}\n")
-        .arg(format!(":family={family}"))
-        .output()
-    else {
-        return Vec::new();
-    };
-    let mut paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-        .collect();
-    paths.sort();
-    paths.dedup();
-    // a family is a handful of faces: more than that, or a very large file, is not a text family to load whole
-    paths
-        .into_iter()
-        .take(24)
-        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() < (16 << 20)))
-        .filter_map(|p| std::fs::read(p).ok())
-        .filter(|b| b.len() < (16 << 20))
-        .map(|mut b| {
-            mend(&mut b);
-            b
-        })
-        .collect()
+    #[cfg(target_os = "macos")]
+    {
+        let mut dirs = vec![
+            std::path::PathBuf::from("/System/Library/Fonts"),
+            std::path::PathBuf::from("/Library/Fonts"),
+        ];
+        if let Some(home) = crate::api::home_dir() {
+            dirs.push(home.join("Library/Fonts"));
+        }
+        return find_family_in_dirs(family, &dirs);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut dirs = Vec::new();
+        if let Some(win) = std::env::var_os("WINDIR").or_else(|| std::env::var_os("SystemRoot")) {
+            dirs.push(std::path::PathBuf::from(win).join("Fonts"));
+        } else {
+            dirs.push(std::path::PathBuf::from("C:\\Windows\\Fonts"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(std::path::PathBuf::from(local).join("Microsoft\\Windows\\Fonts"));
+        }
+        return find_family_in_dirs(family, &dirs);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let Ok(out) = std::process::Command::new("fc-list")
+            .arg("--format=%{file}\n")
+            .arg(format!(":family={family}"))
+            .output()
+        else {
+            return Vec::new();
+        };
+        let mut paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect();
+        paths.sort();
+        paths.dedup();
+        // a family is a handful of faces: more than that, or a very large file, is not a text family to load whole
+        paths
+            .into_iter()
+            .take(24)
+            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() < (16 << 20)))
+            .filter_map(|p| std::fs::read(p).ok())
+            .filter(|b| b.len() < (16 << 20))
+            .map(|mut b| {
+                mend(&mut b);
+                b
+            })
+            .collect()
+    }
+}
+
+/// Lowercase hex SHA-256 digest of `data`, delegating to `api::sha256_hex`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    crate::api::sha256_hex(data)
 }
 
 /// Where the fonts fetched from a ship are kept: beside the app's own
@@ -113,22 +392,12 @@ pub fn kept_dir() -> Option<std::path::PathBuf> {
 
 /// Whether these bytes are the face of this id: Talon names a font's
 /// file by its sha256, and a file that is not its name is not taken.
-/// Off Unix there is no hash in the build, and the font's own tables are
-/// the only check, as in a browser with no `crypto.subtle`.
-// ponytail: off Unix a fetched font is not checked against its hash, since the build has no hash there. ring built for Windows too is the fix
+/// Verified identically on every platform using pure-Rust SHA-256.
 pub fn is_face(id: &str, bytes: &[u8]) -> bool {
-    if id.len() != 64 || bytes.len() < 12 {
+    if id.len() != 64 || bytes.len() < 12 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
-    #[cfg(unix)]
-    {
-        let sum: String = ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect();
-        sum == id
-    }
-    #[cfg(not(unix))]
-    {
-        id.bytes().all(|b| b.is_ascii_hexdigit())
-    }
+    sha256_hex(bytes).eq_ignore_ascii_case(id)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -241,13 +510,17 @@ mod tests {
         assert!(!mend(&mut huge_off));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_fetched_face_is_kept_only_when_it_is_its_name() {
         let dir = std::env::temp_dir().join(format!("lattice-rune-fonts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let bytes = font(0x40, 0, 0);
-        let id: String = ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let id = sha256_hex(&bytes);
+        #[cfg(unix)]
+        {
+            let ring_id: String = ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(id, ring_id);
+        }
         let other = "0".repeat(64);
         assert_eq!(missing_at(&dir, &[id.clone(), other.clone()]), [id.clone(), other.clone()]);
         assert!(keep_at(&dir, &other, &bytes).is_err(), "bytes under another name are refused");
@@ -257,6 +530,85 @@ mod tests {
         // a kept file changed on disk is not handed to Rune
         std::fs::write(dir.join(format!("{id}.font")), b"something else entirely").unwrap();
         assert!(kept_at(&dir, &[id]).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pure_rust_sha256_matches_nist_vectors() {
+        assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // 56-byte boundary triggers the two-block padding path.
+        assert_eq!(
+            sha256_hex(&[b'a'; 56]),
+            "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+        );
+        assert!(!is_face(&sha256_hex(b"short"), b"short"), "rejects buffers shorter than 12 bytes");
+        assert!(is_face(&sha256_hex(b"twelve bytes!"), b"twelve bytes!"));
+        assert!(!is_face(&"a".repeat(64), b"twelve bytes!"));
+    }
+
+    /// Builds a minimal SFNT font with a `name` table containing one family record
+    /// (`platform_id = 3` for UTF-16BE Windows, `platform_id = 1` for MacRoman).
+    fn font_with_name(family: &str, platform_id: u16, name_id: u16) -> Vec<u8> {
+        let string_bytes: Vec<u8> = if platform_id == 3 {
+            family.encode_utf16().flat_map(u16::to_be_bytes).collect()
+        } else {
+            family.as_bytes().to_vec()
+        };
+        let mut name_tbl = Vec::new();
+        name_tbl.extend_from_slice(&0u16.to_be_bytes()); // format
+        name_tbl.extend_from_slice(&1u16.to_be_bytes()); // count
+        name_tbl.extend_from_slice(&18u16.to_be_bytes()); // stringOffset (6 + 12)
+        name_tbl.extend_from_slice(&platform_id.to_be_bytes());
+        name_tbl.extend_from_slice(&1u16.to_be_bytes()); // encodingID
+        name_tbl.extend_from_slice(&0x0409u16.to_be_bytes()); // languageID
+        name_tbl.extend_from_slice(&name_id.to_be_bytes());
+        name_tbl.extend_from_slice(&(string_bytes.len() as u16).to_be_bytes());
+        name_tbl.extend_from_slice(&0u16.to_be_bytes()); // offset in storage
+        name_tbl.extend_from_slice(&string_bytes);
+
+        let mut f = vec![0u8; 12 + 16];
+        f[..4].copy_from_slice(b"\x00\x01\x00\x00");
+        f[4..6].copy_from_slice(&1u16.to_be_bytes());
+        let off = f.len() as u32;
+        f[12..16].copy_from_slice(b"name");
+        f[20..24].copy_from_slice(&off.to_be_bytes());
+        f[24..28].copy_from_slice(&(name_tbl.len() as u32).to_be_bytes());
+        f.extend_from_slice(&name_tbl);
+        f
+    }
+
+    #[test]
+    fn find_family_in_dirs_matches_name_tables_and_filename_fallback() {
+        let dir = std::env::temp_dir().join(format!("lattice-rune-fontscan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let f_win = font_with_name("Berkeley Mono", 3, 1);
+        let f_mac = font_with_name("Berkeley Mono", 1, 16);
+        let f_other = font_with_name("Inter", 3, 1);
+        let f_fallback = font(0b1100_0000, 0, -16 << 16); // no `name` table, oblique flag needs mend
+        std::fs::write(dir.join("a.otf"), &f_win).unwrap();
+        std::fs::write(dir.join("sub/b.ttf"), &f_mac).unwrap();
+        std::fs::write(dir.join("c.ttf"), &f_other).unwrap();
+        std::fs::write(dir.join("BerkeleyMono-Oblique.otf"), &f_fallback).unwrap();
+        std::fs::write(dir.join("readme.txt"), b"Berkeley Mono").unwrap();
+
+        let found = find_family_in_dirs("Berkeley Mono", std::slice::from_ref(&dir));
+        assert_eq!(found.len(), 3, "matched UTF-16BE name, MacRoman preferred name, and filename fallback, excluding Inter and txt");
+        assert!(found.iter().any(|b| b == &f_win));
+        assert!(found.iter().any(|b| b == &f_mac));
+        // The oblique fallback face should have been mended.
+        let mut expected_mended = f_fallback.clone();
+        assert!(mend(&mut expected_mended));
+        assert!(found.iter().any(|b| b == &expected_mended));
+
+        let inter = find_family_in_dirs("Inter", std::slice::from_ref(&dir));
+        assert_eq!(inter.len(), 1);
+        assert!(find_family_in_dirs("Nonexistent Font", std::slice::from_ref(&dir)).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
