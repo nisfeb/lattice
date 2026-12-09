@@ -28,16 +28,17 @@ INDEX = """<!doctype html>
 <div id="status">Loading…</div>
 <script type="module">
 const status = document.querySelector('#status');
-if (!navigator.gpu) {
-    // this client draws with WebGPU and has no other way to draw
-    status.innerHTML = 'This browser has no WebGPU, which this version of lattice draws with. <a id="classic" href="/apps/lattice/app">Open lattice in the usual web client</a>.';
+if (!navigator.gpu || typeof WebAssembly.Suspending !== 'function') {
+    // this client draws with WebGPU and suspends async requests with JSPI
+    status.innerHTML = 'This browser lacks WebGPU or WebAssembly JSPI, which this version of lattice requires. <a id="classic" href="/apps/lattice/app">Open lattice in the usual web client</a>.';
 } else {
     try {
-        const { default: init } = await import('./app');
+        const { default: init, boot } = await import('./app');
         const parts = await Promise.all([...Array(PIECES).keys()].map((i) => import('./w' + i)));
         const gz = Uint8Array.from(atob(parts.map((p) => p.default).join('')), (c) => c.charCodeAt(0));
         const wasm = await new Response(new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
         await init({ module_or_path: wasm });
+        await boot();
         status.remove();
     } catch (error) {
         status.textContent = String(error);
@@ -54,10 +55,13 @@ def pages(web, piece):
     app = open(os.path.join(web, 'app.js'), encoding='utf-8').read()
     snippets = {}
     for root, _, files in os.walk(os.path.join(web, 'snippets')):
-        for f in files:
+        for f in sorted(files):
             if f.endswith('.js'):
                 rel = './' + os.path.relpath(os.path.join(root, f), web).replace(os.sep, '/')
-                name = 's-' + re.sub(r'[^a-z0-9]+', '-', f[:-3].lower()).strip('-')
+                rel_parts = os.path.relpath(os.path.join(root, f), os.path.join(web, 'snippets')).replace(os.sep, '/').split('/')
+                crate = re.sub(r'-[0-9a-f]{16}$', '', rel_parts[0]) if len(rel_parts) > 1 else ''
+                stem = '-'.join(p for p in (crate, f[:-3]) if p)
+                name = 's-' + re.sub(r'[^a-z0-9]+', '-', stem.lower()).strip('-')
                 assert name not in [n for n, _ in snippets.values()], 'two snippets with one name: ' + name
                 snippets[rel] = (name, open(os.path.join(root, f), encoding='utf-8').read())
     for rel, (name, text) in snippets.items():

@@ -773,7 +773,8 @@ self.onmessage = async (e) => {
 
 /// Browser (`wasm32`) bridge that dispatches an OpenSCAD WASM render inside a
 /// Web Worker over `/apps/lattice/scad/openscad.wasm`, `openscad.js`, and
-/// Liberation fonts.
+/// Liberation fonts. Polls `cancel` every 50 ms so superseded renders terminate
+/// their Worker and release the JSPI task fiber immediately.
 #[cfg(target_arch = "wasm32")]
 pub fn run_web_worker(
     wasm_url: &str,
@@ -783,15 +784,23 @@ pub fn run_web_worker(
     args: &[String],
     out: &str,
     timeout_ms: u32,
-) -> Result<js_sys::Promise, String> {
+    cancel: &Cancel,
+) -> Result<(js_sys::Promise, wasm_bindgen::closure::Closure<dyn Fn() -> bool>), String> {
+    let cancel_cl = cancel.clone();
+    let is_cancelled = wasm_bindgen::closure::Closure::wrap(Box::new(move || cancel_cl.is_cancelled()) as Box<dyn Fn() -> bool>);
     let bridge = js_sys::Function::new_with_args(
-        "workerSrc, wasmUrl, jsUrl, fontsConf, fontUrls, files, args, out, timeoutMs",
+        "workerSrc, wasmUrl, jsUrl, fontsConf, fontUrls, files, args, out, timeoutMs, isCancelled",
         r#"
         return (async () => {
+          const checkCancel = () => { try { return Boolean(isCancelled && isCancelled()); } catch { return false; } };
+          if (checkCancel()) return { rc: -1, log: [], data: null, cancelled: true, error: false, ms: 0 };
           const get = async (u) => {
             let c = null;
             try { c = await caches.open('lattice-scad'); const h = await c.match(u); if (h) return h; } catch {}
-            const r = await fetch(u, { credentials: 'same-origin' });
+            const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+            const fetchTm = ctrl ? setTimeout(() => ctrl.abort(), 30000) : null;
+            const r = await fetch(u, ctrl ? { credentials: 'same-origin', signal: ctrl.signal } : { credentials: 'same-origin' })
+              .finally(() => { if (fetchTm) clearTimeout(fetchTm); });
             if (c && r.ok && /immutable/.test(r.headers.get('cache-control') || '')) {
               const b = await r.arrayBuffer();
               const copy = () => new Response(b, { headers: { 'content-type': r.headers.get('content-type') || '' } });
@@ -801,12 +810,14 @@ pub fn run_web_worker(
             return r;
           };
           const [rw, rj] = await Promise.all([get(wasmUrl), get(jsUrl)]);
+          if (checkCancel()) return { rc: -1, log: [], data: null, cancelled: true, error: false, ms: 0 };
           if (!rw.ok) throw new Error('openscad.wasm answered ' + rw.status);
           if (!rj.ok) throw new Error('openscad.js answered ' + rj.status);
           const mod = await WebAssembly.compile(await rw.arrayBuffer());
           const glue = URL.createObjectURL(new Blob([await rj.text()], { type: 'text/javascript' }));
           const ff = [];
           for (const [n, u] of fontUrls) {
+            if (checkCancel()) { URL.revokeObjectURL(glue); return { rc: -1, log: [], data: null, cancelled: true, error: false, ms: 0 }; }
             try { const r = await get(u); if (r.ok) ff.push(['/fonts/' + n, new Uint8Array(await r.arrayBuffer())]); } catch {}
           }
           if (ff.length) ff.push(['/fonts/fonts.conf', fontsConf]);
@@ -814,8 +825,21 @@ pub fn run_web_worker(
           return await new Promise((resolve) => {
             const w = new Worker(wurl, { type: 'module' });
             const t0 = performance.now();
-            const finish = (res) => { clearTimeout(tm); w.terminate(); URL.revokeObjectURL(glue); URL.revokeObjectURL(wurl); resolve({ ms: Math.round(performance.now() - t0), ...res }); };
+            let settled = false;
+            const finish = (res) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(tm);
+              clearInterval(pollCancel);
+              w.terminate();
+              URL.revokeObjectURL(glue);
+              URL.revokeObjectURL(wurl);
+              resolve({ ms: Math.round(performance.now() - t0), ...res });
+            };
             const tm = setTimeout(() => finish({ rc: -1, log: ['stopped after ' + Math.round(timeoutMs / 1000) + ' s'], data: null, timed_out: true, error: false }), timeoutMs);
+            const pollCancel = setInterval(() => {
+              if (checkCancel()) finish({ rc: -1, log: [], data: null, cancelled: true, error: false });
+            }, 50);
             w.onmessage = (e) => finish(e.data);
             w.onerror = (e) => finish({ rc: -1, log: ['ERROR: worker failed: ' + (e.message || 'unknown')], data: null, error: true });
             w.postMessage({ glue, mod, files: ff.concat(files), args, out });
@@ -838,11 +862,12 @@ pub fn run_web_worker(
         args_js,
         wasm_bindgen::JsValue::from_str(out),
         wasm_bindgen::JsValue::from_f64(f64::from(timeout_ms)),
+        is_cancelled.as_ref().clone(),
     ] {
         call_args.push(&v);
     }
     let val = bridge.apply(&wasm_bindgen::JsValue::NULL, &call_args).map_err(|_| "failed to start OpenSCAD worker".to_owned())?;
-    Ok(js_sys::Promise::from(val))
+    Ok((js_sys::Promise::from(val), is_cancelled))
 }
 
 /// A part as triangles: nine numbers a triangle, and the box it fills.
@@ -1081,8 +1106,82 @@ fn execute_backend(files: &[(String, String)], main: &str, ext: &str, opts: &Run
 }
 
 #[cfg(target_arch = "wasm32")]
-fn execute_backend(_files: &[(String, String)], _main: &str, _ext: &str, _opts: &RunOpts<'_>) -> Result<Ran, String> {
-    Err("OpenSCAD in the browser runs asynchronously via the Web Worker bridge".into())
+fn execute_backend(files: &[(String, String)], main: &str, ext: &str, opts: &RunOpts<'_>) -> Result<Ran, String> {
+    if opts.cancel.is_cancelled() {
+        return Ok(Ran { log: Vec::new(), data: None, ms: 0, timed_out: false, cancelled: true, ok: false });
+    }
+    if !rune::task::can_wait() {
+        return Err("OpenSCAD Web Worker requires an active JSPI task fiber".into());
+    }
+    if let Some(st) = opts.status {
+        if !st.ready() {
+            return Err("the OpenSCAD WASM runtime is not installed on your ship (install it in Settings)".into());
+        }
+    }
+    let hash_of = |name: &str| opts.status.and_then(|s| s.files.as_ref()).and_then(|f| f.get(name)).map(String::as_str);
+    let url_of = |name: &str| -> String {
+        if let Some(c) = opts.conn {
+            c.scad_file_url(name, hash_of(name))
+        } else {
+            format!("/apps/lattice/scad/{name}")
+        }
+    };
+    let wasm_url = url_of("openscad.wasm");
+    let js_url = url_of("openscad.js");
+    let font_urls: Vec<(String, String)> = FONT_FILES
+        .iter()
+        .filter(|&&n| opts.status.and_then(|s| s.files.as_ref()).is_none_or(|f| f.contains_key(n)))
+        .map(|&n| (n.to_owned(), url_of(n)))
+        .collect();
+    let out_virtual = format!("/out.{ext}");
+    let mut args = vec![
+        main.to_owned(),
+        "-o".to_owned(),
+        out_virtual.clone(),
+        "--export-format".to_owned(),
+        if ext == "stl" { "binstl".to_owned() } else { ext.to_owned() },
+    ];
+    for d in opts.defs {
+        args.push("-D".to_owned());
+        args.push(d.clone());
+    }
+    let timeout_ms = opts.timeout.as_millis().min(u32::MAX as u128) as u32;
+    let (promise, _cancel_guard) = run_web_worker(&wasm_url, &js_url, &font_urls, files, &args, &out_virtual, timeout_ms, opts.cancel)?;
+    let val = rune::task::wait(&promise)
+        .ok_or_else(|| "OpenSCAD Web Worker suspended outside fiber".to_owned())?
+        .map_err(|e| e.as_string().unwrap_or_else(|| "OpenSCAD Web Worker failed".to_owned()))?;
+    let get = |k: &str| js_sys::Reflect::get(&val, &wasm_bindgen::JsValue::from_str(k)).unwrap_or(wasm_bindgen::JsValue::UNDEFINED);
+    if opts.cancel.is_cancelled() || get("cancelled").as_bool().unwrap_or(false) {
+        return Ok(Ran { log: Vec::new(), data: None, ms: 0, timed_out: false, cancelled: true, ok: false });
+    }
+    let rc = get("rc").as_f64().unwrap_or(-1.0) as i32;
+    let ms = get("ms").as_f64().unwrap_or(0.0).max(0.0) as u128;
+    let timed_out = get("timed_out").as_bool().unwrap_or(false);
+    let err_flag = get("error").as_bool().unwrap_or(false);
+    let mut log = Vec::new();
+    let log_val = get("log");
+    if js_sys::Array::is_array(&log_val) {
+        let arr = js_sys::Array::from(&log_val);
+        for i in 0..arr.length() {
+            if let Some(s) = arr.get(i).as_string() {
+                log.push(s);
+            }
+        }
+    }
+    let data_val = get("data");
+    let data = if !data_val.is_null() && !data_val.is_undefined() {
+        let bytes = js_sys::Uint8Array::new(&data_val);
+        if u64::from(bytes.byte_length()) <= MAX_OUT {
+            Some(bytes.to_vec())
+        } else {
+            log.push(format!("ERROR: the part file is over {} MB and was not read", MAX_OUT >> 20));
+            None
+        }
+    } else {
+        None
+    };
+    let ok = !timed_out && !err_flag && rc == 0 && data.is_some();
+    Ok(Ran { log, data, ms, timed_out, cancelled: false, ok })
 }
 
 /// Draws a page with explicit trust, `-D` defines, cancellation, and WASM runtime support.

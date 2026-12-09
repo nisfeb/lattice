@@ -170,14 +170,48 @@ fn notify_tx() -> Option<&'static std::sync::mpsc::SyncSender<NotifyJob>> {
     .as_ref()
 }
 
+/// Requests browser notification permission on `wasm32` (intended for user gestures).
+#[cfg(target_arch = "wasm32")]
+pub fn request_permission() {
+    if web_sys::Notification::permission() == web_sys::NotificationPermission::Default {
+        let _ = web_sys::Notification::request_permission();
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn show_browser(title: &str, body: &str) {
+    let opts = web_sys::NotificationOptions::new();
+    opts.set_body(body);
+    let _ = web_sys::Notification::new_with_options(title, &opts);
+}
+
 /// Raises a system notification on a single background worker: the first of
 /// this system's notifiers that runs. One that cannot be raised is not
 /// said, since the app's own line says the same thing. A debug build
 /// runs the program `LATTICE_NOTIFIER` names in their place, with the
 /// title and the body as its two arguments, for a check with no desktop.
+/// On `wasm32` this raises a browser Notification when permission is granted
+/// (or requests permission when it is still at the default state).
 pub fn show(title: &str, body: &str) {
     #[cfg(target_arch = "wasm32")]
-    let _ = (title, body);
+    {
+        let (title, body) = (text(title, TITLE_MAX), text(body, BODY_MAX));
+        match web_sys::Notification::permission() {
+            web_sys::NotificationPermission::Granted => show_browser(&title, &body),
+            web_sys::NotificationPermission::Default => {
+                if let Ok(promise) = web_sys::Notification::request_permission() {
+                    wasm_bindgen_futures::spawn_local(async move {
+                        if let Ok(val) = wasm_bindgen_futures::JsFuture::from(promise).await
+                            && val.as_string().as_deref() == Some("granted")
+                        {
+                            show_browser(&title, &body);
+                        }
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let job = NotifyJob {

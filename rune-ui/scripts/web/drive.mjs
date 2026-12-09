@@ -13,8 +13,9 @@ const mod = process.env.PUPPETEER_MODULE || 'puppeteer-core';
 const loaded = await import(mod.startsWith('/') ? path.join(mod, 'lib/puppeteer/puppeteer-core.js') : mod);
 const puppeteer = loaded.default || loaded;
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'lr-drive-'));
+const executablePath = process.env.CHROMIUM_PATH || ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/usr/bin/brave', '/usr/bin/brave-browser'].find((p) => fs.existsSync(p)) || '/usr/bin/chromium';
 const browser = await puppeteer.launch({
-  executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', headless: true, userDataDir: profile,
+  executablePath, headless: true, userDataDir: profile,
   args: ['--no-sandbox', '--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-angle=vulkan', '--window-size=1100,700'],
   defaultViewport: { width: 1100, height: 700 },
 });
@@ -34,6 +35,7 @@ try {
   }
   for (const s of [{ goto: url }, ...JSON.parse(fs.readFileSync(stepsFile, 'utf8'))]) {
     if (s.goto) await page.goto(s.goto, { waitUntil: 'load' });
+    if (s.viewport) await page.setViewport({ width: s.viewport[0], height: s.viewport[1] });
     if (s.reload) await page.reload({ waitUntil: 'load' });
     if (s.wait) await new Promise((r) => setTimeout(r, s.wait));
     if (s.click) await page.mouse.click(s.click[0], s.click[1]);

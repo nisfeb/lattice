@@ -704,8 +704,12 @@ const DRAWING_SIDE: u32 = 4096;
 /// The most text, in bytes, a drawing may be once inflated.
 const DRAWING_TEXT: usize = 32 << 20;
 
-/// How many elements a drawing may hold open at once. The thread that draws has a stack sized for this
-/// (`DRAWER_STACK`) with room to spare in a debug build.
+/// How many elements a drawing may hold open at once. Native draws on a dedicated
+/// thread (`DRAWER_STACK` = 256 MiB); `wasm32` draws on the browser's smaller stack
+/// so its nesting cap is lowered to prevent stack overflow on hostile SVGs.
+#[cfg(target_arch = "wasm32")]
+const DRAWING_DEPTH: usize = 128;
+#[cfg(not(target_arch = "wasm32"))]
 const DRAWING_DEPTH: usize = 1024;
 
 /// The stack of the thread that draws, in bytes. It is address space that is used only as a drawing needs it.
@@ -823,13 +827,16 @@ impl DrawGen {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 type DrawJob = (u64, Box<dyn FnOnce() + Send>);
 
+#[cfg(not(target_arch = "wasm32"))]
 struct Drawer {
     tx: std::sync::mpsc::SyncSender<DrawJob>,
     epoch: DrawGen,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drawer {
     fn new_with_gen(cap: usize, stack: usize, epoch: DrawGen) -> Drawer {
         let (tx, rx) = std::sync::mpsc::sync_channel::<DrawJob>(cap);
@@ -863,19 +870,27 @@ impl Drawer {
     }
 }
 
-/// Draws drawings on one thread of its own, with a stack made for `DRAWING_DEPTH`, and hands each result to
-/// `done` there. The caller is not held for the drawing: a drawing that is costly holds only the drawings after it.
-/// `done` is not called for bytes that are no drawing (`is_drawing`), or when the bounded queue is full, which
-/// returns `false` immediately without blocking the caller. Queued jobs from an earlier generation (`draw_cancel`)
-/// are skipped before rendering.
+/// Draws drawings on one thread of its own on native targets (or inline on `wasm32`,
+/// where OS threads are unsupported), with a stack made for `DRAWING_DEPTH`, and hands
+/// each result to `done`. `done` is not called for bytes that are no drawing
+/// (`is_drawing`), or when the bounded queue is full.
 pub fn draw_later(bytes: Vec<u8>, done: impl FnOnce(Result<(u32, u32, Vec<u8>), String>) + Send + 'static) -> bool {
-    use std::sync::OnceLock;
-    static DRAWER: OnceLock<Drawer> = OnceLock::new();
     if !is_drawing(&bytes) {
         return false;
     }
-    let drawer = DRAWER.get_or_init(|| Drawer::new_with_gen(DRAW_QUEUE_CAP, DRAWER_STACK, DrawGen::Global(&DRAW_GEN)));
-    drawer.submit(bytes, done)
+    #[cfg(target_arch = "wasm32")]
+    {
+        let out = drawing(&bytes).unwrap_or_else(|| Err("the drawing could not be drawn".to_owned()));
+        done(out);
+        true
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::OnceLock;
+        static DRAWER: OnceLock<Drawer> = OnceLock::new();
+        let drawer = DRAWER.get_or_init(|| Drawer::new_with_gen(DRAW_QUEUE_CAP, DRAWER_STACK, DrawGen::Global(&DRAW_GEN)));
+        drawer.submit(bytes, done)
+    }
 }
 
 /// Maximum nesting depth for sub-SVGs embedded via `data:image/svg+xml`.

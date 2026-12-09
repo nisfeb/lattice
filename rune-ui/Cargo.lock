@@ -2005,7 +2005,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-rune"
-version = "1.0.55"
+version = "1.0.56"
 dependencies = [
  "anyrender",
  "anyrender_vello_cpu",
@@ -2030,6 +2030,7 @@ dependencies = [
  "urb-gateway",
  "ureq",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
 ]
 
