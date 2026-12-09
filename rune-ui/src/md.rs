@@ -105,13 +105,20 @@ pub fn html_made(src: &str) -> String {
             Event::Start(Tag::TableCell) => cell += 1,
             // a tag left open, or closed and never opened, is not made into a mark with no partner
             Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::TableCell | TagEnd::Item) => {
-                // each name's openings less its closings, counted once: a paragraph of many tags is not counted through for each of them
-                let mut open: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
-                for p in &pairs {
-                    *open.entry(p.1.as_str()).or_default() += if p.2 { -1 } else { 1 };
+                // Match each closing tag against the most recent open tag of the same kind so
+                // reversed pairs like `</b>foo<b>` never falsely match.
+                let mut stacks: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+                let mut matched = vec![false; pairs.len()];
+                for (idx, (_, name, closes, _)) in pairs.iter().enumerate() {
+                    if !closes {
+                        stacks.entry(name.as_str()).or_default().push(idx);
+                    } else if let Some(open_idx) = stacks.get_mut(name.as_str()).and_then(Vec::pop) {
+                        matched[open_idx] = true;
+                        matched[idx] = true;
+                    }
                 }
-                for (range, name, _, with) in &pairs {
-                    if open.get(name.as_str()) == Some(&0) {
+                for (idx, (range, _, _, with)) in pairs.iter().enumerate() {
+                    if matched[idx] {
                         swaps.push((range.clone(), (*with).to_owned()));
                     }
                 }
@@ -248,6 +255,21 @@ pub fn shallow(src: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// Escapes `[`, `]`, and `\` inside a wikilink display label so `[label](lattice:...)` never breaks.
+fn escape_wiki_label(s: &str) -> String {
+    if !s.contains(['[', ']', '\\']) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        if matches!(ch, '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Expands `[[name]]` and `[[name|label]]` in a prose segment outside code.
 fn expand_wikilinks<'a>(piece: &str, ghost: &dyn Fn(&str) -> bool, dname: &dyn Fn(&str) -> Option<&'a str>, out: &mut String) {
     let mut rest = piece;
@@ -268,16 +290,16 @@ fn expand_wikilinks<'a>(piece: &str, ghost: &dyn Fn(&str) -> bool, dname: &dyn F
             None => (inner.trim(), None),
         };
         let shown_raw = explicit.unwrap_or(name);
-        if name.is_empty() || shown_raw.is_empty() || inner.contains('[') {
+        if name.is_empty() || shown_raw.is_empty() || name.contains('[') || inner.contains("[[") {
             out.push_str(&rest[..a + 2]);
             rest = &rest[a + 2..];
             continue;
         }
         let resolved = crate::api::wiki_target(name).map(|rn| rn.name);
         let key = resolved.as_deref().unwrap_or(name);
-        let shown = explicit.or_else(|| dname(key)).unwrap_or(name);
+        let shown = escape_wiki_label(explicit.or_else(|| dname(key)).unwrap_or(name));
         out.push_str(&rest[..a]);
-        let label = if ghost(key) { format!("*{shown}*") } else { shown.to_owned() };
+        let label = if ghost(key) { format!("*{shown}*") } else { shown };
         out.push_str(&format!("[{label}]({WIKI}{})", crate::api::enc(name).replace("%2F", "/")));
         rest = &rest[a + 4 + z..];
     }
@@ -374,33 +396,99 @@ pub fn wikilinks_named<'a>(src: &str, ghost: &dyn Fn(&str) -> bool, dname: &dyn 
     out
 }
 
-/// The sources of a page's images, `![alt](src)`, each once, in order.
-/// Fenced code is passed over.
+/// Extracts `src` attribute values from `<img ...>` tags inside raw HTML, ignoring HTML comments.
+fn html_img_srcs(html: &str, out: &mut Vec<String>) {
+    let mut i = 0;
+    let bytes = html.as_bytes();
+    while i < bytes.len() {
+        let Some(lt) = html[i..].find('<') else { break };
+        let at = i + lt;
+        let rest = &html[at..];
+        if rest.starts_with("<!--") {
+            i = rest.find("-->").map_or(html.len(), |e| at + e + 3);
+            continue;
+        }
+        let Some(end) = crate::odf::tag_end(html, at) else { break };
+        let tag = &html[at..end];
+        i = end;
+        let after_lt = &tag.as_bytes()[1..];
+        if !(after_lt.len() >= 4
+            && after_lt[..3].eq_ignore_ascii_case(b"img")
+            && after_lt[3].is_ascii_whitespace())
+        {
+            continue;
+        }
+        // Scan attributes inside `<img ...>` for `src=...`
+        let tb = tag.as_bytes();
+        let mut p = 4;
+        while p < tb.len() {
+            while p < tb.len() && (tb[p].is_ascii_whitespace() || tb[p] == b'/' || tb[p] == b'>') {
+                p += 1;
+            }
+            if p >= tb.len() {
+                break;
+            }
+            let a_start = p;
+            while p < tb.len() && !tb[p].is_ascii_whitespace() && !matches!(tb[p], b'=' | b'/' | b'>') {
+                p += 1;
+            }
+            let aname = &tag[a_start..p];
+            while p < tb.len() && tb[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if tb.get(p) != Some(&b'=') {
+                continue;
+            }
+            p += 1;
+            while p < tb.len() && tb[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p >= tb.len() {
+                break;
+            }
+            let val = if matches!(tb[p], b'"' | b'\'') {
+                let q = tb[p] as char;
+                let v_start = p + 1;
+                let Some(len) = tag[v_start..].find(q) else { break };
+                p = v_start + len + 1;
+                &tag[v_start..v_start + len]
+            } else {
+                let v_start = p;
+                while p < tb.len() && !tb[p].is_ascii_whitespace() && tb[p] != b'>' {
+                    p += 1;
+                }
+                &tag[v_start..p]
+            };
+            if aname.eq_ignore_ascii_case("src") {
+                let unescaped = val.trim().replace("&amp;", "&");
+                if !unescaped.is_empty() && !out.iter().any(|u| u == &unescaped) {
+                    out.push(unescaped);
+                }
+            }
+        }
+    }
+}
+
+/// The sources of a page's images (`![alt](src)` and raw HTML `<img src="...">`),
+/// each once, in order. Fenced code, indented code, and inline code spans are skipped.
 pub fn images(src: &str) -> Vec<String> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let mut out: Vec<String> = Vec::new();
-    let mut fenced = None;
-    for line in src.lines() {
-        if let Some(open) = fenced {
-            if fence_close(line, open) {
-                fenced = None;
+    for ev in Parser::new_ext(src, opts) {
+        match ev {
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                let u = dest_url.trim();
+                if !u.is_empty() && !out.iter().any(|x| x == u) {
+                    out.push(u.to_owned());
+                }
             }
-            continue;
-        }
-        if let Some(open) = fence_open(line) {
-            fenced = Some(open);
-            continue;
-        }
-        let mut rest = line;
-        while let Some(a) = rest.find("![") {
-            rest = &rest[a + 2..];
-            let Some(z) = rest.find("](") else { break };
-            let after = &rest[z + 2..];
-            let end = after.find(|c: char| c == ')' || c.is_whitespace()).unwrap_or(after.len());
-            let url = &after[..end];
-            if !url.is_empty() && !rest[..z].contains(']') && !out.iter().any(|u| u == url) {
-                out.push(url.to_owned());
+            Event::Html(h) | Event::InlineHtml(h) => {
+                if h.contains('<') {
+                    html_img_srcs(&h, &mut out);
+                }
             }
-            rest = after;
+            _ => {}
         }
     }
     out
@@ -470,11 +558,23 @@ pub fn link_query(text: &str, caret: usize) -> Option<(usize, &str)> {
     ok.then_some((caret - q.len(), q))
 }
 
-/// The journal page for a whole date, `YYYY-MM-DD`.
+/// The journal page for a valid calendar date, `YYYY-MM-DD`.
 pub fn journal_day(q: &str) -> Option<String> {
     let b = q.as_bytes();
-    let date = b.len() == 10 && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
-    date.then(|| format!("journal/{q}"))
+    if !(b.len() == 10 && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() })) {
+        return None;
+    }
+    let y: u32 = q[0..4].parse().ok()?;
+    let m: u32 = q[5..7].parse().ok()?;
+    let d: u32 = q[8..10].parse().ok()?;
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let max_d = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => return None,
+    };
+    (1..=max_d).contains(&d).then(|| format!("journal/{q}"))
 }
 
 /// The pages a page links to, each once, in the order they come: wiki
@@ -1139,7 +1239,7 @@ fn emit_inline(line: &str, at: usize, marks: &[&MarkRange], out: &mut String) {
                             }
                         }
                         out.push_str("](");
-                        out.push_str(url);
+                        out.push_str(&crate::linkedit::escape_url(url));
                         out.push(')');
                     }
                     m => out.push_str(open(m)),
@@ -1977,5 +2077,31 @@ mod tests {
         assert!(remote("\\\\example.com/a.png"));
         assert!(remote("https:\\\\example.com/a.png"));
         assert!(!ship_image_ok("\\\\example.com/a.png"));
+    }
+
+    #[test]
+    fn phase3d_html_images_inline_code_brackets_html_made_and_journal_dates() {
+        // HTML block and inline <img> tags are detected while inline code ![a](url) is ignored.
+        let src = "inline `![fake](https://evil.example/a.png)` and\n<div><img src=\"https://ok.example/pic.png\" alt=\"p\"></div>\n\n![real](https://ok.example/b_(1).png)\n";
+        assert_eq!(images(src), vec!["https://ok.example/pic.png", "https://ok.example/b_(1).png"]);
+
+        // Wikilink labels and display names containing `]` are escaped cleanly.
+        let linked = wikilinks_named("[[page|label [with] brackets]] and [[slug]]", &|_| false, &|n| (n == "slug").then_some("Title [2026]"));
+        assert!(linked.contains("[label \\[with\\] brackets](lattice:page)"), "{linked}");
+        assert!(linked.contains("[Title \\[2026\\]](lattice:slug)"), "{linked}");
+
+        // html_made does not falsely convert reversed tags like </b>foo<b> into bold Markdown.
+        assert_eq!(html_made("</b>foo<b>"), "</b>foo<b>");
+        assert_eq!(html_made("<b>foo</b>"), "**foo**");
+
+        // journal_day rejects invalid calendar dates like 2026-02-31 and non-leap 2025-02-29, accepts leap 2024-02-29.
+        assert_eq!(journal_day("2026-02-31"), None);
+        assert_eq!(journal_day("2025-02-29"), None);
+        assert_eq!(journal_day("2026-04-31"), None);
+        assert_eq!(journal_day("2024-02-29"), Some("journal/2024-02-29".to_owned()));
+
+        // emit_inline escapes parentheses in Mark::Link URLs.
+        let emitted = emit("click", &[rune::MarkRange::new(0..5, rune::Mark::Link("https://x.y/a_(b)".into()))], &[rune::Block::Paragraph], &[]);
+        assert_eq!(emitted, "[click](https://x.y/a_%28b%29)\n");
     }
 }

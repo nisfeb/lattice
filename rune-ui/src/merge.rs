@@ -172,6 +172,222 @@ pub fn safe(kind: &str, base: &str, mine: &str, theirs: &str) -> Option<Merged> 
     Some(walk(kind, base, mine, theirs)).filter(|w| w.1).map(|w| w.0)
 }
 
+/// Whether `kind` is a line-oriented text format that uses line-level 3-way auto-merge
+/// (ported from commit 199ab92f `looseKind` in `ui-src/lattice/35-pages.js`).
+/// Structured document formats (`fodt`, `fods`, `geojson`) keep strict single-span merge.
+pub fn loose_kind(kind: &str) -> bool {
+    !matches!(kind, "fodt" | "fods" | "geojson")
+}
+
+/// Three-way merge of one changed stretch on each side (ported from commit 199ab92f `spanMerge`).
+pub fn span_merge(b: &str, o: &str, t: &str, loose: bool) -> Option<String> {
+    if o == b || t == o {
+        return Some(t.to_owned());
+    }
+    if t == b {
+        return Some(o.to_owned());
+    }
+    fn span<'a>(b: &str, x: &'a str) -> (usize, usize, &'a str) {
+        let bb = b.as_bytes();
+        let xb = x.as_bytes();
+        let n = bb.len().min(xb.len());
+        let mut p = 0;
+        while p < n && bb[p] == xb[p] {
+            p += 1;
+        }
+        while p > 0 && (!b.is_char_boundary(p) || !x.is_char_boundary(p)) {
+            p -= 1;
+        }
+        let mut q = 0;
+        while q < n - p && bb[bb.len() - 1 - q] == xb[xb.len() - 1 - q] {
+            q += 1;
+        }
+        while q > 0 && (!b.is_char_boundary(bb.len() - q) || !x.is_char_boundary(xb.len() - q)) {
+            q -= 1;
+        }
+        (p, bb.len() - q, &x[p..xb.len() - q])
+    }
+    let a = span(b, o);
+    let c = span(b, t);
+    let join = |x: (usize, usize, &str), y: (usize, usize, &str)| -> String {
+        format!("{}{}{}{}{}", &b[..x.0], x.2, &b[x.1..y.0], y.2, &b[y.1..])
+    };
+    if a.1 < c.0 {
+        return Some(join(a, c));
+    }
+    if c.1 < a.0 {
+        return Some(join(c, a));
+    }
+    if !loose {
+        return None;
+    }
+    // Both inserted at the same point and deleted nothing.
+    if a.0 == a.1 && c.0 == c.1 && a.0 == c.0 {
+        if a.2.starts_with(c.2) {
+            return Some(o.to_owned());
+        }
+        if c.2.starts_with(a.2) {
+            return Some(t.to_owned());
+        }
+        if a.0 > 0 && b.as_bytes()[a.0 - 1] != b'\n' {
+            return None;
+        }
+        let sep = if c.2.ends_with('\n') { "" } else { "\n" };
+        return Some(format!("{}{}{}{}{}", &b[..a.0], c.2, sep, a.2, &b[a.0..]));
+    }
+    // Stretches meet at a boundary without sharing deleted text of `b`.
+    if a.1 == c.0 && a.0 < c.0 {
+        return Some(join(a, c));
+    }
+    if c.1 == a.0 && c.0 < a.0 {
+        return Some(join(c, a));
+    }
+    if a.0 == a.1 && a.0 == c.0 {
+        return Some(join(a, c));
+    }
+    if c.0 == c.1 && c.0 == a.0 {
+        return Some(join(c, a));
+    }
+    None
+}
+
+const MERGE_CELLS: usize = 4_000_000;
+
+/// Line-level hunks `(from, to, replacement_lines)` of `x` relative to `b`.
+fn line_hunks<'a>(b: &[&'a str], x: &[&'a str]) -> Option<Vec<(usize, usize, Vec<&'a str>)>> {
+    let n = b.len().min(x.len());
+    let mut p = 0;
+    while p < n && b[p] == x[p] {
+        p += 1;
+    }
+    let mut q = 0;
+    while q < n - p && b[b.len() - 1 - q] == x[x.len() - 1 - q] {
+        q += 1;
+    }
+    let bm = &b[p..b.len() - q];
+    let xm = &x[p..x.len() - q];
+    if bm.is_empty() || xm.is_empty() {
+        return Some(if !bm.is_empty() || !xm.is_empty() { vec![(p, p + bm.len(), xm.to_vec())] } else { Vec::new() });
+    }
+    if bm.len().saturating_mul(xm.len()) > MERGE_CELLS {
+        return None;
+    }
+    let w = xm.len() + 1;
+    let mut lcs = vec![0u32; (bm.len() + 1) * w];
+    for i in (0..bm.len()).rev() {
+        for j in (0..xm.len()).rev() {
+            lcs[i * w + j] = if bm[i] == xm[j] {
+                lcs[(i + 1) * w + j + 1] + 1
+            } else {
+                lcs[(i + 1) * w + j].max(lcs[i * w + j + 1])
+            };
+        }
+    }
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    let (mut hi, mut hj): (Option<usize>, usize) = (None, 0);
+    while i < bm.len() || j < xm.len() {
+        if i < bm.len() && j < xm.len() && bm[i] == xm[j] {
+            if let Some(start_i) = hi.take() {
+                out.push((p + start_i, p + i, xm[hj..j].to_vec()));
+            }
+            i += 1;
+            j += 1;
+            continue;
+        }
+        if hi.is_none() {
+            hi = Some(i);
+            hj = j;
+        }
+        if j < xm.len() && (i == bm.len() || lcs[i * w + j + 1] >= lcs[(i + 1) * w + j]) {
+            j += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(start_i) = hi {
+        out.push((p + start_i, p + i, xm[hj..j].to_vec()));
+    }
+    Some(out)
+}
+
+/// Line-level three-way auto-merge ported from commit 199ab92f (`merge3` in `35-pages.js`).
+/// Returns `Some(merged)` when both sides merge cleanly without conflict, or `None` on conflict.
+pub fn merge_lines(kind: &str, base: &str, mine: &str, theirs: &str) -> Option<String> {
+    if mine == base || theirs == mine {
+        return Some(theirs.to_owned());
+    }
+    if theirs == base {
+        return Some(mine.to_owned());
+    }
+    let loose = loose_kind(kind);
+    if !loose {
+        return span_merge(base, mine, theirs, false);
+    }
+    fn split(s: &str) -> Vec<&str> {
+        s.split_inclusive('\n').collect()
+    }
+    let (b, o, t) = (split(base), split(mine), split(theirs));
+    let (Some(ho), Some(ht)) = (line_hunks(&b, &o), line_hunks(&b, &t)) else {
+        return span_merge(base, mine, theirs, true);
+    };
+    let mut out = String::with_capacity(base.len().max(mine.len()).max(theirs.len()));
+    let (mut at, mut i, mut j) = (0usize, 0usize, 0usize);
+    while i < ho.len() || j < ht.len() {
+        let (from, mut to) = if j >= ht.len() || (i < ho.len() && ho[i].0 <= ht[j].0) {
+            (ho[i].0, ho[i].1)
+        } else {
+            (ht[j].0, ht[j].1)
+        };
+        let mut hm = Vec::new();
+        let mut ht_grp = Vec::new();
+        let mut grew = true;
+        while grew {
+            grew = false;
+            while i < ho.len() && ho[i].0 <= to {
+                to = to.max(ho[i].1);
+                hm.push(&ho[i]);
+                i += 1;
+                grew = true;
+            }
+            while j < ht.len() && ht[j].0 <= to {
+                to = to.max(ht[j].1);
+                ht_grp.push(&ht[j]);
+                j += 1;
+                grew = true;
+            }
+        }
+        let put = |hs: &[&(usize, usize, Vec<&str>)]| -> String {
+            let mut s = String::new();
+            let mut k = from;
+            for h in hs {
+                for l in &b[k..h.0] {
+                    s.push_str(l);
+                }
+                for l in &h.2 {
+                    s.push_str(l);
+                }
+                k = h.1;
+            }
+            for l in &b[k..to] {
+                s.push_str(l);
+            }
+            s
+        };
+        let base_part: String = b[from..to].concat();
+        let part = span_merge(&base_part, &put(&hm), &put(&ht_grp), true)?;
+        for l in &b[at..from] {
+            out.push_str(l);
+        }
+        out.push_str(&part);
+        at = to;
+    }
+    for l in &b[at..] {
+        out.push_str(l);
+    }
+    Some(out)
+}
+
 /// The merge whether it can be trusted or not.
 #[cfg(test)]
 fn merge3(kind: &str, base: &str, mine: &str, theirs: &str) -> Merged {
@@ -614,5 +830,33 @@ mod tests {
         // deleting all blocks via Pick::Theirs yields empty string, not "\n"
         let m4 = safe("md", "A.\n", "A mine.\n", "").unwrap();
         assert_eq!(m4.resolve(&[Pick::Theirs]), "");
+    }
+
+    #[test]
+    fn phase3d_line_level_3way_auto_merge() {
+        // Disjoint line edits inside the same paragraph merge cleanly.
+        let base = "line 1\nline 2\nline 3\nline 4\n";
+        let mine = "line 1 mine\nline 2\nline 3\nline 4\n";
+        let theirs = "line 1\nline 2\nline 3\nline 4 theirs\n";
+        assert_eq!(merge_lines("md", base, mine, theirs).as_deref(), Some("line 1 mine\nline 2\nline 3\nline 4 theirs\n"));
+
+        // Identical edits on the same line resolve cleanly without conflict.
+        assert_eq!(merge_lines("md", base, mine, mine).as_deref(), Some(mine));
+
+        // Overlapping edits to the same line return None (conflict).
+        let mine_c = "line 1\nline 2 mine\nline 3\nline 4\n";
+        let theirs_c = "line 1\nline 2 theirs\nline 3\nline 4\n";
+        assert_eq!(merge_lines("md", base, mine_c, theirs_c), None);
+
+        // Structured/strict kinds (geojson, fodt, fods) refuse same-point/adjacent insertions while loose kinds (md, text, gmi) merge them.
+        let b_adj = "alpha\n";
+        let m_adj = "alpha\nmine\n";
+        let t_adj = "alpha\ntheirs\n";
+        assert_eq!(merge_lines("geojson", b_adj, m_adj, t_adj), None);
+        assert_eq!(merge_lines("fodt", b_adj, m_adj, t_adj), None);
+        assert_eq!(merge_lines("fods", b_adj, m_adj, t_adj), None);
+        assert_eq!(merge_lines("md", b_adj, m_adj, t_adj).as_deref(), Some("alpha\ntheirs\nmine\n"));
+        assert!(merge_lines("text", b_adj, m_adj, t_adj).is_some());
+        assert!(merge_lines("gmi", b_adj, m_adj, t_adj).is_some());
     }
 }

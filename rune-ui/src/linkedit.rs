@@ -65,12 +65,43 @@ fn link_at(e: &TextEdit) -> Option<(usize, usize, String)> {
     })
 }
 
+/// Escapes `(` and `)` in a link URL so Markdown `[label](url)` and `md::exact` stay lossless.
+pub fn escape_url(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+    for ch in url.chars() {
+        match ch {
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Whether parentheses in `url` are balanced (no stray `(` or `)`).
+fn balanced_parens(url: &str) -> bool {
+    let mut depth = 0i32;
+    for b in url.bytes() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
 /// A link written as Markdown, `[label](address)`, and nothing else: how long its label is, and its address.
 pub fn literal(lit: &str) -> Option<(usize, &str)> {
     let inner = lit.strip_prefix('[')?.strip_suffix(')')?;
     let at = inner.rfind("](")?;
     let (label, url) = (&inner[..at], &inner[at + 2..]);
-    (!label.is_empty() && !url.is_empty() && !url.contains(char::is_whitespace) && !label.contains('\n')).then_some((label.len(), url))
+    (!label.is_empty() && !url.is_empty() && !url.contains(char::is_whitespace) && balanced_parens(url) && !label.contains('\n')).then_some((label.len(), url))
 }
 
 /// Opens the link the caret is in to its Markdown, with the caret left on the same letter.
@@ -144,7 +175,8 @@ pub fn close(e: &mut TextEdit, o: Open) {
             e.set_selection(o.start, o.start + 1);
             e.insert("");
             e.set_selection(o.start, o.start + clean);
-            e.set_link(Some(&url));
+            let safe_url = escape_url(&url);
+            e.set_link(Some(&safe_url));
         });
     }
     // a caret past the link moved back by what was taken out
@@ -356,5 +388,24 @@ mod tests {
         assert_eq!(e.text, "go a\\ now");
         assert_eq!(links(&e), vec![(3, 5, "http://v".to_owned())]);
         assert_eq!(e.focus, e.text.len());
+    }
+
+    #[test]
+    fn phase3d_link_url_parens_escaping_and_balanced_literal() {
+        assert_eq!(escape_url("https://en.wikipedia.org/wiki/Rust_(lang)"), "https://en.wikipedia.org/wiki/Rust_%28lang%29");
+        assert_eq!(literal("[Rust](https://en.wikipedia.org/wiki/Rust_(lang))"), Some((4, "https://en.wikipedia.org/wiki/Rust_(lang)")));
+        assert_eq!(literal("[bad](https://x.y/a(b)"), None, "unbalanced open paren rejected");
+        assert_eq!(literal("[bad](https://x.y/a)b)"), None, "unbalanced close paren rejected");
+
+        // Closing a link whose URL contains balanced parentheses escapes them cleanly.
+        let mut e = edit("see Rust now", vec![MarkRange::new(4..8, Mark::Link("https://u".into()))], 6);
+        let o = open(&mut e).unwrap();
+        let at = e.text.find("https://u").unwrap();
+        e.set_selection(at, at + 9);
+        e.insert("https://en.wikipedia.org/wiki/Rust_(lang)");
+        e.set_caret(e.text.len());
+        assert!(left(&e, o));
+        close(&mut e, o);
+        assert_eq!(links(&e), vec![(4, 8, "https://en.wikipedia.org/wiki/Rust_%28lang%29".to_owned())]);
     }
 }

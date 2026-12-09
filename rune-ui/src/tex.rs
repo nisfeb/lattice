@@ -256,13 +256,33 @@ pub fn clean(html: &str) -> String {
             i = rest.find("-->").map_or(html.len(), |e| at + e + 3);
             continue;
         }
+        // declarations (<!DOCTYPE ...>) and processing instructions (<?...?>) are dropped
+        if rest.starts_with("<!") || rest.starts_with("<?") {
+            i = tag_end(html, at).unwrap_or(html.len());
+            continue;
+        }
+        // A real HTML tag starts with `<letter` or `</letter` followed by tag-name chars and a delimiter.
+        // Bare `< ... >` runs in body text (e.g. `a < b`, `<x, y>`, `<1, 2>`) are preserved as escaped text.
+        let closing = rest.starts_with("</");
+        let name_start = if closing { 2 } else { 1 };
+        let name_rest = &rest[name_start..];
+        let name_len = name_rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b':' || *b == b'-').count();
+        let valid_tag_start = name_len > 0
+            && name_rest.as_bytes()[0].is_ascii_alphabetic()
+            && name_rest.as_bytes().get(name_len).is_none_or(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>');
+        if !valid_tag_start {
+            if dropping.is_none() {
+                out.push_str("&lt;");
+            }
+            i = at + 1;
+            continue;
+        }
         let Some(end) = tag_end(html, at) else {
             // an unfinished tag: nothing after it is kept
             return out;
         };
         let tag = &html[at..end];
-        let closing = tag.starts_with("</");
-        let name = tag[if closing { 2 } else { 1 }..].split(|c: char| c.is_whitespace() || c == '/' || c == '>').next().unwrap_or("").to_ascii_lowercase();
+        let name = name_rest[..name_len].to_ascii_lowercase();
         i = end;
         if let Some((what, depth)) = &mut dropping {
             if name == *what {
@@ -275,10 +295,6 @@ pub fn clean(html: &str) -> String {
                     dropping = None;
                 }
             }
-            continue;
-        }
-        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-') {
-            // a declaration, a processing instruction, or not a tag at all
             continue;
         }
         if DROP.contains(&name.as_str()) {
@@ -551,5 +567,13 @@ mod tests {
         assert_eq!(clean("<img src=\"/apps/lattice/f/pic?data#top\">"), "<img src=\"/apps/lattice/f/pic?data#top\">");
         assert_eq!(clean("<img srcset=\"a.png 1x, /apps/lattice/clip?url=https://x.org 2x\">"), "<img>");
         assert_eq!(clean("<img srcset=\"a.png?data 1x, b.png 2x\">"), "<img srcset=\"a.png?data 1x, b.png 2x\">");
+    }
+
+    #[test]
+    fn clean_preserves_bare_angle_brackets_in_body_text() {
+        assert_eq!(clean("<p>inner product <x, y> and a < b > c</p>"), "<p>inner product &lt;x, y> and a &lt; b > c</p>");
+        assert_eq!(clean("<p><1, 2> and <= 3</p>"), "<p>&lt;1, 2> and &lt;= 3</p>");
+        // Real comments, declarations, and dropped tags are still stripped.
+        assert_eq!(clean("<!DOCTYPE html><!-- hidden --><p><x, y></p><script>alert(1)</script>"), "<p>&lt;x, y></p>");
     }
 }

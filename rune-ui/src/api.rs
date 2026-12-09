@@ -32,6 +32,10 @@ pub struct Node {
     /// `clearweb`, empty for none.
     #[serde(default)]
     pub dshare: String,
+    /// When a page inherits its share mode from an ancestor folder, the
+    /// path of that folder (`""` when the page has its own setting or none).
+    #[serde(default)]
+    pub via: String,
     /// The page's text, when the dump carried it: every page on a first
     /// dump, then only those written since.
     #[serde(default)]
@@ -203,6 +207,131 @@ struct Knows {
     items: Vec<Know>,
 }
 
+/// Summary counts from `GET /know-lint`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct KnowLintCounts {
+    #[serde(default)]
+    pub duplicates: usize,
+    #[serde(default)]
+    pub broken_links: usize,
+    #[serde(default)]
+    pub bad_supersede: usize,
+    #[serde(default)]
+    pub untagged: usize,
+    #[serde(default)]
+    pub oversized: usize,
+    #[serde(default)]
+    pub stale: usize,
+    #[serde(default)]
+    pub orphans: usize,
+}
+
+impl KnowLintCounts {
+    pub fn total(&self) -> usize {
+        self.duplicates + self.broken_links + self.bad_supersede + self.untagged + self.oversized + self.stale + self.orphans
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct KnowLintDup {
+    #[serde(default)]
+    pub a: String,
+    #[serde(default)]
+    pub b: String,
+    #[serde(default)]
+    pub overlap: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct KnowLintBroken {
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub to: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct KnowLintBadSuper {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub to: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct KnowLintBig {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct KnowLintStale {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub days: u64,
+}
+
+/// Full tidy report from `GET /know-lint`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct KnowLint {
+    #[serde(default)]
+    pub counts: KnowLintCounts,
+    #[serde(default)]
+    pub duplicates: Vec<KnowLintDup>,
+    #[serde(default)]
+    pub broken_links: Vec<KnowLintBroken>,
+    #[serde(default)]
+    pub bad_supersede: Vec<KnowLintBadSuper>,
+    #[serde(default)]
+    pub untagged: Vec<String>,
+    #[serde(default)]
+    pub oversized: Vec<KnowLintBig>,
+    #[serde(default)]
+    pub stale: Vec<KnowLintStale>,
+    #[serde(default)]
+    pub orphans: Vec<String>,
+}
+
+/// Result of `POST /know-prune`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct KnowPruneRes {
+    #[serde(default)]
+    pub dropped: u64,
+    #[serde(default)]
+    pub kept: u64,
+}
+
+/// Result of `GET /legacy-status`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct LegacyStatus {
+    #[serde(default)]
+    pub prompt: bool,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Result of `POST /legacy-migrate`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct LegacyMigrate {
+    #[serde(default)]
+    pub imported: u64,
+    #[serde(default)]
+    pub skipped: u64,
+    #[serde(default)]
+    pub complete: bool,
+    #[serde(default, rename = "pagesImported")]
+    pub pages_imported: u64,
+    #[serde(default)]
+    pub pages: u64,
+    #[serde(default, rename = "pagesKnown")]
+    pub pages_known: bool,
+    #[serde(default, rename = "pagesCollided")]
+    pub pages_collided: u64,
+}
+
 /// A group of ships and what it may read (`peek`) and write (`make`), as
 /// the ship's access list gives it. The paths are whole paths on the ship.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -214,6 +343,12 @@ pub struct Group {
     pub peek: Vec<String>,
     #[serde(default)]
     pub make: Vec<String>,
+    /// Poke (eval) grant paths preserved verbatim by the ship; shown read-only in Access control.
+    #[serde(default)]
+    pub poke: Vec<String>,
+    /// Count of advanced/non-directory weir rules preserved verbatim by the ship; shown read-only.
+    #[serde(default)]
+    pub opaque: u64,
     /// The ship whose own group this is (`~nec` for `nec`), and none for a group named by its owner.
     #[serde(default)]
     pub ship: Option<String>,
@@ -322,6 +457,43 @@ impl Group {
     /// are sent back as they came and not counted.
     pub fn shown(paths: &[String]) -> usize {
         paths.iter().filter(|p| !p.ends_with("/dir-index")).count()
+    }
+
+    /// Visible read paths (`peek` without the ship's `/dir-index` bookkeeping entries).
+    pub fn visible_peek(&self) -> Vec<&str> {
+        self.peek.iter().map(String::as_str).filter(|p| !p.ends_with("/dir-index")).collect()
+    }
+
+    /// Adds a raw ball path grant (`peek`, and `make` when `edit` is true), matching `72-acl.js`.
+    pub fn with_path_grant(&self, path: &str, edit: bool) -> Group {
+        let p = path.trim();
+        let mut g = self.clone();
+        if p.is_empty() {
+            return g;
+        }
+        if !g.peek.iter().any(|x| x == p) {
+            g.peek.push(p.to_owned());
+        }
+        if edit && !g.make.iter().any(|x| x == p) {
+            g.make.push(p.to_owned());
+        }
+        g
+    }
+
+    /// Removes read (and therefore edit, plus any `<path>/dir-index` bookkeeping entry) for `path`.
+    pub fn without_read_path(&self, path: &str) -> Group {
+        let idx = format!("{path}/dir-index");
+        let mut g = self.clone();
+        g.peek.retain(|x| x != path && x != &idx);
+        g.make.retain(|x| x != path);
+        g
+    }
+
+    /// Removes edit access (`make`) for `path`, keeping read access (`peek`).
+    pub fn without_edit_path(&self, path: &str) -> Group {
+        let mut g = self.clone();
+        g.make.retain(|x| x != path);
+        g
     }
 
     /// What this group may do with the page `name` by the page's own grant.
@@ -2700,8 +2872,33 @@ pub fn ago(secs: u64) -> String {
     format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
-/// What the window remembers between runs, beside the session.
+fn default_true() -> bool {
+    true
+}
+
+/// Persisted representation of one tab (page, memory, browser, or explorer) for multi-split session restore.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct SavedTab {
+    /// `page`, `know`, `web`, or `explore`.
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+/// Persisted representation of one split pane group (its tabs and active index).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct SavedPane {
+    #[serde(default)]
+    pub tabs: Vec<SavedTab>,
+    #[serde(default)]
+    pub active: usize,
+}
+
+/// What the window remembers between runs, beside the session.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Prefs {
     /// `dark`, `light`, or anything else for the system's.
     #[serde(default)]
@@ -2724,6 +2921,12 @@ pub struct Prefs {
     /// The page held beside in the split, or empty.
     #[serde(default)]
     pub split: String,
+    /// Full multi-split layout (1 to 4 panes, including pinned, memory, browser, and explorer tabs).
+    #[serde(default)]
+    pub panes: Vec<SavedPane>,
+    /// Active split pane index across restarts.
+    #[serde(default)]
+    pub active_pane: usize,
     /// The pages whose images from other sites may load, newest first.
     #[serde(default)]
     pub outside: Vec<String>,
@@ -2739,8 +2942,8 @@ pub struct Prefs {
     /// Vim keys in the source editor.
     #[serde(default)]
     pub vim: bool,
-    /// Automatically merge non-conflicting remote changes while editing.
-    #[serde(default)]
+    /// Automatically merge non-conflicting remote changes while editing (defaults to true, matching commit 199ab92f).
+    #[serde(default = "default_true")]
     pub auto_merge: bool,
     /// The window's zoom in hundredths, set from the menu bar on a Mac. Nought is not set: full size.
     #[serde(default)]
@@ -2784,12 +2987,58 @@ pub struct Prefs {
     /// Timestamp token of the last dropped `/tree-job` warning already shown to the user.
     #[serde(default)]
     pub last_dropped_job: String,
+    /// Whether the one-time legacy `%lattice` migration prompt has been permanently resolved on this ship.
+    #[serde(default)]
+    pub legacy_done: bool,
+    /// Whether the Knowledge sidebar tag chips cloud is expanded (expanded by default).
+    #[serde(default = "default_true")]
+    pub know_tags_open: bool,
     /// The address of the ship these are kept for. Empty with no ship: the computer's own alone.
     #[serde(skip)]
     pub of: String,
     /// The name of that ship. Another ship that answers at the address later has its own.
     #[serde(skip)]
     pub ship: String,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            theme: String::new(),
+            last: String::new(),
+            recent: Vec::new(),
+            used: Vec::new(),
+            tabs: Vec::new(),
+            tab: 0,
+            split: String::new(),
+            panes: Vec::new(),
+            active_pane: 0,
+            outside: Vec::new(),
+            core_seen: Vec::new(),
+            no_autosave: false,
+            font: String::new(),
+            vim: false,
+            auto_merge: true,
+            zoom: 0,
+            pub_ok: false,
+            sort_desc: false,
+            split_down: false,
+            split_shares: Vec::new(),
+            right_open: None,
+            right_tab: String::new(),
+            marks_folded: Vec::new(),
+            worn: crate::theme::Worn::default(),
+            html_plain: false,
+            pins: std::collections::BTreeMap::new(),
+            edit_size: 0.0,
+            no_wrap: false,
+            last_dropped_job: String::new(),
+            legacy_done: false,
+            know_tags_open: true,
+            of: String::new(),
+            ship: String::new(),
+        }
+    }
 }
 
 impl Prefs {
@@ -4858,6 +5107,50 @@ impl Conn {
         self.call("POST", &format!("know-delete?key={}", enc(key)), Some("")).map(drop)
     }
 
+    /// Runs the memory store linter (`GET /know-lint`), returning proposed tidy findings.
+    pub fn know_lint(&self) -> Result<KnowLint, String> {
+        let raw = self.call_in(60, "GET", "know-lint", None)?;
+        serde_json::from_str(&raw).map_err(|e| e.to_string())
+    }
+
+    /// Confirms a memory still holds (`POST /know-verify`), stamping `verified` in its front matter.
+    pub fn know_verify(&self, key: &str, author: Option<&str>) -> Result<(), String> {
+        let mut q = format!("know-verify?key={}", enc(key));
+        if let Some(by) = author.map(str::trim).filter(|s| !s.is_empty()) {
+            q.push_str("&author=");
+            q.push_str(&enc(by));
+        }
+        self.call("POST", &q, Some("")).map(drop)
+    }
+
+    /// Marks `old` memory as superseded by `new_key` (`POST /know-supersede`). Empty `new_key` clears it.
+    pub fn know_supersede(&self, old: &str, new_key: &str) -> Result<(), String> {
+        self.call("POST", &format!("know-supersede?old={}&new={}", enc(old), enc(new_key)), Some("")).map(drop)
+    }
+
+    /// Prunes old history revisions of a memory (`POST /know-prune`), keeping at least `keep` newest revisions.
+    pub fn know_prune(&self, key: &str, keep: u64) -> Result<KnowPruneRes, String> {
+        let raw = self.call("POST", &format!("know-prune?key={}&keep={}", enc(key), keep.max(1)), Some(""))?;
+        serde_json::from_str(&raw).map_err(|e| e.to_string())
+    }
+
+    /// Checks whether a pre-grubbery legacy `%lattice` gall agent is still present (`GET /legacy-status`).
+    pub fn legacy_status(&self) -> Result<LegacyStatus, String> {
+        let raw = self.call_in(15, "GET", "legacy-status", None)?;
+        serde_json::from_str(&raw).map_err(|e| e.to_string())
+    }
+
+    /// Imports memories and pages from the retired `%lattice` gall agent (`POST /legacy-migrate`).
+    pub fn legacy_migrate(&self) -> Result<LegacyMigrate, String> {
+        let raw = self.call_in(300, "POST", "legacy-migrate", Some(""))?;
+        serde_json::from_str(&raw).map_err(|e| e.to_string())
+    }
+
+    /// Permanently dismisses the legacy `%lattice` migration offer (`POST /legacy-dismiss`).
+    pub fn legacy_dismiss(&self) -> Result<(), String> {
+        self.call("POST", "legacy-dismiss", Some("")).map(drop)
+    }
+
     /// Sets who may read a page: `private`, `shared` (any ship over Urbit) or
     /// `clearweb` (anyone with the link). Always uses `page-share`, never
     /// `page-share-clear`, so setting a page inside a shared folder to `private`
@@ -4866,10 +5159,32 @@ impl Conn {
         self.call("POST", &format!("page-share?name={}&mode={}", enc(name), enc(mode)), Some("")).map(drop)
     }
 
+    /// Clears a page's own share override so it inherits its ancestor folder's share setting (`POST /page-share-clear`).
+    pub fn share_clear(&self, name: &str) -> Result<(), String> {
+        self.call("POST", &format!("page-share-clear?name={}", enc(name)), Some("")).map(drop)
+    }
+
     /// Sets a folder's share setting. Every page in it with none of its own
     /// takes it, and so do pages made or moved in later. `private` clears it.
     pub fn share_dir(&self, name: &str, mode: &str) -> Result<(), String> {
         self.call_in(120, "POST", &format!("page-share-dir?name={}&mode={}", enc(name), enc(mode)), Some("")).map(drop)
+    }
+
+    /// The `urb://` address for a page or folder (including private pages, which answer to granted ships).
+    pub fn urb_address(&self, name: &str, folder: bool) -> Option<String> {
+        let ship = self.ship();
+        if ship.is_empty() || name.is_empty() {
+            return None;
+        }
+        Some(format!("urb://{ship}/{name}{}", if folder { "/" } else { "" }))
+    }
+
+    /// The HTTPS clearweb URL for a clearweb-published page or folder.
+    pub fn clearweb_url(&self, name: &str, folder: bool) -> Option<String> {
+        if self.url.is_empty() || name.is_empty() {
+            return None;
+        }
+        Some(format!("{}/apps/lattice/c/{name}{}", self.url, if folder { "/" } else { "" }))
     }
 
     /// Where a folder shared in `mode` is read from, `None` for a private one.
@@ -6025,7 +6340,7 @@ mod tests {
         let dark = Prefs { theme: "dark".into(), ..p.clone() };
         assert!(dark.dark(false));
         assert_eq!((p.next_theme(), dark.next_theme(), Prefs { theme: "light".into(), ..p.clone() }.next_theme()), ("dark", "light", "system"));
-        let back: Prefs = serde_json::from_str(&serde_json::to_string(&Prefs { theme: "light".into(), last: "a/b".into(), no_autosave: true, recent: vec!["a/b".into()], used: vec!["edit".into()], tabs: vec!["a/b".into(), String::new()], tab: 1, split: "c".into(), outside: vec!["a/b".into()], core_seen: vec!["a".into()], pub_ok: true, font: "serif".into(), vim: true, auto_merge: true, zoom: 125, sort_desc: true, marks_folded: vec!["web".into()], split_down: true, split_shares: vec![0.6, 0.4], right_open: Some(false), right_tab: "page".into(), worn: crate::theme::Worn { own: true, ..Default::default() }, pins: [("place/home".to_owned(), "home".to_owned())].into(), html_plain: true, of: String::new(), ship: String::new(), edit_size: 0.0, no_wrap: false, last_dropped_job: String::new() }).unwrap()).unwrap();
+        let back: Prefs = serde_json::from_str(&serde_json::to_string(&Prefs { theme: "light".into(), last: "a/b".into(), no_autosave: true, recent: vec!["a/b".into()], used: vec!["edit".into()], tabs: vec!["a/b".into(), String::new()], tab: 1, split: "c".into(), outside: vec!["a/b".into()], core_seen: vec!["a".into()], pub_ok: true, font: "serif".into(), vim: true, auto_merge: true, zoom: 125, sort_desc: true, marks_folded: vec!["web".into()], split_down: true, split_shares: vec![0.6, 0.4], right_open: Some(false), right_tab: "page".into(), worn: crate::theme::Worn { own: true, ..Default::default() }, pins: [("place/home".to_owned(), "home".to_owned())].into(), html_plain: true, ..Prefs::default() }).unwrap()).unwrap();
         assert_eq!((back.theme.as_str(), back.last.as_str()), ("light", "a/b"));
         assert!(back.sort_desc && back.auto_merge);
         assert_eq!(serde_json::from_str::<Prefs>(r#"{"other":1}"#).unwrap(), Prefs::default(), "unknown fields and missing ones are fine");
@@ -8026,6 +8341,7 @@ mod tests {
             make: vec![],
             ship: None,
             v: 2,
+            ..Group::default()
         };
         assert_eq!(readers(&[g], "notes/today"), vec![Reader { ship: "~nec".into(), edit: false, via: None }]);
 
@@ -8224,5 +8540,60 @@ mod tests {
         let mut dst = Prefs::default();
         dst.take_device(&src);
         assert_eq!((dst.zoom, dst.auto_merge, dst.pub_ok), (125, true, true));
+    }
+
+    #[test]
+    fn phase3d_acl_weir_via_know_lint_legacy_and_prefs_defaults() {
+        // A.1 & A.2: Group deserializes poke & opaque weir rules and supports path-level read/edit ACL mutations.
+        let raw = r#"{"name":"team","ships":["~nec"],"peek":["/x/page/docs/code","/x/page/notes/dir-index"],"make":["/x/page/docs/code"],"poke":["/x/comment"],"opaque":2}"#;
+        let g: Group = serde_json::from_str(raw).unwrap();
+        assert_eq!(g.poke, vec!["/x/comment"]);
+        assert_eq!(g.opaque, 2);
+        assert_eq!(g.visible_peek(), vec!["/x/page/docs/code"]);
+        let added = g.with_path_grant("/x/page/plan/code", true);
+        assert!(added.peek.contains(&"/x/page/plan/code".to_owned()));
+        assert!(added.make.contains(&"/x/page/plan/code".to_owned()));
+        let no_edit = added.without_edit_path("/x/page/plan/code");
+        assert!(no_edit.peek.contains(&"/x/page/plan/code".to_owned()));
+        assert!(!no_edit.make.contains(&"/x/page/plan/code".to_owned()));
+        let no_read = no_edit.without_read_path("/x/page/plan/code");
+        assert!(!no_read.peek.contains(&"/x/page/plan/code".to_owned()));
+
+        // A.3: Node deserializes `via` for folder-inherited shares.
+        let node: Node = serde_json::from_str(r#"{"path":"docs/a","page":true,"via":"docs"}"#).unwrap();
+        assert_eq!(node.via, "docs");
+
+        // A.5: urb:// address works on private pages, and clearweb URL works on pages & folders.
+        let c = conn("https://example.test", "~zod");
+        assert_eq!(c.urb_address("notes/plan", false).as_deref(), Some("urb://~zod/notes/plan"));
+        assert_eq!(c.urb_address("notes", true).as_deref(), Some("urb://~zod/notes/"));
+        assert_eq!(c.clearweb_url("notes/plan", false).as_deref(), Some("https://example.test/apps/lattice/c/notes/plan"));
+        assert_eq!(c.clearweb_url("notes", true).as_deref(), Some("https://example.test/apps/lattice/c/notes/"));
+
+        // B.1: KnowLint & KnowPruneRes deserialize exact ship JSON schema (`+lint-json` in lattice-know.hoon).
+        let lint: KnowLint = serde_json::from_str(
+            r#"{"counts":{"duplicates":1,"broken_links":1,"bad_supersede":1,"untagged":1,"oversized":1,"stale":1,"orphans":1},"duplicates":[{"a":"/k/a","b":"/k/b","overlap":85}],"broken_links":[{"from":"/k/a","to":"missing"}],"bad_supersede":[{"key":"/k/old","to":"/k/gone"}],"untagged":["/k/u"],"oversized":[{"key":"/k/big","bytes":9000}],"stale":[{"key":"/k/s","days":120}],"orphans":["/k/o"]}"#,
+        )
+        .unwrap();
+        assert_eq!(lint.counts.duplicates, 1);
+        assert_eq!(lint.duplicates[0].overlap, 85);
+        assert_eq!(lint.broken_links[0].to, "missing");
+        assert_eq!(lint.bad_supersede[0].to, "/k/gone");
+        let pruned: KnowPruneRes = serde_json::from_str(r#"{"ok":true,"dropped":4,"kept":10}"#).unwrap();
+        assert_eq!((pruned.dropped, pruned.kept), (4, 10));
+
+        // C.5: LegacyStatus & LegacyMigrate deserialize cleanly.
+        let st: LegacyStatus = serde_json::from_str(r#"{"prompt":true,"reason":"pending","source":"~zod"}"#).unwrap();
+        assert!(st.prompt);
+        let mig: LegacyMigrate = serde_json::from_str(r#"{"imported":12,"skipped":1,"complete":true,"pagesImported":3,"pages":3,"pagesKnown":true,"pagesCollided":0}"#).unwrap();
+        assert_eq!((mig.imported, mig.skipped, mig.complete, mig.pages_imported), (12, 1, true, 3));
+
+        // C.1 & B.3: Prefs default auto_merge = true and know_tags_open = true even from partial JSON.
+        let p_def = Prefs::default();
+        assert!(p_def.auto_merge);
+        assert!(p_def.know_tags_open);
+        let p_partial: Prefs = serde_json::from_str(r#"{"zoom":110}"#).unwrap();
+        assert!(p_partial.auto_merge);
+        assert!(p_partial.know_tags_open);
     }
 }
