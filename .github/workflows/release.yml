@@ -111,17 +111,15 @@ jobs:
           Windows is not built: mounting needs a WinFsp backend that does not
           exist yet — see `desktop/README.md`.
 
-          Also here, as a preview: **lattice-rune**, an experimental native
-          client drawn with Rune (`rune-ui/`). It installs beside the
-          desktop app, never in place of it. Its AppImage updates itself
-          from these releases, as the desktop app's does, and the other
-          forms are shown the release page. Linux: `lattice-rune_*.deb` or `lattice-rune-*.AppImage`.
-          macOS: `lattice-rune-*-macos-*.dmg`, which holds `lattice-rune.app`,
-          or `lattice-rune-*-macos-*.tar.gz`, the program alone. Both are
-          signed ad hoc and not notarized, so clear the quarantine before
-          the first run (`xattr -dr com.apple.quarantine` on the app or the
-          program). Windows:
-          `lattice-rune-*-windows-x86_64.zip`, untried on a real machine.
+          Also here, as a preview: **lattice-rune**, a native client drawn
+          with Rune (`rune-ui/`). It installs beside the desktop app, never
+          in place of it. Its Linux AppImage and macOS `.app` update
+          themselves from these releases. Linux: `lattice-rune_*.deb` or
+          `lattice-rune-*.AppImage`. macOS: `lattice-rune-*-macos-*.dmg`,
+          which holds `lattice-rune.app`, or `lattice-rune-*-macos-*.tar.gz`,
+          the program alone (signed with Developer ID and notarized, like
+          the desktop app). Windows: `lattice-rune-*-windows-x86_64.zip`
+          (and installer when built).
           BODY
           )
           #  reuse an existing draft for this tag rather than adding another,
@@ -388,9 +386,10 @@ jobs:
   # for FUSE mounts; Windows ships the binary and NSIS installer without FUSE.
   # latest.json lists only the Tauri desktop app's signed files so an installed
   # Tauri app is never offered a Rune build; Rune checks GitHub Releases directly
-  # (including macOS .app.tar.gz self-updates). The macOS bundle is signed ad hoc
-  # and not notarized (rune-ui/scripts/bundle/dist.sh). A platform that fails
-  # here does not hold the other release bundles back.
+  # (including macOS .app.tar.gz self-updates). macOS bundles are signed with
+  # Developer ID and notarized in dist.sh using the same Apple secrets as the
+  # desktop app; a platform that fails here does not hold the other release
+  # bundles back.
   rune:
     needs: [verify, create-release]
     name: rune client, ${{ matrix.target }}
@@ -459,6 +458,83 @@ jobs:
       - name: urb engine sources
         if: runner.os != 'Windows'
         run: sh rune-ui/scripts/mesa-deps.sh
+      # Developer ID signing and notarization for macOS bundles, using the same
+      # Apple secrets as the desktop job above. Tagged releases fail if the
+      # secrets are missing so an unsigned macOS bundle never ships by accident;
+      # hand-run builds without secrets stay ad hoc signed.
+      - name: macos signing
+        if: runner.os == 'macOS'
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          API_KEY: ${{ secrets.APPLE_API_KEY }}
+          API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          ID: ${{ secrets.APPLE_ID }}
+          ID_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CERT" ]; then
+            if [ "$GITHUB_REF_TYPE" = tag ]; then
+              echo "::error::no APPLE_CERTIFICATE secret, and a tagged release must be signed" >&2
+              exit 1
+            fi
+            echo "no APPLE_CERTIFICATE secret, so this hand-run Rune build is ad hoc signed"
+            exit 0
+          fi
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::APPLE_CERTIFICATE is set but APPLE_SIGNING_IDENTITY is empty" >&2
+            exit 1
+          fi
+          kc="$RUNNER_TEMP/rune-signing.keychain-db"
+          kc_pass="$(openssl rand -hex 24)"
+          p12="$RUNNER_TEMP/rune-cert.p12"
+          trap 'rm -f "$p12"' EXIT
+          printf '%s' "$CERT" | tr -d '\r\n' | base64 --decode > "$p12"
+          chmod 600 "$p12"
+          security create-keychain -p "$kc_pass" "$kc"
+          security set-keychain-settings "$kc"
+          security unlock-keychain -p "$kc_pass" "$kc"
+          security import "$p12" -k "$kc" -P "$CERT_PASSWORD" -f pkcs12 -x -T /usr/bin/codesign -T /usr/bin/security
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$kc" >/dev/null
+          existing=()
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line#\"}"
+            line="${line%\"}"
+            [ -n "$line" ] && existing+=("$line")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$kc" ${existing[@]+"${existing[@]}"}
+          d="EOF$(openssl rand -hex 8)"
+          put() { printf '%s<<%s\n%s\n%s\n' "$1" "$d" "$2" "$d" >> "$GITHUB_ENV"; }
+          put APPLE_KEYCHAIN_PATH "$kc"
+          put APPLE_SIGNING_IDENTITY "$IDENTITY"
+          if [ -n "$API_KEY" ]; then
+            if [ -z "$API_ISSUER" ] || [ -z "$API_KEY_P8" ]; then
+              echo "::error::APPLE_API_KEY is set but APPLE_API_ISSUER or APPLE_API_KEY_P8 is empty" >&2
+              exit 1
+            fi
+            p8="$RUNNER_TEMP/RuneAuthKey_$API_KEY.p8"
+            printf '%s\n' "$API_KEY_P8" > "$p8"
+            chmod 600 "$p8"
+            put APPLE_API_ISSUER "$API_ISSUER"
+            put APPLE_API_KEY "$API_KEY"
+            put APPLE_API_KEY_PATH "$p8"
+          elif [ -n "$ID" ]; then
+            if [ -z "$ID_PASSWORD" ] || [ -z "$TEAM_ID" ]; then
+              echo "::error::APPLE_ID is set but APPLE_PASSWORD or APPLE_TEAM_ID is empty" >&2
+              exit 1
+            fi
+            put APPLE_ID "$ID"
+            put APPLE_PASSWORD "$ID_PASSWORD"
+            put APPLE_TEAM_ID "$TEAM_ID"
+          else
+            echo "::error::APPLE_CERTIFICATE is set but nothing to notarize with: set APPLE_API_KEY, APPLE_API_ISSUER and APPLE_API_KEY_P8, or APPLE_ID, APPLE_PASSWORD and APPLE_TEAM_ID" >&2
+            exit 1
+          fi
       - name: build and pack
         env:
           PKG_CONFIG_ALLOW_CROSS: "1"
@@ -533,6 +609,15 @@ jobs:
               --input "$f.sig" > /dev/null
             echo "uploaded $f.sig"
           done
+      - name: cleanup macos signing
+        if: always() && runner.os == 'macOS'
+        run: |
+          if [ -n "${APPLE_KEYCHAIN_PATH:-}" ] && [ -f "$APPLE_KEYCHAIN_PATH" ]; then
+            security delete-keychain "$APPLE_KEYCHAIN_PATH" || true
+          fi
+          if [ -n "${APPLE_API_KEY_PATH:-}" ]; then
+            rm -f "$APPLE_API_KEY_PATH" || true
+          fi
 
   # Runs even when a platform failed: the platforms that built still get
   # their update. No .sig at all (no TAURI_SIGNING_PRIVATE_KEY secret)
