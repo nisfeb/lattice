@@ -313,13 +313,25 @@ pub fn clean(html: &str) -> String {
             let raw = &tag[range];
             let read = read_refs(raw);
             let ways = guesses(&read);
+            let bad_query = |v: &str| {
+                let h = v.split('#').next().unwrap_or(v);
+                h.split_once('?').is_some_and(|(_, q)| q != "data")
+            };
+            let is_srcset = n.ends_with("srcset");
             let off = |v: &str| {
                 let (absolute, scheme) = leads_off(v);
-                absolute && !(link && matches!(scheme.as_deref(), Some("http" | "https" | "mailto")))
+                (absolute && !(link && matches!(scheme.as_deref(), Some("http" | "https" | "mailto"))))
+                    || (loads && !is_srcset && bad_query(v))
             };
             let bad = (link || loads) && ways.iter().any(|v| off(v))
                 // each picture of a set is an address of its own
-                || n.ends_with("srcset") && ways.iter().any(|v| v.split(',').any(|one| leads_off(one.trim_start().split(char::is_whitespace).next().unwrap_or("")).0))
+                || is_srcset
+                    && ways.iter().any(|v| {
+                        v.split(',').any(|one| {
+                            let u = one.trim_start().split(char::is_whitespace).next().unwrap_or("");
+                            leads_off(u).0 || bad_query(u)
+                        })
+                    })
                 || n == "style" && read.contains(['(', '\\', '@', UNKNOWN]);
             if !bad {
                 let escaped = raw.replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
@@ -530,5 +542,14 @@ mod tests {
         assert_eq!(clean("<ol reversed start=\"3\"><li>a</li></ol>"), "<ol reversed start=\"3\"><li>a</li></ol>");
         assert_eq!(clean("<a download href=\"https://x.org/f\">f</a>"), "<a download href=\"https://x.org/f\">f</a>");
         assert_eq!(clean("<p onclick open class=\"k\">x</p>"), "<p open class=\"k\">x</p>");
+    }
+
+    #[test]
+    fn clean_blocks_relative_route_queries_in_media_attrs_but_keeps_data_query() {
+        assert_eq!(clean("<img src=\"/apps/lattice/clip?url=https://x.org\" alt=\"x\">"), "<img alt=\"x\">");
+        assert_eq!(clean("<img src=\"/apps/lattice/f/pic?data\" alt=\"ok\">"), "<img src=\"/apps/lattice/f/pic?data\" alt=\"ok\">");
+        assert_eq!(clean("<img src=\"/apps/lattice/f/pic?data#top\">"), "<img src=\"/apps/lattice/f/pic?data#top\">");
+        assert_eq!(clean("<img srcset=\"a.png 1x, /apps/lattice/clip?url=https://x.org 2x\">"), "<img>");
+        assert_eq!(clean("<img srcset=\"a.png?data 1x, b.png 2x\">"), "<img srcset=\"a.png?data 1x, b.png 2x\">");
     }
 }

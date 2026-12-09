@@ -366,6 +366,11 @@ pub fn ship_list(typed: &str) -> Result<Vec<String>, String> {
     typed.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()).map(|t| ship_name(t).ok_or_else(|| format!("{t} is not a ship's name"))).collect()
 }
 
+/// Whether a `@p` names a comet (128-bit ship, written with `--`).
+pub fn is_comet(ship: &str) -> bool {
+    ship.trim().contains("--")
+}
+
 /// What to ban, as typed: a ship's name with its sig, or `comets` for every
 /// comet at once. `None` for anything else.
 pub fn ban_target(typed: &str) -> Option<String> {
@@ -756,6 +761,58 @@ fn sse_agent(quiet: u64) -> ureq::Agent {
 /// The most an image may weigh, fetched.
 const IMAGE_MAX: u64 = 8 * 1024 * 1024;
 
+/// Returns true if a URL path segment is a dot traversal (`.` or `..`), including
+/// percent-encoded `%2e` variants or encoded slashes/backslashes (`%2f`, `%5c`).
+fn is_traversal_segment(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    if lower.contains('\\') || lower.contains("%2f") || lower.contains("%5c") {
+        return true;
+    }
+    let decoded = lower.replace("%2e", ".");
+    decoded == "." || decoded == ".."
+}
+
+/// Whether a cookie-authenticated page subresource URL is safe to fetch from
+/// the owner's ship: path must stay strictly under `/apps/lattice/` with no
+/// ASCII control characters, no `.`/`..` or `%2e`-encoded traversal, and no
+/// query string other than optional bare `?data`.
+pub fn cookie_image_url_ok(url: &str) -> bool {
+    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let trimmed = url.trim();
+    let path_and_q = if let Some(rest) = trimmed.strip_prefix("http://").or_else(|| trimmed.strip_prefix("https://")) {
+        let Some(slash) = rest.find('/') else { return false };
+        &rest[slash..]
+    } else if trimmed.starts_with('/') {
+        trimmed
+    } else {
+        return false;
+    };
+    let before_hash = path_and_q.split('#').next().unwrap_or(path_and_q);
+    let (path, query) = match before_hash.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (before_hash, None),
+    };
+    if !path.starts_with("/apps/lattice/") {
+        return false;
+    }
+    if path.split('/').any(is_traversal_segment) {
+        return false;
+    }
+    query.is_none_or(|q| q == "data")
+}
+
+/// Fetches bytes for a page-referenced image/asset. When `cookie` is attached,
+/// enforces `cookie_image_url_ok` so untrusted page markup can never invoke
+/// state-changing ship routes or paths outside `/apps/lattice/`.
+pub fn fetch_page_image(url: &str, cookie: Option<&str>) -> Result<Vec<u8>, String> {
+    if cookie.is_some() && !cookie_image_url_ok(url) {
+        return Err("refused authenticated subresource URL".into());
+    }
+    fetch_bytes(url, cookie)
+}
+
 /// The bytes at a URL, for an image: `http` and `https` only, 8 MB at
 /// most, twenty seconds at most. The cookie goes only where it is given.
 pub fn fetch_bytes(url: &str, cookie: Option<&str>) -> Result<Vec<u8>, String> {
@@ -773,7 +830,7 @@ pub fn fetch_bytes(url: &str, cookie: Option<&str>) -> Result<Vec<u8>, String> {
         let agent = if cookie.is_some() { ship_agent() } else { public_agent() };
         let mut req = agent.get(url).timeout(Duration::from_secs(20));
         if let Some(c) = cookie {
-            req = req.set("cookie", c);
+            req = req.set("cookie", c).set("sec-fetch-dest", "image");
         }
         let res = req.call().map_err(|e| match e {
             ureq::Error::Status(code, _) => format!("{code}"),
@@ -2195,6 +2252,12 @@ pub struct Queued {
     /// Consecutive per-save transient failure count; paused once it reaches `MAX_RETRIES`.
     #[serde(default)]
     pub tries: u8,
+    /// Display name for a newly created page, sent on `&new=1` replay.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dname: String,
+    /// JSON map of parent folder display names for a newly created page.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dnames: String,
 }
 
 /// A waiting save as the file keeps it. A file written before `claims`
@@ -2213,18 +2276,22 @@ struct QueuedFile {
     at: u64,
     #[serde(default)]
     tries: u8,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    dname: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    dnames: String,
 }
 
 impl From<QueuedFile> for Queued {
     fn from(f: QueuedFile) -> Self {
         let base = if f.claims { f.base } else { f.base.filter(|&b| b != 0) };
-        Queued { kind: f.kind, body: f.body, base, is_new: f.is_new, at: f.at, tries: f.tries }
+        Queued { kind: f.kind, body: f.body, base, is_new: f.is_new, at: f.at, tries: f.tries, dname: f.dname, dnames: f.dnames }
     }
 }
 
 impl From<Queued> for QueuedFile {
     fn from(q: Queued) -> Self {
-        QueuedFile { kind: q.kind, body: q.body, base: q.base, claims: true, is_new: q.is_new, at: q.at, tries: q.tries }
+        QueuedFile { kind: q.kind, body: q.body, base: q.base, claims: true, is_new: q.is_new, at: q.at, tries: q.tries, dname: q.dname, dnames: q.dnames }
     }
 }
 
@@ -2235,9 +2302,17 @@ pub type Queue = std::collections::BTreeMap<String, Queued>;
 /// and keeps what the first one knew: the revision the ship last gave,
 /// and that the page is new. Once new, new until it is sent.
 pub fn enqueue(q: &mut Queue, p: &Page, base: Option<u64>, is_new: bool, at: u64) {
+    enqueue_named(q, p, base, is_new, at, String::new(), String::new());
+}
+
+/// Like `enqueue`, also keeping typed display names for a newly created page
+/// so replaying `&new=1` preserves them on the ship.
+pub fn enqueue_named(q: &mut Queue, p: &Page, base: Option<u64>, is_new: bool, at: u64, dname: String, dnames: String) {
     let prev = q.get(&p.name);
     let (base, is_new) = (prev.map_or(base, |o| o.base), is_new || prev.is_some_and(|o| o.is_new));
-    q.insert(p.name.clone(), Queued { kind: p.kind.clone(), body: p.body.clone(), base, is_new, at, tries: 0 });
+    let dname = if !dname.is_empty() { dname } else { prev.map_or_else(String::new, |o| o.dname.clone()) };
+    let dnames = if !dnames.is_empty() { dnames } else { prev.map_or_else(String::new, |o| o.dnames.clone()) };
+    q.insert(p.name.clone(), Queued { kind: p.kind.clone(), body: p.body.clone(), base, is_new, at, tries: 0, dname, dnames });
 }
 
 /// How sending one waiting save came out.
@@ -3138,7 +3213,14 @@ impl Conn {
         // a memory is written as any save of one is: the last write wins, and there is nothing to flag
         let tried = match know {
             Some(key) => self.know_save(&format!("/{key}"), body).map(|()| "{}".to_owned()),
-            None if q.is_new => save(name, "&new=1"),
+            None if q.is_new => {
+                let dq = if q.dname.is_empty() && q.dnames.is_empty() {
+                    String::new()
+                } else {
+                    RealName { name: name.to_owned(), dname: q.dname.clone(), dnames: q.dnames.clone() }.query()
+                };
+                save(name, &format!("&new=1{dq}"))
+            }
             None => save(name, &q.base.map_or(String::new(), |b| format!("&base={b}"))),
         };
         let why = match tried {
@@ -4586,11 +4668,12 @@ impl Conn {
         self.call("POST", &format!("know-delete?key={}", enc(key)), Some("")).map(drop)
     }
 
-    /// Sets who may read a page: `private`, `shared` (ships over Urbit) or
-    /// `clearweb` (anyone with the link).
+    /// Sets who may read a page: `private`, `shared` (any ship over Urbit) or
+    /// `clearweb` (anyone with the link). Always uses `page-share`, never
+    /// `page-share-clear`, so setting a page inside a shared folder to `private`
+    /// keeps it private instead of re-inheriting its folder's public share.
     pub fn share(&self, name: &str, mode: &str) -> Result<(), String> {
-        let q = if mode == "private" { format!("page-share-clear?name={}", enc(name)) } else { format!("page-share?name={}&mode={}", enc(name), enc(mode)) };
-        self.call("POST", &q, Some("")).map(drop)
+        self.call("POST", &format!("page-share?name={}&mode={}", enc(name), enc(mode)), Some("")).map(drop)
     }
 
     /// Sets a folder's share setting. Every page in it with none of its own
@@ -6256,7 +6339,7 @@ mod tests {
         enqueue(&mut q, &page("made", "newer"), None, false, 13);
         enqueue(&mut q, &page("first", "on rev 0"), Some(0), false, 14);
         assert_eq!(q.len(), 3);
-        assert_eq!(q["a"], Queued { kind: "md".into(), body: "two".into(), base: Some(4), is_new: false, at: 12, tries: 0 });
+        assert_eq!(q["a"], Queued { kind: "md".into(), body: "two".into(), base: Some(4), is_new: false, at: 12, tries: 0, ..Queued::default() });
         assert_eq!((q["made"].body.as_str(), q["made"].is_new), ("newer", true));
         // kept in a file and read back the same. A file that is not there, or not a queue, is an empty one
         let file = std::env::temp_dir().join(format!("lr-queue-{}", std::process::id())).join("waiting.json");
@@ -6294,7 +6377,7 @@ mod tests {
     fn live_send_queued() {
         let c = Conn::from_env().expect("LATTICE_URL and LATTICE_COOKIE");
         let name = format!("waited/a-{}", crate::api::since_epoch().unwrap().as_secs());
-        let q = |body: &str, base: u64, is_new: bool| Queued { kind: "md".into(), body: body.into(), base: Some(base), is_new, at: 0, tries: 0 };
+        let q = |body: &str, base: u64, is_new: bool| Queued { kind: "md".into(), body: body.into(), base: Some(base), is_new, at: 0, tries: 0, ..Queued::default() };
         // made here: it goes as a new page
         let Sent::Done { rev: r1, kept: None } = c.send_queued(&name, &q("first\n", 0, true)) else { panic!("a new page is taken") };
         assert_eq!(c.page(&name).unwrap().body, "first\n");
@@ -6389,7 +6472,7 @@ mod tests {
         assert!(held_by(&[QueuedOp::NewFolder { path: "notes/sub".into(), dname: String::new(), dnames: String::new() }], "notes/sub/page"));
         // Queued.tries round-trips and resets to 0 on fresh enqueue
         let mut tq = Queue::new();
-        tq.insert("p".into(), Queued { kind: "md".into(), body: "old".into(), base: Some(2), is_new: false, at: 1, tries: 3 });
+        tq.insert("p".into(), Queued { kind: "md".into(), body: "old".into(), base: Some(2), is_new: false, at: 1, tries: 3, ..Queued::default() });
         let rt: Queue = serde_json::from_str(&serde_json::to_string(&tq).unwrap()).unwrap();
         assert_eq!(rt["p"].tries, 3);
         enqueue(&mut tq, &Page { name: "p".into(), body: "new".into(), kind: "md".into(), rev: 2 }, Some(2), false, 2);
@@ -6404,7 +6487,7 @@ mod tests {
         let c = Conn::from_env().expect("LATTICE_URL and LATTICE_COOKIE");
         let t = crate::api::since_epoch().unwrap().as_secs();
         let (a, b, to) = (format!("ops{t}/a"), format!("ops{t}/b"), format!("ops{t}/moved"));
-        let q = |body: &str, base: u64, is_new: bool| Queued { kind: "md".into(), body: body.into(), base: Some(base), is_new, at: 0, tries: 0 };
+        let q = |body: &str, base: u64, is_new: bool| Queued { kind: "md".into(), body: body.into(), base: Some(base), is_new, at: 0, tries: 0, ..Queued::default() };
         for n in [&a, &b] {
             assert!(matches!(c.send_queued(n, &q("as made\n", 0, true)), Sent::Done { .. }));
         }
@@ -6612,7 +6695,7 @@ mod tests {
         let c = Conn::from_env().expect("LATTICE_URL and LATTICE_COOKIE");
         let dir = format!("urbt{}", crate::api::since_epoch().unwrap().as_secs());
         let name = format!("{dir}/page");
-        let q = Queued { kind: "md".into(), body: "# Read by address\n".into(), base: None, is_new: true, at: 0, tries: 0 };
+        let q = Queued { kind: "md".into(), body: "# Read by address\n".into(), base: None, is_new: true, at: 0, tries: 0, ..Queued::default() };
         assert!(matches!(c.send_queued(&name, &q), Sent::Done { .. }));
         c.share(&name, "shared").unwrap();
         let got = c.urb_read(&format!("urb://{}/{name}", c.ship())).unwrap();
@@ -6640,7 +6723,7 @@ mod tests {
         // 1. Remote comment policy on /urb-read (comments-open + comet mode)
         let dir = format!("w3pol{stamp}");
         let page = format!("{dir}/note");
-        let q = Queued { kind: "md".into(), body: "# Policy test\n".into(), base: None, is_new: true, at: 0, tries: 0 };
+        let q = Queued { kind: "md".into(), body: "# Policy test\n".into(), base: None, is_new: true, at: 0, tries: 0, ..Queued::default() };
         assert!(matches!(c.send_queued(&page, &q), Sent::Done { .. }));
         c.share(&page, "shared").unwrap();
         c.set_comments(&page, false).unwrap();
@@ -6677,7 +6760,7 @@ mod tests {
 
         // 4. Grub editor routes: read an owned page's code grub and read/write a /mime grub
         let gpage = format!("w3grub{stamp}");
-        let qg = Queued { kind: "md".into(), body: "grub initial\n".into(), base: None, is_new: true, at: 0, tries: 0 };
+        let qg = Queued { kind: "md".into(), body: "grub initial\n".into(), base: None, is_new: true, at: 0, tries: 0, ..Queued::default() };
         assert!(matches!(c.send_queued(&gpage, &qg), Sent::Done { .. }));
         let base = c.base().unwrap();
         let grub_path = format!("{base}/page/{gpage}/code");
@@ -6771,7 +6854,7 @@ mod tests {
                     let (c3, n3) = (c2.clone(), name2.clone());
                     saver = Some(std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_secs(1));
-                        c3.send_queued(&n3, &Queued { kind: "md".into(), body: "seen\n".into(), base: None, is_new: true, at: 0, tries: 0 })
+                        c3.send_queued(&n3, &Queued { kind: "md".into(), body: "seen\n".into(), base: None, is_new: true, at: 0, tries: 0, ..Queued::default() })
                     }));
                 }
                 let done = matches!(ev, Beacon::Rev { old: false, .. });
@@ -7065,7 +7148,7 @@ mod tests {
         // a bookmark of a page that is shared opens by the read the pane uses for it.
         // The page is left there, named for the run, for `scripts/marks-ship.json` to press
         let name = format!("marks{stamp}/page");
-        let q = Queued { kind: "md".into(), body: "# Kept by a bookmark\n".into(), base: None, is_new: true, at: 0, tries: 0 };
+        let q = Queued { kind: "md".into(), body: "# Kept by a bookmark\n".into(), base: None, is_new: true, at: 0, tries: 0, ..Queued::default() };
         assert!(matches!(c.send_queued(&name, &q), Sent::Done { .. }));
         c.share(&name, "shared").unwrap();
         let there = format!("urb://{}/{name}", c.ship());
@@ -7847,5 +7930,66 @@ mod tests {
                 assert!(!lower.starts_with("sec-fetch-site:"), "{} must not send Sec-Fetch-Site header: {}", r.path, r.head);
             }
         }
+    }
+
+    #[test]
+    fn phase1_share_private_is_comet_and_queued_display_names() {
+        // is_comet distinguishes 128-bit comets (`--`) from galaxies/stars/planets/moons.
+        assert!(!is_comet("~zod"));
+        assert!(!is_comet("~marzod"));
+        assert!(!is_comet("~ricsul-bilwyt"));
+        assert!(!is_comet("~mister-botter-dozzod-nisfeb"));
+        assert!(is_comet("~dabben-labsev-misfen-hidsut--pindur-racbyx-fodlun-misfen"));
+
+        // Conn::share("private") sends page-share?mode=private, never page-share-clear.
+        let (url, log) = serve(|r| {
+            if r.path.contains("page-save") {
+                ok(r#"{"rev":1,"conflicted":false,"kept":""}"#)
+            } else {
+                ok("{}")
+            }
+        });
+        let c = conn(&url, "~zod");
+        c.share("pubdir/secret", "private").unwrap();
+        let mut q = Queue::new();
+        let rn = real_name("My Folder/My Note").unwrap();
+        let p = Page { name: rn.name.clone(), body: "# My Note\n".into(), kind: "md".into(), rev: 0 };
+        enqueue_named(&mut q, &p, None, true, 10, rn.dname.clone(), rn.dnames.clone());
+        // A follow-up edit before replay keeps the original display names.
+        enqueue(&mut q, &Page { body: "edited\n".into(), ..p.clone() }, None, false, 20);
+        let item = q.get(&rn.name).unwrap();
+        assert_eq!(item.dname, "My Note");
+        assert!(item.dnames.contains("My Folder"));
+        // Serde round-trip keeps dname/dnames and stays compatible with legacy files lacking them.
+        let raw = serde_json::to_string(&q).unwrap();
+        let back: Queue = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back[&rn.name].dname, "My Note");
+        let legacy: Queue = serde_json::from_str(r#"{"a":{"kind":"md","body":"hi","base":1,"claims":true}}"#).unwrap();
+        assert_eq!(legacy["a"].dname, "");
+        assert!(matches!(c.send_queued(&rn.name, item), Sent::Done { rev: 1, .. }));
+
+        let sent = log.lock().unwrap();
+        assert!(sent[0].path.contains("page-share?name=pubdir%2Fsecret&mode=private"), "unexpected share route: {}", sent[0].path);
+        assert!(!sent[0].path.contains("page-share-clear"), "must not call page-share-clear for private: {}", sent[0].path);
+        assert!(sent[1].path.contains("new=1") && sent[1].path.contains("dname=My%20Note") && sent[1].path.contains("dnames="), "queued save dropped display names: {}", sent[1].path);
+
+        // cookie_image_url_ok enforces both /apps/lattice/ prefix and query guard
+        assert!(cookie_image_url_ok("http://ship.local/apps/lattice/f/pic.png"));
+        assert!(cookie_image_url_ok("https://ship.local/apps/lattice/pic.png?data"));
+        assert!(!cookie_image_url_ok("https://ship.local/apps/lattice/clip?url=https://evil.example/"));
+        assert!(!cookie_image_url_ok("https://ship.local/apps/other-app/action"));
+        assert!(!cookie_image_url_ok("https://ship.local/~/logout"));
+        assert!(!cookie_image_url_ok("https://ship.local/apps/lattice/../other/x"));
+        assert!(!cookie_image_url_ok("https://ship.local/apps/lattice/%2e%2e/other/x"));
+        assert!(!cookie_image_url_ok("https://ship.local/apps/lattice/%2E./other/x"));
+        assert!(!cookie_image_url_ok("https://ship.local/apps/lattice/.\t./other/x"));
+        assert!(!cookie_image_url_ok("https://ship.local/apps/lattice/foo%2f..%2fbar"));
+        assert!(!crate::md::ship_image_ok("%2e%2e/other-app/route"));
+        assert!(!crate::md::ship_image_ok(".\t./other-app/route"));
+        assert!(fetch_page_image("https://ship.local/apps/lattice/clip?url=https://evil.example/", Some("urbauth-~zod=abc")).is_err());
+        assert!(fetch_page_image("https://ship.local/apps/other-app/x", Some("urbauth-~zod=abc")).is_err());
+        assert!(!crate::md::ship_image_ok("/apps/other-app/secret"));
+        assert!(!crate::md::ship_image_ok("/~/logout"));
+        assert!(crate::md::ship_image_ok("/apps/lattice/icon.png"));
     }
 }
