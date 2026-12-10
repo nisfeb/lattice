@@ -1486,7 +1486,7 @@ pub fn ship_look(url: &str, cookie: &str, stop: &std::sync::atomic::AtomicBool) 
         seen.aside = c.send_waiting(stop);
         seen.waiting = c.queue().len() + c.ops().len();
     }
-    if seen.expired && !cfg!(test)
+    if seen.expired
         && let Some(dir) = session_path().as_deref().and_then(std::path::Path::parent) {
             let _ = crate::accounts::update_at(dir, now_secs(), |all| {
                 // only the session that was turned away is marked: one signed in again since holds another cookie, and is good
@@ -3250,32 +3250,6 @@ pub enum Beacon {
 
 /// The most of one unfinished event that is kept, in bytes. A table of 256 windows is about 50,000.
 const SSE_MOST: usize = 1 << 20;
-
-/// The whole events in what has come of a stream so far, each its name
-/// and its data. What follows the last blank line stays, to be added to.
-#[cfg(test)]
-pub fn sse_events(buf: &mut String) -> Vec<(String, String)> {
-    if buf.contains("\r\n") {
-        *buf = buf.replace("\r\n", "\n");
-    }
-    let mut out = Vec::new();
-    while let Some(end) = buf.find("\n\n") {
-        let (mut name, mut data) = (String::new(), Vec::new());
-        for ln in buf[..end].split('\n') {
-            if let Some(n) = ln.strip_prefix("event:") {
-                name = n.trim().to_owned();
-            } else if let Some(d) = ln.strip_prefix("data:") {
-                data.push(d.strip_prefix(' ').unwrap_or(d).trim_end_matches('\r'));
-            }
-        }
-        let data = data.join("\n");
-        buf.drain(..end + 2);
-        if !name.is_empty() {
-            out.push((name, data));
-        }
-    }
-    out
-}
 
 /// Appends raw SSE bytes while normalizing `\r\n` pairs to `\n` without splitting UTF-8 sequences.
 fn push_sse_bytes(buf: &mut Vec<u8>, chunk: &[u8]) {
@@ -8706,11 +8680,12 @@ mod tests {
     #[test]
     fn the_change_stream_is_read_and_says_what_to_read_again() {
         // events come in pieces: only whole ones are taken, and the rest waits
-        let mut buf = String::from("event: old /rev\ndata: 41\n\nevent: old /know\ndata: 7\n\nevent: upd /re");
-        assert_eq!(sse_events(&mut buf), [("old /rev".to_owned(), "41".to_owned()), ("old /know".to_owned(), "7".to_owned())]);
-        assert_eq!(buf, "event: upd /re");
-        buf.push_str("v\ndata: 42\n\n: a comment line\n\n");
-        assert_eq!(sse_events(&mut buf), [("upd /rev".to_owned(), "42".to_owned())]);
+        let mut buf = Vec::new();
+        push_sse_bytes(&mut buf, b"event: old /rev\ndata: 41\n\nevent: old /know\ndata: 7\n\nevent: upd /re");
+        assert_eq!(sse_events_bytes(&mut buf), [("old /rev".to_owned(), "41".to_owned()), ("old /know".to_owned(), "7".to_owned())]);
+        assert_eq!(buf, b"event: upd /re");
+        push_sse_bytes(&mut buf, b"v\ndata: 42\n\n: a comment line\n\n");
+        assert_eq!(sse_events_bytes(&mut buf), [("upd /rev".to_owned(), "42".to_owned())]);
         assert_eq!(beacon_of("upd /rev", "42"), Some(Beacon::Rev { old: false, stamp: "42".into() }));
         assert_eq!(beacon_of("old /comments", "x"), None, "a comment stamp as it stood is not news");
         assert_eq!(beacon_of("upd /comments", "x"), Some(Beacon::Comments));
@@ -9389,17 +9364,18 @@ mod tests {
 
     #[test]
     fn sse_events_handles_crlf_and_multiline_data() {
-        let mut buf = String::from("event: old /rev\r\ndata: 41\r\n\r\nevent: here\r\ndata: line1\r\ndata: line2\r\n\r\nevent: upd /rev\r\ndata: 42\r\n\r");
+        let mut buf = Vec::new();
+        push_sse_bytes(&mut buf, b"event: old /rev\r\ndata: 41\r\n\r\nevent: here\r\ndata: line1\r\ndata: line2\r\n\r\nevent: upd /rev\r\ndata: 42\r\n\r");
         assert_eq!(
-            sse_events(&mut buf),
+            sse_events_bytes(&mut buf),
             vec![
                 ("old /rev".to_owned(), "41".to_owned()),
                 ("here".to_owned(), "line1\nline2".to_owned()),
             ]
         );
         // The trailing `\r` from a split `\r\n` delimiter is preserved until `\n` arrives.
-        buf.push('\n');
-        assert_eq!(sse_events(&mut buf), vec![("upd /rev".to_owned(), "42".to_owned())]);
+        push_sse_bytes(&mut buf, b"\n");
+        assert_eq!(sse_events_bytes(&mut buf), vec![("upd /rev".to_owned(), "42".to_owned())]);
         assert!(buf.is_empty());
     }
 

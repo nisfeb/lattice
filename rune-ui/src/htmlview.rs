@@ -231,8 +231,13 @@ impl NetProvider for Net {
                     self.held.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
-                if self.left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
-                    return;
+                let mut cur = self.left.load(Ordering::Relaxed);
+                loop {
+                    let Some(next) = cur.checked_sub(1) else { return };
+                    match self.left.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
                 }
                 let _ = std::thread::Builder::new().name("html-fetch".to_owned()).spawn(move || {
                     if let Some(cookie) = ship_cookie {

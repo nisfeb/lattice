@@ -26614,7 +26614,7 @@ enum SentOutcome {
     /// Connected ship did not receive acknowledgement within its five-second window.
     Unconfirmed,
     /// Anonymous poke was acknowledged, but the host did not confirm its comment policy.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(not(unix), allow(dead_code))]
     PolicyUnknown,
 }
 

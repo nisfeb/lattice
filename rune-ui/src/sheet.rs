@@ -1049,7 +1049,7 @@ pub fn formula_at(src: &str, sheet: usize, r: usize, c: usize) -> Option<String>
 /// cell is split so the one cell stands alone, and a cell past the end
 /// of its row or its sheet is made, with the blanks before it.
 ///
-/// Nothing is worked out here: `calc::enter` does that, and is what a
+/// Nothing is worked out here: `calc::enter_knowing` does that, and is what a
 /// person's typing goes through.
 #[cfg(test)]
 pub fn set_cell(src: &str, sheet: usize, r: usize, c: usize, text: &str) -> Result<String, String> {

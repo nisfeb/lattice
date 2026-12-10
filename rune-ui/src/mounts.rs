@@ -584,8 +584,8 @@ pub fn install_signal_unmount() {
         unsafe extern "C" {
             fn pipe(fds: *mut i32) -> i32;
             fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-            fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
-            fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+            fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+            fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
             fn signal(sig: i32, handler: usize) -> usize;
         }
 
@@ -595,7 +595,7 @@ pub fn install_signal_unmount() {
                 let b = [sig as u8];
                 // SAFETY: write(2) is async-signal-safe and `b` is a valid 1-byte buffer.
                 unsafe {
-                    let _ = write(fd, b.as_ptr(), 1);
+                    let _ = write(fd, b.as_ptr().cast(), 1);
                 }
             }
         }
@@ -623,7 +623,7 @@ pub fn install_signal_unmount() {
             let mut b = [0u8; 1];
             loop {
                 // SAFETY: reading 1 byte from our pipe read end.
-                let n = unsafe { read(read_fd, b.as_mut_ptr(), 1) };
+                let n = unsafe { read(read_fd, b.as_mut_ptr().cast(), 1) };
                 if n == 1 {
                     break;
                 }

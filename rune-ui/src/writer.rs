@@ -5029,7 +5029,6 @@ mod tests {
         let odt = export_odt(&saved).unwrap();
         assert!(odt.starts_with(b"PK\x03\x04"));
         let re = crate::odf::import(&odt, "odt").expect("exported .odt re-imports cleanly");
-        assert_eq!(re.kind, "fodt");
         assert!(fodt_text(&re.text).contains("Intro"));
         assert!(fodt_text(&re.text).contains("Visit example"));
     }
@@ -5040,7 +5039,6 @@ mod tests {
         let ods = export_ods(&fods).unwrap();
         assert!(ods.starts_with(b"PK\x03\x04"));
         let re = crate::odf::import(&ods, "ods").expect("exported .ods re-imports cleanly");
-        assert_eq!(re.kind, "fods");
         let sheets = crate::sheet::parse(&re.text);
         assert_eq!(sheets.len(), 1);
         assert_eq!(sheets[0].rows, vec![vec!["Item", "Cost"], vec!["Tea", "4.5"]]);

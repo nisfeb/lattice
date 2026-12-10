@@ -1,24 +1,18 @@
 #  cargo-deny: supply-chain gates for all three rust crates.
 #
-#  WHAT THIS DOES AND DOES NOT GATE ON
-#  -----------------------------------
-#  It gates on LICENCES and BANS, which are the checks that catch something
-#  actionable here: a dependency arriving under a licence this project cannot
-#  ship, or the same crate being pulled in at three versions at once.
+#  WHAT THIS GATES ON
+#  ------------------
+#  It gates on ADVISORIES, LICENCES, BANS, and SOURCES. A new vulnerability or
+#  unmaintained advisory, an unapproved licence, a wildcard dependency, or an
+#  unlisted git source fails CI.
 #
-#  It does NOT gate on advisories. A scan of the desktop crate's 465
-#  dependencies found ZERO vulnerabilities and 17 warnings, every one of them
-#  "unmaintained" or "unsound" and every one of them transitive through Tauri's
-#  GTK3 stack. None is fixable from this repository, and none will be until
-#  Tauri moves off GTK3. Gating on them would paint the build red on day one
-#  and teach everyone to ignore it, which is worse than not running it.
-#
-#  So advisories are reported and the known set is listed below. When that list
-#  stops matching reality the `unused` warning fires, which is the signal worth
-#  having: a NEW advisory shows up as an entry nobody has triaged.
+#  The ignore list below covers known unmaintained/unsound transitives pulled
+#  in by desktop's Tauri GTK3 and zbus 5 stack (0 vulnerabilities; rune-ui has
+#  0 advisories). When an ignored advisory stops matching reality, the
+#  `advisory-not-detected` warning fires, while any NEW advisory fails the job.
 
 [advisories]
-#  reported, never fatal. Reviewed 2026-08-03: 0 vulnerabilities.
+#  Known transitive desktop GTK3/zbus advisories. Reviewed 2026-12-10: 0 vulnerabilities.
 ignore = [
   #  gtk-rs GTK3 bindings, all unmaintained, all via tauri
   "RUSTSEC-2024-0411",  # gtk
