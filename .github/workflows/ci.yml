@@ -23,7 +23,7 @@ concurrency:
 # Ubuntu 26 on 2026-10-19, and the desktop jobs install GTK, WebKit and FUSE
 # packages by name. Move to 26 deliberately, after a trial run.
 jobs:
-  # deny.toml's advisories, licenses, bans and sources, for both Rust crates.
+  # deny.toml's advisories, licenses, bans and sources, for all three Rust crates.
   # A known advisory in a lockfile fails CI instead of waiting to be noticed.
   rust-deps:
     name: rust deps — cargo deny
@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [lattice-fs-rs, desktop]
+        crate: [lattice-fs-rs, desktop, rune-ui]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -217,11 +217,10 @@ jobs:
           echo "the app started without libfuse and was still running after 8s"
 
   # The experimental Rune client (rune-ui/), on every target a release
-  # offers it for. Linux runs its tests and checks the browser build still
-  # compiles. macOS and Windows build and pack it, which is all that can be
-  # asked of them here: the tests draw text with the system's fonts and read
-  # unix file modes. No clippy and no cargo deny yet: the crate has warnings
-  # of its own and its dependencies' licences have not been gone through.
+  # offers it for. Linux runs its tests, clippy, and browser wasm32 clippy.
+  # macOS and Windows build and pack it, which is all that can be asked of
+  # them here: the tests draw text with the system's fonts and read unix
+  # file modes. Dependencies are checked by rust-deps above.
   rune:
     name: rune client — ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
@@ -289,12 +288,18 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: rune-ui
         run: cargo test --locked
-      - name: the browser build compiles
+      - name: clippy
+        if: runner.os == 'Linux'
+        working-directory: rune-ui
+        run: |
+          rustup component add clippy
+          cargo clippy --all-targets --locked -- -D warnings
+      - name: the browser build compiles (clippy)
         if: runner.os == 'Linux'
         working-directory: rune-ui
         run: |
           rustup target add wasm32-unknown-unknown
-          cargo check --locked --lib --target wasm32-unknown-unknown
+          cargo clippy --locked --lib --target wasm32-unknown-unknown -- -D warnings
       - name: build and pack (release)
         env:
           PKG_CONFIG_ALLOW_CROSS: "1"

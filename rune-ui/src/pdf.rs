@@ -2,6 +2,8 @@
 //! the ship renders it is made into one sealed document and printed to a
 //! file by a headless Chromium or Chrome, when one is installed.
 
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -112,11 +114,10 @@ pub fn document(title: &str, html: &str) -> String {
 /// the input contains `<header>`, `<!-- <head> -->`, or markup before `<head>`.
 fn strip_leading_doctype(html: &str) -> &str {
     let trimmed = html.trim_start();
-    if trimmed.as_bytes().get(..9).is_some_and(|h| h.eq_ignore_ascii_case(b"<!doctype")) {
-        if let Some(gt) = trimmed.find('>') {
+    if trimmed.as_bytes().get(..9).is_some_and(|h| h.eq_ignore_ascii_case(b"<!doctype"))
+        && let Some(gt) = trimmed.find('>') {
             return trimmed[gt + 1..].trim_start();
         }
-    }
     trimmed
 }
 
@@ -677,7 +678,7 @@ mod tests {
         let brave = local.join("BraveSoftware/Brave-Browser/Application/brave.exe");
         std::fs::create_dir_all(brave.parent().unwrap()).unwrap();
         std::fs::write(&brave, b"").unwrap();
-        assert_eq!(browser_in_windows_dirs(&[local.clone()]), Some(brave));
+        assert_eq!(browser_in_windows_dirs(std::slice::from_ref(&local)), Some(brave));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

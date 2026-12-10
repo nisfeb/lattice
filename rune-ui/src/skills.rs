@@ -177,11 +177,10 @@ pub fn grub_kind(blot: &str, path: &str) -> String {
     if let Some(k) = from_ext(tail) {
         return k.to_owned();
     }
-    if let Some((_, ext)) = path.rsplit('/').next().unwrap_or("").rsplit_once('.') {
-        if let Some(k) = from_ext(ext) {
+    if let Some((_, ext)) = path.rsplit('/').next().unwrap_or("").rsplit_once('.')
+        && let Some(k) = from_ext(ext) {
             return k.to_owned();
         }
-    }
     "hoon".to_owned()
 }
 

@@ -205,6 +205,7 @@ const PART_SPLIT_SIZE: (f32, f32) = (460.0, 276.0);
 
 /// The page held beside, as what its kind is drawn from: read once for
 /// each revision, and not on every frame.
+#[allow(clippy::large_enum_variant)]
 enum Beside {
     /// A spreadsheet's sheets, the one showing, its grid's state, and its cell styles/formats.
     Sheet(Vec<sheet::Sheet>, usize, TableState, Option<(sheet::Book, styles::Styles)>),
@@ -280,8 +281,10 @@ struct Settings {
     /// The folder typed to mount a ship at. Empty is the ship's name under the home directory.
     mount_at: TextEdit,
     /// The folder a vault export is written to.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     vault_dir: TextEdit,
     /// The archive to restore from.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     vault_file: TextEdit,
     /// A backup schedule being typed: its name, folder, how many to keep, and its period in hours.
     bk_label: TextEdit,
@@ -409,7 +412,9 @@ enum ForumGot {
     /// The boards after one was made or deleted: what was being made, and the board that was showing, are let go.
     Changed(Vec<api::Board>),
     /// A board or thread read anonymously through the urb engine, with its `urb://` URL and comet post policy.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     AnonBoard(api::Board, String, Option<bool>),
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     AnonThread(api::Thread, String, Option<bool>),
 }
 
@@ -431,6 +436,7 @@ fn forum_sorted(posts: &[api::ForumPost], sort: ForumSort, now: i64) -> Vec<&api
     match sort {
         ForumSort::Hot => {
             // each scored once, then the higher first and the newer first of two the same, as `+hot-before`
+            #[allow(clippy::type_complexity)]
             let mut scored: Vec<((u128, u128), (Option<i64>, String), &api::ForumPost)> = v.into_iter().map(|p| (hot_score(p, now), at(&p.created), p)).collect();
             scored.sort_by(|a, b| (b.0.0 * a.0.1).cmp(&(a.0.0 * b.0.1)).then_with(|| b.1.cmp(&a.1)));
             v = scored.into_iter().map(|x| x.2).collect();
@@ -683,6 +689,7 @@ enum SkillGot {
 struct BrowserTab {
     nav: browse::Nav,
     urb: TextEdit,
+    #[allow(clippy::type_complexity)]
     urb_folder: Option<(String, Vec<(String, String, bool)>)>,
     remote: Option<Shared>,
     open: Option<Page>,
@@ -793,11 +800,10 @@ fn same_dnames(dnames: &HashMap<String, String>, path: &str, rn: &api::RealName)
             if rn.dname.as_str() != existing {
                 return false;
             }
-        } else if let Some(&p) = per.get(i) {
-            if !p.is_empty() && p != existing {
+        } else if let Some(&p) = per.get(i)
+            && !p.is_empty() && p != existing {
                 return false;
             }
-        }
     }
     true
 }
@@ -1092,7 +1098,9 @@ struct ShipSession {
     /// What was in front when the read of another ship's page on its way was asked for: it lands only there.
     remote_from: Option<Front>,
     /// When the engine's start is next looked at (app clock): one wake at a time.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     anon_tick: f64,
+    #[allow(clippy::type_complexity)]
     anon_got: std::sync::Arc<std::sync::Mutex<Vec<(u64, Result<(String, api::Urb, Option<AnonPageMeta>), String>)>>>,
     url: TextEdit,
     code: TextEdit,
@@ -1244,6 +1252,7 @@ struct ShipSession {
     page_held: HashMap<String, Vec<Comment>>,
     /// The public thread of the page of another ship last read by address, oldest first.
     thread: Option<Thread>,
+    #[allow(clippy::type_complexity)]
     thread_req: Latest<Result<(String, Vec<Comment>, Option<(Option<bool>, Option<api::CometPolicy>)>), String>>,
     /// A comment being posted. It has a request of its own: on the one the other actions share, any
     /// of them pressed meanwhile dropped the post's answer and left Post waiting for good.
@@ -1266,6 +1275,7 @@ struct ShipSession {
     held: Vec<Comment>,
     held_req: Latest<Result<Vec<Comment>, String>>,
     comets: HashMap<String, String>,
+    #[allow(clippy::type_complexity)]
     comets_req: Latest<Result<(String, (String, Vec<Comment>)), String>>,
     /// The sensitive mark of each page and folder asked about so far.
     sens: HashMap<String, bool>,
@@ -1294,6 +1304,7 @@ struct ShipSession {
     /// The address typed in Shared with me, what was read at one (the address, and what stands there), and the folder showing from it.
     urb: TextEdit,
     urb_req: Latest<Result<(String, api::Urb), String>>,
+    #[allow(clippy::type_complexity)]
     urb_folder: Option<(String, Vec<(String, String, bool)>)>,
     /// The browser's way back and forward, what its address field offers and the row the arrows are on,
     /// and the addresses visited, as its start page lists them.
@@ -1322,6 +1333,7 @@ struct ShipSession {
     orrery_up: Option<bool>,
     orrery_up_req: Latest<bool>,
     orrery_st: HashMap<String, orrery::Status>,
+    #[allow(clippy::type_complexity)]
     orrery_in: std::sync::Arc<std::sync::Mutex<Vec<(String, u64, Result<orrery::Status, String>)>>>,
     orrery_seq: HashMap<String, u64>,
     orrery_inflight: std::collections::HashSet<String>,
@@ -1373,6 +1385,7 @@ struct ShipSession {
     forum_req: Latest<Result<ForumGot, String>>,
     /// The board whose theme was looked for, and its parsed light/dark looks.
     board_theme: Option<(String, BoardTheme)>,
+    #[allow(clippy::type_complexity)]
     board_theme_req: Latest<Result<(String, (theme::Look, theme::Look)), (String, String)>>,
     /// The settings showing, when they are.
     settings: Option<Settings>,
@@ -1384,6 +1397,7 @@ struct ShipSession {
     vim: vim::Vim,
     /// The agent keys as read, and the secret of one just made.
     /// In turn too: a new key's secret is shown once, and a list read made beside it must not drop it.
+    #[allow(clippy::type_complexity)]
     keys_req: inturn::InTurn<Result<(Vec<api::AgentKey>, Option<String>), String>>,
     /// The map token's state and the OpenSCAD runtime's as read, the openscad found here when it was looked for, and what to say of what was just done.
     set_req: Latest<Result<SetGot, String>>,
@@ -1449,8 +1463,10 @@ struct ShipSession {
     /// Pictures asked for that did not come.
     pics_failed: std::collections::HashSet<String>,
     pics_asked: std::collections::HashSet<String>,
+    #[allow(clippy::type_complexity)]
     pics_in: std::sync::Arc<std::sync::Mutex<Vec<(String, Result<Vec<u8>, String>)>>>,
     /// Drawings drawn on the drawing thread (`html::draw_later`), waiting for the window to take them into the cache.
+    #[allow(clippy::type_complexity)]
     drawn_in: std::sync::Arc<std::sync::Mutex<Vec<(String, Result<(u32, u32, Vec<u8>), String>)>>>,
     pics_for: Option<(String, u64)>,
     /// How many of the pictures had were decoded at the last look.
@@ -1468,6 +1484,7 @@ struct ShipSession {
     /// On-demand fetched underlay map layers (`lattice.layers`), scoped by remote host.
     remote_layer_cache: HashMap<(String, String), Page>,
     map_layer_asked: std::collections::HashSet<(Option<String>, String)>,
+    #[allow(clippy::type_complexity)]
     map_layers_in: std::sync::Arc<std::sync::Mutex<Vec<(Option<String>, String, Result<Page, String>)>>>,
     /// Pages already read this session, so a second visit draws at once.
     cache: HashMap<String, Page>,
@@ -1566,8 +1583,10 @@ struct ShipSession {
     /// Recently sent bodies per page (last 4), ported from commit 199ab92f `ownSent`, to avoid bogus self-conflicts.
     own_sent: HashMap<String, Vec<String>>,
     /// Same-device multi-window local edit lock state (`36-editlock.js` / `here.rs`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     edit_lock_key: Option<String>,
     edit_lock_busy: Option<(String, bool)>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     edit_lock_at: f64,
     /// Non-empty when tree sync observed the currently open page was deleted remotely.
     remote_deleted: Option<String>,
@@ -1668,12 +1687,14 @@ struct ShipSession {
     job_from_timeout: bool,
     /// Shipless/anonymous followed folders (`anon-follows.json`) and background check channel.
     anon_follows: Vec<anon::AnonFollow>,
+    #[allow(clippy::type_complexity)]
     anon_follow_req: Latest<Vec<(String, String, Option<Vec<(String, i64, String)>>)>>,
     /// Anonymous comet posts tracked for reply notifications (`anon-posts.json`) and poll channel.
     anon_posts: Vec<anon::AnonPost>,
     anon_unseen: Vec<anon::UnseenReply>,
     anon_replies_req: Latest<Vec<anon::UnseenReply>>,
     /// Next app-clock timestamp for periodic anonymous follow/reply polling.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     next_anon_poll: f64,
     /// Cached start directory (`start.gmi`) for the anonymous home view.
     anon_start_gmi: Vec<anon::GmiLine>,
@@ -3009,7 +3030,7 @@ fn flip(s: &mut App) {
     s.kshare_req.cancel();
     s.query = TextEdit::new("");
     refilter(s);
-    s.inspector = s.inspector.clone().collapsed();
+    s.inspector = s.inspector.collapsed();
     if let Some(dest) = s.tabs.iter().position(|t| matches!(t.kind, TabKind::Know) == s.memory && (!s.memory || t.know().is_some())) {
         load_tab(s, dest);
     } else {
@@ -3154,10 +3175,7 @@ fn sign_in(s: &mut App) {
 fn watch_ships(s: &mut App) {
     use std::sync::atomic::Ordering;
     s.watch_stop.store(true, Ordering::Relaxed);
-    if cfg!(target_arch = "wasm32") || cfg!(test) {
-        return;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(test)))]
     {
         let Some(waker) = s.global.waker.clone() else { return };
         let front = s.conn.as_ref().map(|c| c.url.clone());
@@ -3854,11 +3872,10 @@ fn confirm(s: &mut App) {
         s.op_req.request((src, dst, page, dest, rn, move_it, label), |(src, dst, page, dest, rn, move_it, label)| {
             dst.save_with_dnames(&dest, None, true, Some(&rn))?;
             if move_it {
-                if let Some(c) = src {
-                    if let Err(e) = c.delete(&page.name) {
+                if let Some(c) = src
+                    && let Err(e) = c.delete(&page.name) {
                         return Ok(Op::Said(format!("copied to {label} as {}, but deleting {} here failed: {e}", dest.name, page.name)));
                     }
-                }
                 Ok(Op::Deleted(page.name))
             } else {
                 Ok(Op::Said(format!("copied {} to {label} as {}", page.name, dest.name)))
@@ -4156,12 +4173,12 @@ fn applied(s: &mut App, op: Op) {
                         .iter()
                         .filter(|g| !is_under(&b, g) && !s.names.iter().any(|n| is_under(n, g)))
                         .collect();
-                    s.dirs.retain(|d| !safe_pruned.iter().any(|g| *g == d));
+                    s.dirs.retain(|d| !safe_pruned.contains(&d));
                     for g in &safe_pruned {
                         s.dnames.remove(*g);
                         s.dshares.remove(*g);
                     }
-                    if s.folder.as_ref().is_some_and(|f| safe_pruned.iter().any(|g| *g == f)) {
+                    if s.folder.as_ref().is_some_and(|f| safe_pruned.contains(&f)) {
                         s.folder = None;
                     }
                 }
@@ -4630,11 +4647,10 @@ fn setup(s: &mut App, waker: Waker) {
     s.global.backups = backups::load();
     setup_session(s, waker);
     #[cfg(not(target_arch = "wasm32"))]
-    if !s.sample {
-        if let Some(url) = instance::extract_urb_arg(std::env::args_os().filter_map(|a| a.into_string().ok())) {
+    if !s.sample
+        && let Some(url) = instance::extract_urb_arg(std::env::args_os().filter_map(|a| a.into_string().ok())) {
             open_incoming_urb(s, url);
         }
-    }
     // Load any recovery drafts saved during an earlier forced close or OS logout.
     if !cfg!(test) {
         s.global.recovery_drafts = load_recovery_drafts();
@@ -5023,8 +5039,8 @@ fn sync_map(s: &mut App) {
         let parsed = cached.filter(|l| l.kind == "geojson").and_then(|l| map::parse(&l.body));
         if cached.is_none() {
             let key = (remote_host.clone(), n.clone());
-            if let Some(c) = sess.conn.clone() {
-                if sess.map_layer_asked.insert(key) {
+            if let Some(c) = sess.conn.clone()
+                && sess.map_layer_asked.insert(key) {
                     let back = sess.map_layers_in.clone();
                     let waker = waker.clone();
                     let host_c = remote_host.clone();
@@ -5046,16 +5062,14 @@ fn sync_map(s: &mut App) {
                         }
                     });
                 }
-            }
         }
         under.push((n, parsed));
     }
     // a page too large to draw in full is cut short, and says so once as it opens
-    if p.body.len() > 100_000 {
-        if let Some(said) = map::parse_cut(&p.body).and_then(|(_, cut)| cut.notice()) {
+    if p.body.len() > 100_000
+        && let Some(said) = map::parse_cut(&p.body).and_then(|(_, cut)| cut.notice()) {
             sess.note = said;
         }
-    }
     let saved_view = map::saved_view(&p.body);
     let own_save = old.as_ref().is_some_and(|m| m.last_saved.as_deref() == Some(p.body.as_str()));
     sess.map = map::parse(&p.body).map(|feats| {
@@ -5274,11 +5288,10 @@ fn export_part(s: &mut App, tx: &mut Tx, ext: &'static str) {
                         if trust == scadrun::Trust::Remote {
                             return None;
                         }
-                        if let Some((rev, body)) = local.get(page) {
-                            if tree_revs.get(page).is_none_or(|&tr| tr <= *rev) {
+                        if let Some((rev, body)) = local.get(page)
+                            && tree_revs.get(page).is_none_or(|&tr| tr <= *rev) {
                                 return Some(body.clone());
                             }
-                        }
                         match &conn {
                             Some(c) => c.page(page).ok().filter(|p| p.kind == "scad").map(|p| p.body),
                             None => local.get(page).map(|(_, b)| b.clone()),
@@ -5304,7 +5317,6 @@ fn export_part(s: &mut App, tx: &mut Tx, ext: &'static str) {
                 });
             }
         }
-        return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -5366,11 +5378,10 @@ fn export_part(s: &mut App, tx: &mut Tx, ext: &'static str) {
                         if trust == scadrun::Trust::Remote {
                             return None;
                         }
-                        if let Some((rev, body)) = local.get(page) {
-                            if tree_revs.get(page).is_none_or(|&tr| tr <= *rev) {
+                        if let Some((rev, body)) = local.get(page)
+                            && tree_revs.get(page).is_none_or(|&tr| tr <= *rev) {
                                 return Some(body.clone());
                             }
-                        }
                         match &conn {
                             Some(c) => c.page(page).ok().filter(|p| p.kind == "scad").map(|p| p.body),
                             None => local.get(page).map(|(_, b)| b.clone()),
@@ -5445,12 +5456,11 @@ fn save_view_part(s: &mut App) {
             });
         }
         None => {
-            if let Some(ep) = s.cache.get(&out_name) {
-                if !scadrun::can_replace_view_page(&ep.kind, &ep.body, &p.name) {
+            if let Some(ep) = s.cache.get(&out_name)
+                && !scadrun::can_replace_view_page(&ep.kind, &ep.body, &p.name) {
                     s.note = format!("{out_name} is a page of your own, not a saved view. Rename it to save a view here.");
                     return;
                 }
-            }
             let px = view3d::render_with(&mesh, &cam, w as usize, h as usize, smooth_nor.as_deref().map(Vec::as_slice));
             let Some(shot) = scadrun::png(w, h, &px) else {
                 s.note = "the picture could not be made".into();
@@ -5549,11 +5559,10 @@ fn sync_scad(s: &mut App) {
             if trust == scadrun::Trust::Remote {
                 return None;
             }
-            if let Some((rev, body)) = local.get(page) {
-                if tree_revs.get(page).is_none_or(|&tr| tr <= *rev) {
+            if let Some((rev, body)) = local.get(page)
+                && tree_revs.get(page).is_none_or(|&tr| tr <= *rev) {
                     return Some(body.clone());
                 }
-            }
             match &conn {
                 Some(c) => c.page(page).ok().filter(|p| p.kind == "scad").map(|p| p.body),
                 None => local.get(page).map(|(_, b)| b.clone()),
@@ -5749,8 +5758,8 @@ fn writer_mutate(s: &mut App, f: impl FnOnce(&mut writer::Doc, Option<&writer::B
     if let Some(nc) = next_cursor {
         v.cursor = Some(nc);
     }
-    if let Some(path) = v.cursor.clone() {
-        if let Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) = v.doc.block_at(&path) {
+    if let Some(path) = v.cursor.clone()
+        && let Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) = v.doc.block_at(&path) {
             let txt = writer::inlines_text(inlines);
             v.entry_was = txt.clone();
             v.entry = TextEdit::new(txt.as_str());
@@ -5769,7 +5778,6 @@ fn writer_mutate(s: &mut App, f: impl FnOnce(&mut writer::Doc, Option<&writer::B
             }
             v.entry.focused = true;
         }
-    }
     if body != p.body {
         v.links = writer::fodt_links(&body);
         v.last_saved = Some(body.clone());
@@ -5804,8 +5812,8 @@ fn writer_undo(s: &mut App) {
         return;
     }
     let Some(v) = &mut s.session.writer else { return };
-    if v.entry.text != v.entry_was {
-        if let Some(path) = v.cursor.clone() {
+    if v.entry.text != v.entry_was
+        && let Some(path) = v.cursor.clone() {
             let typed = v.entry.text.clone();
             let mut typed_doc = v.doc.clone();
             match guarded(move || {
@@ -5822,7 +5830,6 @@ fn writer_undo(s: &mut App) {
             v.entry.focused = true;
             return;
         }
-    }
     let Some(prev) = v.undo.pop() else { return };
     let body = match guarded(|| writer::serialize_fodt(&prev)) {
         Ok(xml) => xml,
@@ -6217,6 +6224,7 @@ fn writer_inlines_el(doc: &writer::Doc, inlines: &[writer::Inline], base_font: r
     el.key(key)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn writer_blocks_el(v: &WriterView, blocks: &[writer::Block], parent: &dyn Fn(usize) -> writer::BlockPath, editable: bool, outline_at: Option<usize>, find: Option<(&str, Option<&str>)>, heading_idx: &mut usize, depth: usize, k: &Kit, prefix: &str) -> Vec<El> {
     let c = &k.c;
     let mut out = Vec::new();
@@ -7159,11 +7167,10 @@ fn sheet_selection(v: &SheetView) -> Option<(usize, usize, usize, usize)> {
 
 /// Column width in screen points, honoring active drag and `style:column-width`.
 fn sheet_col_width(v: &SheetView, c: usize) -> f32 {
-    if let Some((dc, _, w)) = v.col_drag {
-        if dc == c {
+    if let Some((dc, _, w)) = v.col_drag
+        && dc == c {
             return w.clamp(SHEET_MIN_COL_W, SHEET_MAX_COL_W);
         }
-    }
     let from_style = v.looks.as_ref().and_then(|(book, styles)| {
         let st = book.col_style_at(v.at, c)?;
         styles.col_width(st)
@@ -7190,12 +7197,12 @@ fn sheet_grid_dims(v: &SheetView, editable: bool) -> (usize, usize) {
     let rows = if editable {
         (used_r + SHEET_SPARE).max(25).max(sel_r + 5).min(sheet::MAX_ROWS)
     } else {
-        used_r.max(1).min(sheet::MAX_ROWS)
+        used_r.clamp(1, sheet::MAX_ROWS)
     };
     let cols = if editable {
         (used_c + 4).max(10).max(sel_c + 2).min(sheet::MAX_COLS)
     } else {
-        used_c.max(1).min(sheet::MAX_COLS)
+        used_c.clamp(1, sheet::MAX_COLS)
     };
     (rows, cols)
 }
@@ -7497,12 +7504,11 @@ fn clear_picked(s: &mut App) {
 
 /// Copies (or cuts) the selected cells as TSV to the OS clipboard and stores structured cells internally.
 fn copy_picked(s: &mut App, cut: bool, tx: &mut Tx) {
-    if cut {
-        if let Some(why) = sheet_readonly_reason(s) {
+    if cut
+        && let Some(why) = sheet_readonly_reason(s) {
             s.note = why.into();
             return;
         }
-    }
     if !flush_sheet_edit(s) {
         return;
     }
@@ -8136,14 +8142,12 @@ fn scad_view(s: &App, p: &Page, compact: bool, k: &Kit) -> El {
 /// Byte offset of the start of a 1-based line in `text`, clamping past EOF to the last line.
 fn line_start_byte(text: &str, line_1based: usize) -> usize {
     let target = line_1based.saturating_sub(1);
-    let mut cur = 0usize;
     let mut off = 0usize;
-    for part in text.split('\n') {
+    for (cur, part) in text.split('\n').enumerate() {
         if cur == target {
             return off;
         }
         off += part.len() + 1;
-        cur += 1;
     }
     text.rfind('\n').map_or(0, |i| i + 1)
 }
@@ -8673,20 +8677,18 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
                             v.col_drag = Some((i, start_w, start_w));
                         }
                         Phase::Move => {
-                            if let Some((dc, start_w, _)) = v.col_drag {
-                                if dc == i {
+                            if let Some((dc, start_w, _)) = v.col_drag
+                                && dc == i {
                                     let cur = (start_w + d.dx).clamp(SHEET_MIN_COL_W, SHEET_MAX_COL_W);
                                     v.col_drag = Some((i, start_w, cur));
                                 }
-                            }
                         }
                         Phase::Up => {
                             let dragged = v.col_drag.take();
-                            if let Some((dc, start_w, cur_w)) = dragged {
-                                if dc == i && (cur_w - start_w).abs() > 1.0 {
+                            if let Some((dc, start_w, cur_w)) = dragged
+                                && dc == i && (cur_w - start_w).abs() > 1.0 {
                                     resize_sheet_col(s, i, cur_w);
                                 }
-                            }
                         }
                     }
                 });
@@ -9390,11 +9392,10 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
             if let Some((at, from, to)) = moved {
                 write_map(s, |body| map::shift(body, at, to[0] - from[0], to[1] - from[1]));
             }
-            if let Some([lon, lat]) = put {
-                if write_map(s, |body| map::add(body, serde_json::json!({"type": "Point", "coordinates": [lon, lat]}), props)) {
+            if let Some([lon, lat]) = put
+                && write_map(s, |body| map::add(body, serde_json::json!({"type": "Point", "coordinates": [lon, lat]}), props)) {
                     pick_added(s);
                 }
-            }
             sync_tiles(s);
         })
         .on_wheel(|s: &mut App, e: WheelEvent, _| {
@@ -9675,11 +9676,10 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
                     row().gap(6.0)
                         .child(Button::new("Edit").control_size(ControlSize::Small).help("Its name, kind and note").on_press(move |s: &mut App| ask_feature(s, at)).build(k).key("feature-edit"))
                         .child(Button::new("Delete").control_size(ControlSize::Small).variant(ButtonVariant::Danger).on_press(move |s: &mut App| {
-                            if write_map(s, |body| map::remove(body, at)) {
-                                if let Some(m) = &mut s.map {
+                            if write_map(s, |body| map::remove(body, at))
+                                && let Some(m) = &mut s.map {
                                     m.picked = None;
                                 }
-                            }
                         }).build(k).key("feature-delete")),
                 );
         } else if let Some(id) = pin_key(f).filter(|_| f.geoms.iter().all(|g| matches!(g, map::Geom::Point(_)))).map(str::to_owned) {
@@ -9815,12 +9815,11 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
                         .radius(k.radius.sm)
                         .fill(if on { c.layer_02 } else { rune::Color::TRANSPARENT })
                         .on_press(move |s: &mut App| {
-                            if let Some(m) = &mut s.map {
-                                if let Some(f) = m.feats.get(i) {
+                            if let Some(m) = &mut s.map
+                                && let Some(f) = m.feats.get(i) {
                                     m.picked = Some(i);
                                     m.cam = map::Camera::fit(std::slice::from_ref(f), m.size.0, m.size.1);
                                 }
-                            }
                             sync_tiles(s);
                         })
                         .child(el().size(8.0, 8.0).radius(4.0).fill(rune::color::hex(&f.color).unwrap_or(ink)))
@@ -10203,7 +10202,6 @@ fn ask_map_import(s: &mut App, tx: &mut Tx) {
         if let Err(e) = api::web::pick_files(api::WebPickKind::MapImport, ".gpx,.kml,.geojson,.json", true, false, waker) {
             s.note = format!("no file picker could open: {e}");
         }
-        return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -10257,6 +10255,7 @@ fn map_import_bytes(s: &mut App, files: Vec<(String, Vec<u8>)>) {
     applied(s, Op::MapIn { target, target_remote, feats: all_feats, say });
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn map_import(s: &mut App, path: std::path::PathBuf) {
     map_import_files(s, vec![path]);
 }
@@ -10321,7 +10320,6 @@ fn ask_geojson(s: &mut App, tx: &mut Tx) {
             Ok(()) => format!("downloaded {filename}"),
             Err(e) => format!("download failed: {e}"),
         };
-        return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -10425,8 +10423,8 @@ fn map_key(s: &mut App, ev: &KeyEvent) -> bool {
         finish_shape(s);
         return true;
     }
-    if plain && ev.key == Key::Escape {
-        if let Some(m) = &mut s.map {
+    if plain && ev.key == Key::Escape
+        && let Some(m) = &mut s.map {
             if m.tool.is_some() {
                 m.tool = None;
                 m.verts.clear();
@@ -10443,17 +10441,14 @@ fn map_key(s: &mut App, ev: &KeyEvent) -> bool {
                 return true;
             }
         }
-    }
-    if plain && matches!(ev.key, Key::Delete | Key::Backspace) && map_changes(s) {
-        if let Some(at) = picked_at {
-            if write_map(s, |body| map::remove(body, at)) {
-                if let Some(m) = &mut s.map {
+    if plain && matches!(ev.key, Key::Delete | Key::Backspace) && map_changes(s)
+        && let Some(at) = picked_at {
+            if write_map(s, |body| map::remove(body, at))
+                && let Some(m) = &mut s.map {
                     m.picked = None;
                 }
-            }
             return true;
         }
-    }
     false
 }
 
@@ -10473,7 +10468,6 @@ fn ask_gpx(s: &mut App, tx: &mut Tx) {
             Ok(()) => format!("downloaded {filename}"),
             Err(e) => format!("download failed: {e}"),
         };
-        return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -10646,11 +10640,10 @@ fn sync_tiles(s: &mut App) {
         if s.pics.contains_key(&key) {
             continue;
         }
-        if let Some(&(fails, next_at)) = s.tile_retry.get(&key) {
-            if fails >= TILE_MAX_RETRIES || clock < next_at {
+        if let Some(&(fails, next_at)) = s.tile_retry.get(&key)
+            && (fails >= TILE_MAX_RETRIES || clock < next_at) {
                 continue;
             }
-        }
         if !s.pics_asked.insert(key.clone()) {
             continue;
         }
@@ -11239,16 +11232,14 @@ fn find_step(s: &mut App, by: isize, tx: &mut Tx) {
         }
         FindIn::Writer => {
             if let Some((path, key)) = writer_matches(s).get(s.find_at).cloned() {
-                if writer_editable(s) && s.writer.as_ref().is_some_and(|v| v.entry.text == v.entry_was) {
-                    if let Some(v) = &mut s.session.writer {
-                        if let Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) = v.doc.block_at(&path) {
+                if writer_editable(s) && s.writer.as_ref().is_some_and(|v| v.entry.text == v.entry_was)
+                    && let Some(v) = &mut s.session.writer
+                        && let Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) = v.doc.block_at(&path) {
                             let txt = writer::inlines_text(inlines);
                             v.cursor = Some(path);
                             v.entry_was = txt.clone();
                             v.entry = TextEdit::new(txt.as_str());
                         }
-                    }
-                }
                 tx.scroll_into_view(key);
             }
         }
@@ -11263,11 +11254,10 @@ fn find_replace_one(s: &mut App, _tx: &mut Tx) -> bool {
     if !s.editing || find_where(s) != FindIn::Editor {
         return false;
     }
-    if s.rich {
-        if let Some(o) = s.link_open.take() {
+    if s.rich
+        && let Some(o) = s.link_open.take() {
             linkedit::close(&mut s.edit, o);
         }
-    }
     let matches = edit_matches(s);
     if matches.is_empty() {
         return false;
@@ -11299,11 +11289,10 @@ fn find_replace_all(s: &mut App, _tx: &mut Tx) -> usize {
     if !s.editing || find_where(s) != FindIn::Editor {
         return 0;
     }
-    if s.rich {
-        if let Some(o) = s.link_open.take() {
+    if s.rich
+        && let Some(o) = s.link_open.take() {
             linkedit::close(&mut s.edit, o);
         }
-    }
     let matches = edit_matches(s);
     let count = matches.len();
     if count == 0 {
@@ -12079,11 +12068,10 @@ fn link_offers(s: &App) -> Option<(usize, Vec<LinkOffer>)> {
     let cur_name = s.open.as_ref().map(|p| p.name.as_str());
     let (pages, memories) = if s.memory { (&s.other.1, &s.names) } else { (&s.names, &s.other.1) };
     let mut offers: Vec<LinkOffer> = Vec::new();
-    if let Some(day) = md::journal_day(q) {
-        if s.memory || cur_name != Some(day.as_str()) {
+    if let Some(day) = md::journal_day(q)
+        && (s.memory || cur_name != Some(day.as_str())) {
             offers.push(LinkOffer { path: day, is_memory: false });
         }
-    }
     let q_clean = q.trim_start_matches('/');
     let page_hits: Vec<LinkOffer> = matches_named(pages, &s.dnames, q_clean)
         .into_iter()
@@ -12226,11 +12214,10 @@ fn vim_take(s: &mut App, ev: &KeyEvent) -> bool {
         s.edit.break_history_group();
     }
     // Leaving Insert mode with Escape or Ctrl+[ also dismisses any open [[ wikilink autocomplete menu.
-    if was_mode == vim::Mode::Insert && s.vim.mode != vim::Mode::Insert {
-        if let Some((start, _)) = link_offers(s) {
+    if was_mode == vim::Mode::Insert && s.vim.mode != vim::Mode::Insert
+        && let Some((start, _)) = link_offers(s) {
             s.ac_off = Some(start);
         }
-    }
     if out.undo || out.redo {
         if out.undo {
             s.edit.undo();
@@ -12613,11 +12600,10 @@ fn rich_spans(e: &TextEdit, k: &Kit) -> Vec<Span> {
                     }
                     let from = start.min(e.text.len());
                     let to = end.min(e.text.len());
-                    if from < to {
-                        if let Some(code) = e.text.get(from..to) {
+                    if from < to
+                        && let Some(code) = e.text.get(from..to) {
                             items.push(RichItem::Code(from, rich_code_highlights(lang, code)));
                         }
-                    }
                 } else if p.block == Block::Paragraph {
                     let hashes = text.len() - text.trim_start_matches('#').len();
                     if (1..=3).contains(&hashes) && text[hashes..].starts_with(' ') {
@@ -13585,21 +13571,20 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 s.lapsed = true;
                 s.note = "session expired; redirecting to sign in\u{2026}".into();
                 api::web::redirect_to_login(&probe.origin);
-            } else if let Some(ship) = probe.ship {
-                if let Some(c) = s.conn.as_mut() {
+            } else if let Some(ship) = probe.ship
+                && let Some(c) = s.conn.as_mut() {
                     let want_cookie = format!("urbauth-{ship}=the-browsers");
                     if c.cookie != want_cookie {
                         c.cookie = want_cookie;
                     }
                 }
-            }
         }
         if let Some(err) = api::web::take_idb_error() {
             s.note = err;
             changed = true;
         }
-        if api::web::take_idb_hydrated() {
-            if let Some(c) = s.conn.clone() {
+        if api::web::take_idb_hydrated()
+            && let Some(c) = s.conn.clone() {
                 let (ops, q) = (c.ops(), c.queue());
                 if s.ops != ops {
                     s.ops = ops;
@@ -13617,7 +13602,6 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     drain(s);
                 }
             }
-        }
         for picked in api::web::drain_picked() {
             changed = true;
             match picked.kind {
@@ -13772,12 +13756,11 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
         }
-        if let Some((src, got)) = s.tex_preview_req.take() {
-            if src == s.preview_text {
+        if let Some((src, got)) = s.tex_preview_req.take()
+            && src == s.preview_text {
                 s.preview_html = got.unwrap_or(src);
                 changed = true;
             }
-        }
         // Debounce live OpenSCAD edits (450 ms) so typing does not thrash renders.
         if !s.rich && s.scad_preview && s.open.as_ref().is_some_and(|p| p.kind == "scad" && !s.memory) {
             if s.edit.text != s.scad_edit_seen {
@@ -13819,8 +13802,8 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     for ev in heard {
         let down = ev == api::Beacon::Down;
         // a page or folder newly shared with this ship: said here and by the system, once
-        if let api::Beacon::Shares { old: false, stamp } = &ev {
-            if let Some(n) = notify::share(stamp).filter(|n| notify::once(&mut s.noted, &n.key)) {
+        if let api::Beacon::Shares { old: false, stamp } = &ev
+            && let Some(n) = notify::share(stamp).filter(|n| notify::once(&mut s.noted, &n.key)) {
                 s.note = n.title.clone();
                 // the system is told of one in five seconds at most: a ship that shares in a loop fills the app's own line, not the desktop
                 if clock >= s.noted_at + 5.0 {
@@ -13829,7 +13812,6 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 }
                 changed = true;
             }
-        }
         if let api::Beacon::Folds { old: false, data } = &ev {
             match follow::parse_beacon(data) {
                 follow::FoldEvent::Stale { host, path } => {
@@ -13911,11 +13893,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
         // a family Talon installed that this computer has not: its files are on the ship
         #[cfg(not(target_arch = "wasm32"))]
-        if let (Some(c), Some(theme::Font::Named(family)), ids) = (s.conn.clone(), s.prefs.worn.font(), s.prefs.worn.font_ids()) {
-            if !ids.is_empty() {
+        if let (Some(c), Some(theme::Font::Named(family)), ids) = (s.conn.clone(), s.prefs.worn.font(), s.prefs.worn.font_ids())
+            && !ids.is_empty() {
                 s.font_req.request((c, family, ids), |(c, family, ids)| c.fetch_fonts(&family, &ids));
             }
-        }
         #[cfg(target_arch = "wasm32")]
         if let (Some(c), Some(theme::Font::Named(family)), ids) = (s.conn.clone(), s.prefs.worn.font(), s.prefs.worn.font_ids()) {
             for id in ids {
@@ -13932,13 +13913,12 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         s.note = "Talon\u{2019}s font was fetched from your ship. It is worn the next time lattice starts.".to_owned();
     }
     // a ship that could not be asked leaves the look it had; a stale poll must not overwrite a newer local change
-    if let Some(Ok(worn)) = s.theme_req.take() {
-        if s.theme_poll_gen == s.theme_gen && worn != s.prefs.worn {
+    if let Some(Ok(worn)) = s.theme_req.take()
+        && s.theme_poll_gen == s.theme_gen && worn != s.prefs.worn {
             changed = true;
             s.prefs.worn = worn;
             save_prefs(s);
         }
-    }
     if let Some(r) = s.know_tidy_req.take() {
         changed = true;
         match r {
@@ -14035,12 +14015,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     if let Some(r) = s.following_req.take() {
         changed = true;
-        match r {
-            Ok(list) => {
-                s.following = list;
-                redraw_tree(s, false);
-            }
-            Err(_) => {}
+        if let Ok(list) = r {
+            s.following = list;
+            redraw_tree(s, false);
         }
     }
     if let Some(r) = s.follow_act_req.take() {
@@ -14080,14 +14057,13 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
     }
     if s.conn.is_some() && !s.global.away && !s.following.is_empty() && clock >= s.next_follow_check {
-        if s.next_follow_check > 0.0 {
-            if let Some(c) = s.conn.clone() {
+        if s.next_follow_check > 0.0
+            && let Some(c) = s.conn.clone() {
                 s.following_req.request(c, |c| {
                     let _ = c.folder_check(None, None);
                     c.folder_follows()
                 });
             }
-        }
         s.next_follow_check = clock + 20.0 * 60.0;
     }
     if let Some(r) = s.exp_req.take() {
@@ -14337,13 +14313,12 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             let still_current = s.scad_for.as_ref() == Some(&key)
                 && s.open.as_ref().is_some_and(|p| p.name == name && scad_key_for(s, p, scad_active_text(s, p)) == key);
             s.scad_includes = drawn.included.clone();
-            if still_current {
-                if let Some(p) = s.open.as_ref().filter(|p| p.name == name) {
+            if still_current
+                && let Some(p) = s.open.as_ref().filter(|p| p.name == name) {
                     let settled = scad_key_for(s, p, scad_active_text(s, p));
                     key = settled.clone();
                     s.scad_for = Some(settled);
                 }
-            }
             // the part goes to the 3D view, seen from where the last one was when it is the same page's
             if let Some(mesh) = drawn.mesh.take() {
                 let old = s.part.take().filter(|v| v.name == name);
@@ -14375,11 +14350,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             let rev = s.session.open.as_ref().filter(|p| p.name == name).map_or(0, |p| p.rev);
             let tris = v.mesh.tris;
             let dims = [v.mesh.max[0] - v.mesh.min[0], v.mesh.max[1] - v.mesh.min[1], v.mesh.max[2] - v.mesh.min[2]];
-            if s.session.part_snaps.len() >= 4 && !s.session.part_snaps.contains_key(&(name.clone(), rev)) {
-                if let Some(first) = s.session.part_snaps.keys().next().cloned() {
+            if s.session.part_snaps.len() >= 4 && !s.session.part_snaps.contains_key(&(name.clone(), rev))
+                && let Some(first) = s.session.part_snaps.keys().next().cloned() {
                     s.session.part_snaps.remove(&first);
                 }
-            }
             s.session.part_snaps.insert((name, rev), (tris, dims, img.clone()));
             v.pic = Some(img);
         }
@@ -14816,42 +14790,39 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 // That holds only if its text there is still the text this edit began from. If it is not, someone wrote it before the move, and the move must not hide that: it is said to have changed, as it would have been. The same for any page being edited whose revision is not known, as one opened just after a move
                 let waited = s.moved_wait.take();
                 let sess = &mut s.session;
-                if let Some(p) = sess.open.as_mut().filter(|_| sess.editing && !sess.memory && !away) {
-                    if waited.as_deref() == Some(p.name.as_str()) || (p.rev == 0 && sess.names.contains(&p.name)) {
+                if let Some(p) = sess.open.as_mut().filter(|_| sess.editing && !sess.memory && !away)
+                    && (waited.as_deref() == Some(p.name.as_str()) || (p.rev == 0 && sess.names.contains(&p.name))) {
                         match sess.cache.get(&p.name) {
                             Some(c) if c.body == p.body => p.rev = c.rev,
                             // one behind theirs, so theirs can be merged in. At revision 0 there is no one behind: it is kept in mind
                             Some(c) => (p.rev, sess.moved_changed) = (c.rev.saturating_sub(1), c.rev == 0),
                             None => p.rev = 0,
                         }
-                        sess.unclaimed = sess.cache.get(&p.name).is_none().then(|| p.name.clone());
+                        sess.unclaimed = (!sess.cache.contains_key(&p.name)).then(|| p.name.clone());
                     }
-                }
                 // Detect remote deletion of the currently open local page so autosave never silently resurrects it.
-                if !away && s.remote.is_none() && !s.memory {
-                    if let Some(p) = s.open.as_ref() {
+                if !away && s.remote.is_none() && !s.memory
+                    && let Some(p) = s.open.as_ref() {
                         if live.contains(p.name.as_str()) {
                             if s.remote_deleted.as_deref() == Some(p.name.as_str()) {
                                 s.remote_deleted = None;
                             }
-                        } else if p.rev > 0 && !s.queue.contains_key(&p.name) && waited.as_deref() != Some(p.name.as_str()) {
-                            if s.remote_deleted.as_deref() != Some(p.name.as_str()) {
+                        } else if p.rev > 0 && !s.queue.contains_key(&p.name) && waited.as_deref() != Some(p.name.as_str())
+                            && s.remote_deleted.as_deref() != Some(p.name.as_str()) {
                                 s.remote_deleted = Some(p.name.clone());
                                 s.auto_held = true;
                                 s.note = "This page was deleted elsewhere. Save to recreate it, or close it.".into();
                             }
-                        }
                     }
-                }
                 // a page being edited that was written elsewhere: check ownSent first to avoid self-conflict,
                 // and detect recreated pages (lower rev) or kind-only changes too
                 if s.editing && !away {
                     let mut own_echo: Option<(u64, String, String)> = None;
                     let mut diverged = false;
                     let mut diverged_name: Option<String> = None;
-                    if let Some(p) = s.open.as_ref() {
-                        if let Some(c) = s.cache.get(&p.name) {
-                            if page_diverged(p, c) {
+                    if let Some(p) = s.open.as_ref()
+                        && let Some(c) = s.cache.get(&p.name)
+                            && page_diverged(p, c) {
                                 if c.kind == p.kind && was_sent(s, &p.name, &c.body) {
                                     own_echo = Some((c.rev, c.body.clone(), c.kind.clone()));
                                 } else {
@@ -14859,8 +14830,6 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                                     diverged_name = Some(p.name.clone());
                                 }
                             }
-                        }
-                    }
                     if let Some((rev, body, kind)) = own_echo {
                         if let Some(p) = s.open.as_mut() {
                             p.rev = rev;
@@ -14883,11 +14852,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     write(s);
                 }
                 // the open page follows any write made elsewhere (including lower-rev recreate or kind change), unless it is being edited
-                if !s.editing && !away {
-                    if let Some(fresh) = s.open.as_ref().and_then(|p| s.cache.get(&p.name).filter(|c| page_diverged(p, c))).cloned() {
+                if !s.editing && !away
+                    && let Some(fresh) = s.open.as_ref().and_then(|p| s.cache.get(&p.name).filter(|c| page_diverged(p, c))).cloned() {
                         s.open = Some(fresh);
                     }
-                }
                 if let Some((c, mut all)) = s.conn.clone().zip(keep) {
                     // every page goes with its text as it now is, not only those this read carried
                     for n in all.iter_mut().filter(|n| n.page) {
@@ -14913,11 +14881,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 }
                 // what was just made is gone to at this read or not at all: kept for a later one, it would pull the window there long after
                 let land = s.land.take();
-                if !away {
-                    if let Some(name) = land {
+                if !away
+                    && let Some(name) = land {
                         land_on(s, &name);
                     }
-                }
                 // the page that was open last run opens again, once
                 if !s.restored && !away {
                     s.restored = true;
@@ -15013,7 +14980,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 s.prefs = Prefs::load_for(&c.url, c.ship());
                 s.inspector = PaneState::new(280.0).range(200.0, 420.0);
                 if s.prefs.right_open == Some(false) {
-                    s.inspector = s.inspector.clone().collapsed();
+                    s.inspector = s.inspector.collapsed();
                 }
                 s.pane = rpane::Tab::from_name(&s.prefs.right_tab);
                 s.ships = api::ships();
@@ -15281,8 +15248,8 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let grub_busy = s.grubbery_start_req.is_pending() || s.grubbery_poll_req.is_pending();
     let grub_conn = s.conn.clone();
     let mut fire_grub_poll = false;
-    if let Some(st) = s.settings.as_mut() {
-        if st.grubbery.active && !grub_busy {
+    if let Some(st) = s.settings.as_mut()
+        && st.grubbery.active && !grub_busy {
             if clock >= st.grubbery.next_poll {
                 st.grubbery.next_poll = clock + 5.0;
                 fire_grub_poll = true;
@@ -15290,12 +15257,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 tx.wake_after(std::time::Duration::from_secs_f64((st.grubbery.next_poll - clock).max(0.5)));
             }
         }
-    }
-    if fire_grub_poll {
-        if let Some(c) = grub_conn {
+    if fire_grub_poll
+        && let Some(c) = grub_conn {
             s.grubbery_poll_req.request(c, |c| c.stack());
         }
-    }
     // Anonymous-mode background folder follow checks and comet reply polling.
     if let Some(results) = s.anon_follow_req.take() {
         changed = true;
@@ -15549,12 +15514,11 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 let lower_err = e.to_ascii_lowercase();
                 let conflict = e.starts_with("409") && (lower_err.contains("stale") || lower_err.contains("conflict")) && matches!(&sent, Some((_, _, false, _)));
                 if conflict {
-                    if let Some((p, _, false, _)) = &sent {
-                        if s.editing && s.open.as_ref().is_some_and(|o| o.name == p.name) {
+                    if let Some((p, _, false, _)) = &sent
+                        && s.editing && s.open.as_ref().is_some_and(|o| o.name == p.name) {
                             s.stale = true;
                             s.auto_held = true;
                         }
-                    }
                     if s.conn.is_some() && !s.tree_req.is_pending() {
                         load_tree(s);
                     }
@@ -15839,7 +15803,6 @@ fn ask_download(s: &mut App, tx: &mut Tx) {
             Ok(()) => format!("downloaded {name}"),
             Err(e) => format!("download failed: {e}"),
         };
-        return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -15919,7 +15882,6 @@ fn ask_pdf(s: &mut App, tx: &mut Tx) {
                 Err(e) => format!("print failed: {e}"),
             }))
         });
-        return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -16000,7 +15962,6 @@ fn ask_odt(s: &mut App, tx: &mut Tx) {
             Ok(()) => format!("downloaded {filename}"),
             Err(e) => e,
         };
-        return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -16036,7 +15997,6 @@ fn ask_writer_md(s: &mut App, tx: &mut Tx) {
             Ok(()) => format!("downloaded {filename}"),
             Err(e) => format!("download failed: {e}"),
         };
-        return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -16068,7 +16028,6 @@ fn ask_ods(s: &mut App, tx: &mut Tx) {
             Ok(()) => format!("downloaded {filename}"),
             Err(e) => e,
         };
-        return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -16104,7 +16063,6 @@ fn ask_csv(s: &mut App, tx: &mut Tx) {
             Ok(()) => format!("downloaded {filename}"),
             Err(e) => e,
         };
-        return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -16153,6 +16111,7 @@ fn convert_tex(s: &mut App) {
 }
 
 /// Writes a file off the window's thread and says how it went.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn write_file(s: &mut App, path: std::path::PathBuf, body: impl Into<Vec<u8>>) {
     s.op_req.request((path, body.into()), |(path, body)| {
         Ok(Op::Said(match std::fs::write(&path, body) {
@@ -16191,7 +16150,6 @@ fn ask_upload(s: &mut App, folder: bool, tx: &mut Tx) {
         ) {
             s.note = format!("no file picker could open: {e}");
         }
-        return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -16662,6 +16620,7 @@ fn keep_split(s: &mut App) {
 /// a tab for each sheet, and no cell bar. It is changed from the front.
 fn beside_sheet(d: usize, sheets: &[sheet::Sheet], at: usize, looks: Option<&(sheet::Book, styles::Styles)>, s: &App, k: &Kit) -> El {
     let c = &k.c;
+    #[allow(clippy::type_complexity)]
     fn grid_of(s: &App, d: usize) -> Option<(&sheet::Sheet, usize, Option<&(sheet::Book, styles::Styles)>)> {
         match s.tgroups.get(d).and_then(|g| g.view.as_ref()) {
             Some((_, _, Beside::Sheet(sheets, at, _, looks))) => Some((sheets.get(*at)?, *at, looks.as_ref())),
@@ -16685,6 +16644,7 @@ fn beside_sheet(d: usize, sheets: &[sheet::Sheet], at: usize, looks: Option<&(sh
     fn rows<const D: usize>(s: &App) -> usize {
         grid_of(s, D).map_or(0, |(sh, ..)| sh.rows.len())
     }
+    #[allow(clippy::type_complexity)]
     let (get, get_mut, len): (fn(&App) -> &TableState, fn(&mut App) -> &mut TableState, fn(&App) -> usize) = match d {
         0 => (state::<0>, state_mut::<0>, rows::<0>),
         1 => (state::<1>, state_mut::<1>, rows::<1>),
@@ -17211,12 +17171,11 @@ fn park_tab(s: &mut App) {
     } else if sess.memory {
         let mut trail = std::mem::take(&mut sess.trail);
         let mut at = sess.trail_at;
-        if trail.is_empty() {
-            if let Some(p) = &sess.open {
+        if trail.is_empty()
+            && let Some(p) = &sess.open {
                 trail.push(p.name.clone());
                 at = 0;
             }
-        }
         Tab { trail, at, kind: TabKind::Know, pinned }
     } else if on_page {
         Tab { trail: std::mem::take(&mut sess.trail), at: sess.trail_at, kind: TabKind::Page, pinned }
@@ -17895,13 +17854,12 @@ fn browser_bar(s: &App, k: &Kit) -> El {
         .child(field);
     // the star keeps the page at this address, or drops it
     if cur.starts_with("urb://") {
-        if s.orrery_up == Some(true) {
-            if let Some(own_path) = own_browsed_path(s) {
+        if s.orrery_up == Some(true)
+            && let Some(own_path) = own_browsed_path(s) {
                 let title = s.open.as_ref().map_or_else(|| own_path.clone(), |p| p.name.clone());
                 let body = s.open.as_ref().map(|p| p.body.clone()).or_else(|| s.cache.get(&own_path).map(|p| p.body.clone())).unwrap_or_default();
                 bar = bar.child(orrery_widget(s, k, &own_path, title, body, true));
             }
-        }
         let kept = s.marks.as_deref().is_some_and(|m| marks::has(m, &cur));
         let title = s.open.as_ref().filter(|_| s.remote.is_some()).map_or_else(|| cur.trim_start_matches("urb://").to_owned(), |p| p.name.clone());
         bar = bar.child(IconButton::new(&head::MARK).variant(if kept { IconButtonVariant::Neutral } else { IconButtonVariant::GhostMuted }).help(if kept { "Bookmarked. Press to drop it" } else { "Bookmark this page" }).on_press(move |s: &mut App| {
@@ -18717,11 +18675,10 @@ fn forum_back(s: &mut App) {
             f.tags.clear();
         }
         // back from a thread that was come to directly: the boards were never read
-        if f.board.is_none() && f.boards.is_none() {
-            if let Some(c) = s.conn.clone() {
+        if f.board.is_none() && f.boards.is_none()
+            && let Some(c) = s.conn.clone() {
                 s.forum_req.request(c, |c| c.forum_boards().map(ForumGot::Boards));
             }
-        }
     }
 }
 
@@ -19663,7 +19620,6 @@ fn vault_export(s: &mut App) {
                 Err(e) => (format!("export failed: {e}"), false),
             }
         });
-        return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -19878,8 +19834,10 @@ fn backups_view(st: &Settings, list: &[backups::Schedule], said: &str, busy: boo
 }
 
 /// Maximum vault archive size read from disk for restore.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const MAX_VAULT_BYTES: u64 = 256 << 20;
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn read_vault_file(at: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let meta = std::fs::metadata(at).map_err(|e| format!("could not read {at}: {e}"))?;
@@ -19899,6 +19857,7 @@ fn read_vault_file(at: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Reads and parses a vault archive from disk off the window's thread.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn load_vault_archive(at: &str) -> Result<vault::Archive, String> {
     read_vault_file(at).and_then(|b| vault::read(&b))
 }
@@ -19929,7 +19888,6 @@ fn vault_restore(s: &mut App) {
         if let Err(e) = api::web::pick_files(api::WebPickKind::VaultRestore, ".tar,.tar.gz,.tgz,.gz", false, false, waker) {
             s.vault_said = format!("could not open file picker: {e}");
         }
-        return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -20646,7 +20604,7 @@ fn usable(s: &App, id: &str) -> bool {
         "retry-waiting" => s.conn.is_some() && s.queue.values().any(|q| q.tries >= api::MAX_RETRIES),
         "tex" => own && !s.memory && s.open.as_ref().is_some_and(|p| p.kind == "tex"),
         // a sheet, a document and a map are files of their own shape: their kind is not one to type over
-        "kind" => own && !s.memory && !s.editing && s.open.as_ref().is_some_and(|p| PAGE_KINDS.contains(&p.kind.as_str()) && s.links.get(&p.name).is_none()),
+        "kind" => own && !s.memory && !s.editing && s.open.as_ref().is_some_and(|p| PAGE_KINDS.contains(&p.kind.as_str()) && !s.links.contains_key(&p.name)),
         // a memory is shared too, with the one open: the memory mode with nothing open has no page to share
         "share" => own,
         "rename" | "links" | "history" => own,
@@ -21262,7 +21220,7 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         }
         Prompt::MarkMove(_, t) => ("Move this bookmark to a folder", field(t, "A folder, or nothing for none"), "Move", ButtonVariant::Contrast),
         Prompt::LinkIn(_, t) => ("Move into my pages as", field(t, "a name, as notes/plan"), "Move", ButtonVariant::Contrast),
-        Prompt::Forget(sh) => ("Remove from shared with me?", text(format!("{} from {}. Nothing is deleted: it is {}'s, and their grant to you stays. It comes back here if they share it again.", swm::name(&sh), sh.host, sh.host)).key("swm-forget-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Remove", ButtonVariant::Danger),
+        Prompt::Forget(sh) => ("Remove from shared with me?", text(format!("{} from {}. Nothing is deleted: it is {}'s, and their grant to you stays. It comes back here if they share it again.", swm::name(sh), sh.host, sh.host)).key("swm-forget-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Remove", ButtonVariant::Danger),
         Prompt::MarkDrop(_, shown) => ("Remove this bookmark?", text(shown.clone()).key("mark-drop-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Remove", ButtonVariant::Danger),
         Prompt::Param(_, _, t) => ("Set this parameter", field(t, "A value"), "Set", ButtonVariant::Contrast),
         Prompt::Token(t) => ("The ship's Mapbox token", field(t, "pk... to set it, or nothing to clear it"), "Set", ButtonVariant::Contrast),
@@ -21603,11 +21561,10 @@ fn current_actor(s: &App) -> String {
         return c.ship().to_owned();
     }
     #[cfg(unix)]
-    if s.anon {
-        if let Some(our) = s.global.engine.as_ref().and_then(engine::Engine::our) {
+    if s.anon
+        && let Some(our) = s.global.engine.as_ref().and_then(engine::Engine::our) {
             return our;
         }
-    }
     String::new()
 }
 
@@ -21665,8 +21622,8 @@ fn urb_go_anon(s: &mut App, to: Option<String>) {
                 }
                 Err(engine::ReadError::NotPublished(msg)) => {
                     // Check if the address names a published or granted folder.
-                    if let Ok(u) = urb_engine::url::de_urb(&url) {
-                        if matches!(u.mount, urb_engine::url::Mount::N) && u.rel.last().is_none_or(|l| l != "index") {
+                    if let Ok(u) = urb_engine::url::de_urb(&url)
+                        && matches!(u.mount, urb_engine::url::Mount::N) && u.rel.last().is_none_or(|l| l != "index") {
                             let pages = e.pages(&u.ship).unwrap_or_default();
                             let titles = e.titles(&u.ship, engine::PEEK_BUDGET).unwrap_or_default();
                             let mut entries = engine::dir_entries(&u.ship, &u.rel, &pages, &titles);
@@ -21681,7 +21638,6 @@ fn urb_go_anon(s: &mut App, to: Option<String>) {
                                 return Ok((url.clone(), api::Urb::Folder { path: folder_path, entries }, None));
                             }
                         }
-                    }
                     Err(msg)
                 }
                 Err(err) => Err(err.words()),
@@ -21705,6 +21661,7 @@ enum IdDone {
 }
 
 /// A comet's name at a length a button and a file name can hold: its last two parts.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn id_short(ship: &str) -> String {
     let s = ship.trim_start_matches('~');
     let tail: Vec<&str> = s.rsplit('-').filter(|w| !w.is_empty()).take(2).collect();
@@ -21712,6 +21669,7 @@ fn id_short(ship: &str) -> String {
 }
 
 /// Whether an export's passphrase will do: long enough, and typed the same twice.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn id_pass_ok(pass: &str, again: &str, least: usize) -> Result<(), String> {
     if pass.chars().count() < least {
         return Err(format!("Pick a passphrase of at least {least} characters."));
@@ -21723,6 +21681,7 @@ fn id_pass_ok(pass: &str, again: &str, least: usize) -> Result<(), String> {
 }
 
 /// What is asked before an identity from a file is used, naming both: a paragraph each.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn id_question(old: Option<&str>, new: &str) -> [String; 2] {
     let now = match old {
         Some(o) => format!("Replace this computer's anonymous identity {o} with {new}? {o} is set aside on this computer, not deleted, but lattice stops using it."),
@@ -21956,6 +21915,7 @@ fn anon_visits_path() -> Option<std::path::PathBuf> {
 }
 
 /// The addresses read with no ship, kept on this computer and sent nowhere.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn anon_visits_load() -> Vec<api::Visit> {
     anon_visits_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
@@ -22442,6 +22402,7 @@ fn load_comments(s: &mut App) {
 }
 
 /// Another ship's page's public thread and comment policy, read at its address.
+#[allow(clippy::type_complexity)]
 fn thread_of(c: &Conn, url: &str) -> Result<(Vec<Comment>, (Option<bool>, Option<api::CometPolicy>)), String> {
     match c.urb_read(url)? {
         api::Urb::Page { comments, comments_open, comet, .. } => Ok((comments, (comments_open, comet))),
@@ -22462,11 +22423,7 @@ fn thread_comment_policy(t: &Thread, anon: bool, comet: bool) -> (Option<String>
         Some("Comments are off on this page.".into())
     } else if comet && t.comet_mode == "off" {
         Some("Anonymous comments are off on this page.".into())
-    } else if let Some(mins) = comet.then(|| comet_full_mins(t.comet_full_until)).flatten() {
-        Some(format!("Anonymous comments on this page are full for about {mins} minute{}.", if mins == 1 { "" } else { "s" }))
-    } else {
-        None
-    };
+    } else { comet.then(|| comet_full_mins(t.comet_full_until)).flatten().map(|mins| format!("Anonymous comments on this page are full for about {mins} minute{}.", if mins == 1 { "" } else { "s" })) };
     let note = if anon {
         if t.comet_mode == "held" {
             format!("Sent as your anonymous identity. Anonymous comments are reviewed before they appear on {}.", t.ship)
@@ -22503,6 +22460,7 @@ fn post_remote_comment(s: &mut App) {
             let told = c.comment_remote(&t.ship, &t.page, &body)?;
             Ok(Op::SentRemote(t.url, body, if told { SentOutcome::Confirmed } else { SentOutcome::Unconfirmed }))
         });
+        #[cfg(unix)]
         return;
     }
     #[cfg(unix)]
@@ -22531,13 +22489,11 @@ fn post_remote_comment(s: &mut App) {
                 }
             }
             e.comment(&t.ship, &key, &body, engine::COMMENT_BUDGET).map_err(|e| e.words())?;
-            if let Some(o) = e.comments_open(&t.ship, engine::PEEK_BUDGET) {
-                if let Some((_, c)) = o.comets.iter().flatten().find(|(n, _)| engine::same_page(n, &key)) {
-                    if let Some(mins) = engine::full_mins(c) {
+            if let Some(o) = e.comments_open(&t.ship, engine::PEEK_BUDGET)
+                && let Some((_, c)) = o.comets.iter().flatten().find(|(n, _)| engine::same_page(n, &key))
+                    && let Some(mins) = engine::full_mins(c) {
                         return Err(format!("Anonymous comments on this page are full for about {mins} minute{}.", if mins == 1 { "" } else { "s" }));
                     }
-                }
-            }
             Ok(Op::SentRemote(t.url, body, if policy.is_some() { SentOutcome::Confirmed } else { SentOutcome::PolicyUnknown }))
         });
     }
@@ -22910,14 +22866,13 @@ fn thread_view(t: &Thread, s: &App, k: &Kit) -> El {
             s.thread_req.request((c, url.clone()), |(c, url)| thread_of(&c, &url).map(|(l, pol)| (url, l, Some(pol))));
         } else {
             #[cfg(unix)]
-            if s.anon {
-                if let Some(e) = s.global.engine.clone() {
+            if s.anon
+                && let Some(e) = s.global.engine.clone() {
                     s.thread_req.request((e, url.clone(), ship.clone(), key.clone()), |(e, url, ship, key)| {
                         let list = e.thread(&ship, &key, engine::PEEK_BUDGET).unwrap_or_default().into_iter().map(pub_comment_to_api).collect();
                         Ok((url, list, None))
                     });
                 }
-            }
         }
     }).build(k).key("thread-again");
     let (blocked_msg, note) = thread_comment_policy(t, s.anon, caller_is_comet(s));
@@ -23043,6 +22998,7 @@ fn new_group(s: &mut App) {
 
 /// Groups live published pages from `shares` into `(shared_over_urbit, clearweb)` sorted by path,
 /// each paired with its copyable address when a ship is connected.
+#[allow(clippy::type_complexity)]
 fn published_pages(pages: &[String], shares: &HashMap<String, String>, conn: Option<&Conn>) -> (Vec<(String, Option<String>)>, Vec<(String, Option<String>)>) {
     let live: std::collections::HashSet<&str> = pages.iter().map(String::as_str).collect();
     let mut shared = Vec::new();
@@ -23604,7 +23560,7 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
     if s.op_req.is_pending() || (s.conn.is_some() && ks.info.is_none() && ks.err.is_none()) {
         body = body.child(Spinner::new().build(k));
     }
-    body.into()
+    body
 }
 
 /// Lets the ship typed in a memory's share dialog read or edit the memory or folder.
@@ -23886,8 +23842,8 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
     // and clearweb displays and allows copying BOTH its urb:// address and its HTTPS clearweb URL.
     if let Some(conn) = s.conn.as_ref() {
         let show_urb = !folder || now != "private";
-        if show_urb {
-            if let Some(urb_addr) = conn.urb_address(&p.name, folder) {
+        if show_urb
+            && let Some(urb_addr) = conn.urb_address(&p.name, folder) {
                 let copy = urb_addr.clone();
                 body = body.child(
                     row()
@@ -23902,9 +23858,8 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
                         }).build(k).key("share-copy-urb")),
                 );
             }
-        }
-        if now == "clearweb" {
-            if let Some(web_addr) = conn.clearweb_url(&p.name, folder) {
+        if now == "clearweb"
+            && let Some(web_addr) = conn.clearweb_url(&p.name, folder) {
                 let copy = web_addr.clone();
                 body = body.child(
                     row()
@@ -23919,7 +23874,6 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
                         }).build(k).key("share-copy")),
                 );
             }
-        }
     }
     // Hide "Send to orrery" on folders and on unsaved `rev == 0` pages.
     let page_rev = s
@@ -24056,7 +24010,6 @@ fn tree_download(s: &mut App, path: &str, tx: &mut Tx) {
             }
             (None, None) => {}
         }
-        return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -24832,7 +24785,7 @@ fn sidebar(s: &App, k: &Kit) -> El {
                 let small = |glyph: &'static str, name: &str, key: String| text(glyph).key(key).role("button").label(name.to_owned()).help(name.to_owned()).color(muted).px(4.0).radius(4.0).hover(hover);
                 let (a, b) = (sh.clone(), sh.clone());
                 let item = item.badge(sh.mode.clone());
-                let item = if swm::is_dir(&sh) || sh.know() { item } else { item.trailing(small("\u{2197}", "Move into my pages", format!("swm-move:{}", n.path)).on_press(move |s: &mut App| ask_link_for(s, a.clone()))) };
+                let item = if swm::is_dir(sh) || sh.know() { item } else { item.trailing(small("\u{2197}", "Move into my pages", format!("swm-move:{}", n.path)).on_press(move |s: &mut App| ask_link_for(s, a.clone()))) };
                 item.trailing(small("\u{d7}", "Remove from this list. Their grant is untouched", format!("swm-forget:{}", n.path)).on_press(move |s: &mut App| s.prompt = Some(Prompt::Forget(b.clone()))))
             }
         })
@@ -25021,11 +24974,13 @@ fn our(s: &App) -> &str {
 /// Whether an answer says the ship will not give this window a table: a
 /// ship before lattice 143 knows neither route (404, 405), and any other
 /// refusal (400, 401, 403) would only be given again at once.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn no_presence(e: &str) -> bool {
     e.len() >= 3 && e.starts_with('4') && e.as_bytes()[..3].iter().all(u8::is_ascii_digit)
 }
 
 /// Waits `ms`, or until told to stop, whichever is first.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn wait_or_stop(ms: u64, stop: &std::sync::atomic::AtomicBool) {
     let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
     while std::time::Instant::now() < until && !stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -25240,11 +25195,10 @@ fn edit_lock_acquire(s: &mut App) {
 /// Releases any local same-device edit lock currently held by this window.
 fn release_edit_lock(s: &mut App) {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(key) = s.edit_lock_key.take() {
-        if let Some(dir) = here::lock_dir() {
+    if let Some(key) = s.edit_lock_key.take()
+        && let Some(dir) = here::lock_dir() {
             here::lock_release(&dir, &key, &s.global.client_id);
         }
-    }
     s.edit_lock_busy = None;
 }
 
@@ -25253,7 +25207,7 @@ fn sync_edit_lock(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (s, clock, tx);
-        return false;
+        false
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -25480,7 +25434,6 @@ fn here_listen(s: &mut App, page: String) {
                 waker();
             },
         );
-        return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
@@ -25675,8 +25628,8 @@ fn sync_merge(s: &mut App) -> bool {
     };
     let rev = theirs.rev;
     // If theirs matches a save this window recently sent, adopt its rev/body cleanly without any conflict.
-    if let Some(p) = s.open.as_ref() {
-        if theirs.kind == p.kind && was_sent(s, &p.name, &theirs.body) {
+    if let Some(p) = s.open.as_ref()
+        && theirs.kind == p.kind && was_sent(s, &p.name, &theirs.body) {
             if let Some(op) = s.open.as_mut() {
                 op.rev = theirs.rev;
                 op.body = theirs.body;
@@ -25684,7 +25637,6 @@ fn sync_merge(s: &mut App) -> bool {
             (s.stale, s.moved_changed, s.auto_held, s.merge_said, s.merge_pick) = (false, false, false, None, None);
             return true;
         }
-    }
     let mut changed = false;
     if s.merge_pick.as_ref().is_some_and(|mp| s.open.as_ref().map(|p| p.name.as_str()) != Some(mp.page.as_str()) || mp.theirs_rev != rev) {
         s.merge_pick = None;
@@ -25723,11 +25675,10 @@ const NO_MERGE: usize = usize::MAX;
 /// and preserving caret column and Vim mode during background auto-merge.
 fn apply_merged_text(s: &mut App, merged_text: String, theirs_body: String, theirs_rev: u64, note: String, auto: bool) {
     let Some(p) = s.open.clone() else { return };
-    if s.rich {
-        if let Some(o) = s.link_open.take() {
+    if s.rich
+        && let Some(o) = s.link_open.take() {
             linkedit::close(&mut s.edit, o);
         }
-    }
     // the caret is a place in the editor's bytes; record column offset so mid-word auto-merge stays in place
     let (was, caret) = (s.edit.text.clone(), s.edit.focus);
     let safe_caret = (0..=caret.min(was.len())).rev().find(|i| was.is_char_boundary(*i)).unwrap_or(0);
@@ -25854,11 +25805,10 @@ fn merge_pick_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .variant(if active { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
                 .help(format!("Conflict {}: {label}{}", i + 1, if active { " (selected)" } else { "" }))
                 .on_press(move |s: &mut App| {
-                    if let Some(mp) = &mut s.merge_pick {
-                        if let Some(slot) = mp.picks.get_mut(i) {
+                    if let Some(mp) = &mut s.merge_pick
+                        && let Some(slot) = mp.picks.get_mut(i) {
                             *slot = pick;
                         }
-                    }
                 })
                 .build(k)
                 .key(format!("mp-{i}-{key_tag}"))
@@ -26607,7 +26557,7 @@ fn folder_view(dir: &str, s: &App, k: &Kit) -> El {
     }
     let mut acts = row().gap(8.0).center_y().child(Button::new(if s.memory { "New memory here" } else { "New page here" }).on_press(ask_new).build(k).key("folder-new"));
     if !s.memory {
-        let shared = s.dshares.get(dir).is_some();
+        let shared = s.dshares.contains_key(dir);
         acts = acts.child(Button::new(if shared { "Shared" } else { "Share" }).variant(ButtonVariant::Ghost).on_press(|s: &mut App| {
             s.kshare = None;
             s.sharing = true;
@@ -26664,6 +26614,7 @@ enum SentOutcome {
     /// Connected ship did not receive acknowledgement within its five-second window.
     Unconfirmed,
     /// Anonymous poke was acknowledged, but the host did not confirm its comment policy.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     PolicyUnknown,
 }
 
@@ -27051,16 +27002,14 @@ fn legacy_recovery_draft_path() -> Option<std::path::PathBuf> {
 /// Returns a human-readable warning if closing the window now would lose unsaved
 /// remote, conflicted, or unsaveable dirty edits.
 fn unsaved_close_warning(s: &App) -> Option<String> {
-    if let Some(g) = &s.grub {
-        if g.edit.text != g.was {
+    if let Some(g) = &s.grub
+        && g.edit.text != g.was {
             return Some(format!("You have unsaved edits in grub {}.", g.path));
         }
-    }
-    if let Some(cur) = s.skills.as_ref().and_then(|sk| sk.cur.as_ref()) {
-        if cur.edit && cur.editor.text != cur.was {
+    if let Some(cur) = s.skills.as_ref().and_then(|sk| sk.cur.as_ref())
+        && cur.edit && cur.editor.text != cur.was {
             return Some(format!("You have unsaved edits in skill {} ({}).", cur.detail.name, cur.file));
         }
-    }
     if s.editing {
         let dirty = s.open.as_ref().is_some_and(|p| edited(s) != p.body);
         if dirty && s.remote.is_some() {
@@ -27121,39 +27070,33 @@ fn save_recovery_draft(s: &App) -> bool {
 /// Loads all pending recovery drafts from `recovery-drafts/*.json` (and any legacy `recovery-draft.json`).
 fn load_recovery_drafts() -> Vec<(std::path::PathBuf, RecoveryDraft)> {
     let mut out = Vec::new();
-    if let Some(dir) = recovery_drafts_dir() {
-        if let Ok(rd) = std::fs::read_dir(&dir) {
+    if let Some(dir) = recovery_drafts_dir()
+        && let Ok(rd) = std::fs::read_dir(&dir) {
             for entry in rd.flatten() {
                 let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("json") {
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        if let Ok(draft) = serde_json::from_slice::<RecoveryDraft>(&bytes) {
+                if p.extension().and_then(|s| s.to_str()) == Some("json")
+                    && let Ok(bytes) = std::fs::read(&p)
+                        && let Ok(draft) = serde_json::from_slice::<RecoveryDraft>(&bytes) {
                             out.push((p, draft));
                         }
-                    }
-                }
             }
         }
-    }
-    if let Some(legacy) = legacy_recovery_draft_path() {
-        if let Ok(bytes) = std::fs::read(&legacy) {
-            if let Ok(draft) = serde_json::from_slice::<RecoveryDraft>(&bytes) {
+    if let Some(legacy) = legacy_recovery_draft_path()
+        && let Ok(bytes) = std::fs::read(&legacy)
+            && let Ok(draft) = serde_json::from_slice::<RecoveryDraft>(&bytes) {
                 out.push((legacy, draft));
             }
-        }
-    }
-    out.sort_by(|a, b| b.1.saved_at.cmp(&a.1.saved_at));
+    out.sort_by_key(|d| std::cmp::Reverse(d.1.saved_at));
     out
 }
 
 /// Removes any saved recovery draft for `(ship_url, remote_host, page)` after a normal save lands.
 fn clear_recovery_draft(s: &mut App, ship_url: Option<&str>, remote_host: Option<&str>, page: &str) {
     let Some(su) = ship_url else { return };
-    if !cfg!(test) {
-        if let Some(path) = recovery_draft_path_for(su, remote_host, page) {
+    if !cfg!(test)
+        && let Some(path) = recovery_draft_path_for(su, remote_host, page) {
             let _ = std::fs::remove_file(&path);
         }
-    }
     s.global.recovery_drafts.retain(|(_, d)| {
         let ship_ok = d.ship_url.is_empty() || d.ship_url == su;
         !(ship_ok && d.page == page && d.remote_host.as_deref() == remote_host)
@@ -27166,11 +27109,10 @@ fn current_recovery_draft_idx(s: &App) -> Option<usize> {
     if s.global.recovery_drafts.is_empty() {
         return None;
     }
-    if let Some(cur_url) = s.conn.as_ref().map(|c| c.url.as_str()) {
-        if let Some(i) = s.global.recovery_drafts.iter().position(|(_, d)| d.ship_url == cur_url) {
+    if let Some(cur_url) = s.conn.as_ref().map(|c| c.url.as_str())
+        && let Some(i) = s.global.recovery_drafts.iter().position(|(_, d)| d.ship_url == cur_url) {
             return Some(i);
         }
-    }
     Some(0)
 }
 
@@ -27191,16 +27133,14 @@ fn restore_recovery_draft(s: &mut App) {
         return;
     }
     let (path, draft) = s.global.recovery_drafts.remove(idx);
-    if !draft.ship_url.is_empty() {
-        if let Some(cur_url) = s.conn.as_ref().map(|c| c.url.as_str()) {
-            if cur_url != draft.ship_url {
+    if !draft.ship_url.is_empty()
+        && let Some(cur_url) = s.conn.as_ref().map(|c| c.url.as_str())
+            && cur_url != draft.ship_url {
                 let who = if !draft.ship.is_empty() { draft.ship.clone() } else { draft.ship_url.clone() };
                 s.global.recovery_drafts.insert(idx, (path, draft));
                 s.note = format!("Switch to {who} before restoring this draft.");
                 return;
             }
-        }
-    }
     if draft.remote.is_some() || draft.remote_host.is_some() {
         let host = draft.remote.as_ref().map(|r| r.host.clone()).or_else(|| draft.remote_host.clone()).unwrap_or_default();
         let already_open = s.remote.as_ref().is_some_and(|r| {
@@ -27308,6 +27248,7 @@ fn dismiss_recovery_draft(s: &mut App) {
 }
 
 /// Opens a `urb://` deep link forwarded from another launch or OS URL event.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn open_incoming_urb(s: &mut App, url: String) {
     if s.conn.is_some() || s.anon {
         urb_go(s, Some(url));
@@ -27317,7 +27258,6 @@ fn open_incoming_urb(s: &mut App, url: String) {
     {
         browse_anon(s);
         urb_go(s, Some(url));
-        return;
     }
     #[cfg(not(unix))]
     {
@@ -27578,7 +27518,7 @@ fn sync_web(s: &mut App, tx: &mut Tx) -> bool {
 /// band, in a scroll view. The room's width is noted as it is laid out,
 /// and what is in view is told to the page's thread as it scrolls.
 #[cfg(not(target_arch = "wasm32"))]
-fn web_view(p: &Page, s: &App, k: &Kit) -> El {
+fn web_view(p: &Page, s: &App, _k: &Kit) -> El {
     let room = el().key("web-room").w_full().min_w(0.0).h_full().min_h(0.0).on_layout(|s: &mut App, r| s.web.room = r[2]);
     let Some((ask, _, height)) = s.web.laid.as_ref().filter(|l| l.0.key.name == p.name && l.0.key.rev == p.rev) else {
         // the line under the header says it is on its way
@@ -27603,11 +27543,10 @@ fn web_view(p: &Page, s: &App, k: &Kit) -> El {
         })
         .on_drag(|s: &mut App, d, tx| {
             // a press let go where it began, not a drag
-            if d.phase == Phase::Up && d.dx.abs() < 4.0 && d.dy.abs() < 4.0 {
-                if let Some(h) = &s.web.html {
+            if d.phase == Phase::Up && d.dx.abs() < 4.0 && d.dy.abs() < 4.0
+                && let Some(h) = &s.web.html {
                     h.point(d.x, d.y, true);
                 }
-            }
             tx.live_only();
         });
     let mut scroll = col().key(format!("web-scroll-{}", p.name)).w_full().min_w(0.0).h_full().min_h(0.0).child(page).scroll(ScrollSpec { stick_bottom: false });
@@ -27804,8 +27743,8 @@ fn handle_tree_job(s: &mut App, r: Result<api::TreeJob, String>, clock: f64, tx:
         // /tree-job failed: keep s.offline set if a save timed out so normal offline retry takes over
         return;
     };
-    if let Some(d) = tj.dropped.filter(|d| !d.at.is_empty()) {
-        if s.prefs.last_dropped_job != d.at {
+    if let Some(d) = tj.dropped.filter(|d| !d.at.is_empty())
+        && s.prefs.last_dropped_job != d.at {
             s.prefs.last_dropped_job = d.at;
             save_prefs(s);
             let what = if d.job.is_empty() { "folder operation" } else { d.job.as_str() };
@@ -27815,7 +27754,6 @@ fn handle_tree_job(s: &mut App, r: Result<api::TreeJob, String>, clock: f64, tx:
                 format!("A {what} on {} timed out on the ship and was dropped. Check that folder.", d.path)
             };
         }
-    }
     if let Some(job) = tj.job.filter(|j| !j.is_empty()) {
         s.offline = None;
         s.job_wait = Some(job);
@@ -28066,12 +28004,11 @@ fn grub_view(s: &App, g: &GrubState, k: &Kit) -> El {
             .spans(spans)
             .on_edit(|s: &mut App| &mut s.grub.as_mut().expect("grub open").edit)
             .on_input_key(|s: &mut App, ev: &KeyEvent, _| {
-                if ev.key == Key::Enter && ev.mods == rune::Mods::default() {
-                    if let Some(g) = &mut s.grub {
+                if ev.key == Key::Enter && ev.mods == rune::Mods::default()
+                    && let Some(g) = &mut s.grub {
                         g.edit.insert("\n");
                         return true;
                     }
-                }
                 false
             });
         let scroll = if s.prefs.no_wrap {
@@ -28274,8 +28211,8 @@ fn skill_toggle_tag(s: &mut App, name: String, tag: String, on: bool) {
         return;
     }
     let Some(c) = s.conn.clone() else {
-        if let Some(sk) = &mut s.skills {
-            if let Some(cur) = sk.cur.as_mut().filter(|c| c.detail.name == name) {
+        if let Some(sk) = &mut s.skills
+            && let Some(cur) = sk.cur.as_mut().filter(|c| c.detail.name == name) {
                 if on && !cur.detail.tags.contains(&tag) {
                     cur.detail.tags.push(tag.clone());
                 } else if !on {
@@ -28283,7 +28220,6 @@ fn skill_toggle_tag(s: &mut App, name: String, tag: String, on: bool) {
                 }
                 cur.tag_input = TextEdit::new("");
             }
-        }
         return;
     };
     s.skills_req.request((c, name, tag, on), |(c, name, tag, on)| {
@@ -28477,11 +28413,10 @@ fn skill_toggle_trash(s: &mut App) {
         }
         sk.trash_open
     };
-    if open {
-        if let Some(c) = conn {
+    if open
+        && let Some(c) = conn {
             s.skills_req.request(c, |c| c.skill_trash().map(SkillGot::Trash));
         }
-    }
 }
 
 /// Restores a deleted skill from the trash.
@@ -28596,8 +28531,8 @@ fn handle_skill_got(s: &mut App, r: Result<SkillGot, String>) {
                 sk.list = l;
                 sk.loaded = true;
             }
-            if keep_file {
-                if let Some(cur) = sk.cur.as_mut().filter(|c| c.detail.name == detail.name) {
+            if keep_file
+                && let Some(cur) = sk.cur.as_mut().filter(|c| c.detail.name == detail.name) {
                     let on_main = cur.file == "SKILL.md";
                     cur.detail = detail;
                     cur.tag_input = TextEdit::new("");
@@ -28612,7 +28547,6 @@ fn handle_skill_got(s: &mut App, r: Result<SkillGot, String>) {
                     }
                     return;
                 }
-            }
             let body = detail.body.clone();
             let mut editor = TextEdit::new(&body);
             editor.focused = edit;
@@ -29212,12 +29146,11 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                 .spans(spans)
                 .on_edit(|s: &mut App| &mut s.skills.as_mut().expect("skills open").cur.as_mut().expect("skill open").editor)
                 .on_input_key(|s: &mut App, ev: &KeyEvent, _| {
-                    if ev.key == Key::Enter && ev.mods == rune::Mods::default() {
-                        if let Some(cur) = s.skills.as_mut().and_then(|sk| sk.cur.as_mut()) {
+                    if ev.key == Key::Enter && ev.mods == rune::Mods::default()
+                        && let Some(cur) = s.skills.as_mut().and_then(|sk| sk.cur.as_mut()) {
                             cur.editor.insert("\n");
                             return true;
                         }
-                    }
                     false
                 });
             col().key("skill-edit-scroll").w_full().grow(1.0).min_h(0.0).child(field.w_full().wrap_anywhere()).scroll(ScrollSpec { stick_bottom: false })
@@ -29681,8 +29614,8 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         })
     };
     let mut page = col().w_full().max_w(760.0).padding(28.0).gap(12.0);
-    if let Some((fp, Some(facts))) = &s.orrery_facts {
-        if own_browsed_path(s).as_deref() == Some(fp.as_str()) {
+    if let Some((fp, Some(facts))) = &s.orrery_facts
+        && own_browsed_path(s).as_deref() == Some(fp.as_str()) {
             let mut card = col().key("orrery-facts").w_full().padding(10.0).gap(3.0).radius(k.radius.md).fill(c.layer_01).border(1.0, c.border_weak);
             if !facts.name.is_empty() {
                 card = card.child(text(facts.name.clone()).font(k.ty.ui_medium).color(c.text_base));
@@ -29695,7 +29628,6 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             }
             page = page.child(card);
         }
-    }
     if let Some(meta) = know_meta_bar(s, p, k) {
         page = page.child(meta);
     }
@@ -29961,6 +29893,7 @@ fn board_theme_page(s: &App, board: &str) -> Option<String> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 enum BoardTheme {
     Loading,
     Ready(theme::Look, theme::Look),
@@ -30219,8 +30152,8 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     // "Ask to edit" works on direct read-only shared pages, read-only pages inside shared folders,
     // and read-only linked pages in the user's own tree.
-    if !s.editing {
-        if let Some(to) = ask_edit_target(s) {
+    if !s.editing
+        && let Some(to) = ask_edit_target(s) {
             let asked = s.asks.sent.iter().any(|a| a.ship == to.host && a.path == to.path);
             trailing = trailing.child(Button::new(if asked { "Ask again" } else { "Ask to edit" }).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help(if asked { "You asked already. Asking again replaces that request" } else { "Ask its ship to let you edit it" }).on_press(move |s: &mut App| {
                 let mut t = TextEdit::new("");
@@ -30228,7 +30161,6 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 s.prompt = Some(Prompt::Ask(to.clone(), t));
             }).build(&k).key("ask-edit"));
         }
-    }
     if page && (can_edit || editing) {
         // Edit and Read, as one switch: Read from an edit saves what was typed, as Ctrl+E does
         let side = |label: &str, on: bool| Button::new(label).control_size(ControlSize::Small).variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Ghost });
@@ -30515,8 +30447,8 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 .fill(rune::Color::BLACK.alpha(0.45))
                 .on_press(|s: &mut App| s.global.mobile_drawer = None);
             let drawer_w = match which {
-                MobileDrawer::Left => (vw * 0.85).min(300.0).max(220.0),
-                MobileDrawer::Right => (vw * 0.85).min(320.0).max(220.0),
+                MobileDrawer::Left => (vw * 0.85).clamp(220.0, 300.0),
+                MobileDrawer::Right => (vw * 0.85).clamp(220.0, 320.0),
             };
             let drawer = match which {
                 MobileDrawer::Left => row()
@@ -30792,12 +30724,11 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     // Ctrl+Shift and a figure goes to that ship of those signed in, in the order they were added
-    if let Some(n) = ship_figure(ev) {
-        if let Some(url) = s.ships.get(n).map(|x| x.url.clone()) {
+    if let Some(n) = ship_figure(ev)
+        && let Some(url) = s.ships.get(n).map(|x| x.url.clone()) {
             switch_ship(s, &url);
             return true;
         }
-    }
     if let Some(c) = chord(s, ev) {
         if c == Chord::Delete && (over || input_focused) {
             return false;
@@ -30970,12 +30901,11 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus_when_shown(FIELD, false);
         return true;
     }
-    if ev.is_command('q') && !over {
-        if let Some(why) = unsaved_close_warning(s) {
+    if ev.is_command('q') && !over
+        && let Some(why) = unsaved_close_warning(s) {
             s.prompt = Some(Prompt::CloseGuard(why));
             return true;
         }
-    }
     if ev.is_command('r') && !(s.editing && s.prefs.vim && !s.rich) {
         load_know(s);
         load_tree(s);
@@ -30988,11 +30918,15 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// so Rune's JSPI task fibers can suspend on async `fetch()` without blocking the browser UI thread.
 #[cfg(target_arch = "wasm32")]
 #[allow(deprecated)]
-#[wasm_bindgen::prelude::wasm_bindgen(jspi)]
-pub fn boot() {
-    rune::task::start_runners();
-    run();
+mod wasm_entry {
+    #[wasm_bindgen::prelude::wasm_bindgen(jspi)]
+    pub fn boot() {
+        rune::task::start_runners();
+        super::run();
+    }
 }
+#[cfg(target_arch = "wasm32")]
+pub use wasm_entry::boot;
 
 pub fn run() {
     let chrome = Chrome { full_size_content: true, traffic_lights: Some((16.0, 25.0)), drag_regions: true };
@@ -31084,8 +31018,8 @@ pub fn run() {
         closing(s);
     })
     .on_close(|s: &mut App, tx| {
-        if !s.global.close_confirmed && !rune::quitting() {
-            if let Some(why) = unsaved_close_warning(s) {
+        if !s.global.close_confirmed && !rune::quitting()
+            && let Some(why) = unsaved_close_warning(s) {
                 s.prompt = Some(Prompt::CloseGuard(why));
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(h) = s.global.app_handle.clone() {
@@ -31093,7 +31027,6 @@ pub fn run() {
                     return;
                 }
             }
-        }
         closing(s);
         tx.quit();
     });
@@ -33987,12 +33920,14 @@ mod tests {
     #[test]
     fn board_theme_caches_parsed_looks_and_clears_failed_on_leave() {
         let mut s = init();
-        let mut f = Forum::default();
-        f.board = Some(api::Board {
-            board: "~zod/general".into(),
-            title: "General".into(),
-            ..api::Board::default()
-        });
+        let f = Forum {
+            board: Some(api::Board {
+                board: "~zod/general".into(),
+                title: "General".into(),
+                ..api::Board::default()
+            }),
+            ..Forum::default()
+        };
         s.forum = Some(f);
         let light = theme::css_look(":root { --bg: #faf5eb; --text: #111111; }", false);
         let dark = theme::css_look(":root { --bg: #faf5eb; --text: #111111; } @media (prefers-color-scheme: dark) { :root { --bg: #111111; --text: #fafafa; } }", true);
@@ -35065,7 +35000,7 @@ mod tests {
         }
         let body = lines.join("\n") + "\n";
         let mut s = sample("welcome");
-        let page = Page { name: "journal/daily".into(), body, kind: "md".into(), rev: 1, ..Page::default() };
+        let page = Page { name: "journal/daily".into(), body, kind: "md".into(), rev: 1 };
         s.names.push(page.name.clone());
         s.cache.insert(page.name.clone(), page.clone());
         s.open = Some(page);
@@ -36444,7 +36379,7 @@ mod tests {
             keep_file: true,
         };
         let mut dummy_tx = Tx::default();
-        ss.skills_req.request(tx_got, |v| Ok(v));
+        ss.skills_req.request(tx_got, Ok);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while ss.skills_req.is_pending() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(5));

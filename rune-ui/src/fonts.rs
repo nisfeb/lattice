@@ -6,6 +6,8 @@
 //! library goes by the style flags alone, takes the upright and the
 //! slanted face for the same face, and may draw everything slanted.
 
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 /// Where a table of a font file is: its `(offset, length)`, validated to lie within `font`.
 fn table(font: &[u8], tag: &[u8; 4]) -> Option<(usize, usize)> {
     table_at(font, 0, tag)
@@ -71,7 +73,7 @@ fn parse_name_table_slice(name_tbl: &[u8], out: &mut Vec<String>) {
         let decoded = match platform_id {
             // Unicode (0) and Windows (3) store UTF-16BE.
             0 | 3 if raw.len() % 2 == 0 => {
-                let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+                let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
                 String::from_utf16(&units).ok()
             }
             // Macintosh (1) stores single-byte MacRoman (ASCII subset matches UTF-8).
@@ -81,17 +83,6 @@ fn parse_name_table_slice(name_tbl: &[u8], out: &mut Vec<String>) {
         if let Some(name) = decoded.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
             out.push(name);
         }
-    }
-}
-
-/// Extracts family names (nameID 1 and 16) from an OpenType/TrueType `name` table.
-#[cfg(test)]
-fn name_table_families(font: &[u8], face_off: usize, out: &mut Vec<String>) {
-    let Some((off, len)) = table_at(font, face_off, b"name") else {
-        return;
-    };
-    if let Some(slice) = font.get(off..off + len) {
-        parse_name_table_slice(slice, out);
     }
 }
 
@@ -117,7 +108,7 @@ fn font_file_families(path: &std::path::Path) -> Vec<String> {
         let count = (u32::from_be_bytes([head[8], head[9], head[10], head[11]]) as usize).min(64);
         let mut offs_buf = vec![0u8; count * 4];
         if f.read_exact(&mut offs_buf).is_ok() {
-            for chunk in offs_buf.chunks_exact(4) {
+            for chunk in offs_buf.as_chunks::<4>().0 {
                 face_offs.push(u64::from(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])));
             }
         }
@@ -138,13 +129,13 @@ fn font_file_families(path: &std::path::Path) -> Vec<String> {
         if f.read_exact(&mut dir).is_err() {
             continue;
         }
-        for rec in dir.chunks_exact(16) {
+        for rec in dir.as_chunks::<16>().0 {
             if &rec[..4] != b"name" {
                 continue;
             }
             let off = u64::from(u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]));
             let len = u32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]]) as usize;
-            if len < 6 || len > MAX_NAME_TABLE || off.saturating_add(len as u64) > file_len {
+            if !(6..=MAX_NAME_TABLE).contains(&len) || off.saturating_add(len as u64) > file_len {
                 break;
             }
             if f.seek(SeekFrom::Start(off)).is_ok() {
@@ -177,28 +168,6 @@ fn font_file_matches_family(path: &std::path::Path, family: &str) -> bool {
     };
     let stem_norm = norm_family(stem);
     stem_norm == want_norm || stem_norm.starts_with(&want_norm)
-}
-
-/// Extracts all family names declared inside a font file (single SFNT face or TTC collection).
-#[cfg(test)]
-pub fn font_families(font: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
-    if font.get(..4) == Some(b"ttcf") {
-        let Some(hdr) = font.get(8..12) else {
-            return out;
-        };
-        let count = (u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize).min(64);
-        for i in 0..count {
-            let Some(off_bytes) = font.get(12 + i * 4..16 + i * 4) else {
-                break;
-            };
-            let face_off = u32::from_be_bytes([off_bytes[0], off_bytes[1], off_bytes[2], off_bytes[3]]) as usize;
-            name_table_families(font, face_off, &mut out);
-        }
-    } else if matches!(font.get(..4), Some(b"\x00\x01\x00\x00" | b"OTTO" | b"true")) {
-        name_table_families(font, 0, &mut out);
-    }
-    out
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -525,8 +494,8 @@ mod tests {
         assert_eq!(missing_at(&dir, &[id.clone(), other.clone()]), [id.clone(), other.clone()]);
         assert!(keep_at(&dir, &other, &bytes).is_err(), "bytes under another name are refused");
         keep_at(&dir, &id, &bytes).unwrap();
-        assert_eq!(missing_at(&dir, &[id.clone(), other.clone()]), [other.clone()]);
-        assert_eq!(kept_at(&dir, &[id.clone(), other.clone()]), [bytes.clone()]);
+        assert_eq!(missing_at(&dir, &[id.clone(), other.clone()]), std::slice::from_ref(&other));
+        assert_eq!(kept_at(&dir, &[id.clone(), other.clone()]), std::slice::from_ref(&bytes));
         // a kept file changed on disk is not handed to Rune
         std::fs::write(dir.join(format!("{id}.font")), b"something else entirely").unwrap();
         assert!(kept_at(&dir, &[id]).is_empty());

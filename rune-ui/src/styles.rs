@@ -577,6 +577,7 @@ pub struct Styles {
     /// Each cell style's parent and its number format, when it names them.
     cell: HashMap<String, (Option<String>, Option<String>)>,
     /// Each automatic cell style as it is written: its properties, and what else it holds, kept as text.
+    #[allow(clippy::type_complexity)]
     auto: HashMap<String, (Vec<(String, String)>, Vec<String>)>,
     /// Every cell style's properties as written, and the default style's under the empty name.
     props: HashMap<String, Vec<(String, String)>>,
@@ -837,11 +838,10 @@ impl Styles {
         }
         let key = key_of(&parent, data.as_deref().unwrap_or(""), &props, &raws);
         // nothing changed: the style it already has, not a twin of it
-        if let (Some((was, was_raws)), Some((was_parent, was_data))) = (own, self.cell.get(base)) {
-            if key == key_of(was_parent.as_deref().unwrap_or(""), was_data.as_deref().unwrap_or(""), was, was_raws) {
+        if let (Some((was, was_raws)), Some((was_parent, was_data))) = (own, self.cell.get(base))
+            && key == key_of(was_parent.as_deref().unwrap_or(""), was_data.as_deref().unwrap_or(""), was, was_raws) {
                 return (base.to_owned(), Vec::new());
             }
-        }
         if let Some(have) = self.by_key.get(&key) {
             return (have.clone(), Vec::new());
         }

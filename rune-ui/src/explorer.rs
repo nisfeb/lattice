@@ -191,7 +191,7 @@ fn unescape_html(s: &str) -> String {
     out
 }
 
-fn attr_value<'a>(tag: &'a str, name: &str) -> Option<String> {
+fn attr_value(tag: &str, name: &str) -> Option<String> {
     let pat = format!("{name}=\"");
     let start = tag.find(&pat)? + pat.len();
     let end = tag[start..].find('"')?;
@@ -205,11 +205,10 @@ fn extract_canon(html: &str) -> String {
         let tail = &rest[i..];
         let Some(end) = tail.find('>') else { break };
         let tag = &tail[..=end];
-        if tag.contains("name=\"url\"") {
-            if let Some(v) = attr_value(tag, "value") {
+        if tag.contains("name=\"url\"")
+            && let Some(v) = attr_value(tag, "value") {
                 return v;
             }
-        }
         rest = &tail[end + 1..];
     }
     String::new()
@@ -287,8 +286,8 @@ pub fn parse_response(x_path: &str, status: u16, html: &str) -> View {
         return View::Dir { x_path, canon, crumbs, entries, truncated };
     }
     let has_raw = html.contains("href=\"?data\"") || html.contains("src=\"?data\"");
-    if !html.contains("<main") {
-        if let Some(pre) = extract_pre(html) {
+    if !html.contains("<main")
+        && let Some(pre) = extract_pre(html) {
             return View::File {
                 x_path,
                 canon,
@@ -299,7 +298,6 @@ pub fn parse_response(x_path: &str, status: u16, html: &str) -> View {
                 has_raw,
             };
         }
-    }
     // Strip the explorer's outer chrome (<main>...</main> if present) and render as document markdown.
     let main_html = html
         .find("<main")

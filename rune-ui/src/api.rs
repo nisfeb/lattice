@@ -674,6 +674,7 @@ fn readers_for(groups: &[Group], name: &str, folder: bool) -> Vec<Reader> {
 /// The ship a session cookie names (`urbauth-~zod=..` is `~zod`'s), when the name is a ship's.
 /// The name comes from whatever answered the sign-in and goes on to name files and a folder to
 /// mount at, so one that is not a ship's name is no session at all.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn cookie_ship(cookie: &str) -> Option<&str> {
     let name = cookie.split('=').next()?.strip_prefix("urbauth-")?;
     (name.starts_with('~') && ship_name(name).as_deref() == Some(name)).then_some(name)
@@ -1290,12 +1291,11 @@ fn now_secs() -> u64 {
 /// the sessions of whoever runs it, and none in a browser, where the ship is the page's own.
 pub fn ships() -> Vec<Ship> {
     #[cfg(not(target_arch = "wasm32"))]
-    if !cfg!(test) {
-        if let Some(dir) = session_path().as_deref().and_then(std::path::Path::parent) {
+    if !cfg!(test)
+        && let Some(dir) = session_path().as_deref().and_then(std::path::Path::parent) {
             let all = crate::accounts::load_at(dir, now_secs());
             return all.list.iter().map(|a| Ship { url: a.url.clone(), name: a.name().to_owned(), ship: a.ship().to_owned(), expired: a.expired, front: all.front.as_deref() == Some(a.url.as_str()), label: a.label.clone(), colour: a.colour.clone() }).collect();
         }
-    }
     Vec::new()
 }
 
@@ -1319,20 +1319,20 @@ pub const SHIP_COLOURS: [&str; 8] = ["#D1495B", "#E08E45", "#E6C229", "#4A7C59",
 /// Gives a ship a label and a colour, or takes them off. False when it is not signed in.
 pub fn ship_dress(url: &str, label: &str, colour: &str) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
-    if !cfg!(test) {
-        if let Some(dir) = session_path().as_deref().and_then(std::path::Path::parent) {
+    if !cfg!(test)
+        && let Some(dir) = session_path().as_deref().and_then(std::path::Path::parent) {
             return crate::accounts::update_at(dir, now_secs(), |all| {
                 let ok = all.dress(url, label, colour);
                 (ok, ok)
             })
             .unwrap_or(false);
         }
-    }
     let _ = (url, label, colour);
     false
 }
 
 /// What to say when a ship's sign-in page answers with an error. Only a code turned away is the code's fault.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn login_refused(url: &str, status: u16) -> String {
     match status {
         400 | 401 | 403 => "that access code was refused".to_owned(),
@@ -1344,6 +1344,7 @@ pub fn login_refused(url: &str, status: u16) -> String {
 
 /// What a ship that took the code says of lattice, from its answer to an owner's route: nothing
 /// when it is there or cannot be told, and why not when it is plainly missing.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn lattice_missing(ship: &str, answer: &Result<String, String>) -> Option<String> {
     match answer {
         Err(e) if e.starts_with("404") || (e.starts_with("307") && !e.contains("/~/login")) => {
@@ -1357,11 +1358,10 @@ pub fn lattice_missing(ship: &str, answer: &Result<String, String>) -> Option<St
 /// A mount of a ship is made with that ship's own, whichever ship is in front.
 pub fn ship_sessions() -> Vec<(String, String)> {
     #[cfg(not(target_arch = "wasm32"))]
-    if !cfg!(test) {
-        if let Some(dir) = session_path().as_deref().and_then(std::path::Path::parent) {
+    if !cfg!(test)
+        && let Some(dir) = session_path().as_deref().and_then(std::path::Path::parent) {
             return crate::accounts::load_at(dir, now_secs()).list.into_iter().filter(|a| !a.expired).map(|a| (a.url, a.cookie)).collect();
         }
-    }
     Vec::new()
 }
 
@@ -1375,11 +1375,13 @@ pub enum BgSent {
 
 /// Held while anything that waited is being sent to a ship, by the window or by the watcher of the
 /// ships not in front: one sender at a time, so nothing is ever sent by both.
+#[cfg(not(target_arch = "wasm32"))]
 static SENDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// What the watcher sent, by `(url, ship)`, until the window has taken it out of its own list.
 static BG_SENT: std::sync::Mutex<Vec<(String, String, BgSent)>> = std::sync::Mutex::new(Vec::new());
 
 /// The lock every sender of waiting saves holds.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn send_lock() -> std::sync::MutexGuard<'static, ()> {
     SENDING.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1463,6 +1465,7 @@ pub struct ShipSeen {
 }
 
 /// What a ship's answer to a look says of it. `waiting` is counted from what is kept here.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn ship_seen(notices: Result<Vec<Notice>, String>, waiting: usize) -> ShipSeen {
     match notices {
         Ok(n) => ShipSeen { up: true, unread: n.iter().filter(|x| !x.read).count(), waiting, expired: false, aside: 0 },
@@ -1474,7 +1477,7 @@ pub fn ship_seen(notices: Result<Vec<Notice>, String>, waiting: usize) -> ShipSe
 
 /// Looks at a ship signed in: one light request, its notices. A session it turns away is marked,
 /// so the list of ships says its code is wanted again.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
 pub fn ship_look(url: &str, cookie: &str, stop: &std::sync::atomic::AtomicBool) -> ShipSeen {
     let c = Conn { url: url.to_owned(), cookie: cookie.to_owned() };
     let mut seen = ship_seen(c.notices(), c.queue().len() + c.ops().len());
@@ -1483,8 +1486,8 @@ pub fn ship_look(url: &str, cookie: &str, stop: &std::sync::atomic::AtomicBool) 
         seen.aside = c.send_waiting(stop);
         seen.waiting = c.queue().len() + c.ops().len();
     }
-    if seen.expired && !cfg!(test) {
-        if let Some(dir) = session_path().as_deref().and_then(std::path::Path::parent) {
+    if seen.expired && !cfg!(test)
+        && let Some(dir) = session_path().as_deref().and_then(std::path::Path::parent) {
             let _ = crate::accounts::update_at(dir, now_secs(), |all| {
                 // only the session that was turned away is marked: one signed in again since holds another cookie, and is good
                 if all.get(url).is_some_and(|a| a.cookie == cookie) {
@@ -1495,22 +1498,20 @@ pub fn ship_look(url: &str, cookie: &str, stop: &std::sync::atomic::AtomicBool) 
                 }
             });
         }
-    }
     seen
 }
 
 /// Brings another ship signed in to the front, for the next `Conn::load`. False when it is not signed in.
 pub fn ship_bring(url: &str) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
-    if !cfg!(test) {
-        if let Some(dir) = session_path().as_deref().and_then(std::path::Path::parent) {
+    if !cfg!(test)
+        && let Some(dir) = session_path().as_deref().and_then(std::path::Path::parent) {
             return crate::accounts::update_at(dir, now_secs(), |all| {
                 let ok = all.bring(url, now_secs());
                 (ok, ok)
             })
             .unwrap_or(false);
         }
-    }
     let _ = url;
     false
 }
@@ -1581,6 +1582,7 @@ fn end_session(url: String, cookie: String) {
 
 /// Where a signed-in session is kept between runs: the app's own file,
 /// readable by its owner alone.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn session_path() -> Option<std::path::PathBuf> {
     let dir = config_dir()?;
     // before anything is read or signed in to: what was kept under an address alone is given to its ship
@@ -1617,6 +1619,7 @@ fn old_key(url: &str) -> String {
 }
 
 /// One of a ship's own files: `what` is `kept`, `waiting`, `ops` or `prefs`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn ship_file(what: &str, url: &str, ship: &str) -> Option<std::path::PathBuf> {
     let name = format!("{what}-{}.json", ship_key(url, ship));
     #[cfg(test)]
@@ -1667,11 +1670,10 @@ fn adopt_old_names(dir: &std::path::Path) {
 #[cfg(not(target_arch = "wasm32"))]
 fn signed_in_at(dir: &std::path::Path) -> Vec<(String, String)> {
     let mut ships: Vec<(String, String)> = crate::accounts::load_at(dir, now_secs()).list.iter().map(|a| (a.url.clone(), a.ship().to_owned())).collect();
-    if let Some(c) = Conn::from_env().map(|c| (c.url.clone(), c.ship().to_owned())) {
-        if !ships.contains(&c) {
+    if let Some(c) = Conn::from_env().map(|c| (c.url.clone(), c.ship().to_owned()))
+        && !ships.contains(&c) {
             ships.push(c);
         }
-    }
     ships
 }
 
@@ -1820,10 +1822,12 @@ pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
 
 /// Where a ship's tree and pages are kept between runs, to read when it
 /// does not answer: beside the session, one file for each ship at each address.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn kept_path(url: &str, ship: &str) -> Option<std::path::PathBuf> {
     ship_file("kept", url, ship)
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn keep_at(p: &std::path::Path, nodes: Vec<Node>) -> Result<(), String> {
     write_private(p, &serde_json::to_vec(&Dump { nodes, since: String::new() }).map_err(|e| e.to_string())?)
 }
@@ -1866,6 +1870,7 @@ pub fn now_millis() -> u64 {
 /// Browsers follow `307 -> /~/login` transparently and return HTTP 200 HTML; inspecting the
 /// final response URL, `redirected` flag, and HTML login form prevents JSON parse errors and
 /// triggers clean session-expiry handling.
+#[cfg(any(target_arch = "wasm32", test))]
 pub fn is_login_redirect(req_url: &str, final_url: &str, redirected: bool, status: u16, body: &str) -> bool {
     let req_is_login = req_url.contains("/~/login");
     if req_is_login {
@@ -1891,6 +1896,7 @@ pub fn is_login_redirect(req_url: &str, final_url: &str, redirected: bool, statu
 
 /// Validates a browser fetch response, surfacing expired-session `/~/login` redirects as
 /// `401: ...` (which `api::lapsed` recognizes) instead of returning HTML to JSON parsers.
+#[cfg(any(target_arch = "wasm32", test))]
 pub fn check_web_response(req_url: &str, final_url: &str, redirected: bool, status: u16, body: String) -> Result<String, String> {
     if status == 0 {
         return Err("the ship could not be reached".into());
@@ -1905,11 +1911,13 @@ pub fn check_web_response(req_url: &str, final_url: &str, redirected: bool, stat
 }
 
 /// Origin- and ship-scoped key for browser `localStorage` and IndexedDB records.
+#[cfg(any(target_arch = "wasm32", test))]
 pub fn web_storage_key(kind: &str, url: &str, ship: &str) -> String {
     format!("lattice-rune.{kind}.{}", ship_key(url, ship))
 }
 
 /// Cached tree payload stored in browser storage with its save timestamp.
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct WebKeptTree {
     pub saved_at: u64,
@@ -1917,11 +1925,13 @@ pub struct WebKeptTree {
 }
 
 /// Serializes a cached tree dump for browser storage.
+#[cfg(any(target_arch = "wasm32", test))]
 pub fn encode_web_kept(nodes: Vec<Node>, saved_at: u64) -> Result<String, String> {
     serde_json::to_string(&WebKeptTree { saved_at, dump: Dump { nodes, since: String::new() } }).map_err(|e| e.to_string())
 }
 
 /// Deserializes a cached tree dump from browser storage, returning `(dump, age_secs)`.
+#[cfg(any(target_arch = "wasm32", test))]
 pub fn decode_web_kept(raw: &str, now_secs: u64) -> Option<(Dump, u64)> {
     let mut rec: WebKeptTree = serde_json::from_str(raw).ok()?;
     rec.dump.since.clear();
@@ -1929,15 +1939,18 @@ pub fn decode_web_kept(raw: &str, now_secs: u64) -> Option<(Dump, u64)> {
 }
 
 /// Purpose of an asynchronous browser `<input type="file">` pick operation.
+#[cfg(target_arch = "wasm32")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WebPickKind {
     Upload,
     VaultRestore,
     MapImport,
+    #[allow(dead_code)]
     IdentityImport,
 }
 
 /// Files delivered asynchronously by the browser file picker for draining in `poll()`.
+#[cfg(target_arch = "wasm32")]
 #[derive(Clone, Debug)]
 pub struct WebPicked {
     pub kind: WebPickKind,
@@ -1945,6 +1958,7 @@ pub struct WebPicked {
 }
 
 /// Result of the asynchronous startup session check on `wasm32`.
+#[cfg(target_arch = "wasm32")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WebSessionProbe {
     pub origin: String,
@@ -2830,7 +2844,7 @@ pub mod web {
                     let watch_id = win
                         .set_interval_with_callback_and_timeout_and_arguments_0(watch_cb.as_ref().unchecked_ref(), 250)
                         .ok();
-                    struct IntervalGuard(Option<i32>, Closure<dyn FnMut()>);
+                    struct IntervalGuard(Option<i32>, #[allow(dead_code)] Closure<dyn FnMut()>);
                     impl Drop for IntervalGuard {
                         fn drop(&mut self) {
                             if let (Some(id), Some(w)) = (self.0, web_sys::window()) {
@@ -3062,6 +3076,7 @@ fn fill_csprng(buf: &mut [u8]) -> Result<(), String> {
 }
 
 /// Creates a private temporary directory non-recursively with an unpredictable name (0700 on Unix).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn make_temp_dir(prefix: &str) -> Result<std::path::PathBuf, String> {
     let base = std::env::temp_dir();
     for _ in 0..16 {
@@ -3099,14 +3114,14 @@ pub fn sha256_hex(data: &[u8]) -> String {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
     msg.extend_from_slice(data);
     msg.push(0x80);
     while (msg.len() % 64) != 56 {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
@@ -3158,13 +3173,14 @@ pub fn write_private(p: &std::path::Path, body: &[u8]) -> Result<(), String> {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = match opts.open(&tmp) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.to_string()),
+        let wrote = {
+            let mut f = match opts.open(&tmp) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            };
+            f.write_all(body).and_then(|()| f.sync_all()).map_err(|e| e.to_string())
         };
-        let wrote = f.write_all(body).and_then(|()| f.sync_all()).map_err(|e| e.to_string());
-        drop(f);
         let done = wrote.and_then(|()| std::fs::rename(&tmp, p).map_err(|e| e.to_string()));
         if done.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -3195,6 +3211,7 @@ fn read_text(r: ureq::Response, limit: u64) -> Result<String, String> {
     Ok(String::from_utf8(body).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn kept_at(p: &std::path::Path) -> Option<(Dump, u64)> {
     let d: Dump = serde_json::from_slice(&std::fs::read(p).ok()?).ok()?;
     let age = std::fs::metadata(p).ok()?.modified().ok()?.elapsed().map_or(0, |d| d.as_secs());
@@ -3236,6 +3253,7 @@ const SSE_MOST: usize = 1 << 20;
 
 /// The whole events in what has come of a stream so far, each its name
 /// and its data. What follows the last blank line stays, to be added to.
+#[cfg(test)]
 pub fn sse_events(buf: &mut String) -> Vec<(String, String)> {
     if buf.contains("\r\n") {
         *buf = buf.replace("\r\n", "\n");
@@ -3591,10 +3609,9 @@ pub fn bookmarklets(ship_url: &str) -> Option<(String, String)> {
     let trimmed = ship_url.trim();
     let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         ("https", r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        ("http", r)
     } else {
-        return None;
+        let r = trimmed.strip_prefix("http://")?;
+        ("http", r)
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') || authority.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | '<' | '>')) {
@@ -4061,6 +4078,7 @@ fn stops_all(why: &str) -> bool {
 /// program or in another window's, waits until then. `None` where
 /// it cannot be made or locked (a folder that cannot be written, a file system with no locks): the
 /// caller goes on without it, as it did before there was one.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn file_lock(p: &std::path::Path) -> Option<std::fs::File> {
     std::fs::create_dir_all(p.parent()?).ok()?;
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(p).ok()?;
@@ -4070,20 +4088,24 @@ pub(crate) fn file_lock(p: &std::path::Path) -> Option<std::fs::File> {
 
 /// The lock a change to what waits is made under: this process's own, and a file's beside the
 /// list for the other windows on this computer.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn waiting_lock(queue: &std::path::Path) -> (std::sync::MutexGuard<'static, ()>, Option<std::fs::File>) {
     static HERE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let here = HERE.lock().unwrap_or_else(|e| e.into_inner());
     (here, file_lock(&queue.with_extension("lock")))
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn ops_path(url: &str, ship: &str) -> Option<std::path::PathBuf> {
     ship_file("ops", url, ship)
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn queue_path(url: &str, ship: &str) -> Option<std::path::PathBuf> {
     ship_file("waiting", url, ship)
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn queue_at(p: &std::path::Path) -> Queue {
     std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
@@ -4297,6 +4319,7 @@ impl Default for Prefs {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl Prefs {
     /// Where they are kept: a file for each ship at each address, and `prefs.json` for what is the
     /// computer's whichever ship is in front.
@@ -4504,6 +4527,7 @@ impl RealName {
 
 /// A ship address as typed, made into a base URL: a scheme added when
 /// missing (http for localhost, https otherwise) and trailing slashes cut.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn base_url(typed: &str) -> String {
     let t = typed.trim().trim_end_matches('/');
     if t.contains("://") {
@@ -4792,6 +4816,7 @@ fn append_query_param(path: &str, param: &str) -> String {
     format!("{base}{sep}{param}")
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl Conn {
     /// The ship's name, from its session cookie (`urbauth-~zod=..`).
     pub fn ship(&self) -> &str {
@@ -5153,6 +5178,7 @@ impl Conn {
     }
 
     /// Listens to the ship's change stream until it ends, giving each event to `on`. Answers whether the stream was registered, and whether a change came after that. `on` answering false stops the listening.
+    #[cfg(test)]
     pub fn beacon_stream(&self, base: &str, on: impl FnMut(Beacon) -> bool) -> Result<(bool, bool), String> {
         self.beacon_stream_while(base, || true, on)
     }
@@ -5322,9 +5348,9 @@ impl Conn {
 
     /// Reads an explorer path (`/apps/lattice/x...`), following up to 3 redirects within `/apps/lattice/x`.
     pub fn explore(&self, x_path: &str, raw: bool) -> Result<(String, crate::explorer::View), String> {
-        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-        let mut cur = crate::explorer::normalize_path(x_path)?;
-        for _ in 0..4 {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let cur = crate::explorer::normalize_path(x_path)?;
             let path_only = cur.split(['?', '#']).next().unwrap_or(&cur);
             let req_path = if raw && path_only.ends_with('/') {
                 append_query_param(&cur, "raw=1")
@@ -5332,34 +5358,41 @@ impl Conn {
                 cur.split('#').next().unwrap_or(&cur).to_owned()
             };
             let full = format!("{}{req_path}", self.url);
-            #[cfg(target_arch = "wasm32")]
-            {
-                let (code, body, final_url, redirected) = web::request_with_url("GET", &full, None, None, None)?;
-                if code == 0 {
-                    return Err("the ship could not be reached".into());
-                }
-                if is_login_redirect(&full, &final_url, redirected, code, &body) {
-                    return Err("401: session expired (redirected to /~/login)".into());
-                }
-                if code >= 400 && code != 403 {
-                    return Err(format!("{code}: {body}"));
-                }
-                let final_path = if !final_url.is_empty() {
-                    let tail = final_url.strip_prefix(self.url.as_str()).unwrap_or(&final_url);
-                    let without_q = tail.split(['?', '#']).next().unwrap_or(tail);
-                    if without_q.starts_with("/apps/lattice/x") {
-                        crate::explorer::normalize_path(without_q).unwrap_or_else(|_| cur.clone())
-                    } else {
-                        cur.clone()
-                    }
+            let (code, body, final_url, redirected) = web::request_with_url("GET", &full, None, None, None)?;
+            if code == 0 {
+                return Err("the ship could not be reached".into());
+            }
+            if is_login_redirect(&full, &final_url, redirected, code, &body) {
+                return Err("401: session expired (redirected to /~/login)".into());
+            }
+            if code >= 400 && code != 403 {
+                return Err(format!("{code}: {body}"));
+            }
+            let final_path = if !final_url.is_empty() {
+                let tail = final_url.strip_prefix(self.url.as_str()).unwrap_or(&final_url);
+                let without_q = tail.split(['?', '#']).next().unwrap_or(tail);
+                if without_q.starts_with("/apps/lattice/x") {
+                    crate::explorer::normalize_path(without_q).unwrap_or_else(|_| cur.clone())
                 } else {
                     cur.clone()
+                }
+            } else {
+                cur.clone()
+            };
+            let view = crate::explorer::parse_response(&final_path, code, &body);
+            Ok((final_path, view))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut cur = crate::explorer::normalize_path(x_path)?;
+            for _ in 0..4 {
+                let path_only = cur.split(['?', '#']).next().unwrap_or(&cur);
+                let req_path = if raw && path_only.ends_with('/') {
+                    append_query_param(&cur, "raw=1")
+                } else {
+                    cur.split('#').next().unwrap_or(&cur).to_owned()
                 };
-                let view = crate::explorer::parse_response(&final_path, code, &body);
-                return Ok((final_path, view));
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
+                let full = format!("{}{req_path}", self.url);
                 match ship_agent().get(&full).timeout(Duration::from_secs(60)).set("cookie", &self.cookie).call() {
                     Ok(r) if (300..400).contains(&r.status()) => {
                         let Some(loc) = r.header("location").map(str::to_owned) else {
@@ -5386,8 +5419,8 @@ impl Conn {
                     Err(e) => return Err(e.to_string()),
                 }
             }
+            Err("too many explorer redirects".into())
         }
-        Err("too many explorer redirects".into())
     }
 
     /// Fetches the raw `?data` bytes of a file in the explorer.
@@ -5596,16 +5629,14 @@ impl Conn {
             }
             // Persist to IndexedDB afterward, always flushing the latest in-memory value so
             // any concurrent main-thread update made while awaiting IDB is preserved.
-            if ops_changed {
-                if let Some(cur) = web::kv_get(&ops_key) {
+            if ops_changed
+                && let Some(cur) = web::kv_get(&ops_key) {
                     web::kv_flush_idb(&ops_key, &cur)?;
                 }
-            }
-            if q_changed {
-                if let Some(cur) = web::kv_get(&q_key) {
+            if q_changed
+                && let Some(cur) = web::kv_get(&q_key) {
                     web::kv_flush_idb(&q_key, &cur)?;
                 }
-            }
             Ok((ops, q))
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -5738,10 +5769,7 @@ impl Conn {
     /// Signs out of the ship at `url`, whichever is in front in the file: another window may have brought another there.
     pub fn forget_of(url: &str) {
         bg_clear_url(url);
-        if cfg!(test) {
-            return;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(test)))]
         if let Some(dir) = session_path().as_deref().and_then(std::path::Path::parent)
             && let Ok(Some(gone)) = crate::accounts::update_at(dir, now_secs(), |all| {
                 let gone = all.remove(url);
@@ -5754,10 +5782,7 @@ impl Conn {
 
     /// Signs out of the ship in front: its session is let go, and the others signed in stay.
     pub fn forget() {
-        if cfg!(test) {
-            return;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(test)))]
         if let Some(dir) = session_path().as_deref().and_then(std::path::Path::parent)
             && let Ok(Some(gone)) = crate::accounts::update_at(dir, now_secs(), |all| {
                 let gone = all.front.clone().and_then(|front| all.remove(&front));
@@ -5925,16 +5950,14 @@ impl Conn {
 
     pub fn worn(&self, mut w: crate::theme::Worn) -> Result<crate::theme::Worn, String> {
         w.lattice(self.scry("settings/bucket/lattice/ui-prefs")?.as_ref());
-        if w.reads_talon() {
-            if let Ok(b) = self.scry("settings/bucket/talon/ui-prefs") {
+        if w.reads_talon()
+            && let Ok(b) = self.scry("settings/bucket/talon/ui-prefs") {
                 w.talon(b.as_ref());
             }
-        }
-        if w.wants_profile() {
-            if let Ok(c) = self.scry("contacts/v1/self") {
+        if w.wants_profile()
+            && let Ok(c) = self.scry("contacts/v1/self") {
                 w.contacts(c.as_ref());
             }
-        }
         Ok(w)
     }
 
@@ -6100,6 +6123,7 @@ impl Conn {
         (said.join(". "), well)
     }
 
+    #[cfg(test)]
     pub fn tree(&self) -> Result<Vec<Node>, String> {
         Ok(self.dump("")?.nodes)
     }
@@ -6565,6 +6589,7 @@ impl Conn {
 
     /// Where a folder shared in `mode` is read from, `None` for a private one.
     /// Both `clearweb` and `shared` (`urb://`) folder addresses end with `/`.
+    #[cfg(test)]
     pub fn dir_address(&self, name: &str, mode: &str) -> Option<String> {
         self.address(name, mode).map(|a| if a.ends_with('/') { a } else { format!("{a}/") })
     }
@@ -6977,6 +7002,7 @@ impl Conn {
     }
 
     /// Makes a new Markdown page. The ship answers 409 when the name is taken.
+    #[cfg(test)]
     pub fn create(&self, name: &str) -> Result<(), String> {
         self.create_as(&RealName { name: name.to_owned(), dname: String::new(), dnames: String::new() })
     }
@@ -6992,6 +7018,7 @@ impl Conn {
         self.call("POST", &format!("folder-new?name={}{}", enc(&rn.name), rn.query()), Some("")).map(drop)
     }
 
+    #[cfg(test)]
     pub fn rename(&self, from: &str, to: &str) -> Result<(), String> {
         self.rename_as(from, &RealName { name: to.to_owned(), dname: String::new(), dnames: String::new() }).map(drop)
     }
@@ -7224,7 +7251,7 @@ impl Conn {
         let w: Wrap = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         let mut revs: Vec<crate::skills::SkillRev> = w.revisions.into_iter().map(|r| crate::skills::SkillRev { rev: r.rev, updated: r.updated }).collect();
         // app.hoon returns revisions oldest first; sort newest first so recent revisions appear first
-        revs.sort_by(|a, b| b.rev.cmp(&a.rev));
+        revs.sort_by_key(|r| std::cmp::Reverse(r.rev));
         Ok(revs)
     }
 
@@ -7768,7 +7795,7 @@ mod tests {
         let old = Group { peek: vec![format!("{page}/code")], make: vec![], ..g.clone() };
         assert!(old.with_level(base, "a/b", Level::None).peek.is_empty(), "and the old text-path form");
         assert_eq!(g.with_level(base, "a/b", Level::Read).peek, vec![page.clone()], "a grant is sent as the page's path");
-        assert_eq!(readers(&[g.clone()], "a/b"), vec![Reader { ship: "~nec".into(), edit: true, via: None }]);
+        assert_eq!(readers(std::slice::from_ref(&g), "a/b"), vec![Reader { ship: "~nec".into(), edit: true, via: None }]);
     }
 
     #[test]
@@ -9888,11 +9915,11 @@ mod tests {
         };
         assert_eq!(g.level_dir(base, "docs"), Level::Edit);
         assert_eq!(g.level_dir(base, "other"), Level::None, "/code grants are page-only, not folder grants");
-        let r = dir_readers(&[g.clone()], "docs");
+        let r = dir_readers(std::slice::from_ref(&g), "docs");
         assert_eq!(r, vec![Reader { ship: "~nec".into(), edit: true, via: None }]);
-        let sub = dir_readers(&[g.clone()], "docs/sub");
+        let sub = dir_readers(std::slice::from_ref(&g), "docs/sub");
         assert_eq!(sub, vec![Reader { ship: "~nec".into(), edit: true, via: Some("docs".into()) }]);
-        assert!(dir_readers(&[g.clone()], "other").is_empty());
+        assert!(dir_readers(std::slice::from_ref(&g), "other").is_empty());
 
         // Removing folder read drops both road and road/dir-index.
         let cleared = g.with_dir_level(base, "docs", Level::None);

@@ -180,11 +180,10 @@ fn read_end(s: &[char], i: usize, mode: Mode) -> Option<(End, usize)> {
             (sheet, sheet_abs, j) = (Some(name), abs, end);
         }
         j += 1;
-    } else if let Some((name, abs, end)) = read_sheet(s, j) {
-        if matches!(at(s, end), '.' | '!') && read_cell(s, end + 1).is_some() {
+    } else if let Some((name, abs, end)) = read_sheet(s, j)
+        && matches!(at(s, end), '.' | '!') && read_cell(s, end + 1).is_some() {
             (sheet, sheet_abs, j) = (Some(name), abs, end + 1);
         }
-    }
     let (c, c_abs, r, r_abs, end) = read_cell(s, j)?;
     Some((End { sheet, sheet_abs, c, c_abs, r, r_abs }, end))
 }
@@ -280,11 +279,10 @@ fn full_ref(body: &[char], mode: Mode) -> Option<Ref> {
 /// A typed whole-column or whole-row reference starting at `s[i]`, and where it ends.
 fn user_full(s: &[char], i: usize) -> Option<(Ref, usize)> {
     let mut j = i;
-    if let Some((_, _, end)) = read_sheet(s, i) {
-        if matches!(at(s, end), '.' | '!') {
+    if let Some((_, _, end)) = read_sheet(s, i)
+        && matches!(at(s, end), '.' | '!') {
             j = end + 1;
         }
-    }
     let lim = (j + 20).min(s.len());
     let w = &s[j..lim];
     let run = |from: usize, letters: bool| {
@@ -361,12 +359,11 @@ fn tokenize_spans(text: &str, mode: Mode, spans: &mut Vec<(usize, usize)>) -> Re
             if let Some((a, end)) = read_end(&s, i + 1, Mode::Of) {
                 if end == close {
                     r = Some(Ref::Cells { a, b: None, full: None });
-                } else if s[end] == ':' {
-                    if let Some((b, e2)) = read_end(&s, end + 1, Mode::Of).filter(|(_, e2)| *e2 == close) {
+                } else if s[end] == ':'
+                    && let Some((b, e2)) = read_end(&s, end + 1, Mode::Of).filter(|(_, e2)| *e2 == close) {
                         let _ = e2;
                         r = Some(Ref::Cells { a, b: Some(b), full: None });
                     }
-                }
             }
             // what is left is a reference to deleted cells, which is the error it says it is, or one
             // lattice does not read. The second is no error: it is kept as written and never guessed at
@@ -428,11 +425,10 @@ fn tokenize_spans(text: &str, mode: Mode, spans: &mut Vec<(usize, usize)>) -> Re
             if let Some((a, end)) = read_end(&s, i, Mode::User).filter(|(_, end)| !more(at(&s, *end), true)) {
                 i = end;
                 let mut b = None;
-                if at(&s, i) == ':' {
-                    if let Some((e, e2)) = read_end(&s, i + 1, Mode::User).filter(|(_, e2)| !more(at(&s, *e2), false)) {
+                if at(&s, i) == ':'
+                    && let Some((e, e2)) = read_end(&s, i + 1, Mode::User).filter(|(_, e2)| !more(at(&s, *e2), false)) {
                         (b, i) = (Some(e), e2);
                     }
-                }
                 // A1:A1048576 is the whole column, and is stored as one
                 let full = match &b {
                     Some(q) if a.sheet.is_none() && q.sheet.is_none() => {

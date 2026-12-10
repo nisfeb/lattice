@@ -94,11 +94,10 @@ pub fn parse(src: &str) -> Vec<Sheet> {
     let mut i = 0;
     while let Some(lt) = src[i..].find('<') {
         let at = i + lt;
-        if para && note == 0 && table_depth == 1 {
-            if let Some((text, _)) = &mut cell {
+        if para && note == 0 && table_depth == 1
+            && let Some((text, _)) = &mut cell {
                 unescape(&src[i..at], text);
             }
-        }
         // a comment or processing instruction is not shown, and a CDATA section is text as it stands
         if src[at..].starts_with("<!--") {
             let Some(end) = src[at + 4..].find("-->") else { break };
@@ -112,11 +111,10 @@ pub fn parse(src: &str) -> Vec<Sheet> {
         }
         if let Some(raw) = src[at..].strip_prefix("<![CDATA[") {
             let Some(end) = raw.find("]]>") else { break };
-            if para && note == 0 && table_depth == 1 {
-                if let Some((text, _)) = &mut cell {
+            if para && note == 0 && table_depth == 1
+                && let Some((text, _)) = &mut cell {
                     text.push_str(&raw[..end]);
                 }
-            }
             i = at + 9 + end + 3;
             continue;
         }
@@ -226,6 +224,7 @@ fn numeric(t: &str) -> bool {
 }
 
 /// What typed text becomes in a cell, with dates counted from the usual null date. See `typed_on`.
+#[cfg(test)]
 pub fn typed(text: &str) -> Result<Typed, String> {
     typed_on(text, -25_569.0)
 }
@@ -303,11 +302,9 @@ pub fn typed_on(text: &str, null_date: f64) -> Result<Typed, String> {
             && (1..=12).contains(&m)
             && day >= 1
             && civil_from_days(days_from_civil(y, m, day)) == (y, m, day)
-        {
-            if let Some(v) = date_serial(&format!("{}-{m:02}-{day:02}", d[0]), null_date) {
+            && let Some(v) = date_serial(&format!("{}-{m:02}-{day:02}", d[0]), null_date) {
                 return Ok(Typed::Special("date", v + frac));
             }
-        }
     }
     let c: Vec<&str> = t.split(':').collect();
     if (2..=3).contains(&c.len()) && digits(c[0], 1, 2) && digits(c[1], 2, 2) && c.get(2).is_none_or(|s| digits(s, 2, 2)) {
@@ -1054,6 +1051,7 @@ pub fn formula_at(src: &str, sheet: usize, r: usize, c: usize) -> Option<String>
 ///
 /// Nothing is worked out here: `calc::enter` does that, and is what a
 /// person's typing goes through.
+#[cfg(test)]
 pub fn set_cell(src: &str, sheet: usize, r: usize, c: usize, text: &str) -> Result<String, String> {
     put_cell(src, sheet, r, c, &typed(text)?.into(), Care::Typed)
 }
@@ -1117,7 +1115,7 @@ fn row_with(src: &str, row: Option<&El>, pad: &str, c: usize, value: &Put, care:
                 new.push_str(&format!("{sep}<table:table-cell{}/>", if c - seen > 1 { format!(" {COLS}=\"{}\"", c - seen) } else { String::new() }));
             }
             new.push_str(&format!("{sep}{}", cell_xml(src, None, &sep, value, care, calcext, null_date)?));
-            let end = cells.last().map_or_else(|| row.map_or(0, |r| if r.open_end == inner_end(src, r) { r.open_end } else { r.open_end }), |l| l.end);
+            let end = cells.last().map_or_else(|| row.map_or(0, |r| r.open_end), |l| l.end);
             (end, end, new)
         }
     };
@@ -1356,22 +1354,17 @@ pub fn rename_sheet(src: &str, sheet: usize, new_name: &str) -> Result<String, S
         let tslice = &src[lt..end];
         for (k, at) in attrs(tslice) {
             if ADDR_ATTRS.contains(&k) {
-                if let Some(v) = attr(&tslice[1..], k) {
-                    if let Some(next) = crate::formula::rename_addrs(&v, &old_name, new_name) {
-                        if next != v {
+                if let Some(v) = attr(&tslice[1..], k)
+                    && let Some(next) = crate::formula::rename_addrs(&v, &old_name, new_name)
+                        && next != v {
                             swaps.push((lt + at.start, lt + at.end, esc_attr(&next)));
                         }
-                    }
-                }
-            } else if EXPR_ATTRS.contains(&k) {
-                if let Some(v) = attr(&tslice[1..], k) {
-                    if let Some(next) = rename_expr_attr(&v, &old_name, new_name) {
-                        if next != v {
+            } else if EXPR_ATTRS.contains(&k)
+                && let Some(v) = attr(&tslice[1..], k)
+                    && let Some(next) = rename_expr_attr(&v, &old_name, new_name)
+                        && next != v {
                             swaps.push((lt + at.start, lt + at.end, esc_attr(&next)));
                         }
-                    }
-                }
-            }
         }
         pos = end;
     }
@@ -1447,15 +1440,12 @@ pub fn delete_sheet(src: &str, sheet: usize) -> Result<String, String> {
         for row in &rows {
             for cell in kids(src, row)?.into_iter().filter(|k| k.name == "table:table-cell") {
                 let ctag = &src[cell.start..cell.open_end];
-                if let Some((_, at)) = attrs(ctag).into_iter().find(|(k, _)| *k == "table:formula") {
-                    if let Some(f) = attr(&ctag[1..], "table:formula") {
-                        if let Some(next) = crate::formula::delete_in_formula(&f, &old_name) {
-                            if next != f {
+                if let Some((_, at)) = attrs(ctag).into_iter().find(|(k, _)| *k == "table:formula")
+                    && let Some(f) = attr(&ctag[1..], "table:formula")
+                        && let Some(next) = crate::formula::delete_in_formula(&f, &old_name)
+                            && next != f {
                                 swaps.push((cell.start + at.start, cell.start + at.end, esc_attr(&next)));
                             }
-                        }
-                    }
-                }
             }
         }
     }

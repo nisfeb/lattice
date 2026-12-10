@@ -1,4 +1,4 @@
-#  cargo-deny: supply-chain gates for both rust crates.
+#  cargo-deny: supply-chain gates for all three rust crates.
 #
 #  WHAT THIS DOES AND DOES NOT GATE ON
 #  -----------------------------------
@@ -93,6 +93,9 @@ allow-wildcard-paths = true
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-#  urb-fetch's Rust core, the desktop's urb engine, pinned to one commit in
-#  desktop/Cargo.toml. Its libmesa submodule comes with the git checkout.
-allow-git = ["https://github.com/nisfeb/urb-fetch"]
+#  urb-fetch's Rust core (desktop and rune-ui urb engine) and anomalyco/rune
+#  (rune-ui's pre-release UI framework, MIT-licensed), each pinned to one commit.
+allow-git = [
+  "https://github.com/nisfeb/urb-fetch",
+  "https://github.com/anomalyco/rune",
+]

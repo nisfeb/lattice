@@ -221,7 +221,7 @@ enum IfsOp {
 
 /// SUMIFS, COUNTIFS, MAXIFS and MINIFS: every row and column where every criterion holds.
 fn ifs(e: &mut Engine, val_arg: Option<&V>, tests: &[V], op: IfsOp) -> R {
-    if tests.is_empty() || tests.len() % 2 != 0 {
+    if tests.is_empty() || !tests.len().is_multiple_of(2) {
         return Ok(err(ARG));
     }
     let val_rg = if op != IfsOp::Count {
@@ -238,7 +238,7 @@ fn ifs(e: &mut Engine, val_arg: Option<&V>, tests: &[V], op: IfsOp) -> R {
         None
     };
     let mut checks = Vec::with_capacity(tests.len() / 2);
-    for pair in tests.chunks_exact(2) {
+    for pair in tests.as_chunks::<2>().0 {
         let V::Range(g) = &pair[0] else { return Ok(err(VALUE)) };
         let g = *g;
         if !g.single_sheet() {
@@ -430,13 +430,12 @@ fn lookup(e: &mut Engine, needle: &V, vec: &[V], exact: bool) -> Result<usize, V
     }
     if exact {
         // a text looked for with a `*` or a `?` in it is a pattern, as it is for COUNTIF
-        if let V::Str(want) = &needle {
-            if wildcards(want) {
+        if let V::Str(want) = &needle
+            && wildcards(want) {
                 let pat: Vec<char> = want.to_lowercase().chars().collect();
                 let hit = vec.iter().position(|v| matches!(v, V::Str(s) if wild(&pat, &s.to_lowercase().chars().collect::<Vec<_>>())));
                 return hit.ok_or_else(|| err(NA));
             }
-        }
         let hit = vec.iter().position(|v| (kind(v) != 0 && kind(v) == kind(&needle) && compare(v, &needle) == 0) || matches!((v, &needle), (V::Bool(b), V::Num(x)) if f64::from(*b) == *x));
         return hit.ok_or_else(|| err(NA));
     }
@@ -508,6 +507,9 @@ fn now(e: &Engine) -> f64 {
 
 /// The functions that take their arguments unevaluated. `None` for a name that is not one of them.
 pub fn lazy(e: &mut Engine, name: &str, n: &[Node], ctx: Ctx) -> Option<R> {
+    if !matches!(name, "IF" | "IFERROR" | "IFNA" | "IFS" | "SWITCH" | "AND" | "OR" | "XOR") {
+        return None;
+    }
     Some((|| -> R {
         Ok(match name {
             "IF" => {
@@ -615,7 +617,6 @@ pub fn lazy(e: &mut Engine, name: &str, n: &[Node], ctx: Ctx) -> Option<R> {
             _ => return Err(Unsupported),
         })
     })())
-    .filter(|_| matches!(name, "IF" | "IFERROR" | "IFNA" | "IFS" | "SWITCH" | "AND" | "OR" | "XOR"))
 }
 
 /// A function of evaluated arguments. An argument left out is `V::Missing`.
@@ -745,13 +746,12 @@ pub fn call(e: &mut Engine, name: &str, a: &[V], ctx: Ctx) -> R {
             let (tr, tc) = e.used(test.s);
             let mut walk_r = tr.saturating_sub(test.r1).min(test.rows());
             let mut walk_c = tc.saturating_sub(test.c1).min(test.cols());
-            if blank_ok {
-                if let Some(o) = other {
+            if blank_ok
+                && let Some(o) = other {
                     let (or, oc) = e.used(o.s);
                     walk_r = walk_r.max(or.saturating_sub(o.r1).min(test.rows()));
                     walk_c = walk_c.max(oc.saturating_sub(o.c1).min(test.cols()));
                 }
-            }
             if walk_r.saturating_mul(walk_c) > WALK_MOST {
                 return Err(Unsupported);
             }

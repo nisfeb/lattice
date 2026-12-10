@@ -294,6 +294,7 @@ fn like(items: &[(Kind, usize, i64)], i: usize) -> Option<usize> {
 
 /// Rows or columns of a table after the change, as changes to the
 /// page's text. `new` writes a new one from the one it is made like.
+#[allow(clippy::too_many_arguments)]
 fn shift_els(src: &str, els: &[El], name: &str, at: i64, n: i64, max: i64, new: &dyn Fn(Option<&El>, i64, usize) -> String, out: &mut Vec<(usize, usize, String)>) -> Option<Vec<usize>> {
     let reps: Vec<i64> = els.iter().map(|r| count(src, r, name) as i64).collect();
     let items = runs(&reps, at, n, Some(max))?;

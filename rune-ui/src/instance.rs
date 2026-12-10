@@ -181,6 +181,7 @@ fn acquire_flock(lock_path: &Path) -> Option<FlockGuard> {
     }
     let f = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .mode(0o600)
@@ -256,11 +257,10 @@ fn acquire_with(config_dir: &Path, urb_url: Option<&str>, inbox: Inbox, wake: Wa
                             q.drain(..over);
                         }
                     }
-                    if let Ok(g) = wake.lock() {
-                        if let Some(cb) = g.as_ref() {
+                    if let Ok(g) = wake.lock()
+                        && let Some(cb) = g.as_ref() {
                             cb();
                         }
-                    }
                     let _ = stream.write_all(b"OK\n");
                     let _ = stream.flush();
                 } else {

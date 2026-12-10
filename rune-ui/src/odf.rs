@@ -15,6 +15,7 @@ const SIZE_MAX: usize = 8 * 1024 * 1024;
 
 pub struct Flat {
     /// `fodt` or `fods`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub kind: &'static str,
     pub text: String,
     /// What was left behind, or empty.

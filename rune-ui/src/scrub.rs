@@ -339,12 +339,11 @@ fn opaque_scrub_label(label: &str, raw: &str) -> String {
     if !l.is_empty() {
         return l.replace(['\n', '\r'], " ");
     }
-    if let Some((_, rest)) = raw.split_once("draw:name=\"") {
-        if let Some(name) = rest.split('"').next().filter(|n| !n.trim().is_empty()) {
+    if let Some((_, rest)) = raw.split_once("draw:name=\"")
+        && let Some(name) = rest.split('"').next().filter(|n| !n.trim().is_empty()) {
             let decoded = crate::writer::decode(name).replace(['\n', '\r'], " ");
             return format!("[drawing: {decoded}]");
         }
-    }
     if raw.contains("<draw:image") {
         return "[image]".to_owned();
     }
@@ -394,8 +393,8 @@ fn writer_inlines_md(inlines: &[crate::writer::Inline]) -> String {
                 if marks.strike.is_some() {
                     piece = wrap_emph(&piece, "~~");
                 }
-                if let Some(lm) = &marks.link {
-                    if safe_href(&lm.href) {
+                if let Some(lm) = &marks.link
+                    && safe_href(&lm.href) {
                         let href = lm
                             .href
                             .replace('|', "%7C")
@@ -406,7 +405,6 @@ fn writer_inlines_md(inlines: &[crate::writer::Inline]) -> String {
                             .replace('\r', "%0D");
                         piece = format!("[{piece}]({href})");
                     }
-                }
                 s.push_str(&piece);
             }
             Inline::HardBreak { .. } => s.push_str("  \n"),

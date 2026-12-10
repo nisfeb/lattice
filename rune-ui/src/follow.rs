@@ -98,11 +98,10 @@ pub fn page_label(f: &Fold, p: &FoldPage) -> String {
         return t.to_owned();
     }
     let prefix = format!("{}/", f.path.trim_end_matches('/'));
-    if let Some(rest) = p.key.strip_prefix(&prefix) {
-        if !rest.is_empty() {
+    if let Some(rest) = p.key.strip_prefix(&prefix)
+        && !rest.is_empty() {
             return rest.to_owned();
         }
-    }
     p.key.trim_start_matches('/').to_owned()
 }
 
@@ -114,7 +113,7 @@ pub fn total_new(list: &[Fold]) -> u64 {
 /// Folders sorted case-insensitively by `~host/path`.
 pub fn sorted(list: &[Fold]) -> Vec<&Fold> {
     let mut out: Vec<&Fold> = list.iter().collect();
-    out.sort_by(|a, b| fold_name(a).to_lowercase().cmp(&fold_name(b).to_lowercase()));
+    out.sort_by_key(|a| fold_name(a).to_lowercase());
     out
 }
 

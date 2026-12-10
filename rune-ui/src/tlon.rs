@@ -592,7 +592,7 @@ fn boundary_before(s: &str, idx: usize) -> bool {
 }
 
 fn trim_trailing_punct(token: &str) -> &str {
-    token.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '>' | '"' | '\''))
+    token.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '>', '"', '\''])
 }
 
 fn find_next_candidate(s: &str) -> Option<usize> {

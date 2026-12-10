@@ -83,10 +83,12 @@ enum Span {
 }
 
 impl Buf {
+    #[cfg(test)]
     pub fn new(text: &str, at: usize) -> Buf {
         Buf { text: text.chars().collect(), a: at, b: at }
     }
 
+    #[cfg(test)]
     pub fn string(&self) -> String {
         self.text.iter().collect()
     }
@@ -469,12 +471,12 @@ impl Vim {
         (self.reg, self.reg_linewise) = (text, linewise);
     }
 
-    fn to_insert(&mut self) {
+    fn enter_insert(&mut self) {
         self.mode = Mode::Insert;
         self.reset();
     }
 
-    fn to_normal(&mut self, b: &mut Buf) {
+    fn enter_normal(&mut self, b: &mut Buf) {
         if self.mode == Mode::Insert {
             // leaving insert steps back one, as vim does
             let p = b.pos();
@@ -517,7 +519,7 @@ impl Vim {
         let to = if e > a && b.at(e - 1) == Some('\n') { e - 1 } else { e };
         b.delete(a, to, a);
         b.set_pos(a);
-        self.to_insert();
+        self.enter_insert();
     }
 
     fn paste(&mut self, b: &mut Buf, after: bool) {
@@ -597,7 +599,7 @@ impl Vim {
         b.delete(a, e, a);
         if op == 'c' {
             b.set_pos(a);
-            self.to_insert();
+            self.enter_insert();
         } else {
             self.fix_caret(b);
         }
@@ -656,7 +658,7 @@ impl Vim {
         }
         if self.mode == Mode::Insert {
             if k == "Escape" || (ctrl && k == "[") {
-                self.to_normal(b);
+                self.enter_normal(b);
                 out.taken = true;
             }
             return out;
@@ -744,12 +746,11 @@ impl Vim {
             return;
         }
         // digits make the count. A 0 with none begun is the motion
-        if let Some(d) = one.filter(|c| c.is_ascii_digit()) {
-            if !(d == '0' && self.count.is_empty()) {
+        if let Some(d) = one.filter(|c| c.is_ascii_digit())
+            && !(d == '0' && self.count.is_empty()) {
                 self.count.push(d);
                 return;
             }
-        }
         let n = self.eff();
         if let Some(op @ ('d' | 'c' | 'y')) = self.pending {
             // doubled, it is the line
@@ -818,7 +819,7 @@ impl Vim {
                 b.delete(a, e, a);
                 self.mode = Mode::Normal;
                 b.set_pos(a);
-                self.to_insert();
+                self.enter_insert();
             }
             "y" => {
                 self.yank(b, a, e, false);
@@ -893,32 +894,32 @@ impl Vim {
                 self.op_count = std::mem::take(&mut self.count);
                 return;
             }
-            "i" => self.to_insert(),
+            "i" => self.enter_insert(),
             "a" => {
                 if b.line_end(p) > b.line_start(p) {
                     b.set_pos(p + 1);
                 }
-                self.to_insert();
+                self.enter_insert();
             }
             "I" => {
                 b.set_pos(b.first_non_blank(p));
-                self.to_insert();
+                self.enter_insert();
             }
             "A" => {
                 b.set_pos(b.line_end(p));
-                self.to_insert();
+                self.enter_insert();
             }
             "o" => {
                 let le = b.line_end(p);
                 b.insert_at(le, &['\n']);
                 b.set_pos(le + 1);
-                self.to_insert();
+                self.enter_insert();
             }
             "O" => {
                 let ls = b.line_start(p);
                 b.insert_at(ls, &['\n']);
                 b.set_pos(ls);
-                self.to_insert();
+                self.enter_insert();
             }
             "D" | "C" => {
                 let le = b.line_end(p);
@@ -926,7 +927,7 @@ impl Vim {
                 b.delete(p, le, p);
                 if k == "C" {
                     b.set_pos(p);
-                    self.to_insert();
+                    self.enter_insert();
                 } else {
                     self.fix_caret(b);
                 }
@@ -938,7 +939,7 @@ impl Vim {
                 }
                 b.delete(p, end, p);
                 b.set_pos(p);
-                self.to_insert();
+                self.enter_insert();
             }
             "S" => self.linewise_change(b, p, n),
             "x" => {

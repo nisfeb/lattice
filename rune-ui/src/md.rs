@@ -44,11 +44,10 @@ pub fn task_states(src: &str) -> Vec<(usize, bool)> {
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let mut out = Vec::new();
     for (ev, range) in Parser::new_ext(src, opts).into_offset_iter() {
-        if let Event::TaskListMarker(checked) = ev {
-            if range.len() == 3 && src.as_bytes().get(range.start) == Some(&b'[') && src.as_bytes().get(range.start + 2) == Some(&b']') {
+        if let Event::TaskListMarker(checked) = ev
+            && range.len() == 3 && src.as_bytes().get(range.start) == Some(&b'[') && src.as_bytes().get(range.start + 2) == Some(&b']') {
                 out.push((range.start, checked));
             }
-        }
     }
     out
 }
@@ -483,11 +482,10 @@ pub fn images(src: &str) -> Vec<String> {
                     out.push(u.to_owned());
                 }
             }
-            Event::Html(h) | Event::InlineHtml(h) => {
-                if h.contains('<') {
+            Event::Html(h) | Event::InlineHtml(h)
+                if h.contains('<') => {
                     html_img_srcs(&h, &mut out);
                 }
-            }
             _ => {}
         }
     }
@@ -567,7 +565,7 @@ pub fn journal_day(q: &str) -> Option<String> {
     let y: u32 = q[0..4].parse().ok()?;
     let m: u32 = q[5..7].parse().ok()?;
     let d: u32 = q[8..10].parse().ok()?;
-    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let leap = (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
     let max_d = match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -677,19 +675,17 @@ fn classify(line: &str) -> Option<(Block, &str)> {
     let indent = line.len() - line.trim_start_matches(' ').len();
     let rest = &line[indent..];
     if let Some(t) = rest.strip_prefix("- ") {
-        return (indent % 2 == 0 && indent / 2 <= 3 && !t.is_empty()).then_some((Block::Bullet((indent / 2) as u8), t));
+        return (indent.is_multiple_of(2) && indent / 2 <= 3 && !t.is_empty()).then_some((Block::Bullet((indent / 2) as u8), t));
     }
     let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    if digits > 0 {
-        if let Some(t) = rest[digits..].strip_prefix(". ") {
-            return (indent % 3 == 0 && indent / 3 <= 3 && !t.is_empty()).then_some((Block::Numbered((indent / 3) as u8), t));
+    if digits > 0
+        && let Some(t) = rest[digits..].strip_prefix(". ") {
+            return (indent.is_multiple_of(3) && indent / 3 <= 3 && !t.is_empty()).then_some((Block::Numbered((indent / 3) as u8), t));
         }
-    }
-    if indent == 0 {
-        if let Some(t) = line.strip_prefix("> ") {
+    if indent == 0
+        && let Some(t) = line.strip_prefix("> ") {
             return Some((Block::Quote, t));
         }
-    }
     None
 }
 
@@ -1233,11 +1229,10 @@ fn emit_inline(line: &str, at: usize, marks: &[&MarkRange], out: &mut String) {
                     Mark::Link(url) => {
                         links -= 1;
                         // a backslash left alone before the closing bracket would escape it
-                        if let Some(Piece::Text(a, z)) = n.checked_sub(1).map(|n| &pieces[n]) {
-                            if label_escapes(&line[*a..*z]).last() == Some(&(*z - *a)) {
+                        if let Some(Piece::Text(a, z)) = n.checked_sub(1).map(|n| &pieces[n])
+                            && label_escapes(&line[*a..*z]).last() == Some(&(*z - *a)) {
                                 out.push('\\');
                             }
-                        }
                         out.push_str("](");
                         out.push_str(&crate::linkedit::escape_url(url));
                         out.push(')');
@@ -1348,6 +1343,7 @@ fn usual(prev: &Line, l: &Line) -> u8 {
 }
 
 /// The document as Markdown, ending in a newline when it has any text.
+#[cfg(test)]
 pub fn emit(text: &str, marks: &[MarkRange], blocks: &[Block], soft: &[u32]) -> String {
     emit_with(text, marks, blocks, soft, &Seps::default())
 }

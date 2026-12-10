@@ -15,6 +15,7 @@ pub fn list(pages: &[String]) -> Vec<String> {
 
 /// Best-effort inverse of the ship's `conflict-name` (`conflicts/<name-with-dashes>-rev<N>`).
 /// Strips `conflicts/` and trailing `-rev<digits>`, then replaces `-` with `/`.
+#[cfg(test)]
 pub fn original(path: &str) -> Option<String> {
     let stem = original_stem(path)?;
     Some(stem.replace('-', "/"))
