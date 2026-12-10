@@ -353,11 +353,10 @@ fn install_locked(dir: &Path, id: &Identity) -> Result<Option<PathBuf>, String> 
             let _ = std::fs::remove_file(dir.join(n));
         }
         let back = aside.as_ref().is_none_or(|a| names.iter().all(|n| std::fs::rename(a.join(n), dir.join(n)).is_ok()));
-        if back {
-            if let Some(a) = &aside {
+        if back
+            && let Some(a) = &aside {
                 let _ = std::fs::remove_dir(a);
             }
-        }
         return Err(match (&aside, back) {
             (Some(a), false) => format!("{why}. The identity that was here is in {}", a.display()),
             (Some(_), true) => format!("{why}. The identity that was here is back in its place"),

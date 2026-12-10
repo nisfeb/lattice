@@ -115,11 +115,10 @@ fn tag(inner: &str) -> (String, Vec<(String, String)>) {
         if key.is_empty() {
             // Only advance past one char if nothing was consumed, so stray characters cannot loop forever
             // while a consumed `=val` does not eat the first byte of the following attribute.
-            if rest.len() == before {
-                if let Some(ch) = rest.chars().next() {
+            if rest.len() == before
+                && let Some(ch) = rest.chars().next() {
                     rest = rest[ch.len_utf8()..].trim_start();
                 }
-            }
             continue;
         }
         attrs.push((key, val));
@@ -179,8 +178,10 @@ fn skip_nested(src: &str, mut i: usize, name: &str) -> usize {
     i
 }
 
+type ParseFrame = (String, Vec<(String, String)>, Vec<Node>);
+
 /// Closes open elements down to and with the nearest `name`, when there is one above `floor`.
-fn close(stack: &mut Vec<(String, Vec<(String, String)>, Vec<Node>)>, names: &[&str], floors: &[&str]) {
+fn close(stack: &mut Vec<ParseFrame>, names: &[&str], floors: &[&str]) {
     let Some(at) = stack.iter().rposition(|(n, ..)| names.contains(&n.as_str()) || floors.contains(&n.as_str())) else { return };
     // the root, whose name is empty, is never closed: a bare `</` names it
     if at == 0 || !names.contains(&stack[at].0.as_str()) {
@@ -194,7 +195,7 @@ fn close(stack: &mut Vec<(String, Vec<(String, String)>, Vec<Node>)>, names: &[&
 
 /// The page as a tree. Tags that are never closed, or closed out of order, are closed where a browser would.
 fn parse(src: &str) -> Vec<Node> {
-    let mut stack: Vec<(String, Vec<(String, String)>, Vec<Node>)> = vec![(String::new(), Vec::new(), Vec::new())];
+    let mut stack: Vec<ParseFrame> = vec![(String::new(), Vec::new(), Vec::new())];
     let mut i = 0;
     while i < src.len() {
         let Some(lt) = src[i..].find('<').map(|k| i + k) else {
@@ -567,13 +568,12 @@ fn blocks(nodes: &[Node], depth: usize) -> Vec<String> {
                     block.extend(all[1..].iter().map(|r| line(r)));
                     // what the table is called goes above it
                     for k in kids {
-                        if let Node::El(n, _, cap) = k {
-                            if n == "caption" {
+                        if let Node::El(n, _, cap) = k
+                            && n == "caption" {
                                 let mut t = String::new();
                                 wrap(cap, "*", &mut t);
                                 push(&mut out, tidy(&t));
                             }
-                        }
                     }
                     push(&mut out, block);
                 }
@@ -713,6 +713,7 @@ const DRAWING_DEPTH: usize = 128;
 const DRAWING_DEPTH: usize = 1024;
 
 /// The stack of the thread that draws, in bytes. It is address space that is used only as a drawing needs it.
+#[cfg(not(target_arch = "wasm32"))]
 const DRAWER_STACK: usize = 256 << 20;
 
 /// The bytes of a drawing as plain text: gzip is inflated, to at most `cap` bytes, and anything else is as it came.
@@ -791,6 +792,7 @@ fn nesting(xml: &[u8]) -> usize {
 }
 
 /// Maximum number of queued SVG drawing jobs waiting behind the active render.
+#[cfg(not(target_arch = "wasm32"))]
 pub const DRAW_QUEUE_CAP: usize = 64;
 
 /// Active generation for `draw_later`. Bumped when navigating away or switching ships
@@ -802,6 +804,7 @@ pub fn draw_cancel() -> u64 {
     DRAW_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 enum DrawGen {
     Global(&'static std::sync::atomic::AtomicU64),
@@ -809,6 +812,7 @@ enum DrawGen {
     Local(std::sync::Arc<std::sync::atomic::AtomicU64>),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl DrawGen {
     fn load(&self) -> u64 {
         match self {
@@ -964,6 +968,7 @@ fn resolve_drawing_data(mime: &str, data: std::sync::Arc<Vec<u8>>, opts: &resvg:
 /// with a reader that resolves no address to a file: a drawing may hold only the pictures written out in it
 /// (`data:`). `None` when the bytes are no drawing by `is_drawing`, which are for the cache to decode. Every
 /// drawing that comes to the cache is drawn here, since the one it draws with reads any file a drawing names.
+#[allow(clippy::type_complexity)]
 pub fn drawing(bytes: &[u8]) -> Option<Result<(u32, u32, Vec<u8>), String>> {
     use resvg::{tiny_skia, usvg};
     if !is_drawing(bytes) {
@@ -1016,6 +1021,7 @@ pub fn drawing(bytes: &[u8]) -> Option<Result<(u32, u32, Vec<u8>), String>> {
 /// nothing. As in `fetched_ok` this is the second guard, and
 /// `vendor/usvg`, which reads no file, is the first. How deep a page nests
 /// is measured on the tree that draws it (`htmlview::document`).
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn tamed(html: &str) -> std::borrow::Cow<'_, str> {
     if !draws_a_file(html) {
         return std::borrow::Cow::Borrowed(html);
@@ -1157,7 +1163,7 @@ pub fn gemtext(src: &str) -> String {
         }
         if let Some(after) = ln.strip_prefix("```").filter(|a| !a.starts_with('`')) {
             flush_list(&mut list, &mut out);
-            let raw = after.trim().split_whitespace().next().unwrap_or("");
+            let raw = after.split_whitespace().next().unwrap_or("");
             let lang = if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+')) {
                 raw.to_owned()
             } else {

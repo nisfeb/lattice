@@ -63,8 +63,4 @@ mod tests {
         assert_eq!(front_after(3, 0, 1), 3);
         assert_eq!(front_after(1, 1, 1), 1);
     }
-
-    fn labels(l: &[&str]) -> Vec<String> {
-        l.iter().map(|s| (*s).to_owned()).collect()
-    }
 }

@@ -10,6 +10,7 @@
 //!   the owner's own pages (`Trust::Own`). Remote ships' pages (`Trust::Remote`)
 //!   NEVER run the unsandboxed local `openscad` binary.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -84,6 +85,7 @@ pub struct WasmRuntime {
 
 /// Sandboxed JS/WASM host available on native desktop platforms to execute the
 /// ship's Emscripten `openscad.js` + `openscad.wasm` bundle.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WasmHostKind {
     Deno,
@@ -179,6 +181,7 @@ pub fn cached_wasm_host_kind() -> Option<WasmHostKind> {
 /// Locates a sandboxed JS/WASM host (`deno` or `node --permission`) to run the
 /// ship's OpenSCAD WASM bundle on desktop. Caches both hits and misses so a
 /// machine without Deno/Node is never re-probed repeatedly.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn locate_wasm_host() -> Option<WasmHost> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -211,6 +214,7 @@ pub fn locate_wasm_host() -> Option<WasmHost> {
 }
 
 /// Directory where the ship's OpenSCAD WASM runtime is cached on this machine.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn runtime_cache_dir() -> Option<PathBuf> {
     crate::api::config_dir().map(|d| d.join("scad-runtime"))
 }
@@ -218,6 +222,7 @@ pub fn runtime_cache_dir() -> Option<PathBuf> {
 /// Loads a cached OpenSCAD WASM runtime from `dir` if `openscad.js` and a valid
 /// WebAssembly binary `openscad.wasm` exist there. Reads only the 8-byte WASM
 /// header rather than the entire multi-MB module.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn load_cached_runtime(dir: &Path) -> Option<WasmRuntime> {
     let js = dir.join("openscad.js");
     let wasm = dir.join("openscad.wasm");
@@ -241,6 +246,7 @@ pub fn load_cached_runtime(dir: &Path) -> Option<WasmRuntime> {
     Some(WasmRuntime { dir: dir.to_path_buf(), js, wasm, fonts })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct RuntimeManifest {
     have: String,
@@ -276,15 +282,12 @@ pub fn ensure_runtime_in(cache_dir: &Path, conn: &crate::api::Conn, status: Opti
     let files = st.files.as_ref().unwrap();
     let have = st.have.as_deref().unwrap_or_default();
     let manifest_path = cache_dir.join("manifest.json");
-    if let Ok(raw) = std::fs::read(&manifest_path) {
-        if let Ok(m) = serde_json::from_slice::<RuntimeManifest>(&raw) {
-            if m.have == have && m.files == *files {
-                if let Some(rt) = load_cached_runtime(cache_dir) {
+    if let Ok(raw) = std::fs::read(&manifest_path)
+        && let Ok(m) = serde_json::from_slice::<RuntimeManifest>(&raw)
+            && m.have == have && m.files == *files
+                && let Some(rt) = load_cached_runtime(cache_dir) {
                     return Ok(rt);
                 }
-            }
-        }
-    }
     let fonts_dir = cache_dir.join("fonts");
     std::fs::create_dir_all(&fonts_dir).map_err(|e| format!("could not create runtime cache dir: {e}"))?;
     // Write package.json so Node treats openscad.js as an ES module.
@@ -308,11 +311,10 @@ pub fn ensure_runtime_in(cache_dir: &Path, conn: &crate::api::Conn, status: Opti
     write_atomic(&cache_dir.join("openscad.wasm"), &wasm_bytes)?;
     write_atomic(&cache_dir.join("openscad.js"), &js_bytes)?;
     for font in FONT_FILES {
-        if let Some(sha) = files.get(font) {
-            if let Ok(bytes) = conn.scad_file(font, Some(sha.as_str())) {
+        if let Some(sha) = files.get(font)
+            && let Ok(bytes) = conn.scad_file(font, Some(sha.as_str())) {
                 let _ = write_atomic(&fonts_dir.join(font), &bytes);
             }
-        }
     }
     let _ = write_atomic(&fonts_dir.join("fonts.conf"), FONTS_CONF.as_bytes());
     let manifest = RuntimeManifest { have: have.to_owned(), files: files.clone() };
@@ -585,6 +587,7 @@ try {
 /// Executes OpenSCAD via the cached ship WASM runtime inside a sandboxed
 /// `deno` or `node --permission` subprocess, honouring `timeout` and `cancel`.
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 pub fn run_wasm_with_cancel(host: &WasmHost, rt: &WasmRuntime, files: &[(String, String)], main: &str, defs: &[String], ext: &str, timeout: Duration, cancel: &Cancel) -> Ran {
     let t0 = Instant::now();
     let fail = |why: String| Ran { log: vec![format!("ERROR: {why}")], data: None, ms: t0.elapsed().as_millis(), timed_out: false, cancelled: false, ok: false };
@@ -776,6 +779,7 @@ self.onmessage = async (e) => {
 /// Liberation fonts. Polls `cancel` every 50 ms so superseded renders terminate
 /// their Worker and release the JSPI task fiber immediately.
 #[cfg(target_arch = "wasm32")]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn run_web_worker(
     wasm_url: &str,
     js_url: &str,
@@ -998,16 +1002,14 @@ pub fn console_line(line: &str, main_file: &str) -> Option<usize> {
         while let Some(pos) = rest.find("line ") {
             let ok_before = pos == 0 || rest[..pos].chars().next_back().is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_');
             let after = &rest[pos + "line ".len()..];
-            if ok_before {
-                if let Some((num_part, page_rest)) = after.split_once(" of ") {
-                    if let Some(n) = parse_num(num_part) {
+            if ok_before
+                && let Some((num_part, page_rest)) = after.split_once(" of ")
+                    && let Some(n) = parse_num(num_part) {
                         let page = page_rest.split_once(':').map_or(page_rest, |(p, _)| p).trim();
                         if page == main_page {
                             return Some(n);
                         }
                     }
-                }
-            }
             rest = after;
         }
     }
@@ -1035,7 +1037,9 @@ pub struct RunOpts<'a> {
     pub cancel: &'a Cancel,
     pub conn: Option<&'a crate::api::Conn>,
     pub status: Option<&'a crate::api::ScadStatus>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub wasm_runtime: Option<&'a WasmRuntime>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub wasm_host: Option<&'a WasmHost>,
     pub timeout: Duration,
 }
@@ -1061,11 +1065,10 @@ impl<'a> RunOpts<'a> {
 fn execute_backend(files: &[(String, String)], main: &str, ext: &str, opts: &RunOpts<'_>) -> Result<Ran, String> {
     // Own pages may use the local openscad binary as an optional fast path when no
     // explicit WASM runtime override was passed. Remote pages NEVER run the local binary.
-    if opts.trust == Trust::Own && opts.wasm_runtime.is_none() {
-        if let Some(exe) = locate() {
+    if opts.trust == Trust::Own && opts.wasm_runtime.is_none()
+        && let Some(exe) = locate() {
             return Ok(run_with_cancel(&exe, files, main, opts.defs, ext, opts.timeout, opts.cancel));
         }
-    }
     // Try the ship's OpenSCAD WASM runtime inside a sandboxed host.
     let owned_rt;
     let mut rt_err: Option<String> = None;
@@ -1113,11 +1116,10 @@ fn execute_backend(files: &[(String, String)], main: &str, ext: &str, opts: &Run
     if !rune::task::can_wait() {
         return Err("OpenSCAD Web Worker requires an active JSPI task fiber".into());
     }
-    if let Some(st) = opts.status {
-        if !st.ready() {
+    if let Some(st) = opts.status
+        && !st.ready() {
             return Err("the OpenSCAD WASM runtime is not installed on your ship (install it in Settings)".into());
         }
-    }
     let hash_of = |name: &str| opts.status.and_then(|s| s.files.as_ref()).and_then(|f| f.get(name)).map(String::as_str);
     let url_of = |name: &str| -> String {
         if let Some(c) = opts.conn {

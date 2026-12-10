@@ -513,6 +513,7 @@ pub fn parse_params(src: &str) -> Vec<Param> {
 
 /// A value as OpenSCAD source. Numbers preserve typed precision while stripping
 /// IEEE-754 arithmetic noise (so 2.3 + 0.1 + 0.1 writes 2.5 and 2.25 stays 2.25).
+#[allow(clippy::only_used_in_recursion)]
 pub fn fmt_value(v: &Lit, step: Option<f64>) -> String {
     match v {
         Lit::Bool(b) => b.to_string(),
@@ -784,6 +785,7 @@ fn leaves(path: &str) -> bool {
 /// through a variable or a module's argument. No reading of the source
 /// can. Only a sandbox round the `openscad` program closes that.
 // ponytail: a name built at run time is not caught. Running openscad in a sandbox of its own is the whole answer
+#[cfg(test)]
 pub fn tame_among(dir: &str, src: &str, has: &dyn Fn(&str) -> bool) -> (String, Vec<(usize, String)>) {
     let (text, notes, _) = tame_edges(dir, src, has, &|_| false);
     (text, notes)
@@ -793,6 +795,7 @@ pub fn tame_among(dir: &str, src: &str, has: &dyn Fn(&str) -> bool) -> (String, 
 /// of one would be opened while it is open already, which OpenSCAD answers by looking among its own libraries
 /// with the path as written) and answering which includes were let stand: the line, the path as written and
 /// the file it is.
+#[allow(clippy::type_complexity)]
 pub fn tame_edges(dir: &str, src: &str, has: &dyn Fn(&str) -> bool, circular: &dyn Fn(&str) -> bool) -> (String, Vec<(usize, String)>, Vec<(usize, String, String)>) {
     // taking one thing out can leave another standing that was read as part of it, so it is done until nothing changes
     let (mut text, mut notes, _) = tame_once(dir, src, has, circular);
@@ -862,6 +865,7 @@ fn no_page(path: &str) -> &'static str {
 }
 const NOT_PLAIN: &str = "write the path plainly, with any `..` first and no space or `/` at its end, or OpenSCAD would look for it outside your pages. It is not included";
 
+#[allow(clippy::type_complexity)]
 fn tame_once(dir: &str, src: &str, has: &dyn Fn(&str) -> bool, circular: &dyn Fn(&str) -> bool) -> (String, Vec<(usize, String)>, Vec<(usize, String, String)>) {
     let b = src.as_bytes();
     let mut out = b.to_vec();
@@ -904,11 +908,10 @@ fn tame_once(dir: &str, src: &str, has: &dyn Fn(&str) -> bool, circular: &dyn Fn
         match end {
             // one that may be a name after all is not read past: a reader of files may stand in what looked like its path
             Some(e) if stands(dir, &src[from..e], &ok) => {
-                if !quoted.get() && !in_comment.get() {
-                    if let Ok((_, file)) = resolve_ref(dir, &src[from..e]) {
+                if !quoted.get() && !in_comment.get()
+                    && let Ok((_, file)) = resolve_ref(dir, &src[from..e]) {
                         kept.borrow_mut().push((line_at(p), src[from..e].to_owned(), file));
                     }
-                }
                 if after_figures(b, p) { from } else { e + 1 }
             }
             // and one that may be a name, with what would be a page's path were it there: only its opening is
@@ -929,6 +932,7 @@ fn tame_once(dir: &str, src: &str, has: &dyn Fn(&str) -> bool, circular: &dyn Fn
         }
     };
     // every include inside a comment or a string, none of it touched past `to`
+    #[allow(clippy::type_complexity)]
     let inside = |out: &mut Vec<u8>, include: &mut dyn FnMut(&mut Vec<u8>, usize, usize, usize) -> usize, from: usize, to: usize| {
         let mut p = from;
         while p < to {
@@ -1102,6 +1106,7 @@ pub fn collect(name: &str, text: &str, read: impl FnMut(&str) -> Option<String>)
 
 /// Like `collect`, also returning the sorted list of resolved page names
 /// looked up during include collection so callers can invalidate on edits.
+#[allow(clippy::type_complexity)]
 pub fn collect_tracked(name: &str, text: &str, mut read: impl FnMut(&str) -> Option<String>) -> (String, Vec<(String, String)>, Vec<String>, Vec<String>) {
     let (max_depth, max_files, max_bytes) = CAPS;
     let main = format!("{ROOT}{name}.scad");
@@ -1191,6 +1196,7 @@ pub fn collect_tracked(name: &str, text: &str, mut read: impl FnMut(&str) -> Opt
     let written: std::collections::HashSet<&str> = found.iter().map(|(f, ..)| f.as_str()).collect();
     let at_of: std::collections::HashMap<&str, usize> = found.iter().enumerate().map(|(i, (f, ..))| (f.as_str(), i)).collect();
     let mut banned: std::collections::HashSet<(usize, String)> = Default::default();
+    #[allow(clippy::type_complexity)]
     let mut tamed: Vec<Option<(String, Vec<(usize, String)>)>>;
     let mut rounds = 0;
     loop {

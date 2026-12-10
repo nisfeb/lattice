@@ -1,3 +1,4 @@
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 //! Mounting a ship's pages as a folder, through `lattice-fs`, the
 //! mounter this repository builds (`lattice-fs-rs`). It is run as a
 //! program of its own for each mount, so this app links no FUSE code:
@@ -527,6 +528,7 @@ static SIGNAL_QUIT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32:
 #[cfg(unix)]
 static SIGNAL_FLUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(unix)]
+#[allow(clippy::type_complexity)]
 static SIGNAL_WAKER: OnceLock<Mutex<Option<Box<dyn Fn() + Send + Sync>>>> = OnceLock::new();
 
 /// Registers a UI-loop waker so `SIGTERM`/`SIGINT` can ask the app to run
@@ -582,8 +584,8 @@ pub fn install_signal_unmount() {
         unsafe extern "C" {
             fn pipe(fds: *mut i32) -> i32;
             fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-            fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
-            fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+            fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+            fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
             fn signal(sig: i32, handler: usize) -> usize;
         }
 
@@ -593,7 +595,7 @@ pub fn install_signal_unmount() {
                 let b = [sig as u8];
                 // SAFETY: write(2) is async-signal-safe and `b` is a valid 1-byte buffer.
                 unsafe {
-                    let _ = write(fd, b.as_ptr(), 1);
+                    let _ = write(fd, b.as_ptr().cast(), 1);
                 }
             }
         }
@@ -621,7 +623,7 @@ pub fn install_signal_unmount() {
             let mut b = [0u8; 1];
             loop {
                 // SAFETY: reading 1 byte from our pipe read end.
-                let n = unsafe { read(read_fd, b.as_mut_ptr(), 1) };
+                let n = unsafe { read(read_fd, b.as_mut_ptr().cast(), 1) };
                 if n == 1 {
                     break;
                 }
@@ -640,13 +642,11 @@ pub fn install_signal_unmount() {
             // Ask the UI thread to run closing() (queue flush + recovery draft + engine close)
             // with a hard 1.5 s deadline so shutdown can never hang.
             SIGNAL_QUIT.store(sig, Ordering::SeqCst);
-            if let Some(w) = SIGNAL_WAKER.get() {
-                if let Ok(g) = w.lock() {
-                    if let Some(cb) = g.as_ref() {
+            if let Some(w) = SIGNAL_WAKER.get()
+                && let Ok(g) = w.lock()
+                    && let Some(cb) = g.as_ref() {
                         cb();
                     }
-                }
-            }
             let deadline = std::time::Instant::now() + Duration::from_millis(1500);
             while !SIGNAL_FLUSHED.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(25));
@@ -827,8 +827,8 @@ mod tests {
         assert!(cookie_file_name("ftp://x").is_err() && cookie_file_name("localhost:80").is_err() && cookie_file_name("http://").is_err());
         assert!(cookie_file_name("https://user@ship.example.com").is_err());
         assert!(cookie_file_name("https://evil.com@ship.example.com:8443/x").is_err());
-        std::fs::write(&file, serde_json::to_vec(&[spec.clone()]).unwrap()).unwrap();
-        assert_eq!(load_at(&file), [spec.clone()]);
+        std::fs::write(&file, serde_json::to_vec(std::slice::from_ref(&spec)).unwrap()).unwrap();
+        assert_eq!(load_at(&file), std::slice::from_ref(&spec));
         std::fs::write(&file, b"nonsense").unwrap();
         assert!(load_at(&file).is_empty());
         // a ship whose socket is gone is said so, before anything is run

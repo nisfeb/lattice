@@ -275,9 +275,11 @@ pub fn place_said(place: &str) -> String {
 }
 
 /// Seconds without a heartbeat before another window's local edit lock is considered stale.
+#[cfg(not(target_arch = "wasm32"))]
 pub const LOCK_STALE_SECS: u64 = 15;
 
 /// On-disk record for a same-device multi-window edit lock (matching `36-editlock.js`).
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
 pub struct LockFile {
     pub holder: String,
@@ -288,6 +290,7 @@ pub struct LockFile {
 }
 
 /// Result of attempting to acquire or heartbeat a local edit lock.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LockStatus {
     /// This window holds the lock.
@@ -299,11 +302,13 @@ pub enum LockStatus {
 }
 
 /// Default directory for same-device edit locks (inside the app config dir).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn lock_dir() -> Option<std::path::PathBuf> {
     crate::api::config_dir().map(|d| d.join("edit-locks"))
 }
 
 /// Deterministic filename for a `(ship_url, ship, page)` edit lock.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn lock_key(url: &str, ship: &str, page: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for part in [url, "\0", ship, "\0", page] {
@@ -314,15 +319,18 @@ pub fn lock_key(url: &str, ship: &str, page: &str) -> String {
     format!("{h:016x}.json")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn lock_path(dir: &std::path::Path, key: &str) -> std::path::PathBuf {
     dir.join(key)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_lock(path: &std::path::Path) -> Option<LockFile> {
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn write_lock(dir: &std::path::Path, key: &str, rec: &LockFile) -> bool {
     let _ = std::fs::create_dir_all(dir);
     let path = lock_path(dir, key);
@@ -335,6 +343,7 @@ fn write_lock(dir: &std::path::Path, key: &str, rec: &LockFile) -> bool {
 }
 
 /// Acquires or refreshes the local edit lock for `key` on behalf of window `me`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn lock_poll(dir: &std::path::Path, key: &str, me: &str, now: u64) -> LockStatus {
     let path = lock_path(dir, key);
     match read_lock(&path) {
@@ -359,6 +368,7 @@ pub fn lock_poll(dir: &std::path::Path, key: &str, me: &str, now: u64) -> LockSt
 }
 
 /// Asks the current holder of `key` to save and release the edit lock to window `me`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn lock_ask_takeover(dir: &std::path::Path, key: &str, me: &str, now: u64) -> LockStatus {
     let path = lock_path(dir, key);
     match read_lock(&path) {
@@ -375,34 +385,34 @@ pub fn lock_ask_takeover(dir: &std::path::Path, key: &str, me: &str, now: u64) -
 }
 
 /// Releases the local edit lock for `key` if held by window `me`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn lock_release(dir: &std::path::Path, key: &str, me: &str) {
     let path = lock_path(dir, key);
-    if let Some(cur) = read_lock(&path) {
-        if cur.holder == me {
+    if let Some(cur) = read_lock(&path)
+        && cur.holder == me {
             let _ = std::fs::remove_file(&path);
         }
-    }
 }
 
 /// Hands the local edit lock over to `to` (called by the holder after saving).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn lock_handover(dir: &std::path::Path, key: &str, me: &str, to: &str, now: u64) {
     let path = lock_path(dir, key);
-    if let Some(cur) = read_lock(&path) {
-        if cur.holder == me {
+    if let Some(cur) = read_lock(&path)
+        && cur.holder == me {
             let _ = write_lock(dir, key, &LockFile { holder: to.to_owned(), ts: now, give_to: String::new() });
         }
-    }
 }
 
 /// Refuses a pending handover request, clearing the one-shot `give_to` flag and refreshing
 /// the holder's heartbeat timestamp so the requester does not treat the lock as abandoned.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn lock_refuse_handover(dir: &std::path::Path, key: &str, me: &str, now: u64) {
     let path = lock_path(dir, key);
-    if let Some(cur) = read_lock(&path) {
-        if cur.holder == me {
+    if let Some(cur) = read_lock(&path)
+        && cur.holder == me {
             let _ = write_lock(dir, key, &LockFile { holder: me.to_owned(), ts: now, give_to: String::new() });
         }
-    }
 }
 
 #[cfg(test)]

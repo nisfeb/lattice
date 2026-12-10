@@ -396,14 +396,13 @@ pub fn css_look(css: &str, dark: bool) -> Look {
             }
             b'}' | b';' => {
                 head.push_str(before);
-                if !inside.is_empty() && inside.iter().all(|c| *c) {
-                    if let Some((name, value)) = head.trim().strip_prefix("--").and_then(|d| d.split_once(':')) {
+                if !inside.is_empty() && inside.iter().all(|c| *c)
+                    && let Some((name, value)) = head.trim().strip_prefix("--").and_then(|d| d.split_once(':')) {
                         let v = strip_important(value);
                         if !v.is_empty() {
                             raw_vars.insert(name.trim().to_lowercase(), v.to_owned());
                         }
                     }
-                }
                 head.clear();
                 if mark == b'}' {
                     inside.pop();
@@ -692,6 +691,7 @@ impl Worn {
     }
 
     /// Whether Talon's theme is followed.
+    #[cfg(test)]
     pub fn follows(&self) -> bool {
         !self.own
     }
@@ -942,15 +942,17 @@ mod tests {
     #[test]
     fn the_files_of_talons_font_are_the_chosen_familys_faces() {
         let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
-        let mut w = Worn::default();
-        w.talon_fonts = json!({ "family": "Berkeley Mono", "removed": [c], "fonts": [
-            { "id": a, "family": "Berkeley Mono", "weight": 400, "italic": false },
-            { "id": b, "family": "Other", "weight": 400, "italic": false },
-            { "id": c, "family": "Berkeley Mono", "weight": 700, "italic": false },
-            { "id": "../../etc/passwd", "family": "Berkeley Mono" },
-            { "id": "A".repeat(64), "family": "Berkeley Mono" },
-        ] });
-        assert_eq!(w.font_ids(), [a.clone()], "its family's, not removed, and named by a hash");
+        let mut w = Worn {
+            talon_fonts: json!({ "family": "Berkeley Mono", "removed": [c], "fonts": [
+                { "id": a, "family": "Berkeley Mono", "weight": 400, "italic": false },
+                { "id": b, "family": "Other", "weight": 400, "italic": false },
+                { "id": c, "family": "Berkeley Mono", "weight": 700, "italic": false },
+                { "id": "../../etc/passwd", "family": "Berkeley Mono" },
+                { "id": "A".repeat(64), "family": "Berkeley Mono" },
+            ] }),
+            ..Worn::default()
+        };
+        assert_eq!(w.font_ids(), std::slice::from_ref(&a), "its family's, not removed, and named by a hash");
         w.own_font = true;
         assert!(w.font_ids().is_empty(), "Talon's font is not followed");
         w.own_font = false;
@@ -1113,12 +1115,14 @@ mod tests {
 
         // Non-adjacent duplicate font ids are deduplicated preserving order.
         let (a, b) = ("a".repeat(64), "b".repeat(64));
-        let mut w = Worn::default();
-        w.talon_fonts = json!({ "family": "Mono", "removed": [], "fonts": [
-            { "id": a, "family": "Mono" },
-            { "id": b, "family": "Mono" },
-            { "id": a, "family": "Mono" },
-        ] });
+        let w = Worn {
+            talon_fonts: json!({ "family": "Mono", "removed": [], "fonts": [
+                { "id": a, "family": "Mono" },
+                { "id": b, "family": "Mono" },
+                { "id": a, "family": "Mono" },
+            ] }),
+            ..Worn::default()
+        };
         assert_eq!(w.font_ids(), [a, b]);
     }
 

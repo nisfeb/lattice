@@ -3,6 +3,8 @@
 //! - Shipless folder following (`anon-follows.json`), matching `desktop/src/follows.rs`.
 //! - Comet reply notifications (`anon-posts.json`), matching `desktop/src/notify.rs`.
 
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -31,11 +33,10 @@ pub enum GmiLine {
 pub fn load_start_gmi_in(config_dir: Option<&Path>) -> String {
     if let Some(dir) = config_dir {
         let custom = dir.join("start.gmi");
-        if let Ok(text) = std::fs::read_to_string(custom) {
-            if !text.trim().is_empty() {
+        if let Ok(text) = std::fs::read_to_string(custom)
+            && !text.trim().is_empty() {
                 return text;
             }
-        }
     }
     DEFAULT_START_GMI.to_owned()
 }

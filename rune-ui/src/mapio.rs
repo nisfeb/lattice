@@ -360,13 +360,11 @@ fn kml_pos(t: &str) -> Vec<Value> {
         return Vec::new();
     };
     let mut out = vec![Value::from(lon), Value::from(lat)];
-    if let Some(ele_s) = parts.next() {
-        if !ele_s.is_empty() {
-            if let Some(ele) = parse_float(ele_s) {
+    if let Some(ele_s) = parts.next()
+        && !ele_s.is_empty()
+            && let Some(ele) = parse_float(ele_s) {
                 out.push(Value::from(ele));
             }
-        }
-    }
     out
 }
 
@@ -790,7 +788,7 @@ pub fn export_gpx(body: &str, name: &str) -> Option<String> {
         if ps.is_empty() { String::new() } else { format!("<trkseg>{}</trkseg>", ps.concat()) }
     };
     let (mut wpt, mut trk) = (String::new(), String::new());
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn one(
         g: &Value,
         meta: &str,
@@ -1149,7 +1147,7 @@ mod tests {
             // teeth cost the most to simplify, so those lines are shorter
             let kind = if n % 12 == 3 { 3 } else { n % 3 };
             let len = 501 + (rand() * if kind == 3 { 500.0 } else { 2500.0 }) as usize;
-            let (mut at, mut turn, mut heading) = ([rand() * 10.0, rand() * 10.0], 0.0, rand() * 6.28);
+            let (mut at, mut turn, mut heading) = ([rand() * 10.0, rand() * 10.0], 0.0, rand() * std::f64::consts::TAU);
             let (step, wobble, teeth) = (10f64.powf(-5.0 + rand() * 3.0), rand() * rand(), 10f64.powf(-4.0 + rand() * 4.0));
             tracks.push(
                 (0..len)

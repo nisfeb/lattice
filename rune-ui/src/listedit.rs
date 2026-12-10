@@ -172,11 +172,10 @@ pub fn list_enter(value: &str, sel_start: usize, sel_end: usize, flavor: &str) -
         if p.is_none() && lead <= cur.w {
             break;
         }
-        if let Some(pi) = p {
-            if pi.w < cur.w {
+        if let Some(pi) = p
+            && pi.w < cur.w {
                 break;
             }
-        }
         last_idx = i;
     }
 
@@ -184,8 +183,8 @@ pub fn list_enter(value: &str, sel_start: usize, sel_end: usize, flavor: &str) -
     if content.trim().is_empty() {
         if cur.w > 0 {
             for i in (0..cur_idx).rev() {
-                if let Some(p) = parse_item(lines[i]) {
-                    if p.w < cur.w {
+                if let Some(p) = parse_item(lines[i])
+                    && p.w < cur.w {
                         let marker = if !p.bullet.is_empty() {
                             format!("{} ", p.bullet)
                         } else {
@@ -195,7 +194,6 @@ pub fn list_enter(value: &str, sel_start: usize, sel_end: usize, flavor: &str) -
                         let caret = line_start + text.len();
                         return Some(Edit { from: line_start, to: line_end, text, caret, caret_end: None });
                     }
-                }
             }
         }
         return Some(Edit { from: line_start, to: line_end, text: String::new(), caret: line_start, caret_end: None });

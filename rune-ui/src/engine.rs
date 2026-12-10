@@ -528,11 +528,10 @@ impl Engine {
         let Ok(u) = de_urb(url) else { return };
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(run) = g.run.as_ref().filter(|_| matches!(g.status, Status::Ready { .. })) else { return };
-        if run.jobs.send(Job::Expire(u.ship)).is_ok() {
-            if let Some(w) = &run.waker {
+        if run.jobs.send(Job::Expire(u.ship)).is_ok()
+            && let Some(w) = &run.waker {
                 let _ = w.send(Event::Wake);
             }
-        }
     }
 
     /// The page keys named in the cached revision list for `ship`.
@@ -1520,14 +1519,13 @@ pub fn board_place(url: &str) -> Option<BoardPlace> {
     // Also tolerate plain decimal forum post ids without dots (e.g. urb://~ship/forum/board/1000)
     let rest = url.trim().strip_prefix("urb://").unwrap_or(url.trim()).trim_end_matches('/');
     let parts: Vec<&str> = rest.split('/').collect();
-    if let [ship, "forum", board, post] = parts.as_slice() {
-        if is_patp(ship) && seg_ok(board) && !post.is_empty() && post.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+    if let [ship, "forum", board, post] = parts.as_slice()
+        && is_patp(ship) && seg_ok(board) && !post.is_empty() && post.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
             let digits: String = post.chars().filter(|c| c.is_ascii_digit()).collect();
             if !digits.is_empty() && digits.parse::<u64>().is_ok() {
                 return Some(BoardPlace { app: BoardApp::Forum, host: (*ship).to_owned(), board: (*board).to_owned(), post: Some(digits) });
             }
         }
-    }
     None
 }
 

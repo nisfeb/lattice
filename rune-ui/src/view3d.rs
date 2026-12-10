@@ -286,7 +286,7 @@ fn span(s: &[[f32; 3]; 3], py: usize, x0: usize, x1: usize) -> Option<(usize, us
         (lo, hi) = (lo.min(ends[0]).min(ends[1]), hi.max(ends[0]).max(ends[1]));
     }
     // no side near the row, or sides that are not numbers: the whole row is tested
-    if !(lo <= hi) {
+    if lo.is_nan() || hi.is_nan() || lo > hi {
         return Some((x0, x1));
     }
     let (from, to) = ((lo - 2.0).floor().max(x0 as f64), (hi + 2.0).ceil().min(x1 as f64));
@@ -421,7 +421,7 @@ pub fn coarse(m: &Mesh, cam: &Cam, w: usize, h: usize) -> usize {
     let lens = Lens::new(cam, w, h);
     // the box round each triangle, or for a wide one its own size and something for each of its rows (`span`)
     let mut tests = 0.0f64;
-    for t in m.pos.chunks_exact(9) {
+    for t in m.pos.as_chunks::<9>().0 {
         let (tris, n) = lens.triangles(t);
         for (_, _, area, b) in tris.into_iter().take(n) {
             let (wide, high) = ((b[1] - b[0] + 1) as f64, (b[3] - b[2] + 1) as f64);
@@ -438,6 +438,7 @@ pub fn coarse(m: &Mesh, cam: &Cam, w: usize, h: usize) -> usize {
 /// larger dots (`coarse` says how large, for a caller that would tell
 /// the reader): all of it is still there, with every face before or
 /// behind another as it should be.
+#[cfg(test)]
 pub fn render(m: &Mesh, cam: &Cam, w: usize, h: usize) -> Vec<u8> {
     render_with(m, cam, w, h, None)
 }
@@ -453,7 +454,7 @@ pub fn render_with(m: &Mesh, cam: &Cam, w: usize, h: usize, smooth_nor: Option<&
     let small = draw_with(m, cam, sw, sh, smooth_nor);
     let mut px = vec![0u8; w * h * 4];
     for (y, row) in px.chunks_exact_mut(w * 4).enumerate() {
-        for (x, p) in row.chunks_exact_mut(4).enumerate() {
+        for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let at = ((y / dot) * sw + x / dot) * 4;
             p.copy_from_slice(&small[at..at + 4]);
         }
@@ -484,7 +485,7 @@ fn draw_with(m: &Mesh, cam: &Cam, w: usize, h: usize, smooth_nor: Option<&[f32]>
     let base = [0.93f32, 0.72, 0.2];
     let (light, fill) = (unit([0.4, 0.6, 1.0]), unit([-0.5, -0.3, 0.4]));
     let smooth = smooth_nor.filter(|sn| sn.len() == m.pos.len());
-    for (ti, t) in m.pos.chunks_exact(9).enumerate() {
+    for (ti, t) in m.pos.as_chunks::<9>().0.iter().enumerate() {
         let v_orig = [lens.view([t[0], t[1], t[2]]), lens.view([t[3], t[4], t[5]]), lens.view([t[6], t[7], t[8]])];
         if let Some(sn) = smooth {
             let b = ti * 9;
@@ -631,7 +632,7 @@ mod tests {
     fn covered(m: &Mesh, cam: &Cam, w: usize, h: usize) -> (usize, usize) {
         let lens = Lens::new(cam, w, h);
         let (mut inside, mut lost) = (0, 0);
-        for t in m.pos.chunks_exact(9) {
+        for t in m.pos.as_chunks::<9>().0 {
             let (tris, n) = lens.triangles(t);
             for (_, s, area, [x0, x1, y0, y1]) in tris.into_iter().take(n) {
                 for py in y0..=y1 {
@@ -669,14 +670,14 @@ mod tests {
         let mid = at(&px, w, w / 2, h / 2);
         assert_eq!(mid[3], 255);
         assert!(mid[0] > mid[2], "the part is the warm colour: {mid:?}");
-        let solid: std::collections::HashSet<[u8; 4]> = px.chunks_exact(4).filter(|p| p[3] == 255).map(|p| [p[0], p[1], p[2], p[3]]).collect();
+        let solid: std::collections::HashSet<[u8; 4]> = px.as_chunks::<4>().0.iter().filter(|p| p[3] == 255).map(|p| [p[0], p[1], p[2], p[3]]).collect();
         assert_eq!(solid.len(), 3, "three faces are seen from the corner it starts at");
         assert_eq!(at(&px, w, 0, 0)[3], 0);
         // all of it is in the picture: no solid pixel on the border
         assert!((0..w).all(|x| at(&px, w, x, 0)[3] != 255 && at(&px, w, x, h - 1)[3] != 255));
         assert!((0..h).all(|y| at(&px, w, 0, y)[3] != 255 && at(&px, w - 1, y, y.min(h - 1))[3] != 255));
         // the plate shows beside it
-        assert!(px.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
+        assert!(px.as_chunks::<4>().0.iter().any(|p| p[3] > 0 && p[3] < 255));
     }
 
     #[test]
@@ -698,7 +699,7 @@ mod tests {
         assert!(cam.t[2] == 0.0 && cam.t[0] != 0.0, "a slide sideways stays level");
         // nearer, the part is bigger in the picture
         let m = cube(10.0, 10.0, 10.0);
-        let count = |cam: &Cam| render(&m, cam, 120, 80).chunks_exact(4).filter(|p| p[3] == 255).count();
+        let count = |cam: &Cam| render(&m, cam, 120, 80).as_chunks::<4>().0.iter().filter(|p| p[3] == 255).count();
         let mut near = Cam::default();
         near.fit(&m);
         let far = count(&near);
@@ -710,8 +711,7 @@ mod tests {
     fn odd_parts_and_sizes_do_not_panic() {
         let m = cube(1.0, 1.0, 1.0);
         let empty = Mesh { tris: 0, pos: Vec::new(), min: [0.0; 3], max: [0.0; 3] };
-        let mut inside = Cam::default();
-        inside.r = 0.1;
+        let inside = Cam { r: 0.1, ..Cam::default() };
         for (mesh, cam, w, h) in [(&m, Cam::default(), 0, 0), (&m, Cam::default(), 1, 1), (&empty, Cam::default(), 40, 30), (&m, inside, 40, 30), (&m, Cam { th: f32::NAN, ..Cam::default() }, 40, 30)] {
             assert_eq!(render(mesh, &cam, w, h).len(), w * h * 4);
         }
@@ -793,7 +793,7 @@ mod tests {
 
         // A box sitting below z = 0: translucent grid lines above it must blend without turning solid pixels transparent.
         let mut below = cube(20.0, 20.0, 10.0);
-        for v in below.pos.chunks_exact_mut(3) {
+        for v in below.pos.as_chunks_mut::<3>().0 {
             v[0] -= 10.0;
             v[1] -= 10.0;
             v[2] -= 15.0;
@@ -835,7 +835,7 @@ mod tests {
             max: [5.0, 5.0, 5.0],
         };
         let px = render(&m, &cam, 120, 80);
-        let solid = px.chunks_exact(4).filter(|p| p[3] == 255).count();
+        let solid = px.as_chunks::<4>().0.iter().filter(|p| p[3] == 255).count();
         assert!(solid > 1000, "near-clipped triangle must remain visible, got {solid} pixels");
     }
 
@@ -870,7 +870,7 @@ mod tests {
         cam.fit(&c);
         let sn_cube = smooth_normals(&c);
         let px_cube = render_with(&c, &cam, 160, 120, Some(&sn_cube));
-        let colors_cube: std::collections::HashSet<[u8; 3]> = px_cube.chunks_exact(4).filter(|p| p[3] == 255).map(|p| [p[0], p[1], p[2]]).collect();
+        let colors_cube: std::collections::HashSet<[u8; 3]> = px_cube.as_chunks::<4>().0.iter().filter(|p| p[3] == 255).map(|p| [p[0], p[1], p[2]]).collect();
         assert!(colors_cube.len() <= 6, "cube faces must keep sharp edges under 40-degree crease angle, got {}", colors_cube.len());
 
         // 16-sided open cylinder: adjacent faces meet at 22.5 degrees (< 40 degrees), so smooth shading
@@ -892,7 +892,7 @@ mod tests {
         let sn_cyl = smooth_normals(&cyl);
         let px_smooth = render_with(&cyl, &cam, 160, 120, Some(&sn_cyl));
         let shades = |px: &[u8]| -> usize {
-            px.chunks_exact(4).filter(|p| p[3] == 255).map(|p| [p[0], p[1], p[2]]).collect::<std::collections::HashSet<_>>().len()
+            px.as_chunks::<4>().0.iter().filter(|p| p[3] == 255).map(|p| [p[0], p[1], p[2]]).collect::<std::collections::HashSet<_>>().len()
         };
         assert!(shades(&px_smooth) > shades(&px_flat) * 2, "smooth shading should produce continuous gradients: smooth={} flat={}", shades(&px_smooth), shades(&px_flat));
     }

@@ -231,8 +231,13 @@ impl NetProvider for Net {
                     self.held.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
-                if self.left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
-                    return;
+                let mut cur = self.left.load(Ordering::Relaxed);
+                loop {
+                    let Some(next) = cur.checked_sub(1) else { return };
+                    match self.left.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
                 }
                 let _ = std::thread::Builder::new().name("html-fetch".to_owned()).spawn(move || {
                     if let Some(cookie) = ship_cookie {
@@ -426,6 +431,7 @@ fn content_width(doc: &BaseDocument) -> f32 {
     let Some(root) = doc.try_root_element() else { return 0.0 };
     let root_w = root.final_layout().size.width.max(root.scroll_width());
     let (mut min_x, mut max_x, mut max_w) = (0.0f32, root_w, root_w);
+    #[allow(clippy::type_complexity)]
     let mut stack: Vec<(blitz_dom::NodeId, f32, Option<(f32, f32)>)> = vec![(root.id, 0.0, None)];
     let mut visible_ox = None;
     let mut seen = 0usize;
@@ -629,12 +635,11 @@ fn link_at(doc: &BaseDocument, x: f32, y: f32) -> Option<String> {
     let mut at = Some(doc.hit(x, y)?.node_id);
     while let Some(id) = at {
         let node = doc.get_node(id)?;
-        if let Some(el) = node.element_data() {
-            if &*el.name.local == "a" {
+        if let Some(el) = node.element_data()
+            && &*el.name.local == "a" {
                 let href = el.attrs().iter().find(|a| &*a.name.local == "href")?.value.trim();
                 return (!href.is_empty()).then(|| href.to_owned());
             }
-        }
         at = node.parent;
     }
     None
@@ -661,7 +666,7 @@ fn paint(page: &mut Page, r: &mut Option<(u32, u32, VelloCpuImageRenderer)>, ind
     page.doc.set_viewport_scroll(blitz_dom::Point { x: 0.0, y: 0.0 });
     px.truncate((w * h * 4) as usize);
     let bg: [u8; 3] = if page.ask.dark { [0x1a, 0x1a, 0x1a] } else { [255, 255, 255] };
-    for p in px.chunks_exact_mut(4) {
+    for p in px.as_chunks_mut::<4>().0 {
         let under = u16::from(255 - p[3]);
         if under != 0 {
             p[0] = p[0].saturating_add(((u16::from(bg[0]) * under + 127) / 255) as u8);
@@ -777,11 +782,10 @@ fn serve(rx: &Receiver<Cmd>, own: &Sender<Cmd>, out: &Arc<Mutex<Vec<Out>>>, wake
         } else if laid && !find_q.is_empty() {
             tell(Out::Found(find_y(&p.doc, p.ask.scale, p.fit, &find_q)));
         }
-        if let Some(href) = anchor {
-            if let Some(y) = anchor_y(&p.doc, &href) {
+        if let Some(href) = anchor
+            && let Some(y) = anchor_y(&p.doc, &href) {
                 tell(Out::ScrollTo(y * p.fit));
             }
-        }
         if let Some((x, y, press)) = point {
             let link = link_at(&p.doc, x / p.fit, y / p.fit);
             if hot != link.is_some() {
@@ -1175,7 +1179,7 @@ mod tests {
             if let Some(Out::Band { w, px, .. }) = h.take().into_iter().find(|o| matches!(o, Out::Band { .. })) {
                 assert_eq!(w, 600, "two pixels to a point");
                 assert_eq!(&px[..4], [255, 255, 255, 255]);
-                assert!(px.chunks_exact(4).any(|p| p[0] < 80), "and its words are drawn");
+                assert!(px.as_chunks::<4>().0.iter().any(|p| p[0] < 80), "and its words are drawn");
                 break;
             }
             assert!(std::time::Instant::now() < end);
@@ -1294,7 +1298,7 @@ mod tests {
             std::thread::yield_now();
         }
         let y = y_scroll.unwrap();
-        assert!(y >= 390.0 && y <= 460.0, "expected #sec-2 around 400px, got {y}");
+        assert!((390.0..=460.0).contains(&y), "expected #sec-2 around 400px, got {y}");
         let ys = found.unwrap();
         assert_eq!(ys.len(), 2, "finds both ascii and accented cafe: {ys:?}");
         assert!(ys[1] > ys[0] + 300.0, "{ys:?}");

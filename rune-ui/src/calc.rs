@@ -244,7 +244,7 @@ fn whole_at(name: &str, i: usize) -> bool {
         "RANK" | "VLOOKUP" | "HLOOKUP" | "MATCH" => i == 1,
         "SUMIF" | "AVERAGEIF" => i == 0 || i == 2,
         "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => i == 0 || i % 2 == 1,
-        "COUNTIFS" => i % 2 == 0,
+        "COUNTIFS" => i.is_multiple_of(2),
         "TEXTJOIN" => i >= 2,
         _ => false,
     }
@@ -289,15 +289,14 @@ fn text_num(v: &str, null_date: f64) -> V {
         };
         Some((q[0].parse::<f64>().ok()? * 3600.0 + q[1].parse::<f64>().ok()? * 60.0 + secs) / 86_400.0)
     };
-    if p.len() == 3 && digits(p[0], 4) && digits(p[1], 2) && digits(p[2], 2) {
-        if let Some(days) = sheet::date_serial(day, null_date) {
+    if p.len() == 3 && digits(p[0], 4) && digits(p[1], 2) && digits(p[2], 2)
+        && let Some(days) = sheet::date_serial(day, null_date) {
             match clock.map(|c| clock_of(c, false)) {
                 None => return V::Num(days),
                 Some(Some(frac)) => return V::Num(days + frac),
                 Some(None) => {}
             }
         }
-    }
     clock_of(t, true).map_or(err("#VALUE!"), V::Num)
 }
 
@@ -333,7 +332,7 @@ pub fn approx_eq(a: f64, b: f64) -> bool {
         return true;
     }
     let d = (a - b).abs();
-    if a == 0.0 || b == 0.0 || !d.is_finite() || (d >= 1.0 && d < 9_007_199_254_740_992.0 && a.fract() == 0.0 && b.fract() == 0.0) {
+    if a == 0.0 || b == 0.0 || !d.is_finite() || ((1.0..9_007_199_254_740_992.0).contains(&d) && a.fract() == 0.0 && b.fract() == 0.0) {
         return false;
     }
     d < a.abs() * E48 && d < b.abs() * E48
@@ -1323,6 +1322,7 @@ pub enum Fmt {
 }
 
 /// A flat ODS document with one cell's look or number format changed: delegates to `format_range`.
+#[cfg(test)]
 pub fn format_cell(src: &str, s: usize, r: usize, c: usize, change: &Fmt) -> Result<String, String> {
     format_range(src, s, r, c, r, c, change)
 }
@@ -1345,11 +1345,10 @@ pub fn format_range(src: &str, s: usize, r1: usize, c1: usize, r2: usize, c2: us
         Fmt::Align(a) => crate::styles::Change { align: Some(*a), ..Default::default() },
         Fmt::Number(kind) => {
             let data = styles.format_for(kind).map(|(name, xml)| {
-                if let Some(x) = xml {
-                    if !new.contains(&x) {
+                if let Some(x) = xml
+                    && !new.contains(&x) {
                         new.push(x);
                     }
-                }
                 name
             });
             crate::styles::Change { data: Some(data), ..Default::default() }
@@ -1374,11 +1373,10 @@ pub fn format_range(src: &str, s: usize, r1: usize, c1: usize, r2: usize, c2: us
                 }
             }
             let mut put = Put { f: cell.f.clone(), vt: cell.vt.clone(), v: cell.v.clone().unwrap_or(Val::Blank), text: cell.text.clone(), err: cell.err, st: Some(name.clone()) };
-            if let (Fmt::Number(kind), Val::Num(_)) = (change, &put.v) {
-                if !put.vt.is_empty() && put.vt != "string" && put.vt != "boolean" {
+            if let (Fmt::Number(kind), Val::Num(_)) = (change, &put.v)
+                && !put.vt.is_empty() && put.vt != "string" && put.vt != "boolean" {
                     put.vt = if matches!(*kind, "percentage" | "currency" | "date" | "time") { (*kind).to_owned() } else { "float".to_owned() };
                 }
-            }
             if name != base || put.vt != cell.vt {
                 touched = true;
                 edits.entry(r).or_default().push((c, put));
@@ -1393,11 +1391,10 @@ pub fn format_range(src: &str, s: usize, r1: usize, c1: usize, r2: usize, c2: us
         let st_after = Styles::read(&page, book.null_date);
         for row_edits in edits.values_mut() {
             for (_, put) in row_edits.iter_mut() {
-                if let (Val::Num(n), Some(name)) = (&put.v, &put.st) {
-                    if !put.vt.is_empty() && put.vt != "string" && put.vt != "boolean" {
+                if let (Val::Num(n), Some(name)) = (&put.v, &put.st)
+                    && !put.vt.is_empty() && put.vt != "string" && put.vt != "boolean" {
                         put.text = st_after.text(name, *n, &put.vt);
                     }
-                }
             }
         }
     }
@@ -1422,6 +1419,7 @@ pub struct Entered {
 /// a formula when it starts with `=`. Then every formula that reads the
 /// cell, however indirectly, is worked out again and its result written.
 // ponytail: this runs where it is called. A worker if a large sheet stalls the window
+#[cfg(test)]
 pub fn enter(src: &str, s: usize, r: usize, c: usize, typed: &str) -> Result<Entered, String> {
     enter_knowing(src, s, r, c, typed, &[])
 }
@@ -1611,6 +1609,7 @@ fn write(mut body: String, results: Vec<(Key, Put)>) -> Result<String, String> {
 /// since a range may have lost values. When rows came, those now pointing
 /// at nothing, those that ask where a cell is (ROW, COLUMN), those with a
 /// range the new rows are in, since it grew, and whatever reads these.
+#[cfg(test)]
 pub fn shift(src: &str, s: usize, rows: bool, at: usize, n: i64) -> Result<Entered, String> {
     shift_knowing(src, s, rows, at, n, &[])
 }

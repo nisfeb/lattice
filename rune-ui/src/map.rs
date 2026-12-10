@@ -868,12 +868,11 @@ pub fn parse_time(raw: &str) -> Option<String> {
         } else {
             None
         };
-        if let Some((y, m, d)) = parsed {
-            if valid_ymd(y, m, d) {
+        if let Some((y, m, d)) = parsed
+            && valid_ymd(y, m, d) {
                 let tail = if words.len() > 3 { norm_clock(&words[3..].join(" "))? } else { String::new() };
                 return Some(format!("{y:04}-{m:02}-{d:02}{tail}"));
             }
-        }
     }
     None
 }
@@ -904,8 +903,8 @@ fn parse_time_epoch_with_zone(raw: &str, local_zone_secs: i64) -> Option<i64> {
         secs += h * 3600 + mi * 60 + s;
         if zone.is_empty() {
             secs -= local_zone_secs;
-        } else if let Some(z) = zone.strip_prefix('+').or_else(|| zone.strip_prefix('-')) {
-            if let Some((zh, zm)) = z.split_once(':') {
+        } else if let Some(z) = zone.strip_prefix('+').or_else(|| zone.strip_prefix('-'))
+            && let Some((zh, zm)) = z.split_once(':') {
                 let off = zh.parse::<i64>().ok()? * 3600 + zm.parse::<i64>().ok()? * 60;
                 if zone.starts_with('+') {
                     secs -= off;
@@ -913,7 +912,6 @@ fn parse_time_epoch_with_zone(raw: &str, local_zone_secs: i64) -> Option<i64> {
                     secs += off;
                 }
             }
-        }
     }
     Some(secs)
 }
@@ -1075,14 +1073,13 @@ pub fn shift(body: &str, at: usize, dlon: f64, dlat: f64) -> Option<String> {
     fn bbox_coords(c: &Value, bounds: &mut Option<[f64; 4]>) {
         let Value::Array(a) = c else { return };
         if let [Value::Number(x), Value::Number(y), ..] = a.as_slice() {
-            if let (Some(lon), Some(lat)) = (x.as_f64(), y.as_f64()) {
-                if lon.is_finite() && lat.is_finite() {
+            if let (Some(lon), Some(lat)) = (x.as_f64(), y.as_f64())
+                && lon.is_finite() && lat.is_finite() {
                     *bounds = Some(match *bounds {
                         Some([lo_x, hi_x, lo_y, hi_y]) => [lo_x.min(lon), hi_x.max(lon), lo_y.min(lat), hi_y.max(lat)],
                         None => [lon, lon, lat, lat],
                     });
                 }
-            }
         } else {
             a.iter().for_each(|x| bbox_coords(x, bounds));
         }
@@ -1167,11 +1164,10 @@ pub fn set_corner(body: &str, at: usize, path: &[usize], lon: f64, lat: f64) -> 
             Some(())
         };
         update(ring.get_mut(*last)?)?;
-        if closed && *last == 0 {
-            if let Some(closing) = ring.last_mut() {
+        if closed && *last == 0
+            && let Some(closing) = ring.last_mut() {
                 update(closing)?;
             }
-        }
         Some(())
     })
 }

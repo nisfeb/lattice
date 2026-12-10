@@ -14,8 +14,6 @@ const ENTRY_MAX: usize = 16 * 1024 * 1024;
 const SIZE_MAX: usize = 8 * 1024 * 1024;
 
 pub struct Flat {
-    /// `fodt` or `fods`.
-    pub kind: &'static str,
     pub text: String,
     /// What was left behind, or empty.
     pub note: String,
@@ -555,9 +553,9 @@ fn read_basic(
 /// The flat document a package folds into. `ext` is the file's
 /// extension, which must agree with what the package says it is.
 pub fn import(b: &[u8], ext: &str) -> Result<Flat, String> {
-    let (mime, kind, name) = match ext.to_ascii_lowercase().as_str() {
-        "odt" => ("application/vnd.oasis.opendocument.text", "fodt", "a Writer document"),
-        "ods" => ("application/vnd.oasis.opendocument.spreadsheet", "fods", "a spreadsheet"),
+    let (mime, name) = match ext.to_ascii_lowercase().as_str() {
+        "odt" => ("application/vnd.oasis.opendocument.text", "a Writer document"),
+        "ods" => ("application/vnd.oasis.opendocument.spreadsheet", "a spreadsheet"),
         _ => return Err("it is not an .odt or an .ods".into()),
     };
     let ents = entries(b)?;
@@ -695,7 +693,7 @@ pub fn import(b: &[u8], ext: &str) -> Result<Flat, String> {
         }
     }
     let note = if left.is_empty() { String::new() } else { format!("left out {}", left.join(", ")) };
-    Ok(Flat { kind, text, note })
+    Ok(Flat { text, note })
 }
 
 #[cfg(test)]
@@ -760,7 +758,6 @@ mod tests {
         for deflate in [false, true] {
             let z = zip(&[("mimetype", ODT), ("content.xml", CONTENT), ("styles.xml", STYLES), ("Pictures/a.png", "x"), ("Pictures/b.png", "y"), ("Basic/unreferenced.xml", "<x/>"), ("META-INF/manifest.xml", "<m/>")], deflate);
             let f = import(&z, "odt").unwrap();
-            assert_eq!(f.kind, "fodt");
             assert_eq!(f.note, "left out 2 pictures, 1 macro file");
             let t = &f.text;
             // one root with every namespace once, the version and the mimetype
@@ -827,7 +824,7 @@ End Sub</script:module>"#;
         let from = std::env::var("LATTICE_ODF_IN").unwrap();
         let ext = from.rsplit('.').next().unwrap().to_owned();
         let flat = import(&std::fs::read(&from).unwrap(), &ext).unwrap();
-        println!("kind {} note {:?} bytes {}", flat.kind, flat.note, flat.text.len());
+        println!("note {:?} bytes {}", flat.note, flat.text.len());
         std::fs::write(std::env::var("LATTICE_ODF_OUT").unwrap(), flat.text).unwrap();
     }
 

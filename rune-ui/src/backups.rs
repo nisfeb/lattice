@@ -5,6 +5,8 @@
 //! Nothing runs while the app is closed. A schedule overdue at launch runs
 //! at launch.
 
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -275,6 +277,7 @@ pub fn verify_newest(s: &Schedule) -> Result<Report, String> {
 }
 
 /// A schedule from what was typed, for the ship named `ship` at `url`, or why not.
+#[allow(clippy::too_many_arguments)]
 pub fn new_schedule(list: &[Schedule], label: &str, dir: &str, every_hours: u64, keep: &str, id: String, ship: &str, url: &str) -> Result<Schedule, String> {
     let (label, dir) = (label.trim(), dir.trim());
     if label.is_empty() || dir.is_empty() {
@@ -471,14 +474,14 @@ mod tests {
         let one = new_schedule(&[], " Daily ", " /tmp/b ", 24, "7", "a".into(), "~zod", "http://a").unwrap();
         assert_eq!(one, Schedule { id: "a".into(), label: "Daily".into(), every_hours: 24, keep: 7, dir: "/tmp/b".into(), last_run: 0, enabled: true, ship: "~zod".into(), url: "http://a".into() });
         assert_eq!(new_schedule(&[], "", "/tmp", 24, "7", "b".into(), "~zod", "http://a").unwrap_err(), "a name and a folder are both needed");
-        assert_eq!(new_schedule(&[one.clone()], "daily", "/x", 24, "7", "b".into(), "~zod", "http://a").unwrap_err(), "there is already a schedule called daily for ~zod");
-        assert_eq!(new_schedule(&[one.clone()], "weekly", "/x", 168, "lots", "b".into(), "~zod", "http://a").unwrap().keep, 0);
+        assert_eq!(new_schedule(std::slice::from_ref(&one), "daily", "/x", 24, "7", "b".into(), "~zod", "http://a").unwrap_err(), "there is already a schedule called daily for ~zod");
+        assert_eq!(new_schedule(std::slice::from_ref(&one), "weekly", "/x", 168, "lots", "b".into(), "~zod", "http://a").unwrap().keep, 0);
         // the same label for another ship is its own run of archives. The same ship at another address is not: its archives would be named alike
-        assert!(new_schedule(&[one.clone()], "daily", "/x", 24, "7", "b".into(), "~bus", "http://a").is_ok());
-        assert!(new_schedule(&[one.clone()], "daily", "/x", 24, "7", "b".into(), "~zod", "http://elsewhere").is_err());
+        assert!(new_schedule(std::slice::from_ref(&one), "daily", "/x", 24, "7", "b".into(), "~bus", "http://a").is_ok());
+        assert!(new_schedule(std::slice::from_ref(&one), "daily", "/x", 24, "7", "b".into(), "~zod", "http://elsewhere").is_err());
         // a label that reads as another schedule's label and ship is a run of names of its own: the ship's name follows a `~`, which no label holds
-        assert!(new_schedule(&[one.clone()], "daily-zod", "/x", 24, "7", "b".into(), "", "").is_ok());
-        assert!(new_schedule(&[one.clone()], "daily", "/x", 24, "7", "b".into(), "", "").is_ok());
+        assert!(new_schedule(std::slice::from_ref(&one), "daily-zod", "/x", 24, "7", "b".into(), "", "").is_ok());
+        assert!(new_schedule(std::slice::from_ref(&one), "daily", "/x", 24, "7", "b".into(), "", "").is_ok());
         // a schedule runs against its own ship at its own address, whichever is in front
         assert!(runs_for(&one, "http://a", "~zod", false) && !runs_for(&one, "http://a", "~bus", true) && !runs_for(&one, "http://b", "~zod", true));
         // one from before schedules named a ship reads with none, and is given the ship in front only when that is the only ship

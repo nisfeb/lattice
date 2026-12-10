@@ -61,6 +61,7 @@ struct Stub {
     /// Names whose page a page-only delete took, with pages left under them (`page-gone` on the ship).
     gone: Vec<String>,
     /// The access list: each group's ships, peek lines and make lines, as the ship keeps them.
+    #[allow(clippy::type_complexity)]
     groups: BTreeMap<String, (Vec<String>, Vec<String>, Vec<String>)>,
     /// Whether the ship speaks the save protocol where a save's list is authoritative (`"v": 2`).
     groups_v2: bool,
@@ -350,11 +351,10 @@ fn serve(st: &Mutex<Stub>, stream: std::net::TcpStream) -> Option<()> {
         if h.trim().is_empty() {
             break;
         }
-        if let Some((k, v)) = h.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
+        if let Some((k, v)) = h.split_once(':')
+            && k.eq_ignore_ascii_case("content-length") {
                 len = v.trim().parse().ok()?;
             }
-        }
     }
     let mut body = vec![0; len];
     r.read_exact(&mut body).ok()?;
@@ -1204,7 +1204,7 @@ fn a_change_to_what_waits_is_made_to_what_the_file_holds_now() {
     let (ops, q) = c.change_waiting(|ops, q| api::enqueue_op(ops, q, del.clone())).expect("put by");
     assert!(ops == [del.clone()] && !q.contains_key("notes/1-1") && c.ops() == ops);
     let (ops, _) = c.change_waiting(|ops, _| api::drop_first(ops, &api::QueuedOp::Del("another".into()))).expect("left");
-    assert_eq!(ops, [del.clone()]);
+    assert_eq!(ops, std::slice::from_ref(&del));
     let (ops, _) = c.change_waiting(|ops, _| api::drop_first(ops, &del)).expect("taken out");
     assert!(ops.is_empty() && c.ops().is_empty());
 }
@@ -1572,6 +1572,7 @@ fn a_late_answer_to_an_address_does_not_take_the_screen_gone_to_since() {
     ship.write("notes/a", "md", "first\n");
     let mut r = Run::new(&ship);
     ship.st().urb_slow = 0.6;
+    #[allow(clippy::type_complexity)]
     let screens: [(&str, fn(&mut App), fn(&App) -> bool); 4] = [
         ("the forum", go_forum, |s| s.forum.as_ref().is_some_and(|f| f.draft.as_ref().is_some_and(|d| d[2].text == "three paragraphs typed"))),
         ("the settings", go_settings, |s| s.settings.as_ref().is_some_and(|st| st.bk_label.text == "typed into a field")),

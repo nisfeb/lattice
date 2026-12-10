@@ -522,11 +522,10 @@ pub fn read_styles(src: &str, doc: &XmlEl) -> StyleTable {
         match sec.name.as_str() {
             "office:font-face-decls" => {
                 for f in sec.elements() {
-                    if f.name == "style:font-face" {
-                        if let Some(name) = f.attr("style:name") {
+                    if f.name == "style:font-face"
+                        && let Some(name) = f.attr("style:name") {
                             st.fonts.insert(name, FontDecl { family: f.attr("svg:font-family"), generic: f.attr("style:font-family-generic") });
                         }
-                    }
                 }
             }
             "office:styles" | "office:automatic-styles" => {
@@ -557,15 +556,14 @@ pub fn read_styles(src: &str, doc: &XmlEl) -> StyleTable {
                             st.defaults.insert(entry.family.clone(), entry);
                         }
                         "text:list-style" => {
-                            if let Some(name) = e.attr("style:name") {
-                                if let Some(first) = e.elements().next() {
+                            if let Some(name) = e.attr("style:name")
+                                && let Some(first) = e.elements().next() {
                                     if first.name == "text:list-level-style-number" {
                                         st.lists.insert(name, "number");
                                     } else if first.name == "text:list-level-style-bullet" {
                                         st.lists.insert(name, "bullet");
                                     }
                                 }
-                            }
                         }
                         "style:page-layout" => {
                             if let Some(name) = e.attr("style:name") {
@@ -612,13 +610,12 @@ impl StyleTable {
             cur = s.parent.as_deref().and_then(|p| self.lookup(family, p));
         }
         let mut out = BTreeMap::new();
-        if let Some(d) = self.defaults.get(family) {
-            if let Some(m) = d.props.get(prop_el) {
+        if let Some(d) = self.defaults.get(family)
+            && let Some(m) = d.props.get(prop_el) {
                 for (k, v) in m {
                     out.insert(k.clone(), v.clone());
                 }
             }
-        }
         for s in chain.into_iter().rev() {
             if let Some(m) = s.props.get(prop_el) {
                 for (k, v) in m {
@@ -782,13 +779,11 @@ impl<'a> AutoRegistry<'a> {
 
     fn ensure(&mut self, want: &StyleSpec<'_>, hint: Option<&str>) -> String {
         let key = canonical_key(want.family, want.parent, want.extra, want.props, want.opaque);
-        if let Some(hname) = hint {
-            if let Some(h) = self.st.lookup(want.family, hname) {
-                if h.auto && h.key == key {
+        if let Some(hname) = hint
+            && let Some(h) = self.st.lookup(want.family, hname)
+                && h.auto && h.key == key {
                     return hname.to_owned();
                 }
-            }
-        }
         if let Some(have) = self.st.auto_keys.get(&key).or_else(|| self.added_keys.get(&key)) {
             return have.clone();
         }
@@ -814,11 +809,10 @@ impl<'a> AutoRegistry<'a> {
 
 fn auto_style_xml(name: &str, want: &StyleSpec<'_>, raw: Option<&StyleRaw>) -> String {
     let mut at: Vec<(String, String)> = vec![("style:name".into(), name.into()), ("style:family".into(), want.family.into())];
-    if let Some(p) = want.parent {
-        if !p.is_empty() {
+    if let Some(p) = want.parent
+        && !p.is_empty() {
             at.push(("style:parent-style-name".into(), p.into()));
         }
-    }
     let mut extra: Vec<(String, String)> = want.extra.to_vec();
     extra.sort_by(|a, b| a.0.cmp(&b.0));
     at.extend(extra);
@@ -987,16 +981,14 @@ pub fn css_from_props(st: &StyleTable, p: &BTreeMap<String, String>) -> String {
         put("text-align", mapped.map(String::from));
     }
     let mut deco = Vec::new();
-    if let Some(ul) = p.get("style:text-underline-style") {
-        if !ul.is_empty() && ul != "none" && ul.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+    if let Some(ul) = p.get("style:text-underline-style")
+        && !ul.is_empty() && ul != "none" && ul.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
             deco.push("underline");
         }
-    }
-    if let Some(lt) = p.get("style:text-line-through-style") {
-        if !lt.is_empty() && lt != "none" && lt.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+    if let Some(lt) = p.get("style:text-line-through-style")
+        && !lt.is_empty() && lt != "none" && lt.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
             deco.push("line-through");
         }
-    }
     if !deco.is_empty() {
         put("text-decoration", Some(deco.join(" ")));
     }
@@ -1069,6 +1061,7 @@ pub struct Marks {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum Inline {
     Text { text: String, marks: Marks },
     HardBreak { src: Option<(usize, usize)>, marks: Marks },
@@ -1114,6 +1107,7 @@ pub struct TableRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum Block {
     Paragraph {
         src: Option<(usize, usize)>,
@@ -1503,12 +1497,11 @@ impl<'a> Parser<'a> {
         if text.is_empty() {
             return;
         }
-        if let Some(Inline::Text { text: prev, marks: pm }) = out.last_mut() {
-            if pm == marks {
+        if let Some(Inline::Text { text: prev, marks: pm }) = out.last_mut()
+            && pm == marks {
                 prev.push_str(&text);
                 return;
             }
-        }
         out.push(Inline::Text { text, marks: marks.clone() });
     }
 
@@ -1764,18 +1757,18 @@ fn scan_pairs(raw: &str, count: &mut HashMap<String, i64>) {
     while let Some(rel) = raw[i..].find('<') {
         let lt = i + rel;
         let after_lt = &raw[lt..];
-        if after_lt.starts_with("<!--") {
-            let Some(end) = after_lt[4..].find("-->") else { break };
+        if let Some(after) = after_lt.strip_prefix("<!--") {
+            let Some(end) = after.find("-->") else { break };
             i = lt + 4 + end + 3;
             continue;
         }
-        if after_lt.starts_with("<![CDATA[") {
-            let Some(end) = after_lt[9..].find("]]>") else { break };
+        if let Some(after) = after_lt.strip_prefix("<![CDATA[") {
+            let Some(end) = after.find("]]>") else { break };
             i = lt + 9 + end + 3;
             continue;
         }
-        if after_lt.starts_with("<?") {
-            let Some(end) = after_lt[2..].find("?>") else { break };
+        if let Some(after) = after_lt.strip_prefix("<?") {
+            let Some(end) = after.find("?>") else { break };
             i = lt + 2 + end + 2;
             continue;
         }
@@ -1930,24 +1923,20 @@ impl<'a> FodtWriter<'a> {
     }
 
     fn sep(&self, src: Option<(usize, usize)>, prev: Option<usize>, indent: usize) -> String {
-        if let (Some((s, _)), Some(p)) = (src, prev) {
-            if let Some(g) = self.o.gaps.get(&s) {
-                if g.prev_end == p {
+        if let (Some((s, _)), Some(p)) = (src, prev)
+            && let Some(g) = self.o.gaps.get(&s)
+                && g.prev_end == p {
                     return g.gap.clone();
                 }
-            }
-        }
         format!("\n{}", " ".repeat(indent))
     }
 
     fn tail(&self, start: Option<usize>, prev: Option<usize>, indent: usize) -> String {
-        if let (Some(s), Some(p)) = (start, prev) {
-            if let Some(t) = self.o.tails.get(&s) {
-                if t.prev_end == p {
+        if let (Some(s), Some(p)) = (start, prev)
+            && let Some(t) = self.o.tails.get(&s)
+                && t.prev_end == p {
                     return t.gap.clone();
                 }
-            }
-        }
         format!("\n{}", " ".repeat(indent.saturating_sub(1)))
     }
 
@@ -2063,11 +2052,10 @@ impl<'a> FodtWriter<'a> {
             out.push_str(&self.tail(hdr.map(|h| h.start), hp, indent + 2));
             out.push_str("</table:table-header-rows>");
             prev = hdr.map(|h| h.end);
-            if let Some(h) = hdr {
-                if self.o.tails.get(&h.start).map(|t| t.prev_end) != hp {
+            if let Some(h) = hdr
+                && self.o.tails.get(&h.start).map(|t| t.prev_end) != hp {
                     prev = None;
                 }
-            }
         }
         for r in &rows[body_start_idx..] {
             out.push_str(&self.sep(r.src, prev, indent + 1));
@@ -2146,11 +2134,10 @@ impl<'a> FodtWriter<'a> {
         }
         let extra = if auto { base.unwrap().extra.as_slice() } else { &[] };
         let opaque = if auto { base.unwrap().opaque.as_str() } else { "" };
-        if !props.values().any(|m| !m.is_empty()) && extra.is_empty() {
-            if let Some(p) = parent {
+        if !props.values().any(|m| !m.is_empty()) && extra.is_empty()
+            && let Some(p) = parent {
                 return p.to_owned();
             }
-        }
         self.reg.ensure(&StyleSpec { family: "paragraph", parent, extra, props: &props, opaque }, None)
     }
 
@@ -2215,12 +2202,10 @@ impl<'a> FodtWriter<'a> {
         let ss = marks.span_style.as_ref();
         let mut tp: BTreeMap<String, String> = BTreeMap::new();
         let mut fmt = false;
-        for group in [&marks.strong, &marks.em, &marks.underline, &marks.strike] {
-            if let Some(pairs) = group {
-                fmt = true;
-                for (k, v) in pairs {
-                    tp.insert(k.clone(), v.clone());
-                }
+        for pairs in [&marks.strong, &marks.em, &marks.underline, &marks.strike].into_iter().flatten() {
+            fmt = true;
+            for (k, v) in pairs {
+                tp.insert(k.clone(), v.clone());
             }
         }
         if let Some(ss) = ss {
@@ -2487,11 +2472,10 @@ pub fn fodt_links(src: &str) -> Vec<String> {
     let Ok(root) = parse_xml(src) else { return Vec::new() };
     fn walk(el: &XmlEl, out: &mut Vec<String>) {
         for e in el.elements() {
-            if e.name == "text:a" {
-                if let Some(h) = e.attr("xlink:href") {
+            if e.name == "text:a"
+                && let Some(h) = e.attr("xlink:href") {
                     out.push(h);
                 }
-            }
             walk(e, out);
         }
     }
@@ -2641,12 +2625,11 @@ pub fn to_markdown(src: &str) -> String {
                         if marks.strike.is_some() { piece = format!("~~{piece}~~"); }
                     }
                     piece = format!("{lead}{piece}{trail}");
-                    if let Some(lm) = &marks.link {
-                        if safe_href(&lm.href) {
+                    if let Some(lm) = &marks.link
+                        && safe_href(&lm.href) {
                             let href = enc_md_url(&lm.href);
                             piece = format!("[{piece}]({href})");
                         }
-                    }
                     s.push_str(&piece);
                 }
                 Inline::HardBreak { .. } => s.push_str(if in_table { "<br>" } else { "  \n" }),
@@ -2702,7 +2685,6 @@ pub fn to_markdown(src: &str) -> String {
                         parts.push(format!("[{}]", esc_md_text(&ph)));
                     }
                 }
-                _ => {}
             }
         }
         parts.join("<br>")
@@ -2781,7 +2763,6 @@ pub fn to_markdown(src: &str) -> String {
                         out.push_str(&format!("[{}]\n\n", esc_md_text(&ph)));
                     }
                 }
-                _ => {}
             }
         }
     }
@@ -2896,19 +2877,17 @@ fn render_inlines_html(doc: &Doc, inlines: &[Inline], out: &mut String) {
                 if let Some(cs) = &marks.char_style {
                     classes.push(css_style_class("text", cs));
                 }
-                if let Some(ss) = &marks.span_style {
-                    if let Some(n) = &ss.name {
+                if let Some(ss) = &marks.span_style
+                    && let Some(n) = &ss.name {
                         classes.push(css_style_class("text", n));
                     }
-                }
                 if !classes.is_empty() {
                     piece = format!("<span class=\"{}\">{piece}</span>", classes.join(" "));
                 }
-                if let Some(lm) = &marks.link {
-                    if safe_href(&lm.href) {
+                if let Some(lm) = &marks.link
+                    && safe_href(&lm.href) {
                         piece = format!("<a href=\"{}\">{piece}</a>", esc_attr(&lm.href));
                     }
-                }
                 out.push_str(&piece);
             }
             Inline::HardBreak { .. } => {
@@ -3578,6 +3557,7 @@ fn clamp_char_boundary(s: &str, mut i: usize) -> usize {
 }
 
 impl Doc {
+    #[cfg(test)]
     pub fn first_editable_path(&self) -> Option<BlockPath> {
         fn find(blocks: &[Block], mk: &dyn Fn(usize) -> BlockPath) -> Option<BlockPath> {
             for (i, b) in blocks.iter().enumerate() {
@@ -3639,9 +3619,7 @@ impl Doc {
     /// so `serialize_fodt` rewrites only the modified block and its direct container chain.
     pub fn block_at_mut(&mut self, path: &BlockPath) -> Option<&mut Block> {
         // Validate the full path before clearing any container's `src` span.
-        if self.block_at(path).is_none() {
-            return None;
-        }
+        self.block_at(path)?;
         fn clear_src(b: &mut Block) {
             match b {
                 Block::Paragraph { src, .. }
@@ -3791,11 +3769,10 @@ impl Doc {
                 Inline::Text { text, marks } => {
                     let end = off + text.len();
                     let hit = if from < to { end > from && off < to } else { off <= from && from <= end };
-                    if hit {
-                        if let Some(cs) = &marks.char_style {
+                    if hit
+                        && let Some(cs) = &marks.char_style {
                             return Some(cs.clone());
                         }
-                    }
                     off = end;
                 }
                 Inline::HardBreak { .. } => off += 1,
@@ -3817,11 +3794,10 @@ impl Doc {
                 Inline::Text { text, marks } => {
                     let end = off + text.len();
                     let hit = if from < to { end > from && off < to } else { off <= from && from <= end };
-                    if hit {
-                        if let Some(lm) = &marks.link {
+                    if hit
+                        && let Some(lm) = &marks.link {
                             return Some(lm.href.clone());
                         }
-                    }
                     off = end;
                 }
                 Inline::HardBreak { .. } => off += 1,
@@ -3849,11 +3825,10 @@ impl Doc {
                             Some((_, r_end, href)) if *r_end == off && *href == lm.href => *r_end = end,
                             _ => run = Some((off, end, lm.href.clone())),
                         }
-                        if let Some((a, b, _)) = &run {
-                            if *a <= pos && pos <= *b {
+                        if let Some((a, b, _)) = &run
+                            && *a <= pos && pos <= *b {
                                 hit = Some((*a, *b));
                             }
-                        }
                     } else {
                         run = None;
                     }
@@ -4751,8 +4726,8 @@ fn parse_paste_paragraphs(raw: &str, base: &Marks) -> Vec<Vec<Inline>> {
         }
     };
     while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if let Some(gt_rel) = norm[i..].find('>') {
+        if bytes[i] == b'<'
+            && let Some(gt_rel) = norm[i..].find('>') {
                 let tag_raw = &norm[i + 1..i + gt_rel];
                 i += gt_rel + 1;
                 let trimmed = tag_raw.trim();
@@ -4783,11 +4758,10 @@ fn parse_paste_paragraphs(raw: &str, base: &Marks) -> Vec<Vec<Inline>> {
                     continue;
                 }
                 if closing {
-                    if let Some(pos) = stack.iter().rposition(|(n, _)| n == &name) {
-                        if pos > 0 {
+                    if let Some(pos) = stack.iter().rposition(|(n, _)| n == &name)
+                        && pos > 0 {
                             stack.truncate(pos);
                         }
-                    }
                 } else if !trimmed.ends_with('/') {
                     let mut m = stack.last().map(|(_, m)| m.clone()).unwrap_or_default();
                     match name.as_str() {
@@ -4806,7 +4780,6 @@ fn parse_paste_paragraphs(raw: &str, base: &Marks) -> Vec<Vec<Inline>> {
                 }
                 continue;
             }
-        }
         let next_lt = if bytes[i] == b'<' {
             // Unclosed '<' with no matching '>': emit '<' as literal text and advance past it.
             norm[i + 1..].find('<').map_or(bytes.len(), |r| i + 1 + r)
@@ -5056,7 +5029,6 @@ mod tests {
         let odt = export_odt(&saved).unwrap();
         assert!(odt.starts_with(b"PK\x03\x04"));
         let re = crate::odf::import(&odt, "odt").expect("exported .odt re-imports cleanly");
-        assert_eq!(re.kind, "fodt");
         assert!(fodt_text(&re.text).contains("Intro"));
         assert!(fodt_text(&re.text).contains("Visit example"));
     }
@@ -5067,7 +5039,6 @@ mod tests {
         let ods = export_ods(&fods).unwrap();
         assert!(ods.starts_with(b"PK\x03\x04"));
         let re = crate::odf::import(&ods, "ods").expect("exported .ods re-imports cleanly");
-        assert_eq!(re.kind, "fods");
         let sheets = crate::sheet::parse(&re.text);
         assert_eq!(sheets.len(), 1);
         assert_eq!(sheets[0].rows, vec![vec!["Item", "Cost"], vec!["Tea", "4.5"]]);

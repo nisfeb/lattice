@@ -126,6 +126,7 @@ fn take_bytes(plan: &mut Plan, rel: &str, dir: &str, bytes: Vec<u8>) {
 
 /// Converts in-memory `(relative_name, bytes)` pairs (such as files picked via
 /// `<input type="file">` in the browser) into an upload plan under `dir`.
+#[cfg(any(target_arch = "wasm32", test))]
 pub fn read_bytes_all(files: &[(String, Vec<u8>)], dir: &str) -> Plan {
     let mut plan = Plan::default();
     let mut hit = false;
@@ -206,6 +207,7 @@ fn read_limited(path: &Path, dir: &str, limit: usize) -> (Plan, bool) {
 /// The pages a picked file or folder makes, under `dir`. A folder keeps
 /// its own name as the first part, as a dropped folder does on the web.
 /// Hidden files and folders are passed over.
+#[cfg(test)]
 pub fn read(path: &Path, dir: &str) -> Plan {
     let (mut plan, hit) = read_limited(path, dir, MAX_FILES);
     if hit {

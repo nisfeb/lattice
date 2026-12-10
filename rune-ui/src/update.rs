@@ -75,11 +75,10 @@ pub fn flavor_for(appimage: Option<&str>, appdir: Option<&str>, exe: Option<&Pat
             return Flavor::AppImage(PathBuf::from(p));
         }
     }
-    if is_macos {
-        if let Some(app) = exe.and_then(mac_app_bundle) {
+    if is_macos
+        && let Some(app) = exe.and_then(mac_app_bundle) {
             return Flavor::MacApp(app);
         }
-    }
     Flavor::ReleasePage
 }
 
@@ -110,6 +109,7 @@ fn mac_archive_names(version: &str, arch: &str) -> [String; 4] {
 }
 
 /// The name a release's AppImage goes by for this machine, as `dist.sh` names it.
+#[cfg(test)]
 pub fn file_name(version: &str) -> String {
     file_name_for(version, std::env::consts::ARCH)
 }
@@ -478,8 +478,8 @@ fn find_staged_app(stage: &Path) -> Option<PathBuf> {
         if valid(&p) {
             return Some(p);
         }
-        if p.is_dir() {
-            if let Ok(sub) = std::fs::read_dir(&p) {
+        if p.is_dir()
+            && let Ok(sub) = std::fs::read_dir(&p) {
                 for se in sub.flatten() {
                     let sp = se.path();
                     if valid(&sp) {
@@ -487,7 +487,6 @@ fn find_staged_app(stage: &Path) -> Option<PathBuf> {
                     }
                 }
             }
-        }
     }
     None
 }
