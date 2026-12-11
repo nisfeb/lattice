@@ -59,6 +59,11 @@ blake3 = { version = "1", features = ["pure"] }
 # the build already, under rustls
 ring = "0.17"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Linux PRIMARY selection publishing (`src/primary.rs`). Already in Cargo.lock under Rune at the same
+# version and feature set, so this adds no new crate or version to the build.
+arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Rune's own, already in the lock: the browser's entry point, clock, async fetch, streams, storage, file pickers and notifications
 wasm-bindgen = "0.2"
