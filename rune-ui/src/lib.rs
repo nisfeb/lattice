@@ -1215,8 +1215,9 @@ struct ShipSession {
     /// The rendered page beside the source while editing, debounced so held keys do not rebuild it on every repeat.
     preview: bool,
     preview_text: String,
-    preview_seen: String,
+    preview_seen: (usize, u64),
     preview_html: String,
+    preview_gen: u64,
     preview_at: f64,
     files: Files,
     query: TextEdit,
@@ -1537,6 +1538,8 @@ struct ShipSession {
     group_drag: [rune_kit::shell::TabDragState; splits::MOST],
     /// How tall the room the page's editor stands in is, as last laid out.
     edit_room: f32,
+    /// How wide the page's editor scroll viewport is, as last laid out.
+    edit_pane_w: f32,
     /// The width of the editor's scrolling room, as it was last laid out: where its lines are broken.
     edit_wide: f32,
     /// The shares as they stood when a line between groups was pressed, while it is dragged.
@@ -1630,6 +1633,8 @@ struct ShipSession {
     here_mine: String,
     here_tints: Vec<std::ops::Range<usize>>,
     here_key: (usize, usize, u64),
+    here_seen: (usize, usize),
+    here_work_at: f64,
     /// How many times what the table shows has changed.
     here_heard: u64,
     /// The field's selection as vim last left it.
@@ -1825,8 +1830,9 @@ impl Default for ShipSession {
             timed_out_moves: Vec::new(),
             preview: true,
             preview_text: String::new(),
-            preview_seen: String::new(),
+            preview_seen: (0, 0),
             preview_html: String::new(),
+            preview_gen: 0,
             preview_at: 0.0,
             files: Files::default(),
             query: TextEdit::new(""),
@@ -2025,6 +2031,7 @@ impl Default for ShipSession {
             group_drag: std::array::from_fn(|_| rune_kit::shell::TabDragState::new()),
             share_base: None,
             edit_room: 0.0,
+            edit_pane_w: 0.0,
             edit_wide: 0.0,
             split_down: false,
             groups_room: (0.0, 0.0),
@@ -2081,6 +2088,8 @@ impl Default for ShipSession {
             here_mine: String::new(),
             here_tints: Vec::new(),
             here_key: (0, 0, 0),
+            here_seen: (0, 0),
+            here_work_at: 0.0,
             here_heard: 0,
             vim_seen: (0, 0),
             typed_seen: 0,
@@ -11722,11 +11731,15 @@ fn pane_tab(s: &mut App, tab: rpane::Tab) {
 /// code blocks are not mistaken for Markdown headings.
 fn rich_outline(e: &TextEdit) -> Vec<outline::Heading> {
     let mut out = Vec::new();
-    for (idx, p) in e.paragraphs().into_iter().enumerate() {
-        if p.block != Block::Paragraph {
+    let blocks = e.blocks();
+    let mut at = 0usize;
+    for (idx, line) in e.text.split('\n').enumerate() {
+        let start = at;
+        let end = start + line.len();
+        at = end + 1;
+        if blocks.get(idx).copied().unwrap_or(Block::Paragraph) != Block::Paragraph {
             continue;
         }
-        let line = &e.text[p.range.clone()];
         let hashes = line.len() - line.trim_start_matches('#').len();
         if !(1..=6).contains(&hashes) {
             continue;
@@ -11738,13 +11751,13 @@ fn rich_outline(e: &TextEdit) -> Vec<outline::Heading> {
         let trimmed = rest.trim_start_matches([' ', '\t']);
         let text = trimmed.trim_end_matches([' ', '\t', '#']).trim_end().to_owned();
         let ws = rest.len() - trimmed.len();
-        let w_start = p.range.start + hashes + ws;
-        let w_end = (w_start + text.len()).min(p.range.end);
+        let w_start = start + hashes + ws;
+        let w_end = (w_start + text.len()).min(end);
         out.push(outline::Heading {
             level: hashes,
             text,
             line: idx + 1,
-            at: p.range.start,
+            at: start,
             words: w_start..w_end,
         });
     }
@@ -11756,7 +11769,16 @@ fn rich_outline(e: &TextEdit) -> Vec<outline::Heading> {
 fn outline_of(s: &App) -> std::rc::Rc<[outline::Heading]> {
     let Some(p) = &s.open else { return std::rc::Rc::from([]) };
     if s.editing && s.rich && p.kind == "md" {
-        return rich_outline(&s.edit).into();
+        thread_local! {
+            static RICH_LAST: std::cell::RefCell<(String, Vec<Block>, std::rc::Rc<[outline::Heading]>)> =
+                std::cell::RefCell::new((String::new(), Vec::new(), std::rc::Rc::from([])));
+        }
+        return RICH_LAST.with_borrow_mut(|last| {
+            if last.0 != s.edit.text || last.1.as_slice() != s.edit.blocks() {
+                *last = (s.edit.text.clone(), s.edit.blocks().to_vec(), rich_outline(&s.edit).into());
+            }
+            last.2.clone()
+        });
     }
     let transformed;
     let text = if s.editing {
@@ -12502,13 +12524,30 @@ fn render_preview_for_kind(kind: &str, src: &str) -> Option<String> {
     }
 }
 
+/// Cheap fingerprint of editor text for debounce change detection without cloning the full buffer.
+fn text_fingerprint(s: &str) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    (s.len(), h.finish())
+}
+
+/// Replaces `s.preview_html` and bumps `s.preview_gen` so `rune::memo("preview-md", ...)`
+/// invalidates without hashing the entire rendered preview string on every frame.
+fn set_preview_html(s: &mut App, html: String) {
+    if s.preview_html != html {
+        s.preview_html = html;
+        s.preview_gen = s.preview_gen.wrapping_add(1);
+    }
+}
+
 /// Synchronizes the debounced live-preview buffer and rendered document source with the editor.
 fn sync_preview(s: &mut App) {
     s.preview_text = s.edit.text.clone();
-    s.preview_seen = s.edit.text.clone();
+    s.preview_seen = text_fingerprint(&s.edit.text);
     let kind = if s.memory { "md" } else { s.open.as_ref().map_or("md", |p| p.kind.as_str()) };
     match render_preview_for_kind(kind, &s.edit.text) {
-        Some(rendered) => s.preview_html = rendered,
+        Some(rendered) => set_preview_html(s, rendered),
         None => {
             // LaTeX preview renders off the UI thread so typing never blocks on pandoc.
             let src = s.edit.text.clone();
@@ -12730,14 +12769,13 @@ fn rich_spans(e: &TextEdit, k: &Kit) -> Vec<Span> {
 
 /// The heading level (1..=3) of the caret's current paragraph, or 0 if not a heading.
 fn cur_heading_level(e: &TextEdit) -> usize {
-    let caret = e.range().0;
-    let Some(line) = e.paragraphs().into_iter().find(|p| p.range.start <= caret && caret <= p.range.end) else {
-        return 0;
-    };
-    if line.block != Block::Paragraph {
+    if e.current_block() != Block::Paragraph {
         return 0;
     }
-    let text = &e.text[line.range.clone()];
+    let caret = e.range().0.min(e.text.len());
+    let start = e.text[..caret].rfind('\n').map_or(0, |i| i + 1);
+    let end = e.text[caret..].find('\n').map_or(e.text.len(), |i| caret + i);
+    let text = &e.text[start..end];
     let hashes = text.len() - text.trim_start_matches('#').len();
     if (1..=3).contains(&hashes) && text[hashes..].starts_with(' ') {
         hashes
@@ -13832,17 +13870,18 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         // debounce live preview so held keys (like Backspace) never rebuild the full
         // preview tree on every key repeat
         if !s.rich && s.preview && preview_kind(s) {
-            const PREVIEW_DEBOUNCE: f64 = 0.15;
-            if s.edit.text != s.preview_seen {
-                s.preview_seen = s.edit.text.clone();
-                s.preview_at = clock + PREVIEW_DEBOUNCE;
+            let debounce = if s.edit.text.len() > 32 * 1024 { 0.35 } else { 0.15 };
+            let fp = text_fingerprint(&s.edit.text);
+            if fp != s.preview_seen {
+                s.preview_seen = fp;
+                s.preview_at = clock + debounce;
                 tx.wake_at(s.preview_at);
             }
-            if s.preview_text != s.edit.text && clock >= s.preview_at {
+            if clock >= s.preview_at && s.preview_text != s.edit.text {
                 s.preview_text = s.edit.text.clone();
                 let kind = if s.memory { "md" } else { s.open.as_ref().map_or("md", |p| p.kind.as_str()) };
                 match render_preview_for_kind(kind, &s.preview_text) {
-                    Some(rendered) => s.preview_html = rendered,
+                    Some(rendered) => set_preview_html(s, rendered),
                     None => {
                         let src = s.preview_text.clone();
                         s.tex_preview_req.request(src, |src| {
@@ -13857,7 +13896,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
         if let Some((src, got)) = s.tex_preview_req.take()
             && src == s.preview_text {
-                s.preview_html = got.unwrap_or(src);
+                set_preview_html(s, got.unwrap_or(src));
                 changed = true;
             }
         // Debounce live OpenSCAD edits (450 ms) so typing does not thrash renders.
@@ -25820,7 +25859,28 @@ fn sync_here(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     // an answer to what was said is not waited on: the table says whether it took
     let _ = s.here_req.take();
-    here_work(s);
+    // Debounce presence place recomputation during rapid edits/key repeats (`here_tell`
+    // already waits 1s of rest before reporting to the ship), while reacting immediately
+    // on initial entry into editing or when another editor's table update arrives.
+    if s.here_for.is_none() || !s.editing {
+        s.here_seen = (0, 0);
+        s.here_work_at = 0.0;
+        here_work(s);
+    } else {
+        let cur = (s.edit.text.len(), s.edit.focus);
+        let first = s.here_key == (0, 0, 0);
+        let table_changed = s.here_heard != s.here_key.2;
+        if cur != s.here_seen {
+            s.here_seen = cur;
+            if !first && !table_changed {
+                s.here_work_at = clock + 0.25;
+                tx.wake_at(s.here_work_at);
+            }
+        }
+        if first || table_changed || clock >= s.here_work_at {
+            here_work(s);
+        }
+    }
     here_tell(s, clock, tx);
     changed
 }
@@ -27834,9 +27894,12 @@ fn edit_size(prefs: &Prefs) -> f32 {
     if EDIT_SIZES.contains(&prefs.edit_size) { prefs.edit_size } else { EDIT_SIZES[1] }
 }
 
-/// The style of the editor's text at a size: the kit's own font, and a line that grows with the size.
+/// The style of the editor's text at a size: the kit's own font, and an even-integer line
+/// height so `line_height * scale` stays an exact integer at 1x, 1.5x, 2x, 2.5x, and 3x
+/// scaling (preventing fractional-y re-break cascades across paragraphs below the caret).
 fn edit_style(k: &Kit, size: f32) -> rune::TextStyle {
-    rune::TextStyle { size, line_height: (size * 1.35 * 2.0).round() / 2.0, ..k.ty.ui }
+    let line_height = ((size * 1.35).round() / 2.0).ceil() * 2.0;
+    rune::TextStyle { size, line_height, ..k.ty.ui }
 }
 
 /// The key of the editor's own scrolling room, to send it to a place in the text.
@@ -27890,7 +27953,16 @@ fn fill_editor(s: &App, label: &str, spans: Vec<Span>, centered: Option<f32>, k:
         };
         // Short pages still fill the viewport height so clicking below the last line focuses input.
         let floor = (s.edit_room - 24.0).max(style.line_px() + 16.0);
-        let boxed = col().key(FIELD).role("textbox").padding(8.0).min_h(floor).w_full().min_w(0.0).max_w(max_w).child(inner);
+        let boxed = col().key(FIELD).role("textbox").padding(8.0).min_h(floor);
+        // Once the scroll viewport width is known, give the centered box its exact width so
+        // Taffy does not re-measure the full rich document at MaxContent on the first edit
+        // after cursor movement.
+        let boxed = if s.edit_pane_w > 0.0 {
+            boxed.w((s.edit_pane_w - 32.0).clamp(0.0, max_w))
+        } else {
+            boxed.w_full().min_w(0.0).max_w(max_w)
+        }
+        .child(inner);
         let view = col()
             .key(FIELD_SCROLL)
             .w_full()
@@ -27898,9 +27970,10 @@ fn fill_editor(s: &App, label: &str, spans: Vec<Span>, centered: Option<f32>, k:
             .min_h(0.0)
             .scroll(ScrollSpec { stick_bottom: false })
             .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
-                if s.edit_room == r[3] {
+                if s.edit_room == r[3] && s.edit_pane_w == r[2] {
                     tx.live_only();
                 }
+                s.edit_pane_w = r[2];
                 s.edit_room = r[3];
             })
             .child(col().w_full().items_center().px(16.0).pt(8.0).pb(16.0).child(boxed));
@@ -27911,15 +27984,19 @@ fn fill_editor(s: &App, label: &str, spans: Vec<Span>, centered: Option<f32>, k:
         // lines run on, and the room scrolls sideways to follow them
         view.scroll_xy().child(col().w(UNWRAPPED).px(8.0).pt(12.0).pb(16.0).child(field.w_full()))
     } else {
-        // a line with no place to break, as a long address, is broken where the room ends: it never runs out of sight
-        view.scroll(ScrollSpec { stick_bottom: false }).child(col().w_full().min_w(0.0).px(8.0).pt(12.0).pb(16.0).child(field.w_full().wrap_anywhere()))
+        // a line with no place to break, as a long address, is broken where the room ends: it never runs out of sight.
+        // Once the scroll viewport width is known, pin the inner column to it so Taffy does not re-measure
+        // the full document at MaxContent on the first edit after cursor movement.
+        let inner = if s.edit_pane_w > 0.0 { col().w(s.edit_pane_w) } else { col().w_full().min_w(0.0) };
+        view.scroll(ScrollSpec { stick_bottom: false }).child(inner.px(8.0).pt(12.0).pb(16.0).child(field.w_full().wrap_anywhere()))
     };
     let view = view.on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
         let wide = (r[2] - 16.0).max(0.0);
-        if s.edit_wide == wide && s.edit_room == r[3] && !s.edit_reveal_pending {
+        if s.edit_wide == wide && s.edit_pane_w == r[2] && s.edit_room == r[3] && !s.edit_reveal_pending {
             tx.live_only();
         }
         s.edit_wide = wide;
+        s.edit_pane_w = r[2];
         s.edit_room = r[3];
         if s.edit_reveal_pending && editor_reveal(s, tx) {
             s.edit_reveal_pending = false;
@@ -29787,7 +29864,7 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 let interactive = kind == "md";
                 rune::memo(
                     "preview-md",
-                    (kind, s.preview_html.as_str(), &s.names, &s.other.1, dnames_hash(&s.dnames), s.pics_gen, s.tlon_groups_rev, interactive, &style, rune_kit::math::version("preview-md")),
+                    (kind, s.preview_gen, s.preview_html.len(), &s.names, &s.other.1, dnames_hash(&s.dnames), s.pics_gen, s.tlon_groups_rev, interactive, &style, rune_kit::math::version("preview-md")),
                     || {
                         let pics = s.pics.clone();
                         let dname = |n: &str| (!s.memory && s.remote.is_none()).then(|| s.dnames.get(n).map(String::as_str)).flatten();
@@ -31705,7 +31782,7 @@ mod tests {
         assert_eq!(edit_size(&Prefs { edit_size: 18.0, ..Prefs::default() }), 18.0);
         assert_eq!(edit_size(&Prefs { edit_size: 200.0, ..Prefs::default() }), 13.0, "a size that is none of them is the usual one");
         let (usual, large) = (edit_style(&k, 13.0), edit_style(&k, 20.0));
-        assert_eq!((usual.size, usual.line_height), (13.0, 17.5), "the usual size is set as the kit's own field sets it");
+        assert_eq!((usual.size, usual.line_height), (13.0, 18.0), "the usual size uses an even integer line height");
         assert!(large.line_height >= 20.0 * 1.3, "a larger text has a taller line, so its lines do not run into each other");
     }
 
@@ -31716,18 +31793,18 @@ mod tests {
         // with no width, a line of the text is a line of the room
         assert_eq!(caret_down(text, 0, style, &[], None), 0.0);
         assert_eq!(caret_down(text, 2, style, &[], None), 0.0, "anywhere on the first line is at the top");
-        assert_eq!(caret_down(text, 4, style, &[], None), 17.5);
-        assert_eq!(caret_down(text, text.len(), style, &[], None), 3.0 * 17.5);
-        assert_eq!(caret_down(text, 999, style, &[], None), 3.0 * 17.5, "a place past the end is the end");
+        assert_eq!(caret_down(text, 4, style, &[], None), 18.0);
+        assert_eq!(caret_down(text, text.len(), style, &[], None), 3.0 * 18.0);
+        assert_eq!(caret_down(text, 999, style, &[], None), 3.0 * 18.0, "a place past the end is the end");
         // a line too long for the room takes more than one of its lines, and is counted so
         let long = format!("{}\nlast", "word ".repeat(60));
-        assert!(caret_down(&long, long.len(), style, &[], Some(200.0)) > 3.0 * 17.5);
+        assert!(caret_down(&long, long.len(), style, &[], Some(200.0)) > 3.0 * 18.0);
         // and one with no place to break is broken where the room ends, as the editor breaks it
         let unbroken = format!("{}\nlast", "x".repeat(400));
-        assert!(caret_down(&unbroken, unbroken.len(), style, &[], Some(200.0)) > 3.0 * 17.5);
+        assert!(caret_down(&unbroken, unbroken.len(), style, &[], Some(200.0)) > 3.0 * 18.0);
         // a heading set larger is taller
         let big = [Span::new(0, 3).size(26.0)];
-        assert!(caret_down(text, 4, style, &big, None) > 17.5);
+        assert!(caret_down(text, 4, style, &big, None) > 18.0);
     }
 
     #[test]
@@ -37205,6 +37282,125 @@ mod tests {
         let mut rt_wide = rune::Runtime::new(s_wide, view, (1120.0, 720.0), rune::Env::default());
         rt_wide.frame(0.0);
         assert!(!has_key(&rt_wide, "mobile-bar"));
+    }
+
+    #[test]
+    fn edit_style_uses_even_integer_line_heights() {
+        let k = kit_from(theme::Look::default(), false);
+        for size in EDIT_SIZES {
+            let lh = edit_style(&k, size).line_height;
+            assert!(lh > size, "line_height {lh} must exceed font size {size}");
+            assert_eq!(lh.fract(), 0.0, "line_height {lh} for size {size} must be an integer");
+            assert_eq!((lh as i32) % 2, 0, "line_height {lh} for size {size} must be even so 1.5x scaling stays integer");
+            for scale in [1.0f32, 1.5, 2.0, 2.5, 3.0] {
+                assert_eq!((lh * scale).fract(), 0.0, "line_height * scale must be exact integer for size={size} scale={scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn preview_gen_and_large_doc_debounce() {
+        let mut s = sample("welcome");
+        let big = "# Transcript\n\n".to_owned() + &"Alice: hello world line of transcript text.\n\n".repeat(900);
+        assert!(big.len() > 32 * 1024);
+        s.open = Some(Page { name: "notes/big".into(), kind: "md".into(), body: big, rev: 1 });
+        s.preview = true;
+        start_edit(&mut s);
+        if s.rich {
+            flip_mode(&mut s);
+        }
+        let gen0 = s.preview_gen;
+        let orig_html = s.preview_html.clone();
+        let mut tx = Tx::default();
+        s.edit.text.pop();
+        poll(&mut s, 1.00, &mut tx);
+        assert_eq!(s.preview_gen, gen0, "preview_gen unchanged while debouncing");
+        assert_eq!(s.preview_html, orig_html);
+        // Large docs (>32 KiB) debounce 350ms so OS key-repeat does not trigger mid-hold rebuilds.
+        poll(&mut s, 1.20, &mut tx);
+        assert_eq!(s.preview_gen, gen0, "large doc still debounces at 200ms");
+        poll(&mut s, 1.40, &mut tx);
+        assert_eq!(s.preview_gen, gen0 + 1, "preview_gen bumps once preview catches up");
+        // Setting identical HTML does not bump preview_gen.
+        let same = s.preview_html.clone();
+        set_preview_html(&mut s, same);
+        assert_eq!(s.preview_gen, gen0 + 1);
+    }
+
+    #[test]
+    fn cur_heading_level_and_cached_rich_outline() {
+        let mut e = TextEdit::new("# One\n## Two\n### Three\nBody\n# code comment");
+        e.set_blocks(vec![Block::Paragraph, Block::Paragraph, Block::Paragraph, Block::Paragraph, Block::Code]);
+        e.set_caret(2);
+        assert_eq!(cur_heading_level(&e), 1);
+        e.set_caret(8);
+        assert_eq!(cur_heading_level(&e), 2);
+        e.set_caret(15);
+        assert_eq!(cur_heading_level(&e), 3);
+        e.set_caret(24);
+        assert_eq!(cur_heading_level(&e), 0);
+        let code_at = e.text.rfind("# code").unwrap();
+        e.set_caret(code_at + 2);
+        assert_eq!(cur_heading_level(&e), 0, "code blocks must not report as headings");
+
+        let mut s = sample("welcome");
+        s.open = Some(Page { name: "notes/h".into(), kind: "md".into(), body: "# One\n\n## Two\n\nBody".into(), rev: 1 });
+        start_edit(&mut s);
+        if !s.rich {
+            flip_mode(&mut s);
+        }
+        assert!(s.rich);
+        let h1 = outline_of(&s);
+        let h2 = outline_of(&s);
+        assert_eq!(h1.len(), 2);
+        assert!(std::rc::Rc::ptr_eq(&h1, &h2), "rich outline should hit cache when text and blocks are unchanged");
+        s.edit.text.push_str("\n### Three");
+        let h3 = outline_of(&s);
+        assert_eq!(h3.len(), 3, "rich outline invalidates when text changes");
+    }
+
+    #[test]
+    fn fill_editor_pins_viewport_width_in_rich_and_source() {
+        for want_rich in [true, false] {
+            let mut s = sample("welcome");
+            s.open = Some(Page { name: "notes/w".into(), kind: "md".into(), body: "# Title\n\nBody paragraph.".into(), rev: 1 });
+            s.preview = false;
+            start_edit(&mut s);
+            if want_rich != s.rich {
+                flip_mode(&mut s);
+            }
+            assert_eq!(s.edit_pane_w, 0.0);
+            let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::default());
+            rt.frame(0.0);
+            rt.frame(0.016);
+            assert!(rt.state.edit_pane_w > 400.0, "edit_pane_w must be populated after layout (rich={want_rich})");
+        }
+    }
+
+    #[test]
+    fn sync_here_debounces_here_work_during_rapid_edits() {
+        let mut s = sample("welcome");
+        s.sample = false;
+        s.conn = Some(Conn { url: "http://127.0.0.1:9".into(), cookie: "urbauth-~zod=0v1".into() });
+        s.open = Some(Page { name: "notes/h".into(), kind: "md".into(), body: "# First\n\nAlpha\n\n# Second\n\nBeta".into(), rev: 1 });
+        start_edit(&mut s);
+        s.here_for = Some("notes/h".into());
+        s.here_off_until = 0.0;
+        let mut tx = Tx::default();
+        // First call computes initial block immediately.
+        s.edit.set_caret(0);
+        sync_here(&mut s, 1.0, &mut tx);
+        let first_place = s.here_mine.clone();
+        assert!(!first_place.is_empty());
+        // Moving into # Second and polling 50ms later defers here_work (debounced by 250ms).
+        let second_at = s.edit.text.find("Beta").unwrap();
+        s.edit.set_caret(second_at);
+        sync_here(&mut s, 1.05, &mut tx);
+        assert_eq!(s.here_mine, first_place, "rapid caret movement should defer here_work");
+        // After 250ms of rest, sync_here runs here_work and updates here_mine.
+        sync_here(&mut s, 1.35, &mut tx);
+        assert_ne!(s.here_mine, first_place, "here_work catches up once edits pause");
+        s.here_for = None;
     }
 }
 
