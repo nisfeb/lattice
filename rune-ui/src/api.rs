@@ -3669,12 +3669,17 @@ pub struct Obelisk {
 }
 
 /// An agent key as the ship lists it, in the words the ship's own
-/// settings page says it in: whose it is, and what it may touch.
+/// settings page says it in: whose it is, what it may touch, and the
+/// parsed scope fields so Settings can edit it in place without rotating it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentKey {
     pub id: String,
     pub title: String,
     pub detail: String,
+    /// Current editable fields in form shape, ready to pre-fill the editor.
+    pub ask: KeyAsk,
+    /// Any additional ships in `web.some` beyond `ask.web_ship`, kept intact on edit.
+    pub extra_web: serde_json::Map<String, serde_json::Value>,
 }
 
 /// The keys of the ship's answer (`GET /keys`), newest first as it gives them.
@@ -3682,25 +3687,47 @@ pub fn agent_keys(json: &str) -> Result<Vec<AgentKey>, String> {
     let v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
     let day = |da: &serde_json::Value| da.as_str().map(|d| format!("{} UTC", Rev { rev: 0, updated: d.to_owned() }.when()));
     let list = |v: &serde_json::Value| v.as_array().map_or_else(String::new, |a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "));
+    let csv = |v: &serde_json::Value| v.as_array().map_or_else(String::new, |a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "));
     let rows = v.as_array().ok_or("the ship did not give a list of keys")?;
     Ok(rows
         .iter()
         .map(|k| {
             let sc = &k["scope"];
-            let pages = match (&sc["pages"]["all"], &sc["pages"]["some"]) {
-                (serde_json::Value::String(all), _) => all.clone(),
-                (_, some) if some.is_object() => format!("scoped (read {}; write {})", list(&some["read"]), list(&some["write"])),
-                _ => "none".into(),
+            let name = k["name"].as_str().unwrap_or_default().to_owned();
+            let by = k["by"].as_str().unwrap_or_default().to_owned();
+            let memory = sc["memory"].as_str().unwrap_or("none").to_owned();
+            let skills = sc["skills"].as_str().unwrap_or("none").to_owned();
+            let sensitive = sc["sensitive"].as_bool() == Some(true);
+            let (pages_str, pages_mode, pages_read, pages_write) = match (&sc["pages"]["all"], &sc["pages"]["some"]) {
+                (serde_json::Value::String(all), _) => (all.clone(), all.clone(), String::new(), String::new()),
+                (_, some) if some.is_object() => (
+                    format!("scoped (read {}; write {})", list(&some["read"]), list(&some["write"])),
+                    "some".into(),
+                    csv(&some["read"]),
+                    csv(&some["write"]),
+                ),
+                _ => ("none".into(), "none".into(), String::new(), String::new()),
             };
-            let web = if sc["web"].get("all").is_some() {
-                "all ships (read)".into()
+            let mut extra_web = serde_json::Map::new();
+            let (web_str, web_mode, web_ship, web_read, web_write) = if sc["web"].get("all").is_some() {
+                ("all ships (read)".into(), "all".into(), String::new(), String::new(), String::new())
             } else if let Some(some) = sc["web"]["some"].as_object() {
-                some.iter().map(|(ship, e)| format!("{ship} (read {}; write {})", list(&e["read"]), list(&e["write"]))).collect::<Vec<_>>().join(", ")
+                let text = some.iter().map(|(ship, e)| format!("{ship} (read {}; write {})", list(&e["read"]), list(&e["write"]))).collect::<Vec<_>>().join(", ");
+                let mut iter = some.iter();
+                let (first_ship, first_r, first_w) = if let Some((ship, e)) = iter.next() {
+                    (ship.clone(), csv(&e["read"]), csv(&e["write"]))
+                } else {
+                    (String::new(), String::new(), String::new())
+                };
+                for (ship, e) in iter {
+                    extra_web.insert(ship.clone(), e.clone());
+                }
+                (text, "some".into(), first_ship, first_r, first_w)
             } else {
-                "none".into()
+                ("none".into(), "off".into(), String::new(), String::new(), String::new())
             };
-            let mut detail = format!("memory {}, pages {pages}, other ships {web}, skills {}", sc["memory"].as_str().unwrap_or("none"), sc["skills"].as_str().unwrap_or("none"));
-            if sc["sensitive"].as_bool() == Some(true) {
+            let mut detail = format!("memory {memory}, pages {pages_str}, other ships {web_str}, skills {skills}");
+            if sensitive {
                 detail.push_str(", reads sensitive memories");
             }
             detail.push_str(&format!(". Made {}", day(&k["made"]).unwrap_or_default()));
@@ -3708,13 +3735,15 @@ pub fn agent_keys(json: &str) -> Result<Vec<AgentKey>, String> {
             if let Some(until) = day(&k["tainted_until"]) {
                 detail.push_str(&format!(". Read sensitive content, so until {until} it writes only sensitive"));
             }
-            AgentKey { id: k["id"].as_str().unwrap_or_default().to_owned(), title: format!("{} (writes as {})", k["name"].as_str().unwrap_or_default(), k["by"].as_str().unwrap_or_default()), detail }
+            let title = format!("{name} (writes as {by})");
+            let ask = KeyAsk { name, by, memory, pages: pages_mode, pages_read, pages_write, web: web_mode, web_ship, web_read, web_write, skills, sensitive };
+            AgentKey { id: k["id"].as_str().unwrap_or_default().to_owned(), title, detail, ask, extra_web }
         })
         .collect())
 }
 
-/// What is asked for when a key is made, as the ship's settings form holds it.
-#[derive(Clone, Debug, Default)]
+/// What is asked for when a key is made or edited, as the ship's settings form holds it.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct KeyAsk {
     pub name: String,
     /// The name its saves are signed with.
@@ -3735,28 +3764,51 @@ pub struct KeyAsk {
     pub sensitive: bool,
 }
 
+fn key_scope_json(a: &KeyAsk, extra_web: &serde_json::Map<String, serde_json::Value>) -> Result<serde_json::Value, String> {
+    let paths = |v: &str| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| if s.starts_with('/') { s.to_owned() } else { format!("/{s}") }).collect::<Vec<_>>();
+    let ship = a.web_ship.trim();
+    let pages = if a.pages == "some" { serde_json::json!({ "some": { "read": paths(&a.pages_read), "write": paths(&a.pages_write) } }) } else { serde_json::json!({ "all": a.pages }) };
+    let web = match a.web.as_str() {
+        "all" => serde_json::json!({ "all": null }),
+        "some" => {
+            let mut ships = extra_web.clone();
+            if !ship.is_empty() {
+                ships.insert(ship.to_owned(), serde_json::json!({ "read": paths(&a.web_read), "write": paths(&a.web_write) }));
+            }
+            if ships.is_empty() {
+                return Err("pick a ship for scoped access to other ships, or set Other ships to none".into());
+            }
+            serde_json::json!({ "some": ships })
+        }
+        _ => serde_json::json!({ "off": null }),
+    };
+    Ok(serde_json::json!({ "memory": a.memory, "pages": pages, "web": web, "sensitive": a.sensitive, "skills": a.skills }))
+}
+
 /// What is sent to make a key (`POST /key-mint`), or why it is not sent:
 /// the checks the ship's form makes before it posts. Paths are parted by
 /// commas and each starts with a slash, put there when it was left off.
 pub fn key_request(a: &KeyAsk) -> Result<serde_json::Value, String> {
-    let paths = |v: &str| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| if s.starts_with('/') { s.to_owned() } else { format!("/{s}") }).collect::<Vec<_>>();
-    let (name, by, ship) = (a.name.trim(), a.by.trim(), a.web_ship.trim());
+    let (name, by) = (a.name.trim(), a.by.trim());
     if name.is_empty() || name.chars().count() > 200 {
         return Err("a key needs a name, 200 characters at most".into());
     }
     if by.is_empty() || by.len() > 64 || !by.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
         return Err("the name it writes as is letters, digits, dots, dashes and underscores, 64 at most".into());
     }
-    if a.web == "some" && ship.is_empty() {
-        return Err("pick a ship for scoped access to other ships, or set Other ships to none".into());
+    let scope = key_scope_json(a, &serde_json::Map::new())?;
+    Ok(serde_json::json!({ "name": name, "by": by, "scope": scope }))
+}
+
+/// What is sent to update an existing key's name and permissions (`POST /key-update`),
+/// keeping the same bearer token and `by` identity.
+pub fn key_update_request(a: &KeyAsk, extra_web: &serde_json::Map<String, serde_json::Value>) -> Result<serde_json::Value, String> {
+    let name = a.name.trim();
+    if name.is_empty() || name.chars().count() > 200 {
+        return Err("a key needs a name, 200 characters at most".into());
     }
-    let pages = if a.pages == "some" { serde_json::json!({ "some": { "read": paths(&a.pages_read), "write": paths(&a.pages_write) } }) } else { serde_json::json!({ "all": a.pages }) };
-    let web = match a.web.as_str() {
-        "all" => serde_json::json!({ "all": null }),
-        "some" => serde_json::json!({ "some": { ship: { "read": paths(&a.web_read), "write": paths(&a.web_write) } } }),
-        _ => serde_json::json!({ "off": null }),
-    };
-    Ok(serde_json::json!({ "name": name, "by": by, "scope": { "memory": a.memory, "pages": pages, "web": web, "sensitive": a.sensitive, "skills": a.skills } }))
+    let scope = key_scope_json(a, extra_web)?;
+    Ok(serde_json::json!({ "name": name, "scope": scope }))
 }
 
 /// Maximum consecutive per-save transient failures before a waiting save is
@@ -5433,30 +5485,37 @@ impl Conn {
         agent_keys(&self.call("GET", "keys", None)?)
     }
 
-    /// Makes a key from what `key_request` built, and answers its secret: the ship gives it this once and keeps only a hash.
-    pub fn key_mint(&self, ask: &serde_json::Value) -> Result<String, String> {
+    fn post_json(&self, route: &str, body: &serde_json::Value) -> Result<String, String> {
         #[cfg(target_arch = "wasm32")]
         {
-            let text = web::text(web::request("POST", &format!("{}/apps/lattice/key-mint", self.url), Some("application/json"), None, Some(&ask.to_string())))?;
-            let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-            v["token"].as_str().map(str::to_owned).ok_or_else(|| "the ship made no key".into())
+            web::text(web::request("POST", &format!("{}/apps/lattice/{route}", self.url), Some("application/json"), None, Some(&body.to_string())))
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let req = ship_agent().post(&format!("{}/apps/lattice/key-mint", self.url)).timeout(Duration::from_secs(30)).set("cookie", &self.cookie).set("content-type", "application/json");
-            let text = match req.send_string(&ask.to_string()) {
+            let req = ship_agent().post(&format!("{}/apps/lattice/{route}", self.url)).timeout(Duration::from_secs(30)).set("cookie", &self.cookie).set("content-type", "application/json");
+            match req.send_string(&body.to_string()) {
                 Ok(r) if (300..400).contains(&r.status()) => {
                     let loc = r.header("location").unwrap_or("");
                     let to = if loc.is_empty() { String::new() } else { format!(" to {loc}") };
-                    return Err(format!("{}: redirect{to}", r.status()));
+                    Err(format!("{}: redirect{to}", r.status()))
                 }
-                Ok(r) => read_text(r, ANSWER_LIMIT)?,
-                Err(ureq::Error::Status(code, r)) => return Err(format!("{code}: {}", r.into_string().unwrap_or_default())),
-                Err(e) => return Err(e.to_string()),
-            };
-            let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-            v["token"].as_str().map(str::to_owned).ok_or_else(|| "the ship made no key".into())
+                Ok(r) => read_text(r, ANSWER_LIMIT),
+                Err(ureq::Error::Status(code, r)) => Err(format!("{code}: {}", r.into_string().unwrap_or_default())),
+                Err(e) => Err(e.to_string()),
+            }
         }
+    }
+
+    /// Makes a key from what `key_request` built, and answers its secret: the ship gives it this once and keeps only a hash.
+    pub fn key_mint(&self, ask: &serde_json::Value) -> Result<String, String> {
+        let text = self.post_json("key-mint", ask)?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        v["token"].as_str().map(str::to_owned).ok_or_else(|| "the ship made no key".into())
+    }
+
+    /// Updates an existing key's name and scope (`POST /key-update?id=`), keeping its secret and `by`.
+    pub fn key_update(&self, id: &str, body: &serde_json::Value) -> Result<(), String> {
+        self.post_json(&format!("key-update?id={}", enc(id)), body).map(drop)
     }
 
     /// Revokes a key by its id: it stops working at once.
@@ -8409,14 +8468,31 @@ mod tests {
         for bad in [KeyAsk { name: " ".into(), ..ask.clone() }, KeyAsk { by: "has space".into(), ..ask.clone() }, KeyAsk { by: String::new(), ..ask.clone() }, KeyAsk { by: "x".repeat(65), ..ask.clone() }, KeyAsk { web: "some".into(), ..ask.clone() }] {
             assert!(key_request(&bad).is_err(), "{bad:?}");
         }
-        let listed = r#"[{"id":"k1","name":"laptop","by":"claude","scope":{"memory":"write","pages":{"some":{"read":["/notes"],"write":["/notes/agent"]}},"web":{"some":{"~nec":{"read":["/x"],"write":[]}}},"sensitive":true,"skills":"read"},"made":"~2026.11.17..17.25.11..b165","used":"~2026.11.18..6.5.0..0000","tainted_until":"~2026.11.18..18.5.0..0000"},{"id":"k2","name":"old","by":"hermes","scope":{"memory":"read","pages":{"all":"none"},"web":{"off":null},"sensitive":false},"made":"~2026.1.2..3.4.5..0000","used":null}]"#;
+        let listed = r#"[{"id":"k1","name":"laptop","by":"claude","scope":{"memory":"write","pages":{"some":{"read":["/notes"],"write":["/notes/agent"]}},"web":{"some":{"~nec":{"read":["/x"],"write":[]},"~bus":{"read":["/y"],"write":["/y/out"]}}},"sensitive":true,"skills":"read"},"made":"~2026.11.17..17.25.11..b165","used":"~2026.11.18..6.5.0..0000","tainted_until":"~2026.11.18..18.5.0..0000"},{"id":"k2","name":"old","by":"hermes","scope":{"memory":"read","pages":{"all":"none"},"web":{"off":null},"sensitive":false},"made":"~2026.1.2..3.4.5..0000","used":null}]"#;
         let keys = agent_keys(listed).unwrap();
-        assert_eq!(keys[0], AgentKey { id: "k1".into(), title: "laptop (writes as claude)".into(), detail: "memory write, pages scoped (read /notes; write /notes/agent), other ships ~nec (read /x; write ), skills read, reads sensitive memories. Made 2026-11-17 17:25 UTC, last used 2026-11-18 06:05 UTC. Read sensitive content, so until 2026-11-18 18:05 UTC it writes only sensitive".into() });
+        assert_eq!(keys[0].id, "k1");
+        assert_eq!(keys[0].title, "laptop (writes as claude)");
+        assert_eq!(keys[0].detail, "memory write, pages scoped (read /notes; write /notes/agent), other ships ~nec (read /x; write ), ~bus (read /y; write /y/out), skills read, reads sensitive memories. Made 2026-11-17 17:25 UTC, last used 2026-11-18 06:05 UTC. Read sensitive content, so until 2026-11-18 18:05 UTC it writes only sensitive");
+        assert_eq!(keys[0].ask, KeyAsk { name: "laptop".into(), by: "claude".into(), memory: "write".into(), pages: "some".into(), pages_read: "/notes".into(), pages_write: "/notes/agent".into(), web: "some".into(), web_ship: "~nec".into(), web_read: "/x".into(), web_write: String::new(), skills: "read".into(), sensitive: true });
+        assert_eq!(keys[0].extra_web.len(), 1);
+        assert!(keys[0].extra_web.contains_key("~bus"));
+        // editing k1 keeps extra_web ships intact and drops `by` from the update body
+        let mut edited = keys[0].ask.clone();
+        edited.name = " laptop 2 ".into();
+        edited.skills = "write".into();
+        let upd = key_update_request(&edited, &keys[0].extra_web).unwrap();
+        assert_eq!(upd["name"], "laptop 2");
+        assert!(upd.get("by").is_none());
+        assert_eq!(upd["scope"]["skills"], "write");
+        assert_eq!(upd["scope"]["web"]["some"]["~nec"], serde_json::json!({"read": ["/x"], "write": []}));
+        assert_eq!(upd["scope"]["web"]["some"]["~bus"], serde_json::json!({"read": ["/y"], "write": ["/y/out"]}));
+        assert!(key_update_request(&KeyAsk { name: " ".into(), ..edited.clone() }, &serde_json::Map::new()).is_err());
+        assert!(key_update_request(&KeyAsk { web: "some".into(), web_ship: " ".into(), ..edited }, &serde_json::Map::new()).is_err());
         assert_eq!(keys[1].detail, "memory read, pages none, other ships none, skills none. Made 2026-01-02 03:04 UTC, never used");
         assert!(agent_keys("{}").is_err());
     }
 
-    /// Agent keys against a ship: made, listed, used, refused, revoked.
+    /// Agent keys against a ship: made, listed, edited, refused, revoked.
     #[test]
     #[ignore]
     fn live_agent_keys() {
@@ -8428,6 +8504,17 @@ mod tests {
         let keys = c.keys().unwrap();
         let k = keys.iter().find(|k| k.title == format!("Rune's test key (writes as {by})")).expect("the key is listed");
         assert!(k.detail.starts_with("memory read, pages scoped (read /notes; write ), other ships none, skills none. Made 20") && k.detail.ends_with("never used"), "{}", k.detail);
+        // edit permissions and name in place, keeping the same id and bearer token
+        let mut edited = k.ask.clone();
+        edited.name = "Rune's edited key".into();
+        edited.memory = "write".into();
+        edited.skills = "read".into();
+        edited.sensitive = true;
+        c.key_update(&k.id, &key_update_request(&edited, &k.extra_web).unwrap()).unwrap();
+        let after = c.keys().unwrap();
+        let k2 = after.iter().find(|x| x.id == k.id).expect("updated key still listed under same id");
+        assert_eq!(k2.title, format!("Rune's edited key (writes as {by})"));
+        assert!(k2.detail.starts_with("memory write, pages scoped (read /notes; write ), other ships none, skills read, reads sensitive memories. Made 20"), "{}", k2.detail);
         // the same name to write as is refused, with the ship's reason
         let again = c.key_mint(&key_request(&ask).unwrap()).unwrap_err();
         eprintln!("a second key writing as the same name: {again}");

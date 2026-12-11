@@ -52,6 +52,8 @@
     (expect-eq !>(&) !>((may ro 'GET' /fetch)))
     ::  never: owner routes, other methods, deeper paths
     (expect-eq !>(|) !>((may rw 'POST' /key-mint)))
+    (expect-eq !>(|) !>((may rw 'POST' /key-update)))
+    (expect-eq !>(|) !>((may rw 'POST' /key-revoke)))
     (expect-eq !>(|) !>((may rw 'POST' /page-share)))
     (expect-eq !>(|) !>((may rw 'POST' /know-publish)))
     (expect-eq !>(|) !>((may rw 'GET' /know-save)))
@@ -348,5 +350,38 @@
     (expect-eq !>(`scope`[%write [%all %read] [%all ~] & ~ %none]) !>(scope.k))
     (expect-eq !>(new) !>((upgrade-keys new)))
     (expect-eq !>(`scope`[%read [%all %none] [%off ~] | ~ %none]) !>((upgrade [%read [%all %none] [%off ~] | ~])))
+  ==
+::  +de-update: parses scope (required object), optional name and optional id
+++  test-de-update
+  =/  sc=scope
+    :*  %write
+        [%some (sy ~[/notes]) (sy ~[/notes/out])]
+        [%some (my ~[[~bus [(sy ~[/x]) ~]]])]
+        %.y
+        ~
+        %write
+    ==
+  =/  full=json
+    %-  pairs:enjs:format
+    :~  ['id' s+'abc123']
+        ['name' s+'renamed']
+        ['scope' (en-scope sc)]
+    ==
+  =/  only-scope=json
+    (pairs:enjs:format ~[['scope' (en-scope sc)]])
+  =/  nulls=json
+    (pairs:enjs:format ~[['id' ~] ['name' ~] ['scope' (en-scope sc)]])
+  ;:  weld
+    (expect-eq !>(`(each [(unit @t) (unit @t) scope] @t)`&+[`'abc123' `'renamed' sc]) !>((de-update full)))
+    (expect-eq !>(`(each [(unit @t) (unit @t) scope] @t)`&+[~ ~ sc]) !>((de-update only-scope)))
+    (expect-eq !>(`(each [(unit @t) (unit @t) scope] @t)`&+[~ ~ sc]) !>((de-update nulls)))
+    ::  scope is required and must be an object, so bad input never wipes permissions
+    (expect-eq !>(%|) !>(-:(de-update (need (de:json:html '{}')))))
+    (expect-eq !>(%|) !>(-:(de-update (need (de:json:html '{"scope":"write"}')))))
+    (expect-eq !>(%|) !>(-:(de-update (need (de:json:html '{"name":"x"}')))))
+    ::  bad name or id rejected
+    (expect-eq !>(%|) !>(-:(de-update (need (de:json:html '{"name":"","scope":{}}')))))
+    (expect-eq !>(%|) !>(-:(de-update (need (de:json:html '{"name":123,"scope":{}}')))))
+    (expect-eq !>(%|) !>(-:(de-update (need (de:json:html '{"id":123,"scope":{}}')))))
   ==
 --
