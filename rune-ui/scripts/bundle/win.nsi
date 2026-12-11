@@ -5,7 +5,7 @@
 !include "MUI2.nsh"
 
 !ifndef VERSION
-  !define VERSION "1.0.59"
+  !define VERSION "1.0.60"
 !endif
 !ifndef BIN_PATH
   !define BIN_PATH "lattice-rune.exe"
