@@ -153,6 +153,7 @@
 ::  race each other
 +$  key-action
   $%  [%add row=key-row]
+      [%set id=@t name=(unit @t) =scope]
       [%del id=@t]
       [%touch id=@t when=@da]
       [%taint id=@t when=@da]
@@ -383,28 +384,17 @@
   ?:  =('write' p.u.j)  %write
   ?:  =('read' p.u.j)  %read
   %none
-::  +de-mint: {name, by, scope: {memory, pages, web}} -> the request, or why
+::  +de-scope: parse a scope JSON object into +scope. Shared by +de-mint and
+::  +de-update so minting and editing accept the exact same wire format.
 ::  pages accepts the old flat string ("read"/"write"/"none") for back-compat,
 ::  and the new nested objects: {"all":"read"|"write"} or
 ::  {"some":{"read":[path,...],"write":[path,...]}}.
 ::  web accepts the old bool (true=all, false=off) for back-compat, and the new
 ::  objects: {"off":null}, {"all":null}, or
 ::  {"some":{"~ship":{"read":[path,...],"write":[path,...]}}}.
-++  de-mint
-  |=  j=json
-  ^-  (each [name=@t by=@t =scope] @t)
-  ?.  ?=([%o *] j)  |+'expected an object'
-  =/  name=(unit json)  (~(get by p.j) 'name')
-  =/  who=(unit json)  (~(get by p.j) 'by')
-  ?.  ?=([~ %s @] name)  |+'name: a string, 1 to 200 bytes'
-  ?.  ?=([~ %s @] who)  |+'by: a string, 1 to 64 bytes'
-  ?.  &((gth (met 3 p.u.name) 0) (lte (met 3 p.u.name) 200))  |+'name: 1 to 200 bytes'
-  ?.  &((gth (met 3 p.u.who) 0) (lte (met 3 p.u.who) 64))  |+'by: 1 to 64 bytes'
-  ::  by lands in memory front matter as author, one line of it
-  ?.  (levy (trip p.u.who) by-char)  |+'by: letters, digits, - _ . only'
-  =/  sc=(map @t json)
-    =/  s=(unit json)  (~(get by p.j) 'scope')
-    ?.(?=([~ %o *] s) ~ p.u.s)
+++  de-scope
+  |=  sc=(map @t json)
+  ^-  scope
   =/  sen=?  ?=([~ %b %.y] (~(get by sc) 'sensitive'))
   ::  parse a JSON array of path strings into a (set path). Bad entries skipped.
   =/  de-paths
@@ -458,7 +448,52 @@
         [%some ships]
     ==
   =/  skl=level  (de-level (~(get by sc) 'skills'))
-  &+[p.u.name p.u.who [(de-level (~(get by sc) 'memory')) pgs wsc sen ~ skl]]
+  [(de-level (~(get by sc) 'memory')) pgs wsc sen ~ skl]
+::  +de-mint: {name, by, scope: {memory, pages, web, sensitive, skills}} -> the request, or why
+++  de-mint
+  |=  j=json
+  ^-  (each [name=@t by=@t =scope] @t)
+  ?.  ?=([%o *] j)  |+'expected an object'
+  =/  name=(unit json)  (~(get by p.j) 'name')
+  =/  who=(unit json)  (~(get by p.j) 'by')
+  ?.  ?=([~ %s @] name)  |+'name: a string, 1 to 200 bytes'
+  ?.  ?=([~ %s @] who)  |+'by: a string, 1 to 64 bytes'
+  ?.  &((gth (met 3 p.u.name) 0) (lte (met 3 p.u.name) 200))  |+'name: 1 to 200 bytes'
+  ?.  &((gth (met 3 p.u.who) 0) (lte (met 3 p.u.who) 64))  |+'by: 1 to 64 bytes'
+  ::  by lands in memory front matter as author, one line of it
+  ?.  (levy (trip p.u.who) by-char)  |+'by: letters, digits, - _ . only'
+  =/  sc=(map @t json)
+    =/  s=(unit json)  (~(get by p.j) 'scope')
+    ?.(?=([~ %o *] s) ~ p.u.s)
+  &+[p.u.name p.u.who (de-scope sc)]
+::  +de-update: {id?, name?, scope} -> the edit request, or why.
+::  scope is required, must be an object, and replaces the full scope
+::  (omitted fields default to none/off, fail-closed). id is optional here
+::  because /key-update also takes ?id=.
+++  de-update
+  |=  j=json
+  ^-  (each [id=(unit @t) name=(unit @t) =scope] @t)
+  ?.  ?=([%o *] j)  |+'expected an object'
+  =/  idj=(unit json)  (~(get by p.j) 'id')
+  =/  id=(each (unit @t) @t)
+    ?~  idj  &+~
+    ?:  =(~ u.idj)  &+~
+    ?.  ?=([%s @] u.idj)  |+'id: expected a string'
+    ?:  =(0 (met 3 p.u.idj))  &+~
+    &+`p.u.idj
+  ?:  ?=(%| -.id)  |+p.id
+  =/  namej=(unit json)  (~(get by p.j) 'name')
+  =/  name=(each (unit @t) @t)
+    ?~  namej  &+~
+    ?:  =(~ u.namej)  &+~
+    ?.  ?=([%s @] u.namej)  |+'name: a string, 1 to 200 bytes'
+    ?.  &((gth (met 3 p.u.namej) 0) (lte (met 3 p.u.namej) 200))
+      |+'name: 1 to 200 bytes'
+    &+`p.u.namej
+  ?:  ?=(%| -.name)  |+p.name
+  =/  sc=(unit json)  (~(get by p.j) 'scope')
+  ?.  ?=([~ %o *] sc)  |+'scope: expected an object'
+  &+[p.id p.name (de-scope p.u.sc)]
 ++  by-char
   |=  c=@t
   ^-  ?

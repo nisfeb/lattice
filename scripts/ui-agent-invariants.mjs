@@ -116,6 +116,45 @@ try {
     (n) => call(T, 'POST', `skill-save?name=${n}`, md(n) + '\nthe key rewrites it\n'),
     'may not edit a core skill');
 
+  //  editable key permissions: same bearer token gains/loses access without rotation,
+  //  keys cannot edit themselves, and removing clearance keeps an active taint window
+  const ed = await mint('inv-edit-' + run, { memory: 'none', pages: { all: 'none' }, web: { off: null }, sensitive: false, skills: 'none' });
+  check.eq('a narrow key is minted', ed.status, 200);
+  const ET = ed.j.token;
+  const EID = ed.j.key.id;
+  check.eq('  ...starts without memory access', (await call(ET, 'GET', 'know-index?brief=1')).status, 403);
+  check.eq('  ...starts without skills access', (await call(ET, 'GET', 'skills')).status, 403);
+  check.eq('  ...cannot edit its own permissions', (await call(ET, 'POST', `key-update?id=${EID}`, JSON.stringify({ scope: { memory: 'write' } }))).status, 403);
+  check.eq('key-update refuses missing scope', (await owner('POST', `key-update?id=${EID}`, JSON.stringify({ name: 'bad' }))).status, 400);
+  check.eq('key-update refuses unknown id', (await owner('POST', 'key-update?id=no-such-key', JSON.stringify({ scope: { memory: 'read' } }))).status, 404);
+  r = await owner('POST', `key-update?id=${EID}`, JSON.stringify({
+    name: 'inv-edited-' + run,
+    scope: { memory: 'read', pages: { all: 'none' }, web: { off: null }, sensitive: true, skills: 'read' },
+  }));
+  check.eq('owner edits permissions in place', r.status, 200);
+  check.eq('  ...response carries updated name', r.j && r.j.key && r.j.key.name, 'inv-edited-' + run);
+  check.eq('  ...same token now reads memory', (await call(ET, 'GET', 'know-index?brief=1')).status, 200);
+  check.eq('  ...same token now reads skills', (await call(ET, 'GET', 'skills')).status, 200);
+  //  taint window survives permission edits (including removing sensitive clearance)
+  check.eq('owner saves a sensitive memory', (await owner('POST', `know-save?key=${K}/sec&sensitive=1&force_new=1`, 'secret edit check')).status, 200);
+  check.eq('  ...cleared edited key reads it', (await call(ET, 'GET', `know-read?key=${K}/sec`)).status, 200);
+  r = await owner('POST', 'key-update', JSON.stringify({
+    id: EID,
+    scope: { memory: 'write', pages: { all: 'none' }, web: { off: null }, sensitive: false, skills: 'none' },
+  }));
+  check.eq('owner narrows key via body id', r.status, 200);
+  check.eq('  ...omitting name keeps the old name', r.j && r.j.key && r.j.key.name, 'inv-edited-' + run);
+  check('  ...taint window is preserved after clearing sensitive', Boolean(r.j && r.j.key && r.j.key.tainted_until), r.t);
+  check.eq('  ...same token loses skills immediately', (await call(ET, 'GET', 'skills')).status, 403);
+  check.eq('  ...same token loses sensitive read immediately', (await call(ET, 'GET', `know-read?key=${K}/sec`)).status, 404);
+  //  a tainted key with sensitive clearance removed still writes only sensitive entries
+  const tw = await call(ET, 'POST', `know-save?key=${K}/tainted-after-declear&force_new=1`, 'written while tainted without clearance');
+  check.eq('  ...de-cleared tainted key new save lands', tw.status, 200);
+  check.eq('  ...and is forced sensitive', tw.j && tw.j.sensitive, true);
+  check.eq('  ...and editing an ordinary entry is refused', (await call(ET, 'POST', `know-save?key=${K}/mine`, 'trying to leak into ordinary entry')).status, 403);
+  const settingsHtml = await owner('GET', 'settings');
+  check('settings page serves inline key editor', settingsHtml.status === 200 && settingsHtml.t.includes('key-update?id='), `status=${settingsHtml.status}`);
+
   //  one by per live key
   r = await mint('inv-' + run);
   check.eq('a second key with the same by is refused', r.status, 409);
@@ -141,7 +180,7 @@ try {
   check.eq('  ...one is refused', two.filter((x) => x.status === 409).length, 1);
   check.eq('a create over an existing skill is refused', (await owner('POST', `skill-save?name=${NEW}&new=1`, md(NEW))).status, 409);
 } finally {
-  for (const k of ['mine', 'old']) await owner('POST', `know-delete?key=${K}/${k}`).catch(() => {});
+  for (const k of ['mine', 'old', 'sec', 'tainted-after-declear']) await owner('POST', `know-delete?key=${K}/${k}`).catch(() => {});
   for (const n of [SK, SK + '-new', ...[0, 1, 2, 3, 4].map((t) => `${SK}-race-${t}`)]) await owner('POST', `skill-delete?name=${n}`).catch(() => {});
   for (const id of minted) await owner('POST', `key-revoke?id=${id}`).catch(() => {});
 }
