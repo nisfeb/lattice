@@ -47,6 +47,8 @@ mod scad;
 mod scadrun;
 mod search;
 mod sheet;
+#[cfg(any(target_os = "linux", test))]
+mod primary;
 mod shift;
 mod skills;
 mod splits;
@@ -408,7 +410,7 @@ impl Settings {
     }
 
     fn new_with_proxy(tile_proxy: &str) -> Self {
-        Settings { keys: None, key_edit: None, f: Box::new(std::array::from_fn(|_| TextEdit::new(""))), memory: "write", pages: "read", web: "off", skills: "none", sensitive: false, token: None, minting: false, saving_edit: None, tiles: None, map_token: TextEdit::new(""), tile_proxy: TextEdit::new(tile_proxy), scad: None, local_scad: None, scad_next: 0.0, obelisk: None, ob_tries: 0, ob_next: 0.0, ob_asked: false, reindex: String::new(), connect: false, mount_at: TextEdit::new(""), vault_dir: TextEdit::new(""), vault_file: TextEdit::new(""), bk_label: TextEdit::new(""), bk_dir: TextEdit::new(""), bk_keep: TextEdit::new("7"), bk_every: 24, mount_root: TextEdit::new(""), local: None, stack: None, dist: TextEdit::new("~nisfeb"), grubbery: GrubberyInstall::default(), color_picker: None }
+        Settings { keys: None, key_edit: None, f: Box::new(std::array::from_fn(|_| TextEdit::new(""))), memory: "write", pages: "read", web: "off", skills: "none", sensitive: false, token: None, minting: false, saving_edit: None, tiles: None, map_token: TextEdit::new("").secure(), tile_proxy: TextEdit::new(tile_proxy), scad: None, local_scad: None, scad_next: 0.0, obelisk: None, ob_tries: 0, ob_next: 0.0, ob_asked: false, reindex: String::new(), connect: false, mount_at: TextEdit::new(""), vault_dir: TextEdit::new(""), vault_file: TextEdit::new(""), bk_label: TextEdit::new(""), bk_dir: TextEdit::new(""), bk_keep: TextEdit::new("7"), bk_every: 24, mount_root: TextEdit::new(""), local: None, stack: None, dist: TextEdit::new("~nisfeb"), grubbery: GrubberyInstall::default(), color_picker: None }
     }
 
     fn ask(&self) -> api::KeyAsk {
@@ -1130,6 +1132,9 @@ struct AppGlobal {
     viewport_w: f32,
     /// Active slide-over drawer in narrow/mobile layout.
     mobile_drawer: Option<MobileDrawer>,
+    /// Linux PRIMARY selection publisher.
+    #[cfg(any(target_os = "linux", test))]
+    primary: primary::PrimaryPublisher,
 }
 
 impl Default for AppGlobal {
@@ -1176,6 +1181,8 @@ impl Default for AppGlobal {
             pending_recovery: None,
             viewport_w: 0.0,
             mobile_drawer: None,
+            #[cfg(any(target_os = "linux", test))]
+            primary: primary::PrimaryPublisher::default(),
         }
     }
 }
@@ -1821,7 +1828,7 @@ impl Default for ShipSession {
             anon_tick: 0.0,
             anon_got: Default::default(),
             url,
-            code: TextEdit::new(""),
+            code: TextEdit::new("").secure(),
             login_err: String::new(),
             lapsed: false,
             login_req: Latest::default(),
@@ -2967,7 +2974,7 @@ fn explorer_view(s: &App, k: &Kit) -> El {
             }
             if !body.is_empty() {
                 if *is_doc {
-                    page = page.child(Markdown::new(body.clone()).style(page_style(k)).build(k));
+                    page = page.child(Markdown::new(body.clone()).selectable(true).style(page_style(k)).build(k));
                 } else {
                     page = page.child(text(body.clone()).font(k.ty.mono).color(c.text_base).wrap().selectable(true));
                 }
@@ -10666,7 +10673,7 @@ fn ask_token(s: &mut App) {
         s.note = "sample pages have no ship to keep a token".into();
         return;
     }
-    let mut t = TextEdit::new("");
+    let mut t = TextEdit::new("").secure();
     t.focused = true;
     s.prompt = Some(Prompt::Token(t));
 }
@@ -13930,6 +13937,8 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     } else {
         s.scad_def_at = 0.0;
     }
+    #[cfg(any(target_os = "linux", test))]
+    s.global.primary.poll(focused_edit_selection(s), clock, tx);
     if std::mem::take(&mut s.resync) && s.conn.is_some() {
         s.next_sync = clock + 2.0;
         tx.wake_after(std::time::Duration::from_secs(2));
@@ -15121,7 +15130,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 }
                 s.pane = rpane::Tab::from_name(&s.prefs.right_tab);
                 s.ships = api::ships();
-                s.code = TextEdit::new("");
+                s.code = TextEdit::new("").secure();
                 s.queue = c.queue();
                 s.ops = c.ops();
                 s.conn = Some(c);
@@ -15228,7 +15237,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 }
                 if !said.is_empty() {
                     // a token saved is not kept on screen, and maps ask the ship again what it can give
-                    st.map_token = TextEdit::new("");
+                    st.map_token = TextEdit::new("").secure();
                     (s.tile_status, s.tiles_off) = (None, None);
                     s.note = said;
                 }
@@ -20348,7 +20357,7 @@ fn connect_form(s: &mut App, show: bool, another: bool) {
         return;
     }
     let url = s.conn.as_ref().filter(|_| !another).map(|c| c.url.clone()).unwrap_or_default();
-    (s.url, s.code) = (TextEdit::new(url.as_str()), TextEdit::new(""));
+    (s.url, s.code) = (TextEdit::new(url.as_str()), TextEdit::new("").secure());
     s.url.focused = another;
     s.code.focused = !another;
     s.login_err.clear();
@@ -21304,7 +21313,7 @@ fn ships_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let mut acts = row().w_full().gap(8.0).flex_wrap().child(Button::new("Add a ship").variant(ButtonVariant::Contrast).help("Sign in to another ship. This one stays signed in").on_press(|s: &mut App| {
         if leave_edit(s) {
             (s.ships_open, s.adding) = (false, true);
-            (s.url, s.code) = (TextEdit::new(""), TextEdit::new(""));
+            (s.url, s.code) = (TextEdit::new(""), TextEdit::new("").secure());
             s.url.focused = true;
             s.login_err.clear();
         }
@@ -21339,8 +21348,11 @@ fn feature_field(s: &mut App, i: usize) -> &mut TextEdit {
 fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let Some(p) = &s.prompt else { return };
     let field = |t: &TextEdit, hint: &str| {
-        TextInput::new(t)
-            .placeholder(hint)
+        let mut inp = TextInput::new(t).placeholder(hint);
+        if t.is_secure() {
+            inp = inp.secure();
+        }
+        inp
             .on_edit(|s: &mut App| match s.prompt.as_mut().expect("a prompt is open") {
                 Prompt::ShipLabel(_, t) | Prompt::Kind(t) | Prompt::New(t) | Prompt::NewWriter(t) | Prompt::NewSheet(t) | Prompt::NewScad(t) | Prompt::RenameSheet(_, t) | Prompt::WriterLink(t, _) | Prompt::Rename(_, t) | Prompt::Link(t) | Prompt::Ask(_, t) | Prompt::Duplicate(_, t) | Prompt::SendShip { name: t, .. } | Prompt::Token(t) | Prompt::Param(_, _, t) | Prompt::Tag(t) | Prompt::ForumTags(t) | Prompt::MarkMove(_, t) | Prompt::LinkIn(_, t) | Prompt::NewFolder(t) | Prompt::OpenGrub(t) | Prompt::SkillNew(t) | Prompt::SkillNewFile(_, t) | Prompt::KnowSupersede(_, t) | Prompt::KnowPrune(_, t) => t,
                 Prompt::Delete(_) | Prompt::ForumDelete(_) | Prompt::ForumRowDelete(..) | Prompt::CommentRemove(..) | Prompt::GroupDelete(_) | Prompt::BanShip(_) | Prompt::BoardDelete(_) | Prompt::KeyRevoke(..) | Prompt::MarkDrop(..) | Prompt::Forget(_) | Prompt::Publish(..) | Prompt::Restore(_) | Prompt::Feature(..) | Prompt::ShipOut(_) | Prompt::GrubDiscard | Prompt::SkillDelete(_) | Prompt::SkillDeleteFile(..) | Prompt::SkillRestoreRev(..) | Prompt::SkillDiscard | Prompt::LegacyImport | Prompt::CloseGuard(_) => unreachable!("it has no field of this kind"),
@@ -22038,7 +22050,7 @@ fn id_export_ask(s: &mut App, tx: &mut Tx) {
     let options = rune::FileDialogOptions { title: "Export your anonymous identity".into(), file_name: Some(format!("lattice-identity-{}.{}", id_short(&ship).trim_start_matches('~'), cometid::EXTENSION)), ..Default::default() };
     tx.save_file(options.filter("lattice identity", &[cometid::EXTENSION]), |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
         Ok(Some(path)) => {
-            let mut t = [TextEdit::new(""), TextEdit::new("")];
+            let mut t = [TextEdit::new("").secure(), TextEdit::new("").secure()];
             t[0].focused = true;
             s.prompt = Some(Prompt::IdOut(path, Box::new(t)));
         }
@@ -22056,7 +22068,7 @@ fn id_import_ask(s: &mut App, tx: &mut Tx) {
     let options = rune::FileDialogOptions { title: "Use an existing anonymous identity".into(), ..Default::default() };
     tx.open_file(options.filter("lattice identity", &[cometid::EXTENSION]), |s: &mut App, result: rune::FileDialogResult, _: &mut Tx| match result {
         Ok(Some(path)) => {
-            let mut t = TextEdit::new("");
+            let mut t = TextEdit::new("").secure();
             t.focused = true;
             s.prompt = Some(Prompt::IdIn(path, t));
         }
@@ -26541,6 +26553,7 @@ fn scrub_page(s: &App, sc: &Scrub, k: &Kit) -> El {
             std::borrow::Cow::Borrowed(_) => Markdown::new(f.src.clone()).block_keys(f.keys.clone()).highlights(marks),
             std::borrow::Cow::Owned(shallow) => Markdown::new(shallow),
         }
+        .selectable(true)
         .images(move |src| pics.get(src).cloned())
         .style(style.clone());
         rune_kit::math::collect("scrub-md", || md.build(k))
@@ -30380,7 +30393,189 @@ fn kit_made(look: theme::Look, dark: bool) -> Kit {
     k
 }
 
+/// Returns the currently focused, non-secure `TextEdit` selection, if any.
+/// Excludes passwords/tokens (`s.code`, `map_token`, passphrase/token prompts) and Vim Normal mode's
+/// 1-character block cursor so only intentional user text selections publish to Linux `PRIMARY`.
+#[cfg(any(target_os = "linux", test))]
+fn focused_edit_selection(s: &App) -> Option<primary::EditSel<'_>> {
+    use primary::EditSel;
+    fn check(id: u16, e: &TextEdit) -> Option<EditSel<'_>> {
+        EditSel::from_edit(id, e)
+    }
+    fn check_slice(base: u16, list: &[TextEdit]) -> Option<EditSel<'_>> {
+        list.iter().enumerate().find_map(|(i, e)| EditSel::from_edit(base + i as u16, e))
+    }
+
+    if let Some(p) = &s.prompt {
+        return match p {
+            #[cfg(unix)]
+            Prompt::IdOut(..) | Prompt::IdIn(..) => None,
+            Prompt::Token(..) => None,
+            Prompt::Feature(_, arr) => check_slice(10, arr.as_slice()),
+            Prompt::New(t)
+            | Prompt::NewWriter(t)
+            | Prompt::NewSheet(t)
+            | Prompt::NewScad(t)
+            | Prompt::RenameSheet(_, t)
+            | Prompt::WriterLink(t, _)
+            | Prompt::Rename(_, t)
+            | Prompt::Link(t)
+            | Prompt::Duplicate(_, t)
+            | Prompt::SendShip { name: t, .. }
+            | Prompt::Ask(_, t)
+            | Prompt::Tag(t)
+            | Prompt::ShipLabel(_, t)
+            | Prompt::Kind(t)
+            | Prompt::ForumTags(t)
+            | Prompt::Param(_, _, t)
+            | Prompt::NewFolder(t)
+            | Prompt::MarkMove(_, t)
+            | Prompt::LinkIn(_, t)
+            | Prompt::OpenGrub(t)
+            | Prompt::SkillNew(t)
+            | Prompt::SkillNewFile(_, t)
+            | Prompt::KnowSupersede(_, t)
+            | Prompt::KnowPrune(_, t) => check(1, t),
+            _ => None,
+        };
+    }
+
+    if let Some(sel) = s.jump.as_ref().and_then(|e| check(20, e)) {
+        return Some(sel);
+    }
+    if let Some(sel) = s.palette.as_ref().and_then(|e| check(21, e)) {
+        return Some(sel);
+    }
+    if let Some(sel) = s.tmpl.as_ref().and_then(|(_, e)| check(22, e)) {
+        return Some(sel);
+    }
+    if let Some(sel) = s.find.as_ref().and_then(|e| check(110, e)) {
+        return Some(sel);
+    }
+    if let Some(sel) = check(111, &s.find_replace) {
+        return Some(sel);
+    }
+
+    if s.editing {
+        let vim_normal = s.prefs.vim && !s.rich && s.vim.mode == vim::Mode::Normal;
+        if !vim_normal && let Some(sel) = check(30, &s.edit) {
+            return Some(sel);
+        }
+    }
+    if let Some(sel) = s.writer.as_ref().and_then(|v| check(31, &v.entry)) {
+        return Some(sel);
+    }
+    if let Some(sel) = s.sheet.as_ref().and_then(|v| check(32, &v.entry)) {
+        return Some(sel);
+    }
+    if let Some(sel) = s.grub.as_ref().and_then(|g| check(33, &g.edit)) {
+        return Some(sel);
+    }
+    if let Some(sk) = &s.skills {
+        if let Some(sel) = check(34, &sk.query) {
+            return Some(sel);
+        }
+        if let Some(cur) = &sk.cur {
+            if let Some(sel) = check(35, &cur.editor) {
+                return Some(sel);
+            }
+            if let Some(sel) = check(36, &cur.tag_input) {
+                return Some(sel);
+            }
+        }
+    }
+    if let Some(sel) = s.map.as_ref().and_then(|m| check(37, &m.list_query)) {
+        return Some(sel);
+    }
+    if let Some(f) = &s.forum {
+        if let Some(sel) = check(40, &f.comment) {
+            return Some(sel);
+        }
+        if let Some(sel) = check(41, &f.tag_find) {
+            return Some(sel);
+        }
+        if let Some(sel) = check(42, &f.address) {
+            return Some(sel);
+        }
+        if let Some(sel) = f.making.as_ref().and_then(|(a, _)| check_slice(43, a.as_slice())) {
+            return Some(sel);
+        }
+        if let Some(sel) = f.editing.as_ref().and_then(|a| check_slice(46, a.as_slice())) {
+            return Some(sel);
+        }
+        if let Some(sel) = f.draft.as_ref().and_then(|a| check_slice(48, a.as_slice())) {
+            return Some(sel);
+        }
+        if let Some(sel) = f.moding.as_ref().and_then(|m| check_slice(52, m.fields.as_slice())) {
+            return Some(sel);
+        }
+    }
+    if let Some(st) = &s.settings {
+        // Explicitly skip `st.map_token` (secure Mapbox token).
+        if let Some(sel) = check_slice(60, st.f.as_slice()) {
+            return Some(sel);
+        }
+        if let Some(sel) = st.key_edit.as_ref().and_then(|ke| check_slice(67, ke.f.as_slice())) {
+            return Some(sel);
+        }
+        for (i, e) in [
+            &st.tile_proxy,
+            &st.mount_at,
+            &st.vault_dir,
+            &st.vault_file,
+            &st.bk_label,
+            &st.bk_dir,
+            &st.bk_keep,
+            &st.mount_root,
+            &st.dist,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(sel) = check(73 + i as u16, e) {
+                return Some(sel);
+            }
+        }
+    }
+    if let Some(sel) = s.theme_draft.as_ref().and_then(|(_, _, arr)| check_slice(90, arr.as_slice())) {
+        return Some(sel);
+    }
+    // Explicitly skip `s.code` (secure ship access code).
+    for (i, e) in [
+        &s.comment,
+        &s.query,
+        &s.squery,
+        &s.marks_q,
+        &s.urb,
+        &s.exp_input,
+        &s.grant_to,
+        &s.group_name,
+        &s.group_ships,
+        &s.ban_who,
+        &s.accent_hex,
+        &s.url,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(sel) = check(112 + i as u16, e) {
+            return Some(sel);
+        }
+    }
+    if let Some(sel) = s.group_edit.as_ref().and_then(|(_, e)| check(130, e)) {
+        return Some(sel);
+    }
+    for (i, e) in s.group_path_edit.values().enumerate() {
+        if let Some(sel) = check(140u16.saturating_add(i as u16), e) {
+            return Some(sel);
+        }
+    }
+    None
+}
+
 fn view(s: &App, cx: &mut Cx<App>) -> El {
+    #[cfg(any(target_os = "linux", test))]
+    s.global.primary.observe_edit(focused_edit_selection(s), s.global.waker.as_ref());
     let k = kit_of(&s.prefs, cx.system_dark());
     // asked for on every run of the view: one that does not ask is at full size
     cx.zoom(zoom_of(&s.prefs));
@@ -30891,7 +31086,13 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         })
         .on_drop_hover(|s: &mut App, over, _| s.global.dropping = over)
         // whether anyone is at the window, for what is only worth the ship's while when someone is
-        .on_window_focus(|s: &mut App, front, _| (s.global.in_front, s.global.touched) = (front, true))
+        .on_window_focus(|s: &mut App, front, _| {
+            (s.global.in_front, s.global.touched) = (front, true);
+            #[cfg(any(target_os = "linux", test))]
+            if !front {
+                s.global.primary.on_window_blur(focused_edit_selection(s));
+            }
+        })
         .on_pointer_move_local(|s: &mut App, _, tx| {
             s.global.touched = true;
             // a pointer moving over a window in use changes nothing drawn: one coming back to a window that was left does
@@ -37458,6 +37659,128 @@ mod tests {
         s.editing = true;
         assert!(sync_here(&mut s, 2.01, &mut tx), "re-entering edit computes here_mine immediately");
         assert!(!s.here_mine.is_empty());
+    }
+
+    #[test]
+    fn focused_edit_selection_tracks_inputs_skips_secrets_and_vim_normal() {
+        let mut s = sample("welcome");
+        // All real secret TextEdit fields are constructed with .secure().
+        assert!(s.code.is_secure(), "ship access code must be secure");
+        assert!(Settings::new().map_token.is_secure(), "settings map_token must be secure");
+        s.conn = Some(Conn { url: "http://127.0.0.1:9".into(), cookie: "urbauth-~zod=0v1".into() });
+        ask_token(&mut s);
+        assert!(matches!(&s.prompt, Some(Prompt::Token(t)) if t.is_secure()), "Prompt::Token must be secure");
+        s.prompt = None;
+        s.conn = None;
+
+        start_edit(&mut s);
+        if s.rich {
+            flip_mode(&mut s);
+        }
+        s.edit.focused = true;
+        s.edit.set_selection(2, 9);
+        assert_eq!(focused_edit_selection(&s).map(|sel| sel.text), Some(&s.edit.text[2..9]));
+
+        // Find overlay takes priority over s.edit when both have focused=true.
+        let mut f = TextEdit::new("needle");
+        f.focused = true;
+        f.set_selection(0, 6);
+        s.find = Some(f);
+        assert_eq!(focused_edit_selection(&s).map(|sel| sel.text), Some("needle"));
+        s.find = None;
+
+        // Vim Normal mode draws a 1-char block cursor via selection; it must not publish to PRIMARY.
+        s.prefs.vim = true;
+        s.vim.mode = vim::Mode::Normal;
+        assert!(focused_edit_selection(&s).is_none(), "Vim Normal mode block cursor must be ignored");
+
+        // Vim Visual mode selection must publish.
+        s.vim.mode = vim::Mode::Visual;
+        assert_eq!(focused_edit_selection(&s).map(|sel| sel.text), Some(&s.edit.text[2..9]));
+        s.prefs.vim = false;
+        s.edit.focused = false;
+
+        // Secure ship access code must never publish (both via .secure() and explicit skip).
+        s.code = TextEdit::new("lidlut-tabwed-pillex-ridrup").secure();
+        s.code.focused = true;
+        s.code.set_selection(0, 6);
+        assert!(focused_edit_selection(&s).is_none(), "access code must never publish");
+        s.code.focused = false;
+
+        // Secure Mapbox token in Settings and Prompt::Token must never publish.
+        let mut st = Settings::new();
+        st.map_token = TextEdit::new("pk.secret").secure();
+        st.map_token.focused = true;
+        st.map_token.set_selection(0, 9);
+        s.settings = Some(st);
+        assert!(focused_edit_selection(&s).is_none(), "Mapbox token in settings must never publish");
+        s.settings = None;
+
+        let mut tok = TextEdit::new("pk.secret").secure();
+        tok.focused = true;
+        tok.set_selection(0, 9);
+        s.prompt = Some(Prompt::Token(tok));
+        assert!(focused_edit_selection(&s).is_none(), "Prompt::Token must never publish");
+
+        // Non-secure prompt input publishes when focused and selected.
+        let mut rename = TextEdit::new("notes/today");
+        rename.focused = true;
+        rename.set_selection(6, 11);
+        s.prompt = Some(Prompt::Rename("notes/today".into(), rename));
+        assert_eq!(focused_edit_selection(&s).map(|sel| sel.text), Some("today"));
+        s.prompt = None;
+
+        // Comment field publishes when focused and selected.
+        s.comment = TextEdit::new("great note");
+        s.comment.focused = true;
+        s.comment.set_selection(0, 5);
+        assert_eq!(focused_edit_selection(&s).map(|sel| sel.text), Some("great"));
+    }
+
+    #[test]
+    fn runtime_keyboard_selection_debounces_and_flushes_primary_without_touching_clipboard() {
+        let clip = rune::clipboard::memory();
+        clip.set_text("untouched clipboard");
+        let mut s = sample("welcome");
+        start_edit(&mut s);
+        if s.rich {
+            flip_mode(&mut s);
+        }
+        s.edit.text = "alpha beta gamma".into();
+        s.edit.focused = true;
+        s.edit.set_caret(0);
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::default());
+        rt.use_clipboard(&clip);
+        rt.frame(0.0);
+        assert!(rt.state.global.primary.take_recorded().is_empty());
+
+        // Rapid Shift+Right burst in view() + poll() debounces without publishing intermediate steps.
+        let mut tx = Tx::default();
+        rt.update(|s, _| s.edit.set_selection(0, 3));
+        rt.frame(0.016);
+        poll(&mut rt.state, 1.00, &mut tx);
+        assert!(rt.state.global.primary.take_recorded().is_empty(), "must wait 100ms debounce");
+
+        rt.update(|s, _| s.edit.set_selection(0, 5));
+        rt.frame(0.016);
+        poll(&mut rt.state, 1.05, &mut tx);
+        assert!(rt.state.global.primary.take_recorded().is_empty(), "extending resets debounce");
+
+        // Once 100ms elapses, only the final selection publishes.
+        poll(&mut rt.state, 1.16, &mut tx);
+        assert_eq!(rt.state.global.primary.take_recorded(), vec!["alpha".to_owned()]);
+        // Standard CLIPBOARD must remain untouched.
+        assert_eq!(clip.text().as_deref().map(String::as_str), Some("untouched clipboard"));
+
+        // Selecting new text and losing window focus before 100ms flushes immediately without clearing CLIPBOARD.
+        rt.update(|s, _| s.edit.set_selection(6, 10));
+        rt.frame(0.016);
+        poll(&mut rt.state, 2.00, &mut tx);
+        assert!(rt.state.global.primary.take_recorded().is_empty());
+        rt.window_focus(false);
+        rt.frame(0.016);
+        assert_eq!(rt.state.global.primary.take_recorded(), vec!["beta".to_owned()]);
+        assert_eq!(clip.text().as_deref().map(String::as_str), Some("untouched clipboard"));
     }
 }
 

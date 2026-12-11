@@ -2009,6 +2009,7 @@ version = "1.0.60"
 dependencies = [
  "anyrender",
  "anyrender_vello_cpu",
+ "arboard",
  "base64 0.22.1",
  "blake3",
  "blitz-dom",
