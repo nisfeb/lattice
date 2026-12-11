@@ -3771,6 +3771,9 @@ fn key_scope_json(a: &KeyAsk, extra_web: &serde_json::Map<String, serde_json::Va
     let web = match a.web.as_str() {
         "all" => serde_json::json!({ "all": null }),
         "some" => {
+            if !ship.is_empty() && !ship.starts_with('~') {
+                return Err("ship name must start with ~ (such as ~sampel-palnet)".into());
+            }
             let mut ships = extra_web.clone();
             if !ship.is_empty() {
                 ships.insert(ship.to_owned(), serde_json::json!({ "read": paths(&a.web_read), "write": paths(&a.web_write) }));
@@ -3790,8 +3793,8 @@ fn key_scope_json(a: &KeyAsk, extra_web: &serde_json::Map<String, serde_json::Va
 /// commas and each starts with a slash, put there when it was left off.
 pub fn key_request(a: &KeyAsk) -> Result<serde_json::Value, String> {
     let (name, by) = (a.name.trim(), a.by.trim());
-    if name.is_empty() || name.chars().count() > 200 {
-        return Err("a key needs a name, 200 characters at most".into());
+    if name.is_empty() || name.len() > 200 {
+        return Err("a key needs a name, 200 bytes at most".into());
     }
     if by.is_empty() || by.len() > 64 || !by.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
         return Err("the name it writes as is letters, digits, dots, dashes and underscores, 64 at most".into());
@@ -3804,8 +3807,8 @@ pub fn key_request(a: &KeyAsk) -> Result<serde_json::Value, String> {
 /// keeping the same bearer token and `by` identity.
 pub fn key_update_request(a: &KeyAsk, extra_web: &serde_json::Map<String, serde_json::Value>) -> Result<serde_json::Value, String> {
     let name = a.name.trim();
-    if name.is_empty() || name.chars().count() > 200 {
-        return Err("a key needs a name, 200 characters at most".into());
+    if name.is_empty() || name.len() > 200 {
+        return Err("a key needs a name, 200 bytes at most".into());
     }
     let scope = key_scope_json(a, extra_web)?;
     Ok(serde_json::json!({ "name": name, "scope": scope }))
@@ -8487,7 +8490,12 @@ mod tests {
         assert_eq!(upd["scope"]["web"]["some"]["~nec"], serde_json::json!({"read": ["/x"], "write": []}));
         assert_eq!(upd["scope"]["web"]["some"]["~bus"], serde_json::json!({"read": ["/y"], "write": ["/y/out"]}));
         assert!(key_update_request(&KeyAsk { name: " ".into(), ..edited.clone() }, &serde_json::Map::new()).is_err());
-        assert!(key_update_request(&KeyAsk { web: "some".into(), web_ship: " ".into(), ..edited }, &serde_json::Map::new()).is_err());
+        assert!(key_update_request(&KeyAsk { name: "\u{1f600}".repeat(51), ..edited.clone() }, &serde_json::Map::new()).is_err());
+        assert!(key_update_request(&KeyAsk { web: "some".into(), web_ship: " ".into(), ..edited.clone() }, &serde_json::Map::new()).is_err());
+        assert!(key_update_request(&KeyAsk { web: "some".into(), web_ship: "nec".into(), ..edited.clone() }, &serde_json::Map::new()).is_err());
+        // empty first ship with extra_web still keeps extra_web
+        let kept_only = key_update_request(&KeyAsk { web: "some".into(), web_ship: String::new(), ..edited }, &keys[0].extra_web).unwrap();
+        assert_eq!(kept_only["scope"]["web"]["some"], serde_json::json!({"~bus": {"read": ["/y"], "write": ["/y/out"]}}));
         assert_eq!(keys[1].detail, "memory read, pages none, other ships none, skills none. Made 2026-01-02 03:04 UTC, never used");
         assert!(agent_keys("{}").is_err());
     }

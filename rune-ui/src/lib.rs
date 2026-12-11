@@ -245,10 +245,6 @@ impl GrubberyInstall {
     }
 }
 
-/// The settings on screen: the agent keys once read, and the key being
-/// asked for. Its fields in order: the name, the name it writes as, the
-/// page paths it reads and writes, a ship, and that ship's paths it
-/// reads and writes.
 /// An existing agent key being edited in place in Settings: its id,
 /// six text fields (name, pages read, pages write, ship, its read, its write),
 /// scope choices, and any extra scoped ships preserved from the server.
@@ -332,13 +328,24 @@ enum KeysOp {
     Revoke(String),
 }
 
+enum KeysOpKind {
+    Load,
+    Mint,
+    Update(String),
+    Revoke,
+}
+
 enum KeysDone {
     Loaded,
     Minted(String),
-    Updated,
+    Updated(String),
     Revoked(String),
 }
 
+/// The settings on screen: the agent keys once read, and the key being
+/// asked for. Its fields in order: the name, the name it writes as, the
+/// page paths it reads and writes, a ship, and that ship's paths it
+/// reads and writes.
 struct Settings {
     keys: Option<Vec<api::AgentKey>>,
     key_edit: Option<KeyEdit>,
@@ -350,7 +357,8 @@ struct Settings {
     sensitive: bool,
     /// The secret of the key just made, shown this once.
     token: Option<String>,
-    sending: bool,
+    minting: bool,
+    saving_edit: Option<String>,
     /// The map token as the ship has it, the token typed to set, local tile proxy URL, the ship's OpenSCAD runtime, and the openscad this computer draws with (read once: `Some(None)` when there is none).
     tiles: Option<api::TileStatus>,
     map_token: TextEdit,
@@ -400,7 +408,7 @@ impl Settings {
     }
 
     fn new_with_proxy(tile_proxy: &str) -> Self {
-        Settings { keys: None, key_edit: None, f: Box::new(std::array::from_fn(|_| TextEdit::new(""))), memory: "write", pages: "read", web: "off", skills: "none", sensitive: false, token: None, sending: false, tiles: None, map_token: TextEdit::new(""), tile_proxy: TextEdit::new(tile_proxy), scad: None, local_scad: None, scad_next: 0.0, obelisk: None, ob_tries: 0, ob_next: 0.0, ob_asked: false, reindex: String::new(), connect: false, mount_at: TextEdit::new(""), vault_dir: TextEdit::new(""), vault_file: TextEdit::new(""), bk_label: TextEdit::new(""), bk_dir: TextEdit::new(""), bk_keep: TextEdit::new("7"), bk_every: 24, mount_root: TextEdit::new(""), local: None, stack: None, dist: TextEdit::new("~nisfeb"), grubbery: GrubberyInstall::default(), color_picker: None }
+        Settings { keys: None, key_edit: None, f: Box::new(std::array::from_fn(|_| TextEdit::new(""))), memory: "write", pages: "read", web: "off", skills: "none", sensitive: false, token: None, minting: false, saving_edit: None, tiles: None, map_token: TextEdit::new(""), tile_proxy: TextEdit::new(tile_proxy), scad: None, local_scad: None, scad_next: 0.0, obelisk: None, ob_tries: 0, ob_next: 0.0, ob_asked: false, reindex: String::new(), connect: false, mount_at: TextEdit::new(""), vault_dir: TextEdit::new(""), vault_file: TextEdit::new(""), bk_label: TextEdit::new(""), bk_dir: TextEdit::new(""), bk_keep: TextEdit::new("7"), bk_every: 24, mount_root: TextEdit::new(""), local: None, stack: None, dist: TextEdit::new("~nisfeb"), grubbery: GrubberyInstall::default(), color_picker: None }
     }
 
     fn ask(&self) -> api::KeyAsk {
@@ -1488,7 +1496,8 @@ struct ShipSession {
     vim: vim::Vim,
     /// The agent keys as read, and the outcome of a mint, edit, or revoke.
     /// In turn too: a new key's secret is shown once, and a list read made beside it must not drop it.
-    keys_req: inturn::InTurn<Result<(Vec<api::AgentKey>, KeysDone), String>>,
+    #[allow(clippy::type_complexity)]
+    keys_req: inturn::InTurn<(KeysOpKind, Result<(Vec<api::AgentKey>, KeysDone), String>)>,
     /// The map token's state and the OpenSCAD runtime's as read, the openscad found here when it was looked for, and what to say of what was just done.
     set_req: Latest<Result<SetGot, String>>,
     stack_req: Latest<Result<api::Stack, String>>,
@@ -15476,43 +15485,49 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             tx.wake_after(std::time::Duration::from_millis(300));
         }
     }
-    if let Some(r) = s.keys_req.take() {
+    if let Some((kind, r)) = s.keys_req.take() {
         changed = true;
-        match (r, &mut s.session.settings) {
-            (Ok((keys, done)), Some(st)) => {
-                match done {
-                    KeysDone::Minted(token) => {
-                        // made: clear only the key form so other Settings fields stay intact
-                        let fresh = Settings::new();
-                        st.f = fresh.f;
-                        st.memory = fresh.memory;
-                        st.pages = fresh.pages;
-                        st.web = fresh.web;
-                        st.skills = fresh.skills;
-                        st.sensitive = fresh.sensitive;
-                        st.token = Some(token);
-                        s.session.note = "the key is made".into();
-                    }
-                    KeysDone::Updated => {
-                        st.key_edit = None;
-                        s.session.note = "key permissions saved".into();
-                    }
-                    KeysDone::Revoked(id) => {
-                        if st.key_edit.as_ref().is_some_and(|e| e.id == id) {
-                            st.key_edit = None;
+        if let Some(st) = &mut s.session.settings {
+            match &kind {
+                KeysOpKind::Mint => st.minting = false,
+                KeysOpKind::Update(id) if st.saving_edit.as_deref() == Some(id.as_str()) => st.saving_edit = None,
+                KeysOpKind::Update(_) | KeysOpKind::Load | KeysOpKind::Revoke => {}
+            }
+            match r {
+                Ok((keys, done)) => {
+                    match done {
+                        KeysDone::Minted(token) => {
+                            // made: clear only the key form so other Settings fields stay intact
+                            let fresh = Settings::new();
+                            st.f = fresh.f;
+                            st.memory = fresh.memory;
+                            st.pages = fresh.pages;
+                            st.web = fresh.web;
+                            st.skills = fresh.skills;
+                            st.sensitive = fresh.sensitive;
+                            st.token = Some(token);
+                            s.session.note = "the key is made".into();
                         }
-                        s.session.note = "key revoked".into();
+                        KeysDone::Updated(id) => {
+                            if st.key_edit.as_ref().is_some_and(|e| e.id == id) {
+                                st.key_edit = None;
+                            }
+                            s.session.note = "key permissions saved".into();
+                        }
+                        KeysDone::Revoked(id) => {
+                            if st.key_edit.as_ref().is_some_and(|e| e.id == id) {
+                                st.key_edit = None;
+                            }
+                            s.session.note = "key revoked".into();
+                        }
+                        KeysDone::Loaded => {}
                     }
-                    KeysDone::Loaded => {}
+                    st.keys = Some(keys);
                 }
-                st.keys = Some(keys);
-                st.sending = false;
+                Err(e) => {
+                    s.note = format!("keys: {e}");
+                }
             }
-            (Err(e), Some(st)) => {
-                st.sending = false;
-                s.note = format!("keys: {e}");
-            }
-            _ => {}
         }
     }
     if let Some(out) = s.drain_req.take() {
@@ -19582,28 +19597,41 @@ fn settings_more(s: &App, st: &Settings, k: &Kit) -> El {
 fn keys_do(s: &mut App, op: KeysOp) {
     let Some(c) = s.conn.clone() else { return };
     if let Some(st) = &mut s.settings {
-        st.sending = matches!(op, KeysOp::Mint(_) | KeysOp::Update(..));
+        match &op {
+            KeysOp::Mint(_) => st.minting = true,
+            KeysOp::Update(id, _) => st.saving_edit = Some(id.clone()),
+            KeysOp::Load | KeysOp::Revoke(_) => {}
+        }
     }
     s.keys_req.request((c, op), |(c, op)| {
-        let done = match op {
-            KeysOp::Load => KeysDone::Loaded,
-            KeysOp::Mint(ask) => KeysDone::Minted(c.key_mint(&ask)?),
-            KeysOp::Update(id, body) => {
-                c.key_update(&id, &body)?;
-                KeysDone::Updated
-            }
-            KeysOp::Revoke(id) => {
-                c.key_revoke(&id)?;
-                KeysDone::Revoked(id)
-            }
+        let kind = match &op {
+            KeysOp::Load => KeysOpKind::Load,
+            KeysOp::Mint(_) => KeysOpKind::Mint,
+            KeysOp::Update(id, _) => KeysOpKind::Update(id.clone()),
+            KeysOp::Revoke(_) => KeysOpKind::Revoke,
         };
-        Ok((c.keys()?, done))
+        let res = (|| {
+            let done = match op {
+                KeysOp::Load => KeysDone::Loaded,
+                KeysOp::Mint(ask) => KeysDone::Minted(c.key_mint(&ask)?),
+                KeysOp::Update(id, body) => {
+                    c.key_update(&id, &body)?;
+                    KeysDone::Updated(id)
+                }
+                KeysOp::Revoke(id) => {
+                    c.key_revoke(&id)?;
+                    KeysDone::Revoked(id)
+                }
+            };
+            Ok((c.keys()?, done))
+        })();
+        (kind, res)
     });
 }
 
 /// Makes the key asked for, once what is typed is what the ship takes.
 fn key_make(s: &mut App) {
-    let Some(st) = s.settings.as_ref().filter(|st| !st.sending) else { return };
+    let Some(st) = s.settings.as_ref().filter(|st| !st.minting) else { return };
     match api::key_request(&st.ask()) {
         Ok(ask) => keys_do(s, KeysOp::Mint(ask)),
         Err(why) => s.note = why,
@@ -19612,8 +19640,11 @@ fn key_make(s: &mut App) {
 
 /// Saves the edited permissions for the key currently open in Settings.
 fn key_save_edit(s: &mut App) {
-    let Some(st) = s.settings.as_ref().filter(|st| !st.sending) else { return };
+    let Some(st) = s.settings.as_ref() else { return };
     let Some(ed) = st.key_edit.as_ref() else { return };
+    if st.saving_edit.as_deref() == Some(ed.id.as_str()) {
+        return;
+    }
     match api::key_update_request(&ed.ask(), &ed.extra_web) {
         Ok(body) => keys_do(s, KeysOp::Update(ed.id.clone(), body)),
         Err(why) => s.note = why,
@@ -20648,7 +20679,10 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
                         .child(
                             row()
                                 .gap(6.0)
-                                .child(Button::new(if st.sending { "Saving\u{2026}" } else { "Save" }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(st.sending).on_press(key_save_edit).build(k).key(format!("ke-{}-save", key.id)))
+                                .child({
+                                    let saving_this = st.saving_edit.as_deref() == Some(key.id.as_str());
+                                    Button::new(if saving_this { "Saving\u{2026}" } else { "Save" }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(saving_this).on_press(key_save_edit).build(k).key(format!("ke-{}-save", key.id))
+                                })
                                 .child(
                                     Button::new("Cancel")
                                         .control_size(ControlSize::Small)
@@ -20716,7 +20750,7 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
             }
         }).build(k).key("key-sensitive"))
         .child(muted("A memory with sensitive: yes in its front matter (health, money, family) is invisible to a key without this. A key with it can read them, but for 12 hours after reading one, everything it writes is marked sensitive too, so it cannot pass what it read to a key without clearance. You can edit a key's permissions or clearance later without replacing it (removing clearance does not shorten an active 12-hour window)."))
-        .child(row().child(Button::new(if st.sending { "Making\u{2026}" } else { "Make key" }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(st.sending).on_press(key_make).build(k).key("key-make")));
+        .child(row().child(Button::new(if st.minting { "Making\u{2026}" } else { "Make key" }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(st.minting).on_press(key_make).build(k).key("key-make")));
     col().key("settings-pane").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(page.child(form).child(settings_more(s, st, k)).child(publishing).child(theme).child(editor))).scroll(ScrollSpec { stick_bottom: false })
 }
 

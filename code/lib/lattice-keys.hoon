@@ -467,8 +467,9 @@
     ?.(?=([~ %o *] s) ~ p.u.s)
   &+[p.u.name p.u.who (de-scope sc)]
 ::  +de-update: {id?, name?, scope} -> the edit request, or why.
-::  scope is required and must be an object, so a bad body cannot wipe a key's
-::  permissions by accident. id is optional here because /key-update also takes ?id=.
+::  scope is required, must be an object, and replaces the full scope
+::  (omitted fields default to none/off, fail-closed). id is optional here
+::  because /key-update also takes ?id=.
 ++  de-update
   |=  j=json
   ^-  (each [id=(unit @t) name=(unit @t) =scope] @t)
