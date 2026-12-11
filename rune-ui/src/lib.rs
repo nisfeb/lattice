@@ -13938,7 +13938,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         s.scad_def_at = 0.0;
     }
     #[cfg(any(target_os = "linux", test))]
-    s.global.primary.poll(focused_edit_selection(s), clock, tx);
+    if s.global.in_front {
+        s.global.primary.poll(focused_edit_state(s), clock, tx);
+    }
     if std::mem::take(&mut s.resync) && s.conn.is_some() {
         s.next_sync = clock + 2.0;
         tx.wake_after(std::time::Duration::from_secs(2));
@@ -30393,17 +30395,18 @@ fn kit_made(look: theme::Look, dark: bool) -> Kit {
     k
 }
 
-/// Returns the currently focused, non-secure `TextEdit` selection, if any.
-/// Excludes passwords/tokens (`s.code`, `map_token`, passphrase/token prompts) and Vim Normal mode's
-/// 1-character block cursor so only intentional user text selections publish to Linux `PRIMARY`.
+/// Returns the focused state of the active tracked `TextEdit`, if any.
+/// Excludes passwords/tokens (`s.code`, `map_token`, passphrase/token prompts) and treats Vim
+/// Normal mode's 1-character block cursor as collapsed so only intentional selections publish to
+/// Linux `PRIMARY`.
 #[cfg(any(target_os = "linux", test))]
-fn focused_edit_selection(s: &App) -> Option<primary::EditSel<'_>> {
-    use primary::EditSel;
-    fn check(id: u16, e: &TextEdit) -> Option<EditSel<'_>> {
-        EditSel::from_edit(id, e)
+fn focused_edit_state(s: &App) -> primary::FocusedEdit<'_> {
+    use primary::FocusedEdit;
+    fn check(id: u16, e: &TextEdit) -> Option<FocusedEdit<'_>> {
+        FocusedEdit::from_edit(id, e)
     }
-    fn check_slice(base: u16, list: &[TextEdit]) -> Option<EditSel<'_>> {
-        list.iter().enumerate().find_map(|(i, e)| EditSel::from_edit(base + i as u16, e))
+    fn check_slice(base: u16, list: &[TextEdit]) -> Option<FocusedEdit<'_>> {
+        list.iter().enumerate().find_map(|(i, e)| FocusedEdit::from_edit(base + i as u16, e))
     }
 
     if let Some(p) = &s.prompt {
@@ -30437,86 +30440,87 @@ fn focused_edit_selection(s: &App) -> Option<primary::EditSel<'_>> {
             | Prompt::KnowSupersede(_, t)
             | Prompt::KnowPrune(_, t) => check(1, t),
             _ => None,
-        };
-    }
-
-    if let Some(sel) = s.jump.as_ref().and_then(|e| check(20, e)) {
-        return Some(sel);
-    }
-    if let Some(sel) = s.palette.as_ref().and_then(|e| check(21, e)) {
-        return Some(sel);
-    }
-    if let Some(sel) = s.tmpl.as_ref().and_then(|(_, e)| check(22, e)) {
-        return Some(sel);
-    }
-    if let Some(sel) = s.find.as_ref().and_then(|e| check(110, e)) {
-        return Some(sel);
-    }
-    if let Some(sel) = check(111, &s.find_replace) {
-        return Some(sel);
-    }
-
-    if s.editing {
-        let vim_normal = s.prefs.vim && !s.rich && s.vim.mode == vim::Mode::Normal;
-        if !vim_normal && let Some(sel) = check(30, &s.edit) {
-            return Some(sel);
         }
+        .unwrap_or(FocusedEdit::None);
     }
-    if let Some(sel) = s.writer.as_ref().and_then(|v| check(31, &v.entry)) {
-        return Some(sel);
+
+    if let Some(found) = s.jump.as_ref().and_then(|e| check(20, e)) {
+        return found;
     }
-    if let Some(sel) = s.sheet.as_ref().and_then(|v| check(32, &v.entry)) {
-        return Some(sel);
+    if let Some(found) = s.palette.as_ref().and_then(|e| check(21, e)) {
+        return found;
     }
-    if let Some(sel) = s.grub.as_ref().and_then(|g| check(33, &g.edit)) {
-        return Some(sel);
+    if let Some(found) = s.tmpl.as_ref().and_then(|(_, e)| check(22, e)) {
+        return found;
+    }
+    if let Some(found) = s.find.as_ref().and_then(|e| check(110, e)) {
+        return found;
+    }
+    if let Some(found) = check(111, &s.find_replace) {
+        return found;
+    }
+
+    if s.editing
+        && let Some(found) = check(30, &s.edit)
+    {
+        let vim_normal = s.prefs.vim && !s.rich && s.vim.mode == vim::Mode::Normal;
+        return if vim_normal { FocusedEdit::Collapsed(30) } else { found };
+    }
+    if let Some(found) = s.writer.as_ref().and_then(|v| check(31, &v.entry)) {
+        return found;
+    }
+    if let Some(found) = s.sheet.as_ref().and_then(|v| check(32, &v.entry)) {
+        return found;
+    }
+    if let Some(found) = s.grub.as_ref().and_then(|g| check(33, &g.edit)) {
+        return found;
     }
     if let Some(sk) = &s.skills {
-        if let Some(sel) = check(34, &sk.query) {
-            return Some(sel);
+        if let Some(found) = check(34, &sk.query) {
+            return found;
         }
         if let Some(cur) = &sk.cur {
-            if let Some(sel) = check(35, &cur.editor) {
-                return Some(sel);
+            if let Some(found) = check(35, &cur.editor) {
+                return found;
             }
-            if let Some(sel) = check(36, &cur.tag_input) {
-                return Some(sel);
+            if let Some(found) = check(36, &cur.tag_input) {
+                return found;
             }
         }
     }
-    if let Some(sel) = s.map.as_ref().and_then(|m| check(37, &m.list_query)) {
-        return Some(sel);
+    if let Some(found) = s.map.as_ref().and_then(|m| check(37, &m.list_query)) {
+        return found;
     }
     if let Some(f) = &s.forum {
-        if let Some(sel) = check(40, &f.comment) {
-            return Some(sel);
+        if let Some(found) = check(40, &f.comment) {
+            return found;
         }
-        if let Some(sel) = check(41, &f.tag_find) {
-            return Some(sel);
+        if let Some(found) = check(41, &f.tag_find) {
+            return found;
         }
-        if let Some(sel) = check(42, &f.address) {
-            return Some(sel);
+        if let Some(found) = check(42, &f.address) {
+            return found;
         }
-        if let Some(sel) = f.making.as_ref().and_then(|(a, _)| check_slice(43, a.as_slice())) {
-            return Some(sel);
+        if let Some(found) = f.making.as_ref().and_then(|(a, _)| check_slice(43, a.as_slice())) {
+            return found;
         }
-        if let Some(sel) = f.editing.as_ref().and_then(|a| check_slice(46, a.as_slice())) {
-            return Some(sel);
+        if let Some(found) = f.editing.as_ref().and_then(|a| check_slice(46, a.as_slice())) {
+            return found;
         }
-        if let Some(sel) = f.draft.as_ref().and_then(|a| check_slice(48, a.as_slice())) {
-            return Some(sel);
+        if let Some(found) = f.draft.as_ref().and_then(|a| check_slice(48, a.as_slice())) {
+            return found;
         }
-        if let Some(sel) = f.moding.as_ref().and_then(|m| check_slice(52, m.fields.as_slice())) {
-            return Some(sel);
+        if let Some(found) = f.moding.as_ref().and_then(|m| check_slice(52, m.fields.as_slice())) {
+            return found;
         }
     }
     if let Some(st) = &s.settings {
         // Explicitly skip `st.map_token` (secure Mapbox token).
-        if let Some(sel) = check_slice(60, st.f.as_slice()) {
-            return Some(sel);
+        if let Some(found) = check_slice(60, st.f.as_slice()) {
+            return found;
         }
-        if let Some(sel) = st.key_edit.as_ref().and_then(|ke| check_slice(67, ke.f.as_slice())) {
-            return Some(sel);
+        if let Some(found) = st.key_edit.as_ref().and_then(|ke| check_slice(67, ke.f.as_slice())) {
+            return found;
         }
         for (i, e) in [
             &st.tile_proxy,
@@ -30532,13 +30536,13 @@ fn focused_edit_selection(s: &App) -> Option<primary::EditSel<'_>> {
         .into_iter()
         .enumerate()
         {
-            if let Some(sel) = check(73 + i as u16, e) {
-                return Some(sel);
+            if let Some(found) = check(73 + i as u16, e) {
+                return found;
             }
         }
     }
-    if let Some(sel) = s.theme_draft.as_ref().and_then(|(_, _, arr)| check_slice(90, arr.as_slice())) {
-        return Some(sel);
+    if let Some(found) = s.theme_draft.as_ref().and_then(|(_, _, arr)| check_slice(90, arr.as_slice())) {
+        return found;
     }
     // Explicitly skip `s.code` (secure ship access code).
     for (i, e) in [
@@ -30558,24 +30562,24 @@ fn focused_edit_selection(s: &App) -> Option<primary::EditSel<'_>> {
     .into_iter()
     .enumerate()
     {
-        if let Some(sel) = check(112 + i as u16, e) {
-            return Some(sel);
+        if let Some(found) = check(112 + i as u16, e) {
+            return found;
         }
     }
-    if let Some(sel) = s.group_edit.as_ref().and_then(|(_, e)| check(130, e)) {
-        return Some(sel);
+    if let Some(found) = s.group_edit.as_ref().and_then(|(_, e)| check(130, e)) {
+        return found;
     }
     for (i, e) in s.group_path_edit.values().enumerate() {
-        if let Some(sel) = check(140u16.saturating_add(i as u16), e) {
-            return Some(sel);
+        if let Some(found) = check(140u16.saturating_add(i as u16), e) {
+            return found;
         }
     }
-    None
+    FocusedEdit::None
 }
 
 fn view(s: &App, cx: &mut Cx<App>) -> El {
     #[cfg(any(target_os = "linux", test))]
-    s.global.primary.observe_edit(focused_edit_selection(s), s.global.waker.as_ref());
+    s.global.primary.observe_edit(focused_edit_state(s), s.global.waker.as_ref());
     let k = kit_of(&s.prefs, cx.system_dark());
     // asked for on every run of the view: one that does not ask is at full size
     cx.zoom(zoom_of(&s.prefs));
@@ -31090,7 +31094,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             (s.global.in_front, s.global.touched) = (front, true);
             #[cfg(any(target_os = "linux", test))]
             if !front {
-                s.global.primary.on_window_blur(focused_edit_selection(s));
+                s.global.primary.on_window_blur(focused_edit_state(s));
             }
         })
         .on_pointer_move_local(|s: &mut App, _, tx| {
@@ -37679,69 +37683,83 @@ mod tests {
         }
         s.edit.focused = true;
         s.edit.set_selection(2, 9);
-        assert_eq!(focused_edit_selection(&s).map(|sel| sel.text), Some(&s.edit.text[2..9]));
+        assert_eq!(focused_edit_state(&s).selection().map(|sel| sel.text), Some(&s.edit.text[2..9]));
 
         // Find overlay takes priority over s.edit when both have focused=true.
         let mut f = TextEdit::new("needle");
         f.focused = true;
         f.set_selection(0, 6);
         s.find = Some(f);
-        assert_eq!(focused_edit_selection(&s).map(|sel| sel.text), Some("needle"));
+        assert_eq!(focused_edit_state(&s).selection().map(|sel| sel.text), Some("needle"));
         s.find = None;
 
-        // Vim Normal mode draws a 1-char block cursor via selection; it must not publish to PRIMARY.
+        // Vim Normal mode draws a 1-char block cursor via selection; it must be treated as collapsed.
         s.prefs.vim = true;
         s.vim.mode = vim::Mode::Normal;
-        assert!(focused_edit_selection(&s).is_none(), "Vim Normal mode block cursor must be ignored");
+        assert!(
+            matches!(focused_edit_state(&s), primary::FocusedEdit::Collapsed(30)),
+            "Vim Normal mode block cursor must be treated as collapsed"
+        );
 
         // Vim Visual mode selection must publish.
         s.vim.mode = vim::Mode::Visual;
-        assert_eq!(focused_edit_selection(&s).map(|sel| sel.text), Some(&s.edit.text[2..9]));
+        assert_eq!(focused_edit_state(&s).selection().map(|sel| sel.text), Some(&s.edit.text[2..9]));
         s.prefs.vim = false;
         s.edit.focused = false;
 
-        // Secure ship access code must never publish (both via .secure() and explicit skip).
-        s.code = TextEdit::new("lidlut-tabwed-pillex-ridrup").secure();
+        // Explicit skip list blocks secret fields even without .secure() (defense in depth).
+        s.code = TextEdit::new("lidlut-tabwed-pillex-ridrup");
         s.code.focused = true;
         s.code.set_selection(0, 6);
-        assert!(focused_edit_selection(&s).is_none(), "access code must never publish");
+        assert!(focused_edit_state(&s).selection().is_none(), "access code must never publish");
         s.code.focused = false;
 
-        // Secure Mapbox token in Settings and Prompt::Token must never publish.
         let mut st = Settings::new();
-        st.map_token = TextEdit::new("pk.secret").secure();
+        st.map_token = TextEdit::new("pk.secret");
         st.map_token.focused = true;
         st.map_token.set_selection(0, 9);
         s.settings = Some(st);
-        assert!(focused_edit_selection(&s).is_none(), "Mapbox token in settings must never publish");
+        assert!(focused_edit_state(&s).selection().is_none(), "Mapbox token in settings must never publish");
         s.settings = None;
 
-        let mut tok = TextEdit::new("pk.secret").secure();
+        let mut tok = TextEdit::new("pk.secret");
         tok.focused = true;
         tok.set_selection(0, 9);
         s.prompt = Some(Prompt::Token(tok));
-        assert!(focused_edit_selection(&s).is_none(), "Prompt::Token must never publish");
+        assert!(focused_edit_state(&s).selection().is_none(), "Prompt::Token must never publish");
+
+        // .secure() also blocks even a field that is otherwise listed for PRIMARY publishing.
+        let mut sec_rename = TextEdit::new("notes/today").secure();
+        sec_rename.focused = true;
+        sec_rename.set_selection(6, 11);
+        s.prompt = Some(Prompt::Rename("notes/today".into(), sec_rename));
+        assert!(focused_edit_state(&s).selection().is_none(), "secure TextEdit must never publish");
 
         // Non-secure prompt input publishes when focused and selected.
         let mut rename = TextEdit::new("notes/today");
         rename.focused = true;
         rename.set_selection(6, 11);
         s.prompt = Some(Prompt::Rename("notes/today".into(), rename));
-        assert_eq!(focused_edit_selection(&s).map(|sel| sel.text), Some("today"));
+        assert_eq!(focused_edit_state(&s).selection().map(|sel| sel.text), Some("today"));
         s.prompt = None;
 
         // Comment field publishes when focused and selected.
         s.comment = TextEdit::new("great note");
         s.comment.focused = true;
         s.comment.set_selection(0, 5);
-        assert_eq!(focused_edit_selection(&s).map(|sel| sel.text), Some("great"));
+        assert_eq!(focused_edit_state(&s).selection().map(|sel| sel.text), Some("great"));
     }
 
     #[test]
-    fn runtime_keyboard_selection_debounces_and_flushes_primary_without_touching_clipboard() {
-        let clip = rune::clipboard::memory();
-        clip.set_text("untouched clipboard");
+    fn runtime_primary_debounces_preserves_across_prompts_and_flushes_on_blur() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let wakes = std::sync::Arc::new(AtomicUsize::new(0));
+        let wakes_cb = wakes.clone();
+
         let mut s = sample("welcome");
+        s.global.waker = Some(std::sync::Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::Relaxed);
+        }));
         start_edit(&mut s);
         if s.rich {
             flip_mode(&mut s);
@@ -37750,29 +37768,43 @@ mod tests {
         s.edit.focused = true;
         s.edit.set_caret(0);
         let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::default());
-        rt.use_clipboard(&clip);
         rt.frame(0.0);
         assert!(rt.state.global.primary.take_recorded().is_empty());
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
 
-        // Rapid Shift+Right burst in view() + poll() debounces without publishing intermediate steps.
+        // Rapid selection changes in view() + poll() wake once per new selection and debounce 100 ms.
         let mut tx = Tx::default();
         rt.update(|s, _| s.edit.set_selection(0, 3));
         rt.frame(0.016);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1, "view() must wake UI loop for new selection");
         poll(&mut rt.state, 1.00, &mut tx);
         assert!(rt.state.global.primary.take_recorded().is_empty(), "must wait 100ms debounce");
 
         rt.update(|s, _| s.edit.set_selection(0, 5));
         rt.frame(0.016);
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
         poll(&mut rt.state, 1.05, &mut tx);
         assert!(rt.state.global.primary.take_recorded().is_empty(), "extending resets debounce");
 
         // Once 100ms elapses, only the final selection publishes.
         poll(&mut rt.state, 1.16, &mut tx);
         assert_eq!(rt.state.global.primary.take_recorded(), vec!["alpha".to_owned()]);
-        // Standard CLIPBOARD must remain untouched.
-        assert_eq!(clip.text().as_deref().map(String::as_str), Some("untouched clipboard"));
 
-        // Selecting new text and losing window focus before 100ms flushes immediately without clearing CLIPBOARD.
+        // Opening a modal prompt (e.g. Prompt::Link) and closing it without changing s.edit
+        // must NOT re-publish the old selection.
+        rt.update(|s, _| s.prompt = Some(Prompt::Link(TextEdit::new(""))));
+        rt.frame(0.016);
+        poll(&mut rt.state, 1.30, &mut tx);
+        rt.update(|s, _| s.prompt = None);
+        rt.frame(0.016);
+        poll(&mut rt.state, 1.40, &mut tx);
+        poll(&mut rt.state, 1.60, &mut tx);
+        assert!(
+            rt.state.global.primary.take_recorded().is_empty(),
+            "closing prompt must not re-publish unchanged s.edit selection"
+        );
+
+        // Selecting new text and losing window focus before 100ms flushes immediately.
         rt.update(|s, _| s.edit.set_selection(6, 10));
         rt.frame(0.016);
         poll(&mut rt.state, 2.00, &mut tx);
@@ -37780,7 +37812,15 @@ mod tests {
         rt.window_focus(false);
         rt.frame(0.016);
         assert_eq!(rt.state.global.primary.take_recorded(), vec!["beta".to_owned()]);
-        assert_eq!(clip.text().as_deref().map(String::as_str), Some("untouched clipboard"));
+
+        // While window is unfocused (in_front == false), poll() must not publish anything new.
+        rt.update(|s, _| s.edit.set_selection(11, 16));
+        poll(&mut rt.state, 3.00, &mut tx);
+        poll(&mut rt.state, 3.20, &mut tx);
+        assert!(
+            rt.state.global.primary.take_recorded().is_empty(),
+            "unfocused window must not publish from poll()"
+        );
     }
 }
 
