@@ -16,8 +16,9 @@
 //! - Writes only to `LinuxClipboardKind::Primary` on a background thread, leaving `CLIPBOARD`
 //!   untouched.
 //!
-//! Compiled only on Linux (and under `cfg(test)` for cross-platform unit tests); macOS, Windows,
-//! and wasm32 are completely unchanged.
+//! This module is compiled only on Linux (and under `cfg(test)` for cross-platform unit tests).
+//! Companion UI updates in `lib.rs` (`Prompt::Token` masking and `.selectable(true)` on
+//! `explorer_view` and `scrub_page` Markdown) apply on all platforms.
 
 use std::cell::RefCell;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
@@ -148,15 +149,27 @@ struct Tracker {
 
 impl Tracker {
     fn clear_on_no_selection(&mut self, collapsed_field: Option<u16>) {
-        // Only clear `last_sig` when the user actually collapses the selection in the same field;
-        // losing focus temporarily to a modal or another control must not re-publish the old
-        // selection when focus returns.
-        if let Some(id) = collapsed_field
-            && self.last_sig.is_some_and(|sig| sig.field_id == id)
+        // Clear `last_sig` whenever an unpublished pending selection is dropped (so returning to
+        // the editor still publishes it) OR when the user actually collapses the selection in the
+        // same field. Losing focus temporarily after a selection already published preserves
+        // `last_sig` so closing a modal does not re-publish the old selection.
+        let unpublished = self.pending.take().is_some();
+        if unpublished
+            || collapsed_field.is_some_and(|id| self.last_sig.is_some_and(|sig| sig.field_id == id))
         {
             self.last_sig = None;
         }
-        self.pending = None;
+    }
+
+    /// Marks an auto-seeded selection (e.g. Rename or Edit Link opening with preselected text) as
+    /// already seen so it does not overwrite `PRIMARY` before the user can middle-click paste.
+    fn mark_seeded(&mut self, state: FocusedEdit<'_>) {
+        if let FocusedEdit::Selected(sel) = state
+            && !sel.text.is_empty()
+        {
+            self.last_sig = Some(EditSig::of(sel));
+            self.pending = None;
+        }
     }
 
     /// Observes the active selection in `view()`. Returns `true` when a new selection appeared
@@ -220,7 +233,7 @@ impl Tracker {
     /// Flushes a pending selection on window blur without clearing `PRIMARY`.
     fn on_blur(&mut self, state: FocusedEdit<'_>) -> bool {
         let Some(sel) = state.selection().filter(|s| !s.text.is_empty()) else {
-            self.pending = None;
+            self.clear_on_no_selection(None);
             return false;
         };
         let sig = EditSig::of(sel);
@@ -336,6 +349,12 @@ impl PrimaryPublisher {
         }
     }
 
+    /// Marks a programmatically preselected prompt field as already seen so opening the prompt
+    /// does not overwrite `PRIMARY` before the user can middle-click paste into it.
+    pub(crate) fn mark_seeded(&self, state: FocusedEdit<'_>) {
+        self.tracker.borrow_mut().mark_seeded(state);
+    }
+
     /// Flushes a pending selection when the window loses focus without clearing `PRIMARY`.
     pub(crate) fn on_window_blur(&self, state: FocusedEdit<'_>) {
         if self.tracker.borrow_mut().on_blur(state)
@@ -429,6 +448,35 @@ mod tests {
         let d2 = 2.10 + DEBOUNCE_SECS;
         assert_eq!(t.poll(sel(2, 0, 4, "link"), 2.10), PollAction::WakeAt(d2));
         assert_eq!(t.poll(sel(2, 0, 4, "link"), d2), PollAction::PublishNow);
+    }
+
+    #[test]
+    fn tracker_republishes_if_interrupted_before_debounce_deadline() {
+        let mut t = Tracker::default();
+        // Start selecting in field 1, but focus moves to field 2 before the 100 ms deadline fires.
+        assert_eq!(t.poll(sel(1, 0, 5, "hello"), 1.00), PollAction::WakeAt(1.00 + DEBOUNCE_SECS));
+        assert_eq!(t.poll(FocusedEdit::Collapsed(2), 1.04), PollAction::None);
+
+        // Returning to field 1 with the still-unpublished selection must schedule and publish it.
+        let d = 1.20 + DEBOUNCE_SECS;
+        assert_eq!(t.poll(sel(1, 0, 5, "hello"), 1.20), PollAction::WakeAt(d));
+        assert_eq!(t.poll(sel(1, 0, 5, "hello"), d), PollAction::PublishNow);
+    }
+
+    #[test]
+    fn tracker_mark_seeded_skips_auto_selected_prompt_text() {
+        let mut t = Tracker::default();
+        let seeded = sel(1, 0, 5, "today");
+        t.mark_seeded(seeded);
+        assert!(!t.observe_in_view(seeded));
+        assert_eq!(t.poll(seeded, 1.00), PollAction::None);
+        assert_eq!(t.poll(seeded, 1.50), PollAction::None);
+
+        // User selecting a different span in the prompt still publishes normally.
+        let changed = sel(1, 0, 3, "tod");
+        let d = 1.60 + DEBOUNCE_SECS;
+        assert_eq!(t.poll(changed, 1.60), PollAction::WakeAt(d));
+        assert_eq!(t.poll(changed, d), PollAction::PublishNow);
     }
 
     #[test]

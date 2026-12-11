@@ -6715,6 +6715,8 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                         t.set_selection(0, t.text.len());
                         t.focused = true;
                         s.prompt = Some(Prompt::WriterLink(t, range));
+                        #[cfg(any(target_os = "linux", test))]
+                        s.global.primary.mark_seeded(focused_edit_state(s));
                     })
                     .build(k)
                     .key("wr-link"),
@@ -24276,6 +24278,8 @@ fn tree_menu_run(s: &mut App, path: &str, id: &str, tx: &mut Tx) {
             if !no_node(s) {
                 let seed = if s.memory { path.to_owned() } else { display_path(&s.dnames, path) };
                 s.prompt = Some(Prompt::Rename(path.to_owned(), tree_menu_edit(&seed, id == "move")));
+                #[cfg(any(target_os = "linux", test))]
+                s.global.primary.mark_seeded(focused_edit_state(s));
             }
         }
         "delete" => {
@@ -30396,9 +30400,8 @@ fn kit_made(look: theme::Look, dark: bool) -> Kit {
 }
 
 /// Returns the focused state of the active tracked `TextEdit`, if any.
-/// Excludes passwords/tokens (`s.code`, `map_token`, passphrase/token prompts) and treats Vim
-/// Normal mode's 1-character block cursor as collapsed so only intentional selections publish to
-/// Linux `PRIMARY`.
+/// Excludes passwords/tokens (`s.code`, `map_token`, passphrase/token prompts) so only intentional
+/// non-secret selections publish to Linux `PRIMARY`.
 #[cfg(any(target_os = "linux", test))]
 fn focused_edit_state(s: &App) -> primary::FocusedEdit<'_> {
     use primary::FocusedEdit;
@@ -30456,15 +30459,16 @@ fn focused_edit_state(s: &App) -> primary::FocusedEdit<'_> {
     if let Some(found) = s.find.as_ref().and_then(|e| check(110, e)) {
         return found;
     }
-    if let Some(found) = check(111, &s.find_replace) {
+    if s.find.is_some()
+        && let Some(found) = check(111, &s.find_replace)
+    {
         return found;
     }
 
     if s.editing
         && let Some(found) = check(30, &s.edit)
     {
-        let vim_normal = s.prefs.vim && !s.rich && s.vim.mode == vim::Mode::Normal;
-        return if vim_normal { FocusedEdit::Collapsed(30) } else { found };
+        return found;
     }
     if let Some(found) = s.writer.as_ref().and_then(|v| check(31, &v.entry)) {
         return found;
@@ -30579,7 +30583,9 @@ fn focused_edit_state(s: &App) -> primary::FocusedEdit<'_> {
 
 fn view(s: &App, cx: &mut Cx<App>) -> El {
     #[cfg(any(target_os = "linux", test))]
-    s.global.primary.observe_edit(focused_edit_state(s), s.global.waker.as_ref());
+    if s.global.in_front {
+        s.global.primary.observe_edit(focused_edit_state(s), s.global.waker.as_ref());
+    }
     let k = kit_of(&s.prefs, cx.system_dark());
     // asked for on every run of the view: one that does not ask is at full size
     cx.zoom(zoom_of(&s.prefs));
@@ -37685,7 +37691,12 @@ mod tests {
         s.edit.set_selection(2, 9);
         assert_eq!(focused_edit_state(&s).selection().map(|sel| sel.text), Some(&s.edit.text[2..9]));
 
-        // Find overlay takes priority over s.edit when both have focused=true.
+        // Stale find_replace.focused when Find is closed must not hide s.edit.
+        s.find_replace.focused = true;
+        assert_eq!(focused_edit_state(&s).selection().map(|sel| sel.text), Some(&s.edit.text[2..9]));
+        s.find_replace.focused = false;
+
+        // Find overlay takes priority over s.edit when open.
         let mut f = TextEdit::new("needle");
         f.focused = true;
         f.set_selection(0, 6);
@@ -37693,15 +37704,15 @@ mod tests {
         assert_eq!(focused_edit_state(&s).selection().map(|sel| sel.text), Some("needle"));
         s.find = None;
 
-        // Vim Normal mode draws a 1-char block cursor via selection; it must be treated as collapsed.
+        // Vim Normal mode renders its block cursor as a Span (not a selection), so a mouse
+        // selection in Normal mode still has anchor != focus and must publish, while a collapsed
+        // Normal-mode caret does not.
         s.prefs.vim = true;
         s.vim.mode = vim::Mode::Normal;
-        assert!(
-            matches!(focused_edit_state(&s), primary::FocusedEdit::Collapsed(30)),
-            "Vim Normal mode block cursor must be treated as collapsed"
-        );
-
-        // Vim Visual mode selection must publish.
+        assert_eq!(focused_edit_state(&s).selection().map(|sel| sel.text), Some(&s.edit.text[2..9]));
+        s.edit.set_caret(2);
+        assert!(matches!(focused_edit_state(&s), primary::FocusedEdit::Collapsed(30)));
+        s.edit.set_selection(2, 9);
         s.vim.mode = vim::Mode::Visual;
         assert_eq!(focused_edit_state(&s).selection().map(|sel| sel.text), Some(&s.edit.text[2..9]));
         s.prefs.vim = false;
