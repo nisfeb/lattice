@@ -21220,7 +21220,7 @@ fn offers_bar(s: &App, k: &Kit) -> Option<El> {
     Some(bar.child(text("Tab or Enter to complete, arrows to choose, Esc to dismiss").font(k.ty.small).color(c.text_faint).grow(1.0).min_w(0.0).truncate()))
 }
 
-fn login_view(s: &App, k: &Kit) -> El {
+fn login_view(s: &App, k: &Kit, inset: f32) -> El {
     let c = &k.c;
     let busy = s.login_req.is_pending();
     let mut card = col()
@@ -21259,7 +21259,10 @@ fn login_view(s: &App, k: &Kit) -> El {
     if let (true, Some(now)) = (s.adding, &s.conn) {
         card = card.child(Button::new(format!("Back to {}", now.ship())).variant(ButtonVariant::Ghost).on_press(|s: &mut App| s.adding = false).build(k).key("add-back"));
     }
-    col().w_full().h_full().center().fill(c.bg_base).child(card)
+    let drag = (inset > 0.0).then(|| {
+        el().key("login-titlebar").pin(Some(0.0), Some(0.0), Some(0.0), None).h(rune_kit::shell::TOOLBAR_HEIGHT).window_drag().a11y_hidden()
+    });
+    el().w_full().h_full().fill(c.bg_base).child(col().w_full().h_full().center().child(card)).children(drag)
 }
 
 /// The ships signed in on this computer: go to one, add one, or sign out.
@@ -24981,10 +24984,12 @@ fn ribbon_view(s: &App, k: &Kit, top: f32) -> El {
             head = head.child(one(it));
         }
     }
-    col().key("ribbon").role("navigation").label("Ribbon").w(40.0).h_full().min_h(0.0).pt(8.0 + top).pb(8.0).items_center().justify_between().child(head).child(foot)
+    let drag = (top > 0.0).then(|| el().key("ribbon-titlebar").w_full().h(top).window_drag().a11y_hidden());
+    let body = col().w_full().grow(1.0).min_h(0.0).pt(8.0).pb(8.0).items_center().justify_between().child(head).child(foot);
+    col().key("ribbon").role("navigation").label("Ribbon").w(40.0).h_full().min_h(0.0).children(drag).child(body)
 }
 
-fn sidebar(s: &App, k: &Kit) -> El {
+fn sidebar(s: &App, k: &Kit, pull_up: bool) -> El {
     let (pages, knows) = if s.memory { (s.other.1.len(), s.names.len()) } else { (s.names.len(), s.other.1.len()) };
     // the pane's head as the web client has it: icon tabs, then a toolbar of icons over the tree
     let mut halves = row().key("halves").role("tablist").label("Left pane").w_full().gap(4.0);
@@ -25044,9 +25049,12 @@ fn sidebar(s: &App, k: &Kit) -> El {
         })
         .child(theme)
         .child(Button::new(if s.conn.is_some() { "Sign out" } else if s.anon { "Leave" } else { "Close" }).variant(ButtonVariant::GhostMuted).on_press(|s: &mut App| if s.conn.is_some() { sign_out_asked(s, false) } else { leave_guest(s) }).build(k).key("sign-out"));
-    // rune-kit keeps a band over the sidebar for its own toggle, level with the top bar. The toggle is the
-    // ribbon's here, so the pane's tabs go up into the band, beside the top bar, and nothing is left blank
-    let side = col().key("pages").w_full().grow(1.0).min_h(0.0).mt(-rune_kit::shell::TOOLBAR_HEIGHT).padding(8.0).gap(8.0).child(halves);
+    // rune-kit keeps a band over the sidebar for its own toggle, level with the top bar. When there are
+    // no macOS traffic lights over it, the pane's tabs go up into the band beside the top bar so nothing is left blank
+    let mut side = col().key("pages").w_full().grow(1.0).min_h(0.0).padding(8.0).gap(8.0).child(halves);
+    if pull_up {
+        side = side.mt(-rune_kit::shell::TOOLBAR_HEIGHT);
+    }
     let raised = |side: El| col().w_full().h_full().min_h(0.0).child(side);
     // the search and the bookmarks show over the tree, so the tree is not built for them
     match s.over {
@@ -30592,7 +30600,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     #[cfg(not(target_arch = "wasm32"))]
     s.web.env.set((cx.env().scale, k.dark));
     if (s.conn.is_none() && !s.sample) || s.adding {
-        return login_view(s, &k);
+        return login_view(s, &k, cx.titlebar_inset());
     }
     let path = s.open.as_ref().map(|p| p.name.as_str()).or(s.folder.as_deref());
     // the name it was given when there is one, with its path beside it
@@ -30893,8 +30901,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         col().w_full().h_full().min_h(0.0).children(offer).child(head.take().expect("header present")).child(wait_line(busy || web_waiting(s), &k)).child(col().key("groups").w_full().grow(1.0).min_h(0.0).on_layout(|s: &mut App, r| s.groups_room = (r[2], r[3])).child(main))
     };
     let inset = cx.titlebar_inset();
+    let titlebar_band = if inset > 0.0 { rune_kit::shell::TOOLBAR_HEIGHT } else { 0.0 };
     let mobile = is_mobile_width(s.global.viewport_w);
-    let ground = if s.prefs.worn.look().bg.is_some() { k.c.page } else { rune::Color::TRANSPARENT };
+    let ground = k.c.bg_deep;
     let shell = if mobile {
         let vw = s.global.viewport_w;
         // Compact bottom navigation bar matching 97-mobar.js: sidebar toggle, back/forward, search/quick-open, edit/read (or new), right pane.
@@ -30992,9 +31001,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         if let Some(which) = s.global.mobile_drawer {
             let scrim = el()
                 .key("mobile-scrim")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
+                .pin(Some(0.0), Some(titlebar_band), Some(0.0), Some(0.0))
                 .fill(rune::Color::BLACK.alpha(0.45))
                 .on_press(|s: &mut App| s.global.mobile_drawer = None);
             let drawer_w = match which {
@@ -31004,18 +31011,16 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             let drawer = match which {
                 MobileDrawer::Left => row()
                     .key("mobile-drawer-left")
-                    .absolute(0.0, 0.0)
+                    .pin(Some(0.0), Some(titlebar_band), None, Some(0.0))
                     .w(drawer_w)
-                    .h_full()
                     .fill(k.c.bg_base)
                     .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_base)
-                    .child(ribbon_view(s, &k, if inset > 0.0 { 32.0 } else { 0.0 }))
-                    .child(el().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(tree_menu_view(s, &k, sidebar(s, &k), &mut layer))),
+                    .child(ribbon_view(s, &k, 0.0))
+                    .child(el().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(tree_menu_view(s, &k, sidebar(s, &k, false), &mut layer))),
                 MobileDrawer::Right => col()
                     .key("mobile-drawer-right")
-                    .absolute((vw - drawer_w).max(0.0), 0.0)
+                    .pin(None, Some(titlebar_band), Some(0.0), Some(0.0))
                     .w(drawer_w)
-                    .h_full()
                     .fill(k.c.bg_base)
                     .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
                     .child(right_pane(s, &k)),
@@ -31023,11 +31028,15 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             layer.push(scrim);
             layer.push(drawer);
         }
+        let mobile_titlebar = (titlebar_band > 0.0).then(|| {
+            el().key("mobile-titlebar").w_full().h(titlebar_band).fill(ground).window_drag().a11y_hidden()
+        });
         col()
             .w_full()
             .h_full()
             .min_h(0.0)
             .fill(ground)
+            .children(mobile_titlebar)
             .child(el().w_full().grow(1.0).min_h(0.0).child(main))
             .child(status_bar(s, &k, busy))
             .child(mob_bar)
@@ -31039,7 +31048,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             Toolbar::new().leading(tab_strip(s, &k)).trailing(right)
         };
         let split_shell = SplitView::new(main)
-            .sidebar(&s.global.sidebar, |s: &mut App| &mut s.global.sidebar, tree_menu_view(s, &k, sidebar(s, &k), &mut layer))
+            .sidebar(&s.global.sidebar, |s: &mut App| &mut s.global.sidebar, tree_menu_view(s, &k, sidebar(s, &k, inset == 0.0), &mut layer))
             .inspector(&s.inspector, |s: &mut App| &mut s.inspector, right_pane(s, &k))
             .toolbar(toolbar)
             // the left pane's toggle is the ribbon's first icon, as on the web
@@ -31047,11 +31056,10 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             // the ribbon stands where the window's own buttons would push the toolbar from
             .titlebar_inset((inset - 40.0).max(0.0))
             .frame_inset(8.0)
-            .toolbar_in_panel()
             .reduced_motion(cx.is_reduced_motion())
             .build(&k);
-        // a theme's ground goes behind the ribbon and the status bar too. The built-in look leaves the window's own there
-        row().w_full().h_full().min_h(0.0).fill(ground).child(ribbon_view(s, &k, if inset > 0.0 { 32.0 } else { 0.0 })).child(col().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(el().w_full().grow(1.0).min_h(0.0).child(split_shell)).child(status_bar(s, &k, busy)))
+        // the kit's deep background goes behind the ribbon and status bar to match SplitView seamlessly
+        row().w_full().h_full().min_h(0.0).fill(ground).child(ribbon_view(s, &k, titlebar_band)).child(col().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(el().w_full().grow(1.0).min_h(0.0).child(split_shell)).child(status_bar(s, &k, busy)))
     };
     if s.global.dropping && !s.editing {
         // said in the middle of the window, over whatever is there
@@ -31485,8 +31493,12 @@ mod wasm_entry {
 #[cfg(target_arch = "wasm32")]
 pub use wasm_entry::boot;
 
+/// Window chrome used by `run()`. On macOS the traffic lights sit vertically centered in the
+/// 48 pt top toolbar band: `(48 - 14) / 2 = 17`.
+const WINDOW_CHROME: Chrome = Chrome { full_size_content: true, traffic_lights: Some((16.0, 17.0)), drag_regions: true };
+
 pub fn run() {
-    let chrome = Chrome { full_size_content: true, traffic_lights: Some((16.0, 25.0)), drag_regions: true };
+    let chrome = WINDOW_CHROME;
     // the theme's font as the last run knew it, read from this computer's own files and put right
     // where its tables are wrong, before Rune looks for the family itself. A font first worn in this
     // run is found by Rune, and is read this way from the next launch
@@ -37832,6 +37844,81 @@ mod tests {
             rt.state.global.primary.take_recorded().is_empty(),
             "unfocused window must not publish from poll()"
         );
+    }
+
+    #[test]
+    fn macos_traffic_lights_do_not_overlap_ui() {
+        let lights = WINDOW_CHROME.traffic_light_rects().expect("macOS chrome has traffic lights");
+        let margin = 4.0;
+        let zone = [lights[0][0] - margin, lights[0][1] - margin, lights[2][0] + lights[2][2] + margin, lights[2][1] + lights[2][3] + margin];
+        let inset = WINDOW_CHROME.titlebar_inset();
+        let assert_no_overlap = |rt: &rune::Runtime<App>, label: &str| {
+            let mut hits = Vec::new();
+            for e in rt.elements() {
+                let drawn = e.text.is_some() || matches!(e.role, "icon" | "button" | "textbox");
+                let v = e.visible;
+                let (x1, y1) = (v[0] + v[2], v[1] + v[3]);
+                if drawn && e.opacity > 0.01 && v[2] > 0.0 && v[3] > 0.0 && v[0] < zone[2] && x1 > zone[0] && v[1] < zone[3] && y1 > zone[1] {
+                    hits.push(format!("{} at {:?}", e.path, v));
+                }
+            }
+            assert!(hits.is_empty(), "{label}: elements overlap macOS traffic lights ({zone:?}): {hits:?}");
+        };
+        let rect_of = |rt: &rune::Runtime<App>, key: &str| {
+            rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).map(|e| e.visible)
+        };
+
+        // 1. Desktop with sidebar open and macOS titlebar inset.
+        let mut s = sample("welcome");
+        s.global.viewport_w = 1120.0;
+        let mut rt = rune::Runtime::new(s, view, (1120.0, 720.0), rune::Env::default());
+        rt.set_titlebar_inset(inset);
+        rt.frame(0.0);
+        assert_no_overlap(&rt, "desktop sidebar open");
+        let pane_left = rect_of(&rt, "pane-left").expect("pane-left");
+        let half_pages = rect_of(&rt, "half-pages").expect("half-pages");
+        assert!(pane_left[1] >= rune_kit::shell::TOOLBAR_HEIGHT, "pane-left below titlebar band: {pane_left:?}");
+        assert!((pane_left[1] - half_pages[1]).abs() < 0.5, "ribbon and sidebar top icons align: {pane_left:?} vs {half_pages:?}");
+
+        // 2. Desktop with sidebar closed and macOS titlebar inset.
+        rt.update(|s, _| s.global.sidebar.toggle());
+        rt.frame(1.0);
+        assert_no_overlap(&rt, "desktop sidebar closed");
+
+        // 3. Desktop without traffic lights (Linux, Windows, Wasm, macOS full screen): sidebar tabs reclaim top band.
+        rt.update(|s, _| s.global.sidebar.toggle());
+        rt.set_titlebar_inset(0.0);
+        rt.frame(2.0);
+        let pane_left_no_inset = rect_of(&rt, "pane-left").expect("pane-left without inset");
+        let half_pages_no_inset = rect_of(&rt, "half-pages").expect("half-pages without inset");
+        assert!(pane_left_no_inset[1] < 16.0, "pane-left starts near top when inset is 0: {pane_left_no_inset:?}");
+        assert!((pane_left_no_inset[1] - half_pages_no_inset[1]).abs() < 0.5, "ribbon and sidebar align when inset is 0");
+
+        // 4. Narrow/mobile viewport with macOS titlebar inset (drawer closed and left drawer open).
+        let mut s_mob = sample("welcome");
+        s_mob.global.viewport_w = 700.0;
+        let mut rt_mob = rune::Runtime::new(s_mob, view, (700.0, 600.0), rune::Env::default());
+        rt_mob.set_titlebar_inset(inset);
+        rt_mob.frame(0.0);
+        assert_no_overlap(&rt_mob, "mobile drawer closed");
+        rt_mob.update(|s, _| s.global.mobile_drawer = Some(MobileDrawer::Left));
+        rt_mob.frame(0.1);
+        assert_no_overlap(&rt_mob, "mobile left drawer open");
+        let mob_half_pages = rect_of(&rt_mob, "half-pages").expect("mobile half-pages");
+        assert!(mob_half_pages[1] >= rune_kit::shell::TOOLBAR_HEIGHT, "mobile sidebar tabs below titlebar: {mob_half_pages:?}");
+
+        // 5. Narrow/mobile drawer without inset keeps sidebar tabs on screen (never pulled off-screen).
+        rt_mob.set_titlebar_inset(0.0);
+        rt_mob.frame(0.2);
+        let mob_half_pages_0 = rect_of(&rt_mob, "half-pages").expect("mobile half-pages without inset");
+        assert!(mob_half_pages_0[1] >= 0.0, "mobile sidebar tabs visible when inset is 0: {mob_half_pages_0:?}");
+
+        // 6. Login screen with macOS titlebar inset.
+        let mut rt_login = rune::Runtime::new(init(), view, (640.0, 400.0), rune::Env::default());
+        rt_login.set_titlebar_inset(inset);
+        rt_login.frame(0.0);
+        assert_no_overlap(&rt_login, "login screen");
+        assert!(rect_of(&rt_login, "login-titlebar").is_some(), "login screen has drag titlebar");
     }
 }
 
