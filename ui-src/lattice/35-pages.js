@@ -263,9 +263,10 @@
     // open, and an explicit open must always land (see the head comment).
     // The flag is not the body, though: the comments switch takes it from
     // this answer whatever was typed meanwhile, or it stays unknown.
-    if (painted && src.value !== shown) {
+    const wrEd = wrLive() && wr.editing && wr.editing();
+    if (painted && (src.value !== shown || dirty || wrEd)) {
       if (current === name && typeof d.comments === 'boolean') cmtShow(name, d.comments);
-      //  typed on the paint: the fresh answer settles it (reconcileFresh)
+      //  typed on the paint, or actively editing a cell: settle without remounting
       reconcileFresh(name, shown, d);
       return true;
     }
@@ -1101,7 +1102,14 @@
     if (await offGet(name)) return;
     if (!d || typeof d.body !== 'string' || typeof painted !== 'string') return;
     if (current !== name || mode === 'know' || grubPath) return;
-    if (wrLive() && wr.editing && wr.editing()) return;
+    if (wrLive() && wr.editing && wr.editing()) {
+      if (d.body === (painted || '\n')) {
+        curRev = isRev(d.rev) ? d.rev : null;
+        shipText.set(name, d.body);
+      }
+      return;
+    }
+    if (dirty && src.value === painted && d.body !== (painted || '\n')) return;
     curRev = isRev(d.rev) ? d.rev : null;
     shipText.set(name, d.body);
     if (d.body === (painted || '\n')) return;   // an empty paint is the ship's one newline
@@ -1450,6 +1458,12 @@
     // The 2s debounce still fires. It just reports instead of writing, so the
     // moment you stop typing you can see the edit is not yet on the ship.
     if (grubPath) { if (dirty) st('unsaved, Ctrl+S to save'); return; }
+    //  Do not force-commit and clear a cell the user is actively typing in.
+    //  Defer background autosave until the cell edit finishes.
+    if (hiding !== true && wrLive() && wr.editing && wr.editing()) {
+      if (dirty) { clearTimeout(autoTimer); autoTimer = setTimeout(autosave, 2000); }
+      return;
+    }
     //  Refused: the buffer lacks the edit in progress, but holds every edit
     //  already written, and those must not wait on a field that is in use
     //  (a phone may end the tab). So it goes out, or into the queue, as it

@@ -7181,6 +7181,7 @@ fn sync_sheet(s: &mut App) {
     // a sheet just added is the one shown, with no cell of the old one picked
     let want = old.as_ref().and_then(|v| v.want);
     let repick = old.as_ref().is_some_and(|v| v.repick);
+    let active_edit = old.as_ref().is_some_and(|v| v.editing_cell || (v.cursor.is_some() && v.entry.text != v.entry_was));
     let (at, cursor, range_end) = (
         want.or(old.as_ref().map(|v| v.at)).unwrap_or(0).min(sheets.len() - 1),
         if want.is_some() { None } else { old.as_ref().and_then(|v| v.cursor) },
@@ -7232,9 +7233,19 @@ fn sync_sheet(s: &mut App) {
         last_click: None,
         viewport_h,
     });
-    if let (true, Some((r, c))) = (repick, cursor) {
+    if let (true, false, Some((r, c))) = (repick, active_edit, cursor) {
         reload_sheet_entry(s, r, c);
     }
+}
+
+/// Whether the user is actively typing or editing a cell in the open spreadsheet.
+fn sheet_editing(s: &App) -> bool {
+    s.open.as_ref().is_some_and(|p| {
+        p.kind == "fods"
+            && s.sheet.as_ref().is_some_and(|v| {
+                v.name == p.name && (v.editing_cell || v.entry.focused || (v.cursor.is_some() && v.entry.text != v.entry_was))
+            })
+    })
 }
 
 /// Whether the open spreadsheet can be edited (writable page, not tracked-changes, and <= 2 MB).
@@ -15002,7 +15013,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     write(s);
                 }
                 // the open page follows any write made elsewhere (including lower-rev recreate or kind change), unless it is being edited
-                if !s.editing && !away
+                if !s.editing && !sheet_editing(s) && !away
                     && let Some(fresh) = s.open.as_ref().and_then(|p| s.cache.get(&p.name).filter(|c| page_diverged(p, c))).cloned() {
                         s.open = Some(fresh);
                     }
@@ -15096,7 +15107,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 s.cache.insert(p.name.clone(), p.clone());
                 // shown when it is the page on screen, or the one waited for
                 let waited = s.want.as_deref() == Some(p.name.as_str());
-                if !s.editing && (waited || s.open.as_ref().is_some_and(|o| o.name == p.name)) && s.remote.is_none() {
+                if !s.editing && !sheet_editing(s) && (waited || s.open.as_ref().is_some_and(|o| o.name == p.name)) && s.remote.is_none() {
                     if waited {
                         s.files.expand_to(&p.name);
                         s.files.select(&p.name);
@@ -36223,6 +36234,77 @@ mod tests {
         s.sheet.as_mut().unwrap().entry.text = "blocked".into();
         assert!(!commit_cell_in_place(&mut s));
         assert_eq!(s.open.as_ref().unwrap().body, huge);
+    }
+
+    #[test]
+    fn sheet_refresh_does_not_wipe_active_cell_edit() {
+        let mut s = sample("welcome");
+        let mut tx = Tx::default();
+        let initial = calc::enter(sheet::BLANK_FODS, 0, 0, 0, "10").unwrap().body;
+        let remote = calc::enter(&initial, 0, 0, 1, "99").unwrap().body;
+        let page_v1 = Page { name: "budget".into(), body: initial.clone(), kind: "fods".into(), rev: 1 };
+        let page_v2 = Page { name: "budget".into(), body: remote.clone(), kind: "fods".into(), rev: 2 };
+        s.cache.insert("budget".into(), page_v1.clone());
+        s.open = Some(page_v1.clone());
+        sync_sheet(&mut s);
+
+        // User starts typing in cell A1.
+        pick_cell(&mut s, 0, 0);
+        start_sheet_edit(&mut s, Some("=SUM(A2:A"), &mut tx);
+        assert!(sheet_editing(&s));
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=SUM(A2:A");
+
+        // 1. Background page_req refresh lands while typing: s.open and active cell text must stay intact.
+        let p2 = page_v2.clone();
+        s.page_req.request((), move |()| Ok(p2));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while s.page_req.is_pending() && std::time::Instant::now() < deadline {
+            poll(&mut s, 0.0, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        poll(&mut s, 0.0, &mut tx);
+        assert_eq!(s.open.as_ref().unwrap().rev, 1, "page_req must not replace open sheet while editing a cell");
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=SUM(A2:A", "typed cell text must survive page_req");
+        assert!(s.sheet.as_ref().unwrap().editing_cell);
+
+        // 2. Background tree_req refresh lands with rev 2 while typing: s.open and active cell text must stay intact.
+        let nodes = vec![Node { path: "budget".into(), page: true, kind: "fods".into(), rev: 2, body: Some(remote.clone()), ..Node::default() }];
+        s.tree_req.request((), move |()| Ok(api::Dump { nodes, since: "2".into() }));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while s.tree_req.is_pending() && std::time::Instant::now() < deadline {
+            poll(&mut s, 0.0, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        poll(&mut s, 0.0, &mut tx);
+        assert_eq!(s.open.as_ref().unwrap().rev, 1, "tree_req must not replace open sheet while editing a cell");
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=SUM(A2:A", "typed cell text must survive tree_req");
+        assert!(s.sheet.as_ref().unwrap().editing_cell);
+
+        // 3. Even if sync_sheet runs with repick=true during an active cell edit, it must not wipe entry.
+        s.sheet.as_mut().unwrap().repick = true;
+        s.sheet.as_mut().unwrap().rev = u64::MAX;
+        sync_sheet(&mut s);
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=SUM(A2:A", "sync_sheet must not reload entry during active edit");
+        assert!(s.sheet.as_ref().unwrap().editing_cell);
+
+        // 4. Once editing finishes (Escape / unfocused & clean), a background page_req DOES update s.open.
+        {
+            let v = s.sheet.as_mut().unwrap();
+            v.entry = TextEdit::new(v.entry_was.as_str());
+            v.editing_cell = false;
+            v.entry.focused = false;
+        }
+        assert!(!sheet_editing(&s));
+        let p2 = page_v2.clone();
+        s.page_req.request((), move |()| Ok(p2));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while s.page_req.is_pending() && std::time::Instant::now() < deadline {
+            poll(&mut s, 0.0, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        poll(&mut s, 0.0, &mut tx);
+        assert_eq!(s.open.as_ref().unwrap().rev, 2, "page_req should update open sheet once cell edit ends");
+        assert_eq!(s.sheet.as_ref().unwrap().sheets[0].rows[0][1], "99");
     }
 
     #[test]

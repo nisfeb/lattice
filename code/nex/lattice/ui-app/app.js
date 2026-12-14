@@ -4,7 +4,7 @@
 // the served writer.js's hash (build-ui.mjs, 26-writer.js)
 const WRITER_H = '0v1.oeihn.h47ui.s0kd2.qk8a7.9s5i7';
 // and sheet.js's, the spreadsheet editor (26-writer.js)
-const SHEET_H = '0vn4nb7.a78dr.co17h.6mnuh.sls6l';
+const SHEET_H = '0v5.21aqa.lt49r.igcl5.j38bu.s04hc';
 // and map.js's, the map view (26-writer.js)
 const MAP_H = '0v2.qvi4q.9l1pi.jq76v.0pi55.tqmdd';
 // and scad.js's, the 3D pane of scad pages (26-scad.js)
@@ -1493,7 +1493,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   let deletedHere = null;
   const DELETED_NOTE = 'this page was deleted elsewhere — save to recreate it';
   let mode = 'pages';      // 'know' while a memory is in front (95-know.js)
-  window.__latUnsaved = () => !writerSync() || dirty === true
+  window.__latUnsaved = () => (wrLive() && wr.editing && wr.editing())
+    || !writerSync() || dirty === true
     || allTabs().some((t) => t !== activeTab && t.snap && t.snap.dirty)
     || skUnsaved();
   let everTyped = false;
@@ -6827,7 +6828,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       return;
     }
     if (d.link) { linkSeen(name, true); linkStale.delete(name); linkCf.delete(name); }
-    if (painted && src.value !== shown) {
+    const wrEd = wrLive() && wr.editing && wr.editing();
+    if (painted && (src.value !== shown || dirty || wrEd)) {
       if (current === name && typeof d.comments === 'boolean') cmtShow(name, d.comments);
       reconcileFresh(name, shown, d);
       return true;
@@ -7336,7 +7338,14 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (await offGet(name)) return;
     if (!d || typeof d.body !== 'string' || typeof painted !== 'string') return;
     if (current !== name || mode === 'know' || grubPath) return;
-    if (wrLive() && wr.editing && wr.editing()) return;
+    if (wrLive() && wr.editing && wr.editing()) {
+      if (d.body === (painted || '\n')) {
+        curRev = isRev(d.rev) ? d.rev : null;
+        shipText.set(name, d.body);
+      }
+      return;
+    }
+    if (dirty && src.value === painted && d.body !== (painted || '\n')) return;
     curRev = isRev(d.rev) ? d.rev : null;
     shipText.set(name, d.body);
     if (d.body === (painted || '\n')) return;   // an empty paint is the ship's one newline
@@ -7587,6 +7596,10 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   });
   async function autosave(hiding) {
     if (grubPath) { if (dirty) st('unsaved, Ctrl+S to save'); return; }
+    if (hiding !== true && wrLive() && wr.editing && wr.editing()) {
+      if (dirty) { clearTimeout(autoTimer); autoTimer = setTimeout(autosave, 2000); }
+      return;
+    }
     const whole = writerSync();
     if (curFolder || !dirty || viewingRev !== null) return;
     if (!current && mode === 'know') return;
@@ -8706,7 +8719,13 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (scadOn()) return;
     try {
       if (pkind.value === 'html') { prevDoc(withPreviewScrollbars(src.value)); return; }
-      if (isRich(kindNow())) { writerSync(); prevDoc(withPreviewScrollbars(richLib(kindNow()).show(src.value))); return; }
+      if (isRich(kindNow())) {
+        const activeCell = wrLive() && wr.editing && wr.editing();
+        if (!activeCell) writerSync();
+        const body = activeCell && wr.text ? wr.text() : src.value;
+        prevDoc(withPreviewScrollbars(richLib(kindNow()).show(body)));
+        return;
+      }
       const tasks = taskLive();
       const body = localBody(tasks);
       prevDoc(localShell(previewFit()) + body + (tasks ? TASK_JS : ''));
@@ -13346,7 +13365,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       const bootShown = pname.value;
       loadTree().then(() => {
         const touched = current !== bootCurrent || curFolder !== null || dirty || everTyped
-          || activeTab !== bootTab || pname.value !== bootShown;
+          || activeTab !== bootTab || pname.value !== bootShown
+          || (wrLive() && wr.editing && wr.editing());
         if (touched) {
           legacyCheck();
           sideScripts();
