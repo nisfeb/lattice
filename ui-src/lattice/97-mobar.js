@@ -123,7 +123,7 @@
     // the Files toolbar's new page, with no question (newBlank)
     mitem('mb-new', 'plus', 'New page', () => newBlank());
     mitem('mb-search', 'search', 'Search', () => qOpen());
-    mitem('mb-brief', 'cal', "Today's brief", (ev) => openBrief(ev));
+    mitem('mb-brief', 'cal', "Today's page", (ev) => openBrief(ev));
     const tabsw = mitem('mtabsw', 'tabs', 'Open tabs', () => {
       if (sheet.hidden) sheetPaint();
       sheet.hidden = !sheet.hidden;

@@ -264,7 +264,7 @@ function panel() {
     'prevBlank', 'markCurrent', 'setCtlLabels', 'loadKnow', 'loadTree', 'sync', 'paintLocal',
     'resetPanels', 'drawersClose', 'queueSave', 'tabLanded', 'flushPending', 'renderKnowChips',
     'renderKnowTree', 'recentsDrop', 'paintShareCopy', 'paintVia', 'orreryShow', 'refreshSensitive',
-    'loadPerms', 'permSave', 'tabsRemap', 'save']) ctx[f] = () => {};
+    'loadPerms', 'permSave', 'tabsRemap', 'save', 'revealKnow']) ctx[f] = () => {};
   vm.runInNewContext([setOpen, flush, show, src, know, select, mv, restore].join('\n') +
     '\nthis.__t = { hold: () => knowHold, pickKnowFolder, applyKnow, saveKnow, deleteKnow,'
     + ' setMode, selectFolder, flushNoAsk, knowRestore };', ctx);

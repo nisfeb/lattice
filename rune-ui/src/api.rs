@@ -4295,6 +4295,9 @@ pub struct Prefs {
     /// Whether the Knowledge sidebar tag chips cloud is expanded (expanded by default).
     #[serde(default = "default_true")]
     pub know_tags_open: bool,
+    /// Whether the Knowledge (agent memory) tab is shown in the sidebar even when empty.
+    #[serde(default)]
+    pub show_know: bool,
     /// Optional local or custom Mapbox tile proxy URL (for example `http://127.0.0.1:8090/tile`
     /// or a template containing `{style}`, `{z}`, `{x}`, `{y}`). Kept on this computer.
     #[serde(default)]
@@ -4341,6 +4344,7 @@ impl Default for Prefs {
             last_dropped_job: String::new(),
             legacy_done: false,
             know_tags_open: true,
+            show_know: false,
             tile_proxy: String::new(),
             of: String::new(),
             ship: String::new(),
@@ -5276,17 +5280,46 @@ impl Conn {
         self.call("POST", &format!("folder-seen?host={}&path={}&key={}", enc(host), enc(path), enc(key)), Some("")).map(drop)
     }
 
-    /// Whether `/apps/orrery` is installed on this ship (`GET /apps/orrery/api/version` -> 200).
+    /// Whether `/apps/orrery` is installed and configured/used on this ship.
+    /// Checks `/apps/lattice/orrery-status` first so an uninstalled or unused
+    /// orrery stays hidden for new users without probing `/apps/orrery`. On
+    /// older desks without `orrery-status`, falls back to `/apps/orrery/api/version`
+    /// and requires a 200 JSON object (never an HTML fallback or login redirect).
     pub fn orrery_present(&self) -> bool {
+        let status_url = format!("{}/apps/lattice/orrery-status", self.url);
+        if let Some((installed, used)) = self.get_orrery_status(&status_url)
+            && (!installed || !used)
+        {
+            return false;
+        }
         let full = format!("{}/apps/orrery/api/version", self.url);
         #[cfg(target_arch = "wasm32")]
         {
-            web::request("GET", &full, None, None, None).is_ok_and(|(code, _)| code == 200)
+            web::request("GET", &full, None, None, None).is_ok_and(|(code, body)| code == 200 && is_json_object(&body))
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            ship_agent().get(&full).timeout(Duration::from_secs(10)).set("cookie", &self.cookie).call().is_ok_and(|r| r.status() == 200)
+            ship_agent()
+                .get(&full)
+                .timeout(Duration::from_secs(10))
+                .set("cookie", &self.cookie)
+                .call()
+                .is_ok_and(|r| r.status() == 200 && read_text(r, ANSWER_LIMIT).is_ok_and(|b| is_json_object(&b)))
         }
+    }
+
+    fn get_orrery_status(&self, full: &str) -> Option<(bool, bool)> {
+        #[cfg(target_arch = "wasm32")]
+        let body = web::request("GET", full, None, None, None).ok().and_then(|(code, b)| (code == 200).then_some(b))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let body = ship_agent()
+            .get(full)
+            .timeout(Duration::from_secs(10))
+            .set("cookie", &self.cookie)
+            .call()
+            .ok()
+            .and_then(|r| (r.status() == 200).then(|| read_text(r, ANSWER_LIMIT).ok()).flatten())?;
+        parse_orrery_status(&body)
     }
 
     /// A page's status in orrery (`GET /apps/orrery/api/follow?path=...`).
@@ -7358,6 +7391,20 @@ pub fn enc(s: &str) -> String {
             _ => format!("%{b:02X}"),
         })
         .collect()
+}
+
+/// Parses `GET /apps/lattice/orrery-status` JSON (`{"installed":bool,"used":bool}`).
+pub(crate) fn parse_orrery_status(text: &str) -> Option<(bool, bool)> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let obj = v.as_object()?;
+    let installed = obj.get("installed")?.as_bool()?;
+    let used = obj.get("used")?.as_bool()?;
+    Some((installed, used))
+}
+
+/// Whether `text` parses as a JSON object (rejects HTML fallbacks and login redirects).
+pub(crate) fn is_json_object(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_object())
 }
 
 #[cfg(test)]
@@ -10203,5 +10250,20 @@ mod tests {
         assert_eq!(dump.nodes[0].path, "notes/a");
         assert_eq!(dump.nodes[0].body.as_deref(), Some("hello"));
         assert!(now_millis() > 0);
+    }
+
+    #[test]
+    fn orrery_status_and_json_object_validation() {
+        assert_eq!(parse_orrery_status(r#"{"installed":false,"used":false}"#), Some((false, false)));
+        assert_eq!(parse_orrery_status(r#"{"installed":true,"used":false}"#), Some((true, false)));
+        assert_eq!(parse_orrery_status(r#"{"installed":true,"used":true}"#), Some((true, true)));
+        assert_eq!(parse_orrery_status("<html>login</html>"), None);
+        assert_eq!(parse_orrery_status("{}"), None);
+
+        assert!(is_json_object(r#"{"version":151}"#));
+        assert!(is_json_object("{}"));
+        assert!(!is_json_object("<!doctype html><html>login</html>"));
+        assert!(!is_json_object("[1,2,3]"));
+        assert!(!is_json_object(""));
     }
 }

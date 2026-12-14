@@ -388,6 +388,7 @@
   // open that called it then paints its document.
   function setMode(m) {
     mode = m;
+    if (m === 'know' && typeof revealKnow === 'function') revealKnow();
     curKind = null;
     exitGrub();                      // Save must stop pointing at an app file
     exitRev();                       // else readOnly leaks into the memory editor
@@ -523,6 +524,6 @@
     $('ktrash').setAttribute('aria-pressed', on ? 'true' : 'false');
     if (on) loadTrash();
   };
-  clickAction('knew', 'New memory', 'Knowledge toolbar');
-  clickAction('ktidy', 'Tidy memories', 'Knowledge toolbar');
-  clickAction('ktrash', 'Memory trash', 'Knowledge toolbar');
+  clickAction('knew', 'New memory', 'Knowledge toolbar', undefined, knowShown);
+  clickAction('ktidy', 'Tidy memories', 'Knowledge toolbar', undefined, knowShown);
+  clickAction('ktrash', 'Memory trash', 'Knowledge toolbar', undefined, knowShown);

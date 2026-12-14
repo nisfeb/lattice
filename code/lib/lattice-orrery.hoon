@@ -287,4 +287,30 @@
   =/  then=@da  (year [[& y] mo [d h mi s ~]])
   ?:  (gth then now)  &
   (lth (sub now then) win)
+::  +world-has-text: does an orrery world.json carry a non-empty text
+::  digest? An empty object or blank text means orrery has not produced
+::  a digest yet.
+++  world-has-text
+  |=  wj=(unit json)
+  ^-  ?
+  ?.  ?=([~ %o *] wj)  |
+  =/  tx=(unit json)  (~(get by p.u.wj) 'text')
+  ?.  ?=([~ %s *] tx)  |
+  !=('' p.u.tx)
+::  +orrery-used: is orrery configured and in use on this ship? An
+::  installed but unused orrery (no world digest, no briefs or reviews,
+::  no mirrored map, no travel token, and no mirror history) stays hidden
+::  from new users.
+++  orrery-used
+  |=  [installed=? world=? briefs=? reviews=? map=? token=? synced=?]
+  ^-  ?
+  &(installed |(world briefs reviews map token synced))
+::  +orrery-status-json: JSON body for GET /apps/lattice/orrery-status.
+++  orrery-status-json
+  |=  [installed=? used=?]
+  ^-  json
+  %-  pairs:enjs:format
+  :~  ['installed' b+installed]
+      ['used' b+&(installed used)]
+  ==
 --

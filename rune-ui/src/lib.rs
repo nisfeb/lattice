@@ -19514,7 +19514,7 @@ fn settings_more(s: &App, st: &Settings, k: &Kit) -> El {
         .w_full()
         .gap(6.0)
         .child(head("Map tiles"))
-        .child(muted("Map pages draw their features on Mapbox's base maps. Your ship fetches each tile with your own Mapbox token and passes it on without keeping it, so Mapbox sees your ship and not this computer. With no token here, the one set in orrery is used. With neither, maps draw on a plain grid."))
+        .child(muted("Map pages draw their features on Mapbox's base maps. Your ship fetches each tile with your own Mapbox token and passes it on without keeping it, so Mapbox sees your ship and not this computer. Without a token, maps draw on a plain grid."))
         .child(text(st.tiles.as_ref().map_or("Checking\u{2026}", api::tiles_say).to_owned()).key("tiles-state").font(k.ty.small).color(c.text_base).wrap())
         .child(TextInput::new(&st.map_token).label("Mapbox token").placeholder("pk\u{2026}").secure().on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").map_token).build(k).w_full().key("tiles-token"))
         .child(row().gap(4.0).child(small("Save".into(), "tiles-save", || SetAct::Token(true))).child(small("Remove".into(), "tiles-remove", || SetAct::Token(false))))
@@ -20478,6 +20478,11 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
             save_prefs(s);
         }).build(k).key("auto-merge"))
         .child(text("When a page changes elsewhere in other sections while you edit, merge it in automatically.").font(k.ty.small).color(c.text_muted).wrap())
+        .child(Switch::new(s.prefs.show_know).label("Show Knowledge tab").on_toggle(|s: &mut App| {
+            s.prefs.show_know = !s.prefs.show_know;
+            save_prefs(s);
+        }).build(k).key("show-know"))
+        .child(text("Show the agent memory store and skills tab in the sidebar.").font(k.ty.small).color(c.text_muted).wrap())
         .child(el().w_full().padding(10.0).radius(k.radius.md).fill(c.layer_01).child(text("The quick brown fox jumps over the lazy dog \u{b7} 0123456789 \u{b7} il1 O0 \u{b7} |= ^- @ud").key("font-sample").font(sample).color(c.text_base).wrap()));
     // what is worn is chosen here as on the web client's settings page. Themes themselves are made there or in Talon
     let worn = &s.prefs.worn;
@@ -20927,7 +20932,8 @@ fn usable(s: &App, id: &str) -> bool {
         "comments" => own && !s.memory,
         "find" => page && find_where(s) != FindIn::Nothing,
         "reload" | "map-token" | "explorer" | "open-grub" => s.conn.is_some(),
-        "skills" => s.conn.is_some() || s.sample,
+        "half" => s.prefs.show_know || s.memory || !s.other.1.is_empty(),
+        "skills" => (s.conn.is_some() || s.sample) && (s.prefs.show_know || s.memory || !s.other.1.is_empty()),
         "conflicts" => !conflicts::list(page_names(s)).is_empty() || s.conflicts_open,
         "ships" => s.conn.is_some() && !cfg!(target_arch = "wasm32"),
         "map-base" => own && !s.editing && s.map.as_ref().is_some_and(|m| s.open.as_ref().is_some_and(|p| p.name == m.name)),
@@ -24916,7 +24922,6 @@ fn ribbon_go(s: &mut App, go: ribbon::Go, tx: &mut Tx) {
                 tx.focus_when_shown(FIELD, false);
             }
         }
-        Go::Browser => go_browser(s),
         Go::Forum => go_forum(s),
         Go::Inbox => go_inbox(s),
         Go::Conflicts => go_conflicts(s),
@@ -24938,7 +24943,6 @@ fn ribbon_go(s: &mut App, go: ribbon::Go, tx: &mut Tx) {
 /// over its leading corner (a Mac's traffic lights).
 fn ribbon_view(s: &App, k: &Kit, top: f32) -> El {
     let items = ribbon::items(ribbon::Showing {
-        shared: s.shared_open,
         forum: s.forum.is_some(),
         inbox: s.inbox,
         conflicts: s.conflicts_open,
@@ -24994,7 +24998,7 @@ fn sidebar(s: &App, k: &Kit) -> El {
         None if s.memory => head::Half::Knowledge,
         None => head::Half::Files,
     };
-    for tab in head::tabs(front, pages, knows) {
+    for tab in head::visible_tabs(front, pages, knows, s.prefs.show_know) {
         let (on, what, memory) = (tab.on, tab.what, s.memory);
         let mut b = IconButton::new(tab.icon).control_size(ControlSize::Large).variant(if on { IconButtonVariant::Neutral } else { IconButtonVariant::GhostMuted }).label(tab.said).help(tab.name);
         if let Some(keys) = tab.keys {

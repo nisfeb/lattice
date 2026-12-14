@@ -29,7 +29,7 @@
   const action = (a) => { ACTIONS.push(a); };
   const actionHome = (id) => document.querySelector('[data-action="' + CSS.escape(id) + '"]');
   // the common case: the home is one element, and running is clicking it
-  const clickAction = (id, name, home, keys) => action({ id, name, home, keys,
+  const clickAction = (id, name, home, keys, when) => action({ id, name, home, keys, when,
     run: () => { const b = actionHome(id); if (b) b.click(); } });
 
   // [id, icon, name, keys] per pane tab. Their sections are filled by the
@@ -104,10 +104,32 @@
   // default rather than leaving the pane blank. Showing a section announces
   // it (lat-pane on document, detail {side, id}), so a section that loads
   // its list lazily (Knowledge, Bookmarks) fetches when it is first seen.
+  // Knowledge (agent memory) stays hidden from the initial view for new users
+  // until enabled in Settings (localStorage.latShowKnow === '1') or opened
+  // directly (?view=know or a memory tab).
+  let knowForced = false;
+  function knowShown() {
+    if (knowForced) return true;
+    try { if (localStorage.latShowKnow === '1') return true; } catch {}
+    try { if (new URLSearchParams(location.search).get('view') === 'know') return true; } catch {}
+    return false;
+  }
+  function syncKnowTab() {
+    const b = document.querySelector('#ltabs [data-pt="know"]');
+    if (!b) return;
+    const show = knowShown();
+    b.hidden = !show;
+    if (!show && paneShows('l', 'know')) paneTab('l', 'files');
+  }
+  function revealKnow() {
+    knowForced = true;
+    syncKnowTab();
+  }
   const TABKEY = { l: 'appLTab', r: 'appRTab' };
   const TABDEF = { l: 'files', r: 'page' };
   function paneTab(side, id) {
     if (!PANES[side].some((p) => p[0] === id)) id = TABDEF[side];
+    if (side === 'l' && id === 'know' && !knowShown()) id = TABDEF[side];
     for (const b of document.querySelectorAll('#' + side + 'tabs [data-pt]')) {
       const on = b.dataset.pt === id;
       b.classList.toggle('on', on);
@@ -175,6 +197,10 @@
       b.onclick = () => paneTab(side, b.dataset.pt);
     paneTab(side, localStorage[TABKEY[side]]);
   }
+  syncKnowTab();
+  window.addEventListener('storage', (e) => {
+    if (!e.key || e.key === 'latShowKnow') syncKnowTab();
+  });
   $('treet').onclick = () => paneOpen('l');
   $('ctlt').onclick = () => paneOpen('r');
   paintPanes();
@@ -238,4 +264,4 @@
   }
 
   // for the browser suites, which cannot reach this scope
-  window.latShell = { paneTab, paneOpen, ribbonAdd, drawer };
+  window.latShell = { paneTab, paneOpen, ribbonAdd, drawer, knowShown, syncKnowTab, revealKnow };
