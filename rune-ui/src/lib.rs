@@ -559,6 +559,15 @@ struct SheetSnap {
     range_end: Option<(usize, usize)>,
 }
 
+/// The last cell or range reference inserted by clicking a cell while editing a `=` formula.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FormulaRef {
+    start: usize,
+    end: usize,
+    text: String,
+    anchor: (usize, usize),
+}
+
 /// A spreadsheet page on screen: its sheets, the one showing, and the grid's state.
 struct SheetView {
     name: String,
@@ -581,6 +590,8 @@ struct SheetView {
     entry: TextEdit,
     /// What the bar held when the cell was picked: its text, or its formula as typed.
     entry_was: String,
+    /// Active click-inserted formula reference span for replacement or Shift+click range extension.
+    formula_ref: Option<FormulaRef>,
     /// The formulas a change reached that could not be worked out here: sheet, row, column.
     /// They keep the values they had, until a later change works them out.
     stale: std::collections::BTreeSet<(usize, usize, usize)>,
@@ -7190,13 +7201,13 @@ fn sync_sheet(s: &mut App) {
         if want.is_some() { String::new() } else { old.as_ref().map_or(String::new(), |v| v.entry_was.clone()) },
         if own_save { old.as_ref().map_or_else(Default::default, |v| v.stale.clone()) } else { Default::default() },
     );
-    let (undo, redo, last_saved, clip, entry, editing_cell, viewport_h) = match old {
+    let (undo, redo, last_saved, clip, entry, editing_cell, formula_ref, viewport_h) = match old {
         Some(v) => {
             let (u, r, ls, cl) = if own_save { (v.undo, v.redo, v.last_saved, v.clip) } else { (Vec::new(), Vec::new(), None, None) };
-            let (ent, ed) = if want.is_some() { (TextEdit::new(""), false) } else { (v.entry, v.editing_cell) };
-            (u, r, ls, cl, ent, ed, v.viewport_h)
+            let (ent, ed, fref) = if want.is_some() { (TextEdit::new(""), false, None) } else { (v.entry, v.editing_cell, v.formula_ref) };
+            (u, r, ls, cl, ent, ed, fref, v.viewport_h)
         }
-        None => (Vec::new(), Vec::new(), None, None, TextEdit::new(""), false, std::rc::Rc::new(std::cell::Cell::new(0.0))),
+        None => (Vec::new(), Vec::new(), None, None, TextEdit::new(""), false, None, std::rc::Rc::new(std::cell::Cell::new(0.0))),
     };
     let looks = sheet::book(&p.body).ok().map(|b| {
         let styles = styles::Styles::read(&p.body, b.null_date);
@@ -7221,6 +7232,7 @@ fn sync_sheet(s: &mut App) {
         range_end,
         editing_cell,
         entry_was,
+        formula_ref,
         stale,
         entry,
         undo,
@@ -7232,8 +7244,16 @@ fn sync_sheet(s: &mut App) {
         last_click: None,
         viewport_h,
     });
-    if let (true, Some((r, c))) = (repick, cursor) {
-        reload_sheet_entry(s, r, c);
+    if repick {
+        if let Some((r, c)) = cursor {
+            reload_sheet_entry(s, r, c);
+        } else if let Some(v) = &mut s.session.sheet {
+            v.entry = TextEdit::new("");
+            v.entry_was.clear();
+            v.editing_cell = false;
+            v.entry.focused = false;
+            v.formula_ref = None;
+        }
     }
 }
 
@@ -7376,10 +7396,169 @@ fn switch_sheet_tab(s: &mut App, idx: usize) {
             v.cursor = None;
             v.range_end = None;
             v.editing_cell = false;
+            v.formula_ref = None;
             v.entry = TextEdit::new("");
             v.entry_was.clear();
         }
     }
+}
+
+/// Formats a zero-based cell coordinate as an A1-style address (e.g., `(6, 1)` -> `"B7"`).
+fn sheet_cell_addr(r: usize, c: usize) -> String {
+    format!("{}{}", sheet::column_name(c), r + 1)
+}
+
+/// Formats a cell or rectangular range as an A1-style reference (e.g., `"B2:B7"`).
+fn sheet_range_addr(a: (usize, usize), b: (usize, usize)) -> String {
+    if a == b {
+        sheet_cell_addr(a.0, a.1)
+    } else {
+        format!("{}:{}", sheet_cell_addr(a.0.min(b.0), a.1.min(b.1)), sheet_cell_addr(a.0.max(b.0), a.1.max(b.1)))
+    }
+}
+
+/// Whether `fref` still matches the current caret and text in the formula editor.
+fn sheet_formula_ref_active(text: &str, sel_start: usize, sel_end: usize, fref: Option<&FormulaRef>) -> bool {
+    fref.is_some_and(|r| sel_start == sel_end && sel_start == r.end && text.get(r.start..r.end) == Some(r.text.as_str()))
+}
+
+/// Whether clicking a cell while editing `text` should insert or update a cell reference
+/// instead of committing and moving selection.
+fn sheet_wants_formula_ref(text: &str, sel_start: usize, sel_end: usize, fref: Option<&FormulaRef>) -> bool {
+    if !text.starts_with('=') {
+        return false;
+    }
+    if sheet_formula_ref_active(text, sel_start, sel_end, fref) {
+        return true;
+    }
+    let Some(before) = text.get(..sel_start) else { return false };
+    // Inside an unclosed string literal: not a cell reference position.
+    if before.bytes().filter(|&b| b == b'"').count() % 2 == 1 {
+        return false;
+    }
+    if sel_start < sel_end && sel_start >= 1 {
+        return true;
+    }
+    before
+        .trim_end()
+        .chars()
+        .last()
+        .is_some_and(|ch| matches!(ch, '=' | '(' | ',' | ';' | ':' | '+' | '-' | '*' | '/' | '^' | '&' | '<' | '>'))
+}
+
+/// Whether the spreadsheet is currently in formula click-to-reference mode.
+fn sheet_formula_pick_mode(v: &SheetView) -> bool {
+    if v.cursor.is_none() || !(v.editing_cell || v.entry.focused) {
+        return false;
+    }
+    let (a, b) = v.entry.range();
+    sheet_wants_formula_ref(&v.entry.text, a, b, v.formula_ref.as_ref())
+}
+
+/// Inserts or updates a cell/range reference in the active `=` formula when a cell is clicked.
+/// Returns `true` if the click was consumed by formula entry (keeping focus on `cell-entry`).
+fn insert_sheet_formula_ref(s: &mut App, r: usize, c: usize, extend: bool, tx: &mut Tx) -> bool {
+    if !sheet_editable(s) {
+        return false;
+    }
+    let Some(v) = &mut s.session.sheet else { return false };
+    if !sheet_formula_pick_mode(v) {
+        return false;
+    }
+    let r = r.min(sheet::MAX_ROWS - 1);
+    let c = c.min(sheet::MAX_COLS - 1);
+    let (r, c) = v.looks.as_ref().map_or((r, c), |(b, _)| b.merge_anchor(v.at, r, c));
+    // Clicking the cell being edited leaves formula entry open without aborting or self-referencing.
+    if !extend && v.cursor == Some((r, c)) {
+        v.editing_cell = true;
+        v.entry.focused = true;
+        tx.focus_when_shown("cell-entry", false);
+        return true;
+    }
+    let (sel_start, sel_end) = v.entry.range();
+    let active = sheet_formula_ref_active(&v.entry.text, sel_start, sel_end, v.formula_ref.as_ref());
+    let (start, end, anchor, ref_text) = if active {
+        let prev = v.formula_ref.as_ref().expect("checked active");
+        let anchor = if extend { prev.anchor } else { (r, c) };
+        let ref_text = if extend { sheet_range_addr(anchor, (r, c)) } else { sheet_cell_addr(r, c) };
+        (prev.start, prev.end, anchor, ref_text)
+    } else {
+        (sel_start, sel_end, (r, c), sheet_cell_addr(r, c))
+    };
+    v.entry.set_selection(start, end);
+    v.entry.insert(&ref_text);
+    let new_end = start + ref_text.len();
+    v.formula_ref = Some(FormulaRef { start, end: new_end, text: ref_text, anchor });
+    v.editing_cell = true;
+    v.entry.focused = true;
+    tx.focus_when_shown("cell-entry", false);
+    true
+}
+
+/// Recognizes spreadsheet undo (`Some(false)`) and redo (`Some(true)`) chords.
+fn sheet_undo_redo_key(ev: &KeyEvent) -> Option<bool> {
+    if ev.mods.alt {
+        return None;
+    }
+    let ctrl_z = ev.mods.ctrl && !ev.mods.cmd && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("z"));
+    if ev.is_command('z') || ctrl_z {
+        return Some(ev.mods.shift);
+    }
+    if ev.is_command('y') && !ev.mods.shift {
+        return Some(true);
+    }
+    None
+}
+
+/// Handles special keys inside the spreadsheet formula bar (`cell-entry`).
+fn sheet_entry_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key == Key::Escape && ev.mods == rune::Mods::default() {
+        if let Some(v) = &mut s.session.sheet {
+            v.entry = TextEdit::new(v.entry_was.as_str());
+            v.editing_cell = false;
+            v.formula_ref = None;
+            v.entry.focused = false;
+        }
+        tx.focus_when_shown("sheet-grid", false);
+        return true;
+    }
+    if ev.key == Key::Enter && ev.mods.shift && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) {
+        commit_cell_move(s, -1, 0, Some(tx));
+        return true;
+    }
+    if ev.key == Key::Tab && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) {
+        commit_cell_move(s, 0, if ev.mods.shift { -1 } else { 1 }, Some(tx));
+        return true;
+    }
+    if let Some(redo) = sheet_undo_redo_key(ev) {
+        if let Some(v) = &s.sheet {
+            let (u_len, r_len) = v.entry.history_len();
+            if (!redo && u_len > 0) || (redo && r_len > 0) {
+                if ev.is_command('z') || ev.is_command('y') {
+                    return false;
+                }
+                if let Some(v) = &mut s.session.sheet {
+                    if redo {
+                        v.entry.redo();
+                    } else {
+                        v.entry.undo();
+                    }
+                    v.formula_ref = None;
+                }
+                return true;
+            }
+        }
+        if redo {
+            sheet_redo(s);
+        } else {
+            sheet_undo(s);
+        }
+        if !s.sheet.as_ref().is_some_and(|v| v.entry.focused) {
+            tx.focus_when_shown("sheet-grid", false);
+        }
+        return true;
+    }
+    false
 }
 
 /// Picks a cell of the sheet showing, with its text ready to be typed over.
@@ -7413,6 +7592,7 @@ fn pick_cell_ex(s: &mut App, r: usize, c: usize, extend: bool) {
     v.cursor = Some((r, c));
     v.range_end = None;
     v.editing_cell = false;
+    v.formula_ref = None;
     // a cell with a formula shows the formula, as it is typed, and not what it came to
     let formula = sess.open.as_ref().and_then(|p| sheet::formula_at(&p.body, v.at, r, c)).map(|f| formula::to_user(&f));
     v.entry_was = formula.unwrap_or_else(|| v.sheets[v.at].rows.get(r).and_then(|row| row.get(c)).cloned().unwrap_or_default());
@@ -7434,9 +7614,13 @@ fn start_sheet_edit(s: &mut App, initial: Option<&str>, tx: &mut Tx) {
     }
     let Some(v) = &mut s.session.sheet else { return };
     v.editing_cell = true;
+    v.formula_ref = None;
     if let Some(typed) = initial {
-        v.entry = TextEdit::new(typed);
-        v.entry.set_selection(typed.len(), typed.len());
+        // Seed from the cell's prior text and replace via insert so Ctrl+Z in the entry restores it.
+        v.entry = TextEdit::new(v.entry_was.as_str());
+        let prior_len = v.entry.text.len();
+        v.entry.set_selection(0, prior_len);
+        v.entry.insert(typed);
     } else {
         let len = v.entry.text.len();
         v.entry.set_selection(len, len);
@@ -7462,6 +7646,7 @@ fn commit_cell_in_place(s: &mut App) -> bool {
     if v.entry.text == v.entry_was {
         if let Some(v) = &mut s.session.sheet {
             v.editing_cell = false;
+            v.formula_ref = None;
             v.entry.focused = false;
         }
         return true;
@@ -7484,6 +7669,7 @@ fn commit_cell_in_place(s: &mut App) -> bool {
                 v.stale.extend(got.stale);
                 v.entry_was = v.entry.text.clone();
                 v.editing_cell = false;
+                v.formula_ref = None;
                 v.entry.focused = false;
             }
             if got.body != p.body {
@@ -7541,6 +7727,7 @@ fn sheet_undo(s: &mut App) {
     if v.cursor.is_some() && v.entry.text != v.entry_was {
         v.entry = TextEdit::new(v.entry_was.as_str());
         v.editing_cell = false;
+        v.formula_ref = None;
         v.entry.focused = false;
         return;
     }
@@ -7550,6 +7737,7 @@ fn sheet_undo(s: &mut App) {
     v.cursor = prev.cursor;
     v.range_end = prev.range_end;
     v.editing_cell = false;
+    v.formula_ref = None;
     v.entry.focused = false;
     v.repick = true;
     if let Some(clip) = &mut v.clip {
@@ -7576,6 +7764,7 @@ fn sheet_redo(s: &mut App) {
     v.cursor = next.cursor;
     v.range_end = next.range_end;
     v.editing_cell = false;
+    v.formula_ref = None;
     v.entry.focused = false;
     v.repick = true;
     if let Some(clip) = &mut v.clip {
@@ -7908,16 +8097,12 @@ fn sheet_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let cmd = m.cmd || m.ctrl;
     // Ctrl/Cmd shortcuts
     if cmd && !m.alt {
-        if ev.is_command('z') {
-            if m.shift {
+        if let Some(redo) = sheet_undo_redo_key(ev) {
+            if redo {
                 sheet_redo(s);
             } else {
                 sheet_undo(s);
             }
-            return true;
-        }
-        if ev.is_command('y') && !m.shift {
-            sheet_redo(s);
             return true;
         }
         if ev.is_command('c') && !m.shift && v.cursor.is_some() {
@@ -8831,6 +9016,7 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
                 let sel = sheet_selection(v);
                 let row_on = sel.is_some_and(|(r1, _, r2, _)| (r1..=r2).contains(&i));
                 let editable = sheet_editable(s);
+                let formula_pick = editable && sheet_formula_pick_mode(v);
                 let mut r_el = row()
                     .key(format!("sheet-row-{i}"))
                     .role("row")
@@ -8881,10 +9067,14 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
                                 .w(span_w)
                                 .h(row_h)
                                 .cursor(rune::Cursor::Cell)
+                                .preserve_focus_on_press(formula_pick)
                                 .border_sides([0.0, 1.0, if is_bottom { 1.0 } else { 0.0 }, 0.0], rule)
                                 .label(format!("{}{}", sheet::column_name(ac), ar + 1))
                                 .on_press_tx(move |s: &mut App, tx: &mut Tx| {
                                     let shift = tx.mods().shift;
+                                    if insert_sheet_formula_ref(s, ar, ac, shift, tx) {
+                                        return;
+                                    }
                                     let now = api::now_millis();
                                     let dbl = !shift
                                         && s.sheet.as_ref().and_then(|v| v.last_click).is_some_and(|(lr, lc, t)| lr == ar && lc == ac && now.saturating_sub(t) < 450);
@@ -8968,11 +9158,15 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
                         .center_y()
                         .clip_soft(0.0)
                         .cursor(rune::Cursor::Cell)
+                        .preserve_focus_on_press(formula_pick)
                         .border_sides([0.0, 1.0, if span_r > 1 { 0.0 } else { 1.0 }, 0.0], rule)
                         .label(format!("{}{}", sheet::column_name(at), i + 1))
                         .child(words)
                         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
                             let shift = tx.mods().shift;
+                            if insert_sheet_formula_ref(s, i, at, shift, tx) {
+                                return;
+                            }
                             let now = api::now_millis();
                             let dbl = !shift
                                 && s.sheet.as_ref().and_then(|v| v.last_click).is_some_and(|(lr, lc, t)| lr == i && lc == at && now.saturating_sub(t) < 450);
@@ -9110,26 +9304,7 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
         })
         .on_edit(|s: &mut App| &mut s.sheet.as_mut().expect("a sheet is showing").entry)
         .on_submit(|s: &mut App, tx: &mut Tx| commit_cell_move(s, 1, 0, Some(tx)))
-        .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
-            if ev.key == Key::Escape && ev.mods == rune::Mods::default() {
-                if let Some(v) = &mut s.session.sheet {
-                    v.entry = TextEdit::new(v.entry_was.as_str());
-                    v.editing_cell = false;
-                    v.entry.focused = false;
-                }
-                tx.focus_when_shown("sheet-grid", false);
-                return true;
-            }
-            if ev.key == Key::Enter && ev.mods.shift && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) {
-                commit_cell_move(s, -1, 0, Some(tx));
-                return true;
-            }
-            if ev.key == Key::Tab && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) {
-                commit_cell_move(s, 0, if ev.mods.shift { -1 } else { 1 }, Some(tx));
-                return true;
-            }
-            false
-        })
+        .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| sheet_entry_key(s, ev, tx))
         .build(k)
         .grow(1.0)
         .key("cell-entry");
@@ -9146,7 +9321,7 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
                 Button::new("Undo")
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::Ghost)
-                    .disabled(v.undo.is_empty())
+                    .disabled(v.undo.is_empty() && !(v.cursor.is_some() && v.entry.text != v.entry_was))
                     .help("Undo (Ctrl+Z)")
                     .on_press(sheet_undo)
                     .build(k)
@@ -37832,6 +38007,148 @@ mod tests {
             rt.state.global.primary.take_recorded().is_empty(),
             "unfocused window must not publish from poll()"
         );
+    }
+
+    #[test]
+    fn sheet_formula_click_to_reference_and_ctrl_z_undo() {
+        // 1. Pure formula-reference eligibility checks.
+        assert!(sheet_wants_formula_ref("=", 1, 1, None));
+        assert!(sheet_wants_formula_ref("=SUM(", 5, 5, None));
+        assert!(sheet_wants_formula_ref("=B2 + ", 6, 6, None));
+        assert!(sheet_wants_formula_ref("=SUM(B2,", 8, 8, None));
+        assert!(sheet_wants_formula_ref("=SUM(B2:", 8, 8, None));
+        assert!(sheet_wants_formula_ref("=A1+B1", 1, 3, None), "replacing a selected range inside a formula");
+        assert!(!sheet_wants_formula_ref("=A1", 3, 3, None), "completed ref without active formula_ref commits on click");
+        assert!(!sheet_wants_formula_ref("=SUM(B2:B6)", 11, 11, None));
+        assert!(!sheet_wants_formula_ref("=\"a+", 4, 4, None), "unclosed string literal is not a ref position");
+        assert!(sheet_wants_formula_ref("=\"a\"&", 5, 5, None));
+        assert!(!sheet_wants_formula_ref("hello+", 6, 6, None));
+        let active = FormulaRef { start: 1, end: 3, text: "B7".into(), anchor: (6, 1) };
+        assert!(sheet_wants_formula_ref("=B7", 3, 3, Some(&active)));
+        assert!(!sheet_wants_formula_ref("=B7+1", 5, 5, Some(&active)));
+
+        // 2. Unit test insert_sheet_formula_ref: single click, replace, operator, Shift+click range, self-click.
+        let mut s = sample("budget");
+        let mut tx = Tx::default();
+        pick_cell(&mut s, 0, 2); // C1
+        start_sheet_edit(&mut s, Some("="), &mut tx);
+        assert!(insert_sheet_formula_ref(&mut s, 6, 1, false, &mut tx)); // B7
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=B7");
+        assert_eq!(s.sheet.as_ref().unwrap().cursor, Some((0, 2)));
+        assert!(s.sheet.as_ref().unwrap().editing_cell);
+        assert!(s.sheet.as_ref().unwrap().entry.focused);
+
+        // Immediately clicking another cell replaces the last clicked reference instead of producing =B7C8.
+        assert!(insert_sheet_formula_ref(&mut s, 7, 2, false, &mut tx)); // C8
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=C8");
+
+        // Typing '+' then clicking B7 appends B7; Shift+clicking B9 turns it into B7:B9.
+        s.sheet.as_mut().unwrap().entry.insert("+");
+        assert!(insert_sheet_formula_ref(&mut s, 6, 1, false, &mut tx)); // B7
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=C8+B7");
+        assert!(insert_sheet_formula_ref(&mut s, 8, 1, true, &mut tx)); // Shift+click B9
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=C8+B7:B9");
+
+        // Clicking the active cell itself keeps formula entry open without aborting or self-referencing.
+        assert!(insert_sheet_formula_ref(&mut s, 0, 2, false, &mut tx));
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=C8+B7:B9");
+        assert!(s.sheet.as_ref().unwrap().editing_cell);
+
+        // 3. Full Rune Runtime test: real clicks on grid cells while editing `=` + Ctrl+Z undo flows.
+        let mut s = sample("budget");
+        // Seed B2 = 10 and B3 = 25 as real numeric cells so =B2+B3 evaluates to 35.
+        pick_cell(&mut s, 1, 1);
+        s.sheet.as_mut().unwrap().entry.text = "10".into();
+        assert!(commit_cell_in_place(&mut s));
+        pick_cell(&mut s, 2, 1);
+        s.sheet.as_mut().unwrap().entry.text = "25".into();
+        assert!(commit_cell_in_place(&mut s));
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.on_key = Some(on_key);
+        rt.window_focus(true);
+        rt.frame(0.0);
+        rt.frame(0.016);
+
+        let click = |rt: &mut rune::Runtime<App>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing element {key}"));
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.016);
+        };
+        let cmd_mods = rune::Mods { cmd: true, ctrl: true, ..rune::Mods::default() };
+        let ctrl_z = KeyEvent { key: Key::Command('z'), mods: cmd_mods };
+        let ctrl_y = KeyEvent { key: Key::Command('y'), mods: cmd_mods };
+        let ctrl_shift_z = KeyEvent { key: Key::Command('z'), mods: rune::Mods { shift: true, ..cmd_mods } };
+        let mac_ctrl_z = KeyEvent { key: Key::Text("z".into()), mods: rune::Mods { ctrl: true, ..rune::Mods::default() } };
+
+        // Click C1 (row 0, col 2), type '=', click B2 (row 1, col 1), type '+', click B3 (row 2, col 1), Enter.
+        click(&mut rt, "cell-0-2");
+        assert_eq!(rt.state.sheet.as_ref().unwrap().cursor, Some((0, 2)));
+        rt.key(KeyEvent { key: Key::Text("=".into()), mods: rune::Mods::default() });
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().entry.text, "=");
+        assert!(rt.state.sheet.as_ref().unwrap().entry.focused);
+
+        click(&mut rt, "cell-1-1"); // B2 (10)
+        assert_eq!(rt.state.sheet.as_ref().unwrap().cursor, Some((0, 2)), "click-to-ref must not abort formula entry");
+        assert!(rt.state.sheet.as_ref().unwrap().entry.focused, "formula bar must keep focus after click-to-ref");
+        assert_eq!(rt.state.sheet.as_ref().unwrap().entry.text, "=B2");
+
+        rt.key(KeyEvent { key: Key::Text("+".into()), mods: rune::Mods::default() });
+        rt.frame(0.016);
+        click(&mut rt, "cell-2-1"); // B3 (25)
+        assert_eq!(rt.state.sheet.as_ref().unwrap().entry.text, "=B2+B3");
+        assert!(rt.state.sheet.as_ref().unwrap().entry.focused);
+
+        rt.key(KeyEvent { key: Key::Enter, mods: rune::Mods::default() });
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().sheets[0].rows[0][2], "35");
+        assert_eq!(
+            sheet::formula_at(&rt.state.open.as_ref().unwrap().body, 0, 0, 2).map(|f| formula::to_user(&f)).as_deref(),
+            Some("=B2+B3")
+        );
+
+        // Select C1, accidentally overwrite formula by typing 'x', press Ctrl+Z while cell-entry is focused -> restores =B2+B3.
+        click(&mut rt, "cell-0-2");
+        rt.key(KeyEvent { key: Key::Text("x".into()), mods: rune::Mods::default() });
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().entry.text, "x");
+        assert!(rt.state.sheet.as_ref().unwrap().entry.focused);
+        rt.key(ctrl_z.clone());
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().entry.text, "=B2+B3", "Ctrl+Z must undo accidental overwrite in focused formula bar");
+
+        // Escape back to grid, press Delete to clear C1, then press Ctrl+Z to restore formula and value.
+        rt.key(KeyEvent { key: Key::Escape, mods: rune::Mods::default() });
+        rt.frame(0.016);
+        rt.key(KeyEvent { key: Key::Delete, mods: rune::Mods::default() });
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().sheets[0].rows[0].get(2).map(String::as_str).unwrap_or(""), "");
+
+        rt.key(ctrl_z.clone());
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().sheets[0].rows[0][2], "35");
+        assert_eq!(rt.state.sheet.as_ref().unwrap().entry.text, "=B2+B3");
+
+        // Ctrl+Y redoes the clear; clicking into cell-entry and pressing Ctrl+Z still undoes the sheet clear!
+        rt.key(ctrl_y);
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().sheets[0].rows[0].get(2).map(String::as_str).unwrap_or(""), "");
+        click(&mut rt, "cell-entry");
+        assert!(rt.state.sheet.as_ref().unwrap().entry.focused);
+        rt.key(ctrl_z.clone());
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().sheets[0].rows[0][2], "35");
+        assert_eq!(rt.state.sheet.as_ref().unwrap().entry.text, "=B2+B3");
+
+        // Ctrl+Shift+Z redoes again, and literal Ctrl+Z (macOS Control+Z) also undoes.
+        rt.key(ctrl_shift_z);
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().sheets[0].rows[0].get(2).map(String::as_str).unwrap_or(""), "");
+        rt.key(mac_ctrl_z);
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().sheets[0].rows[0][2], "35");
     }
 }
 

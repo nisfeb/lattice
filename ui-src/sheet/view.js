@@ -95,6 +95,8 @@ export function mount(host, opts = {}) {
   let cur = 0;                         // the sheet in front
   let ar = 0, ac = 0, fr = 0, fc = 0;  // selection: anchor and focus
   let editing = false, editFrom = '';  // the cell editor is open, and where from
+  let edWas = '', edNativeUndo = true; // cell text when editing started, and whether native undo has it
+  let fRef = null, fDrag = false;      // active click-inserted formula reference and range drag
   let wanted = opts.editable !== false;
   const big = text.length > BIG;
   const locked = () => !wanted || big || book.doc.tracked;
@@ -325,23 +327,23 @@ export function mount(host, opts = {}) {
     redoB.disabled = locked() || !book.future.length;
   }
 
+  function mergeAnchor(r, c) {
+    const cell = book.cell(cur, r, c);
+    if (cell.covered) {
+      for (let rr = r; rr >= Math.max(0, r - 200); rr--) {
+        for (let cc = c; cc >= Math.max(0, c - 200); cc--) {
+          const m = book.cell(cur, rr, cc);
+          if (!m.covered && rr + m.rs > r && cc + m.cs > c) return [rr, cc];
+        }
+      }
+    }
+    return [r, c];
+  }
   function select(r, c, extend) {
     r = Math.max(0, Math.min(r, MAX_ROWS - 1));
     c = Math.max(0, Math.min(c, MAX_COLS - 1));
     //  a covered cell selects the merged cell over it
-    if (!extend) {
-      const sh = sheet();
-      const cell = book.cell(cur, r, c);
-      if (cell.covered) {
-        find: for (let rr = r; rr >= Math.max(0, r - 200); rr--) {
-          for (let cc = c; cc >= Math.max(0, c - 200); cc--) {
-            const m = book.cell(cur, rr, cc);
-            if (!m.covered && rr + m.rs > r && cc + m.cs > c) { r = rr; c = cc; break find; }
-          }
-        }
-      }
-      void sh;
-    }
+    if (!extend) [r, c] = mergeAnchor(r, c);
     fr = r; fc = c;
     if (!extend) { ar = r; ac = c; }
     if (r >= nRows - 2 || c >= nCols - 2) { measure(); win = ''; }
@@ -388,6 +390,11 @@ export function mount(host, opts = {}) {
       refresh();
       return false;
     }
+    if (book.text() === before) {
+      if (book.history.length > steps) book.history.pop();
+      refresh();
+      return true;
+    }
     changed();
     refresh();
     //  the edit was made, with something to say about it
@@ -395,11 +402,87 @@ export function mount(host, opts = {}) {
     return true;
   }
 
+  // ── formula click-to-reference ─────────────────────────────────────────
+  const REF_AFTER = /[=(,;:+*/^&<>-]/;
+  const cellAddr = (r, c) => colName(c) + (r + 1);
+  const rangeAddr = (r0, c0, r1, c1) => (r0 === r1 && c0 === c1
+    ? cellAddr(r0, c0)
+    : cellAddr(Math.min(r0, r1), Math.min(c0, c1)) + ':' + cellAddr(Math.max(r0, r1), Math.max(c0, c1)));
+  function formulaRefActive(val, s0, s1) {
+    return !!fRef && s0 === s1 && s0 === fRef.end && val.slice(fRef.start, fRef.end) === fRef.text;
+  }
+  function wantsFormulaRef(val, s0, s1) {
+    if (!val.startsWith('=')) return false;
+    if (formulaRefActive(val, s0, s1)) return true;
+    //  inside an unclosed string literal: not a cell reference position
+    if ((val.slice(0, s0).match(/"/g) || []).length % 2 === 1) return false;
+    if (s0 < s1 && s0 >= 1) return true;
+    const before = val.slice(0, s0).trimEnd();
+    return before.length > 0 && REF_AFTER.test(before[before.length - 1]);
+  }
+  function insertInputText(inp, start, end, text) {
+    inp.focus({ preventScroll: true });
+    inp.setSelectionRange(start, end);
+    let ok = false;
+    try { ok = typeof document.execCommand === 'function' && document.execCommand('insertText', false, text); } catch {}
+    if (!ok || inp.value.slice(start, start + text.length) !== text) {
+      inp.setRangeText(text, start, end, 'end');
+      edNativeUndo = false;
+    }
+    inp.setSelectionRange(start + text.length, start + text.length);
+  }
+  function pickFormulaRef(r, c, extend) {
+    [r, c] = mergeAnchor(r, c);
+    const inp = editFrom === 'bar' ? fxIn : ed;
+    //  clicking the cell being edited leaves formula entry open without self-referencing
+    if (!extend && r === ar && c === ac) { inp.focus({ preventScroll: true }); return; }
+    const val = inp.value;
+    const s0 = inp.selectionStart ?? val.length, s1 = inp.selectionEnd ?? val.length;
+    const active = formulaRefActive(val, s0, s1);
+    const start = active ? fRef.start : s0;
+    const end = active ? fRef.end : s1;
+    const anchorR = active && extend ? fRef.r : r;
+    const anchorC = active && extend ? fRef.c : c;
+    const ref = active && extend ? rangeAddr(anchorR, anchorC, r, c) : cellAddr(r, c);
+    insertInputText(inp, start, end, ref);
+    fRef = { start, end: start + ref.length, text: ref, r: anchorR, c: anchorC };
+    if (editFrom === 'bar') {
+      if (!ed.classList.contains('ls-idle')) { ed.value = fxIn.value; fit(); }
+    } else {
+      fxIn.value = ed.value;
+      fit();
+    }
+  }
+  function handleEditUndoRedo(e, inp) {
+    const mod = e.ctrlKey || e.metaKey;
+    if (!mod || e.altKey) return false;
+    const k = e.key.toLowerCase();
+    if (k !== 'z' && k !== 'y') return false;
+    const isRedo = k === 'y' || (k === 'z' && e.shiftKey);
+    if (inp.value === edWas) {
+      e.preventDefault();
+      closeEd(false);
+      if (isRedo) redo(); else undo();
+      return true;
+    }
+    if (!isRedo && !edNativeUndo) {
+      e.preventDefault();
+      closeEd(false);
+      return true;
+    }
+    fRef = null;
+    return false;
+  }
+
   // ── the cell editor ────────────────────────────────────────────────────
   function openEd(initial, from) {
     if (locked() || book.cell(cur, ar, ac).covered) return;
     editing = true;
     editFrom = from || 'cell';
+    edWas = book.input(cur, ar, ac);
+    edNativeUndo = true;
+    fRef = null;
+    fDrag = false;
     reveal(ar, ac);
     const [x, y, w, h] = cellRect(ar, ac);
     ed.classList.remove('ls-idle');
@@ -407,10 +490,15 @@ export function mount(host, opts = {}) {
     ed.style.top = y + 'px';
     ed.style.minWidth = (w + 1) + 'px';
     ed.style.height = (h + 1) + 'px';
-    ed.value = initial ?? book.input(cur, ar, ac);
+    if (initial !== undefined && from !== 'bar') {
+      ed.value = edWas;
+      insertInputText(ed, 0, ed.value.length, initial);
+    } else {
+      ed.value = initial ?? edWas;
+      if (from !== 'bar') { ed.focus(); ed.setSelectionRange(ed.value.length, ed.value.length); }
+    }
     fxIn.value = ed.value;
     fit();
-    if (from !== 'bar') { ed.focus(); ed.setSelectionRange(ed.value.length, ed.value.length); }
   }
   function fit() {
     ed.style.width = Math.min(Math.max(ed.value.length * 8 + 16, parseFloat(ed.style.minWidth) || COL_W), 600) + 'px';
@@ -424,6 +512,8 @@ export function mount(host, opts = {}) {
     const val = editFrom === 'bar' ? fxIn.value : ed.value;
     if (commit && val !== book.input(cur, ar, ac) && !edit(() => book.enter(cur, ar, ac, val))) return false;
     editing = false;
+    fRef = null;
+    fDrag = false;
     ed.classList.add('ls-idle');
     ed.value = '';
     if (dr || dc) select(ar + dr, ac + dc);
@@ -451,9 +541,16 @@ export function mount(host, opts = {}) {
   //  where the text is read from at commit, and each shows what is typed
   //  in the other, so an edit begun in the cell and gone on with in the
   //  bar commits what the bar shows.
-  fxIn.addEventListener('focus', () => { if (!locked()) { editing = true; editFrom = 'bar'; } });
+  fxIn.addEventListener('focus', () => {
+    if (!locked()) {
+      if (!editing) { edWas = book.input(cur, ar, ac); edNativeUndo = true; fRef = null; }
+      editing = true;
+      editFrom = 'bar';
+    }
+  });
   fxIn.addEventListener('input', () => { if (editing && !ed.classList.contains('ls-idle')) { ed.value = fxIn.value; fit(); } });
   fxIn.addEventListener('keydown', (e) => {
+    if (handleEditUndoRedo(e, fxIn)) return;
     if (e.key === 'Enter') { e.preventDefault(); editing = true; editFrom = 'bar'; closeEd(true, 1, 0); }
     else if (e.key === 'Escape') { e.preventDefault(); editing = true; closeEd(false); fxIn.value = book.input(cur, ar, ac); }
     else if (e.key === 'Tab') { e.preventDefault(); editing = true; editFrom = 'bar'; closeEd(true, 0, e.shiftKey ? -1 : 1); }
@@ -471,6 +568,7 @@ export function mount(host, opts = {}) {
     if (e.isComposing) return;
     const mod = e.ctrlKey || e.metaKey;
     if (editing) {
+      if (handleEditUndoRedo(e, ed)) return;
       if (e.key === 'Enter' && !e.altKey && !mod) { e.preventDefault(); closeEd(true, e.shiftKey ? -1 : 1, 0); }
       else if (e.key === 'Enter') { e.preventDefault(); const s = ed.selectionStart; ed.setRangeText('\n', s, ed.selectionEnd, 'end'); ed.dispatchEvent(new Event('input')); }
       else if (e.key === 'Tab') { e.preventDefault(); closeEd(true, 0, e.shiftKey ? -1 : 1); }
@@ -511,6 +609,16 @@ export function mount(host, opts = {}) {
     }
   }
   scroll.addEventListener('keydown', key);
+  host.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.defaultPrevented) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (!mod || e.altKey) return;
+    const k = e.key.toLowerCase();
+    if (k !== 'z' && k !== 'y') return;
+    if (scroll.contains(e.target) || e.target === fxIn) return;
+    e.preventDefault();
+    if (k === 'y' || e.shiftKey) redo(); else undo();
+  });
 
   function clear() {
     const [r1, r2, c1, c2] = box();
@@ -582,6 +690,16 @@ export function mount(host, opts = {}) {
     if (e.target === ed && editing) return;      // a click inside the open editor
     const h = hit(e);
     if (!h) return;
+    if (editing && !locked() && e.button === 0) {
+      const inp = editFrom === 'bar' ? fxIn : ed;
+      const s0 = inp.selectionStart ?? inp.value.length, s1 = inp.selectionEnd ?? inp.value.length;
+      if (wantsFormulaRef(inp.value, s0, s1)) {
+        e.preventDefault();
+        pickFormulaRef(h[0], h[1], e.shiftKey);
+        if (e.pointerType !== 'touch') fDrag = true;
+        return;
+      }
+    }
     if (editing && !closeEd(true)) return;
     if (e.button === 2) {
       const [r1, r2, c1, c2] = box();
@@ -602,7 +720,21 @@ export function mount(host, opts = {}) {
       ed.focus({ preventScroll: true });
     }
   });
+  //  prevent mousedown from blurring fxIn or ed during formula click-to-reference on WebKit/Firefox
+  scroll.addEventListener('mousedown', (e) => {
+    if (!editing || locked() || e.button !== 0 || e.target === ed) return;
+    if (!hit(e)) return;
+    const inp = editFrom === 'bar' ? fxIn : ed;
+    const s0 = inp.selectionStart ?? inp.value.length, s1 = inp.selectionEnd ?? inp.value.length;
+    if (wantsFormulaRef(inp.value, s0, s1)) e.preventDefault();
+  });
   scroll.addEventListener('pointermove', (e) => {
+    if (fDrag) {
+      if (!(e.buttons & 1) || !editing) { fDrag = false; return; }
+      const h = hit(e);
+      if (h) pickFormulaRef(h[0], h[1], true);
+      return;
+    }
     if (!drag || !(e.buttons & 1)) { drag = null; return; }
     const h = hit(e);
     if (h && (h[0] !== fr || h[1] !== fc)) { fr = h[0]; fc = h[1]; paint(true); bars(); }
@@ -610,7 +742,7 @@ export function mount(host, opts = {}) {
   //  on the window, since a drag can end outside the grid. Taken off again
   //  in destroy: left on, every mount kept its book and its undo history
   //  alive for the life of the page.
-  const dragEnd = () => { drag = null; };
+  const dragEnd = () => { drag = null; fDrag = false; };
   addEventListener('pointerup', dragEnd);
 
   scroll.addEventListener('contextmenu', (e) => {
