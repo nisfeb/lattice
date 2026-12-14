@@ -96,7 +96,9 @@ export function mount(host, opts = {}) {
   let ar = 0, ac = 0, fr = 0, fc = 0;  // selection: anchor and focus
   let editing = false, editFrom = '';  // the cell editor is open, and where from
   let edWas = '', edNativeUndo = true; // cell text when editing started, and whether native undo has it
-  let fRef = null, fDrag = false;      // active click-inserted formula reference and range drag
+  let edRedoDepth = 0, edPendingHistory = null, edHandledBeforeInput = null;
+  let edUndo = [], edRedo = [], edSnap = null;
+  let fRef = null, fDrag = false, fDragCell = null; // active formula ref and drag state
   let wanted = opts.editable !== false;
   const big = text.length > BIG;
   const locked = () => !wanted || big || book.doc.tracked;
@@ -420,16 +422,102 @@ export function mount(host, opts = {}) {
     const before = val.slice(0, s0).trimEnd();
     return before.length > 0 && REF_AFTER.test(before[before.length - 1]);
   }
+  const MAX_ED_UNDO = 100;
+  const snapOf = (inp) => ({
+    v: inp.value,
+    s: inp.selectionStart ?? inp.value.length,
+    e: inp.selectionEnd ?? inp.value.length,
+  });
+  function pushEdUndo(snap) {
+    if (!snap) return;
+    if (edUndo.length && edUndo[edUndo.length - 1].v === snap.v) return;
+    edUndo.push(snap);
+    if (edUndo.length > MAX_ED_UNDO) edUndo.shift();
+  }
+  function syncOtherInput(inp) {
+    if (inp === fxIn) {
+      if (!ed.classList.contains('ls-idle')) { ed.value = fxIn.value; fit(); }
+    } else {
+      fxIn.value = ed.value;
+      fit();
+    }
+  }
+  function applyEdSnap(inp, snap) {
+    inp.value = snap.v;
+    inp.setSelectionRange(snap.s, snap.e);
+    edSnap = snapOf(inp);
+    syncOtherInput(inp);
+  }
+  function onEdBeforeInput(e) {
+    if (!editing) return;
+    if (e.inputType === 'historyUndo') {
+      edRedoDepth++;
+      edPendingHistory = null;
+      edHandledBeforeInput = 'undo';
+    } else if (e.inputType === 'historyRedo') {
+      edRedoDepth = Math.max(0, edRedoDepth - 1);
+      edPendingHistory = null;
+      edHandledBeforeInput = 'redo';
+    } else {
+      edRedoDepth = 0;
+      edPendingHistory = null;
+      edHandledBeforeInput = null;
+    }
+  }
+  function recordEdInput(inp, e) {
+    const fromBefore = edHandledBeforeInput;
+    const kind = fromBefore || edPendingHistory
+      || (e && e.inputType === 'historyUndo' ? 'undo' : e && e.inputType === 'historyRedo' ? 'redo' : null);
+    edHandledBeforeInput = null;
+    edPendingHistory = null;
+    if (!fromBefore) {
+      if (kind === 'undo') edRedoDepth++;
+      else if (kind === 'redo') edRedoDepth = Math.max(0, edRedoDepth - 1);
+    }
+    if (kind === 'undo') {
+      for (let i = edUndo.length - 1; i >= 0; i--) {
+        if (edUndo[i].v === inp.value) { edUndo.length = i; break; }
+      }
+      edSnap = snapOf(inp);
+      return;
+    }
+    if (kind === 'redo') {
+      if (edSnap && edSnap.v !== inp.value) pushEdUndo(edSnap);
+      edSnap = snapOf(inp);
+      return;
+    }
+    edRedoDepth = 0;
+    if (edSnap && edSnap.v !== inp.value) {
+      pushEdUndo(edSnap);
+      edRedo = [];
+    }
+    edSnap = snapOf(inp);
+  }
   function insertInputText(inp, start, end, text) {
+    const before = { v: inp.value, s: start, e: end };
+    const expected = before.v.slice(0, start) + text + before.v.slice(end);
     inp.focus({ preventScroll: true });
     inp.setSelectionRange(start, end);
     let ok = false;
     try { ok = typeof document.execCommand === 'function' && document.execCommand('insertText', false, text); } catch {}
-    if (!ok || inp.value.slice(start, start + text.length) !== text) {
+    if (!ok || inp.value !== expected) {
+      if (before.v !== expected) {
+        pushEdUndo(before);
+        edRedo = [];
+      }
+      if (inp.value !== before.v) inp.value = before.v;
       inp.setRangeText(text, start, end, 'end');
       edNativeUndo = false;
+      edRedoDepth = 0;
+    } else {
+      edRedoDepth = 0;
+      if (before.v !== inp.value && (!edSnap || edSnap.v !== inp.value)) {
+        pushEdUndo(before);
+        edRedo = [];
+      }
     }
     inp.setSelectionRange(start + text.length, start + text.length);
+    edSnap = snapOf(inp);
   }
   function pickFormulaRef(r, c, extend) {
     [r, c] = mergeAnchor(r, c);
@@ -444,32 +532,63 @@ export function mount(host, opts = {}) {
     const anchorR = active && extend ? fRef.r : r;
     const anchorC = active && extend ? fRef.c : c;
     const ref = active && extend ? rangeAddr(anchorR, anchorC, r, c) : cellAddr(r, c);
+    if (active && ref === fRef.text) { inp.focus({ preventScroll: true }); return; }
     insertInputText(inp, start, end, ref);
     fRef = { start, end: start + ref.length, text: ref, r: anchorR, c: anchorC };
-    if (editFrom === 'bar') {
-      if (!ed.classList.contains('ls-idle')) { ed.value = fxIn.value; fit(); }
-    } else {
-      fxIn.value = ed.value;
-      fit();
-    }
+    syncOtherInput(inp);
   }
   function handleEditUndoRedo(e, inp) {
+    edPendingHistory = null;
+    edHandledBeforeInput = null;
     const mod = e.ctrlKey || e.metaKey;
     if (!mod || e.altKey) return false;
     const k = e.key.toLowerCase();
     if (k !== 'z' && k !== 'y') return false;
     const isRedo = k === 'y' || (k === 'z' && e.shiftKey);
-    if (inp.value === edWas) {
+    if (!edNativeUndo) {
+      if (isRedo) {
+        if (edRedo.length) {
+          e.preventDefault();
+          pushEdUndo(snapOf(inp));
+          applyEdSnap(inp, edRedo.pop());
+          fRef = null;
+          return true;
+        }
+        if (inp.value === edWas) {
+          e.preventDefault();
+          closeEd(false);
+          redo();
+          return true;
+        }
+        e.preventDefault();
+        return true;
+      }
+      if (edUndo.length) {
+        e.preventDefault();
+        edRedo.push(snapOf(inp));
+        applyEdSnap(inp, edUndo.pop());
+        fRef = null;
+        return true;
+      }
+      if (inp.value !== edWas) {
+        e.preventDefault();
+        edRedo.push(snapOf(inp));
+        applyEdSnap(inp, { v: edWas, s: edWas.length, e: edWas.length });
+        fRef = null;
+        return true;
+      }
+      e.preventDefault();
+      closeEd(false);
+      undo();
+      return true;
+    }
+    if (inp.value === edWas && (!isRedo || edRedoDepth === 0)) {
       e.preventDefault();
       closeEd(false);
       if (isRedo) redo(); else undo();
       return true;
     }
-    if (!isRedo && !edNativeUndo) {
-      e.preventDefault();
-      closeEd(false);
-      return true;
-    }
+    edPendingHistory = isRedo ? 'redo' : 'undo';
     fRef = null;
     return false;
   }
@@ -481,8 +600,15 @@ export function mount(host, opts = {}) {
     editFrom = from || 'cell';
     edWas = book.input(cur, ar, ac);
     edNativeUndo = true;
+    edRedoDepth = 0;
+    edPendingHistory = null;
+    edHandledBeforeInput = null;
+    edUndo = [];
+    edRedo = [];
+    edSnap = { v: edWas, s: edWas.length, e: edWas.length };
     fRef = null;
     fDrag = false;
+    fDragCell = null;
     reveal(ar, ac);
     const [x, y, w, h] = cellRect(ar, ac);
     ed.classList.remove('ls-idle');
@@ -492,10 +618,12 @@ export function mount(host, opts = {}) {
     ed.style.height = (h + 1) + 'px';
     if (initial !== undefined && from !== 'bar') {
       ed.value = edWas;
+      edSnap = { v: edWas, s: 0, e: edWas.length };
       insertInputText(ed, 0, ed.value.length, initial);
     } else {
       ed.value = initial ?? edWas;
       if (from !== 'bar') { ed.focus(); ed.setSelectionRange(ed.value.length, ed.value.length); }
+      edSnap = snapOf(ed);
     }
     fxIn.value = ed.value;
     fit();
@@ -514,6 +642,13 @@ export function mount(host, opts = {}) {
     editing = false;
     fRef = null;
     fDrag = false;
+    fDragCell = null;
+    edRedoDepth = 0;
+    edPendingHistory = null;
+    edHandledBeforeInput = null;
+    edUndo = [];
+    edRedo = [];
+    edSnap = null;
     ed.classList.add('ls-idle');
     ed.value = '';
     if (dr || dc) select(ar + dr, ac + dc);
@@ -527,12 +662,15 @@ export function mount(host, opts = {}) {
   //  every tap, so there the grid itself takes the focus.
   function focusGrid() { if (touch()) scroll.focus({ preventScroll: true }); else ed.focus({ preventScroll: true }); }
 
-  ed.addEventListener('input', () => {
+  ed.addEventListener('beforeinput', onEdBeforeInput);
+  ed.addEventListener('input', (e) => {
     if (!editing) {
       if (locked()) { ed.value = ''; return; }
       const typed = ed.value;
       openEd(typed);
+      return;
     }
+    recordEdInput(ed, e);
     fxIn.value = ed.value;
     fit();
   });
@@ -543,12 +681,34 @@ export function mount(host, opts = {}) {
   //  bar commits what the bar shows.
   fxIn.addEventListener('focus', () => {
     if (!locked()) {
-      if (!editing) { edWas = book.input(cur, ar, ac); edNativeUndo = true; fRef = null; }
+      if (!editing) {
+        edWas = book.input(cur, ar, ac);
+        edNativeUndo = true;
+        edRedoDepth = 0;
+        edPendingHistory = null;
+        edHandledBeforeInput = null;
+        edUndo = [];
+        edRedo = [];
+        edSnap = snapOf(fxIn);
+        fRef = null;
+        fDrag = false;
+        fDragCell = null;
+      } else if (editFrom !== 'bar') {
+        edRedoDepth = 0;
+        edPendingHistory = null;
+        edHandledBeforeInput = null;
+        if (edUndo.length || fxIn.value !== edWas) edNativeUndo = false;
+        edSnap = snapOf(fxIn);
+      }
       editing = true;
       editFrom = 'bar';
     }
   });
-  fxIn.addEventListener('input', () => { if (editing && !ed.classList.contains('ls-idle')) { ed.value = fxIn.value; fit(); } });
+  fxIn.addEventListener('beforeinput', onEdBeforeInput);
+  fxIn.addEventListener('input', (e) => {
+    if (editing) recordEdInput(fxIn, e);
+    if (editing && !ed.classList.contains('ls-idle')) { ed.value = fxIn.value; fit(); }
+  });
   fxIn.addEventListener('keydown', (e) => {
     if (handleEditUndoRedo(e, fxIn)) return;
     if (e.key === 'Enter') { e.preventDefault(); editing = true; editFrom = 'bar'; closeEd(true, 1, 0); }
@@ -558,7 +718,15 @@ export function mount(host, opts = {}) {
   fxIn.addEventListener('blur', (e) => {
     if (!editing || editFrom !== 'bar') return;
     //  back into the open cell editor: the edit goes on there
-    if (e.relatedTarget === ed && !ed.classList.contains('ls-idle')) { editFrom = 'cell'; return; }
+    if (e.relatedTarget === ed && !ed.classList.contains('ls-idle')) {
+      editFrom = 'cell';
+      edRedoDepth = 0;
+      edPendingHistory = null;
+      edHandledBeforeInput = null;
+      if (edUndo.length || ed.value !== edWas) edNativeUndo = false;
+      edSnap = snapOf(ed);
+      return;
+    }
     closeEd(true);
   });
 
@@ -570,7 +738,7 @@ export function mount(host, opts = {}) {
     if (editing) {
       if (handleEditUndoRedo(e, ed)) return;
       if (e.key === 'Enter' && !e.altKey && !mod) { e.preventDefault(); closeEd(true, e.shiftKey ? -1 : 1, 0); }
-      else if (e.key === 'Enter') { e.preventDefault(); const s = ed.selectionStart; ed.setRangeText('\n', s, ed.selectionEnd, 'end'); ed.dispatchEvent(new Event('input')); }
+      else if (e.key === 'Enter') { e.preventDefault(); insertInputText(ed, ed.selectionStart, ed.selectionEnd, '\n'); syncOtherInput(ed); }
       else if (e.key === 'Tab') { e.preventDefault(); closeEd(true, 0, e.shiftKey ? -1 : 1); }
       else if (e.key === 'Escape') { e.preventDefault(); closeEd(false); }
       return;
@@ -696,7 +864,7 @@ export function mount(host, opts = {}) {
       if (wantsFormulaRef(inp.value, s0, s1)) {
         e.preventDefault();
         pickFormulaRef(h[0], h[1], e.shiftKey);
-        if (e.pointerType !== 'touch') fDrag = true;
+        if (e.pointerType !== 'touch') { fDrag = true; fDragCell = h; }
         return;
       }
     }
@@ -730,9 +898,12 @@ export function mount(host, opts = {}) {
   });
   scroll.addEventListener('pointermove', (e) => {
     if (fDrag) {
-      if (!(e.buttons & 1) || !editing) { fDrag = false; return; }
+      if (!(e.buttons & 1) || !editing) { fDrag = false; fDragCell = null; return; }
       const h = hit(e);
-      if (h) pickFormulaRef(h[0], h[1], true);
+      if (h && (!fDragCell || h[0] !== fDragCell[0] || h[1] !== fDragCell[1])) {
+        fDragCell = h;
+        pickFormulaRef(h[0], h[1], true);
+      }
       return;
     }
     if (!drag || !(e.buttons & 1)) { drag = null; return; }
@@ -742,7 +913,7 @@ export function mount(host, opts = {}) {
   //  on the window, since a drag can end outside the grid. Taken off again
   //  in destroy: left on, every mount kept its book and its undo history
   //  alive for the life of the page.
-  const dragEnd = () => { drag = null; fDrag = false; };
+  const dragEnd = () => { drag = null; fDrag = false; fDragCell = null; };
   addEventListener('pointerup', dragEnd);
 
   scroll.addEventListener('contextmenu', (e) => {

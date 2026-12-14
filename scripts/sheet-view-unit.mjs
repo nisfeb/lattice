@@ -184,36 +184,41 @@ globalThis.document = {
   createElement: (tag) => new FakeElement(tag),
   createDocumentFragment: () => ({ _frag: true, children: [], append(...xs) { this.children.push(...xs); } }),
   execCommand(cmd, _ui, val) {
+    if (globalThis.__execCommandFail && cmd === 'insertText') return false;
+    if (globalThis.__execCommandCount && cmd === 'insertText') globalThis.__execCommandCount.n++;
     const el = globalThis.document.activeElement;
     if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return false;
     if (cmd === 'insertText') {
+      el.dispatchEvent(new FakeEvent('beforeinput', { bubbles: true, inputType: 'insertText', data: String(val ?? '') }));
       el._undo.push({ v: el._value, s: el.selectionStart, e: el.selectionEnd });
       el._redo = [];
       const a = el.selectionStart, b = el.selectionEnd;
       const t = String(val ?? '');
       el._value = el._value.slice(0, a) + t + el._value.slice(b);
       el.selectionStart = el.selectionEnd = a + t.length;
-      el.dispatchEvent(new FakeEvent('input', { bubbles: true }));
+      el.dispatchEvent(new FakeEvent('input', { bubbles: true, inputType: 'insertText', data: t }));
       return true;
     }
     if (cmd === 'undo') {
       if (!el._undo.length) return false;
+      el.dispatchEvent(new FakeEvent('beforeinput', { bubbles: true, inputType: 'historyUndo' }));
       el._redo.push({ v: el._value, s: el.selectionStart, e: el.selectionEnd });
       const prev = el._undo.pop();
       el._value = prev.v;
       el.selectionStart = prev.s;
       el.selectionEnd = prev.e;
-      el.dispatchEvent(new FakeEvent('input', { bubbles: true }));
+      el.dispatchEvent(new FakeEvent('input', { bubbles: true, inputType: 'historyUndo' }));
       return true;
     }
     if (cmd === 'redo') {
       if (!el._redo.length) return false;
+      el.dispatchEvent(new FakeEvent('beforeinput', { bubbles: true, inputType: 'historyRedo' }));
       el._undo.push({ v: el._value, s: el.selectionStart, e: el.selectionEnd });
       const next = el._redo.pop();
       el._value = next.v;
       el.selectionStart = next.s;
       el.selectionEnd = next.e;
-      el.dispatchEvent(new FakeEvent('input', { bubbles: true }));
+      el.dispatchEvent(new FakeEvent('input', { bubbles: true, inputType: 'historyRedo' }));
       return true;
     }
     return false;
@@ -263,7 +268,15 @@ function setup() {
   const typeIn = (text) => {
     const target = document.activeElement;
     if (target === ed || target === fxIn) {
-      document.execCommand('insertText', false, text);
+      //  keyboard typing always works in the browser even if document.execCommand fails
+      const t = String(text ?? '');
+      target.dispatchEvent(new FakeEvent('beforeinput', { bubbles: true, inputType: 'insertText', data: t }));
+      target._undo.push({ v: target._value, s: target.selectionStart, e: target.selectionEnd });
+      target._redo = [];
+      const a = target.selectionStart, b = target.selectionEnd;
+      target._value = target._value.slice(0, a) + t + target._value.slice(b);
+      target.selectionStart = target.selectionEnd = a + t.length;
+      target.dispatchEvent(new FakeEvent('input', { bubbles: true, inputType: 'insertText', data: t }));
     }
   };
   const pressKey = (key, opts = {}) => {
@@ -395,6 +408,142 @@ console.log('==> Ctrl+Z undo and redo in view.js');
   firstBtn.focus();
   g.pressKey('z', { ctrlKey: true });
   check.eq('Ctrl+Z from toolbar inside host undoes clear', g.ctl.book.input(0, 0, 1) + ':' + g.ctl.book.cell(0, 0, 1).v, '=A1*3:30');
+
+  //  type -> Ctrl+Z -> Ctrl+Y / Ctrl+Shift+Z must redo inside the editor, not redo an unrelated sheet change
+  g.clickCell(0, 2); // C1
+  g.typeIn('unrelated');
+  g.pressKey('Enter');
+  g.clickCell(0, 3); // D1
+  g.typeIn('old');
+  g.pressKey('Enter');
+  //  undo D1='old' -> then re-enter? Better: edit C1 again and undo C1 so book.future holds C1='changed' while D1='old'
+  g.clickCell(0, 2); // C1
+  g.typeIn('changed');
+  g.pressKey('Enter');
+  g.pressKey('z', { ctrlKey: true }); // undoes C1='changed' back to 'unrelated'; book.future now has C1='changed'
+  check.eq('C1 is back to unrelated with sheet redo pending', g.ctl.book.input(0, 0, 2), 'unrelated');
+  check('sheet has pending redo in book.future', g.ctl.book.future.length > 0);
+
+  g.clickCell(0, 3); // D1 ('old')
+  g.typeIn('x');
+  check.eq('typing x over old puts x in editor', g.ed.value, 'x');
+  g.pressKey('z', { ctrlKey: true });
+  check('Ctrl+Z reverts editor to old and keeps editor open', g.ctl.editing() && g.ed.value === 'old');
+  g.pressKey('y', { ctrlKey: true });
+  check('Ctrl+Y redoes typed x inside editor without closing', g.ctl.editing() && g.ed.value === 'x');
+  check.eq('unrelated sheet change in C1 was not redone by editor Ctrl+Y', g.ctl.book.input(0, 0, 2), 'unrelated');
+
+  //  same with Ctrl+Shift+Z
+  g.pressKey('z', { ctrlKey: true });
+  check('second Ctrl+Z reverts editor to old', g.ctl.editing() && g.ed.value === 'old');
+  g.pressKey('z', { ctrlKey: true, shiftKey: true });
+  check('Ctrl+Shift+Z redoes typed x inside editor', g.ctl.editing() && g.ed.value === 'x');
+  check.eq('unrelated sheet change in C1 was not redone by Ctrl+Shift+Z', g.ctl.book.input(0, 0, 2), 'unrelated');
+  g.pressKey('Escape');
+
+  //  same in formula bar: type -> Ctrl+Z -> Ctrl+Y stays in formula bar; unchanged formula bar Ctrl+Y redoes sheet
+  g.clickCell(0, 3); // D1 ('old')
+  g.fxIn.focus();
+  g.typeIn('!');
+  check.eq('typing ! in formula bar produces old!', g.fxIn.value, 'old!');
+  g.pressKey('z', { ctrlKey: true });
+  check('Ctrl+Z in formula bar reverts to old while editing', g.ctl.editing() && g.fxIn.value === 'old');
+  g.pressKey('y', { ctrlKey: true });
+  check('Ctrl+Y in formula bar redoes old! without redoing sheet', g.ctl.editing() && g.fxIn.value === 'old!' && g.ctl.book.input(0, 0, 2) === 'unrelated');
+  g.pressKey('Escape');
+
+  //  unchanged focused formula bar with no editor redo still forwards Ctrl+Y to the sheet
+  g.fxIn.focus();
+  g.pressKey('y', { ctrlKey: true });
+  check.eq('Ctrl+Y from unchanged formula bar redoes pending sheet change', g.ctl.book.input(0, 0, 2), 'changed');
+
+  g.ctl.destroy();
+}
+
+console.log('==> formula drag deduplication and fallback undo stack in view.js');
+{
+  const g = setup();
+  g.ctl.book.enter(0, 1, 1, '10'); // B2
+  g.ctl.book.enter(0, 2, 1, '20'); // B3
+  g.ctl.book.enter(0, 3, 1, '30'); // B4
+  g.ctl.book.enter(0, 6, 1, '5');  // B7
+
+  //  repeated pointermove events on the same cell during formula drag must not add duplicate undo steps
+  g.clickCell(0, 0); // A1
+  g.typeIn('=SUM(');
+  globalThis.__execCommandCount = { n: 0 };
+  g.pointerDown(1, 1); // B2
+  for (let i = 0; i < 5; i++) g.pointerMove(1, 1); // same cell B2
+  g.pointerMove(2, 1); // B3 -> B2:B3
+  for (let i = 0; i < 5; i++) g.pointerMove(2, 1); // same cell B3
+  g.pointerMove(3, 1); // B4 -> B2:B4
+  for (let i = 0; i < 5; i++) g.pointerMove(3, 1); // same cell B4
+  g.pointerUp();
+  const insertCalls = globalThis.__execCommandCount.n;
+  globalThis.__execCommandCount = null;
+  check.eq('drag B2..B4 with repeated moves produces =SUM(B2:B4', g.ed.value, '=SUM(B2:B4');
+  check.eq('only 3 insertText calls for B2, B2:B3, B2:B4', insertCalls, 3);
+  g.pressKey('z', { ctrlKey: true });
+  check.eq('single Ctrl+Z immediately undoes B2:B4 to B2:B3', g.ed.value, '=SUM(B2:B3');
+  g.pressKey('z', { ctrlKey: true });
+  check.eq('second Ctrl+Z undoes B2:B3 to B2', g.ed.value, '=SUM(B2');
+  g.pressKey('y', { ctrlKey: true });
+  check.eq('Ctrl+Y redoes B2:B3', g.ed.value, '=SUM(B2:B3');
+  g.pressKey('Escape');
+
+  //  fallback undo stack when document.execCommand fails (edNativeUndo === false)
+  g.clickCell(0, 4); // E1
+  g.typeIn('before');
+  g.pressKey('Enter');
+  g.clickCell(0, 5); // F1
+  g.typeIn('other');
+  g.pressKey('Enter');
+  g.pressKey('z', { ctrlKey: true }); // book.future now holds F1='other'
+  check('F1 undone so sheet redo is pending', g.ctl.book.input(0, 0, 5) === '' && g.ctl.book.future.length > 0);
+
+  globalThis.__execCommandFail = true;
+  try {
+    g.clickCell(0, 4); // E1 ('before')
+    g.typeIn('=');     // opens editor via fallback setRangeText -> edNativeUndo = false
+    check.eq('fallback openEd replaces before with =', g.ed.value, '=');
+    g.clickCell(1, 1); // B2 -> '=B2' via fallback
+    check.eq('fallback click inserts B2', g.ed.value, '=B2');
+    g.typeIn('+');     // normal typing -> '=B2+'
+    check.eq('typing + after fallback gives =B2+', g.ed.value, '=B2+');
+    g.clickCell(6, 1); // B7 -> '=B2+B7' via fallback
+    check.eq('fallback click inserts B7', g.ed.value, '=B2+B7');
+
+    //  Ctrl+Z undoes one step at a time without closing the editor
+    g.pressKey('z', { ctrlKey: true });
+    check('fallback Ctrl+Z 1 undoes B7 and keeps editor open', g.ctl.editing() && g.ed.value === '=B2+' && g.fxIn.value === '=B2+');
+    g.pressKey('z', { ctrlKey: true });
+    check('fallback Ctrl+Z 2 undoes + and keeps editor open', g.ctl.editing() && g.ed.value === '=B2');
+    g.pressKey('z', { ctrlKey: true });
+    check('fallback Ctrl+Z 3 undoes B2 and keeps editor open', g.ctl.editing() && g.ed.value === '=');
+    g.pressKey('z', { ctrlKey: true });
+    check('fallback Ctrl+Z 4 restores before and keeps editor open', g.ctl.editing() && g.ed.value === 'before');
+
+    //  Ctrl+Y at edWas redoes inside the editor instead of redoing unrelated F1 on the sheet
+    g.pressKey('y', { ctrlKey: true });
+    check('fallback Ctrl+Y 1 redoes = inside editor', g.ctl.editing() && g.ed.value === '=');
+    check.eq('fallback Ctrl+Y did not redo unrelated sheet change F1', g.ctl.book.input(0, 0, 5), '');
+    g.pressKey('z', { ctrlKey: true, shiftKey: true });
+    check('fallback Ctrl+Shift+Z redoes =B2', g.ctl.editing() && g.ed.value === '=B2');
+    g.pressKey('y', { ctrlKey: true });
+    g.pressKey('y', { ctrlKey: true });
+    check.eq('fallback Ctrl+Y redoes back to =B2+B7', g.ed.value, '=B2+B7');
+
+    //  undoing all the way past edWas closes the editor and undoes the sheet edit (E1='before')
+    g.pressKey('z', { ctrlKey: true });
+    g.pressKey('z', { ctrlKey: true });
+    g.pressKey('z', { ctrlKey: true });
+    g.pressKey('z', { ctrlKey: true });
+    check('back at before with editor still open', g.ctl.editing() && g.ed.value === 'before');
+    g.pressKey('z', { ctrlKey: true });
+    check('extra Ctrl+Z at edWas closes editor and undoes sheet', !g.ctl.editing() && g.ctl.book.input(0, 0, 4) === '');
+  } finally {
+    globalThis.__execCommandFail = false;
+  }
 
   g.ctl.destroy();
 }
