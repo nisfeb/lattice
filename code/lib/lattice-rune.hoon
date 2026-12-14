@@ -210,16 +210,31 @@
   ^-  json
   %-  pairs:enjs:format
   (turn files |=(f=rune-file [nam.f s+sha.f]))
+::  +stale-files: storage filenames (fil) present in old but absent from new.
+++  stale-files
+  |=  [old=(list rune-file) new=(list rune-file)]
+  ^-  (list @ta)
+  =/  keep=(set @ta)
+    (silt (turn new |=(f=rune-file fil.f)))
+  =|  seen=(set @ta)
+  =|  out=(list @ta)
+  |-  ^-  (list @ta)
+  ?~  old  (flop out)
+  ?:  |((~(has in keep) fil.i.old) (~(has in seen) fil.i.old))
+    $(old t.old)
+  $(old t.old, seen (~(put in seen) fil.i.old), out [fil.i.old out])
 ::  +should-auto-install: whether a ship should kick off /rune-job/install
-::  on startup. Avoids looping after an error and stays quiet when already
-::  at the pinned version or when no source is configured.
+::  on startup. Installs when nothing is installed; only auto-updates an
+::  existing install when using the pinned source (not a source.json
+::  override, whose manifest version may legitimately differ from +rune-ver).
 ++  should-auto-install
-  |=  [has-source=? busy=? have=(unit @t) pin=@t has-err=?]
+  |=  [has-source=? is-override=? busy=? have=(unit @t) pin=@t has-err=?]
   ^-  ?
   ?.  has-source  |
   ?:  busy  |
   ?:  has-err  |
   ?~  have  &
+  ?:  is-override  |
   ?:  =('' pin)  |
   !=(u.have pin)
 ::  +status-json: shape of GET /apps/lattice/rune-status.
@@ -231,6 +246,7 @@
           err=json
           busy=?
           has-source=?
+          is-override=?
       ==
   ^-  json
   %-  pairs:enjs:format
@@ -241,6 +257,7 @@
       ['error' err]
       ['busy' b+busy]
       ['source' b+has-source]
+      ['override' b+is-override]
       ['defaultHref' s+default-ui-href]
       ['classicHref' s+classic-ui-href]
   ==

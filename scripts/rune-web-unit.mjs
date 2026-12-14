@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { checkPin, isSafeAssetName, packRuneWeb, sha256Hex, snippetFlatName } from './build-rune-web.mjs';
+import { PIN } from './lib/rune-web-pin.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 let passed = 0;
@@ -136,7 +137,24 @@ await test('pin and default UI routes match across repo', () => {
   assert.deepEqual(errs, [], errs.join('\n'));
 });
 
-await test('app.hoon wires Rune as default tile, PWA start_url, SW cache, and reader links', () => {
+await test('checkPin rejects missing source URL, redirect URLs, empty files, and mismatched hashes', () => {
+  const noUrl = checkPin(ROOT, { ...PIN, url: '' });
+  assert.ok(noUrl.some((e) => /PIN\.url is empty/.test(e)), `expected empty url error, got: ${noUrl}`);
+
+  const redirectUrl = checkPin(ROOT, { ...PIN, url: 'https://github.com/nisfeb/lattice/releases/download/v1.0.61/' });
+  assert.ok(redirectUrl.some((e) => /release redirects/.test(e)), `expected redirect url error, got: ${redirectUrl}`);
+
+  const noFiles = checkPin(ROOT, { ...PIN, files: [] });
+  assert.ok(noFiles.some((e) => /PIN\.files is empty/.test(e)), `expected empty files error, got: ${noFiles}`);
+
+  const badSha = checkPin(ROOT, {
+    ...PIN,
+    files: PIN.files.map((f, i) => (i === 0 ? { ...f, sha256: '0'.repeat(64) } : f)),
+  });
+  assert.ok(badSha.some((e) => /\.sha256/.test(e)), `expected sha256 mismatch error, got: ${badSha}`);
+});
+
+await test('app.hoon wires Rune as default tile, PWA start_url, SW cache, Settings links, and stale-file cleanup', () => {
   const appHoon = readFileSync(join(ROOT, 'code', 'nex', 'lattice', 'app.hoon'), 'utf8');
   assert.match(appHoon, /href\+s\+default-ui-href:lrn/, 'tile.json grub uses default-ui-href:lrn');
   assert.match(appHoon, /"start_url":"\/apps\/lattice\/rune"/, 'manifest-json start_url is /apps/lattice/rune');
@@ -146,6 +164,9 @@ await test('app.hoon wires Rune as default tile, PWA start_url, SW cache, and re
   assert.match(appHoon, /\[uih rnh uij/, 'shell-ver mug covers rnh');
   assert.match(appHoon, /href=\\"\/apps\/lattice\/rune\\">&#9998; editor/, 'reader menu points to /apps/lattice/rune');
   assert.match(appHoon, /class=\\"appcard\\" href=\\"\/apps\/lattice\/rune\\"/, 'home card points to /apps/lattice/rune');
+  assert.match(appHoon, /href=\\"\/apps\/lattice\/rune\?ui=classic\\">Open classic web UI/, 'Settings classic link routes through /rune?ui=classic to save latUi');
+  assert.match(appHoon, /href=\\"\/apps\/lattice\/rune\?ui=rune\\">Open Lattice UI/, 'Settings Rune link routes through /rune?ui=rune');
+  assert.match(appHoon, /stale-files:lrn/, '+rune-install-run deletes stale /rune/* files from previous manifest');
 });
 
 console.log('==> build-rune-web packer');
@@ -259,7 +280,7 @@ await test('boots Rune UI directly when capable and installed, caching immutable
   assert.ok(h.cache.store.has('/apps/lattice/rune/app_bg.wasm?h=bbb'), 'new wasm cached');
 });
 
-await test('boots immediately and triggers background update when installed version is behind pin', async () => {
+await test('boots immediately and triggers background update when installed version is behind pin on pinned source', async () => {
   const h = makeEnv({
     onFetch(url, opts) {
       if (url === '/apps/lattice/rune-status') {
@@ -268,6 +289,7 @@ await test('boots immediately and triggers background update when installed vers
           have: '1.0.61',
           busy: false,
           source: true,
+          override: false,
           files: { 'app.js': 'aaa', 'app_bg.wasm': 'bbb' },
         });
       }
@@ -279,6 +301,51 @@ await test('boots immediately and triggers background update when installed vers
   const res = await bootMod.runBoot(h.env);
   assert.equal(res, 'booted');
   assert.ok(h.fetches.some((f) => f.url === '/apps/lattice/rune-install' && f.method === 'POST'));
+});
+
+await test('does not loop background re-install when source.json override serves a version different from pin', async () => {
+  const h = makeEnv({
+    onFetch(url) {
+      if (url === '/apps/lattice/rune-status') {
+        return makeResp({
+          pin: '1.0.61',
+          have: '1.0.62-dev',
+          busy: false,
+          source: true,
+          override: true,
+          files: { 'app.js': 'aaa', 'app_bg.wasm': 'bbb' },
+        });
+      }
+      if (url === '/apps/lattice/rune/app_bg.wasm?h=bbb') return makeResp(Buffer.from('\0asm'));
+      throw new Error('unexpected ' + url);
+    },
+  });
+  const res = await bootMod.runBoot(h.env);
+  assert.equal(res, 'booted');
+  assert.equal(h.fetches.filter((f) => f.url === '/apps/lattice/rune-install').length, 0);
+});
+
+await test('does not hammer background re-install on every load after a pinned update error', async () => {
+  const h = makeEnv({
+    onFetch(url) {
+      if (url === '/apps/lattice/rune-status') {
+        return makeResp({
+          pin: '1.0.62',
+          have: '1.0.61',
+          busy: false,
+          source: true,
+          override: false,
+          error: 'app_bg.wasm.gz: HTTP 502',
+          files: { 'app.js': 'aaa', 'app_bg.wasm': 'bbb' },
+        });
+      }
+      if (url === '/apps/lattice/rune/app_bg.wasm?h=bbb') return makeResp(Buffer.from('\0asm'));
+      throw new Error('unexpected ' + url);
+    },
+  });
+  const res = await bootMod.runBoot(h.env);
+  assert.equal(res, 'booted');
+  assert.equal(h.fetches.filter((f) => f.url === '/apps/lattice/rune-install').length, 0);
 });
 
 await test('auto-installs and boots once ready on freshly provisioned ship with source configured', async () => {

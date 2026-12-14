@@ -7340,9 +7340,69 @@
 ::  /rune/source.json is configured, or receive pre-populated /rune/* grubs.
 ::  scripts/build-rune-web.mjs --check-pin keeps these constants in step with
 ::  scripts/lib/rune-web-pin.mjs.
-++  rune-url  ^-(@t '')
+::  Pinned to the standalone rune-web-runtime-1.0.61 branch at a fixed commit
+::  on raw.githubusercontent.com (plain address, no signed release redirect).
+++  rune-url  ^-(@t 'https://raw.githubusercontent.com/nisfeb/lattice/c6425dd0c1154f402b4e10656ae00964fc8244a6/')
 ++  rune-ver  ^-(@t '1.0.61')
-++  rune-files  ^-(,(list rune-file:lrn) ~)
+++  rune-files
+  ^-  (list rune-file:lrn)
+  :~  :*  %'s-rune-bridge.js'  %'s-rune-bridge.js'
+          '4a8baa7291dcefa2bd7e65e584f794337d61ef1f141aea995cf58fdf1c6a0007'
+          63.262  'application/javascript'  ~
+      ==
+      :*  %'s-rune-health.js'  %'s-rune-health.js'
+          '0e06cedda4200a137a5d8d7bb1923d98ef8533897fdd189dfd04adca0e03c40e'
+          3.616  'application/javascript'  ~
+      ==
+      :*  %'s-rune-pipelines.js'  %'s-rune-pipelines.js'
+          '0f80a483a9917b23e1e0cb0943fbc37b5be9ed1d2c7eb11dfc6e9343d20bec96'
+          2.361  'application/javascript'  ~
+      ==
+      :*  %'s-rune-platform.js'  %'s-rune-platform.js'
+          '23269e6fc6e4dfa34f1236953c254b74bdb2d25104b4175be76507c35f4de1bd'
+          9.788  'application/javascript'  ~
+      ==
+      :*  %'s-rune-image-from-url.js'  %'s-rune-image-from-url.js'
+          'ba1f0b0cf808474a8ba3cb9a1ca1ecbc21a6dcbe4c5c7256518e3a0c8e4cd2de'
+          2.202  'application/javascript'  ~
+      ==
+      :*  %'s-rune-spell-web.js'  %'s-rune-spell-web.js'
+          '635f08a57a6a25c0d0e63742a3a3e0e92efeea1e95a7309a388422f2156030ca'
+          231  'application/javascript'  ~
+      ==
+      :*  %'s-rune-text-platform-text.js'  %'s-rune-text-platform-text.js'
+          'e2d39ad694699c3eb18204fae9509ac1abaaeac7c977059873d4619462d7c3b9'
+          3.219  'application/javascript'  ~
+      ==
+      :*  %'s-rune-text-browser-platform.js'  %'s-rune-text-browser-platform.js'
+          '09ab5fef2338b9446b014934129ec6f5aae40efc9f3d669766b97f15e0a9a6f9'
+          340  'application/javascript'  ~
+      ==
+      :*  %'s-rune-text-web.js'  %'s-rune-text-web.js'
+          '972800315f80c01e4069f80642e848f31b29b732082e282500b1294179538b99'
+          866  'application/javascript'  ~
+      ==
+      :*  %'app.js'  %'app.js'
+          'e4a6eba0ff0bbefa3f8f042f2d59a3aead3bd4aaa00832d72a69514001bcd334'
+          157.592  'application/javascript'  ~
+      ==
+      :*  %'app_bg.wasm'  %'app_bg.wasm.gz'
+          '064b829d417e83feefe8bafb12e4aa9ea3a5d4737e05311e652ef4bb6f5e32cd'
+          5.902.176  'application/wasm'  `'gzip'
+      ==
+      :*  %'Inter-Medium.ttf'  %'Inter-Medium.ttf.gz'
+          '78c514ebf366d3789811ebe754bd4737e2cb8a70006baf5bad9919dbe45d8b81'
+          146.393  'font/ttf'  `'gzip'
+      ==
+      :*  %'Inter-Regular.ttf'  %'Inter-Regular.ttf.gz'
+          'b78312d28f5b824aab11c6d66339c1053485b1cf9e51cb72f08f15e05cf15d88'
+          142.535  'font/ttf'  `'gzip'
+      ==
+      :*  %'Inter-SemiBold.ttf'  %'Inter-SemiBold.ttf.gz'
+          '3aaa863eabced1079b7f40f3cadab29f3d5a84d0f7c3b14f54f34927ca80cba9'
+          146.611  'font/ttf'  `'gzip'
+      ==
+  ==
 ++  rune-ttl  ^-(@dr ~m10)
 ::  +rune-source: /rune/source.json override (owner/provisioning/tests), else +rune-url.
 ++  rune-source
@@ -7443,6 +7503,14 @@
     ?.  =(sha.i.fs (rune-hex:lrn p.r))
       (rune-put-state up ~[['error' s+(rap 3 ~[fil.i.fs ': SHA-256 differs from manifest, refused'])]])
     $(fs t.fs, got [[fil.i.fs p.r] got])
+  ;<  old-st=(unit json)  bind:m  (rune-state up)
+  =/  old-files=(list rune-file:lrn)
+    ?.  ?=([~ %o *] old-st)  ~
+    =/  mf=(list rune-file:lrn)  (files-from-json:lrn (~(get by p.u.old-st) 'manifest'))
+    ?^  mf  mf
+    =/  hv=(unit json)  (~(get by p.u.old-st) 'have')
+    ?.  &(?=([~ %s @] hv) !=('' p.u.hv))  ~
+    rune-files
   =/  ws=(list rune-file:lrn)  all
   |-  ^-  form:m
   ?^  ws
@@ -7454,13 +7522,19 @@
     ;<  ~  bind:m
       (put-file (rf up /rune fil.i.ws) [/ %mime] `mime`[(rune-mite:lrn typ.i.ws) u.o])
     $(ws t.ws)
-  %+  rune-put-state  up
-  :~  ['have' s+ver]
-      ['error' ~]
-      ['at' s+(scot %da now)]
-      ['files' (file-hashes-json:lrn all)]
-      ['manifest' (files-to-json:lrn all)]
-  ==
+  ;<  ~  bind:m
+    %+  rune-put-state  up
+    :~  ['have' s+ver]
+        ['error' ~]
+        ['at' s+(scot %da now)]
+        ['files' (file-hashes-json:lrn all)]
+        ['manifest' (files-to-json:lrn all)]
+    ==
+  =/  stale=(list @ta)  (stale-files:lrn old-files all)
+  |-  ^-  form:m
+  ?~  stale  (pure:m ~)
+  ;<  *  bind:m  (cull-soft:io (rf up /rune i.stale))
+  $(stale t.stale)
 ++  rune-drop
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
@@ -7488,7 +7562,8 @@
     ?.  ?=([~ %o *] st)  |
     =/  ev=(unit json)  (~(get by p.u.st) 'error')
     &(?=([~ %s @] ev) !=('' p.u.ev))
-  ?.  (should-auto-install:lrn ?=(^ src) =(%live job) have rune-ver has-err)
+  =/  is-ov=?  &(?=(^ src) any.u.src)
+  ?.  (should-auto-install:lrn ?=(^ src) is-ov =(%live job) have rune-ver has-err)
     (pure:m ~)
   ;<  *  bind:m
     ?.  =(%dead job)  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
@@ -7506,6 +7581,7 @@
   ;<  src=(unit [url=@t any=? ttl=@dr])  bind:m  (rune-source up)
   =/  get  |=(k=@t ?.(?=([~ %o *] st) ~ (~(gut by p.u.st) k ~)))
   =/  size=@ud  (total-bytes:lrn (rune-installed-files st))
+  =/  is-ov=?  &(?=(^ src) any.u.src)
   %-  pure:m
   %:  status-json:lrn
     rune-ver
@@ -7515,6 +7591,7 @@
     ?:(=(%dead job) s+'the install stopped on an error, install again' (get 'error'))
     busy
     ?=(^ src)
+    is-ov
   ==
 ++  serve-rune-shell
   |=  eyre-id=@ta
@@ -22290,9 +22367,9 @@
     "<h2 id=\"webui\">Lattice web UI</h2>"
     "<p class=\"muted\">Provisioned ships open the rewritten Rune web UI by default (real-time multi-cursor presence and live streaming). Browsers without WebGPU or WebAssembly JSPI fall back automatically to the classic web UI.</p>"
     "<p><span id=\"rnst\" class=\"muted\">checking&hellip;</span></p>"
-    "<p><a class=\"btn\" href=\"/apps/lattice/rune?ui=rune\">Open Lattice UI</a> <a class=\"btn\" href=\"/apps/lattice/app?ui=classic\">Open classic web UI</a> <button type=\"button\" id=\"rninst\" class=\"btn\" hidden>Install</button> <button type=\"button\" id=\"rndrop\" class=\"btn\" hidden>Uninstall</button></p>"
+    "<p><a class=\"btn\" href=\"/apps/lattice/rune?ui=rune\">Open Lattice UI</a> <a class=\"btn\" href=\"/apps/lattice/rune?ui=classic\">Open classic web UI</a> <button type=\"button\" id=\"rninst\" class=\"btn\" hidden>Install</button> <button type=\"button\" id=\"rndrop\" class=\"btn\" hidden>Uninstall</button></p>"
     %-  trip
-    '<script>(function(){var st=document.getElementById("rnst"),bi=document.getElementById("rninst"),bd=document.getElementById("rndrop"),T=0;function show(d){var on=!!d.have;bi.hidden=d.busy||!d.source||(on&&d.pin&&d.have===d.pin);bd.hidden=!on||d.busy;bi.textContent=on?"Update to "+d.pin:"Install runtime";st.textContent=d.busy?"installing Rune UI runtime...":on?("Rune UI "+d.have+" is installed and active as the default web UI."+(d.pin&&d.have!==d.pin?" Version "+d.pin+" is available.":"")+(d.error?" Last update error: "+d.error:"")):!d.source?"Rune UI runtime is not installed (using classic fallback).":(d.error?"Not installed: "+d.error:"Not installed yet.");clearTimeout(T);if(d.busy)T=setTimeout(load,2000)}function load(){fetch("/apps/lattice/rune-status").then(function(r){return r.json()}).then(show).catch(function(){st.textContent="status unavailable"})}function post(u){bi.disabled=bd.disabled=true;fetch(u,{method:"POST"}).then(function(r){return r.json()}).then(function(j){bi.disabled=false;bd.disabled=false;if(j.error)st.textContent=j.error;setTimeout(load,300)}).catch(function(){bi.disabled=false;bd.disabled=false;st.textContent="request failed, retry."})}bi.onclick=function(){post("/apps/lattice/rune-install")};bd.onclick=function(){try{caches.delete("lattice-rune")}catch(x){}post("/apps/lattice/rune-uninstall")};load()})();</script>'
+    '<script>(function(){var st=document.getElementById("rnst"),bi=document.getElementById("rninst"),bd=document.getElementById("rndrop"),T=0;function show(d){var on=!!d.have,upd=on&&!d.override&&d.pin&&d.have!==d.pin;bi.hidden=d.busy||!d.source||(on&&!d.override&&d.pin&&d.have===d.pin);bd.hidden=!on||d.busy;bi.textContent=!on?"Install runtime":d.override?"Reinstall from source":"Update to "+d.pin;st.textContent=d.busy?"installing Rune UI runtime...":on?("Rune UI "+d.have+" is installed and active as the default web UI."+(upd?" Version "+d.pin+" is available.":"")+(d.error?" Last update error: "+d.error:"")):!d.source?"Rune UI runtime is not installed (using classic fallback).":(d.error?"Not installed: "+d.error:"Not installed yet.");clearTimeout(T);if(d.busy)T=setTimeout(load,2000)}function load(){fetch("/apps/lattice/rune-status").then(function(r){return r.json()}).then(show).catch(function(){st.textContent="status unavailable"})}function post(u){bi.disabled=bd.disabled=true;fetch(u,{method:"POST"}).then(function(r){return r.json()}).then(function(j){bi.disabled=false;bd.disabled=false;if(j.error)st.textContent=j.error;setTimeout(load,300)}).catch(function(){bi.disabled=false;bd.disabled=false;st.textContent="request failed, retry."})}bi.onclick=function(){post("/apps/lattice/rune-install")};bd.onclick=function(){try{caches.delete("lattice-rune")}catch(x){}post("/apps/lattice/rune-uninstall")};load()})();</script>'
     ::  OpenSCAD pages: the optional runtime (+scad-install-run). Status
     ::  from /scad-status, polled while an install runs. A scad page offers
     ::  the same buttons (ui-src/lattice/26-scad.js).

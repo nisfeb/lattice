@@ -147,7 +147,7 @@ export async function runBoot(env) {
   };
 
   const launch = async (st) => {
-    if (st.source && st.pin && st.have !== st.pin && !st.busy) {
+    if (st.source && !st.override && st.pin && st.have !== st.pin && !st.busy && !st.error) {
       env.fetch('/apps/lattice/rune-install', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
     }
     show('Starting Lattice…', { showClassic: false });

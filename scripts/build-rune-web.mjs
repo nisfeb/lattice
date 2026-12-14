@@ -5,6 +5,7 @@
 // Usage:
 //   node scripts/build-rune-web.mjs --pack OUT_DIR [--web rune-ui/target/web] [--version X.Y.Z]
 //   node scripts/build-rune-web.mjs --check-pin
+//   node scripts/build-rune-web.mjs --verify [URL]
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
@@ -144,21 +145,98 @@ export function packRuneWeb(webDir, outDir, version) {
   return manifest;
 }
 
-export function checkPin(root = ROOT) {
+const ALLOWED_TYPES = new Set(['application/wasm', 'application/javascript', 'font/ttf']);
+const SHA256_RE = /^[0-9a-f]{64}$/;
+
+export function parseHoonRunePin(appHoon) {
+  const verMatch = appHoon.match(/^\+\+\s+rune-ver\s+\^-\(@t\s+'([^']*)'\)/m);
+  const urlMatch = appHoon.match(/^\+\+\s+rune-url\s+\^-\(@t\s+'([^']*)'\)/m);
+  const filesBlock = appHoon.match(/^\+\+\s+rune-files\b([\s\S]*?)^\+\+\s+/m);
+  const files = [];
+  if (filesBlock) {
+    const rowRe = /:\*\s+%'([^']+)'\s+%'([^']+)'\s+'([0-9a-f]{64})'\s+([0-9.]+)\s+'([^']+)'\s+(~|`'([^']+)')\s*==/g;
+    for (const m of filesBlock[1].matchAll(rowRe)) {
+      files.push({
+        name: m[1],
+        file: m[2],
+        sha256: m[3],
+        size: Number(m[4].replace(/\./g, '')),
+        type: m[5],
+        encoding: m[6] === '~' ? null : m[7],
+      });
+    }
+  }
+  return {
+    version: verMatch ? verMatch[1] : null,
+    url: urlMatch ? urlMatch[1] : null,
+    hasFilesArm: Boolean(filesBlock),
+    files,
+  };
+}
+
+export function checkPin(root = ROOT, pin = PIN) {
   const errors = [];
   const cargoVer = cargoVersion(root);
-  if (PIN.version !== cargoVer) {
-    errors.push(`rune-web-pin.mjs version ${PIN.version} != rune-ui/Cargo.toml ${cargoVer}`);
+  if (pin.version !== cargoVer) {
+    errors.push(`rune-web-pin.mjs version ${pin.version} != rune-ui/Cargo.toml ${cargoVer}`);
   }
+  if (!pin.url || typeof pin.url !== 'string') {
+    errors.push('rune-web-pin.mjs PIN.url is empty: a real hosted bundle URL must be configured for release');
+  } else {
+    if (!/^https:\/\/.+\/$/.test(pin.url)) {
+      errors.push(`rune-web-pin.mjs PIN.url (${pin.url}) must be an https:// URL ending with '/'`);
+    }
+    if (pin.url.includes('/releases/download/')) {
+      errors.push(`rune-web-pin.mjs PIN.url (${pin.url}) uses GitHub release redirects, which a ship HTTP client cannot follow`);
+    }
+  }
+  const pinFiles = Array.isArray(pin.files) ? pin.files : [];
+  if (pinFiles.length === 0) {
+    errors.push('rune-web-pin.mjs PIN.files is empty: pinned runtime file hashes are required for release');
+  } else {
+    const names = new Set();
+    for (const f of pinFiles) {
+      if (!isSafeAssetName(f.name || '')) errors.push(`PIN.files unsafe name: ${f.name}`);
+      if (!isSafeAssetName(f.file || '')) errors.push(`PIN.files unsafe file: ${f.file}`);
+      if (!SHA256_RE.test(f.sha256 || '')) errors.push(`PIN.files invalid sha256 for ${f.name}`);
+      if (!Number.isInteger(f.size) || f.size <= 0) errors.push(`PIN.files invalid size for ${f.name}`);
+      if (!ALLOWED_TYPES.has(f.type)) errors.push(`PIN.files disallowed type ${f.type} for ${f.name}`);
+      if (f.encoding !== null && f.encoding !== 'gzip') errors.push(`PIN.files invalid encoding ${f.encoding} for ${f.name}`);
+      if (names.has(f.name)) errors.push(`PIN.files duplicate name: ${f.name}`);
+      names.add(f.name);
+    }
+    if (!names.has('app.js')) errors.push('PIN.files is missing app.js');
+    if (!names.has('app_bg.wasm')) errors.push('PIN.files is missing app_bg.wasm');
+  }
+
   const appHoon = readFileSync(join(root, 'code', 'nex', 'lattice', 'app.hoon'), 'utf8');
-  const verMatch = appHoon.match(/^\+\+\s+rune-ver\s+\^-\(@t\s+'([^']*)'\)/m);
-  if (!verMatch || verMatch[1] !== PIN.version) {
-    errors.push(`app.hoon +rune-ver (${verMatch ? verMatch[1] : 'missing'}) != PIN.version (${PIN.version})`);
+  const hoon = parseHoonRunePin(appHoon);
+  if (hoon.version !== pin.version) {
+    errors.push(`app.hoon +rune-ver (${hoon.version ?? 'missing'}) != PIN.version (${pin.version})`);
   }
-  const urlMatch = appHoon.match(/^\+\+\s+rune-url\s+\^-\(@t\s+'([^']*)'\)/m);
-  if (!urlMatch || urlMatch[1] !== PIN.url) {
-    errors.push(`app.hoon +rune-url (${urlMatch ? urlMatch[1] : 'missing'}) != PIN.url (${PIN.url})`);
+  if (hoon.url !== pin.url) {
+    errors.push(`app.hoon +rune-url (${hoon.url ?? 'missing'}) != PIN.url (${pin.url})`);
   }
+  if (!hoon.hasFilesArm) {
+    errors.push('app.hoon +rune-files arm is missing');
+  } else if (hoon.files.length !== pinFiles.length) {
+    errors.push(`app.hoon +rune-files count (${hoon.files.length}) != PIN.files count (${pinFiles.length})`);
+  } else {
+    for (let i = 0; i < pinFiles.length; i++) {
+      const p = pinFiles[i];
+      const h = hoon.files.find((x) => x.name === p.name);
+      if (!h) {
+        errors.push(`app.hoon +rune-files is missing ${p.name}`);
+        continue;
+      }
+      for (const k of ['file', 'sha256', 'size', 'type', 'encoding']) {
+        if (h[k] !== p[k]) {
+          errors.push(`app.hoon +rune-files ${p.name}.${k} (${JSON.stringify(h[k])}) != PIN (${JSON.stringify(p[k])})`);
+        }
+      }
+    }
+  }
+
   const tile = JSON.parse(readFileSync(join(root, 'code', 'tile.json'), 'utf8'));
   if (tile.href !== '/apps/lattice/rune') {
     errors.push(`code/tile.json href is ${JSON.stringify(tile.href)}, expected "/apps/lattice/rune"`);
@@ -175,6 +253,38 @@ export function checkPin(root = ROOT) {
   return errors;
 }
 
+export async function verifyHostedBundle(baseUrl = PIN.url, pin = PIN) {
+  if (!baseUrl) throw new Error('no bundle URL configured');
+  const base = baseUrl.endsWith('/') ? baseUrl : baseUrl + '/';
+  const fetchNoRedirect = async (url) => {
+    const r = await fetch(url, { redirect: 'error' });
+    if (!r.ok) throw new Error(`${url} answered HTTP ${r.status}`);
+    return Buffer.from(await r.arrayBuffer());
+  };
+  const mBuf = await fetchNoRedirect(base + 'manifest.json');
+  const manifest = JSON.parse(mBuf.toString('utf8'));
+  if (manifest.version !== pin.version) {
+    throw new Error(`remote manifest.json version ${manifest.version} != PIN ${pin.version}`);
+  }
+  if (!Array.isArray(manifest.files) || manifest.files.length !== pin.files.length) {
+    throw new Error(`remote manifest.json file count ${manifest.files?.length} != PIN ${pin.files.length}`);
+  }
+  let total = 0;
+  for (const f of pin.files) {
+    const rf = manifest.files.find((x) => x.name === f.name);
+    if (!rf) throw new Error(`remote manifest.json missing ${f.name}`);
+    for (const k of ['file', 'sha256', 'size', 'type', 'encoding']) {
+      if (rf[k] !== f[k]) throw new Error(`remote manifest.json ${f.name}.${k} mismatch`);
+    }
+    const buf = await fetchNoRedirect(base + f.file);
+    if (buf.length !== f.size) throw new Error(`${f.file}: size ${buf.length} != pinned ${f.size}`);
+    const gotSha = sha256Hex(buf);
+    if (gotSha !== f.sha256) throw new Error(`${f.file}: sha256 ${gotSha} != pinned ${f.sha256}`);
+    total += buf.length;
+  }
+  return { count: pin.files.length, total, url: base };
+}
+
 if (import.meta.url === 'file://' + process.argv[1]) {
   const args = process.argv.slice(2);
   if (args.includes('--check-pin')) {
@@ -183,7 +293,15 @@ if (import.meta.url === 'file://' + process.argv[1]) {
       for (const e of errs) console.error('build-rune-web: ' + e);
       process.exit(1);
     }
-    console.log(`build-rune-web: pin ${PIN.version} and default UI routes match`);
+    console.log(`build-rune-web: pin ${PIN.version} (${PIN.files.length} files, ${PIN.url}) and default UI routes match`);
+    process.exit(0);
+  }
+  const verifyIdx = args.indexOf('--verify');
+  if (verifyIdx !== -1) {
+    const nextArg = args[verifyIdx + 1];
+    const url = nextArg && !nextArg.startsWith('--') ? nextArg : PIN.url;
+    const res = await verifyHostedBundle(url);
+    console.log(`build-rune-web: verified ${res.count} files (${res.total} bytes) at ${res.url} with no redirects`);
     process.exit(0);
   }
   const packIdx = args.indexOf('--pack');
@@ -199,6 +317,6 @@ if (import.meta.url === 'file://' + process.argv[1]) {
     console.log(`packed ${manifest.files.length} files (${total} bytes) for Rune UI ${manifest.version} into ${outDir}`);
     process.exit(0);
   }
-  console.error('usage: build-rune-web.mjs --pack OUT_DIR [--web DIR] [--version VER] | --check-pin');
+  console.error('usage: build-rune-web.mjs --pack OUT_DIR [--web DIR] [--version VER] | --check-pin | --verify [URL]');
   process.exit(1);
 }

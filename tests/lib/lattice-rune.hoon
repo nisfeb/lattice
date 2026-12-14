@@ -133,19 +133,40 @@
 ++  test-should-auto-install
   ;:  weld
     ::  no source -> never install
-    (expect-eq !>(|) !>((should-auto-install | | ~ '1.0.61' |)))
-    ::  source present, nothing installed -> auto-install
-    (expect-eq !>(&) !>((should-auto-install & | ~ '1.0.61' |)))
+    (expect-eq !>(|) !>((should-auto-install | | | ~ '1.0.61' |)))
+    ::  pinned source present, nothing installed -> auto-install
+    (expect-eq !>(&) !>((should-auto-install & | | ~ '1.0.61' |)))
+    ::  source.json override present, nothing installed -> auto-install once
+    (expect-eq !>(&) !>((should-auto-install & & | ~ '1.0.61' |)))
     ::  already busy -> do not double-start
-    (expect-eq !>(|) !>((should-auto-install & & ~ '1.0.61' |)))
+    (expect-eq !>(|) !>((should-auto-install & | & ~ '1.0.61' |)))
     ::  prior error -> wait for manual retry or reload
-    (expect-eq !>(|) !>((should-auto-install & | ~ '1.0.61' &)))
+    (expect-eq !>(|) !>((should-auto-install & | | ~ '1.0.61' &)))
     ::  already at pinned version -> no-op
-    (expect-eq !>(|) !>((should-auto-install & | `'1.0.61' '1.0.61' |)))
-    ::  outdated installed version -> auto-update
-    (expect-eq !>(&) !>((should-auto-install & | `'1.0.60' '1.0.61' |)))
-    ::  installed with empty pin (source.json dev override) -> stay installed
-    (expect-eq !>(|) !>((should-auto-install & | `'1.0.61' '' |)))
+    (expect-eq !>(|) !>((should-auto-install & | | `'1.0.61' '1.0.61' |)))
+    ::  outdated installed version on pinned source -> auto-update
+    (expect-eq !>(&) !>((should-auto-install & | | `'1.0.60' '1.0.61' |)))
+    ::  installed version differs from pin on source.json override -> do not re-install loop
+    (expect-eq !>(|) !>((should-auto-install & & | `'1.0.62-dev' '1.0.61' |)))
+    ::  installed with empty pin -> stay installed
+    (expect-eq !>(|) !>((should-auto-install & | | `'1.0.61' '' |)))
+  ==
+++  test-stale-files
+  =/  old=(list rune-file)
+    :~  [%'app.js' %'app.js' sample-sha-a 100 'application/javascript' ~]
+        [%'app_bg.wasm' %'app_bg.wasm.gz' sample-sha-b 200 'application/wasm' `'gzip']
+        [%'s-old-snip.js' %'s-old-snip.js' sample-sha-c 50 'application/javascript' ~]
+        [%'OldFont.ttf' %'OldFont.ttf.gz' sample-sha-c 80 'font/ttf' `'gzip']
+    ==
+  =/  new=(list rune-file)
+    :~  [%'app.js' %'app.js' sample-sha-b 110 'application/javascript' ~]
+        [%'app_bg.wasm' %'app_bg.wasm.gz' sample-sha-a 210 'application/wasm' `'gzip']
+        [%'s-new-snip.js' %'s-new-snip.js' sample-sha-c 60 'application/javascript' ~]
+    ==
+  ;:  weld
+    (expect-eq !>(~[%'s-old-snip.js' %'OldFont.ttf.gz']) !>((stale-files old new)))
+    (expect-eq !>(~) !>((stale-files ~ new)))
+    (expect-eq !>(~) !>((stale-files new new)))
   ==
 ++  test-rune-hex
   ::  SHA-256("") = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
