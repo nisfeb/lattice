@@ -10,6 +10,7 @@ in the ship's own origin. So the build goes up as pages under one folder:
   <under>/s-<name>   js: each of Rune's snippets
   <under>/w0, w1...  js: the wasm, gzipped, as base64 text in pieces
 
+  ship.py install URL COOKIE_FILE [--web target/web]         installs into the ship's /rune runtime (default UI at /apps/lattice/rune)
   ship.py put  URL COOKIE_FILE [--under rune] [--web target/web] [--piece 900000]
   ship.py drop URL COOKIE_FILE [--under rune]
   ship.py pack OUT_DIR [--under rune] [--web target/web]     writes the pages as files, to look at
@@ -87,9 +88,68 @@ def call(url, cookie, method, path, body=None):
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode('utf-8', 'replace')
 
+def install_runtime(url, cookie, web_dir):
+    """Pack target/web and install into the ship's /rune runtime via /rune-install."""
+    import functools, http.server, json, subprocess, tempfile, threading, time
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
+    packer = os.path.join(repo_root, 'scripts', 'build-rune-web.mjs')
+    with tempfile.TemporaryDirectory(prefix='lattice-rune-web-') as tmp:
+        subprocess.run(['node', packer, '--pack', tmp, '--web', web_dir], check=True)
+        handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=tmp)
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            st, body = call(url, cookie, 'GET', 'streams')
+            if st != 200:
+                sys.exit(f'stopped: GET /apps/lattice/streams answered {st}: {body[:160]}')
+            base_path = json.loads(body).get('base')
+            if not base_path:
+                sys.exit('stopped: /apps/lattice/streams returned no base path')
+            src_url = f'http://127.0.0.1:{port}/'
+            req_mk = urllib.request.Request(
+                url + '/grubbery/ball' + base_path + '/rune',
+                data=urllib.parse.urlencode({'action': 'create-file', 'filename': 'source.json', 'blot': '/json'}).encode(),
+                method='POST',
+                headers={'cookie': cookie, 'content-type': 'application/x-www-form-urlencoded'},
+            )
+            try:
+                urllib.request.urlopen(req_mk, timeout=60).read()
+            except urllib.error.HTTPError:
+                pass  # already exists
+            req_wr = urllib.request.Request(
+                url + '/grubbery/ball' + base_path + '/rune/source.json',
+                data=urllib.parse.urlencode({'action': 'write-text', 'content': json.dumps({'url': src_url})}).encode(),
+                method='POST',
+                headers={'cookie': cookie, 'content-type': 'application/x-www-form-urlencoded'},
+            )
+            with urllib.request.urlopen(req_wr, timeout=60) as r:
+                if r.status not in (200, 303):
+                    sys.exit(f'stopped: writing source.json answered {r.status}')
+            st, said = call(url, cookie, 'POST', 'rune-install', b'')
+            if st != 200:
+                sys.exit(f'stopped: POST /apps/lattice/rune-install answered {st}: {said[:160]}')
+            for _ in range(180):
+                time.sleep(1.5)
+                st, text = call(url, cookie, 'GET', 'rune-status')
+                if st != 200:
+                    continue
+                d = json.loads(text)
+                if d.get('busy'):
+                    continue
+                if d.get('error'):
+                    sys.exit('stopped: rune-install failed: ' + str(d['error']))
+                if d.get('have'):
+                    print('installed Rune UI %s. Open %s/apps/lattice/rune' % (d['have'], url))
+                    return
+            sys.exit('stopped: timed out waiting for rune-install')
+        finally:
+            srv.shutdown()
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('what', choices=['put', 'drop', 'pack'])
+    ap.add_argument('what', choices=['install', 'put', 'drop', 'pack'])
     ap.add_argument('where')
     ap.add_argument('cookie_file', nargs='?')
     ap.add_argument('--under', default='rune')
@@ -104,6 +164,9 @@ def main():
             print('%-14s %9d' % (name + '.' + kind, len(text.encode())))
         return
     url = a.where.rstrip('/'); cookie = open(a.cookie_file).read().strip()
+    if a.what == 'install':
+        install_runtime(url, cookie, a.web)
+        return
     if a.what == 'drop':
         code, text = call(url, cookie, 'POST', 'page-del?name=' + a.under)
         print('drop', a.under, code, text[:120]); sys.exit(0 if code == 200 else 1)
