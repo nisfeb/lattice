@@ -681,9 +681,12 @@ pub fn cookie_ship(cookie: &str) -> Option<&str> {
 }
 
 /// A ship's name as typed, with its sig: `nec` and `~nec` are both `~nec`.
+/// Accepts 128-bit comet `@p` names (including Groundwire comets, 56 chars
+/// without `~`) and normalizes leading/trailing whitespace and ASCII case.
 /// `None` for text that cannot be a ship's name.
 pub fn ship_name(typed: &str) -> Option<String> {
-    let t = typed.trim().trim_start_matches('~');
+    let lower = typed.trim().to_ascii_lowercase();
+    let t = lower.trim_start_matches('~');
     let ok = !t.is_empty()
         && t.len() <= 60
         && !t.starts_with('-')
@@ -9823,6 +9826,23 @@ mod tests {
         for bad in ["~---", "---", "~-zod", "~zod-"] {
             assert_eq!(ship_name(bad), None, "{bad}");
         }
+
+        // Groundwire 128-bit comet names work with or without ~, whitespace, or uppercase.
+        let comet = "~foppel-fitdyn-doznux-fithut--somdur-famdev-forpet-daplyd";
+        assert_eq!(ship_name(comet), Some(comet.into()));
+        assert_eq!(ship_name(&comet[1..]), Some(comet.into()));
+        assert_eq!(ship_name(&format!("  {}  ", comet.to_ascii_uppercase())), Some(comet.into()));
+        assert!(is_comet(comet));
+        let cg = Group {
+            name: comet[1..].into(),
+            ships: vec![comet.into()],
+            peek: vec!["/b/page/notes/today/code".into()],
+            make: vec!["/b/page/notes/today/code".into()],
+            ship: Some(comet.into()),
+            v: 2,
+            ..Group::default()
+        };
+        assert_eq!(readers(&[cg], "notes/today"), vec![Reader { ship: comet.into(), edit: true, via: None }]);
 
         // da_secs rejects out-of-range / overflowing years safely.
         assert_eq!(da_secs("~9223372036854775807.1.1..0.0.0"), None);

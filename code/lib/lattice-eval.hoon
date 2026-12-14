@@ -195,5 +195,6 @@
       ::  pax, as %acl-unshare-file takes one from a ship
       [%acl-unshare-item rid=@ta sk=share-kind:ls gname=@t dir=? pax=path]
       [%acl-move-grants sk=share-kind:ls from=path to=(unit path) own=?]
+      [%acl-move-share sk=share-kind:ls from=path to=path pre=holds:ls]
   ==
 --

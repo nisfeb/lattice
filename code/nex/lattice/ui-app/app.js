@@ -2276,6 +2276,24 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       : r.key === from ? { kind, key: to }
       : r.key.startsWith(from + '/') ? { kind, key: to + r.key.slice(from.length) } : r)));
   }
+  function remapMovedPath(p, oldPath, newPath) {
+    if (p === oldPath) return newPath;
+    if (oldPath.endsWith('/dir-index') && newPath.endsWith('/dir-index')) {
+      const od = oldPath.slice(0, -'/dir-index'.length);
+      const nd = newPath.slice(0, -'/dir-index'.length);
+      if (p.startsWith(od + '/')) return nd + p.slice(od.length);
+    }
+    return null;
+  }
+  function tabsRemapGrub(ship, oldPath, newPath) {
+    let hit = false;
+    for (const t of allTabs()) {
+      if (t.kind !== 'grub' || t.ship !== ship || !t.key) continue;
+      const np = remapMovedPath(t.key, oldPath, newPath);
+      if (np) { t.key = np; hit = true; }
+    }
+    if (hit) tabsChanged();
+  }
 
   function recentsGet() {
     let v = null;
@@ -7919,6 +7937,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     }
     const d = await r.json();
     if (my !== openSeq) return;
+    if (grubShip && d.moved && typeof d.moved === 'string') remapGrubLive(grubShip, p, d.moved);
     src.value = d.text || d.body || '';
     if (grubShip && typeof d.rev === 'number') grubRev = d.rev;
     src.readOnly = !d.editable;
@@ -7935,6 +7954,23 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
        : 'grub ' + blot + ', no autosave here: Ctrl+S to save');
     return true;
   }
+  function grubLabel(p, ship) {
+    const pg = /\/page\/(.+)\/code$/.exec(p);
+    const kn = knowOf(p);
+    return ship ? ship + ': ' + (pg ? pg[1] : kn ? kn.key : p) : p;
+  }
+  function remapGrubLive(ship, oldPath, newPath) {
+    if (!ship || !oldPath || !newPath || oldPath === newPath) return;
+    tabsRemapGrub(ship, oldPath, newPath);
+    if (grubShip === ship && grubPath) {
+      const np = remapMovedPath(grubPath, oldPath, newPath);
+      if (np) {
+        grubPath = np;
+        setOpen(null, { shown: grubLabel(np, ship), readOnly: true,
+          url: '/apps/lattice/app?grub=' + encodeURIComponent(np) + '&ship=' + encodeURIComponent(ship) });
+      }
+    }
+  }
   function enterGrub(p, ship) {
     src.value = '';
     src.readOnly = true;
@@ -7947,9 +7983,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (grubPrevKind === null) grubPrevKind = pkind.value;
     curFolder = null;
     prevBlank();
-    const pg = /\/page\/(.+)\/code$/.exec(p);
-    const kn = knowOf(p);
-    setOpen(null, { shown: grubShip ? grubShip + ': ' + (pg ? pg[1] : kn ? kn.key : p) : p, readOnly: true,
+    setOpen(null, { shown: grubLabel(p, grubShip), readOnly: true,
       url: '/apps/lattice/app?grub=' + encodeURIComponent(p) +
         (grubShip ? '&ship=' + encodeURIComponent(grubShip) : '') });
   }
@@ -8013,9 +8047,10 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       flushPending();
       return;
     }
+    if (here && j && typeof j.moved === 'string') remapGrubLive(s, p, j.moved);
     if (here && j && typeof j.rev === 'number') grubRev = j.rev;
     if (here && src.value === sent) dirty = false;
-    if (!here) tabLanded('grub', p, sent, null, s);
+    if (!here) tabLanded('grub', (j && typeof j.moved === 'string') ? j.moved : p, sent, null, s);
     if (here) st('saved');
     bustPages(String(p).replace(/\/[^/]*$/, ''));
     flushPending();
@@ -9287,7 +9322,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (mode === 'know') { knowShareShow(); return; }
     knowChrome(false);
     knowHold = null;         // no memory target outside the know mode
-    $('shres').textContent = '';
+    const shres = $('shres');
+    if (shres.classList) shres.classList.remove('busy');
+    shres.textContent = '';
     for (const b of document.querySelectorAll('.share button'))
       b.className = b.dataset.m === m ? 'on' : '';
     renderGroupAccess();
@@ -9353,15 +9390,36 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     };
   }
 
+  const normShip = (v) => {
+    const t = String(v || '').trim().toLowerCase();
+    if (!t) return '';
+    return t.startsWith('~') ? t : '~' + t;
+  };
+  const setGranting = (on) => {
+    const res = $('shres');
+    if (res) {
+      if (res.classList) res.classList.toggle('busy', !!on);
+      if (on) res.textContent = 'granting…';
+    }
+    for (const id of ['shread', 'shedit']) {
+      const b = $(id);
+      if (b) b.disabled = !!on;
+    }
+  };
   const shareWith = async (md) => {
     if (mode === 'know') { knowShareWith(md); return; }
-    const shp = $('shwith').value.trim();
+    const shp = normShip($('shwith').value);
     if (!current) { st('open a page first', false); return; }
     if (!shp) { st('enter a ship', false); return; }
     const page = current;
-    $('shres').textContent = 'granting…';
-    const r = await mutate(api + '/share-file?name=' + encodeURIComponent(page) +
-      '&ship=' + encodeURIComponent(shp) + '&mode=' + md);
+    setGranting(true);
+    let r = null;
+    try {
+      r = await mutate(api + '/share-file?name=' + encodeURIComponent(page) +
+        '&ship=' + encodeURIComponent(shp) + '&mode=' + md);
+    } finally {
+      setGranting(false);
+    }
     if (!r || !r.ok) {
       $('shres').textContent = '';
       st('share failed' + await errText(r), false);
@@ -9470,6 +9528,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       const nm = document.createElement('span');
       nm.className = 'gname';
       nm.textContent = g.name;
+      nm.title = g.name;
       row.appendChild(nm);
       const mk = (label, on, fn) => {
         const b = document.createElement('button');
@@ -9533,7 +9592,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
   function knowShareShow() {
     knowChrome(true);
-    $('shres').textContent = '';
+    const shres = $('shres');
+    if (shres.classList) shres.classList.remove('busy');
+    shres.textContent = '';
     const t = knowTarget();
     knowHold = t ? { t, ships: [], groups: [], sensitive: 0, ready: null, err: false } : null;
     knowHoldRows();
@@ -9546,6 +9607,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const nm = document.createElement('span');
     nm.className = 'gname';
     nm.textContent = name;
+    nm.title = name;
     row.appendChild(nm);
     for (const md of ['none', 'read', 'edit']) {
       const b = document.createElement('button');
@@ -9614,11 +9676,16 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
   async function knowShareWith(md) {
     const h = knowHold;
-    const shp = $('shwith').value.trim();
+    const shp = normShip($('shwith').value);
     if (!h) { st('open a memory first', false); return; }
     if (!shp) { st('enter a ship', false); return; }
-    $('shres').textContent = 'granting…';
-    const ok = await knowGrant(h, 'ship=' + encodeURIComponent(shp), md);
+    setGranting(true);
+    let ok = false;
+    try {
+      ok = await knowGrant(h, 'ship=' + encodeURIComponent(shp), md);
+    } finally {
+      setGranting(false);
+    }
     $('shres').textContent = ok ? shp + ' can now ' + md + ' ' + h.t.key : '';
     if (ok) { await knowLoad(h); loadPerms(); }
   }
@@ -9727,6 +9794,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     let j = null;
     try { j = JSON.parse(data); } catch {}
     if (j && j.host && j.path) swmPages.delete(j.host + ' ' + j.path);
+    if (j && j.host && j.old) swmPages.delete(j.host + ' ' + j.old);
+    if (j && j.op === 'move' && j.host && j.old && j.path) remapGrubLive(j.host, j.old, j.path);
     if (j && j.op === 'add' && j.host && j.path) { shareToast(j); shareNotify(j); }
   };
   let swmFly = null;
@@ -10610,7 +10679,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const sadd = document.createElement('button');
     sadd.textContent = 'add ship';
     const addShip = () => {
-      const v = sin.value.trim();
+      const v = normShip(sin.value);
       if (!v) return;
       if (!g.ships.includes(v)) { g.ships.push(v); permSave(g); }
       sin.value = '';
@@ -10762,8 +10831,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     }
   }
   $('banadd').onclick = async () => {
-    const w = $('banship').value.trim();
-    if (!w) return;
+    const raw = $('banship').value.trim();
+    if (!raw) return;
+    const w = raw.toLowerCase() === 'comets' ? 'comets' : normShip(raw);
     if (!(await askDanger('ban ' + w + '? this revokes every grant it holds, and unban will not restore them', 'ban'))) return;
     const r = await busyFetch(api + '/ban?ship=' + encodeURIComponent(w), { method: 'POST' })
       .catch(() => null);

@@ -1440,4 +1440,147 @@
     (expect-eq !>(gv) !>((gv-drop:ls gv /a/b 'h')))
     (expect-eq !>(gv) !>((gv-drop:ls gv /c 'nec')))
   ==
+::
+::  ==  moving shared files and folders  ==
+::
+++  gw-comet
+  ^-  @p
+  ~foppel-fitdyn-doznux-fithut--somdur-famdev-forpet-daplyd
+++  test-move-path-and-holds-under
+  =/  pre=path  /apps/l/page/notes/foo
+  =/  nxt=path  /apps/l/page/notes/bar
+  =/  raw=holds:ls
+    %-  raw-holds-of:ls
+    :~  :*  (silt ~[bus gw-comet])
+            (silt `(list path)`~[/apps/l/page/notes/foo/code /apps/l/page/other/code])
+            (silt ~[/apps/l/page/notes/foo/code])
+            ~
+        ==
+    ==
+  =/  sub=holds:ls  (holds-under:ls raw pre)
+  ;:  weld
+    (expect-eq !>(`(unit path)``/apps/l/page/notes/bar/code) !>((move-path:ls pre nxt /apps/l/page/notes/foo/code)))
+    (expect-eq !>(`(unit path)`~) !>((move-path:ls pre nxt /apps/l/page/notes/foo)))
+    (expect-eq !>(`(unit path)`~) !>((move-path:ls pre nxt /apps/l/page/notes/foobar/code)))
+    (expect-eq !>((malt ~[[/apps/l/page/notes/foo/code 'edit']])) !>((~(got by sub) bus)))
+    (expect-eq !>((malt ~[[/apps/l/page/notes/foo/code 'edit']])) !>((~(got by sub) gw-comet)))
+  ==
+++  test-holds-moves-page-and-folder
+  =/  op=path  /apps/l/page/docs
+  =/  np=path  /apps/l/page/handbook
+  ::  shared folder renamed: folder dir-index moves before child page
+  =/  pre=holds:ls
+    %-  holds-under:ls
+    :_  op
+    %-  raw-holds-of:ls
+    :~  :*  (silt ~[bus])
+            (silt ~[/apps/l/page/docs/a/code])
+            ~
+            (malt ~[[/apps/l/page/docs/dir-index 'read']])
+        ==
+    ==
+  =/  raw1=holds:ls
+    %-  raw-holds-of:ls
+    :~  :*  (silt ~[bus])
+            (silt ~[/apps/l/page/handbook/a/code])
+            ~
+            (malt ~[[/apps/l/page/handbook/dir-index 'read']])
+        ==
+    ==
+  =/  post=holds:ls  (holds-under:ls raw1 np)
+  =/  h1=holds:ls  (~(run by raw1) holds-trim:ls)
+  =/  res  (holds-moves:ls pre post h1 op np)
+  ;:  weld
+    %+  expect-eq
+      !>  ^-  (list move-job:ls)
+          :~  [bus /apps/l/page/docs/dir-index /apps/l/page/handbook/dir-index 'read']
+              [bus /apps/l/page/docs/a/code /apps/l/page/handbook/a/code 'read']
+          ==
+      !>(mov.res)
+    (expect-eq !>(~) !>(add.res))
+    (expect-eq !>(~) !>(del.res))
+  ==
+++  test-holds-moves-out-of-folder
+  ::  hand-shared page (own read) in edit folder moved out: moves at read.
+  ::  folder-only page moved out: revoked (del).
+  =/  op=path  /apps/l/page/docs/p
+  =/  np=path  /apps/l/page/out/p
+  =/  pre=holds:ls
+    (malt ~[[bus (malt ~[[/apps/l/page/docs/p/code 'edit']])] [nec (malt ~[[/apps/l/page/docs/p/code 'edit']])]])
+  =/  post=holds:ls
+    (malt ~[[bus (malt ~[[/apps/l/page/out/p/code 'read']])]])
+  =/  res  (holds-moves:ls pre post post op np)
+  ;:  weld
+    (expect-eq !>(`(list move-job:ls)`~[[bus /apps/l/page/docs/p/code /apps/l/page/out/p/code 'read']]) !>(mov.res))
+    (expect-eq !>(~) !>(add.res))
+    (expect-eq !>(`(list [@p path])`~[[nec /apps/l/page/docs/p/code]]) !>(del.res))
+  ==
+++  test-move-entry
+  =/  now=@da  ~2026.5.1
+  =/  base=shared:ls
+    :~  [zod /apps/l/page/notes/foo/code 'edit' ~2026.1.1]
+        [zod /apps/l/page/docs/dir-index 'read' ~2026.1.1]
+    ==
+  ::  hand-shared page renamed: replaces old with new
+  =/  s1=shared:ls  (move-entry:ls base zod /apps/l/page/notes/foo/code /apps/l/page/notes/bar/code 'edit' now |)
+  ::  page moved inside already-shared folder: old gone, no duplicate page entry
+  =/  s2=shared:ls  (move-entry:ls base zod /apps/l/page/notes/foo/code /apps/l/page/docs/foo/code 'read' now |)
+  ::  linked page moved: old gone, not added back to shared with me
+  =/  s3=shared:ls  (move-entry:ls base zod /apps/l/page/notes/foo/code /apps/l/page/notes/bar/code 'edit' now &)
+  ::  folder renamed: replaces old dir-index with new dir-index
+  =/  s4=shared:ls  (move-entry:ls base zod /apps/l/page/docs/dir-index /apps/l/page/handbook/dir-index 'read' now |)
+  ;:  weld
+    (expect-eq !>(2) !>((lent s1)))
+    (expect-eq !>(`path`/apps/l/page/notes/bar/code) !>(pax:(snag 0 s1)))
+    (expect-eq !>(1) !>((lent s2)))
+    (expect-eq !>(`path`/apps/l/page/docs/dir-index) !>(pax:(snag 0 s2)))
+    (expect-eq !>(1) !>((lent s3)))
+    (expect-eq !>(2) !>((lent s4)))
+    (expect-eq !>(`path`/apps/l/page/handbook/dir-index) !>(pax:(snag 0 s4)))
+  ==
+++  test-moved-resolve
+  =/  mv=(list [[@p path] path])  ~
+  =.  mv  (moved-put:ls mv zod /apps/l/page/a/code /apps/l/page/b/code)
+  =.  mv  (moved-put:ls mv zod /apps/l/page/b/code /apps/l/page/c/code)
+  =.  mv  (moved-put:ls mv zod /apps/l/page/docs/dir-index /apps/l/page/handbook/dir-index)
+  ::  cycle guard: x -> y -> x terminates safely
+  =/  cyc=(list [[@p path] path])
+    :~  [[zod /apps/l/page/x/code] /apps/l/page/y/code]
+        [[zod /apps/l/page/y/code] /apps/l/page/x/code]
+    ==
+  ;:  weld
+    (expect-eq !>(`(unit path)``/apps/l/page/c/code) !>((moved-resolve:ls mv zod /apps/l/page/a/code)))
+    (expect-eq !>(`(unit path)``/apps/l/page/handbook/sub/p/code) !>((moved-resolve:ls mv zod /apps/l/page/docs/sub/p/code)))
+    (expect-eq !>(`(unit path)`~) !>((moved-resolve:ls mv bus /apps/l/page/a/code)))
+    (expect-eq !>(`(unit path)`~) !>((moved-resolve:ls cyc zod /apps/l/page/x/code)))
+  ==
+++  test-fold-and-sent-move
+  =/  fs=(list fold:ls)  (fold-add:ls ~ nec /f `fold-rows ~2026.1.1)
+  =/  fs1=(list fold:ls)  (fold-move:ls fs nec /f /g)
+  =/  g=fold:ls  (need (fold-get:ls fs1 nec /g))
+  =/  st=sent:ls  (sent-put:ls [%1 ~] [nec /apps/l/page/a/code 'pls' ~2026.1.1])
+  =/  st1=sent:ls  (sent-move:ls st nec /apps/l/page/a/code /apps/l/page/b/code)
+  ;:  weld
+    (expect-eq !>(~) !>((fold-get:ls fs1 nec /f)))
+    (expect-eq !>(&) !>((~(has by late.g) '/g/a')))
+    (expect-eq !>(&) !>((~(has by seen.g) '/g/sub/b')))
+    (expect-eq !>(|) !>((sent-has:ls st1 nec /apps/l/page/a/code)))
+    (expect-eq !>(&) !>((sent-has:ls st1 nec /apps/l/page/b/code)))
+  ==
+++  test-groundwire-comet-recipient
+  =/  gname=@t  'foppel-fitdyn-doznux-fithut--somdur-famdev-forpet-daplyd'
+  =/  grp=@ta  'foppel-fitdyn-doznux-fithut--somdur-famdev-forpet-daplyd.grp'
+  =/  h0=holds:ls
+    (raw-holds-of:ls ~[[(silt ~[gw-comet]) (silt ~[/apps/l/page/a/code]) (silt ~[/apps/l/page/a/code]) ~]])
+  =/  h1=holds:ls
+    (raw-holds-of:ls ~[[(silt ~[gw-comet]) (silt ~[/apps/l/page/b/code]) (silt ~[/apps/l/page/b/code]) ~]])
+  =/  res  (holds-moves:ls h0 h1 h1 /apps/l/page/a /apps/l/page/b)
+  ;:  weld
+    (expect-eq !>(&) !>((is-comet:ls gw-comet)))
+    (expect-eq !>(&) !>(((sane %tas) gname)))
+    (expect-eq !>(&) !>(((sane %ta) grp)))
+    (expect-eq !>(`(unit @p)``gw-comet) !>((ship-group:ls gname (silt ~[gw-comet]))))
+    (expect-eq !>(~[gname]) !>((ban-groups:ls (silt ~[gw-comet]) ~[[grp (silt ~[gw-comet])]])))
+    (expect-eq !>(`(list move-job:ls)`~[[gw-comet /apps/l/page/a/code /apps/l/page/b/code 'edit']]) !>(mov.res))
+  ==
 --
