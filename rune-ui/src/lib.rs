@@ -15107,7 +15107,8 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 s.cache.insert(p.name.clone(), p.clone());
                 // shown when it is the page on screen, or the one waited for
                 let waited = s.want.as_deref() == Some(p.name.as_str());
-                if !s.editing && !sheet_editing(s) && (waited || s.open.as_ref().is_some_and(|o| o.name == p.name)) && s.remote.is_none() {
+                let same_open = s.open.as_ref().is_some_and(|o| o.name == p.name);
+                if !s.editing && !(sheet_editing(s) && same_open) && (waited || same_open) && s.remote.is_none() {
                     if waited {
                         s.files.expand_to(&p.name);
                         s.files.select(&p.name);
@@ -36287,7 +36288,23 @@ mod tests {
         assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=SUM(A2:A", "sync_sheet must not reload entry during active edit");
         assert!(s.sheet.as_ref().unwrap().editing_cell);
 
-        // 4. Once editing finishes (Escape / unfocused & clean), a background page_req DOES update s.open.
+        // 4. Navigating to a different waited page while editing a sheet cell still opens that page.
+        let other = Page { name: "notes".into(), body: "hello".into(), kind: "md".into(), rev: 1 };
+        s.want = Some("notes".into());
+        let p_other = other.clone();
+        s.page_req.request((), move |()| Ok(p_other));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while s.page_req.is_pending() && std::time::Instant::now() < deadline {
+            poll(&mut s, 0.0, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        poll(&mut s, 0.0, &mut tx);
+        assert_eq!(s.open.as_ref().map(|p| p.name.as_str()), Some("notes"), "waited navigation to another page must not be blocked by sheet_editing");
+        assert!(s.want.is_none(), "s.want must clear once the waited page opens");
+
+        // Restore open sheet and finish editing (Escape / unfocused & clean): a background page_req DOES update s.open.
+        s.open = Some(page_v1.clone());
+        sync_sheet(&mut s);
         {
             let v = s.sheet.as_mut().unwrap();
             v.entry = TextEdit::new(v.entry_was.as_str());

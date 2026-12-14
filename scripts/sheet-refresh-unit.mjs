@@ -17,6 +17,8 @@ const previewSrc = readUi('60-preview.js');
 const stateSrc = readUi('20-state.js');
 const syncSrc = readUi('90-sync.js');
 const bootSrc = readUi('99-boot.js');
+const writerSrc = readUi('26-writer.js');
+const sheetViewSrc = readFileSync(join(root, 'ui-src', 'sheet', 'view.js'), 'utf8');
 
 //  extract a named function or const arrow block from a source file by brace matching
 function extract(src, startRe) {
@@ -56,15 +58,16 @@ const check = (what, ok, detail = '') => {
   console.error('  FAIL - ' + what + (detail ? ': ' + detail : ''));
 };
 
-//  1. openReadRun + reconcileFresh: painted spreadsheet with active cell edit
+//  1. openReadRun + reconcileFresh + flushFresh: painted spreadsheet with active cell edit
 console.log('==> openReadRun and reconcileFresh');
 {
   const fnOpen = extract(pagesSrc, /async function openReadRun\(/);
+  const fnFlush = extract(pagesSrc, /function flushFresh\(/);
   const fnRec = extract(pagesSrc, /async function reconcileFresh\(/);
   const run = new Function('env', `
     let {
       current, mode, grubPath, curRev, curKind, dirty, openSeq, sensGen,
-      src, status, wr, wrIsLive, shipText, freshPending, pageCache,
+      src, status, wr, wrIsLive, shipText, freshPending, freshReconciling, pageCache,
       ownSent, casHold, cfKept, pkind,
       applyPage, snapPage, linkOf, linkSeen, linkStale, linkCf,
       bodyRead, srcRead, cmtShow, offGet, render, refreshPreview,
@@ -74,15 +77,23 @@ console.log('==> openReadRun and reconcileFresh');
     } = env;
     const wrLive = () => wrIsLive;
     ${fnOpen}
+    ${fnFlush}
     ${fnRec}
     return {
       openReadRun,
+      flushFresh,
       reconcileFresh,
-      state: () => ({ curRev, dirty, body: src.value, ship: shipText.get('sheet'), fresh: freshPending.has('sheet') }),
+      setEditing: (v) => { wr.editing = () => v; },
+      setLocal: (body, d = true) => { src.value = body; dirty = d; },
+      state: () => ({
+        curRev, dirty, body: src.value, ship: shipText.get('sheet'),
+        fresh: freshPending.has('sheet'),
+        stashed: !!(freshPending.get('sheet') && freshPending.get('sheet').d),
+      }),
     };
   `);
 
-  const mkEnv = ({ editing, dirty = false, remoteBody = '<remote/>', remoteRev = 2 }) => {
+  const mkEnv = ({ editing, dirty = false, remoteBody = '<remote/>', remoteRev = 2, merge3 = () => null }) => {
     let applyCount = 0, renderCount = 0;
     const env = {
       current: 'sheet', mode: 'pages', grubPath: null, curRev: 1, curKind: 'fods',
@@ -91,6 +102,7 @@ console.log('==> openReadRun and reconcileFresh');
       wr: { editing: () => editing }, wrIsLive: true,
       shipText: new Map([['sheet', '<local/>']]),
       freshPending: new Map([['sheet', { body: '<local/>', at: Date.now() }]]),
+      freshReconciling: new Map(),
       pageCache: new Map(), ownSent: new Set(), casHold: new Map(), cfKept: new Map(),
       pkind: { value: 'fods' },
       applyPage: () => { applyCount++; },
@@ -102,7 +114,7 @@ console.log('==> openReadRun and reconcileFresh');
       offGet: async () => null,
       render: () => { renderCount++; },
       refreshPreview: () => {},
-      merge3: () => null, looseKind: () => false,
+      merge3, looseKind: () => false,
       paintCas: () => {}, keepAside: async () => null, keptName: () => '',
       addTreeNode: () => {}, snapTree: () => {}, renderTree: () => {}, renderConfBadge: () => {},
       st: () => {}, startable: async () => false, tabStart: () => false,
@@ -113,13 +125,37 @@ console.log('==> openReadRun and reconcileFresh');
     return { api, env, counts: () => ({ applyCount, renderCount }) };
   };
 
-  //  Active cell edit + diverged background fetch: must not call applyPage or clobber src/curRev
+  //  Active cell edit + diverged background fetch: defers in freshPending, then applies on close (cancel)
   {
     const { api, counts } = mkEnv({ editing: true, remoteBody: '<remote/>', remoteRev: 2 });
     await api.openReadRun('sheet', 7, { body: '<local/>', kind: 'fods', rev: 1 }, true, () => {}, false, null);
     const st = api.state();
     check('openReadRun skips applyPage when user is typing in a cell', counts().applyCount === 1 && counts().renderCount === 0, JSON.stringify(counts()));
-    check('openReadRun keeps local body and rev when diverged during cell edit', st.body === '<local/>' && st.curRev === 1, JSON.stringify(st));
+    check('openReadRun keeps local body and rev and stashes fresh d during cell edit', st.body === '<local/>' && st.curRev === 1 && st.fresh && st.stashed, JSON.stringify(st));
+    api.setEditing(false);
+    await api.flushFresh();
+    const after = api.state();
+    check('closing cell edit without changes replays deferred fresh update', after.body === '<remote/>' && after.curRev === 2 && after.ship === '<remote/>' && !after.fresh && counts().renderCount === 1, JSON.stringify(after));
+  }
+
+  //  Active cell edit + diverged background fetch + user commits edit: defers until flush, then merges
+  {
+    const { api, counts } = mkEnv({
+      editing: true, remoteBody: '<remote/>', remoteRev: 4,
+      merge3: (b, o, t) => (b === '<local/>' && o === '<edited/>' && t === '<remote/>' ? '<merged/>' : null),
+    });
+    await api.openReadRun('sheet', 7, { body: '<local/>', kind: 'fods', rev: 1 }, true, () => {}, false, null);
+    //  cell closes with dirty=true before 300ms flush: flushFresh waits for src.value update
+    api.setEditing(false);
+    api.setLocal('<local/>', true);
+    await api.flushFresh();
+    const mid = api.state();
+    check('flushFresh waits while committed edit awaits 300ms flush', mid.curRev === 1 && mid.stashed && counts().renderCount === 0, JSON.stringify(mid));
+    //  300ms flush writes committed XML into src.value and calls flushFresh
+    api.setLocal('<edited/>', true);
+    await api.flushFresh();
+    const after = api.state();
+    check('deferred fresh update merges with committed cell edit and advances curRev', after.body === '<merged/>' && after.curRev === 4 && after.ship === '<remote/>' && !after.fresh && counts().renderCount === 1, JSON.stringify(after));
   }
 
   //  Active cell edit + identical body: skips second applyPage but records rev safely
@@ -128,16 +164,23 @@ console.log('==> openReadRun and reconcileFresh');
     await api.openReadRun('sheet', 7, { body: '<local/>', kind: 'fods', rev: 1 }, true, () => {}, false, null);
     const st = api.state();
     check('openReadRun skips remount when body matches during cell edit', counts().applyCount === 1 && counts().renderCount === 0);
-    check('openReadRun still records rev when body matches during cell edit', st.curRev === 5 && st.body === '<local/>', JSON.stringify(st));
+    check('openReadRun still records rev when body matches during cell edit', st.curRev === 5 && st.body === '<local/>' && !st.fresh, JSON.stringify(st));
   }
 
-  //  Committed edit within 300ms flush debounce (dirty=true, src.value unchanged): must not clobber or advance curRev
+  //  Committed edit within 300ms flush debounce (dirty=true, src.value unchanged): defers then merges on flush
   {
-    const { api, counts } = mkEnv({ editing: false, dirty: true, remoteBody: '<remote/>', remoteRev: 3 });
+    const { api, counts } = mkEnv({
+      editing: false, dirty: true, remoteBody: '<remote/>', remoteRev: 3,
+      merge3: (b, o, t) => (b === '<local/>' && o === '<edited/>' && t === '<remote/>' ? '<merged/>' : null),
+    });
     await api.openReadRun('sheet', 7, { body: '<local/>', kind: 'fods', rev: 1 }, true, () => {}, false, null);
     const st = api.state();
     check('openReadRun skips applyPage while committed cell edit awaits flush', counts().applyCount === 1 && counts().renderCount === 0);
-    check('reconcileFresh does not advance curRev over an unflushed dirty edit', st.curRev === 1 && st.body === '<local/>', JSON.stringify(st));
+    check('reconcileFresh defers rather than dropping an unflushed dirty edit', st.curRev === 1 && st.body === '<local/>' && st.stashed, JSON.stringify(st));
+    api.setLocal('<edited/>', true);
+    await api.flushFresh();
+    const after = api.state();
+    check('unflushed dirty edit merges once flush lands', after.body === '<merged/>' && after.curRev === 3 && !after.fresh, JSON.stringify(after));
   }
 
   //  Not editing and clean: normal upgrade calls applyPage twice (initial paint + upgrade)
@@ -146,22 +189,29 @@ console.log('==> openReadRun and reconcileFresh');
     await api.openReadRun('sheet', 7, { body: '<local/>', kind: 'fods', rev: 1 }, true, () => {}, false, null);
     check('openReadRun still upgrades normally when idle and clean', counts().applyCount === 2, JSON.stringify(counts()));
   }
+
+  //  Wiring: sheet view closeEd triggers onEditEnd and 26-writer.js connects onEditEnd and onText to flushFresh
+  check('sheet view closeEd calls opts.onEditEnd when not quiet', /if \(!quiet && opts\.onEditEnd\) opts\.onEditEnd\(\);/.test(sheetViewSrc));
+  check('26-writer.js wires onText and onEditEnd to flushFresh', /onText:\s*\(t\)\s*=>\s*\{\s*src\.value\s*=\s*t;\s*edited\(\);\s*flushFresh\(\);\s*\}/.test(writerSrc) && /onEditEnd:\s*\(\)\s*=>\s*flushFresh\(\)/.test(writerSrc));
 }
 
 //  2. autosave: never force-closes active cell editor on timer, still flushes on hide
 console.log('==> autosave');
 {
   const fnAuto = extract(pagesSrc, /async function autosave\(/);
-  let synced = 0, timers = [];
-  const makeAutosave = (editing) => new Function('env', `
-    let { grubPath, dirty, autoTimer, curFolder, viewingRev, wr, wrIsLive, writerSync, st, setTimeout, clearTimeout } = env;
+  let synced = 0, flushed = 0, timers = [];
+  const makeAutosave = (editing, stashed = false) => new Function('env', `
+    let { current, mode, grubPath, dirty, autoTimer, curFolder, viewingRev, wr, wrIsLive, writerSync, freshReconciling, freshPending, flushFresh, st, setTimeout, clearTimeout } = env;
     const wrLive = () => wrIsLive;
     ${fnAuto}
     return autosave;
   `)({
-    grubPath: null, dirty: true, autoTimer: null, curFolder: null, viewingRev: null,
+    current: 'sheet', mode: 'pages', grubPath: null, dirty: true, autoTimer: null, curFolder: null, viewingRev: null,
     wr: { editing: () => editing }, wrIsLive: true,
     writerSync: () => { synced++; return true; },
+    freshReconciling: new Map(),
+    freshPending: stashed ? new Map([['sheet', { body: '<local/>', at: Date.now(), d: { body: '<remote/>', rev: 2 } }]]) : new Map(),
+    flushFresh: async () => { flushed++; },
     st: () => {},
     setTimeout: (fn, ms) => { timers.push(ms); return timers.length; },
     clearTimeout: () => {},
@@ -170,9 +220,9 @@ console.log('==> autosave');
   await makeAutosave(true)(undefined);
   check('background autosave does not call writerSync while typing in a cell', synced === 0 && timers.length === 1 && timers[0] === 2000, `synced=${synced} timers=${JSON.stringify(timers)}`);
 
-  synced = 0; timers = [];
-  await makeAutosave(true)(true).catch(() => {});
-  check('hiding autosave still calls writerSync on pagehide', synced === 1, `synced=${synced}`);
+  synced = 0; flushed = 0; timers = [];
+  await makeAutosave(true, true)(true).catch(() => {});
+  check('hiding autosave calls writerSync and awaits deferred flushFresh on pagehide', synced === 1 && flushed === 1, `synced=${synced} flushed=${flushed}`);
 }
 
 //  3. paintLocal: never force-closes active cell editor on preview repaint

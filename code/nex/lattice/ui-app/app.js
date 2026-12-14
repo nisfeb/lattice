@@ -4,7 +4,7 @@
 // the served writer.js's hash (build-ui.mjs, 26-writer.js)
 const WRITER_H = '0v1.oeihn.h47ui.s0kd2.qk8a7.9s5i7';
 // and sheet.js's, the spreadsheet editor (26-writer.js)
-const SHEET_H = '0v5.21aqa.lt49r.igcl5.j38bu.s04hc';
+const SHEET_H = '0v93kbk.snp4b.atslq.sk9d3.hgp8a';
 // and map.js's, the map view (26-writer.js)
 const MAP_H = '0v2.qvi4q.9l1pi.jq76v.0pi55.tqmdd';
 // and scad.js's, the 3D pane of scad pages (26-scad.js)
@@ -4108,7 +4108,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     Promise.all([writerReady(k), k === 'geojson' ? tileStatus() : null]).then(([LW, tiles]) => {
       if (my !== wrSeq || src.value !== body || richHere() !== k || writerSourceOn()) return;
       const opts = { text: body, editable: ed, name: current, cur: () => src.value, onChange: writerChanged,
-        onText: (t) => { src.value = t; edited(); }, onRefuse: (e) => { wrSaid = true; wrWhy = 'not saved: ' + e; st(wrWhy, false); } };
+        onText: (t) => { src.value = t; edited(); flushFresh(); }, onEditEnd: () => flushFresh(),
+        onRefuse: (e) => { wrSaid = true; wrWhy = 'not saved: ' + e; st(wrWhy, false); } };
       if (k === 'geojson') Object.assign(opts, { onText: mapWrite, undo: () => mapUndo(false), redo: () => mapUndo(true),
         tiles, layer: mapLayer, md: (t) => mdToHtml(String(t)), openSettings: () => latOpenSettings('maps'),
         openPage: (n) => openPage(String(n)) });
@@ -4147,6 +4148,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     writerSync();
     if (on) wrSrc.set(wrKey(), ''); else wrSrc.delete(wrKey());
     writerApply();
+    flushFresh();
   }
   function kindSwitchOk(to) {
     const t = src.value.trim();
@@ -7091,6 +7093,12 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   };
   async function save(kindOverride, fixed, drawn = 0, auto = false) {
     if (!fixed && !writerSync()) return;
+    if (!fixed && current && mode !== 'know' && !grubPath
+        && (freshReconciling.has(current) || (freshPending.get(current) && freshPending.get(current).d))) {
+      const name0 = current, hadHold = casHold.has(name0);
+      await flushFresh(name0, true);
+      if (current !== name0 || (!hadHold && casHold.has(name0))) return;
+    }
     if (!fixed && curFolder) { st('folder selected — open a page to edit', false); return; }
     if (!fixed && viewingRev !== null) { st('viewing rev ' + viewingRev + ' — use restore', false); return; }
     const typed = pname.value.trim();
@@ -7333,7 +7341,21 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   const shipText = new Map();
   const freshPending = new Map();
   const paintRev = new Map();
-  async function reconcileFresh(name, painted, d) {
+  const freshReconciling = new Map();
+  function flushFresh(name = current, flushed = false) {
+    if (!name || current !== name || mode === 'know' || grubPath) return Promise.resolve();
+    if (freshReconciling.has(name)) return freshReconciling.get(name);
+    const fp = freshPending.get(name);
+    if (!fp || !fp.d) return Promise.resolve();
+    if (wrLive() && wr.editing && wr.editing()) return Promise.resolve();
+    if (!flushed && dirty && src.value === fp.body) return Promise.resolve();
+    const p = reconcileFresh(name, fp.body, fp.d, flushed).finally(() => {
+      if (freshReconciling.get(name) === p) freshReconciling.delete(name);
+    });
+    freshReconciling.set(name, p);
+    return p;
+  }
+  async function reconcileFresh(name, painted, d, flushed = false) {
     freshPending.delete(name);
     if (await offGet(name)) return;
     if (!d || typeof d.body !== 'string' || typeof painted !== 'string') return;
@@ -7342,16 +7364,21 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       if (d.body === (painted || '\n')) {
         curRev = isRev(d.rev) ? d.rev : null;
         shipText.set(name, d.body);
+      } else {
+        freshPending.set(name, { body: painted, at: Date.now(), d });
       }
       return;
     }
-    if (dirty && src.value === painted && d.body !== (painted || '\n')) return;
+    if (!flushed && dirty && src.value === painted && d.body !== (painted || '\n')) {
+      freshPending.set(name, { body: painted, at: Date.now(), d });
+      return;
+    }
     curRev = isRev(d.rev) ? d.rev : null;
     shipText.set(name, d.body);
     if (d.body === (painted || '\n')) return;   // an empty paint is the ship's one newline
     ownSent.delete(name);
     if (src.value === painted) {
-      if (!dirty) { src.value = d.body; render(); refreshPreview(); }
+      if (!dirty || flushed) { dirty = false; src.value = d.body; render(); refreshPreview(); }
       return;
     }
     const mb = merge3(painted, src.value, d.body, looseKind(curKind || pkind.value));
@@ -7601,6 +7628,10 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       return;
     }
     const whole = writerSync();
+    if (mode !== 'know' && !grubPath && current
+        && (freshReconciling.has(current) || (whole && freshPending.get(current) && freshPending.get(current).d))) {
+      await flushFresh(current, whole);
+    }
     if (curFolder || !dirty || viewingRev !== null) return;
     if (!current && mode === 'know') return;
     if (moving) { clearTimeout(autoTimer); autoTimer = setTimeout(autosave, 1000); return; }

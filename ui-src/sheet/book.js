@@ -172,6 +172,12 @@ export class Book {
     if (cell.vt === 'string') {
       const t = cell.v ?? cell.text;
       if (cell.bad) return t;
+      if (t[0] === '=' && t.trim().length > 1) {
+        try { toOf(t); return "'" + t; } catch (e) {
+          if (!(e instanceof FormulaError) && !(e instanceof RangeError)) throw e;
+          return t;
+        }
+      }
       const as = readTyped(t, this.doc.nullDate);
       return as.vt !== 'string' || t[0] === "'" ? "'" + t : t;
     }

@@ -731,6 +731,12 @@
     //  a rich page's text into src.value. Refused, src.value lacks the
     //  edit in progress and nothing is sent (writerSync has said so)
     if (!fixed && !writerSync()) return;
+    if (!fixed && current && mode !== 'know' && !grubPath
+        && (freshReconciling.has(current) || (freshPending.get(current) && freshPending.get(current).d))) {
+      const name0 = current, hadHold = casHold.has(name0);
+      await flushFresh(name0, true);
+      if (current !== name0 || (!hadHold && casHold.has(name0))) return;
+    }
     if (!fixed && curFolder) { st('folder selected — open a page to edit', false); return; }
     if (!fixed && viewingRev !== null) { st('viewing rev ' + viewingRev + ' — use restore', false); return; }
     //  a field holding only a folder (a new page started in one) names
@@ -1096,7 +1102,23 @@
   // the one to claim. Text typed on the paint meanwhile is an edit of
   // `painted`: a change made elsewhere since merges into it if it can, or
   // else the typed text is kept as a conflicts/ page, held in the editor.
-  async function reconcileFresh(name, painted, d) {
+  // When a cell edit or an unflushed rich edit is active, the answer is
+  // stashed on freshPending and re-run by flushFresh once editing closes.
+  const freshReconciling = new Map();
+  function flushFresh(name = current, flushed = false) {
+    if (!name || current !== name || mode === 'know' || grubPath) return Promise.resolve();
+    if (freshReconciling.has(name)) return freshReconciling.get(name);
+    const fp = freshPending.get(name);
+    if (!fp || !fp.d) return Promise.resolve();
+    if (wrLive() && wr.editing && wr.editing()) return Promise.resolve();
+    if (!flushed && dirty && src.value === fp.body) return Promise.resolve();
+    const p = reconcileFresh(name, fp.body, fp.d, flushed).finally(() => {
+      if (freshReconciling.get(name) === p) freshReconciling.delete(name);
+    });
+    freshReconciling.set(name, p);
+    return p;
+  }
+  async function reconcileFresh(name, painted, d, flushed = false) {
     freshPending.delete(name);
     // a queued or stashed edit in IndexedDB outranks a boot read from the ship
     if (await offGet(name)) return;
@@ -1106,16 +1128,21 @@
       if (d.body === (painted || '\n')) {
         curRev = isRev(d.rev) ? d.rev : null;
         shipText.set(name, d.body);
+      } else {
+        freshPending.set(name, { body: painted, at: Date.now(), d });
       }
       return;
     }
-    if (dirty && src.value === painted && d.body !== (painted || '\n')) return;
+    if (!flushed && dirty && src.value === painted && d.body !== (painted || '\n')) {
+      freshPending.set(name, { body: painted, at: Date.now(), d });
+      return;
+    }
     curRev = isRev(d.rev) ? d.rev : null;
     shipText.set(name, d.body);
     if (d.body === (painted || '\n')) return;   // an empty paint is the ship's one newline
     ownSent.delete(name);
     if (src.value === painted) {
-      if (!dirty) { src.value = d.body; render(); refreshPreview(); }
+      if (!dirty || flushed) { dirty = false; src.value = d.body; render(); refreshPreview(); }
       return;
     }
     const mb = merge3(painted, src.value, d.body, looseKind(curKind || pkind.value));
@@ -1469,6 +1496,10 @@
     //  (a phone may end the tab). So it goes out, or into the queue, as it
     //  stands, and the page stays unsaved with the reason shown (`whole`).
     const whole = writerSync();
+    if (mode !== 'know' && !grubPath && current
+        && (freshReconciling.has(current) || (whole && freshPending.get(current) && freshPending.get(current).d))) {
+      await flushFresh(current, whole);
+    }
     if (curFolder || !dirty || viewingRev !== null) return;
     if (!current && mode === 'know') return;
     // a move in flight may be carrying this page away: the save goes to
