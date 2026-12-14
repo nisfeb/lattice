@@ -1140,6 +1140,8 @@ try {
       return realFetch(u, o);
     };
     document.getElementById('newfile').click();
+    const mdOpt = document.querySelector('#newmenu [data-new-kind="md"]');
+    if (mdOpt) mdOpt.click();
     document.getElementById('pname').value = n;
     document.getElementById('pkind').value = 'md';
     const s2 = document.getElementById('src');

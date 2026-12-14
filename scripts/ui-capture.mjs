@@ -530,14 +530,16 @@ try {
     check('A: and no conflicts/ copy is made of it', !cf1.length, JSON.stringify(cf1));
     await boot();
 
-    // ── A8. the toolbar's New page and a split group's + ──
+    // ── A8. the prominent + New popover and a split group's + ──
     step = 'A8 toolbar';
     before = await inboxOnShip();
     s0 = await shows();
     await page.evaluate(() => document.getElementById('newfile').click());
+    await waitFor(() => page.evaluate(() => !!document.getElementById('newmenu')), 3000, 100);
+    await page.evaluate(() => document.querySelector('#newmenu [data-new-kind="md"]').click());
     await sleep(800);
     f = await front();
-    check('A: the toolbar\'s New page shows no dialog', !(await dlgOpen()) && (await shows()) === s0);
+    check('A: the + New popover creates a blank markdown page with no dialog', !(await dlgOpen()) && (await shows()) === s0);
     check('A: and starts a blank markdown page with the cursor in it',
       f.key === '' && f.name === '' && f.kind === 'md' && f.focus === 'src', JSON.stringify(f));
     const T9 = 'from the toolbar ' + RUN;
@@ -653,17 +655,17 @@ try {
     const T12 = 'to be moved ' + RUN;
     await setText(T12);
     const name12 = await landed();
-    dlgMeant++;
     await page.evaluate(() => document.getElementById('tpath').click());
-    await waitFor(dlgOpen, 5000, 100);
+    await waitFor(() => page.evaluate(() => !!document.getElementById('tpath-in')), 5000, 100);
     const moved = RUN + '/moved';
     await page.evaluate((n) => {
-      document.getElementById('dlginput').value = n;
-      document.getElementById('dlgok').click();
+      const inp = document.getElementById('tpath-in');
+      inp.value = n;
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     }, moved);
     const mv = await waitFor(async () => (await shipBody(moved)) === T12
       && !(await inboxOnShip()).includes(name12) && (await front()).key === moved, 40000, 500);
-    check('A: Move or rename moves a captured page', !!mv && !(await inboxOnShip()).includes(name12),
+    check('A: inline title rename moves a captured page', !!mv && !(await inboxOnShip()).includes(name12),
       JSON.stringify({ name12, moved: await shipBody(moved) }));
     check('A: and the editor follows it', (await front()).key === moved, JSON.stringify(await front()));
 
@@ -673,15 +675,15 @@ try {
     await sleep(500);
     const T13 = 'named before its save ' + RUN;
     await setText(T13);
-    dlgMeant++;
     await page.evaluate(() => document.getElementById('tpath').click());
-    const nup = await waitFor(dlgOpen, 3000, 100);
-    check('A: Move or rename on a page not saved yet asks its name', !!nup);
-    await sleep(2500);       // past the autosave delay, the question still open
+    const nup = await waitFor(() => page.evaluate(() => !!document.getElementById('tpath-in')), 3000, 100);
+    check('A: clicking title on a page not saved yet opens inline title editor', !!nup);
+    await sleep(2500);       // past the autosave delay, the inline editor still open
     const named = RUN + '/named';
     await page.evaluate((n) => {
-      document.getElementById('dlginput').value = n;
-      document.getElementById('dlgok').click();
+      const inp = document.getElementById('tpath-in');
+      inp.value = n;
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     }, named);
     const nm = await waitFor(async () => (await shipBody(named)) === T13, 15000, 500);
     check('A: the page is created under that name', !!nm, JSON.stringify(await front()));
@@ -700,13 +702,13 @@ try {
     await setText(T13b);
     const sent = await waitFor(() => saves.length > n0, 6000, 100);
     const flying = saves.length > n0 ? saves[saves.length - 1].name : null;
-    dlgMeant++;
     await page.evaluate(() => document.getElementById('tpath').click());
-    await waitFor(dlgOpen, 3000, 100);
+    await waitFor(() => page.evaluate(() => !!document.getElementById('tpath-in')), 3000, 100);
     const named2 = RUN + '/named-in-flight';
     await page.evaluate((n) => {
-      document.getElementById('dlginput').value = n;
-      document.getElementById('dlgok').click();
+      const inp = document.getElementById('tpath-in');
+      inp.value = n;
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     }, named2);
     const nm2 = await waitFor(async () => (await treePages(RUN + '/')).includes(named2)
       && (await shipBody(named2)) === T13b, 20000, 500);
@@ -847,12 +849,12 @@ try {
     step = 'B2 recents';
     await openWait(QD);
     check('B: a page to rename is open', !!(await openWait(QE)));
-    dlgMeant++;
     await page.evaluate(() => document.getElementById('tpath').click());
-    await waitFor(dlgOpen, 5000, 100);
+    await waitFor(() => page.evaluate(() => !!document.getElementById('tpath-in')), 5000, 100);
     await page.evaluate((n) => {
-      document.getElementById('dlginput').value = n;
-      document.getElementById('dlgok').click();
+      const inp = document.getElementById('tpath-in');
+      inp.value = n;
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     }, QE2);
     const ren = await waitFor(async () => (await front()).key === QE2
       && (await treePages(RUN + '/')).includes(QE2), 40000, 500);
@@ -1050,13 +1052,13 @@ try {
     step = 'B8 button';
     const btn = await page.evaluate(() => {
       const b = document.getElementById('qopen');
+      const nf = document.getElementById('newfile');
       return b && { title: b.title, aria: b.getAttribute('aria-label'), action: b.dataset.action,
-        next: b.nextElementSibling && b.nextElementSibling.firstElementChild
-          && b.nextElementSibling.firstElementChild.id };
+        hasNew: !!nf && nf.getAttribute('aria-haspopup') === 'menu' };
     });
-    check('B: the Files toolbar has an Open button beside New page, its tooltip its accessible name',
+    check('B: the Files toolbar has an Open button and prominent + New button, tooltip matches accessible name',
       !!btn && btn.title === btn.aria && btn.action === 'qopen' && /^Open a page/.test(btn.title)
-        && btn.next === 'newfile', JSON.stringify(btn));
+        && btn.hasNew, JSON.stringify(btn));
     await page.evaluate(() => document.getElementById('qopen').click());
     s = await palUp();
     check('B: the Open button opens the box in open mode', !!s && s.ph === 'open a page');
@@ -1636,7 +1638,7 @@ try {
     const sh0 = await shows();
     await page.evaluate(() => document.getElementById('tpath').click());
     await sleep(1000);
-    const mvAsked = await dlgOpen();
+    const mvAsked = (await dlgOpen()) || (await page.evaluate(() => !!document.getElementById('tpath-in')));
     await unstick();
     check('D: Move or rename is not offered on it', !mvAsked && (await shows()) === sh0
       && (await front()).key === FORB, JSON.stringify(await front()));
@@ -1726,12 +1728,12 @@ try {
     const STR = RUN + '/started-then-named', STR2 = RUN + '/named-at-last';
     await page.evaluate((n) => window.latTabs.openIn('page', n), STR);
     f = await started(STR);
-    dlgMeant++;
     await page.evaluate(() => document.getElementById('tpath').click());
-    await waitFor(dlgOpen, 5000, 100);
+    await waitFor(() => page.evaluate(() => !!document.getElementById('tpath-in')), 5000, 100);
     await page.evaluate((n) => {
-      document.getElementById('dlginput').value = n;
-      document.getElementById('dlgok').click();
+      const inp = document.getElementById('tpath-in');
+      inp.value = n;
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     }, STR2);
     const fol = await waitFor(async () => {
       const x = await front();
@@ -1824,12 +1826,12 @@ try {
       rq.onerror = () => res(false);
     }), n);
     const nameIt = async (n) => {
-      dlgMeant++;
       await page.evaluate(() => document.getElementById('tpath').click());
-      await waitFor(dlgOpen, 5000, 100);
+      await waitFor(() => page.evaluate(() => !!document.getElementById('tpath-in')), 5000, 100);
       await page.evaluate((x) => {
-        document.getElementById('dlginput').value = x;
-        document.getElementById('dlgok').click();
+        const inp = document.getElementById('tpath-in');
+        inp.value = x;
+        inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
       }, n);
     };
     let f, n0;

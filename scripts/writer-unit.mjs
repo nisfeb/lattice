@@ -345,8 +345,21 @@ console.log('# the view (Task 9), what node can check');
       !/url\(|expression|</.test(css) && css.split('\n').every((l) => !l || /^[^{}]*\{[^{}]*\}$/.test(l)), css.slice(0, 200));
   }
   const lay = core.pageBox(parseFodt(read('09-layout.fodt')).layout);
-  check('the page box comes from the first master page', lay.width > 700 && lay.left > 0, JSON.stringify(lay));
+  check('the page box comes from the first master page', lay.width > 700 && lay.height > 900 && lay.left > 0, JSON.stringify(lay));
   check('a page box with nonsense margins falls back', core.pageBox({ width: '10cm', marginLeft: '9cm' }).left === 76);
+  const blankBox = core.pageBox(b.layout);
+  check('blank.fodt opens in portrait US Letter orientation (816x1056)',
+    blankBox.width === 816 && blankBox.height === 1056 && blankBox.height > blankBox.width
+      && blankBox.orientation === 'portrait', JSON.stringify(blankBox));
+  const portraitSwap = core.pageBox({ width: '11in', height: '8.5in', orientation: 'portrait' });
+  check('portrait orientation enforces height >= width',
+    portraitSwap.width === 816 && portraitSwap.height === 1056 && portraitSwap.orientation === 'portrait', JSON.stringify(portraitSwap));
+  const landBox = core.pageBox({ width: '11in', height: '8.5in', orientation: 'landscape' });
+  check('landscape orientation keeps width > height',
+    landBox.width === 1056 && landBox.height === 816 && landBox.orientation === 'landscape', JSON.stringify(landBox));
+  const viewSrc = readFileSync(join(here, '..', 'ui-src', 'writer', 'view.js'), 'utf8');
+  check('writer view has no blocking draft-layout Got it overlay',
+    !viewSrc.includes('lw-draft') && !viewSrc.includes("'Got it'") && !viewSrc.includes('"Got it"'));
 
   const M = schema.marks;
   const linkDom = M.link.spec.toDOM(M.link.create({ href: 'javascript:alert(1)' }));

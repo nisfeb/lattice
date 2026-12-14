@@ -168,7 +168,10 @@
         tiles, layer: mapLayer, md: (t) => mdToHtml(String(t)), openSettings: () => latOpenSettings('maps'),
         openPage: (n) => openPage(String(n)) });
       const c = LW.mount(wrBox(k), opts);
-      if (c.error) { wrSrc.set(wrKey(), c.error); writerApply(); } else { wr = c; wrFor = doc; }
+      if (c.error) { wrSrc.set(wrKey(), c.error); writerApply(); } else {
+        wr = c; wrFor = doc;
+        if (wrFocusNext) { wrFocusNext = false; if (c.focus) c.focus(); }
+      }
     }, () => { if (my === wrSeq) wrBox(k, 'The ' + RICH[k].ed + ' did not load. Source in the page menu shows the XML.'); });
   }
   function writerChanged() {
@@ -225,9 +228,11 @@
   // the kind to put the picker back on when a switch was refused
   const kindBack = () => curKind || richOf(src.value.trim()) || 'md';
   // a new rich page: LibreOffice's blank document, from its editor's asset
+  let wrFocusNext = false;
   async function writerBlank(k = 'fodt') {
     try { src.value = (await writerReady(k)).blank; } catch { st('the ' + RICH[k].ed + ' did not load', false); return false; }
     wrSrc.delete(wrKey());
+    wrFocusNext = true;
     render();
     return true;
   }

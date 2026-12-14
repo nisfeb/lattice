@@ -38,7 +38,7 @@
   <lat-share></lat-share>
   <!-- move and delete are reached from the tab header's path and the page
        menu (23-tabhead.js), which click these. They stay, out of sight. -->
-  <div hidden><button id="mv">move / rename</button><button id="del">delete page</button></div>
+  <div hidden><button id="mv">rename</button><button id="del">delete page</button></div>
 </aside>`;
       cerr = $('cerr');
     }

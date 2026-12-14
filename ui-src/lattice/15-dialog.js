@@ -23,15 +23,23 @@
     dlg.hidden = false;
     return new Promise((res) => { dlgDone = res; });
   };
-  // ask: text-input dialog → string | null (cancel)
-  const ask = (msg, value, okLabel) => {
+  // ask: text-input dialog → string | null (cancel). `selectLeaf` selects
+  // only the title segment after the last `/` so renaming feels like editing
+  // a document title while preserving its folder prefix.
+  const ask = (msg, value, okLabel, selectLeaf = false) => {
     dlgSel.hidden = true;
     dlgIn.hidden = false;
     dlgKind.hidden = true;
     dlgIn.value = value || '';
     const p = dlgOpen(msg, okLabel);
     dlgIn.focus();
-    dlgIn.setSelectionRange(dlgIn.value.length, dlgIn.value.length);
+    const len = dlgIn.value.length;
+    if (selectLeaf && len) {
+      const cut = dlgIn.value.lastIndexOf('/');
+      dlgIn.setSelectionRange(cut >= 0 ? cut + 1 : 0, len);
+    } else {
+      dlgIn.setSelectionRange(len, len);
+    }
     return p;
   };
   //  what a name that slugs to nothing is told (realName, 10-shell.js), here
@@ -82,11 +90,11 @@
   // so callers do not each re-implement the trim and slash strip. The name
   // is what was TYPED: callers put it through realName() for the path the
   // ship gets and the display name (if any) that goes with it.
-  const askName = async (msg, value, okLabel) => {
+  const askName = async (msg, value, okLabel, selectLeaf = false) => {
     let seed = value || '';
     let note = '';
     for (;;) {
-      const raw = await ask(note + msg, seed, okLabel);
+      const raw = await ask(note + msg, seed, okLabel, selectLeaf);
       if (raw === null) return null;
       const name = raw.trim().replace(/^\/+|\/+$/g, '');
       if (!name) return null;

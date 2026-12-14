@@ -101,17 +101,22 @@ try {
   check('the choice survives a reload', again.ed === 0 && again.pv > 0, JSON.stringify(again));
   await desk.click('#tread button[data-r="0"]');
 
-  // ── the path opens the move dialog ──────────────────────────────────────
+  // ── the path opens inline document title editing ────────────────────────
   const shown = await desk.evaluate(() => document.getElementById('tpath').textContent);
   check('the path names the open page', shown.includes(P), shown);
   await desk.click('#tpath');
-  await desk.waitForFunction(() => !document.getElementById('dlg').hidden, { timeout: 10000 })
+  await desk.waitForFunction(() => !!document.getElementById('tpath-in'), { timeout: 10000 })
     .catch(() => {});
-  const dlg = await desk.evaluate(() => ({
-    open: !document.getElementById('dlg').hidden, v: document.getElementById('dlginput').value }));
-  check('path click opens move, prefilled with the name', dlg.open && dlg.v === P, JSON.stringify(dlg));
+  const ed = await desk.evaluate(() => ({
+    open: !!document.getElementById('tpath-in'),
+    v: document.getElementById('tpath-in')?.value || '',
+    dir: document.querySelector('#tpath-edit .tdir')?.textContent || '',
+    dlgOpen: !document.getElementById('dlg').hidden,
+  }));
+  check('path click edits the title inline without a modal dialog',
+    ed.open && !ed.dlgOpen && (ed.dir + ed.v) === P, JSON.stringify(ed));
   await desk.keyboard.press('Escape');
-  await desk.waitForFunction(() => document.getElementById('dlg').hidden, { timeout: 5000 }).catch(() => {});
+  await desk.waitForFunction(() => !document.getElementById('tpath-in'), { timeout: 5000 }).catch(() => {});
 
   // ── back / forward ──────────────────────────────────────────────────────
   const nav = await desk.evaluate(() => ['tback', 'tfwd'].map((id) => {

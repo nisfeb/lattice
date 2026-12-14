@@ -225,14 +225,25 @@ select, option { color-scheme: inherit; }
   height: var(--strip); padding: 0 6px; box-sizing: border-box; background: var(--bg);
   border-bottom: 1px solid var(--border-soft); }
 .tabhead > .sbtn:disabled { opacity: .35; cursor: default; background: none; }
-.tpath { flex: 1; min-width: 0; margin: 0 6px; padding: 4px 8px; border: 0; border-radius: 5px;
-  background: none; color: var(--text); font: .85rem ui-monospace, Menlo, Consolas, monospace;
+.tpath { flex: 1; min-width: 0; margin: 0 6px; padding: 4px 8px;
+  border: 1px solid transparent; border-radius: 6px;
+  background: none; color: var(--text); font: inherit; font-size: .9rem;
   text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  cursor: pointer; }
-.tpath:hover { background: color-mix(in srgb, var(--text) 8%, transparent); }
-.tpath.muted { color: var(--muted); font-style: italic; }
-.tpath:disabled { cursor: default; background: none; }
+  cursor: text; }
+.tpath .tdir { color: var(--muted); font-size: .82rem; font-weight: 400; }
+.tpath .tname { font-weight: 600; color: var(--text); }
+.tpath:hover:not(:disabled) { border-color: var(--border);
+  background: color-mix(in srgb, var(--text) 5%, transparent); }
+.tpath.muted { color: var(--muted); font-style: italic; font-weight: 400; }
+.tpath:disabled { cursor: default; background: none; border-color: transparent; }
 .tpath:focus-visible, .tread button:focus-visible { outline: 2px solid var(--green); outline-offset: -2px; }
+.tpathed { flex: 1; min-width: 0; display: flex; align-items: center; gap: 2px;
+  margin: 0 6px; padding: 0 6px; height: 28px; box-sizing: border-box;
+  border: 1px solid var(--green); border-radius: 6px; background: var(--bg); }
+.tpathed .tdir { flex: none; max-width: 40%; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; color: var(--muted); font-size: .82rem; }
+.tpath-in { flex: 1; min-width: 0; border: 0; padding: 2px 4px; background: none;
+  color: var(--text); font: inherit; font-size: .9rem; font-weight: 600; outline: none; }
 /* the phone's name sheet (23-tabhead.js): the whole path under the bar */
 .nsheet { left: 8px; right: 8px; }
 .nsfull { padding: 8px 10px; font: .9rem ui-monospace, Menlo, Consolas, monospace;
@@ -283,7 +294,15 @@ select, option { color-scheme: inherit; }
 .fhtxt.err { color: var(--err); }
 .tmenu .tsub { display: flex; flex-direction: column; padding-left: 12px; }
 .tmenu .tsub[hidden] { display: none; }
+.tmenu .kopt { display: flex; align-items: center; gap: 8px; }
+.tmenu .kopt .ic { width: 14px; height: 14px; flex: none; }
 .tmenu [aria-checked="true"]::after { content: " \2713"; color: var(--muted); }
+/* fast floating tooltip for shell icon buttons (13-frame.js) */
+.lattip { position: fixed; z-index: 90; pointer-events: none;
+  padding: 4px 8px; border-radius: 5px; border: 1px solid var(--border);
+  background: var(--pop, var(--pane)); color: var(--text);
+  font-size: .76rem; font-weight: 500; line-height: 1.3; white-space: nowrap;
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--text) 20%, transparent); }
 /* the shell's icon buttons: the ribbon, the pane tabs, the corners */
 .sbtn { display: inline-flex; align-items: center; justify-content: center;
   flex: none; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 5px;
@@ -351,6 +370,49 @@ select, option { color-scheme: inherit; }
   .lbusy::before { animation: none; background: var(--green); opacity: .45; } }
 
 .tree { min-height: 100%; padding: 10px; }
+.tree .newrow { display: flex; margin: 2px 0 8px; }
+.newcta { display: inline-flex; align-items: center; gap: 8px;
+  height: 36px; padding: 0 14px 0 12px; border: 1px solid var(--border);
+  border-radius: 10px; background: var(--surface); color: var(--text);
+  font: inherit; font-size: .88rem; font-weight: 600; cursor: pointer;
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--text) 10%, transparent);
+  transition: background .12s, border-color .12s, box-shadow .12s; }
+.newcta .ic-plus { width: 18px; height: 18px; color: var(--green); stroke-width: 2.2; }
+.newcta .ic-down { width: 13px; height: 13px; color: var(--muted); margin-left: 2px; }
+.newcta:hover { border-color: var(--green);
+  background: color-mix(in srgb, var(--green) 8%, var(--surface));
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--text) 14%, transparent); }
+.newcta:focus-visible { outline: 2px solid var(--green); outline-offset: 1px; }
+.newcta[aria-expanded="true"] { border-color: var(--green);
+  background: color-mix(in srgb, var(--green) 12%, var(--surface)); }
+.newpop { min-width: 248px; max-height: min(520px, calc(100vh - 24px)); overflow-y: auto;
+  padding: 6px; border-radius: 10px; background: var(--pop, var(--pane));
+  box-shadow: 0 10px 30px color-mix(in srgb, var(--text) 22%, transparent); }
+.newgrp { padding: 6px 8px 3px; font-size: .68rem; font-weight: 600;
+  text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.newgrp:first-child { padding-top: 2px; }
+.newpop .newopt { display: flex; align-items: center; gap: 10px; padding: 6px 8px;
+  border-radius: 7px; font-size: .86rem; }
+.newic { display: inline-flex; align-items: center; justify-content: center; flex: none;
+  width: 26px; height: 26px; border-radius: 6px;
+  background: color-mix(in srgb, var(--text) 6%, transparent); color: var(--muted); }
+.newic .ic { width: 16px; height: 16px; vertical-align: 0; }
+.newic-fodt { background: #4285f41f; }
+.newic-fods { background: #1880381f; }
+.newic-md   { background: #519aba1f; }
+.newic-geojson { background: #2aa1981f; }
+.newic-scad { background: #d99b261f; }
+.newic-tex  { background: #8dc1491f; }
+.newic-gmi  { background: #9b72cf1f; }
+.newic-html { background: #e379331f; }
+.newic-css  { background: #519aba1f; }
+.newic-js   { background: #cbcb411f; }
+.newic-hoon { background: #8b7ec81f; }
+.newlbl { display: flex; align-items: baseline; gap: 5px; min-width: 0; }
+.newname { font-weight: 500; color: var(--text); }
+.newext { font-size: .78rem; color: var(--muted);
+  font-family: ui-monospace, Menlo, Consolas, monospace; }
+.newsep { height: 1px; margin: 5px 4px; background: var(--border-soft); }
 .tree .ptool { display: flex; align-items: center; gap: 2px; margin: -4px -4px 6px; }
 .tree .ptool .grow { flex: 1; }
 .tree .newbtns { display: flex; gap: 2px; }
@@ -512,11 +574,17 @@ lat-writer > iframe, lat-sheet > iframe { border: 0; width: 100%; height: 90%; }
     text's, so a current folder's icon goes green with its label. */
 .ic { width: 1em; height: 1em; vertical-align: -.15em; flex: none; }
 .tree .ic { margin-right: .35em; }
+.ic-fodt { color: #4285f4; }
+.ic-fods { color: #188038; }
 .ic-md, .ic-css { color: #519aba; }
+.ic-txt { color: #6d8086; }
+.ic-geojson { color: #2aa198; }
+.ic-gmi { color: #9b72cf; }
+.ic-hoon { color: #8b7ec8; }
 .ic-tex { color: #8dc149; }
 .ic-html { color: #e37933; }
 .ic-js { color: #cbcb41; }
-.ic-scad { color: #f9d72c; }
+.ic-scad { color: #d99b26; }
 .ic-file { color: #6d8086; }
 
 .edwrap { flex: 1 1 0; min-width: 0; position: relative; overflow: hidden;
