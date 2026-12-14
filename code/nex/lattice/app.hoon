@@ -5501,6 +5501,13 @@
         !=(~ sy)
       ==
     (send-json eyre-id (orrery-status-json:lo & used))
+  ::  know-status: whether the private memory store has any entries, so the web
+  ::  reader hamburger menu and live sync keep Knowledge visible for existing
+  ::  users without loading the whole memory list.
+      [%'GET' %'know-status']
+    ?^  key  (send-err eyre-id 403 'outside this key\'s scope')
+    ;<  hk=?  bind:m  has-know
+    (send-json eyre-id (pairs:enjs:format ~[['has_know' b+hk]]))
   ::  maps: whether a Mapbox token is set, and the tile route's limits.
   ::  The token itself is never in any answer (+map-token).
       [%'GET' %'tile-status']
@@ -13573,14 +13580,15 @@
   ::  body a client skips on the strength of it is still checked against
   ::  the node's own rev, so the token only saves bytes.
   =/  tok=json  s+?.(?=([%n *] rev) '0' p.rev)
+  ;<  hk=?  bind:m  has-know
   ;<  sn=view:nexus  bind:m  (peek:fio (rv up /page) ~)
   ?.  ?=([%ball *] sn)
-    (pure:m (pairs:enjs:format ~[['nodes' a+~] ['rev' rev] ['since' tok] ['page_only_del' b+&]]))
+    (pure:m (pairs:enjs:format ~[['nodes' a+~] ['rev' rev] ['since' tok] ['page_only_del' b+&] ['has_know' b+hk]]))
   ;<  [b=ball:tarball w=wave:nexus]  bind:m  (with-links ball.sn wave.sn)
   =/  nodes=(list [pax=path j=json])  (dump-walk b w ~ since)
   =/  srt  (sort nodes |=([a=[pax=path *] b=[pax=path *]] (aor pax.a pax.b)))
   =/  js=(list json)  (turn srt |=([* j=json] j))
-  (pure:m (pairs:enjs:format ~[['nodes' a+js] ['rev' rev] ['since' tok] ['page_only_del' b+&]]))
+  (pure:m (pairs:enjs:format ~[['nodes' a+js] ['rev' rev] ['since' tok] ['page_only_del' b+&] ['has_know' b+hk]]))
 ::  +since-arg: a ?since= token (the digits of a @da) as the date it names.
 ::  Anything else is no token, so a garbled one costs a full dump.
 ++  since-arg
@@ -14271,6 +14279,15 @@
   ;<  seen=view:nexus  bind:m  (peek:fio [%| 2 %| /know/vault] ~)
   ?.  ?=([%ball *] seen)  (pure:m ~)
   (pure:m (collect-entries ~ ball.seen))
+::  +has-know: %.y if the know vault has at least one readable entry,
+::  short-circuiting without unpacking entry vases.
+++  has-know
+  =/  m  (fiber:fiber:nexus ,?)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  seen=view:nexus  bind:m  (peek:fio (rv up /know/vault) ~)
+  ?.  ?=([%ball *] seen)  (pure:m %.n)
+  (pure:m (ball-has-know ball.seen))
 ::  +know-one: one entry by key, one peek, ~ when absent or unreadable.
 ++  know-one
   |=  key=path
@@ -21403,7 +21420,7 @@
 ++  nav-script
   ^-  tape
   %-  trip
-  '<script>(function(){var b=document.getElementById("navb"),f=document.getElementById("navf");var h=document.getElementById("ham"),m=document.getElementById("hammenu");var hk=document.getElementById("hamknow");if(hk){function sk(){try{hk.hidden=localStorage.latShowKnow!=="1"}catch(e){}}sk();addEventListener("storage",function(ev){if(!ev.key||ev.key==="latShowKnow")sk()})}if(h&&m){h.addEventListener("click",function(e){e.preventDefault();e.stopPropagation();m.hidden=!m.hidden});document.addEventListener("click",function(){m.hidden=true})}if(!b||!f)return;var ents=[],pos=-1;try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}var prev=+(sessionStorage.latNavPos||-1);var st=history.state&&typeof history.state.latI==="number"?history.state.latI:null;if(st!==null&&st<ents.length){pos=st}else if(prev>=0&&ents[prev]===location.href){pos=prev;history.replaceState({latI:pos},"")}else{ents=ents.slice(0,prev+1);ents.push(location.href);if(ents.length>400){ents=[location.href]}pos=ents.length-1;history.replaceState({latI:pos},"")}try{sessionStorage.latNav=JSON.stringify(ents);sessionStorage.latNavPos=String(pos)}catch(e){}function sync(){var si=history.state&&typeof history.state.latI==="number"?history.state.latI:pos;pos=si;try{sessionStorage.latNavPos=String(pos)}catch(e){}if(pos>0){b.removeAttribute("disabled")}else{b.setAttribute("disabled","")}if(pos<ents.length-1){f.removeAttribute("disabled")}else{f.setAttribute("disabled","")}}sync();window.addEventListener("pageshow",function(ev){if(ev.persisted){try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}sync()}});b.addEventListener("click",function(){history.back()});f.addEventListener("click",function(){history.forward()})})();</script>'
+  '<script>(function(){var b=document.getElementById("navb"),f=document.getElementById("navf");var h=document.getElementById("ham"),m=document.getElementById("hammenu");var hk=document.getElementById("hamknow");if(hk){var dh=document.querySelector("[data-has-know]");var dhk=!!(dh&&dh.getAttribute("data-has-know")==="1");if(dh){try{localStorage.latHasKnow=dhk?"1":"0";sessionStorage.latKnowChk="1"}catch(e){}}function sk(){var show=dhk||location.pathname.indexOf("/apps/lattice/know")===0;try{if(localStorage.latShowKnow==="1"||localStorage.latHasKnow==="1")show=true}catch(e){}hk.hidden=!show}sk();addEventListener("storage",function(ev){if(!ev.key||ev.key==="latShowKnow"||ev.key==="latHasKnow")sk()});var kc=null;try{kc=sessionStorage.latKnowChk}catch(e){}if(!dh&&kc!=="1"){addEventListener("load",function(){fetch("/apps/lattice/know-status").then(function(r){return r.ok?r.json():null}).then(function(d){if(!d||typeof d.has_know!=="boolean")return;try{localStorage.latHasKnow=d.has_know?"1":"0";sessionStorage.latKnowChk="1"}catch(e){}sk()}).catch(function(){})})}}if(h&&m){h.addEventListener("click",function(e){e.preventDefault();e.stopPropagation();m.hidden=!m.hidden});document.addEventListener("click",function(){m.hidden=true})}if(!b||!f)return;var ents=[],pos=-1;try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}var prev=+(sessionStorage.latNavPos||-1);var st=history.state&&typeof history.state.latI==="number"?history.state.latI:null;if(st!==null&&st<ents.length){pos=st}else if(prev>=0&&ents[prev]===location.href){pos=prev;history.replaceState({latI:pos},"")}else{ents=ents.slice(0,prev+1);ents.push(location.href);if(ents.length>400){ents=[location.href]}pos=ents.length-1;history.replaceState({latI:pos},"")}try{sessionStorage.latNav=JSON.stringify(ents);sessionStorage.latNavPos=String(pos)}catch(e){}function sync(){var si=history.state&&typeof history.state.latI==="number"?history.state.latI:pos;pos=si;try{sessionStorage.latNavPos=String(pos)}catch(e){}if(pos>0){b.removeAttribute("disabled")}else{b.setAttribute("disabled","")}if(pos<ents.length-1){f.removeAttribute("disabled")}else{f.setAttribute("disabled","")}}sync();window.addEventListener("pageshow",function(ev){if(ev.persisted){try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}sync()}});b.addEventListener("click",function(){history.back()});f.addEventListener("click",function(){history.forward()})})();</script>'
 ::  +busy-script: the reader's loading line, and no second send of a form.
 ::  A link followed or a form sent draws a 2px accent streak along the top
 ::  of the page once the wait has run 180 ms (a quick answer never flashes
@@ -22171,6 +22188,9 @@
       ==
       `(list tape)`~["</ul>"]
     ==
+  =/  apps-open=tape
+    ?~  know  "<div class=\"apps\" data-has-know=\"0\">"
+    "<div class=\"apps\" data-has-know=\"1\">"
   =/  know-col=tape
     ?~  know  ""
     ;:  weld
@@ -22187,7 +22207,7 @@
     " &middot; <a href=\"/apps/lattice/settings\">settings</a>"
     " &middot; <a href=\"/apps/lattice/forum\">forum</a></p>"
     ::  columns: Editor + Recent, Bookmarks, and Knowledge (only when populated).
-    "<div class=\"apps\">"
+    apps-open
     "<div class=\"col\">"
     "<a class=\"appcard\" href=\"/apps/lattice/app\"><span class=\"ico\">&#9998;</span><strong>Editor</strong><span class=\"d\">Create, organize, and edit your pages, notes, and files in a tree.</span></a>"
     "<h3 class=\"qh\">Recent</h3>"
@@ -27112,6 +27132,21 @@
   |-
   ?~  kids  acc
   =.  acc  (~(uni by acc) (collect-entries (snoc base seg.i.kids) kid.i.kids))
+  $(kids t.kids)
+::  +ball-has-know: %.y if a know/vault ball holds at least one readable entry.
+++  ball-has-know
+  |=  b=ball:tarball
+  ^-  ?
+  =/  here=?
+    ?~  fil.b  %.n
+    =/  got  (~(get by contents.u.fil.b) entry-leaf:lk)
+    ?~  got  %.n
+    !(is-boom:tarball sang.u.got)
+  ?:  here  %.y
+  =/  kids=(list [seg=@ta kid=ball:tarball])  ~(tap by dir.b)
+  |-
+  ?~  kids  %.n
+  ?:  (ball-has-know kid.i.kids)  %.y
   $(kids t.kids)
 ::
 ::  ── the obelisk commons mirror (docs/obelisk-mirror.md) ─────────────

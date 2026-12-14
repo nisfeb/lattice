@@ -1206,8 +1206,10 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   });
 
   let knowForced = false;
+  let knowPopulated = false;
+  try { if (localStorage.latHasKnow === '1') knowPopulated = true; } catch {}
   function knowShown() {
-    if (knowForced) return true;
+    if (knowForced || knowPopulated) return true;
     try { if (localStorage.latShowKnow === '1') return true; } catch {}
     try { if (new URLSearchParams(location.search).get('view') === 'know') return true; } catch {}
     return false;
@@ -1218,6 +1220,11 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const show = knowShown();
     b.hidden = !show;
     if (!show && paneShows('l', 'know')) paneTab('l', 'files');
+  }
+  function setKnowPopulated(has) {
+    knowPopulated = !!has;
+    try { localStorage.latHasKnow = knowPopulated ? '1' : '0'; } catch {}
+    syncKnowTab();
   }
   function revealKnow() {
     knowForced = true;
@@ -1280,7 +1287,10 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
   syncKnowTab();
   window.addEventListener('storage', (e) => {
-    if (!e.key || e.key === 'latShowKnow') syncKnowTab();
+    if (!e.key || e.key === 'latHasKnow') {
+      try { knowPopulated = localStorage.latHasKnow === '1'; } catch {}
+    }
+    if (!e.key || e.key === 'latShowKnow' || e.key === 'latHasKnow') syncKnowTab();
   });
   $('treet').onclick = () => paneOpen('l');
   $('ctlt').onclick = () => paneOpen('r');
@@ -1330,7 +1340,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     sync();
   }
 
-  window.latShell = { paneTab, paneOpen, ribbonAdd, drawer, knowShown, syncKnowTab, revealKnow };
+  window.latShell = { paneTab, paneOpen, ribbonAdd, drawer, knowShown, syncKnowTab, setKnowPopulated, revealKnow };
 
 // ── src/15-dialog.js ──────────────────────────────────────────────────────
   let dlg, dlgMsg, dlgIn, dlgSel, dlgOpts, dlgKind;
@@ -5994,6 +6004,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       }
     }
     if (!lastRev && typeof d.since === 'string') noteRev(d.since);
+    if (typeof d.has_know === 'boolean' && typeof setKnowPopulated === 'function') setKnowPopulated(d.has_know);
     const first = !nodes.length;
     nodes = d.nodes;
     if (scadG) scadG.forget();
@@ -12479,7 +12490,14 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     }, 300);
   };
   const bumped = () => revBumped('');
-  const knowBumped = () => { if (knowLive()) bumped(); };
+  const knowBumped = () => {
+    if (knowLive()) bumped();
+    else if (!knowShown()) {
+      fetch(api + '/know-status').then((r) => (r.ok ? r.json() : null))
+        .then((d) => { if (d && typeof d.has_know === 'boolean') setKnowPopulated(d.has_know); })
+        .catch(() => {});
+    }
+  };
   let cmBeaconTimer = null;
   const commentBumped = () => {
     clearTimeout(cmBeaconTimer);
@@ -12670,6 +12688,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     knowKeys = d.keys;
     knowAt = at;
     knowHave = true;
+    if (typeof setKnowPopulated === 'function') setKnowPopulated(knowKeys.length > 0);
     renderKnowChips();
     renderKnowTree();
     coreNote();
@@ -12911,6 +12930,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const k = knowEntry(key);
     if (k) k.bytes = sent.length;
     else knowKeys.push({ key, tags: [], updated: '', bytes: sent.length });
+    if (typeof setKnowPopulated === 'function') setKnowPopulated(knowKeys.length > 0);
     renderKnowChips();
     renderKnowTree();
     flushPending();
@@ -12929,6 +12949,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     st('memory deleted (restorable via know-restore)');
     knowGen++;
     knowKeys = knowKeys.filter((x) => x.key.replace(/^\//, '') !== doomed);
+    if (typeof setKnowPopulated === 'function') setKnowPopulated(knowKeys.length > 0);
     recentsDrop('know', doomed);
     renderKnowChips();
     renderKnowTree();

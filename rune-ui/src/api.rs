@@ -4298,6 +4298,9 @@ pub struct Prefs {
     /// Whether the Knowledge (agent memory) tab is shown in the sidebar even when empty.
     #[serde(default)]
     pub show_know: bool,
+    /// Whether Orrery integration is shown when `/apps/orrery` is installed but not yet used.
+    #[serde(default)]
+    pub show_orrery: bool,
     /// Optional local or custom Mapbox tile proxy URL (for example `http://127.0.0.1:8090/tile`
     /// or a template containing `{style}`, `{z}`, `{x}`, `{y}`). Kept on this computer.
     #[serde(default)]
@@ -4345,6 +4348,7 @@ impl Default for Prefs {
             legacy_done: false,
             know_tags_open: true,
             show_know: false,
+            show_orrery: false,
             tile_proxy: String::new(),
             of: String::new(),
             ship: String::new(),
@@ -5280,15 +5284,16 @@ impl Conn {
         self.call("POST", &format!("folder-seen?host={}&path={}&key={}", enc(host), enc(path), enc(key)), Some("")).map(drop)
     }
 
-    /// Whether `/apps/orrery` is installed and configured/used on this ship.
+    /// Whether `/apps/orrery` is installed and enabled on this ship.
     /// Checks `/apps/lattice/orrery-status` first so an uninstalled or unused
-    /// orrery stays hidden for new users without probing `/apps/orrery`. On
-    /// older desks without `orrery-status`, falls back to `/apps/orrery/api/version`
+    /// orrery stays hidden for new users without probing `/apps/orrery`, unless
+    /// `show_orrery` opts in for an installed but unused instance. On older
+    /// desks without `orrery-status`, falls back to `/apps/orrery/api/version`
     /// and requires a 200 JSON object (never an HTML fallback or login redirect).
-    pub fn orrery_present(&self) -> bool {
+    pub fn orrery_present(&self, show_orrery: bool) -> bool {
         let status_url = format!("{}/apps/lattice/orrery-status", self.url);
         if let Some((installed, used)) = self.get_orrery_status(&status_url)
-            && (!installed || !used)
+            && !orrery_status_allows(installed, used, show_orrery)
         {
             return false;
         }
@@ -7400,6 +7405,11 @@ pub(crate) fn parse_orrery_status(text: &str) -> Option<(bool, bool)> {
     let installed = obj.get("installed")?.as_bool()?;
     let used = obj.get("used")?.as_bool()?;
     Some((installed, used))
+}
+
+/// Whether a parsed `/apps/lattice/orrery-status` response allows Orrery UI.
+pub(crate) fn orrery_status_allows(installed: bool, used: bool, show_orrery: bool) -> bool {
+    installed && (used || show_orrery)
 }
 
 /// Whether `text` parses as a JSON object (rejects HTML fallbacks and login redirects).
@@ -10260,10 +10270,66 @@ mod tests {
         assert_eq!(parse_orrery_status("<html>login</html>"), None);
         assert_eq!(parse_orrery_status("{}"), None);
 
+        assert!(!orrery_status_allows(false, false, false));
+        assert!(!orrery_status_allows(false, false, true));
+        assert!(!orrery_status_allows(true, false, false));
+        assert!(orrery_status_allows(true, false, true));
+        assert!(orrery_status_allows(true, true, false));
+        assert!(orrery_status_allows(true, true, true));
+
         assert!(is_json_object(r#"{"version":151}"#));
         assert!(is_json_object("{}"));
         assert!(!is_json_object("<!doctype html><html>login</html>"));
         assert!(!is_json_object("[1,2,3]"));
         assert!(!is_json_object(""));
+
+        // Prefs defaults show_orrery to false.
+        let p: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(!p.show_orrery);
+    }
+
+    #[test]
+    fn orrery_present_respects_status_and_show_orrery_opt_in() {
+        // Installed but unused: hidden by default, enabled when show_orrery is true.
+        let (url_unused, hits_unused) = serve(|r| {
+            if r.path == "/apps/lattice/orrery-status" {
+                ok(r#"{"installed":true,"used":false}"#)
+            } else if r.path == "/apps/orrery/api/version" {
+                ok(r#"{"version":151}"#)
+            } else {
+                answer("404 Not Found", "", b"")
+            }
+        });
+        let c = conn(&url_unused, "~zod");
+        assert!(!c.orrery_present(false), "unused orrery must stay hidden by default");
+        assert!(c.orrery_present(true), "unused installed orrery must show when show_orrery is set");
+        let log = hits_unused.lock().unwrap();
+        assert_eq!(log.iter().filter(|r| r.path == "/apps/orrery/api/version").count(), 1);
+
+        // Uninstalled: stays hidden even with show_orrery = true, without probing /apps/orrery.
+        let (url_absent, hits_absent) = serve(|r| {
+            if r.path == "/apps/lattice/orrery-status" {
+                ok(r#"{"installed":false,"used":false}"#)
+            } else {
+                ok(r#"{"version":151}"#)
+            }
+        });
+        let c2 = conn(&url_absent, "~zod");
+        assert!(!c2.orrery_present(false));
+        assert!(!c2.orrery_present(true));
+        let log2 = hits_absent.lock().unwrap();
+        assert_eq!(log2.iter().filter(|r| r.path == "/apps/orrery/api/version").count(), 0);
+
+        // Installed and used: shown without opt-in.
+        let (url_used, _) = serve(|r| {
+            if r.path == "/apps/lattice/orrery-status" {
+                ok(r#"{"installed":true,"used":true}"#)
+            } else if r.path == "/apps/orrery/api/version" {
+                ok(r#"{"version":151}"#)
+            } else {
+                answer("404 Not Found", "", b"")
+            }
+        });
+        assert!(conn(&url_used, "~zod").orrery_present(false));
     }
 }

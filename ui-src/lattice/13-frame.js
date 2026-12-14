@@ -105,11 +105,14 @@
   // it (lat-pane on document, detail {side, id}), so a section that loads
   // its list lazily (Knowledge, Bookmarks) fetches when it is first seen.
   // Knowledge (agent memory) stays hidden from the initial view for new users
-  // until enabled in Settings (localStorage.latShowKnow === '1') or opened
+  // until memories exist (page-dump.has_know / know-list / localStorage.latHasKnow),
+  // enabled in Settings (localStorage.latShowKnow === '1'), or opened
   // directly (?view=know or a memory tab).
   let knowForced = false;
+  let knowPopulated = false;
+  try { if (localStorage.latHasKnow === '1') knowPopulated = true; } catch {}
   function knowShown() {
-    if (knowForced) return true;
+    if (knowForced || knowPopulated) return true;
     try { if (localStorage.latShowKnow === '1') return true; } catch {}
     try { if (new URLSearchParams(location.search).get('view') === 'know') return true; } catch {}
     return false;
@@ -120,6 +123,11 @@
     const show = knowShown();
     b.hidden = !show;
     if (!show && paneShows('l', 'know')) paneTab('l', 'files');
+  }
+  function setKnowPopulated(has) {
+    knowPopulated = !!has;
+    try { localStorage.latHasKnow = knowPopulated ? '1' : '0'; } catch {}
+    syncKnowTab();
   }
   function revealKnow() {
     knowForced = true;
@@ -199,7 +207,10 @@
   }
   syncKnowTab();
   window.addEventListener('storage', (e) => {
-    if (!e.key || e.key === 'latShowKnow') syncKnowTab();
+    if (!e.key || e.key === 'latHasKnow') {
+      try { knowPopulated = localStorage.latHasKnow === '1'; } catch {}
+    }
+    if (!e.key || e.key === 'latShowKnow' || e.key === 'latHasKnow') syncKnowTab();
   });
   $('treet').onclick = () => paneOpen('l');
   $('ctlt').onclick = () => paneOpen('r');
@@ -264,4 +275,4 @@
   }
 
   // for the browser suites, which cannot reach this scope
-  window.latShell = { paneTab, paneOpen, ribbonAdd, drawer, knowShown, syncKnowTab, revealKnow };
+  window.latShell = { paneTab, paneOpen, ribbonAdd, drawer, knowShown, syncKnowTab, setKnowPopulated, revealKnow };

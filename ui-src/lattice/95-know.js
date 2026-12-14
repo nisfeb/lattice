@@ -59,6 +59,7 @@
     knowKeys = d.keys;
     knowAt = at;
     knowHave = true;
+    if (typeof setKnowPopulated === 'function') setKnowPopulated(knowKeys.length > 0);
     renderKnowChips();
     renderKnowTree();
     coreNote();
@@ -352,6 +353,7 @@
     const k = knowEntry(key);
     if (k) k.bytes = sent.length;
     else knowKeys.push({ key, tags: [], updated: '', bytes: sent.length });
+    if (typeof setKnowPopulated === 'function') setKnowPopulated(knowKeys.length > 0);
     renderKnowChips();
     renderKnowTree();
     flushPending();
@@ -376,6 +378,7 @@
     st('memory deleted (restorable via know-restore)');
     knowGen++;
     knowKeys = knowKeys.filter((x) => x.key.replace(/^\//, '') !== doomed);
+    if (typeof setKnowPopulated === 'function') setKnowPopulated(knowKeys.length > 0);
     recentsDrop('know', doomed);
     renderKnowChips();
     renderKnowTree();

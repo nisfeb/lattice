@@ -2660,7 +2660,8 @@ fn load_orrery_up(s: &mut App) {
         return;
     }
     if let Some(c) = s.conn.clone() {
-        s.orrery_up_req.request(c, |c| c.orrery_present());
+        let show_orrery = s.prefs.show_orrery;
+        s.orrery_up_req.request(c, move |c| c.orrery_present(show_orrery));
     }
 }
 
@@ -20483,6 +20484,15 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
             save_prefs(s);
         }).build(k).key("show-know"))
         .child(text("Show the agent memory store and skills tab in the sidebar.").font(k.ty.small).color(c.text_muted).wrap())
+        .child(Switch::new(s.prefs.show_orrery).label("Show Orrery integration").on_toggle(|s: &mut App| {
+            s.prefs.show_orrery = !s.prefs.show_orrery;
+            save_prefs(s);
+            s.orrery_up = None;
+            s.orrery_up_req.cancel();
+            stop_orrery_polling(s, None);
+            load_orrery_up(s);
+        }).build(k).key("show-orrery"))
+        .child(text("Show Send to orrery on pages when orrery is installed on your ship but not yet used.").font(k.ty.small).color(c.text_muted).wrap())
         .child(el().w_full().padding(10.0).radius(k.radius.md).fill(c.layer_01).child(text("The quick brown fox jumps over the lazy dog \u{b7} 0123456789 \u{b7} il1 O0 \u{b7} |= ^- @ud").key("font-sample").font(sample).color(c.text_base).wrap()));
     // what is worn is chosen here as on the web client's settings page. Themes themselves are made there or in Talon
     let worn = &s.prefs.worn;

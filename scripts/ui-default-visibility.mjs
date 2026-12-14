@@ -13,6 +13,8 @@ const check = makeCheck();
 
 const frameSrc = read('ui-src/lattice/13-frame.js');
 const toolsSrc = read('ui-src/lattice/24-tools.js');
+const treeSrc = read('ui-src/lattice/30-tree.js');
+const syncSrc = read('ui-src/lattice/90-sync.js');
 const mobarSrc = read('ui-src/lattice/97-mobar.js');
 const knowSrc = read('ui-src/lattice/95-know.js');
 const skillsSrc = read('ui-src/lattice/95s-skills.js');
@@ -162,6 +164,33 @@ function bootFrame({ storage = {}, search = '' } = {}) {
 }
 
 {
+  // Populated memory store keeps Knowledge visible even with latShowKnow unset
+  // (existing users after upgrade, matching native client and home page).
+  const f = bootFrame();
+  const knowBtn = f.buttons.get('l:know');
+  check('Fresh boot starts with Knowledge tab hidden when latShowKnow and latHasKnow are unset',
+    knowBtn.hidden === true && f.shell.knowShown() === false);
+  f.shell.setKnowPopulated(true);
+  check('Populated memory store reveals Knowledge tab with latShowKnow unset',
+    knowBtn.hidden === false && f.shell.knowShown() === true && f.storage.latHasKnow === '1');
+  f.shell.paneTab('l', 'know');
+  check('Populated memory store allows switching to Knowledge tab with latShowKnow unset',
+    !f.sections.get('l:know').hidden);
+
+  // Emptying the store hides Knowledge again when latShowKnow is still unset.
+  f.shell.setKnowPopulated(false);
+  check('Emptying memory store hides Knowledge tab when latShowKnow is unset',
+    knowBtn.hidden === true && f.shell.knowShown() === false && f.storage.latHasKnow === '0'
+    && !f.sections.get('l:files').hidden);
+
+  // Cached latHasKnow=1 at boot shows Knowledge immediately without waiting for page-dump.
+  const returning = bootFrame({ storage: { latHasKnow: '1', appLTab: 'know' } });
+  check('Cached latHasKnow=1 shows Knowledge tab immediately at boot with latShowKnow unset',
+    returning.buttons.get('l:know').hidden === false && returning.shell.knowShown() === true
+    && !returning.sections.get('l:know').hidden);
+}
+
+{
   // revealKnow() (called when opening a memory tab) unhides Knowledge tab
   const f = bootFrame();
   check('revealKnow unhides Knowledge tab on demand', f.buttons.get('l:know').hidden === true);
@@ -169,12 +198,16 @@ function bootFrame({ storage = {}, search = '' } = {}) {
   check('after revealKnow, Knowledge tab is visible', f.buttons.get('l:know').hidden === false);
 }
 
-// 2. Knowledge toolbar actions are gated on knowShown
+// 2. Knowledge toolbar actions and store-population wiring
 check('Knowledge toolbar palette actions gate on knowShown',
   knowSrc.includes("clickAction('knew', 'New memory', 'Knowledge toolbar', undefined, knowShown)")
   && knowSrc.includes("clickAction('ktidy', 'Tidy memories', 'Knowledge toolbar', undefined, knowShown)")
   && knowSrc.includes("clickAction('ktrash', 'Memory trash', 'Knowledge toolbar', undefined, knowShown)")
   && skillsSrc.includes("clickAction('kskills', 'Skills', 'Knowledge toolbar', undefined, knowShown)"));
+check('loadTree, loadKnow, and knowBumped wire server memory presence into setKnowPopulated',
+  treeSrc.includes("typeof d.has_know === 'boolean'") && treeSrc.includes('setKnowPopulated(d.has_know)')
+  && knowSrc.includes('setKnowPopulated(knowKeys.length > 0)')
+  && syncSrc.includes("'/know-status'") && syncSrc.includes('setKnowPopulated(d.has_know)'));
 
 // 3. Dead Browser button is removed from ribbon and home page; Today's page replaces Today's brief
 check('Browser button is removed from the web ribbon while browseIn stays for bookmarks/links',
@@ -188,9 +221,79 @@ check('app.hoon home-index-html removes the dead self-linking Browser card',
   !appHoon.includes('<strong>Browser</strong>'));
 check('app.hoon home-index-html accepts optional know=(unit tape) and omits Knowledge when empty',
   appHoon.includes('know=(unit tape)') && appHoon.includes('?~  know  ""'));
-check('app.hoon nav-hamburger hides #hamknow by default and nav-script syncs it with latShowKnow',
+check('app.hoon nav-hamburger hides #hamknow by default and nav-script syncs it with latShowKnow and latHasKnow',
   appHoon.includes('<a id=\\"hamknow\\" href=\\"/apps/lattice/know\\" hidden>')
-  && appHoon.includes('localStorage.latShowKnow!=="1"'));
+  && appHoon.includes('localStorage.latShowKnow==="1"||localStorage.latHasKnow==="1"')
+  && appHoon.includes("['has_know' b+hk]")
+  && appHoon.includes("[%'GET' %'know-status']")
+  && appHoon.includes('data-has-know=\\"1\\"'));
+
+// 5. Execute nav-script from app.hoon in a minimal VM to verify #hamknow behavior
+{
+  const m = /\+\+\s+nav-script[\s\S]*?'<script>([\s\S]*?)<\/script>'/.exec(appHoon);
+  check('app.hoon nav-script extracts cleanly', Boolean(m));
+  if (m) {
+    const navJs = m[1];
+    async function runNav({ storage = {}, session = {}, pathname = '/apps/lattice', dataHasKnow = null, knowStatus = null } = {}) {
+      const hamknow = { hidden: true };
+      const listeners = new Map();
+      const fetches = [];
+      const dhEl = dataHasKnow === null ? null : { getAttribute: (k) => (k === 'data-has-know' ? dataHasKnow : null) };
+      const ctx = {
+        document: {
+          getElementById: (id) => (id === 'hamknow' ? hamknow : null),
+          querySelector: (sel) => (sel === '[data-has-know]' ? dhEl : null),
+          addEventListener() {},
+        },
+        window: {},
+        location: { pathname, href: 'http://ship' + pathname },
+        localStorage: storage,
+        sessionStorage: session,
+        history: { state: null, replaceState() {}, back() {}, forward() {} },
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        fetch(url) {
+          fetches.push(url);
+          return Promise.resolve({
+            ok: knowStatus !== null,
+            json: () => Promise.resolve(knowStatus),
+          });
+        },
+      };
+      ctx.window = ctx;
+      vm.runInNewContext(navJs, ctx);
+      for (const fn of listeners.get('load') || []) fn();
+      await new Promise((r) => setTimeout(r, 0));
+      const dispatchStorage = (key) => {
+        for (const fn of listeners.get('storage') || []) fn({ key });
+      };
+      return { hamknow, storage, session, fetches, dispatchStorage };
+    }
+
+    const homeEmpty = await runNav({ dataHasKnow: '0' });
+    check('nav-script keeps #hamknow hidden on empty home page without extra fetch',
+      homeEmpty.hamknow.hidden === true && homeEmpty.storage.latHasKnow === '0' && homeEmpty.fetches.length === 0);
+
+    const homeFull = await runNav({ dataHasKnow: '1' });
+    check('nav-script reveals #hamknow on populated home page with latShowKnow unset',
+      homeFull.hamknow.hidden === false && homeFull.storage.latHasKnow === '1' && homeFull.fetches.length === 0);
+
+    const upgraded = await runNav({ pathname: '/apps/lattice/marks', knowStatus: { has_know: true } });
+    check('nav-script reveals #hamknow on reader pages via /know-status for existing users',
+      upgraded.hamknow.hidden === false && upgraded.storage.latHasKnow === '1'
+      && upgraded.fetches.includes('/apps/lattice/know-status'));
+
+    const emptyReader = await runNav({ pathname: '/apps/lattice/marks', knowStatus: { has_know: false } });
+    check('nav-script keeps #hamknow hidden on empty reader pages until latShowKnow is enabled',
+      emptyReader.hamknow.hidden === true && emptyReader.storage.latHasKnow === '0');
+    emptyReader.storage.latShowKnow = '1';
+    emptyReader.dispatchStorage('latShowKnow');
+    check('nav-script reveals #hamknow live when latShowKnow is toggled on',
+      emptyReader.hamknow.hidden === false);
+  }
+}
 check('app.hoon settings-html provides #showknow toggle and hides #orrset by default',
   appHoon.includes('id=\\"showknow\\"') && appHoon.includes('bind("showknow","latShowKnow",false)')
   && appHoon.includes('id=\\"orrset\\" hidden') && appHoon.includes('/apps/lattice/orrery-status'));
