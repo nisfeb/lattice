@@ -412,11 +412,11 @@
     if (!activeTab || activeTab.kind !== 'page' || activeTab.key || current !== null) return;
     if (kind !== 'md') {
       pkind.value = kind;
-      pkind.dispatchEvent(new Event('change'));
-      if (isRich(kind) && !(await writerBlank(kind))) return;
-      if (kind === 'scad' && !(await scadBlank())) return;
-    } else {
-      pkind.dispatchEvent(new Event('change'));
+      paintPath();
+      refreshTexButton();
+      if (isRich(kind)) { if (!(await writerBlank(kind))) return; }
+      else if (kind === 'scad') { if (!(await scadBlank())) return; }
+      else render();
     }
     if (!isRich(kind)) src.focus();
   }

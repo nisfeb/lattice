@@ -2769,11 +2769,15 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   $('tfwd').onclick = () => tabFwd();
   let titleEditEl = null;
   let titleEditTab = null;
+  let titleEditCancel = null;
+  let titleEditSame = null;
   function titleEditClose(refocus = false) {
     if (!titleEditEl) return;
     titleEditEl.remove();
     titleEditEl = null;
     titleEditTab = null;
+    titleEditCancel = null;
+    titleEditSame = null;
     const p = $('tpath');
     p.hidden = false;
     if (refocus && p.isConnected) p.focus();
@@ -2787,10 +2791,22 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (!isFolder && !isUnsaved && !current) return;
     if (titleEditEl) return;
     const t = activeTab;
+    const origCurrent = current;
+    const origFolder = curFolder;
+    const origMode = mode;
+    const origGrub = grubPath;
+    const origSeq = typeof openSeq === 'number' ? openSeq : null;
+    const sameDoc = () => {
+      if (activeTab !== t || grubPath !== origGrub || mode !== origMode || viewingRev !== null) return false;
+      if (origSeq !== null && openSeq !== origSeq) return false;
+      if (isFolder) return curFolder === origFolder;
+      if (isUnsaved) return curFolder === null && (current === null || origSeq !== null);
+      return curFolder === null && current === origCurrent;
+    };
     const p = $('tpath');
     const fullShown = isUnsaved
       ? ((pname.value || '').trim() ? displayPath(pname.value.trim()) : '')
-      : isKnow ? current : displayPath(isFolder ? curFolder : current);
+      : isKnow ? origCurrent : displayPath(isFolder ? origFolder : origCurrent);
     const cut = fullShown.lastIndexOf('/');
     const dir = cut > 0 ? fullShown.slice(0, cut) : '';
     const leaf = cut >= 0 ? fullShown.slice(cut + 1) : fullShown;
@@ -2814,18 +2830,12 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     inp.placeholder = isFolder ? 'Folder name' : 'Untitled ' + docType(pkind.value).name.split(' / ')[0];
     inp.setAttribute('aria-label', isFolder ? 'Folder name' : 'Document title');
     wrap.append(inp);
-    p.hidden = true;
-    p.after(wrap);
-    titleEditEl = wrap;
-    titleEditTab = t;
-    inp.focus();
-    inp.select();
     let done = false;
     const cancel = (refocus = true) => {
       if (done) return;
       done = true;
       titleEditClose(refocus);
-      if (isUnsaved && dirty && activeTab === t) autosave();
+      if (isUnsaved && dirty && sameDoc()) autosave();
     };
     const commit = async () => {
       if (done) return;
@@ -2834,25 +2844,26 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       const rooted = rawTrim.startsWith('/');
       const raw = rawTrim.replace(/^\/+|\/+$/g, '');
       titleEditClose(false);
+      if (!sameDoc()) return;
       if (!raw || (!rooted && raw === leaf)) {
-        if (isUnsaved && dirty && activeTab === t) autosave();
+        if (isUnsaved && dirty && sameDoc()) autosave();
         return;
       }
       const typed = rooted || raw.includes('/') ? raw : (dir ? dir + '/' + raw : raw);
       const rn = realName(typed);
       if (!rn) {
         st(NO_NAME, false);
-        if (isUnsaved && dirty && activeTab === t) autosave();
+        if (isUnsaved && dirty && sameDoc()) autosave();
         return;
       }
       if (isUnsaved) {
         await nameFirstApply(t, rn);
       } else if (isFolder) {
-        if (rn.name !== curFolder || !sameDnames(curFolder, rn)) await renameFolderTo(curFolder, rn);
+        if (rn.name !== origFolder || !sameDnames(origFolder, rn)) await renameFolderTo(origFolder, rn);
       } else if (isKnow) {
-        if (rn.name !== current) await renameKnowTo(current, rn.name);
+        if (rn.name !== origCurrent) await renameKnowTo(origCurrent, rn.name);
       } else {
-        const from = current;
+        const from = origCurrent;
         if (rn.name === from && sameDnames(from, rn)) return;
         const mv = await movePage(from, rn.name, rn);
         if (mv) {
@@ -2868,6 +2879,14 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       else if (e.key === 'Escape') { e.preventDefault(); cancel(true); }
     };
     inp.onblur = () => commit();
+    p.hidden = true;
+    p.after(wrap);
+    titleEditEl = wrap;
+    titleEditTab = t;
+    titleEditCancel = cancel;
+    titleEditSame = sameDoc;
+    inp.focus();
+    inp.select();
   }
   $('tpath').onclick = () => {
     if (!docFront()) return;
@@ -2912,6 +2931,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }, true);
 
   function paintPath() {
+    if (titleEditCancel && (titleEditTab !== activeTab || !titleEditSame())) titleEditCancel(false);
     const tool = !docFront();
     const v = tool ? TAB_KINDS[activeTab.kind].label(activeTab) : (pname.value || '').trim();
     const shown = !tool && v && mode !== 'know' && !grubPath && !linkOf(v) ? displayPath(v) : v;
@@ -2952,7 +2972,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     $('ws').classList.toggle('grubfront', !!activeTab && activeTab.kind === 'grub');
     if (pmenuEl && pmenuTab !== activeTab) pmenuClose();
     if (nsheet && nsheetTab !== activeTab) nsheetClose();
-    if (titleEditEl && titleEditTab !== activeTab) titleEditClose(false);
+    if (titleEditCancel && (titleEditTab !== activeTab || !titleEditSame())) titleEditCancel(false);
     for (const [id, st_] of [['tback', 'back'], ['tfwd', 'fwd']]) {
       const off = !activeTab || !activeTab[st_].length;
       const b = $(id);
@@ -4200,8 +4220,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     : /office:mimetype="application\/vnd\.oasis\.opendocument\.spreadsheet/.test(t.slice(0, 8192)) || /<office:spreadsheet[\s>]/.test(t) ? 'fods' : 'fodt');
   let wr = null, wrSeq = 0, wrQ = false;
   const wrLoad = {}, wrHosts = {};
-  let wrDoc = 0, wrFor = null;
-  const writerNewDoc = () => { wrDoc++; };
+  let wrDoc = 0, wrFor = null, wrFocusNext = null;
+  const wrFocusMatches = (doc) => !!wrFocusNext && wrFocusNext.tab === doc.tab && wrFocusNext.n === doc.n && wrFocusNext.k === doc.k;
+  const writerNewDoc = () => { wrDoc++; wrFocusNext = null; };
   const wrSrc = new Map();     // page -> why it shows as XML
   const wrKey = () => current || '';
   const richHere = () => (mode !== 'know' && !grubPath && curFolder === null && isRich(pkind.value) ? pkind.value : '');
@@ -4300,7 +4321,12 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const body = src.value, ed = !src.readOnly && viewingRev === null && !kept;
     wrShow(true);
     const doc = { tab: activeTab, n: wrDoc, k };
-    if (wr && wrFor && wrFor.tab === doc.tab && wrFor.n === doc.n && wrFor.k === k && wr.base() === body) { wrBox(k); return wr.setEditable(ed); }
+    if (wr && wrFor && wrFor.tab === doc.tab && wrFor.n === doc.n && wrFor.k === k && wr.base() === body) {
+      wrBox(k);
+      const r = wr.setEditable(ed);
+      if (wrFocusNext) { const f = wrFocusMatches(doc); wrFocusNext = null; if (f && wr.focus) wr.focus(); }
+      return r;
+    }
     if (wr && wrFor && wrFor.tab === doc.tab && wrFor.n === doc.n && wrFor.k === k && wr.update && wr.update(body) !== false) {
       wrBox(k);
       return wr.setEditable(ed);
@@ -4316,11 +4342,13 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
         tiles, layer: mapLayer, md: (t) => mdToHtml(String(t)), openSettings: () => latOpenSettings('maps'),
         openPage: (n) => openPage(String(n)) });
       const c = LW.mount(wrBox(k), opts);
-      if (c.error) { wrSrc.set(wrKey(), c.error); writerApply(); } else {
+      if (c.error) { wrFocusNext = null; wrSrc.set(wrKey(), c.error); writerApply(); } else {
         wr = c; wrFor = doc;
-        if (wrFocusNext) { wrFocusNext = false; if (c.focus) c.focus(); }
+        const wantFocus = wrFocusMatches(doc);
+        wrFocusNext = null;
+        if (wantFocus && c.focus) c.focus();
       }
-    }, () => { if (my === wrSeq) wrBox(k, 'The ' + RICH[k].ed + ' did not load. Source in the page menu shows the XML.'); });
+    }, () => { if (my === wrSeq) { wrFocusNext = null; wrBox(k, 'The ' + RICH[k].ed + ' did not load. Source in the page menu shows the XML.'); } });
   }
   function writerChanged() {
     dirty = everTyped = true;
@@ -4344,6 +4372,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     wr = null;
   }
   function writerOff() {
+    wrFocusNext = null;
     writerSync();
     writerDrop();
     for (const o of Object.keys(wrHosts)) wrHosts[o].replaceChildren();
@@ -4362,11 +4391,14 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     return false;
   }
   const kindBack = () => curKind || richOf(src.value.trim()) || 'md';
-  let wrFocusNext = false;
   async function writerBlank(k = 'fodt') {
-    try { src.value = (await writerReady(k)).blank; } catch { st('the ' + RICH[k].ed + ' did not load', false); return false; }
+    const tab = activeTab, n = wrDoc;
+    let LW;
+    try { LW = await writerReady(k); } catch { st('the ' + RICH[k].ed + ' did not load', false); return false; }
+    if (activeTab !== tab || wrDoc !== n || richHere() !== k) return false;
+    src.value = LW.blank;
     wrSrc.delete(wrKey());
-    wrFocusNext = true;
+    wrFocusNext = { tab, n, k };
     render();
     return true;
   }
@@ -7128,11 +7160,11 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (!activeTab || activeTab.kind !== 'page' || activeTab.key || current !== null) return;
     if (kind !== 'md') {
       pkind.value = kind;
-      pkind.dispatchEvent(new Event('change'));
-      if (isRich(kind) && !(await writerBlank(kind))) return;
-      if (kind === 'scad' && !(await scadBlank())) return;
-    } else {
-      pkind.dispatchEvent(new Event('change'));
+      paintPath();
+      refreshTexButton();
+      if (isRich(kind)) { if (!(await writerBlank(kind))) return; }
+      else if (kind === 'scad') { if (!(await scadBlank())) return; }
+      else render();
     }
     if (!isRich(kind)) src.focus();
   }

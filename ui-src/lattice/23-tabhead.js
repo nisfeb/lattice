@@ -52,11 +52,15 @@
   // and Rename.
   let titleEditEl = null;
   let titleEditTab = null;
+  let titleEditCancel = null;
+  let titleEditSame = null;
   function titleEditClose(refocus = false) {
     if (!titleEditEl) return;
     titleEditEl.remove();
     titleEditEl = null;
     titleEditTab = null;
+    titleEditCancel = null;
+    titleEditSame = null;
     const p = $('tpath');
     p.hidden = false;
     if (refocus && p.isConnected) p.focus();
@@ -70,10 +74,22 @@
     if (!isFolder && !isUnsaved && !current) return;
     if (titleEditEl) return;
     const t = activeTab;
+    const origCurrent = current;
+    const origFolder = curFolder;
+    const origMode = mode;
+    const origGrub = grubPath;
+    const origSeq = typeof openSeq === 'number' ? openSeq : null;
+    const sameDoc = () => {
+      if (activeTab !== t || grubPath !== origGrub || mode !== origMode || viewingRev !== null) return false;
+      if (origSeq !== null && openSeq !== origSeq) return false;
+      if (isFolder) return curFolder === origFolder;
+      if (isUnsaved) return curFolder === null && (current === null || origSeq !== null);
+      return curFolder === null && current === origCurrent;
+    };
     const p = $('tpath');
     const fullShown = isUnsaved
       ? ((pname.value || '').trim() ? displayPath(pname.value.trim()) : '')
-      : isKnow ? current : displayPath(isFolder ? curFolder : current);
+      : isKnow ? origCurrent : displayPath(isFolder ? origFolder : origCurrent);
     const cut = fullShown.lastIndexOf('/');
     const dir = cut > 0 ? fullShown.slice(0, cut) : '';
     const leaf = cut >= 0 ? fullShown.slice(cut + 1) : fullShown;
@@ -97,18 +113,12 @@
     inp.placeholder = isFolder ? 'Folder name' : 'Untitled ' + docType(pkind.value).name.split(' / ')[0];
     inp.setAttribute('aria-label', isFolder ? 'Folder name' : 'Document title');
     wrap.append(inp);
-    p.hidden = true;
-    p.after(wrap);
-    titleEditEl = wrap;
-    titleEditTab = t;
-    inp.focus();
-    inp.select();
     let done = false;
     const cancel = (refocus = true) => {
       if (done) return;
       done = true;
       titleEditClose(refocus);
-      if (isUnsaved && dirty && activeTab === t) autosave();
+      if (isUnsaved && dirty && sameDoc()) autosave();
     };
     const commit = async () => {
       if (done) return;
@@ -117,25 +127,26 @@
       const rooted = rawTrim.startsWith('/');
       const raw = rawTrim.replace(/^\/+|\/+$/g, '');
       titleEditClose(false);
+      if (!sameDoc()) return;
       if (!raw || (!rooted && raw === leaf)) {
-        if (isUnsaved && dirty && activeTab === t) autosave();
+        if (isUnsaved && dirty && sameDoc()) autosave();
         return;
       }
       const typed = rooted || raw.includes('/') ? raw : (dir ? dir + '/' + raw : raw);
       const rn = realName(typed);
       if (!rn) {
         st(NO_NAME, false);
-        if (isUnsaved && dirty && activeTab === t) autosave();
+        if (isUnsaved && dirty && sameDoc()) autosave();
         return;
       }
       if (isUnsaved) {
         await nameFirstApply(t, rn);
       } else if (isFolder) {
-        if (rn.name !== curFolder || !sameDnames(curFolder, rn)) await renameFolderTo(curFolder, rn);
+        if (rn.name !== origFolder || !sameDnames(origFolder, rn)) await renameFolderTo(origFolder, rn);
       } else if (isKnow) {
-        if (rn.name !== current) await renameKnowTo(current, rn.name);
+        if (rn.name !== origCurrent) await renameKnowTo(origCurrent, rn.name);
       } else {
-        const from = current;
+        const from = origCurrent;
         if (rn.name === from && sameDnames(from, rn)) return;
         const mv = await movePage(from, rn.name, rn);
         if (mv) {
@@ -151,6 +162,14 @@
       else if (e.key === 'Escape') { e.preventDefault(); cancel(true); }
     };
     inp.onblur = () => commit();
+    p.hidden = true;
+    p.after(wrap);
+    titleEditEl = wrap;
+    titleEditTab = t;
+    titleEditCancel = cancel;
+    titleEditSame = sameDoc;
+    inp.focus();
+    inp.select();
   }
   $('tpath').onclick = () => {
     if (!docFront()) return;
@@ -201,6 +220,7 @@
   }, true);
 
   function paintPath() {
+    if (titleEditCancel && (titleEditTab !== activeTab || !titleEditSame())) titleEditCancel(false);
     const tool = !docFront();
     const v = tool ? TAB_KINDS[activeTab.kind].label(activeTab) : (pname.value || '').trim();
     const shown = !tool && v && mode !== 'know' && !grubPath && !linkOf(v) ? displayPath(v) : v;
@@ -247,7 +267,7 @@
     $('ws').classList.toggle('grubfront', !!activeTab && activeTab.kind === 'grub');
     if (pmenuEl && pmenuTab !== activeTab) pmenuClose();
     if (nsheet && nsheetTab !== activeTab) nsheetClose();
-    if (titleEditEl && titleEditTab !== activeTab) titleEditClose(false);
+    if (titleEditCancel && (titleEditTab !== activeTab || !titleEditSame())) titleEditCancel(false);
     for (const [id, st_] of [['tback', 'back'], ['tfwd', 'fwd']]) {
       const off = !activeTab || !activeTab[st_].length;
       const b = $(id);

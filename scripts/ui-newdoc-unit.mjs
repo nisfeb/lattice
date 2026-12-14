@@ -22,6 +22,7 @@ const frameSrc = readSrc('ui-src/lattice/13-frame.js');
 const tabheadSrc = readSrc('ui-src/lattice/23-tabhead.js');
 const treeSrc = readSrc('ui-src/lattice/30-tree.js');
 const pagesSrc = readSrc('ui-src/lattice/35-pages.js');
+const writerSrc = readSrc('ui-src/lattice/26-writer.js');
 const moveSrc = readSrc('ui-src/lattice/75-move.js');
 const histSrc = readSrc('ui-src/lattice/77-history.js');
 const indexHtml = readSrc('code/nex/lattice/ui-app/index.html');
@@ -86,6 +87,8 @@ function makeDom() {
       },
       get innerHTML() { return el._html; },
       set innerHTML(v) { el._html = String(v ?? ''); },
+      get firstChild() { return el.children[0] || null; },
+      get lastChild() { return el.children[el.children.length - 1] || null; },
       get isConnected() {
         let cur = el;
         while (cur) { if (cur === body) return true; cur = cur.parentNode; }
@@ -106,6 +109,14 @@ function makeDom() {
           indexTree(n);
         }
       },
+      before(node) {
+        if (!el.parentNode) return;
+        const p = el.parentNode;
+        const i = p.children.indexOf(el);
+        node.parentNode = p;
+        p.children.splice(i, 0, node);
+        indexTree(node);
+      },
       after(node) {
         if (!el.parentNode) return;
         const p = el.parentNode;
@@ -114,13 +125,23 @@ function makeDom() {
         p.children.splice(i + 1, 0, node);
         indexTree(node);
       },
+      replaceChildren(...nodes) {
+        for (const c of el.children) if (c && typeof c === 'object') { c.parentNode = null; detach(c); }
+        el.children = [];
+        el.append(...nodes);
+      },
       remove() {
         if (!el.parentNode) return;
+        const blurred = activeElement && el.contains(activeElement) ? activeElement : null;
         const p = el.parentNode;
         const i = p.children.indexOf(el);
         if (i >= 0) p.children.splice(i, 1);
         el.parentNode = null;
         detach(el);
+        if (blurred) {
+          activeElement = null;
+          if (blurred.onblur) blurred.onblur({ target: blurred });
+        }
       },
       contains(other) {
         let cur = other;
@@ -358,6 +379,7 @@ console.log('# inline document title renaming and friendly prompt wording');
     viewingRev: null,
     dirty: false,
     autoTimer: 0,
+    openSeq: 1,
     activeTab: { id: 't1', kind: 'page' },
     pname: { value: '', readOnly: false },
     pkind: { value: 'fodt' },
@@ -398,6 +420,7 @@ console.log('# inline document title renaming and friendly prompt wording');
     get viewingRev() { return state.viewingRev; },
     get dirty() { return state.dirty; },
     get autoTimer() { return state.autoTimer; },
+    get openSeq() { return state.openSeq; },
     get activeTab() { return state.activeTab; },
     get pname() { return state.pname; },
     get pkind() { return state.pkind; },
@@ -465,11 +488,288 @@ console.log('# inline document title renaming and friendly prompt wording');
   sandbox.startTitleEdit();
   inp = dom.document.getElementById('tpath-in');
   inp.value = '/Root Doc';
-  await inp.onkeydown({ key: 'Enter', preventDefault() {} });
+  inp.onkeydown({ key: 'Enter', preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 0));
   const rootMv = ops.filter((o) => o[0] === 'movePage').pop();
   check('leading slash moves document to root',
     !!rootMv && rootMv[2] === 'root-doc' && rootMv[3].dname === 'Root Doc',
     JSON.stringify(rootMv));
+
+  // Tab switch mid-edit (e.g. Ctrl+Tab): removing focused input triggers blur, must NOT rename new tab's doc
+  {
+    const tab2 = { id: 't2', kind: 'page' };
+    state.current = 'notes/my-doc';
+    state.pname.value = 'notes/my-doc';
+    const before = ops.length;
+    sandbox.startTitleEdit();
+    inp = dom.document.getElementById('tpath-in');
+    inp.value = 'Stolen Name';
+    state.activeTab = tab2;
+    state.current = 'other/victim';
+    state.pname.value = 'other/victim';
+    state.openSeq++;
+    sandbox.paintPath();
+    await Promise.resolve();
+    check('tab switch mid-edit cancels without committing on blur-on-remove',
+      !dom.document.getElementById('tpath-in') && !tpath.hidden && ops.length === before,
+      JSON.stringify(ops.slice(before)));
+    state.activeTab = { id: 't1', kind: 'page' };
+  }
+
+  // Same-tab document switch before blur: commit aborts instead of renaming the newly open doc
+  {
+    state.current = 'notes/my-doc';
+    state.pname.value = 'notes/my-doc';
+    const before = ops.length;
+    sandbox.startTitleEdit();
+    inp = dom.document.getElementById('tpath-in');
+    inp.value = 'Wrong Target';
+    state.current = 'other/victim';
+    state.openSeq++;
+    await inp.onblur();
+    check('blur after same-tab doc change aborts without renaming the new doc',
+      !dom.document.getElementById('tpath-in') && ops.length === before,
+      JSON.stringify(ops.slice(before)));
+  }
+
+  // Folder and memory edits abort if the open folder/memory changed
+  {
+    state.current = null;
+    state.curFolder = 'work';
+    state.pname.value = 'work';
+    const before = ops.length;
+    sandbox.startTitleEdit();
+    inp = dom.document.getElementById('tpath-in');
+    inp.value = 'Archive';
+    state.curFolder = 'personal';
+    state.openSeq++;
+    await inp.onblur();
+    check('folder inline rename aborts when curFolder changed before commit',
+      ops.length === before, JSON.stringify(ops.slice(before)));
+
+    state.curFolder = null;
+    state.mode = 'know';
+    state.current = 'topic/a';
+    state.pname.value = 'topic/a';
+    sandbox.startTitleEdit();
+    inp = dom.document.getElementById('tpath-in');
+    inp.value = 'topic/b';
+    state.current = 'topic/victim';
+    state.openSeq++;
+    await inp.onblur();
+    check('memory inline rename aborts when current memory changed before commit',
+      ops.length === before, JSON.stringify(ops.slice(before)));
+    state.mode = 'pages';
+  }
+}
+
+// ── 4b. Component test: newBlank loads templates once, no change-event race ──
+console.log('# newBlank single template load and wrFocusNext cleanup');
+{
+  const nbStart = pagesSrc.indexOf('  async function newBlank(');
+  const nbEnd = pagesSrc.indexOf('  // ── visual + New document-type popover');
+  check('extracted newBlank from 35-pages.js', nbStart > 0 && nbEnd > nbStart);
+
+  const calls = [];
+  const pkind = {
+    value: 'md',
+    dispatchEvent(ev) {
+      calls.push(['pkind.change', pkind.value, ev.type]);
+      if (pkind.value === 'fodt' || pkind.value === 'fods' || pkind.value === 'geojson') calls.push(['writerBlank-from-change', pkind.value]);
+      if (pkind.value === 'scad') calls.push(['scadBlank-from-change']);
+    },
+  };
+  const state = { activeTab: { kind: 'page', key: '' }, current: null };
+  const nbBox = {
+    Event: class { constructor(t) { this.type = t; } },
+    pkind,
+    src: { focus: () => calls.push(['src.focus']) },
+    openIn: async () => { pkind.value = 'md'; },
+    docTab: async () => true,
+    guardDirty: async () => true,
+    blankPage: () => { pkind.value = 'md'; calls.push(['blankPage']); },
+    isRich: (k) => k === 'fodt' || k === 'fods' || k === 'geojson',
+    paintPath: () => calls.push(['paintPath', pkind.value]),
+    refreshTexButton: () => calls.push(['refreshTexButton', pkind.value]),
+    render: () => calls.push(['render', pkind.value]),
+    writerBlank: async (k) => { calls.push(['writerBlank', k]); return true; },
+    scadBlank: async () => { calls.push(['scadBlank']); return true; },
+    get activeTab() { return state.activeTab; },
+    get current() { return state.current; },
+  };
+  vm.runInNewContext(pagesSrc.slice(nbStart, nbEnd) + '\nthis.newBlank = newBlank;', nbBox);
+
+  await nbBox.newBlank({ kind: 'fodt' });
+  const fodtWrites = calls.filter((c) => c[0] === 'writerBlank' || c[0] === 'writerBlank-from-change');
+  check('newBlank({ kind: "fodt" }) calls writerBlank exactly once and repaints path',
+    fodtWrites.length === 1 && fodtWrites[0][0] === 'writerBlank'
+      && calls.some((c) => c[0] === 'paintPath' && c[1] === 'fodt')
+      && !calls.some((c) => c[0] === 'src.focus'),
+    JSON.stringify(calls));
+
+  calls.length = 0;
+  await nbBox.newBlank({ kind: 'scad' });
+  const scadWrites = calls.filter((c) => c[0] === 'scadBlank' || c[0] === 'scadBlank-from-change');
+  check('newBlank({ kind: "scad" }) calls scadBlank exactly once and focuses src',
+    scadWrites.length === 1 && scadWrites[0][0] === 'scadBlank'
+      && calls.some((c) => c[0] === 'paintPath' && c[1] === 'scad')
+      && calls.some((c) => c[0] === 'src.focus'),
+    JSON.stringify(calls));
+
+  calls.length = 0;
+  await nbBox.newBlank({ kind: 'md' });
+  check('newBlank({ kind: "md" }) does not re-dispatch pkind change and focuses src',
+    !calls.some((c) => c[0] === 'pkind.change') && calls.some((c) => c[0] === 'src.focus'),
+    JSON.stringify(calls));
+}
+
+// ── 4c. Component test: wrFocusNext clears on mount error, load fail, switch ─
+{
+  const dom = makeDom();
+  const docarea = dom.mkEl('div');
+  docarea.id = 'docarea';
+  const edwrap = dom.mkEl('div');
+  const src = dom.mkEl('textarea');
+  const hl = dom.mkEl('pre');
+  edwrap.append(hl, src);
+  const wrload = { content: { cloneNode: () => { const d = dom.mkEl('div'); d.append(dom.mkEl('div'), dom.mkEl('iframe')); return d; } } };
+  dom.document.body.append(docarea, edwrap);
+  const byIdExtra = { wrload };
+
+  let mountMode = 'ok';
+  let readyFail = false;
+  let focusCalls = 0;
+  const fakeLib = {
+    blank: '<office:document/>',
+    mount(_el, opts) {
+      if (mountMode === 'error') return { error: 'broken xml' };
+      return {
+        base: () => opts.text,
+        setEditable: () => {},
+        destroy: () => {},
+        sync: () => true,
+        focus: () => { focusCalls++; },
+      };
+    },
+  };
+  const wState = {
+    mode: 'pages',
+    grubPath: null,
+    curFolder: null,
+    current: null,
+    curKind: null,
+    viewingRev: null,
+    activeTab: { id: 't1', kind: 'page' },
+    pkind: { value: 'fodt' },
+    dirty: false,
+    everTyped: false,
+  };
+  const win = {};
+  const wBox = {
+    window: win,
+    document: dom.document,
+    $: (id) => dom.document.getElementById(id) || byIdExtra[id] || null,
+    addEventListener: () => {},
+    queueMicrotask: (fn) => fn(),
+    clearTimeout: () => {},
+    WRITER_H: '1', SHEET_H: '1', MAP_H: '1',
+    api: '',
+    src, hl,
+    pageCache: new Map(),
+    keptKnown: new Map(),
+    st: () => {},
+    edited: () => {},
+    render: () => wBox.writerApply(),
+    get mode() { return wState.mode; },
+    get grubPath() { return wState.grubPath; },
+    get curFolder() { return wState.curFolder; },
+    get current() { return wState.current; },
+    get curKind() { return wState.curKind; },
+    get viewingRev() { return wState.viewingRev; },
+    get activeTab() { return wState.activeTab; },
+    get pkind() { return wState.pkind; },
+    get dirty() { return wState.dirty; },
+    set dirty(v) { wState.dirty = v; },
+    get everTyped() { return wState.everTyped; },
+    set everTyped(v) { wState.everTyped = v; },
+  };
+  // Patch writerReady to use fakeLib / readyFail synchronously via resolved/rejected promises
+  const patchedWriterSrc = writerSrc.replace(
+    /const writerReady = [\s\S]*?\)\)\);/,
+    'const writerReady = () => (globalThis.__customReady ? globalThis.__customReady() : (globalThis.__readyFail() ? Promise.reject(new Error("fail")) : Promise.resolve(globalThis.__fakeLib)));',
+  );
+  wBox.__fakeLib = fakeLib;
+  wBox.__readyFail = () => readyFail;
+  vm.runInNewContext(patchedWriterSrc
+    + '\nthis.writerBlank = writerBlank; this.writerApply = writerApply; this.writerNewDoc = writerNewDoc; this.writerOff = writerOff;', wBox);
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  // 1. Normal writerBlank focuses once, then does not focus a subsequent unrelated doc
+  mountMode = 'ok'; readyFail = false; focusCalls = 0;
+  await wBox.writerBlank('fodt');
+  await flush();
+  check('writerBlank focuses the newly mounted Writer document once', focusCalls === 1, `focusCalls=${focusCalls}`);
+
+  // 2. Mount error clears wrFocusNext so a later unrelated mount does NOT steal focus
+  wBox.writerNewDoc();
+  mountMode = 'error'; focusCalls = 0;
+  await wBox.writerBlank('fodt');
+  await flush();
+  wBox.writerNewDoc();
+  wState.current = 'other-doc';
+  src.value = '<office:document/>';
+  mountMode = 'ok';
+  wBox.writerApply();
+  await flush();
+  check('mount error clears wrFocusNext so later mount does not steal focus', focusCalls === 0, `focusCalls=${focusCalls}`);
+
+  // 3. Load failure clears wrFocusNext so a later unrelated mount does NOT steal focus
+  wBox.writerNewDoc();
+  wState.current = null;
+  focusCalls = 0;
+  // Simulate blank already loaded, then mount-time writerReady rejects
+  await wBox.writerBlank('fodt');
+  await flush();
+  check('baseline blank focus before load-fail test', focusCalls === 1);
+  wBox.writerNewDoc();
+  focusCalls = 0;
+  // Trigger writerBlank with succeeding ready, then fail the mount's Promise.all
+  wBox.__fakeLib = fakeLib;
+  let callsToReady = 0;
+  wBox.__readyFail = () => (++callsToReady === 2);
+  await wBox.writerBlank('fodt');
+  await flush();
+  wBox.__readyFail = () => false;
+  wState.current = 'unrelated-after-fail';
+  src.value = '<office:document/>';
+  wBox.writerApply();
+  await flush();
+  check('load failure clears wrFocusNext so later mount does not steal focus', focusCalls === 0, `focusCalls=${focusCalls}`);
+
+  // 4. Switching tabs before mount clears wrFocusNext so other tab does NOT steal focus
+  wBox.writerNewDoc();
+  wState.current = null;
+  focusCalls = 0;
+  wState.activeTab = { id: 't1', kind: 'page' };
+  let readyCalls = 0;
+  let resolveSlowMount;
+  wBox.__readyFail = () => false;
+  const origLib = wBox.__fakeLib;
+  // First call (writerBlank) resolves immediately; second call (Tab 1's mount) stays pending until after tab switch
+  wBox.__customReady = () => {
+    readyCalls++;
+    if (readyCalls === 2) return new Promise((r) => { resolveSlowMount = () => r(origLib); });
+    return Promise.resolve(origLib);
+  };
+  await wBox.writerBlank('fodt');
+  // Switch tab while Tab 1's mount is still pending
+  wState.activeTab = { id: 't2', kind: 'page' };
+  wState.current = 'tab2-doc';
+  src.value = '<office:document/>';
+  wBox.writerApply();
+  resolveSlowMount();
+  await flush();
+  check('switching tabs clears wrFocusNext so another tab mount does not steal focus', focusCalls === 0, `focusCalls=${focusCalls}`);
 }
 
 // ── 5. Writer portrait orientation & no blocking Got it overlay ─────────────
