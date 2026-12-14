@@ -1549,6 +1549,18 @@
 ::  +$  move-job: a queued share move notice waiting for its ack: to whom,
 ::  from which path, to which path, at which mode.
 +$  move-job  [who=@p old=path new=path mode=@t]
+::  +$  move-queued: a persisted /share-moves grub, carrying its per-host
+::  queue sequence so moves for one ship deliver in order.
++$  move-queued  [seq=@ud job=move-job]
+::  +decode-move-job: decode a /share-moves grub, accepting both the
+::  sequenced shape and legacy bare move-job entries (as seq 0).
+++  decode-move-job
+  |=  n=*
+  ^-  (unit move-queued)
+  =/  q=(unit move-queued)  (mole |.(;;(move-queued n)))
+  ?^  q  q
+  =/  old=(unit move-job)  (mole |.(;;(move-job n)))
+  ?~(old ~ `[0 u.old])
 ::  +$  share-move: the wire noun sent to /shares.sig under [/ %noun] when a
 ::  shared file or folder moves on the host. Kept outside lattice-share-types
 ::  so stored marks never change.
@@ -1580,8 +1592,10 @@
 ::  +holds-moves: what to tell recipients after moving `old-pre` to `new-pre`.
 ::  `pre` is raw holds under `old-pre` before the move, `post` is raw holds
 ::  under `new-pre` after the move, and `h1` is full trimmed holds after the
-::  move. Folders come before pages in `mov` (shallowest first) so a recipient
-::  updates a moved folder before any page inside it.
+::  move. Items covered by a moved folder both before the move and in trimmed
+::  `h1` are dropped from `mov`, so moving a shared folder sends one folder
+::  notice instead of one per page. Folders come before pages in `mov`
+::  (shallowest first).
 ++  holds-moves
   |=  [pre=holds post=holds h1=holds old-pre=path new-pre=path]
   ^-  [mov=(list move-job) add=(list [who=@p pax=path mode=@t]) del=(list [who=@p pax=path])]
@@ -1592,15 +1606,35 @@
   ?^  ps
     =/  s=@p  s.i.ps
     =/  now-ps=(map path @t)  (~(gut by post) s ~)
+    =/  trim1=(map path @t)  (~(gut by h1) s ~)
+    =/  mdirs=(list [d=path dm=@t])
+      %+  murn  ~(tap by m.i.ps)
+      |=  [p=path md=@t]
+      ^-  (unit [path @t])
+      ?.  (dir-key p)  ~
+      =/  np=(unit path)  (move-path old-pre new-pre p)
+      ?~  np  ~
+      ?.  (~(has by now-ps) u.np)  ~
+      `[(snip p) md]
     =/  es=(list [old=path md=@t])  ~(tap by m.i.ps)
     |-
     ?~  es  ^$(ps t.ps)
     =/  np=(unit path)  (move-path old-pre new-pre old.i.es)
     ?~  np  $(es t.es)
     =/  nm=(unit @t)  (~(get by now-ps) u.np)
-    ?^  nm
-      $(es t.es, mov [[s old.i.es u.np u.nm] mov])
-    $(es t.es, del [[s old.i.es] del])
+    ?~  nm  $(es t.es, del [[s old.i.es] del])
+    =/  own=path  ?~(old.i.es ~ (snip `path`old.i.es))
+    =/  cov=?
+      ?&  !=(`u.nm (~(get by trim1) u.np))
+          %+  lien  mdirs
+          |=  [d=path dm=@t]
+          ?&  (gth (lent own) (lent d))
+              =(d (scag (lent d) own))
+              |(=('edit' dm) =('read' md.i.es))
+          ==
+      ==
+    ?:  cov  $(es t.es)
+    $(es t.es, mov [[s old.i.es u.np u.nm] mov])
   =/  add=(list [who=@p pax=path mode=@t])
     %-  zing
     %+  turn  ~(tap by post)
@@ -1692,18 +1726,25 @@
   ?~  step  ?:(=(cur pax) ~ `cur)
   ?:  =(u.step cur)  ?:(=(cur pax) ~ `cur)
   $(cur u.step, hops +(hops))
-::  +fold-move: move a followed folder on `host` from `old` to `new`, rewriting
-::  its stored page keys under the new prefix. If `new` is already followed,
-::  drop `old` to avoid duplicates.
+::  +fold-move: move any followed folder on `host` at or under `old` to its
+::  new path under `new`, rewriting its stored page keys under the new prefix.
+::  If the destination is already followed, drop the moved one to avoid
+::  duplicates.
 ++  fold-move
   |=  [fs=(list fold) host=@p old=path new=path]
   ^-  (list fold)
   ?:  =(old new)  fs
-  =/  hit=(unit fold)  (fold-get fs host old)
-  ?~  hit  fs
-  ?^  (fold-get fs host new)  (fold-del fs host old)
-  =/  opre=tape  (weld (trip (spat old)) "/")
-  =/  npre=tape  (weld (trip (spat new)) "/")
+  %+  murn  fs
+  |=  f=fold
+  ^-  (unit fold)
+  ?.  =(host host.f)  `f
+  =/  nr=(unit path)
+    ?:  =(old rel.f)  `new
+    (move-path old new rel.f)
+  ?~  nr  `f
+  ?^  (fold-get fs host u.nr)  ~
+  =/  opre=tape  (weld (trip (spat rel.f)) "/")
+  =/  npre=tape  (weld (trip (spat u.nr)) "/")
   =/  olen=@ud  (lent opre)
   =/  rk
     |=  k=@t
@@ -1713,22 +1754,33 @@
     (crip (weld npre (slag olen t)))
   =/  nseen=(map @t @ud)
     %-  ~(gas by *(map @t @ud))
-    (turn ~(tap by seen.u.hit) |=([k=@t v=@ud] [(rk k) v]))
+    (turn ~(tap by seen.f) |=([k=@t v=@ud] [(rk k) v]))
   =/  nlate=(map @t title-row)
     %-  ~(gas by *(map @t title-row))
-    (turn ~(tap by late.u.hit) |=([k=@t v=title-row] [(rk k) v]))
-  %+  turn  fs
-  |=  f=fold
-  ?.  &(=(host host.f) =(old rel.f))  f
-  f(rel new, seen nseen, late nlate)
-::  +sent-move: update any pending outgoing edit request on `host` from `old`
-::  to `new`.
+    (turn ~(tap by late.f) |=([k=@t v=title-row] [(rk k) v]))
+  `f(rel u.nr, seen nseen, late nlate)
+::  +sent-move: update any pending outgoing edit request on `host` at `old`,
+::  or strictly under `old` when `old` and `new` are folder dir-indexes.
 ++  sent-move
   |=  [st=sent host=@p old=path new=path]
   ^-  sent
   ?:  =(old new)  st
-  =/  hit=?  (sent-has st host old)
-  ?.  hit  st
-  ?:  (sent-has st host new)  (sent-del st host old)
-  [%1 (turn out.st |=(o=ask-req ?:(&(=(who.o host) =(pax.o old)) o(pax new) o)))]
+  =/  dir=?  &((dir-key old) (dir-key new))
+  =/  od=path  ?:(dir (snip old) ~)
+  =/  nd=path  ?:(dir (snip new) ~)
+  =/  remap
+    |=  p=path
+    ^-  (unit path)
+    ?:  =(p old)  `new
+    ?.  dir  ~
+    (move-path od nd p)
+  :-  %1
+  %+  murn  out.st
+  |=  o=ask-req
+  ^-  (unit ask-req)
+  ?.  =(who.o host)  `o
+  =/  np=(unit path)  (remap pax.o)
+  ?~  np  `o
+  ?:  (sent-has st host u.np)  ~
+  `o(pax u.np)
 --

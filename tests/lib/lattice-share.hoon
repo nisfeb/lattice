@@ -1468,37 +1468,63 @@
 ++  test-holds-moves-page-and-folder
   =/  op=path  /apps/l/page/docs
   =/  np=path  /apps/l/page/handbook
-  ::  shared folder renamed: folder dir-index moves before child page
+  ::  shared folder renamed: folder dir-index moves once; folder-covered
+  ::  child pages and subfolders are omitted, while a page with a wider
+  ::  own edit grant still gets its own notice.
   =/  pre=holds:ls
     %-  holds-under:ls
     :_  op
     %-  raw-holds-of:ls
     :~  :*  (silt ~[bus])
-            (silt ~[/apps/l/page/docs/a/code])
-            ~
-            (malt ~[[/apps/l/page/docs/dir-index 'read']])
+            (silt `(list path)`~[/apps/l/page/docs/a/code /apps/l/page/docs/sub/p/code /apps/l/page/docs/b/code])
+            (silt ~[/apps/l/page/docs/b/code])
+            (malt `(list [path @t])`~[[/apps/l/page/docs/dir-index 'read'] [/apps/l/page/docs/sub/dir-index 'read']])
         ==
     ==
   =/  raw1=holds:ls
     %-  raw-holds-of:ls
     :~  :*  (silt ~[bus])
-            (silt ~[/apps/l/page/handbook/a/code])
-            ~
-            (malt ~[[/apps/l/page/handbook/dir-index 'read']])
+            (silt `(list path)`~[/apps/l/page/handbook/a/code /apps/l/page/handbook/sub/p/code /apps/l/page/handbook/b/code])
+            (silt ~[/apps/l/page/handbook/b/code])
+            (malt `(list [path @t])`~[[/apps/l/page/handbook/dir-index 'read'] [/apps/l/page/handbook/sub/dir-index 'read']])
         ==
     ==
   =/  post=holds:ls  (holds-under:ls raw1 np)
   =/  h1=holds:ls  (~(run by raw1) holds-trim:ls)
   =/  res  (holds-moves:ls pre post h1 op np)
+  ::  hand-shared page moved into an already-shared folder (which did not
+  ::  move) still gets a move notice so the recipient drops its old entry.
+  =/  in-pre=holds:ls
+    (malt ~[[bus (malt ~[[/apps/l/page/notes/foo/code 'read']])]])
+  =/  in-post=holds:ls
+    (malt ~[[bus (malt ~[[/apps/l/page/docs/foo/code 'read']])]])
+  =/  in-h1=holds:ls
+    (malt ~[[bus (malt ~[[/apps/l/page/docs/dir-index 'read']])]])
+  =/  in-res  (holds-moves:ls in-pre in-post in-h1 /apps/l/page/notes/foo /apps/l/page/docs/foo)
+  ::  subfolder renamed inside an already-shared folder sends one folder
+  ::  move notice and omits its covered child pages.
+  =/  sub-pre=holds:ls
+    (malt ~[[bus (malt `(list [path @t])`~[[/apps/l/page/docs/sub/dir-index 'read'] [/apps/l/page/docs/sub/p/code 'read']])]])
+  =/  sub-post=holds:ls
+    (malt ~[[bus (malt `(list [path @t])`~[[/apps/l/page/docs/sub2/dir-index 'read'] [/apps/l/page/docs/sub2/p/code 'read']])]])
+  =/  sub-res  (holds-moves:ls sub-pre sub-post in-h1 /apps/l/page/docs/sub /apps/l/page/docs/sub2)
   ;:  weld
     %+  expect-eq
       !>  ^-  (list move-job:ls)
           :~  [bus /apps/l/page/docs/dir-index /apps/l/page/handbook/dir-index 'read']
-              [bus /apps/l/page/docs/a/code /apps/l/page/handbook/a/code 'read']
+              [bus /apps/l/page/docs/b/code /apps/l/page/handbook/b/code 'edit']
           ==
       !>(mov.res)
     (expect-eq !>(~) !>(add.res))
     (expect-eq !>(~) !>(del.res))
+    %+  expect-eq
+      !>  ^-  (list move-job:ls)
+          ~[[bus /apps/l/page/notes/foo/code /apps/l/page/docs/foo/code 'read']]
+      !>(mov.in-res)
+    %+  expect-eq
+      !>  ^-  (list move-job:ls)
+          ~[[bus /apps/l/page/docs/sub/dir-index /apps/l/page/docs/sub2/dir-index 'read']]
+      !>(mov.sub-res)
   ==
 ++  test-holds-moves-out-of-folder
   ::  hand-shared page (own read) in edit folder moved out: moves at read.
@@ -1556,16 +1582,34 @@
   ==
 ++  test-fold-and-sent-move
   =/  fs=(list fold:ls)  (fold-add:ls ~ nec /f `fold-rows ~2026.1.1)
+  =/  sub-rows=(map @t title-row:ls)
+    (malt ~[['/f/sub/b' [20 'B']]])
+  =.  fs  (fold-add:ls fs nec /f/sub `sub-rows ~2026.1.1)
   =/  fs1=(list fold:ls)  (fold-move:ls fs nec /f /g)
   =/  g=fold:ls  (need (fold-get:ls fs1 nec /g))
+  =/  gsub=fold:ls  (need (fold-get:ls fs1 nec /g/sub))
   =/  st=sent:ls  (sent-put:ls [%1 ~] [nec /apps/l/page/a/code 'pls' ~2026.1.1])
+  =.  st  (sent-put:ls st [nec /apps/l/page/docs/p/code 'pls' ~2026.1.1])
   =/  st1=sent:ls  (sent-move:ls st nec /apps/l/page/a/code /apps/l/page/b/code)
+  =/  st2=sent:ls  (sent-move:ls st1 nec /apps/l/page/docs/dir-index /apps/l/page/handbook/dir-index)
   ;:  weld
     (expect-eq !>(~) !>((fold-get:ls fs1 nec /f)))
+    (expect-eq !>(~) !>((fold-get:ls fs1 nec /f/sub)))
     (expect-eq !>(&) !>((~(has by late.g) '/g/a')))
     (expect-eq !>(&) !>((~(has by seen.g) '/g/sub/b')))
+    (expect-eq !>(&) !>((~(has by late.gsub) '/g/sub/b')))
     (expect-eq !>(|) !>((sent-has:ls st1 nec /apps/l/page/a/code)))
     (expect-eq !>(&) !>((sent-has:ls st1 nec /apps/l/page/b/code)))
+    (expect-eq !>(|) !>((sent-has:ls st2 nec /apps/l/page/docs/p/code)))
+    (expect-eq !>(&) !>((sent-has:ls st2 nec /apps/l/page/handbook/p/code)))
+  ==
+++  test-decode-move-job
+  =/  j=move-job:ls  [bus /apps/l/page/a/code /apps/l/page/b/code 'edit']
+  =/  q=move-queued:ls  [7 j]
+  ;:  weld
+    (expect-eq !>(`(unit move-queued:ls)``q) !>((decode-move-job:ls q)))
+    (expect-eq !>(`(unit move-queued:ls)``[0 j]) !>((decode-move-job:ls j)))
+    (expect-eq !>(`(unit move-queued:ls)`~) !>((decode-move-job:ls %bad)))
   ==
 ++  test-groundwire-comet-recipient
   =/  gname=@t  'foppel-fitdyn-doznux-fithut--somdur-famdev-forpet-daplyd'

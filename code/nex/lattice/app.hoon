@@ -847,8 +847,12 @@
         (del-send (lent path.rail) name.rail job)
           [[%share-moves ~] @]
         ;<  ~  bind:m  (rise-later prod "lattice /share-moves" (trip name.rail))
-        ;<  job=move-job:ls  bind:m  (get-state-as:io ,move-job:ls)
-        (move-send (lent path.rail) name.rail job)
+        ;<  st=vase  bind:m  get-state:io
+        =/  mj=(unit move-queued:ls)  (decode-move-job:ls q.st)
+        ?~  mj
+          ;<  *  bind:m  (cull-soft:io (rf (lent path.rail) /share-moves name.rail))
+          (pure:m ~)
+        (move-send (lent path.rail) name.rail seq.u.mj job.u.mj)
           [[%sub %pages ~] @]
         ;<  ~  bind:m  (rise-later prod "lattice /sub/pages" (trip name.rail))
         ;<  ps=page-sub:lp  bind:m  (get-state-as:io ,page-sub:lp)
@@ -2280,6 +2284,21 @@
   %+  skim  (find-links ball.sn ~)
   |=  [* l=link:ll]
   &(?=(%ship -.l) =(host host.l) =(pax pax.l))
+::  +links-under: every %ship link on `host` strictly under folder `old-dir`,
+::  paired with its remapped path under `new-dir`.
+++  links-under
+  |=  [host=@p old-dir=path new-dir=path]
+  =/  m  (fiber:fiber:nexus ,(list [rel=path l=link:ll np=path]))
+  ^-  form:m
+  ;<  sn=view:nexus  bind:m  (peek:fio (rv up /links) ~)
+  ?.  ?=([%ball *] sn)  (pure:m ~)
+  %-  pure:m
+  %+  murn  (find-links ball.sn ~)
+  |=  [rel=path l=link:ll]
+  ^-  (unit [path link:ll path])
+  ?.  &(?=(%ship -.l) =(host host.l))  ~
+  =/  np=(unit path)  (move-path:ls old-dir new-dir pax.l)
+  ?~(np ~ `[rel l u.np])
 ::  +find-links: every link grub in a page-tree ball, with its rel path.
 ++  find-links
   |=  [b=ball:tarball rel=path]
@@ -2376,6 +2395,7 @@
     %+  send-json  eyre-id
     %-  pairs:enjs:format
     %+  weld
+      ^-  (list [@t json])
       :~  ['ok' b+&]  ['outcome' s+'landed']
           ['rev' (numb:enjs:format new.p.r)]
           ['prev-rev' (numb:enjs:format old.p.r)]
@@ -11467,10 +11487,11 @@
     ::  ensure moved shared folders have a dir-index at the destination
     ::  even when empty (no %move-make ran +grant-new on them)
     ;<  ~  bind:m
+      =/  mm  (fiber:fiber:nexus ,~)
       =/  gs=(list path)  gdirs
-      |-  ^-  form:m
-      ?~  gs  (pure:m ~)
-      ;<  ~  bind:m  (poke-eval [%dir-index (weld to i.gs)])
+      |-  ^-  form:mm
+      ?~  gs  (pure:mm ~)
+      ;<  ~  bind:mm  (poke-eval [%dir-index (weld to i.gs)])
       $(gs t.gs)
     ::  and once more in the writer itself, just before the delete
     ::  (+del-from): past +move-job-ttl a save into the source is no longer
@@ -16476,27 +16497,40 @@
   ?.  =((dir-key:ls old) (dir-key:ls new))  (pure:m ~)
   ;<  cur=shared:ls  bind:m  (read-shared-in root)
   ;<  hits=(list [rel=path l=link:ll])  bind:m  (links-to u.src old)
+  ;<  sub-hits=(list [rel=path l=link:ll np=path])  bind:m
+    ?.  (dir-key:ls old)
+      (pure:(fiber:fiber:nexus ,(list [rel=path l=link:ll np=path])) ~)
+    (links-under u.src (snip `path`old) (snip `path`new))
   ;<  fs=(list fold:ls)  bind:m  read-folds
   ;<  se=sent:ls  bind:m  (read-sent root)
-  =/  had-sh=?   ?=(^ (entry-mode cur u.src old))
-  =/  had-lk=?   ?=(^ hits)
-  =/  had-fl=?   ?=(^ (fold-hit:ls fs u.src old))
-  =/  had-ask=?  (sent-has:ls se u.src old)
-  =/  cov-sh=?   (item-covered:ls cur u.src old 'read')
-  ?.  |(had-sh had-lk had-fl had-ask cov-sh)  (pure:m ~)
+  =/  nse=sent:ls  (sent-move:ls se u.src old new)
+  =/  had-sh=?      ?=(^ (entry-mode cur u.src old))
+  =/  had-lk=?      ?=(^ hits)
+  =/  had-sub-lk=?  ?=(^ sub-hits)
+  =/  had-fl=?      ?=(^ (fold-hit:ls fs u.src old))
+  =/  had-ask=?     !=(nse se)
+  =/  cov-sh=?      (item-covered:ls cur u.src old 'read')
+  ?.  |(had-sh had-lk had-sub-lk had-fl had-ask cov-sh)  (pure:m ~)
   ::  remember the redirect for stale open tabs and bookmarks
   ;<  mv=(list [[@p path] path])  bind:m  read-share-moved
   ;<  ~  bind:m
     (put-file (rf root / %'share-moved') [/ %noun] (moved-put:ls mv u.src old new))
-  ::  update any links in our tree pointing at old
+  ::  update any links in our tree pointing at old or under a moved folder
   ;<  ~  bind:m
     ?.  had-lk  (pure:m ~)
     %-  put-links
     %+  turn  hits
     |=  [rel=path l=link:ll]
     [rel ?:(?=(%local -.l) l l(pax new, mode mode))]
+  ;<  ~  bind:m
+    ?.  had-sub-lk  (pure:m ~)
+    %-  put-links
+    %+  turn  sub-hits
+    |=  [rel=path l=link:ll np=path]
+    [rel ?:(?=(%local -.l) l l(pax np, mode (mode-max:ls mode.l mode)))]
   ::  update /shared in place without firing a false unshare notice
-  =/  nxt=shared:ls  (move-entry:ls cur u.src old new mode now had-lk)
+  =/  skip-add=?  |(had-lk &(!had-sh had-sub-lk))
+  =/  nxt=shared:ls  (move-entry:ls cur u.src old new mode now skip-add)
   ;<  ~  bind:m
     ?:  =(nxt cur)  (pure:m ~)
     ;<  ~  bind:m
@@ -16517,10 +16551,10 @@
     ?:  =(nfs fs)  (pure:m ~)
     ;<  ~  bind:m  (put-file (rf root /sub %folders) [/ %noun] `folds:ls`[%1 nfs])
     (bump-folds root 'list' u.src rel.u.nnk 0 & now)
-  ::  update any pending edit-access request on old
+  ::  update any pending edit-access request on old or under it
   ;<  ~  bind:m
     ?.  had-ask  (pure:m ~)
-    (put-file (rf root / %'access-sent') [/ %noun] (sent-move:ls se u.src old new))
+    (put-file (rf root / %'access-sent') [/ %noun] nse)
   (bump-shares-move root u.src old new now)
 ::  ==  followed folders  ==
 ::
@@ -21095,6 +21129,7 @@
     %+  send-json  eyre-id
     %-  pairs:enjs:format
     %+  weld
+      ^-  (list [@t json])
       :~  ['body' s+u.bo]
           ['mark' s+name.p.sang.sn]
           ['builder' s+'md']
@@ -21121,6 +21156,7 @@
   %+  send-json  eyre-id
   %-  pairs:enjs:format
   %+  weld
+    ^-  (list [@t json])
     :~  ['body' s+bod]
         ['mark' s+name.p.sang.sn]
         ['builder' ?~(un ~ s+builder.u.un)]
@@ -24824,18 +24860,31 @@
     ;<  ~  bind:m  (share-notice-send known who.i.l na.i.l)
     $(l t.l, done +(done))
   ;<  ~  bind:m  (put-file dr [/ %noun] `del-job:ls`[who.i.l pax])
-  ::  if an unacked move landed at `pax` for this ship, drop it and also
-  ::  queue a revoke for its original path so the offline peer clears it
-  ;<  pm=(list [id=@ta job=move-job:ls])  bind:m  (pending-moves up)
-  =/  hit=(list [id=@ta job=move-job:ls])
-    (skim pm |=([* j=move-job:ls] &(=(who.j who.i.l) =(new.j pax))))
+  ::  if any unacked move chain landed at `pax` for this ship, drop those
+  ::  moves and queue a revoke for each source path so the peer clears it
+  ;<  pm=(list [id=@ta seq=@ud job=move-job:ls])  bind:m  (pending-moves up)
+  =/  mine=(list [id=@ta seq=@ud job=move-job:ls])
+    (skim pm |=([* * j=move-job:ls] =(who.j who.i.l)))
+  =/  targs=(set path)  (silt ~[pax])
   ;<  ~  bind:m
     |-  ^-  form:m
+    =/  hit=(list [id=@ta seq=@ud job=move-job:ls])
+      (skim mine |=([* * j=move-job:ls] (~(has in targs) new.j)))
     ?~  hit  (pure:m ~)
-    ;<  *  bind:m  (cull-soft:io (rf up /share-moves id.i.hit))
-    =/  odr=road:tarball  (rf up /share-dels (del-id who.i.l old.job.i.hit))
-    ;<  ~  bind:m  (put-file odr [/ %noun] `del-job:ls`[who.i.l old.job.i.hit])
-    $(hit t.hit)
+    =/  rest=(list [id=@ta seq=@ud job=move-job:ls])
+      (skip mine |=([* * j=move-job:ls] (~(has in targs) new.j)))
+    =/  targs1=(set path)
+      %-  ~(uni in targs)
+      (silt (turn hit |=([* * j=move-job:ls] old.j)))
+    =/  hs=(list [id=@ta seq=@ud job=move-job:ls])  hit
+    ;<  ~  bind:m
+      |-  ^-  form:m
+      ?~  hs  (pure:m ~)
+      ;<  *  bind:m  (cull-soft:io (rf up /share-moves id.i.hs))
+      =/  odr=road:tarball  (rf up /share-dels (del-id who.i.l old.job.i.hs))
+      ;<  ~  bind:m  (put-file odr [/ %noun] `del-job:ls`[who.i.l old.job.i.hs])
+      $(hs t.hs)
+    $(mine rest, targs targs1)
   $(l t.l, done +(done), waiting +(waiting))
 ::  +del-id: a waiting revoke's grub name, one per ship and page
 ++  del-id
@@ -24869,15 +24918,15 @@
     (pure:m ~)
   ;<  ~  bind:m  (sleep-draining u.w)
   $(tries +(tries))
-::  +move-id: a waiting share-move's grub name, one per ship and path pair
+::  +move-id: a waiting share-move's grub name, unique per queued sequence
 ++  move-id
-  |=  [who=@p old=path new=path]
+  |=  [seq=@ud who=@p old=path new=path]
   ^-  @ta
-  (scot %uv (sham who old new))
+  (scot %uv (sham seq who old new))
 ::  +pending-moves: every queued move-job currently under /share-moves
 ++  pending-moves
   |=  up=@ud
-  =/  m  (fiber:fiber:nexus ,(list [id=@ta job=move-job:ls]))
+  =/  m  (fiber:fiber:nexus ,(list [id=@ta seq=@ud job=move-job:ls]))
   ^-  form:m
   ;<  mv=view:nexus  bind:m  (peek:fio (rv up /share-moves) ~)
   ?.  ?=([%ball *] mv)  (pure:m ~)
@@ -24885,12 +24934,14 @@
   %-  pure:m
   %+  murn  ~(tap by contents.u.fil.ball.mv)
   |=  [id=@ta =sang:tarball *]
-  ^-  (unit [@ta move-job:ls])
-  =/  j=(unit move-job:ls)  (mole |.(;;(move-job:ls (sang-noun:tarball sang))))
-  ?~(j ~ `[id u.j])
+  ^-  (unit [@ta @ud move-job:ls])
+  =/  j=(unit move-queued:ls)  (decode-move-job:ls (sang-noun:tarball sang))
+  ?~(j ~ `[id seq.u.j job.u.j])
 ::  +share-move-tell-do: send share move notices, plus any pure adds and
-::  revokes from a host move. Coalesces chained pending moves (A->B then B->C
-::  becomes A->C) so rapid moves never race out of order on an offline peer.
+::  revokes from a host move. Each move is queued with a monotonic sequence
+::  number and never merged with or cancelled against an earlier unacked move,
+::  since that earlier move may already be in flight; +move-send delivers
+::  moves for each ship strictly in sequence order.
 ++  share-move-tell-do
   |=  $:  mov=(list move-job:ls)
           add=(list [who=@p pax=path mode=@t])
@@ -24901,15 +24952,18 @@
   ;<  ~  bind:m  ?:(&(?=(~ add) ?=(~ del)) (pure:m ~) (share-tell-do add del))
   ?~  mov  (pure:m ~)
   ;<  up=@ud  bind:m  nexus-up
-  ;<  pend=(list [id=@ta job=move-job:ls])  bind:m  (pending-moves up)
+  ;<  pend=(list [id=@ta seq=@ud job=move-job:ls])  bind:m  (pending-moves up)
+  =/  max-seq=@ud
+    (roll pend |=([[* s=@ud *] acc=@ud] (max s acc)))
   =/  waiting=@ud  (lent pend)
+  =/  ms=(list move-job:ls)  mov
   =|  done=@ud
   |-  ^-  form:m
-  ?~  mov  (pure:m ~)
+  ?~  ms  (pure:m ~)
   ;<  ~  bind:m
     ?.  &(!=(0 done) =(0 (mod done 10)))  (pure:m ~)
     (sleep-draining (div ~s1 100))
-  =/  job=move-job:ls  i.mov
+  =/  job=move-job:ls  i.ms
   ::  call off any pending revoke for the destination or source path
   =/  dn=road:tarball  (rf up /share-dels (del-id who.job new.job))
   ;<  dnx=?  bind:m  (peek-exists:fio dn)
@@ -24917,71 +24971,106 @@
   =/  do=road:tarball  (rf up /share-dels (del-id who.job old.job))
   ;<  dox=?  bind:m  (peek-exists:fio do)
   ;<  *  bind:m  ?.(dox (pure:(fiber:fiber:nexus ,?) &) (cull-soft:io do))
-  ::  coalesce if an unacked move for this ship landed at old.job
-  =/  prev=(list [id=@ta job=move-job:ls])
-    (skim pend |=([* j=move-job:ls] &(=(who.j who.job) =(new.j old.job))))
-  =/  orig=path  ?~(prev old.job old.job.i.prev)
-  ;<  ~  bind:m
-    |-  ^-  form:m
-    ?~  prev  (pure:m ~)
-    ;<  *  bind:m  (cull-soft:io (rf up /share-moves id.i.prev))
-    $(prev t.prev)
-  =/  pend1=(list [id=@ta job=move-job:ls])
-    (skip pend |=([* j=move-job:ls] &(=(who.j who.job) =(new.j old.job))))
-  ::  if chained back to the original path (A->B->A), no move left to send
-  ?:  =(orig new.job)
-    $(mov t.mov, pend pend1, done +(done))
-  =/  final=move-job:ls  [who.job orig new.job mode.job]
-  =/  mid=@ta  (move-id who.job orig new.job)
   ?:  (gte waiting move-cap:ls)
     %-  (say 2 ~[leaf+"lattice: share move queue full, {<who.job>} told once"])
     ;<  known=(map @t json)  bind:m  read-peers
     =/  req=load:remo:nexus
       :-  [/share-notice %& (known-base:lu known who.job) %'shares.sig']
-      [%poke [/ %noun] `share-move:ls`[%mov orig new.job mode.job]]
+      [%poke [/ %noun] `share-move:ls`[%mov old.job new.job mode.job]]
     ;<  ~  bind:m
       %+  poke:io  &+&+[/sys/gall %'main.sig']
       [[/ %gall-poke] [[who.job %grubbery] grubbery-load+req]]
-    $(mov t.mov, pend pend1, done +(done))
-  ;<  ~  bind:m  (put-file (rf up /share-moves mid) [/ %noun] final)
-  $(mov t.mov, pend [[mid final] pend1], done +(done), waiting +(waiting))
-::  +move-send: a /share-moves grub's fiber. Checks whether the recipient
-::  supports %mov (/pub/share-move); if so, sends [%mov old new mode] under
-::  [/ %noun]. For an older recipient that answered /pub/index without
-::  /pub/share-move, falls back to %add/%dir of new followed by %del of old.
-::  Retries with +del-waits:ls backoff until acked or out of tries.
-++  move-send
-  |=  [root=@ud name=@ta job=move-job:ls]
+    $(ms t.ms, done +(done))
+  =/  seq=@ud  +(max-seq)
+  =/  mid=@ta  (move-id seq who.job old.job new.job)
+  ;<  ~  bind:m  (put-file (rf up /share-moves mid) [/ %noun] `move-queued:ls`[seq job])
+  $(ms t.ms, max-seq seq, done +(done), waiting +(waiting))
+::  +take-mwait-news: wait for any change to /share-moves while an earlier
+::  move for the same ship is still finishing.
+++  take-mwait-news
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
+  |=  input:fiber:nexus
+  :+  ~  q.state
+  ?+  in  [%skip ~]
+      ~  [%wait ~]
+      [~ %news * *]
+    ?.  =(/mwait wire.u.in)  [%skip ~]
+    [%done ~]
+  ==
+::  +wait-move-turn: block until every pending /share-moves job for `who`
+::  with a lower sequence number has finished.
+++  wait-move-turn
+  |=  [root=@ud who=@p seq=@ud]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  pm=(list [id=@ta s=@ud job=move-job:ls])  bind:m  (pending-moves root)
+  =/  ahead=?
+    (lien pm |=([* s=@ud j=move-job:ls] &(=(who who.j) (lth s seq))))
+  ?.  ahead  (pure:m ~)
+  ;<  *  bind:m  (keep:io /mwait (rv root /share-moves) ~)
+  |-  ^-  form:m
+  ;<  pm=(list [id=@ta s=@ud job=move-job:ls])  bind:m  (pending-moves root)
+  =/  ahead=?
+    (lien pm |=([* s=@ud j=move-job:ls] &(=(who who.j) (lth s seq))))
+  ?.  ahead
+    ;<  ~  bind:m  (drop:io /mwait (rv root /share-moves))
+    (pure:m ~)
+  ;<  ~  bind:m  take-mwait-news
+  $
+::  +move-send: a /share-moves grub's fiber. Waits for any earlier move to
+::  the same ship, then checks whether the recipient supports %mov
+::  (/pub/share-move). If so, sends [%mov old new mode] under [/ %noun].
+::  Falls back to %add/%dir of new followed by %del of old only when the
+::  recipient answers /pub/index right now without /pub/share-move; no answer
+::  retries with +del-waits:ls backoff until acked or out of tries.
+++  move-send
+  |=  [root=@ud name=@ta seq=@ud job=move-job:ls]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  ~  bind:m  (wait-move-turn root who.job seq)
   ;<  our=@p  bind:m  bowl-our
   =/  me=road:tarball  (rf root /share-moves name)
   =/  tries=@ud  0
   |-  ^-  form:m
   ;<  base=(unit path)  bind:m  (peer-base-cached who.job)
   ;<  done=?  bind:m
-    ?~  base  (pure:(fiber:fiber:nexus ,?) |)
-    ;<  cap=(unit view:nexus)  bind:m
-      (peek-remote-wait-in [%& %& (weld u.base /pub) %'share-move'] who.job ~s8)
-    ?:  ?=([~ %file *] cap)
+    =/  bm  (fiber:fiber:nexus ,?)
+    ?~  base  (pure:bm |)
+    =/  send-mov
+      |.  ^-  form:bm
       =/  req=load:remo:nexus
         :-  [/share-notice %& u.base %'shares.sig']
         [%poke [/ %noun] `share-move:ls`[%mov old.job new.job mode.job]]
-      ;<  r=(unit (unit tang))  bind:m  (remote-load-ack who.job req ~s20)
-      (pure:(fiber:fiber:nexus ,?) ?=(^ r))
+      ;<  r=(unit (unit tang))  bind:bm  (remote-load-ack who.job req ~s20)
+      (pure:bm ?=(^ r))
+    ;<  cap=(unit view:nexus)  bind:bm
+      (peek-remote-quiet [%& %& (weld u.base /pub) %'share-move'] who.job ~s8)
+    ?:  ?=([~ %file *] cap)  (send-mov)
+    ::  confirm the peer is alive and running an older lattice (/pub/index
+    ::  answers, /pub/share-move does not); no answer retries with backoff
+    ;<  ix=(unit view:nexus)  bind:bm
+      (peek-remote-quiet [%& %& (weld u.base /pub) %index] who.job ~s8)
+    ?.  ?=([~ %file *] ix)  (pure:bm |)
+    ::  if the first /pub/share-move peek timed out while the peer was
+    ::  waking up, check once more now that /pub/index answered
+    ;<  cap2=(unit view:nexus)  bind:bm
+      ?^  cap  (pure:(fiber:fiber:nexus ,(unit view:nexus)) cap)
+      (peek-remote-quiet [%& %& (weld u.base /pub) %'share-move'] who.job ~s8)
+    ?:  ?=([~ %file *] cap2)  (send-mov)
     ::  older recipient without /pub/share-move: add new first, then del old
     =/  add-act=action:ls
       ?:((dir-key:ls new.job) [%dir new.job mode.job] [%add new.job mode.job])
     =/  r1=load:remo:nexus
       :-  [/share-notice %& u.base %'shares.sig']
       [%poke [/lattice %share-notice] add-act]
-    ;<  a1=(unit (unit tang))  bind:m  (remote-load-ack who.job r1 ~s20)
-    ?~  a1  (pure:(fiber:fiber:nexus ,?) |)
+    ;<  a1=(unit (unit tang))  bind:bm  (remote-load-ack who.job r1 ~s20)
+    ?~  a1  (pure:bm |)
     =/  r2=load:remo:nexus
       :-  [/share-notice %& u.base %'shares.sig']
       [%poke [/lattice %share-notice] `action:ls`[%del our old.job]]
-    ;<  *  bind:m  (remote-load-ack who.job r2 ~s20)
-    (pure:(fiber:fiber:nexus ,?) &)
+    ;<  a2=(unit (unit tang))  bind:bm  (remote-load-ack who.job r2 ~s20)
+    (pure:bm ?=(^ a2))
   =/  w=(unit @dr)  (del-waits:ls tries)
   ?:  |(done ?=(~ w))
     ;<  ~  bind:m
