@@ -21,7 +21,7 @@
   // (The window's light/dark, set_theme, is ui-app/theme.js's job: a theme
   // can force it, and the reader pages need it too.)
   if (window.__TAURI__ && window.__LATTICE_FILE_MENU__) {
-    for (const id of ['newfile', 'newfolder', 'newtmpl', 'upfiles', 'updir', 'save']) {
+    for (const id of ['newfile', 'upbtn', 'newfolder', 'newtmpl', 'upfiles', 'updir', 'save']) {
       const el = document.getElementById(id);
       if (el) el.hidden = true;
     }
@@ -36,7 +36,7 @@
     // File menu. A hidden button would drop them (palUsable), and running
     // one clicks it, which is exactly what the menu item does.
     for (const a of ACTIONS) {
-      if (!['newfile', 'newfolder', 'newtmpl', 'upfiles', 'updir'].includes(a.id)) continue;
+      if (!['newfile', 'upbtn', 'newfolder', 'newtmpl', 'upfiles', 'updir'].includes(a.id)) continue;
       a.home = 'File menu';
       a.when = () => true;
     }

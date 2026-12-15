@@ -9,11 +9,11 @@
   // Every action must have a home in the DOM: its element carries
   // data-action="<id>" (the suite checks each one). A home that is built
   // on demand is checked while its when() says it applies. PALETTE_ONLY
-  // names the exceptions: an action whose home is in a framed page, outside
-  // this document. The one is Explorer, at Settings > Advanced (24-tools.js).
+  // names the exceptions: Explorer (in a framed page, Settings > Advanced)
+  // and keyboard-shortcut actions without a toolbar button (qopen, capture).
   //
-  // Quick open (Ctrl/Cmd+O, the Files toolbar's Open) is the same box in
-  // its second mode, 'open': pages and memories only, never an action.
+  // Quick open (Ctrl/Cmd+O) is the same box in its second mode, 'open':
+  // pages and memories only, never an action.
   // With nothing typed it lists the documents opened last on this device
   // (recentsGet, 21-tabs.js). With a query it ranks as the palette does,
   // and ends on a Create row when no page has exactly the typed name.
@@ -23,7 +23,7 @@
   // rest as registered. The order is read once, as the box opens. With a
   // query the score decides and recent use only breaks a tie. A run is
   // noted here, or at its home: a click on a control that carries data-action.
-  const PALETTE_ONLY = ['explorer'];
+  const PALETTE_ONLY = ['explorer', 'qopen', 'capture'];
   const pal = document.createElement('div');
   pal.id = 'palette';
   pal.className = 'dlg palette';

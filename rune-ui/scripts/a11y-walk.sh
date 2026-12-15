@@ -32,7 +32,9 @@ walk marks-pane welcome "$(tap half-marks)"
 walk find welcome "$(key f)"
 walk palette welcome "$(key p)"
 walk jump welcome "$(key o)"
-walk new welcome "$(tap new)"
+walk new welcome "$(key n)"
+walk new-menu welcome "$(tap new-doc)"
+walk upload-menu welcome "$(tap upload-doc)"
 walk rename welcome "$(tap rename)"
 walk page-menu welcome "$(tap page-menu-open)"
 walk delete welcome "$(tap page-menu-open)" "$(tap page-menu-item5)"
@@ -40,7 +42,7 @@ walk split welcome "$(tap split)" "$(tap budget)"
 walk tabs welcome "$(key t)" "$(tap budget)"
 walk memory welcome "$(tap half-memory)"
 walk memory-open welcome "$(tap half-memory)" "$(tap feedback/short-answers)"
-walk capture welcome "$(tap capture)"
+walk capture welcome '{"type": "key", "name": "n", "cmd": true, "alt": true}'
 walk sheet budget
 walk map places
 walk map-region region

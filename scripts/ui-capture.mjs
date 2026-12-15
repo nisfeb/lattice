@@ -1048,21 +1048,20 @@ try {
     await palEsc();
     await page.evaluate(() => { localStorage.removeItem('edVim'); window.dispatchEvent(new StorageEvent('storage', { key: 'edVim' })); });
 
-    // ── B8. the Open button, and the palette's index ──
+    // ── B8. sidebar buttons gone, palette lists Open a page and Capture ──
     step = 'B8 button';
     const btn = await page.evaluate(() => {
-      const b = document.getElementById('qopen');
       const nf = document.getElementById('newfile');
-      return b && { title: b.title, aria: b.getAttribute('aria-label'), action: b.dataset.action,
-        hasNew: !!nf && nf.getAttribute('aria-haspopup') === 'menu' };
+      const up = document.getElementById('upbtn');
+      return {
+        qopenGone: !document.getElementById('qopen'),
+        ptoolGone: !document.querySelector('#tree .ptool'),
+        hasNew: !!nf && nf.getAttribute('aria-haspopup') === 'menu',
+        hasUpload: !!up && up.getAttribute('aria-haspopup') === 'menu',
+      };
     });
-    check('B: the Files toolbar has an Open button and prominent + New button, tooltip matches accessible name',
-      !!btn && btn.title === btn.aria && btn.action === 'qopen' && /^Open a page/.test(btn.title)
-        && btn.hasNew, JSON.stringify(btn));
-    await page.evaluate(() => document.getElementById('qopen').click());
-    s = await palUp();
-    check('B: the Open button opens the box in open mode', !!s && s.ph === 'open a page');
-    await palEsc();
+    check('B: Files sidebar has + New and single Upload button with no Files .ptool or #qopen button',
+      btn.qopenGone && btn.ptoolGone && btn.hasNew && btn.hasUpload, JSON.stringify(btn));
     await chord('KeyK', ['Control']);
     s = await palUp();
     check('B: Ctrl+K still opens the command palette, actions only with nothing typed',

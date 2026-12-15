@@ -141,6 +141,90 @@
   $('fpick').onchange = () => { if ($('fpick').files.length) uploadItems(fromFileList($('fpick').files)); };
   $('dpick').onchange = () => { if ($('dpick').files.length) uploadItems(fromFileList($('dpick').files)); };
 
+  // single Upload button popover: chooses files or a whole folder
+  let upMenuEl = null;
+  let upMenuAnchor = null;
+  function closeUploadMenu(refocus = false) {
+    if (!upMenuEl) return;
+    upMenuEl.remove();
+    upMenuEl = null;
+    const a = upMenuAnchor;
+    upMenuAnchor = null;
+    if (a) {
+      a.setAttribute('aria-expanded', 'false');
+      if (refocus && a.isConnected) a.focus();
+    }
+  }
+  function openUploadMenu(anchor) {
+    if (typeof closeNewMenu === 'function') closeNewMenu(false);
+    if (upMenuEl && upMenuAnchor === anchor) { closeUploadMenu(true); return; }
+    closeUploadMenu(false);
+    const m = document.createElement('div');
+    m.id = 'upmenu';
+    m.className = 'dtmenu newpop uppop';
+    m.setAttribute('role', 'menu');
+    m.setAttribute('aria-label', 'Upload');
+    for (const [act, icon, name, targetId] of [
+      ['files', 'upload', 'Upload files\u2026', 'upfiles'],
+      ['folder', 'updir', 'Upload folder\u2026', 'updir'],
+    ]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'newopt newact';
+      b.setAttribute('role', 'menuitem');
+      b.dataset.upAct = act;
+      const ic = document.createElement('span');
+      ic.className = 'newic';
+      ic.innerHTML = ico(icon);
+      const nm = document.createElement('span');
+      nm.className = 'newname';
+      nm.textContent = name;
+      b.append(ic, nm);
+      b.onclick = () => { closeUploadMenu(false); const t = $(targetId); if (t) t.click(); };
+      m.append(b);
+    }
+    m.onkeydown = (e) => {
+      const bs = [...m.querySelectorAll('button[role=menuitem]')];
+      const i = bs.indexOf(document.activeElement);
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        bs[(i + (e.key === 'ArrowDown' ? 1 : bs.length - 1)) % bs.length].focus();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        if (bs[0]) bs[0].focus();
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        if (bs.length) bs[bs.length - 1].focus();
+      } else if (e.key === 'Escape' || e.key === 'Tab') {
+        e.preventDefault();
+        closeUploadMenu(true);
+      }
+    };
+    m.style.visibility = 'hidden';
+    document.body.append(m);
+    const r = anchor ? anchor.getBoundingClientRect() : { left: 16, bottom: 48, top: 12 };
+    const w = m.offsetWidth, h = m.offsetHeight;
+    let top = r.bottom + 6;
+    if (top + h > innerHeight - 8) top = Math.max(8, r.top - h - 6);
+    const left = Math.max(8, Math.min(r.left, innerWidth - w - 8));
+    m.style.left = Math.round(left) + 'px';
+    m.style.top = Math.round(top) + 'px';
+    m.style.visibility = '';
+    upMenuEl = m;
+    upMenuAnchor = anchor || null;
+    if (anchor) anchor.setAttribute('aria-expanded', 'true');
+    const first = m.querySelector('button[role=menuitem]');
+    if (first) first.focus();
+  }
+  if ($('upbtn')) $('upbtn').onclick = () => openUploadMenu($('upbtn'));
+  addEventListener('mousedown', (e) => {
+    if (upMenuEl && !upMenuEl.contains(e.target)
+      && (!upMenuAnchor || !upMenuAnchor.contains(e.target))) closeUploadMenu(false);
+  }, true);
+  addEventListener('keydown', (e) => {
+    if (upMenuEl && e.key === 'Escape') { e.preventDefault(); closeUploadMenu(true); }
+  });
+
   // drag-and-drop (files or whole directories via entry walking)
   const walkEntry = (entry, path, out) => new Promise((res) => {
     if (entry.isFile) entry.file((f) => { out.push({ file: f, rel: path + f.name }); res(); }, res);

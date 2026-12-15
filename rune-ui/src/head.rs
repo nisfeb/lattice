@@ -62,13 +62,11 @@ line!(SEARCH, "lat-search", "M4 11a7 7 0 1 0 14 0a7 7 0 1 0-14 0M16 16l5 5");
 line!(MARK, "lat-mark", "M6 3h12v18l-6-4-6 4z");
 line!(FOLDER, "lat-folder", "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z");
 line!(X, "lat-x", "M6 6l12 12M18 6L6 18");
-line!(QOPEN, "lat-qopen", "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h4M14 3l5 5v3M14 3v5h5M13 16a3 3 0 1 0 6 0a3 3 0 1 0-6 0M18.2 18.2L21 21");
 line!(PLUS, "lat-plus", "M12 5v14M5 12h14");
 line!(FPLUS, "lat-fplus", "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 10v6M9 13h6");
 line!(TPL, "lat-tpl", "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM3 9h18M9 9v12");
 line!(UPLOAD, "lat-upload", "M12 16V4M7 9l5-5 5 5M4 20h16");
 line!(UPDIR, "lat-updir", "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 16v-6M9 13l3-3 3 3");
-line!(PEN, "lat-pen", "M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z");
 line!(SORT, "lat-sort", "M7 4v16M3 16l4 4 4-4M17 20V4M13 8l4-4 4 4");
 line!(FOLD, "lat-fold", "M7 15l5 5 5-5M7 9l5-5 5 5");
 line!(SKILL, "lat-skill", "M13 3L5 13h6l-1 8 8-10h-6z");
@@ -117,22 +115,20 @@ pub fn visible_tabs(showing: Half, pages: usize, knows: usize, show_know: bool) 
     tabs(showing, pages, knows).into_iter().filter(|t| keep_know || t.what != Half::Knowledge).collect()
 }
 
-/// What a press on a tool does.
+/// What a press on a sidebar tree action does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Do {
-    Open,
     New,
     Skills,
     NewFolder,
     Template,
     Upload,
     UploadFolder,
-    Capture,
     Sort,
     Fold,
 }
 
-/// One icon in the toolbar over the tree.
+/// One icon in the tree header or knowledge toolbar.
 #[derive(Debug)]
 pub struct Tool {
     pub act: Do,
@@ -144,22 +140,15 @@ pub struct Tool {
     pub end: bool,
 }
 
-/// The toolbar's tools, in the web client's order. The memories have
-/// no templates, uploads or inbox, so their toolbar is shorter.
+/// The sidebar's tree tools. Files has the + New and Upload menus at the top
+/// of the pane, so only sort and collapse stay beside the FILES heading.
+/// Knowledge keeps its toolbar for New memory, Skills, sort and collapse.
 pub fn tools(memory: bool, desc: bool) -> Vec<Tool> {
     let t = |act, key, name, icon| Tool { act, key, name, keys: None, icon, end: false };
     let mut out = Vec::new();
     if memory {
         out.push(t(Do::New, "new", "New memory", &PLUS));
         out.push(t(Do::Skills, "skills-open", "Skills", &SKILL));
-    } else {
-        out.push(Tool { keys: Some("Ctrl+O"), ..t(Do::Open, "jump-open", "Open a page", &QOPEN) });
-        out.push(t(Do::New, "new", "New page", &PLUS));
-        out.push(t(Do::NewFolder, "new-folder", "New folder", &FPLUS));
-        out.push(t(Do::Template, "new-template", "New from template", &TPL));
-        out.push(t(Do::Upload, "upload-files", "Upload files", &UPLOAD));
-        out.push(t(Do::UploadFolder, "upload-folder", "Upload a folder", &UPDIR));
-        out.push(t(Do::Capture, "capture", "Capture a page to the inbox", &PEN));
     }
     out.push(Tool { end: true, ..t(Do::Sort, "tree-sort", if desc { "Sort: name, descending" } else { "Sort: name" }, &SORT) });
     out.push(Tool { end: true, ..t(Do::Fold, "tree-fold", "Collapse all", &FOLD) });
@@ -226,15 +215,12 @@ mod tests {
     }
 
     #[test]
-    fn the_tools_in_the_web_clients_order() {
+    fn files_tools_only_keep_sort_and_collapse() {
         let t = tools(false, false);
         let keys: Vec<_> = t.iter().map(|t| t.key).collect();
-        assert_eq!(keys, ["jump-open", "new", "new-folder", "new-template", "upload-files", "upload-folder", "capture", "tree-sort", "tree-fold"]);
-        assert_eq!(t[2].name, "New folder");
+        assert_eq!(keys, ["tree-sort", "tree-fold"]);
         let end: Vec<_> = t.iter().filter(|t| t.end).map(|t| t.act).collect();
         assert_eq!(end, [Do::Sort, Do::Fold]);
-        assert_eq!(t[0].keys, Some("Ctrl+O"));
-        assert_eq!(t[1].name, "New page");
     }
 
     #[test]

@@ -502,7 +502,9 @@ try {
     JSON.stringify(await page.evaluate(() => document.getElementById('src').value)));
 
   step = 'template';
-  await page.click('#newtmpl');
+  await page.click('#newfile');
+  await wait(() => !!document.querySelector('#newmenu [data-new-act=template]'));
+  await page.click('#newmenu [data-new-act=template]');
   await wait(() => !document.getElementById('dlg').hidden && !document.getElementById('dlgopts').hidden);
   check('template: picker lists the shipped templates',
     (await page.evaluate(() => [...document.querySelectorAll('#dlgopt, .dlgopt')].map((o) => o.dataset.val)))
@@ -531,7 +533,9 @@ try {
 
   step = 'folder create';
   // ── 3. folder create via the in-app dialog ───────────────────────────────
-  await page.click('#newfolder');
+  await page.click('#newfile');
+  await wait(() => !!document.querySelector('#newmenu [data-new-act=folder]'));
+  await page.click('#newmenu [data-new-act=folder]');
   await dialog(RUN + '/sub/');   // trailing slash: the UI must normalize it
   await wait((n) => [...document.querySelectorAll('#treelist .fld')]
     .some((f) => f.textContent.includes('sub') && !f.textContent.includes('.')), RUN);
