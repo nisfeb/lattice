@@ -1308,12 +1308,17 @@ try {
         first: a.outerHTML.startsWith('<a href="') })) };
     });
     //  the ship's render writes the name unencoded, the editor's encoded
-    const hrefName = (h) => {
-      const m = /^\/apps\/lattice\/app\?(?:name|view=know&key)=(.*)$/.exec(h || '');
+    const hrefPage = (h) => {
+      const m = /^\/apps\/lattice\/app\?name=(.*)$/.exec(h || '');
       try { return m ? decodeURIComponent(m[1]) : null; } catch { return null; }
     };
-    const linkTo = (ls, n) => ls.links.find((l) => hrefName(l.href) === n
-      || (n.startsWith('/') && l.href.startsWith('/apps/lattice/app?view=know&key=') && hrefName(l.href) === n.slice(1)));
+    const hrefKnow = (h) => {
+      const m = /^\/apps\/lattice\/app\?view=know&key=(.*)$/.exec(h || '');
+      try { return m ? decodeURIComponent(m[1]) : null; } catch { return null; }
+    };
+    const linkTo = (ls, n) => ls.links.find((l) => n.startsWith('/')
+      ? hrefKnow(l.href) === n.slice(1) || hrefPage(l.href) === n
+      : hrefPage(l.href) === n);
     const acRows = () => page.evaluate(() => document.getElementById('ac').hidden ? []
       : [...document.querySelectorAll('#ac .row')].map((r) => ({ nm: r.querySelector('.nm').textContent,
         dir: r.querySelector('.dir').textContent, note: (r.querySelector('.new') || {}).textContent || '' })));

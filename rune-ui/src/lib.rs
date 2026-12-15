@@ -633,6 +633,7 @@ struct TitleEdit {
     doc: String,
     memory: bool,
     dir: String,
+    was: String,
     input: TextEdit,
 }
 
@@ -3159,6 +3160,7 @@ fn flip(s: &mut App) {
     (s.access, s.inbox, s.shared_open, s.exploring) = (false, false, false, false);
     s.find = None;
     s.scrub = None;
+    s.title_edit = None;
     s.page_err = None;
     s.page_req.cancel();
     s.session.cancel_drawings();
@@ -3978,10 +3980,14 @@ fn confirm(s: &mut App) {
             return;
         }
         let leaf = if rn.dname.is_empty() { rn.name.rsplit('/').next().unwrap_or(&rn.name) } else { rn.dname.as_str() };
+        let esc_html = |v: &str| v.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
         let body = match *kind {
             "geojson" => "{\"type\":\"FeatureCollection\",\"lattice\":{},\"features\":[\n]}\n".to_owned(),
             "gmi" => format!("# {leaf}\n"),
-            "html" => format!("<!doctype html>\n<meta charset=\"utf-8\">\n<title>{leaf}</title>\n<h1>{leaf}</h1>\n"),
+            "html" => {
+                let safe = esc_html(leaf);
+                format!("<!doctype html>\n<meta charset=\"utf-8\">\n<title>{safe}</title>\n<h1>{safe}</h1>\n")
+            }
             _ => "\n".to_owned(),
         };
         let page = Page { name: rn.name.clone(), body, kind: (*kind).into(), rev: 1 };
@@ -5057,6 +5063,7 @@ fn open_page(s: &mut App, name: &str) {
     if !leave_edit(s) {
         return;
     }
+    s.title_edit = None;
     // the page to open again next run. Only a ship's: sample pages are not kept
     if !s.memory && s.prefs.recent.first().map(String::as_str) != Some(name) {
         s.prefs.last = name.to_owned();
@@ -6136,7 +6143,8 @@ fn writer_key_with(s: &mut App, ev: &KeyEvent, tx: Option<&mut Tx>) -> bool {
         || s.comment.focused
         || s.grant_to.focused
         || s.accent_hex.focused
-        || s.marks_q.focused;
+        || s.marks_q.focused
+        || s.title_edit.as_ref().is_some_and(|t| t.input.focused);
     if over || other_input_focused || s.editing || s.old.is_some() || page_hidden(s) {
         return false;
     }
@@ -7143,16 +7151,21 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     });
     let wr_find = wr_find_q.map(|q| (q, wr_find_cur.as_deref()));
     let body_els = writer_blocks_el(v, &v.doc.blocks, &writer::BlockPath::Top, editable, s.outline_at, wr_find, &mut heading_idx, 0, k, "wr");
-    // US Letter portrait page sheet (816x1056) on a subtle canvas, matching ui-src/writer/view.js.
+    // Document page sheet sized from `v.doc.layout`, defaulting to US Letter
+    // portrait (816x1056) with 76px margins to match `ui-src/writer/view.js`.
+    let pb = writer::page_box(&v.doc.layout);
     let sheet = col()
         .key(format!("writer-sheet:{}", v.name))
         .w_full()
-        .max_w(816.0)
-        .min_h(1056.0)
+        .max_w(pb.width)
+        .min_h(pb.height)
         .fill(c.bg_base)
         .border(1.0, c.border_weak)
         .radius(k.radius.sm)
-        .padding(48.0)
+        .pt(pb.top)
+        .pb(pb.bottom)
+        .pl(pb.left)
+        .pr(pb.right)
         .gap(4.0)
         .child(notices)
         .children(body_els);
@@ -8117,7 +8130,8 @@ fn sheet_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         || s.exp_input.focused
         || s.find.as_ref().is_some_and(|q| q.focused)
         || s.find_replace.focused
-        || s.sheet.as_ref().is_some_and(|v| v.entry.focused);
+        || s.sheet.as_ref().is_some_and(|v| v.entry.focused)
+        || s.title_edit.as_ref().is_some_and(|t| t.input.focused);
     if over || input_focused || s.editing || s.old.is_some() || page_hidden(s) {
         return false;
     }
@@ -12781,6 +12795,7 @@ fn start_edit(s: &mut App) {
         return;
     }
     s.old = None;
+    s.title_edit = None;
     if kept_by_orrery(s) {
         s.note = "orrery keeps this map, so it is read-only here. Draw on orrery/map-notes".into();
         return;
@@ -17579,6 +17594,7 @@ fn switch_tab(s: &mut App, to: usize) {
     if to >= s.tabs.len() || !leave_edit(s) {
         return;
     }
+    s.title_edit = None;
     park_tab(s);
     load_tab(s, to);
     keep_tabs(s);
@@ -21601,6 +21617,13 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
             .w_full()
             .key("prompt-field")
     };
+    let kind_title = match p {
+        Prompt::NewWriter(_) => format!("New {}", head::doc_type_label("fodt")),
+        Prompt::NewSheet(_) => format!("New {}", head::doc_type_label("fods")),
+        Prompt::NewScad(_) => format!("New {}", head::doc_type_label("scad")),
+        Prompt::NewKind(kind, _) => format!("New {}", head::doc_type_label(kind)),
+        _ => String::new(),
+    };
     let (title, body, verb, variant) = match p {
         #[cfg(unix)]
         Prompt::IdOut(path, t) => {
@@ -21631,23 +21654,10 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
             ("Use this anonymous identity?", body, "Use it", ButtonVariant::Danger)
         }
         Prompt::New(t) => ("New document", field(t, "Document title"), "Create", ButtonVariant::Contrast),
-        Prompt::NewWriter(t) => ("New Document (.fodt)", field(t, "Document title"), "Create", ButtonVariant::Contrast),
-        Prompt::NewSheet(t) => ("New Spreadsheet (.fods)", field(t, "Document title"), "Create", ButtonVariant::Contrast),
-        Prompt::NewScad(t) => ("New 3D Model (.scad)", field(t, "Document title"), "Create", ButtonVariant::Contrast),
-        Prompt::NewKind(kind, t) => {
-            let title = match *kind {
-                "text" => "New Plain Text (.txt)",
-                "geojson" => "New Map (.geojson)",
-                "tex" => "New LaTeX (.tex)",
-                "gmi" => "New Gemtext (.gmi)",
-                "html" => "New Web Page (.html)",
-                "css" => "New Stylesheet (.css)",
-                "js" => "New Script (.js)",
-                "hoon" => "New Hoon Source (.hoon)",
-                _ => "New document",
-            };
-            (title, field(t, "Document title"), "Create", ButtonVariant::Contrast)
-        }
+        Prompt::NewWriter(t) => (kind_title.as_str(), field(t, "Document title"), "Create", ButtonVariant::Contrast),
+        Prompt::NewSheet(t) => (kind_title.as_str(), field(t, "Document title"), "Create", ButtonVariant::Contrast),
+        Prompt::NewScad(t) => (kind_title.as_str(), field(t, "Document title"), "Create", ButtonVariant::Contrast),
+        Prompt::NewKind(_, t) => (kind_title.as_str(), field(t, "Document title"), "Create", ButtonVariant::Contrast),
         Prompt::RenameSheet(_, t) => ("Rename sheet", field(t, "Sheet name"), "Rename", ButtonVariant::Contrast),
         Prompt::WriterLink(t, _) => ("Link URL (empty removes link)", field(t, "https:// or urb://"), "Apply", ButtonVariant::Contrast),
         Prompt::NewFolder(t) => ("New folder", field(t, "A folder's name, as notes or notes/sub"), "Create", ButtonVariant::Contrast),
@@ -24575,7 +24585,7 @@ fn start_title_edit(s: &mut App) {
     input.anchor = 0;
     input.focus = input.text.len();
     input.focused = true;
-    s.title_edit = Some(TitleEdit { doc: p.name.clone(), memory: s.memory, dir, input });
+    s.title_edit = Some(TitleEdit { doc: p.name.clone(), memory: s.memory, dir, was: leaf, input });
 }
 
 fn commit_title_edit(s: &mut App) {
@@ -24585,20 +24595,21 @@ fn commit_title_edit(s: &mut App) {
         return;
     }
     let typed = te.input.text.trim();
-    if typed.is_empty() {
+    let rooted = typed.starts_with('/');
+    let raw = typed.trim_matches('/').trim();
+    if raw.is_empty() || (!rooted && raw == te.was) {
         return;
     }
-    let target = if let Some(rest) = typed.strip_prefix('/') {
-        rest.trim().to_owned()
-    } else if !te.dir.is_empty() && !typed.contains('/') {
-        format!("{}{typed}", te.dir)
+    let target = if rooted || raw.contains('/') {
+        raw.to_owned()
+    } else if !te.dir.is_empty() {
+        format!("{}{raw}", te.dir)
     } else {
-        typed.to_owned()
+        raw.to_owned()
     };
-    if target.is_empty() {
-        return;
-    }
-    s.prompt = Some(Prompt::Rename(te.doc, TextEdit::new(target.as_str())));
+    let mut fallback = TextEdit::new(target.as_str());
+    fallback.focused = true;
+    s.prompt = Some(Prompt::Rename(te.doc, fallback));
     confirm(s);
 }
 
@@ -25529,6 +25540,7 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
             .role("button")
             .label("New document")
             .help("New document")
+            .expanded(s.new_menu)
             .h(36.0)
             .px(12.0)
             .gap(8.0)
@@ -25554,7 +25566,7 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
             }
             let kind = dt.kind;
             menu = menu.item(
-                MenuItem::new(format!("{} (.{})", dt.name, dt.ext))
+                MenuItem::new(head::doc_type_label(kind))
                     .icon(dt.icon)
                     .on_select(move |s: &mut App| ask_new_kind(s, kind)),
             );
@@ -31731,7 +31743,8 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         || s.map.as_ref().is_some_and(|m| m.list_query.focused)
         || s.forum.as_ref().is_some_and(|f| f.comment.focused || f.address.focused || f.draft.as_ref().is_some_and(|d| d.iter().any(|e| e.focused)))
         || s.grub.as_ref().is_some_and(|g| g.edit.focused)
-        || s.skills.as_ref().and_then(|sk| sk.cur.as_ref()).is_some_and(|cur| cur.editor.focused);
+        || s.skills.as_ref().and_then(|sk| sk.cur.as_ref()).is_some_and(|cur| cur.editor.focused)
+        || s.title_edit.as_ref().is_some_and(|t| t.input.focused);
     if modal_open {
         // Let the open dialog handle Escape/Enter/typing without firing global shortcuts behind it.
         return false;
@@ -38722,6 +38735,59 @@ mod tests {
         s_rn.open = Some(Page { name: "welcome".into(), kind: "md".into(), body: "# welcome\n".into(), rev: 1 });
         commit_title_edit(&mut s_rn);
         assert_eq!(s_rn.open.as_ref().unwrap().name, "welcome");
+
+        // 5. Inline title keyboard guards, unchanged-title no-op, trailing slash, clearing on nav, HTML escaping, and Writer PageBox.
+        let mut s_key = sample("welcome");
+        s_key.dnames.insert("welcome".into(), "Welcome Page".into());
+        start_title_edit(&mut s_key);
+        let del = KeyEvent { key: Key::Delete, mods: rune::Mods::default() };
+        assert!(!on_key(&mut s_key, &del, &mut Tx::default()), "Delete while renaming must not be eaten by global on_key");
+        assert!(s_key.prompt.is_none(), "Delete while renaming must not open Delete prompt");
+
+        // Pressing Enter without changing a display name whose slug differs is a no-op.
+        commit_title_edit(&mut s_key);
+        assert_eq!(s_key.open.as_ref().unwrap().name, "welcome");
+
+        // Trailing slash stays inside the current folder instead of moving to root.
+        let mut s_tr = sample("notes/today");
+        start_title_edit(&mut s_tr);
+        s_tr.title_edit.as_mut().unwrap().input = TextEdit::new("Renamed/");
+        commit_title_edit(&mut s_tr);
+        assert_eq!(s_tr.open.as_ref().unwrap().name, "notes/renamed");
+
+        // Navigating or entering edit mode clears any open title_edit.
+        start_title_edit(&mut s_tr);
+        assert!(s_tr.title_edit.is_some());
+        start_edit(&mut s_tr);
+        assert!(s_tr.title_edit.is_none());
+        leave_edit(&mut s_tr);
+        start_title_edit(&mut s_tr);
+        open_page(&mut s_tr, "welcome");
+        assert!(s_tr.title_edit.is_none());
+
+        // HTML starter escapes special characters in the title.
+        let mut s_html = sample("welcome");
+        ask_new_kind(&mut s_html, "html");
+        if let Some(Prompt::NewKind(_, t)) = &mut s_html.prompt {
+            *t = TextEdit::new("A & <B> \"C\"");
+        }
+        confirm(&mut s_html);
+        let hdoc = s_html.open.as_ref().expect("created html page");
+        assert!(hdoc.body.contains("<title>A &amp; &lt;B&gt; &quot;C&quot;</title>"), "html title not escaped: {}", hdoc.body);
+
+        // Writer page_box defaults to US Letter portrait (816x1056, 76px margins) and respects document layout.
+        let def_pb = writer::page_box(&writer::PageLayout::default());
+        assert_eq!((def_pb.width, def_pb.height, def_pb.top, def_pb.left), (816.0, 1056.0, 76.0, 76.0));
+        let land_pb = writer::page_box(&writer::PageLayout {
+            width: Some("8.5in".into()),
+            height: Some("11in".into()),
+            orientation: Some("landscape".into()),
+            margin_top: Some("1in".into()),
+            margin_bottom: Some("1in".into()),
+            margin_left: Some("0.5in".into()),
+            margin_right: Some("0.5in".into()),
+        });
+        assert_eq!((land_pb.width, land_pb.height, land_pb.top, land_pb.left), (1056.0, 816.0, 96.0, 48.0));
     }
 }
 

@@ -50,12 +50,10 @@ pub const DOC_TYPES: [DocType; 12] = [
     DocType { kind: "hoon", ext: "hoon", name: "Hoon Source", group: "Web & Code", icon: &HOON },
 ];
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn doc_type(kind: &str) -> &'static DocType {
     DOC_TYPES.iter().find(|d| d.kind == kind).unwrap_or(&DOC_TYPES[2])
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn doc_type_label(kind: &str) -> String {
     let d = doc_type(kind);
     format!("{} (.{})", d.name, d.ext)

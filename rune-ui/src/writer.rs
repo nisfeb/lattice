@@ -397,10 +397,61 @@ pub struct StyleEntry {
 pub struct PageLayout {
     pub width: Option<String>,
     pub height: Option<String>,
+    pub orientation: Option<String>,
     pub margin_top: Option<String>,
     pub margin_bottom: Option<String>,
     pub margin_left: Option<String>,
     pub margin_right: Option<String>,
+}
+
+/// Resolved CSS-pixel page dimensions for the Writer sheet, matching
+/// `ui-src/writer/view.js` `pageBox` (US Letter portrait with 76px margins
+/// when unspecified).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageBox {
+    pub width: f32,
+    pub height: f32,
+    pub top: f32,
+    pub bottom: f32,
+    pub left: f32,
+    pub right: f32,
+}
+
+fn len_px(v: Option<&str>) -> Option<f32> {
+    let s = v?.trim();
+    let (num, unit) = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-' && c != '+')
+        .map(|i| (&s[..i], s[i..].trim()))?;
+    let n: f32 = num.parse().ok()?;
+    let px = match unit.to_ascii_lowercase().as_str() {
+        "in" => n * 96.0,
+        "cm" => n * (96.0 / 2.54),
+        "mm" => n * (96.0 / 25.4),
+        "pt" => n * (96.0 / 72.0),
+        "pc" => n * 16.0,
+        "px" => n,
+        _ => return None,
+    };
+    px.is_finite().then_some(px)
+}
+
+pub fn page_box(l: &PageLayout) -> PageBox {
+    let mut w = len_px(l.width.as_deref()).filter(|&v| v > 0.0).unwrap_or(816.0);
+    let mut h = len_px(l.height.as_deref()).filter(|&v| v > 0.0).unwrap_or(1056.0);
+    match l.orientation.as_deref() {
+        Some("portrait") if w > h => std::mem::swap(&mut w, &mut h),
+        Some("landscape") if h > w => std::mem::swap(&mut w, &mut h),
+        _ => {}
+    }
+    let m = |v: Option<&str>| len_px(v).filter(|&p| p >= 0.0 && p < w * 0.5).unwrap_or(76.0);
+    PageBox {
+        width: w,
+        height: h,
+        top: m(l.margin_top.as_deref()),
+        bottom: m(l.margin_bottom.as_deref()),
+        left: m(l.margin_left.as_deref()),
+        right: m(l.margin_right.as_deref()),
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -748,6 +799,7 @@ impl StyleTable {
         PageLayout {
             width: len("fo:page-width"),
             height: len("fo:page-height"),
+            orientation: p.and_then(|m| m.get("style:print-orientation")).filter(|v| matches!(v.as_str(), "portrait" | "landscape")).cloned(),
             margin_top: len("fo:margin-top"),
             margin_bottom: len("fo:margin-bottom"),
             margin_left: len("fo:margin-left"),
