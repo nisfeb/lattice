@@ -440,6 +440,7 @@
     }
   }
   function openNewMenu(anchor, { newTab = false, into = '' } = {}) {
+    if (typeof closeUploadMenu === 'function') closeUploadMenu(false);
     if (newMenuEl && newMenuAnchor === anchor) { closeNewMenu(true); return; }
     closeNewMenu(false);
     const m = document.createElement('div');
@@ -541,6 +542,17 @@
   addEventListener('keydown', (e) => {
     if (newMenuEl && e.key === 'Escape') { e.preventDefault(); closeNewMenu(true); }
   });
+  // Ctrl+Alt+N (Cmd+Option+N on macOS): capture a blank markdown page straight
+  // to the inbox. Capture phase on window so vim/editors do not swallow it;
+  // e.code catches macOS Option+N which otherwise reports a dead-key character.
+  addEventListener('keydown', (e) => {
+    if (!(e.ctrlKey || e.metaKey) || !e.altKey || e.shiftKey) return;
+    if (e.code !== 'KeyN' && String(e.key || '').toLowerCase() !== 'n') return;
+    e.preventDefault();
+    closeNewMenu(false);
+    if (typeof closeUploadMenu === 'function') closeUploadMenu(false);
+    newBlank();
+  }, true);
   //  a name a page can be started under when the ship answers 404 for it
   //  (tabStart): one it takes as it is, so the page made is exactly the
   //  linked name, no folder or link, and never a memory's key. The memory

@@ -181,7 +181,7 @@ try {
   check('ribbonAdd adds a working button',
     !!added && added.inRibbon && added.ran && added.title === 'Shell test (Ctrl+Y)', JSON.stringify(added));
   const bad = await page.evaluate(() =>
-    [...document.querySelectorAll('#ribbon button, #ltabs button, #rtabs button, #treet, #ctlt, #lpane .ptool button')]
+    [...document.querySelectorAll('#ribbon button, #ltabs button, #rtabs button, #treet, #ctlt, #lpane .ptool button, #lpane .newrow button, #lpane .secacts button')]
       .filter((b) => !b.title || b.title !== b.getAttribute('aria-label'))
       .map((b) => b.id || b.dataset.pt || b.outerHTML.slice(0, 60)));
   const count = await page.evaluate(() =>
@@ -607,7 +607,7 @@ try {
   });
   await page.evaluate(() => document.getElementById('tmenu').click());
   check('every action has a home in the DOM',
-    !!homeless && homeless.n >= 30 && JSON.stringify(homeless.only) === '["explorer"]'
+    !!homeless && homeless.n >= 30 && JSON.stringify(homeless.only) === '["explorer","qopen","capture"]'
       && homeless.missing.length === 0,
     JSON.stringify(homeless));
 

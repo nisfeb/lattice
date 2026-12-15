@@ -22,11 +22,11 @@ const check = makeCheck();
 // (the menu-id contract is checked ship-free in scripts/desktop-commands.mjs)
 
 // ── 2. behaviour, against a ship ──────────────────────────────────────────
-const MOVED = ['newfile', 'newfolder', 'newtmpl', 'upfiles', 'updir', 'save'];
-//  #save left the web's screen with the old bar (the shell frame): pages
-//  autosave and Ctrl+S saves, so on web it is only the menu's to click, and
-//  the visibility checks below leave it out
-const ONWEB = MOVED.filter((id) => id !== 'save');
+const MOVED = ['newfile', 'upbtn', 'newfolder', 'newtmpl', 'upfiles', 'updir', 'save'];
+//  On web, #newfile (+ New) and #upbtn (Upload) are the visible triggers for
+//  create/folder/template/upload actions; #newfolder/#newtmpl/#upfiles/#updir
+//  and #save remain hidden in the DOM for desktop File menu and shortcut clicks.
+const ONWEB = ['newfile', 'upbtn'];
 
 const browser = await launchBrowser();
 

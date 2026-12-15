@@ -32,10 +32,11 @@
   // ── tree pane: <lat-tree> ────────────────────────────────────────────────
   // The pane's buttons are wired where their handlers live (45-templates,
   // 70-upload). Those files run after this component upgrades, so their
-  // $-lookups find the rendered elements. The create and upload buttons sit
-  // in their own .newbtns group because the desktop File menu takes them
-  // over and hides that group (96-deskmenu.js); sort and collapse stay, and
-  // so does Open, just ahead of the group, beside New page.
+  // $-lookups find the rendered elements. The prominent + New and Upload
+  // buttons sit in .newrow; sort and collapse live on the files heading row.
+  // The hidden .newbtns holder keeps #newfolder/#newtmpl/#upfiles/#updir in
+  // the DOM for desktop File menu and shortcut clicks (96-deskmenu.js,
+  // desktop/src/keys.rs) without drawing a separate button row.
   let treeList;
   // pages other ships shared with us (/shared-with-me), drawn as a folder
   // after the pages. Filled by 69-shared.js.
@@ -49,18 +50,13 @@
 <aside class="tree" id="tree">
   <div class="newrow">
     <button type="button" id="newfile" class="newcta" data-action="newfile" aria-haspopup="menu" aria-expanded="false" title="New document" aria-label="New document">${ico('plus')}<span>New</span>${ico('down')}</button>
+    <button type="button" id="upbtn" class="newcta upcta" data-action="upbtn" aria-haspopup="menu" aria-expanded="false" title="Upload files or folder" aria-label="Upload files or folder">${ico('upload')}<span>Upload</span>${ico('down')}</button>
   </div>
-  <div class="ptool" role="toolbar" aria-label="Files">
-    ${sbtn('id="qopen" data-action="qopen"', 'qopen', 'Open a page', 'Ctrl+O')}
-    <div class="newbtns">
-      ${sbtn('id="newfolder" data-action="newfolder"', 'fplus', 'New folder')}
-      ${sbtn('id="newtmpl" data-action="newtmpl"', 'tpl', 'New from template')}
-      ${sbtn('id="upfiles" data-action="upfiles"', 'upload', 'Upload files')}
-      ${sbtn('id="updir" data-action="updir"', 'updir', 'Upload a folder')}
-    </div>
-    <span class="grow"></span>
-    ${sbtn('id="tsort" data-action="tsort"', 'sort', 'Sort: name')}
-    ${sbtn('id="tcoll" data-action="tcoll"', 'fold', 'Collapse all')}
+  <div class="newbtns" hidden>
+    ${sbtn('id="newfolder" data-action="newfolder"', 'fplus', 'New folder')}
+    ${sbtn('id="newtmpl" data-action="newtmpl"', 'tpl', 'New from template')}
+    ${sbtn('id="upfiles" data-action="upfiles"', 'upload', 'Upload files')}
+    ${sbtn('id="updir" data-action="updir"', 'updir', 'Upload a folder')}
   </div>
   <input type="file" id="fpick" multiple hidden>
   <input type="file" id="dpick" webkitdirectory hidden>
@@ -69,7 +65,13 @@
     <div class="upbar"><div id="upfill"></div></div>
     <div id="uperr" class="uperr"></div>
   </div>
-  <div class="sec" id="treesec">files</div>
+  <div class="sec secrow" id="treesec">
+    <span>files</span>
+    <span class="secacts">
+      ${sbtn('id="tsort" data-action="tsort"', 'sort', 'Sort: name')}
+      ${sbtn('id="tcoll" data-action="tcoll"', 'fold', 'Collapse all')}
+    </span>
+  </div>
   <div id="treelist"></div>
 </aside>`;
       treeList = $('treelist');
@@ -534,15 +536,23 @@
       ...nodes.filter((n) => !n.page).map((n) => n.path)])]);
     renderTree();
   };
-  // the toolbar's palette actions. The create and upload buttons are wired
+  // the sidebar's palette actions. The create and upload buttons are wired
   // in 45-templates.js and 70-upload.js; a click reaches those handlers.
-  for (const [id, name] of [['newfile', 'New document'], ['newfolder', 'New folder'],
-    ['newtmpl', 'New from template'], ['upfiles', 'Upload files'], ['updir', 'Upload a folder'],
+  for (const [id, name] of [['newfile', 'New document'], ['upbtn', 'Upload files or folder'],
     ['tsort', 'Flip sort order'], ['tcoll', 'Collapse all folders']])
-    clickAction(id, name, 'Files toolbar');
-  // quick open: the palette's box over pages and memories (26-palette.js)
-  $('qopen').onclick = () => palShow('open');
-  clickAction('qopen', 'Open a page', 'Files', 'Ctrl+O');
+    clickAction(id, name, 'Files');
+  for (const [id, name, home] of [
+    ['newfolder', 'New folder', 'New menu'],
+    ['newtmpl', 'New from template', 'New menu'],
+    ['upfiles', 'Upload files', 'Upload menu'],
+    ['updir', 'Upload a folder', 'Upload menu'],
+  ])
+    clickAction(id, name, home, undefined, () => true);
+  // quick open and inbox capture: keyboard-shortcut and palette actions with no toolbar button
+  action({ id: 'qopen', name: 'Open a page', home: 'Files', keys: 'Ctrl+O',
+    when: () => true, run: () => palShow('open') });
+  action({ id: 'capture', name: 'Capture a page to the inbox', home: 'Files', keys: 'Ctrl+Alt+N',
+    when: () => true, run: () => newBlank() });
 
   function renderTree() {
     const coll = paneColl.get();

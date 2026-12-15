@@ -795,11 +795,107 @@ console.log('# Writer .fodt portrait orientation and no Got it overlay');
     !writerJs.includes('lw-draft') && !writerJs.includes('"Got it"') && !writerJs.includes("'Got it'"));
   check('built writer.js sets minHeight from pageBox height for portrait sheets',
     writerJs.includes('minHeight') && writerJs.includes('orientation'));
-  check('built app.js includes prominent #newfile, openNewMenu, startTitleEdit, and #lattip',
+  check('built app.js includes prominent #newfile, #upbtn, openNewMenu, openUploadMenu, startTitleEdit, and #lattip',
     appJs.includes('id="newfile" class="newcta"')
+      && appJs.includes('id="upbtn" class="newcta upcta"')
       && appJs.includes('function openNewMenu(')
+      && appJs.includes('function openUploadMenu(')
       && appJs.includes('function startTitleEdit(')
       && appJs.includes("tipEl.id = 'lattip'"));
+}
+
+// ── 6. Sidebar cleanup: single Upload menu, no Files .ptool, Ctrl+Alt+N ─────
+console.log('# sidebar cleanup: single Upload popover and Ctrl+Alt+N capture');
+{
+  const uploadSrc = readSrc('ui-src/lattice/70-upload.js');
+  const palSrc = readSrc('ui-src/lattice/26-palette.js');
+  check('30-tree.js drops Files .ptool toolbar and #qopen button, keeps #upbtn beside #newfile',
+    !treeSrc.includes('class="ptool"')
+      && !treeSrc.includes('id="qopen"')
+      && treeSrc.includes('id="upbtn" class="newcta upcta"')
+      && treeSrc.includes('class="sec secrow" id="treesec"'));
+  check('30-tree.js registers capture action with Ctrl+Alt+N and keeps qopen with Ctrl+O',
+    treeSrc.includes("id: 'capture'") && treeSrc.includes("keys: 'Ctrl+Alt+N'")
+      && treeSrc.includes("id: 'qopen'") && treeSrc.includes("keys: 'Ctrl+O'")
+      && palSrc.includes("'qopen'") && palSrc.includes("'capture'"));
+
+  // Component test: openUploadMenu opens #upmenu with files + folder items and wires Escape/clicks.
+  const dom = makeDom();
+  const upAnchor = dom.document.createElement('button');
+  upAnchor.id = 'upbtn';
+  upAnchor.setAttribute('aria-expanded', 'false');
+  const upFilesBtn = dom.document.createElement('button');
+  upFilesBtn.id = 'upfiles';
+  let filesClicked = 0;
+  upFilesBtn.click = () => { filesClicked++; };
+  const upDirBtn = dom.document.createElement('button');
+  upDirBtn.id = 'updir';
+  let dirClicked = 0;
+  upDirBtn.click = () => { dirClicked++; };
+  dom.document.body.append(upAnchor, upFilesBtn, upDirBtn);
+
+  const upStart = uploadSrc.indexOf('let upMenuEl = null;');
+  const upEnd = uploadSrc.indexOf('// drag-and-drop', upStart);
+  check('extracted openUploadMenu slice from 70-upload.js', upStart > 0 && upEnd > upStart);
+  const upCtx = {
+    document: dom.document,
+    $: (id) => dom.document.getElementById(id),
+    ico: (name) => `<svg class="ic ic-${name}"></svg>`,
+    addEventListener: dom.addEventListener,
+    innerWidth: 1200,
+    innerHeight: 800,
+    closeNewMenu: () => {},
+  };
+  vm.runInNewContext(uploadSrc.slice(upStart, upEnd) + '\nthis.openUploadMenu = openUploadMenu; this.closeUploadMenu = closeUploadMenu;', upCtx);
+
+  upAnchor.onclick();
+  const upMenu = dom.document.getElementById('upmenu');
+  const upItems = upMenu ? upMenu.querySelectorAll('button[role=menuitem]') : [];
+  check('clicking Upload opens #upmenu with Upload files and Upload folder items',
+    !!upMenu && upAnchor.getAttribute('aria-expanded') === 'true'
+      && upItems.length === 2
+      && upItems[0].textContent.includes('Upload files')
+      && upItems[1].textContent.includes('Upload folder'),
+    JSON.stringify(upItems.map((b) => b.textContent)));
+
+  upItems[0].onclick();
+  check('selecting Upload files closes popover and clicks #upfiles',
+    !dom.document.getElementById('upmenu') && filesClicked === 1);
+
+  upAnchor.onclick();
+  dom.document.getElementById('upmenu').querySelectorAll('button[role=menuitem]')[1].onclick();
+  check('selecting Upload folder closes popover and clicks #updir',
+    !dom.document.getElementById('upmenu') && dirClicked === 1);
+
+  upAnchor.onclick();
+  dom.document.getElementById('upmenu').onkeydown({ key: 'Escape', preventDefault() {} });
+  check('Escape closes #upmenu and resets aria-expanded',
+    !dom.document.getElementById('upmenu') && upAnchor.getAttribute('aria-expanded') === 'false');
+
+  // Component test: Ctrl+Alt+N keydown invokes newBlank() for inbox capture.
+  const capDom = makeDom();
+  let captured = 0;
+  const start = pagesSrc.indexOf('let newMenuEl = null;');
+  const end = pagesSrc.indexOf('const startable =', start);
+  const capCtx = {
+    document: capDom.document,
+    DOC_TYPES: [],
+    ico: (n) => n,
+    addEventListener: capDom.addEventListener,
+    innerWidth: 1200,
+    innerHeight: 800,
+    newBlank: () => { captured++; },
+    newFolder: () => {},
+    newFromTemplate: () => {},
+    closeUploadMenu: () => {},
+  };
+  vm.runInNewContext(pagesSrc.slice(start, end), capCtx);
+  let prevented = false;
+  capDom.dispatchWin('keydown', { ctrlKey: true, altKey: true, shiftKey: false, code: 'KeyN', key: 'n', preventDefault() { prevented = true; } });
+  check('Ctrl+Alt+N triggers inbox capture (newBlank)', prevented && captured === 1, JSON.stringify({ prevented, captured }));
+  let macPrevented = false;
+  capDom.dispatchWin('keydown', { metaKey: true, altKey: true, shiftKey: false, code: 'KeyN', key: '\u02dc', preventDefault() { macPrevented = true; } });
+  check('Cmd+Option+N triggers inbox capture even with macOS dead-key character', macPrevented && captured === 2, JSON.stringify({ macPrevented, captured }));
 }
 
 check.done();

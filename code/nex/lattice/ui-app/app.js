@@ -3515,7 +3515,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       const mod = e.ctrlKey || e.metaKey;
       const k = e.key.toLowerCase();
       const ours = (mod && !e.altKey && !e.shiftKey && (k === 'k' || k === 'p' || k === 'o' || k === ','))
-        || (mod && e.shiftKey && !e.altKey && (k === 'f' || e.code === 'KeyL'));
+        || (mod && e.shiftKey && !e.altKey && (k === 'f' || e.code === 'KeyL'))
+        || (mod && e.altKey && !e.shiftKey && (e.code === 'KeyN' || k === 'n'));
       if (!ours) return;
       const up = new KeyboardEvent('keydown', { key: e.key, code: e.code, ctrlKey: e.ctrlKey,
         metaKey: e.metaKey, shiftKey: e.shiftKey, altKey: e.altKey, bubbles: true, cancelable: true });
@@ -3961,7 +3962,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   });
 
 // ── src/26-palette.js ─────────────────────────────────────────────────────
-  const PALETTE_ONLY = ['explorer'];
+  const PALETTE_ONLY = ['explorer', 'qopen', 'capture'];
   const pal = document.createElement('div');
   pal.id = 'palette';
   pal.className = 'dlg palette';
@@ -6223,18 +6224,13 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
 <aside class="tree" id="tree">
   <div class="newrow">
     <button type="button" id="newfile" class="newcta" data-action="newfile" aria-haspopup="menu" aria-expanded="false" title="New document" aria-label="New document">${ico('plus')}<span>New</span>${ico('down')}</button>
+    <button type="button" id="upbtn" class="newcta upcta" data-action="upbtn" aria-haspopup="menu" aria-expanded="false" title="Upload files or folder" aria-label="Upload files or folder">${ico('upload')}<span>Upload</span>${ico('down')}</button>
   </div>
-  <div class="ptool" role="toolbar" aria-label="Files">
-    ${sbtn('id="qopen" data-action="qopen"', 'qopen', 'Open a page', 'Ctrl+O')}
-    <div class="newbtns">
-      ${sbtn('id="newfolder" data-action="newfolder"', 'fplus', 'New folder')}
-      ${sbtn('id="newtmpl" data-action="newtmpl"', 'tpl', 'New from template')}
-      ${sbtn('id="upfiles" data-action="upfiles"', 'upload', 'Upload files')}
-      ${sbtn('id="updir" data-action="updir"', 'updir', 'Upload a folder')}
-    </div>
-    <span class="grow"></span>
-    ${sbtn('id="tsort" data-action="tsort"', 'sort', 'Sort: name')}
-    ${sbtn('id="tcoll" data-action="tcoll"', 'fold', 'Collapse all')}
+  <div class="newbtns" hidden>
+    ${sbtn('id="newfolder" data-action="newfolder"', 'fplus', 'New folder')}
+    ${sbtn('id="newtmpl" data-action="newtmpl"', 'tpl', 'New from template')}
+    ${sbtn('id="upfiles" data-action="upfiles"', 'upload', 'Upload files')}
+    ${sbtn('id="updir" data-action="updir"', 'updir', 'Upload a folder')}
   </div>
   <input type="file" id="fpick" multiple hidden>
   <input type="file" id="dpick" webkitdirectory hidden>
@@ -6243,7 +6239,13 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     <div class="upbar"><div id="upfill"></div></div>
     <div id="uperr" class="uperr"></div>
   </div>
-  <div class="sec" id="treesec">files</div>
+  <div class="sec secrow" id="treesec">
+    <span>files</span>
+    <span class="secacts">
+      ${sbtn('id="tsort" data-action="tsort"', 'sort', 'Sort: name')}
+      ${sbtn('id="tcoll" data-action="tcoll"', 'fold', 'Collapse all')}
+    </span>
+  </div>
   <div id="treelist"></div>
 </aside>`;
       treeList = $('treelist');
@@ -6567,12 +6569,20 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       ...nodes.filter((n) => !n.page).map((n) => n.path)])]);
     renderTree();
   };
-  for (const [id, name] of [['newfile', 'New document'], ['newfolder', 'New folder'],
-    ['newtmpl', 'New from template'], ['upfiles', 'Upload files'], ['updir', 'Upload a folder'],
+  for (const [id, name] of [['newfile', 'New document'], ['upbtn', 'Upload files or folder'],
     ['tsort', 'Flip sort order'], ['tcoll', 'Collapse all folders']])
-    clickAction(id, name, 'Files toolbar');
-  $('qopen').onclick = () => palShow('open');
-  clickAction('qopen', 'Open a page', 'Files', 'Ctrl+O');
+    clickAction(id, name, 'Files');
+  for (const [id, name, home] of [
+    ['newfolder', 'New folder', 'New menu'],
+    ['newtmpl', 'New from template', 'New menu'],
+    ['upfiles', 'Upload files', 'Upload menu'],
+    ['updir', 'Upload a folder', 'Upload menu'],
+  ])
+    clickAction(id, name, home, undefined, () => true);
+  action({ id: 'qopen', name: 'Open a page', home: 'Files', keys: 'Ctrl+O',
+    when: () => true, run: () => palShow('open') });
+  action({ id: 'capture', name: 'Capture a page to the inbox', home: 'Files', keys: 'Ctrl+Alt+N',
+    when: () => true, run: () => newBlank() });
 
   function renderTree() {
     const coll = paneColl.get();
@@ -7247,6 +7257,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     }
   }
   function openNewMenu(anchor, { newTab = false, into = '' } = {}) {
+    if (typeof closeUploadMenu === 'function') closeUploadMenu(false);
     if (newMenuEl && newMenuAnchor === anchor) { closeNewMenu(true); return; }
     closeNewMenu(false);
     const m = document.createElement('div');
@@ -7348,6 +7359,14 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   addEventListener('keydown', (e) => {
     if (newMenuEl && e.key === 'Escape') { e.preventDefault(); closeNewMenu(true); }
   });
+  addEventListener('keydown', (e) => {
+    if (!(e.ctrlKey || e.metaKey) || !e.altKey || e.shiftKey) return;
+    if (e.code !== 'KeyN' && String(e.key || '').toLowerCase() !== 'n') return;
+    e.preventDefault();
+    closeNewMenu(false);
+    if (typeof closeUploadMenu === 'function') closeUploadMenu(false);
+    newBlank();
+  }, true);
   const startable = async (name) => {
     if (!validName(name) || linkOf(name) || nodes.some((n) => !n.page && n.path === name)) return false;
     if (!knowHave) await loadKnow();
@@ -10728,6 +10747,89 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   $('fpick').onchange = () => { if ($('fpick').files.length) uploadItems(fromFileList($('fpick').files)); };
   $('dpick').onchange = () => { if ($('dpick').files.length) uploadItems(fromFileList($('dpick').files)); };
 
+  let upMenuEl = null;
+  let upMenuAnchor = null;
+  function closeUploadMenu(refocus = false) {
+    if (!upMenuEl) return;
+    upMenuEl.remove();
+    upMenuEl = null;
+    const a = upMenuAnchor;
+    upMenuAnchor = null;
+    if (a) {
+      a.setAttribute('aria-expanded', 'false');
+      if (refocus && a.isConnected) a.focus();
+    }
+  }
+  function openUploadMenu(anchor) {
+    if (typeof closeNewMenu === 'function') closeNewMenu(false);
+    if (upMenuEl && upMenuAnchor === anchor) { closeUploadMenu(true); return; }
+    closeUploadMenu(false);
+    const m = document.createElement('div');
+    m.id = 'upmenu';
+    m.className = 'dtmenu newpop uppop';
+    m.setAttribute('role', 'menu');
+    m.setAttribute('aria-label', 'Upload');
+    for (const [act, icon, name, targetId] of [
+      ['files', 'upload', 'Upload files\u2026', 'upfiles'],
+      ['folder', 'updir', 'Upload folder\u2026', 'updir'],
+    ]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'newopt newact';
+      b.setAttribute('role', 'menuitem');
+      b.dataset.upAct = act;
+      const ic = document.createElement('span');
+      ic.className = 'newic';
+      ic.innerHTML = ico(icon);
+      const nm = document.createElement('span');
+      nm.className = 'newname';
+      nm.textContent = name;
+      b.append(ic, nm);
+      b.onclick = () => { closeUploadMenu(false); const t = $(targetId); if (t) t.click(); };
+      m.append(b);
+    }
+    m.onkeydown = (e) => {
+      const bs = [...m.querySelectorAll('button[role=menuitem]')];
+      const i = bs.indexOf(document.activeElement);
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        bs[(i + (e.key === 'ArrowDown' ? 1 : bs.length - 1)) % bs.length].focus();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        if (bs[0]) bs[0].focus();
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        if (bs.length) bs[bs.length - 1].focus();
+      } else if (e.key === 'Escape' || e.key === 'Tab') {
+        e.preventDefault();
+        closeUploadMenu(true);
+      }
+    };
+    m.style.visibility = 'hidden';
+    document.body.append(m);
+    const r = anchor ? anchor.getBoundingClientRect() : { left: 16, bottom: 48, top: 12 };
+    const w = m.offsetWidth, h = m.offsetHeight;
+    let top = r.bottom + 6;
+    if (top + h > innerHeight - 8) top = Math.max(8, r.top - h - 6);
+    const left = Math.max(8, Math.min(r.left, innerWidth - w - 8));
+    m.style.left = Math.round(left) + 'px';
+    m.style.top = Math.round(top) + 'px';
+    m.style.visibility = '';
+    upMenuEl = m;
+    upMenuAnchor = anchor || null;
+    if (anchor) anchor.setAttribute('aria-expanded', 'true');
+    const first = m.querySelector('button[role=menuitem]');
+    if (first) first.focus();
+  }
+  if ($('upbtn')) $('upbtn').onclick = () => openUploadMenu($('upbtn'));
+  addEventListener('mousedown', (e) => {
+    if (upMenuEl && !upMenuEl.contains(e.target)
+      && (!upMenuAnchor || !upMenuAnchor.contains(e.target))) closeUploadMenu(false);
+  }, true);
+  addEventListener('keydown', (e) => {
+    if (upMenuEl && e.key === 'Escape') { e.preventDefault(); closeUploadMenu(true); }
+  });
+
   const walkEntry = (entry, path, out) => new Promise((res) => {
     if (entry.isFile) entry.file((f) => { out.push({ file: f, rel: path + f.name }); res(); }, res);
     else if (entry.isDirectory) {
@@ -13608,7 +13710,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
 
 // ── src/96-deskmenu.js ────────────────────────────────────────────────────
   if (window.__TAURI__ && window.__LATTICE_FILE_MENU__) {
-    for (const id of ['newfile', 'newfolder', 'newtmpl', 'upfiles', 'updir', 'save']) {
+    for (const id of ['newfile', 'upbtn', 'newfolder', 'newtmpl', 'upfiles', 'updir', 'save']) {
       const el = document.getElementById(id);
       if (el) el.hidden = true;
     }
@@ -13616,7 +13718,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       if ([...row.children].every((c) => c.hidden)) row.hidden = true;
     }
     for (const a of ACTIONS) {
-      if (!['newfile', 'newfolder', 'newtmpl', 'upfiles', 'updir'].includes(a.id)) continue;
+      if (!['newfile', 'upbtn', 'newfolder', 'newtmpl', 'upfiles', 'updir'].includes(a.id)) continue;
       a.home = 'File menu';
       a.when = () => true;
     }

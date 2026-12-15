@@ -421,7 +421,8 @@
       const mod = e.ctrlKey || e.metaKey;
       const k = e.key.toLowerCase();
       const ours = (mod && !e.altKey && !e.shiftKey && (k === 'k' || k === 'p' || k === 'o' || k === ','))
-        || (mod && e.shiftKey && !e.altKey && (k === 'f' || e.code === 'KeyL'));
+        || (mod && e.shiftKey && !e.altKey && (k === 'f' || e.code === 'KeyL'))
+        || (mod && e.altKey && !e.shiftKey && (e.code === 'KeyN' || k === 'n'));
       if (!ours) return;
       const up = new KeyboardEvent('keydown', { key: e.key, code: e.code, ctrlKey: e.ctrlKey,
         metaKey: e.metaKey, shiftKey: e.shiftKey, altKey: e.altKey, bubbles: true, cancelable: true });

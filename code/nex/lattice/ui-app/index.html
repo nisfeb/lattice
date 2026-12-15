@@ -370,14 +370,16 @@ select, option { color-scheme: inherit; }
   .lbusy::before { animation: none; background: var(--green); opacity: .45; } }
 
 .tree { min-height: 100%; padding: 10px; }
-.tree .newrow { display: flex; margin: 2px 0 8px; }
+.tree .newrow { display: flex; align-items: center; gap: 6px; margin: 2px 0 8px; }
 .newcta { display: inline-flex; align-items: center; gap: 8px;
-  height: 36px; padding: 0 14px 0 12px; border: 1px solid var(--border);
+  height: 36px; padding: 0 12px; border: 1px solid var(--border);
   border-radius: 10px; background: var(--surface); color: var(--text);
   font: inherit; font-size: .88rem; font-weight: 600; cursor: pointer;
   box-shadow: 0 1px 3px color-mix(in srgb, var(--text) 10%, transparent);
   transition: background .12s, border-color .12s, box-shadow .12s; }
+.newcta.upcta { gap: 6px; padding: 0 10px; font-weight: 500; }
 .newcta .ic-plus { width: 18px; height: 18px; color: var(--green); stroke-width: 2.2; }
+.newcta .ic-upload { width: 16px; height: 16px; color: var(--muted); }
 .newcta .ic-down { width: 13px; height: 13px; color: var(--muted); margin-left: 2px; }
 .newcta:hover { border-color: var(--green);
   background: color-mix(in srgb, var(--green) 8%, var(--surface));
@@ -388,6 +390,7 @@ select, option { color-scheme: inherit; }
 .newpop { min-width: 248px; max-height: min(520px, calc(100vh - 24px)); overflow-y: auto;
   padding: 6px; border-radius: 10px; background: var(--pop, var(--pane));
   box-shadow: 0 10px 30px color-mix(in srgb, var(--text) 22%, transparent); }
+.newpop.uppop { min-width: 188px; }
 .newgrp { padding: 6px 8px 3px; font-size: .68rem; font-weight: 600;
   text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
 .newgrp:first-child { padding-top: 2px; }
@@ -416,6 +419,10 @@ select, option { color-scheme: inherit; }
 .tree .ptool { display: flex; align-items: center; gap: 2px; margin: -4px -4px 6px; }
 .tree .ptool .grow { flex: 1; }
 .tree .newbtns { display: flex; gap: 2px; }
+.tree .newbtns[hidden] { display: none; }
+.tree .secrow { display: flex; align-items: center; gap: 2px; }
+.tree .secrow .secacts { margin-left: auto; display: flex; align-items: center; gap: 2px; }
+.tree .secrow .secacts .sbtn { width: 24px; height: 24px; }
 /* the Knowledge trash, the bookmark rows and the search box */
 .ktrash { margin: 0 0 8px; padding-bottom: 6px; border-bottom: 1px solid var(--border-soft); }
 .ktr { display: flex; align-items: center; gap: 6px; padding: 2px 8px; }

@@ -1128,6 +1128,7 @@ struct AppGlobal {
     /// Whether anyone is at the window (`sync_away`): a key or the pointer moved since the last look, when one last did, since when the window has not been in front, and when it is looked at again.
     touched: bool,
     touched_at: f64,
+    last_input: Option<rune::time::Instant>,
     behind: Option<f64>,
     in_front: bool,
     away: bool,
@@ -1187,6 +1188,7 @@ impl Default for AppGlobal {
             // a window is in front and in use when it opens
             touched: true,
             touched_at: 0.0,
+            last_input: rune::last_input(),
             behind: None,
             in_front: true,
             away: false,
@@ -1644,6 +1646,8 @@ struct ShipSession {
     page_menu: bool,
     /// The + New document-type popover in the Files sidebar is open.
     new_menu: bool,
+    /// The Upload (files / folder) popover in the Files sidebar is open.
+    upload_menu: bool,
     /// Inline document title editor active in the tab header.
     title_edit: Option<TitleEdit>,
     /// The tree row a right-click landed on, and where: its menu shows there.
@@ -2110,6 +2114,7 @@ impl Default for ShipSession {
             search_at: None,
             page_menu: false,
             new_menu: false,
+            upload_menu: false,
             title_edit: None,
             tree_menu: None,
             link_menu: None,
@@ -3227,7 +3232,7 @@ fn know_tags(s: &App) -> Vec<String> {
 
 /// Shows the tree by what is typed in the filter and, for memories, by the tag picked.
 fn refilter(s: &mut App) {
-    let q = s.query.text.trim().to_lowercase();
+    let q = if s.memory { s.query.text.trim().to_lowercase() } else { String::new() };
     let tagged: Option<std::collections::HashSet<String>> = s.know_tag.as_ref().filter(|_| s.memory).map(|t| s.know_meta.iter().filter(|(_, m)| m.0.contains(t)).map(|(n, _)| n.clone()).collect());
     if q.is_empty() && tagged.is_none() {
         s.files.clear_filter();
@@ -21410,6 +21415,25 @@ fn run_command(s: &mut App, id: &str, tx: &mut Tx) {
     }
 }
 
+/// Keyboard shortcut hint shown beside a command palette row, if bound.
+fn command_shortcut(id: &str) -> Option<&'static str> {
+    match id {
+        "capture" => Some("Ctrl+Alt+N"),
+        "open" => Some("Ctrl+O"),
+        "new" => Some("Ctrl+N"),
+        "search" => Some("Ctrl+Shift+F"),
+        "edit" => Some("Ctrl+E"),
+        "find" => Some("Ctrl+F"),
+        "tab" => Some("Ctrl+T"),
+        "tab-close" => Some("Ctrl+W"),
+        "split" => Some("Ctrl+\\"),
+        "sidebar" => Some("Ctrl+Shift+B"),
+        "reload" => Some("Ctrl+R"),
+        "delete" => Some("Del"),
+        _ => None,
+    }
+}
+
 fn palette_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let Some(q) = &s.palette else { return };
     let hits = commands(s, &q.text);
@@ -21446,7 +21470,19 @@ fn palette_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .w_full();
     let mut rows = col().key("palette-rows").w_full().gap(2.0);
     for (i, &(id, label)) in hits.iter().enumerate() {
-        let mut r = row().key(format!("cmd:{id}")).w_full().h(30.0).px(10.0).center_y().radius(k.radius.sm).on_press_tx(move |s: &mut App, tx| run_command(s, id, tx)).child(text(label).font(k.ty.ui).color(k.c.text_base));
+        let mut r = row()
+            .key(format!("cmd:{id}"))
+            .w_full()
+            .h(30.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .on_press_tx(move |s: &mut App, tx| run_command(s, id, tx))
+            .child(text(label).font(k.ty.ui).color(k.c.text_base).grow(1.0).min_w(0.0).truncate());
+        if let Some(keys) = command_shortcut(id) {
+            r = r.child(text(keys).font(k.ty.small).color(k.c.text_muted));
+        }
         if i == s.palette_at {
             r = r.fill(k.selection());
         } else {
@@ -25271,11 +25307,6 @@ fn search_view(s: &App, k: &Kit) -> El {
 fn head_go(s: &mut App, act: head::Do, tx: &mut Tx) {
     use head::Do;
     match act {
-        Do::Open => {
-            let mut q = TextEdit::new("");
-            q.focused = true;
-            (s.jump, s.jump_at) = (Some(q), 0);
-        }
         Do::New => ask_new(s),
         Do::NewFolder => {
             // it starts in the folder showing, as the web client's does
@@ -25286,10 +25317,6 @@ fn head_go(s: &mut App, act: head::Do, tx: &mut Tx) {
         Do::Template => ask_template(s),
         Do::Upload => ask_upload(s, false, tx),
         Do::UploadFolder => ask_upload(s, true, tx),
-        Do::Capture => {
-            capture(s);
-            tx.focus_when_shown(FIELD, false);
-        }
         Do::Sort => {
             s.prefs.sort_desc ^= true;
             save_prefs(s);
@@ -25449,14 +25476,14 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
     if pull_up {
         side = side.mt(-rune_kit::shell::TOOLBAR_HEIGHT);
     }
-    let raised = |side: El| col().w_full().h_full().min_h(0.0).child(side);
+    let raised = |side: El| col().w_full().h_full().min_h(0.0).hover_motion_within(rune::Anim::INSTANT, rune::Anim::INSTANT).child(side);
     // the search and the bookmarks show over the tree, so the tree is not built for them
     match s.over {
         Some(Over::Search) => return raised(side.child(search_view(s, k)).child(foot)),
         Some(Over::Marks) => return raised(side.child(marks_view(s, k)).child(foot)),
         None => {}
     }
-    let q = s.query.text.trim().to_lowercase();
+    let q = if s.memory { s.query.text.trim().to_lowercase() } else { String::new() };
     let tree = Tree::new(|s: &App| &s.files, |s: &mut App| &mut s.files, |n: &FileNode<Node>| n.name.as_str())
         .name(if s.memory { "Memories" } else { "Pages" })
         .row({
@@ -25548,15 +25575,17 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
         .build(s, k)
         .grow(1.0)
         .min_h(0.0);
-    let filter = TextInput::new(&s.query)
-        .placeholder(if s.memory { "Filter memories" } else { "Filter pages" })
-        .leading_icon(k.glyph.search)
-        .clear_button()
-        .on_edit(|s: &mut App| &mut s.query)
-        .on_change(|s: &mut App, _| refilter(s))
-        .build(k)
-        .w_full()
-        .key("filter");
+    let filter = s.memory.then(|| {
+        TextInput::new(&s.query)
+            .placeholder("Filter memories")
+            .leading_icon(k.glyph.search)
+            .clear_button()
+            .on_edit(|s: &mut App| &mut s.query)
+            .on_change(|s: &mut App, _| refilter(s))
+            .build(k)
+            .w_full()
+            .key("filter")
+    });
     let new_cta = (!s.memory).then(|| {
         let trigger = row()
             .key("new-doc")
@@ -25572,7 +25601,12 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
             .fill(k.c.layer_01)
             .border(1.0, if s.new_menu { k.c.text_accent } else { k.c.border_base })
             .hover(k.c.hover)
-            .on_press(|s: &mut App| s.new_menu ^= true)
+            .on_press(|s: &mut App| {
+                s.new_menu ^= true;
+                if s.new_menu {
+                    s.upload_menu = false;
+                }
+            })
             .child(rune::icon(&head::PLUS, 16.0).color(k.c.text_accent))
             .child(text("New").font(k.ty.ui_medium).color(k.c.text_base))
             .child(rune::icon(&head::DOWN, 12.0).color(k.c.text_muted));
@@ -25604,23 +25638,77 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
                 s.new_menu = false;
                 head_go(s, head::Do::Template, tx);
             }));
-        row().key("new-doc-row").w_full().child(menu.build(k, layer))
+        let up_trigger = row()
+            .key("upload-doc")
+            .role("button")
+            .label("Upload files or folder")
+            .help("Upload files or folder")
+            .expanded(s.upload_menu)
+            .h(36.0)
+            .px(10.0)
+            .gap(6.0)
+            .center_y()
+            .radius(10.0)
+            .fill(k.c.layer_01)
+            .border(1.0, if s.upload_menu { k.c.text_accent } else { k.c.border_base })
+            .hover(k.c.hover)
+            .on_press(|s: &mut App| {
+                s.upload_menu ^= true;
+                if s.upload_menu {
+                    s.new_menu = false;
+                }
+            })
+            .child(rune::icon(&head::UPLOAD, 16.0).color(k.c.text_muted))
+            .child(text("Upload").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(rune::icon(&head::DOWN, 12.0).color(k.c.text_muted));
+        let up_menu = Menu::new("upload-menu")
+            .trigger(up_trigger)
+            .open(s.upload_menu)
+            .min_width(188.0)
+            .on_close(|s: &mut App| s.upload_menu = false)
+            .item(MenuItem::new("Upload files\u{2026}").icon(&head::UPLOAD).on_select_tx(|s: &mut App, tx| {
+                s.upload_menu = false;
+                head_go(s, head::Do::Upload, tx);
+            }))
+            .item(MenuItem::new("Upload folder\u{2026}").icon(&head::UPDIR).on_select_tx(|s: &mut App, tx| {
+                s.upload_menu = false;
+                head_go(s, head::Do::UploadFolder, tx);
+            }));
+        row().key("new-doc-row").w_full().gap(6.0).center_y().child(menu.build(k, layer)).child(up_menu.build(k, layer))
     });
-    let mut new = row().key("tree-tools").role("toolbar").label(if s.memory { "Knowledge" } else { "Files" }).w_full().gap(2.0).center_y();
-    let mut gap = false;
-    for tool in head::tools(s.memory, s.prefs.sort_desc) {
-        if tool.end && !gap {
-            new = new.child(el().grow(1.0));
-            gap = true;
+    let know_tools = s.memory.then(|| {
+        let mut bar = row().key("tree-tools").role("toolbar").label("Knowledge").w_full().gap(2.0).center_y();
+        let mut gap = false;
+        for tool in head::tools(true, s.prefs.sort_desc) {
+            if tool.end && !gap {
+                bar = bar.child(el().grow(1.0));
+                gap = true;
+            }
+            let act = tool.act;
+            let mut b = IconButton::new(tool.icon).variant(IconButtonVariant::GhostMuted).help(tool.name);
+            if let Some(keys) = tool.keys {
+                b = b.shortcut(keys);
+            }
+            bar = bar.child(b.on_press_tx(move |s: &mut App, tx| head_go(s, act, tx)).build(k).key(tool.key));
         }
-        let act = tool.act;
-        let mut b = IconButton::new(tool.icon).variant(IconButtonVariant::GhostMuted).help(tool.name);
-        if let Some(keys) = tool.keys {
-            b = b.shortcut(keys);
+        bar
+    });
+    let mut heading = row()
+        .key("tree-head")
+        .w_full()
+        .center_y()
+        .gap(2.0)
+        .child(text(if s.memory { "KNOWLEDGE" } else { "FILES" }).key("tree-sec").font(k.ty.text_xsmall_medium).color(k.c.text_muted).pl(4.0).grow(1.0));
+    if !s.memory {
+        for tool in head::tools(false, s.prefs.sort_desc) {
+            let act = tool.act;
+            let mut b = IconButton::new(tool.icon).variant(IconButtonVariant::GhostMuted).help(tool.name);
+            if let Some(keys) = tool.keys {
+                b = b.shortcut(keys);
+            }
+            heading = heading.child(b.on_press_tx(move |s: &mut App, tx| head_go(s, act, tx)).build(k).key(tool.key));
         }
-        new = new.child(b.on_press_tx(move |s: &mut App, tx| head_go(s, act, tx)).build(k).key(tool.key));
     }
-    let heading = text(if s.memory { "KNOWLEDGE" } else { "FILES" }).key("tree-sec").font(k.ty.text_xsmall_medium).color(k.c.text_muted).pl(4.0);
     // Collapsible tag chips cloud for memories (collapsed by default, remembered in prefs.know_tags_open).
     let tags = if s.memory { know_tags(s) } else { Vec::new() };
     let tags_sec = (!tags.is_empty()).then(|| {
@@ -25724,7 +25812,7 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
         list
     });
     // what is said, the offline state and what waits are the status bar's, along the bottom of the window
-    raised(side.children(core).children(new_cta).child(filter).child(new).children(tags_sec).child(heading).child(tree).children(trash).children(s.memory.then_some(row().gap(6.0).child(tidy_toggle).child(trash_toggle))).child(foot))
+    raised(side.children(core).children(new_cta).children(filter).children(know_tools).children(tags_sec).child(heading).child(tree).children(trash).children(s.memory.then_some(row().gap(6.0).child(tidy_toggle).child(trash_toggle))).child(foot))
 }
 
 /// The history pane: the open page's revisions, newest first.
@@ -25765,6 +25853,12 @@ fn wait_or_stop(ms: u64, stop: &std::sync::atomic::AtomicBool) {
 /// changed. While the window is in use it is looked at again when it
 /// would count as left, which costs the ship nothing.
 fn sync_away(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
+    // platform input (pointer moves, keys, wheel) updates rune::last_input without needing a per-pixel pointer handler on active windows
+    let input = rune::last_input();
+    if input.is_some() && input != s.global.last_input {
+        s.global.last_input = input;
+        s.global.touched = true;
+    }
     // typing in a field is being at the window, and the app's own key handler is only given the keys a field did not take: the text and the caret are looked at too
     let typed = typed_sum(s);
     if std::mem::replace(&mut s.typed_seen, typed) != typed {
@@ -31557,7 +31651,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     layer.push(hung);
     let tab_hung = tab_menu_view(s, &k, &mut layer);
     layer.push(tab_hung);
-    rune_kit::root(shell, layer)
+    let root = rune_kit::root(shell, layer)
         .on_layout_tx(|s: &mut App, r, tx| {
             let was_mobile = is_mobile_width(s.global.viewport_w);
             let now_mobile = is_mobile_width(r[2]);
@@ -31593,14 +31687,15 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             if !front {
                 s.global.primary.on_window_blur(focused_edit_state(s));
             }
-        })
-        .on_pointer_move_local(|s: &mut App, _, tx| {
+        });
+    if s.global.away {
+        // only listen for pointer moves while idle, so moving the mouse over an active window never forces per-pixel redraws
+        root.on_pointer_move_local(|s: &mut App, _, _| {
             s.global.touched = true;
-            // a pointer moving over a window in use changes nothing drawn: one coming back to a window that was left does
-            if !s.global.away {
-                tx.live_only();
-            }
         })
+    } else {
+        root
+    }
 }
 
 /// A chord the web client binds (`ui-src/lattice`: 21-tabs, 23-tabhead,
@@ -31619,7 +31714,7 @@ enum Chord {
     Tab(bool),
     /// Ctrl+E while editing: back to reading, with what was typed saved. Vim keeps the chord while its editor is on.
     Read,
-    /// Ctrl+Shift+L: the pages' list, with its filter to type in.
+    /// Ctrl+Shift+L: the Files tree.
     Files,
     /// Ctrl+\: split right.
     Split,
@@ -31627,6 +31722,8 @@ enum Chord {
     SplitDown,
     /// Ctrl+Shift+] and Ctrl+Shift+[: the next group to the front, and the one before, round at the ends.
     Group(bool),
+    /// Ctrl+Alt+N (Cmd+Option+N on macOS): capture a blank page straight to the inbox.
+    Capture,
     /// Delete, with nothing typed into: the page showing, asked first.
     Delete,
 }
@@ -31651,7 +31748,9 @@ fn chord(s: &App, ev: &KeyEvent) -> Option<Chord> {
         return (!in_sheet_cell && !in_map_picked && page_changes(s) && !saving(s) && s.open.is_some() && s.prompt.is_none() && s.palette.is_none() && s.jump.is_none()).then_some(Chord::Delete);
     }
     if m.alt {
-        return None;
+        let capture_key = ev.is_command('n')
+            || ((m.cmd || m.ctrl) && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("n") || t == "\u{02dc}"));
+        return (!m.shift && capture_key).then_some(Chord::Capture);
     }
     if m.shift {
         return if ev.is_command('f') {
@@ -31816,11 +31915,15 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 }
                 s.over = None;
                 s.global.sidebar.set_open(true);
-                tx.focus_when_shown("filter", false);
+                tx.focus_when_shown("files", false);
             }
             Chord::Split => split_press(s, false),
             Chord::SplitDown => split_press(s, true),
             Chord::Group(forward) => turn_group(s, forward),
+            Chord::Capture => {
+                capture(s);
+                tx.focus_when_shown(FIELD, false);
+            }
             Chord::Delete => ask_delete(s),
         }
         return true;
@@ -31875,7 +31978,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !over && (ev.mods.cmd || ev.mods.ctrl) && sheet_key(s, ev, tx) {
         return true;
     }
-    if ev.is_command('n') && !s.editing {
+    if ev.is_command('n') && !ev.mods.alt && !ev.mods.shift && !s.editing {
         ask_new(s);
         return true;
     }
@@ -38687,7 +38790,7 @@ mod tests {
         assert!(head::KNOW.body.contains("M2 5h6a4 4"), "Knowledge icon should be open book");
         assert!(rpane::LIST.body.contains("M4 6h16M8 11h12"), "Outline icon should show indented hierarchy");
 
-        // 2. Prominent + New button in Files sidebar and 12-type document popover.
+        // 2. Prominent + New and single Upload buttons in Files sidebar, no redundant toolbar row, and Ctrl+Alt+N inbox capture.
         let s = sample("welcome");
         let keys = keys_drawn(s, |s, _| {
             let mut layer = Vec::new();
@@ -38695,6 +38798,11 @@ mod tests {
             col().w_full().h_full().child(el).children(layer)
         });
         assert!(keys.iter().any(|k| k == "new-doc"), "missing + New CTA button: {keys:?}");
+        assert!(keys.iter().any(|k| k == "upload-doc"), "missing single Upload button: {keys:?}");
+        assert!(keys.iter().any(|k| k == "tree-sort") && keys.iter().any(|k| k == "tree-fold"), "sort and collapse should remain on FILES header: {keys:?}");
+        for gone in ["filter", "tree-tools", "jump-open", "new", "new-folder", "new-template", "upload-files", "upload-folder", "capture"] {
+            assert!(!keys.iter().any(|k| k == gone), "redundant Files sidebar element {gone} should be removed: {keys:?}");
+        }
         let mut s_open = sample("welcome");
         s_open.new_menu = true;
         let open_keys = keys_drawn(s_open, |s, _| {
@@ -38703,6 +38811,36 @@ mod tests {
             col().w_full().h_full().child(el).children(layer)
         });
         assert!(open_keys.iter().any(|k| k == "new-doc-menu-menu"), "missing open + New popover menu: {open_keys:?}");
+
+        let mut s_up = sample("welcome");
+        s_up.upload_menu = true;
+        let up_keys = keys_drawn(s_up, |s, _| {
+            let mut layer = Vec::new();
+            let el = sidebar(s, &Kit::neutral(true), false, &mut layer);
+            col().w_full().h_full().child(el).children(layer)
+        });
+        assert!(up_keys.iter().any(|k| k == "upload-menu-menu"), "missing open Upload popover menu: {up_keys:?}");
+
+        // Knowledge tab still renders its toolbar (New memory, Skills, Sort, Collapse).
+        let mut s_mem = sample("welcome");
+        s_mem.memory = true;
+        let mem_keys = keys_drawn(s_mem, |s, _| {
+            let mut layer = Vec::new();
+            let el = sidebar(s, &Kit::neutral(true), false, &mut layer);
+            col().w_full().h_full().child(el).children(layer)
+        });
+        assert!(mem_keys.iter().any(|k| k == "filter") && mem_keys.iter().any(|k| k == "tree-tools") && mem_keys.iter().any(|k| k == "new"), "Knowledge filter and toolbar should stay: {mem_keys:?}");
+
+        // Ctrl+Alt+N (Cmd+Option+N on macOS) captures a blank page straight to the inbox and is advertised in the command palette.
+        assert_eq!(command_shortcut("capture"), Some("Ctrl+Alt+N"));
+        let mut s_cap = sample("welcome");
+        let mut cap_tx = Tx::default();
+        let cap_ev = KeyEvent {
+            key: Key::Command('n'),
+            mods: rune::Mods { cmd: true, ctrl: true, alt: true, ..rune::Mods::default() },
+        };
+        assert!(on_key(&mut s_cap, &cap_ev, &mut cap_tx));
+        assert!(s_cap.capture && s_cap.editing && s_cap.open.as_ref().is_some_and(|p| p.name.starts_with("inbox/")));
 
         // Creating a map (.geojson) via ask_new_kind populates empty FeatureCollection.
         let mut s_new = sample("welcome");
@@ -38824,6 +38962,41 @@ mod tests {
             margin_right: Some("0.5in".into()),
         });
         assert_eq!((land_pb.width, land_pb.height, land_pb.top, land_pb.left), (1056.0, 816.0, 96.0, 48.0));
+    }
+
+    #[test]
+    fn file_tree_hover_is_instant_on_enter_and_exit() {
+        let mut rt = rune::Runtime::new(sample("welcome"), view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let hover_of = |rt: &rune::Runtime<App>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing tree row {key}"))
+                .hover
+        };
+        let (bx, by) = rt.find("budget").expect("budget row");
+        let (px, py) = rt.find("places").expect("places row");
+        let (nx, ny) = rt.find("notes").expect("notes folder row");
+
+        // Moving onto a file row highlights it immediately on the first frame.
+        rt.pointer_move(bx, by);
+        rt.frame(1.0 / 120.0);
+        assert_eq!(hover_of(&rt, "budget"), 1.0, "file row hover must land immediately");
+
+        // Moving to another file row clears the previous row and highlights the new row on the very first frame (no 100ms exit fade).
+        rt.pointer_move(px, py);
+        rt.frame(1.0 / 120.0);
+        assert_eq!(hover_of(&rt, "budget"), 0.0, "previous file row must drop hover immediately");
+        assert_eq!(hover_of(&rt, "places"), 1.0, "next file row must highlight immediately");
+
+        // Moving to a folder row likewise swaps hover instantaneously.
+        rt.pointer_move(nx, ny);
+        rt.frame(1.0 / 120.0);
+        assert_eq!(hover_of(&rt, "places"), 0.0, "previous row must drop hover immediately");
+        assert_eq!(hover_of(&rt, "notes"), 1.0, "folder row must highlight immediately");
     }
 }
 

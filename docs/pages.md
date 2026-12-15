@@ -259,7 +259,9 @@ re-renders the dashboard live.
 
 ### Starting a page
 
-The **+** in the tab strip, the **+** of each split group, the file tree's **New page** and the phone bar's new page open a blank markdown page. Nothing is asked. Once the page has text it saves itself as `inbox/YYYY-MM-DD-NNNN`: the device's local date and four random digits. If that name is taken, another number is drawn. An empty page is never saved.
+The **+ New** button at the top of the Files sidebar opens a menu of all 12 document kinds, **New Folder**, and **From Template...**. The single **Upload** button beside it uploads either files or a whole folder.
+
+To capture a blank markdown page straight to the inbox without a dialog, press **Ctrl+Alt+N** (**Cmd+Option+N** on macOS), or run **Capture a page to the inbox** from the command palette (**Ctrl/Cmd-K** or **Ctrl/Cmd-P**). The **+** in the tab strip, the **+** of each split group, and the phone bar's new page also open a blank markdown page directly. Once the page has text it saves itself as `inbox/YYYY-MM-DD-NNNN`, using the device's local date and four random digits. If that name is taken, another number is drawn. An empty page is never saved.
 
 Move or rename a captured page to give it a real name. On a page not yet saved, it sets the name the first save will use. With autosave off in Settings, the first Ctrl/Cmd-S saves the page.
 
@@ -271,7 +273,7 @@ The **+** on a folder in the tree, and the tree menu's **New page here**, still 
 
 ### Opening a page
 
-**Ctrl/Cmd-O**, or the **Open a page** button beside New page, opens a picker for pages and memories. With nothing typed it lists the last 10 opened on this device, newest first, without the one in front. Typing filters the list. Enter opens the highlighted row. Ctrl/Cmd-Enter opens it in a new tab.
+**Ctrl/Cmd-O**, or **Open a page** in the command palette, opens a picker for pages and memories. With nothing typed it lists the last 10 opened on this device, newest first, without the one in front. Typing filters the list. Enter opens the highlighted row. Ctrl/Cmd-Enter opens it in a new tab.
 
 When no page has exactly the typed name, the last row is **Create**. Enter on it, or Shift-Enter anywhere in the picker, creates that page at the typed path. It is markdown unless you type an extension, which decides the kind. When a page already has the typed name, Shift-Enter opens it.
 
