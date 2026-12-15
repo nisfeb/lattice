@@ -95,6 +95,8 @@ function bootFrame({ storage = {}, search = '' } = {}) {
       }
       return [];
     },
+    body: mkEl('body'),
+    addEventListener() {},
     createElement(tag) { return mkEl(tag); },
     dispatchEvent(ev) { events.push(ev); },
   };
@@ -110,6 +112,11 @@ function bootFrame({ storage = {}, search = '' } = {}) {
   const ctx = {
     window,
     document,
+    addEventListener: () => {},
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    innerWidth: 1280,
+    innerHeight: 800,
     localStorage: storage,
     location: { search },
     URLSearchParams,

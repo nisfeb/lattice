@@ -24117,7 +24117,7 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
 
 /// Lets the ship typed in a memory's share dialog read or edit the memory or folder.
 fn know_grant_typed(s: &mut App, edit: bool) {
-    match (s.conn.is_some(), api::ship_name(&s.grant_to.text)) {
+    match (s.conn.is_some(), api::ship_name_input(&s.grant_to.text)) {
         (false, _) => s.note = "sample pages cannot be shared".into(),
         (_, None) => s.note = "enter a ship's name, like ~sampel-palnet".into(),
         (_, Some(ship)) => {
@@ -24134,7 +24134,7 @@ fn grant(s: &mut App, edit: bool) {
         return;
     };
     let p = Page { name, ..Page::default() };
-    let Some(ship) = api::ship_name(&s.grant_to.text) else {
+    let Some(ship) = api::ship_name_input(&s.grant_to.text) else {
         s.note = "enter a ship's name, like ~sampel-palnet".into();
         return;
     };

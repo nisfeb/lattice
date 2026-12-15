@@ -682,17 +682,22 @@ pub fn cookie_ship(cookie: &str) -> Option<&str> {
 
 /// A ship's name as typed, with its sig: `nec` and `~nec` are both `~nec`.
 /// Accepts 128-bit comet `@p` names (including Groundwire comets, 56 chars
-/// without `~`) and normalizes leading/trailing whitespace and ASCII case.
-/// `None` for text that cannot be a ship's name.
+/// without `~`) and trims surrounding whitespace. `None` for text that cannot
+/// be a ship's name.
 pub fn ship_name(typed: &str) -> Option<String> {
-    let lower = typed.trim().to_ascii_lowercase();
-    let t = lower.trim_start_matches('~');
+    let t = typed.trim().trim_start_matches('~');
     let ok = !t.is_empty()
         && t.len() <= 60
         && !t.starts_with('-')
         && !t.ends_with('-')
         && t.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
     ok.then(|| format!("~{t}"))
+}
+
+/// Like [`ship_name`], but also folds ASCII uppercase for interactive share
+/// inputs where a user may paste a capitalized `@p` or Groundwire comet name.
+pub fn ship_name_input(typed: &str) -> Option<String> {
+    ship_name(&typed.to_ascii_lowercase())
 }
 
 #[derive(Deserialize)]
@@ -9884,11 +9889,11 @@ mod tests {
             assert_eq!(ship_name(bad), None, "{bad}");
         }
 
-        // Groundwire 128-bit comet names work with or without ~, whitespace, or uppercase.
+        // Groundwire 128-bit comet names work with or without ~, whitespace, or uppercase (via ship_name_input).
         let comet = "~foppel-fitdyn-doznux-fithut--somdur-famdev-forpet-daplyd";
         assert_eq!(ship_name(comet), Some(comet.into()));
         assert_eq!(ship_name(&comet[1..]), Some(comet.into()));
-        assert_eq!(ship_name(&format!("  {}  ", comet.to_ascii_uppercase())), Some(comet.into()));
+        assert_eq!(ship_name_input(&format!("  {}  ", comet.to_ascii_uppercase())), Some(comet.into()));
         assert!(is_comet(comet));
         let cg = Group {
             name: comet[1..].into(),
