@@ -163,7 +163,8 @@
     Promise.all([writerReady(k), k === 'geojson' ? tileStatus() : null]).then(([LW, tiles]) => {
       if (my !== wrSeq || src.value !== body || richHere() !== k || writerSourceOn()) return;
       const opts = { text: body, editable: ed, name: current, cur: () => src.value, onChange: writerChanged,
-        onText: (t) => { src.value = t; edited(); }, onRefuse: (e) => { wrSaid = true; wrWhy = 'not saved: ' + e; st(wrWhy, false); } };
+        onText: (t) => { src.value = t; edited(); flushFresh(); }, onEditEnd: () => flushFresh(),
+        onRefuse: (e) => { wrSaid = true; wrWhy = 'not saved: ' + e; st(wrWhy, false); } };
       if (k === 'geojson') Object.assign(opts, { onText: mapWrite, undo: () => mapUndo(false), redo: () => mapUndo(true),
         tiles, layer: mapLayer, md: (t) => mdToHtml(String(t)), openSettings: () => latOpenSettings('maps'),
         openPage: (n) => openPage(String(n)) });
@@ -211,6 +212,7 @@
     writerSync();
     if (on) wrSrc.set(wrKey(), ''); else wrSrc.delete(wrKey());
     writerApply();
+    flushFresh();
   }
   // a rich page keeps its kind, and nothing with text becomes one. A new
   // page's kind is its text's: a Writer document's XML, a spreadsheet's,

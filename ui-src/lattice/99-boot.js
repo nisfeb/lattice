@@ -156,7 +156,8 @@
         // from the dump's PRE-edit copy. Typing is a user action whether or not
         // it has since been saved. Going to another tab is a user action too.
         const touched = current !== bootCurrent || curFolder !== null || dirty || everTyped
-          || activeTab !== bootTab || pname.value !== bootShown;
+          || activeTab !== bootTab || pname.value !== bootShown
+          || (wrLive() && wr.editing && wr.editing());
         if (touched) {
           legacyCheck();
           sideScripts();

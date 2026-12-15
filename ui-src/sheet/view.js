@@ -429,6 +429,7 @@ export function mount(host, opts = {}) {
     if (dr || dc) select(ar + dr, ac + dc);
     else { bars(); paint(true); }
     if (!quiet) focusGrid();
+    if (!quiet && opts.onEditEnd) opts.onEditEnd();
     return true;
   }
   const touch = () => matchMedia('(pointer: coarse)').matches;
