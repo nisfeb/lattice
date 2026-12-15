@@ -25,4 +25,4 @@
     load: () => skReady().then((k) => k.show(skWrap, { api, st, ask, askConfirm, askDanger, md: mdToHtml }),
       () => st('skills.js did not load', false)) };
   $('kskills').onclick = () => toolOpen('skills');
-  clickAction('kskills', 'Skills', 'Knowledge toolbar');
+  clickAction('kskills', 'Skills', 'Knowledge toolbar', undefined, knowShown);

@@ -142,6 +142,7 @@
     // matched, and every first session refetched the whole dump once the
     // stream registered.
     if (!lastRev && typeof d.since === 'string') noteRev(d.since);
+    if (typeof d.has_know === 'boolean' && typeof setKnowPopulated === 'function') setKnowPopulated(d.has_know);
     const first = !nodes.length;
     nodes = d.nodes;
     // a page deleted and made again elsewhere comes back at an old rev

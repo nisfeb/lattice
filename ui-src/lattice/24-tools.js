@@ -817,8 +817,7 @@
   let paletteOpen = () => {};
 
   // top to bottom, with Settings in the lower group
-  ribbonAdd({ id: 'brief', icon: 'cal', name: "Today's brief", run: (ev) => openBrief(ev) });
-  ribbonAdd({ id: 'browser', icon: 'globe', name: 'Browser', run: () => browseIn() });
+  ribbonAdd({ id: 'brief', icon: 'cal', name: "Today's page", run: (ev) => openBrief(ev) });
   ribbonAdd({ id: 'forum', icon: 'forum', name: 'Forum', run: () => toolOpen('forum') });
   // the unread badge (73-comments.js) and the conflict count
   // (80-conflicts.js) are painted onto these two

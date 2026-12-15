@@ -23,16 +23,48 @@
     return null;
   };
 
-  // installed: /api/version answers 200. Asked once a session.
+  // installed and in use: lattice's own /orrery-status says whether orrery is
+  // installed and configured/used on this ship, so an uninstalled or unused
+  // orrery stays hidden for new users without even probing /apps/orrery. If
+  // /orrery-status is absent (older desk), fall back to /api/version,
+  // requiring a 200 JSON object (never an HTML fallback or login redirect).
+  const forced = () => { try { return localStorage.latShowOrrery === '1'; } catch { return false; } };
   let up = null;
   const present = () => up || (up = (async () => {
     const m = memo('latOrrUp');
     if (m !== null) return m;
     let ok = false;
-    try { ok = (await fetch(API + '/version')).status === 200; } catch {}
+    try {
+      const sr = await fetch('/apps/lattice/orrery-status');
+      if (sr.status === 200 && !sr.redirected) {
+        const sj = await sr.json();
+        if (sj && typeof sj === 'object' && !Array.isArray(sj)) {
+          if (!sj.installed || (!sj.used && !forced())) {
+            memo('latOrrUp', false);
+            return false;
+          }
+        }
+      }
+    } catch {}
+    try {
+      const r = await fetch(API + '/version');
+      if (r.status === 200 && !r.redirected) {
+        const v = await r.json();
+        ok = !!v && typeof v === 'object' && !Array.isArray(v);
+      }
+    } catch {}
     memo('latOrrUp', ok);
     return ok;
   })());
+  const reset = () => {
+    up = null;
+    try { sessionStorage.removeItem('latOrrUp'); } catch {}
+  };
+  if (typeof addEventListener === 'function') {
+    addEventListener('storage', (e) => {
+      if (!e.key || e.key === 'latShowOrrery') reset();
+    });
+  }
 
   // a page's standing, cached per path for the session. A failed ask is not
   // cached: the button shows, and the next open asks again.
@@ -213,7 +245,7 @@
     });
   }
 
-  window.LatticeOrrery = { mount, unmount, links };
+  window.LatticeOrrery = { mount, unmount, links, reset };
   const w = document.getElementById('orw');
   if (w) reader(w);
 })();

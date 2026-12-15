@@ -23,15 +23,33 @@ const find = (el, tag) => (el.tag === tag ? el : el.kids.reduce((f, k) => f || f
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const settle = async () => { for (let i = 0; i < 40; i++) await tick(); };
 
-// orrery: { up, states: path -> [status, ...] (each GET takes the next, the
-// last repeats), post: (body) -> [code, json] }. session: a shared store, so
-// two boots can share one browser session.
-function boot(orrery, session = {}) {
+// orrery: { up, status?: { installed, used }, versionBadJson?: bool,
+// versionRedirected?: bool, states: path -> [status, ...] (each GET takes the
+// next, the last repeats), post: (body) -> [code, json] }. session: a shared
+// store, so two boots can share one browser session.
+function boot(orrery, session = {}, local = {}) {
   const asked = [], posted = [], delays = [];
-  const reply = (status, body) => ({ status, ok: status < 300, json: async () => body, text: async () => '' });
+  const reply = (status, body, opts = {}) => ({
+    status,
+    ok: status < 300,
+    redirected: !!opts.redirected,
+    json: async () => {
+      if (opts.badJson) throw new SyntaxError('Unexpected token <');
+      return body;
+    },
+    text: async () => '',
+  });
   const fetch = async (url, opt = {}) => {
     asked.push((opt.method || 'GET') + ' ' + url);
-    if (url === '/apps/orrery/api/version') return reply(orrery.up ? 200 : 404, {});
+    if (url === '/apps/lattice/orrery-status') {
+      return orrery.status ? reply(200, orrery.status) : reply(404, {});
+    }
+    if (url === '/apps/orrery/api/version') {
+      return reply(orrery.up ? 200 : 404, {}, {
+        badJson: orrery.versionBadJson,
+        redirected: orrery.versionRedirected,
+      });
+    }
     const m = /^\/apps\/orrery\/api\/follow\?path=(.*)$/.exec(url);
     if (m) {
       // a slow answer, so an earlier page's status can land after a later one's
@@ -49,9 +67,15 @@ function boot(orrery, session = {}) {
     return reply(404, {});
   };
   const sessionStorage = session;
+  if (!sessionStorage.removeItem) {
+    Object.defineProperty(sessionStorage, 'removeItem', {
+      value(k) { delete sessionStorage[k]; },
+      enumerable: false,
+    });
+  }
   const window = {};
   vm.runInNewContext(src, {
-    window, sessionStorage, localStorage: {}, fetch,
+    window, sessionStorage, localStorage: local, fetch,
     setTimeout: (f, ms) => { delays.push(ms); return Promise.resolve().then(f); },
     document: { getElementById: () => null, createElement: (t) => new El(t), head: { append() {} } },
   });
@@ -146,6 +170,48 @@ const page = (text) => async () => ({ title: 'Trip to Lisbon', text });
   check('a slow read is asked after every 3 s for a minute, then every 30 s, and given up after half an hour',
     delays.slice(0, 20).every((d) => d === 3000) && delays.slice(20).every((d) => d === 30000)
       && total >= 29 * 60000 && total <= 31 * 60000, delays.length + ' polls, ' + total / 60000 + ' min');
+}
+{
+  const { api, asked } = boot({ up: true, status: { installed: false, used: false }, states: {} });
+  const el = new El('div'), box = new El('div');
+  await api.mount(el, 'trip', page(''), box);
+  check('orrery-status installed=false stays hidden and skips /apps/orrery/api/version',
+    box.hidden && !asked.some((u) => u.includes('/apps/orrery/api/version')), asked.join());
+}
+{
+  const { api, asked } = boot({ up: true, status: { installed: true, used: false }, states: {} });
+  const el = new El('div'), box = new El('div');
+  await api.mount(el, 'trip', page(''), box);
+  check('orrery installed but unconfigured/unused stays hidden for new users',
+    box.hidden && !asked.some((u) => u.includes('/follow')), asked.join());
+}
+{
+  const { api } = boot({ up: true, status: { installed: true, used: false }, states: { trip: ['none'] } }, {}, { latShowOrrery: '1' });
+  const el = new El('div'), box = new El('div');
+  await api.mount(el, 'trip', page(''), box);
+  await settle();
+  check('orrery opt-in localStorage.latShowOrrery reveals an installed unused orrery',
+    !box.hidden && el.textContent === 'Send to orrery', el.textContent);
+}
+{
+  const { api } = boot({ up: true, status: { installed: true, used: true }, states: { trip: ['none'] } });
+  const el = new El('div'), box = new El('div');
+  await api.mount(el, 'trip', page(''), box);
+  await settle();
+  check('orrery installed and used shows automatically',
+    !box.hidden && el.textContent === 'Send to orrery', el.textContent);
+}
+{
+  const { api } = boot({ up: true, versionBadJson: true, states: {} });
+  const el = new El('div'), box = new El('div');
+  await api.mount(el, 'trip', page(''), box);
+  check('non-JSON 200 response from /apps/orrery/api/version stays hidden', box.hidden);
+}
+{
+  const { api } = boot({ up: true, versionRedirected: true, states: {} });
+  const el = new El('div'), box = new El('div');
+  await api.mount(el, 'trip', page(''), box);
+  check('redirected 200 response from /apps/orrery/api/version stays hidden', box.hidden);
 }
 
 check.done();

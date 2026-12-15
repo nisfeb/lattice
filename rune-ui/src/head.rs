@@ -51,6 +51,7 @@ pub struct Tab {
 
 /// The tabs, in the web client's order: files, knowledge, search and
 /// bookmarks. `showing` is the one in front.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn tabs(showing: Half, pages: usize, knows: usize) -> [Tab; 4] {
     let n = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let tab = |what, key, name, keys, icon, said| Tab { what, key, name, keys, icon, on: showing == what, said };
@@ -60,6 +61,13 @@ pub fn tabs(showing: Half, pages: usize, knows: usize) -> [Tab; 4] {
         tab(Half::Search, "half-search", "Search", Some("Ctrl+Shift+F"), &SEARCH, "Search".to_owned()),
         tab(Half::Marks, "half-marks", "Bookmarks", None, &MARK, "Bookmarks".to_owned()),
     ]
+}
+
+/// The visible tabs for the left pane. Knowledge is hidden from the initial
+/// view for new users (zero memories and `show_know` off) unless active.
+pub fn visible_tabs(showing: Half, pages: usize, knows: usize, show_know: bool) -> Vec<Tab> {
+    let keep_know = show_know || knows > 0 || showing == Half::Knowledge;
+    tabs(showing, pages, knows).into_iter().filter(|t| keep_know || t.what != Half::Knowledge).collect()
 }
 
 /// What a press on a tool does.
@@ -225,5 +233,14 @@ mod tests {
         assert_eq!(sort_key("docs/guide/intro", "guide/intro"), "guide/intro");
         // a given name with a slash in it is still not the key
         assert_eq!(sort_key("a/b", "either/or"), "b");
+    }
+
+    #[test]
+    fn knowledge_tab_is_hidden_for_new_users_and_shown_when_enabled_or_populated() {
+        let keys = |v: Vec<Tab>| v.into_iter().map(|t| t.key).collect::<Vec<_>>();
+        assert_eq!(keys(visible_tabs(Half::Files, 0, 0, false)), ["half-pages", "half-search", "half-marks"]);
+        assert_eq!(keys(visible_tabs(Half::Files, 0, 0, true)), ["half-pages", "half-memory", "half-search", "half-marks"]);
+        assert_eq!(keys(visible_tabs(Half::Files, 0, 1, false)), ["half-pages", "half-memory", "half-search", "half-marks"]);
+        assert_eq!(keys(visible_tabs(Half::Knowledge, 0, 0, false)), ["half-pages", "half-memory", "half-search", "half-marks"]);
     }
 }

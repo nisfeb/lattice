@@ -221,4 +221,35 @@
     (expect-eq !>(~) !>((travel-token:lo (pairs:enjs:format ~[['token' n+'1']]))))
     (expect-eq !>(~) !>((travel-token:lo s+'pk.abc')))
   ==
+++  test-world-has-text
+  ;:  weld
+    (expect-eq !>(|) !>((world-has-text:lo ~)))
+    (expect-eq !>(|) !>((world-has-text:lo `(need (de:json:html '{}')))))
+    (expect-eq !>(|) !>((world-has-text:lo `(need (de:json:html '{"text":""}')))))
+    (expect-eq !>(|) !>((world-has-text:lo `(need (de:json:html '{"text":123}')))))
+    (expect-eq !>(&) !>((world-has-text:lo `(need (de:json:html '{"text":"today"}')))))
+  ==
+++  test-orrery-used
+  ;:  weld
+    ::  uninstalled is never used even if stale flags were set
+    (expect-eq !>(|) !>((orrery-used:lo | & & & & & &)))
+    ::  installed with no signals stays hidden
+    (expect-eq !>(|) !>((orrery-used:lo & | | | | | |)))
+    ::  any single signal marks orrery as used
+    (expect-eq !>(&) !>((orrery-used:lo & & | | | | |)))
+    (expect-eq !>(&) !>((orrery-used:lo & | & | | | |)))
+    (expect-eq !>(&) !>((orrery-used:lo & | | & | | |)))
+    (expect-eq !>(&) !>((orrery-used:lo & | | | & | |)))
+    (expect-eq !>(&) !>((orrery-used:lo & | | | | & |)))
+    (expect-eq !>(&) !>((orrery-used:lo & | | | | | &)))
+  ==
+++  test-orrery-status-json
+  ;:  weld
+    %+  expect-eq  !>('{"installed":false,"used":false}')
+    !>((en:json:html (orrery-status-json:lo | &)))
+    %+  expect-eq  !>('{"installed":true,"used":false}')
+    !>((en:json:html (orrery-status-json:lo & |)))
+    %+  expect-eq  !>('{"installed":true,"used":true}')
+    !>((en:json:html (orrery-status-json:lo & &)))
+  ==
 --

@@ -1162,7 +1162,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   const ACTIONS = [];
   const action = (a) => { ACTIONS.push(a); };
   const actionHome = (id) => document.querySelector('[data-action="' + CSS.escape(id) + '"]');
-  const clickAction = (id, name, home, keys) => action({ id, name, home, keys,
+  const clickAction = (id, name, home, keys, when) => action({ id, name, home, keys, when,
     run: () => { const b = actionHome(id); if (b) b.click(); } });
 
   const PANES = {
@@ -1229,10 +1229,36 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     }
   });
 
+  let knowForced = false;
+  let knowPopulated = false;
+  try { if (localStorage.latHasKnow === '1') knowPopulated = true; } catch {}
+  function knowShown() {
+    if (knowForced || knowPopulated) return true;
+    try { if (localStorage.latShowKnow === '1') return true; } catch {}
+    try { if (new URLSearchParams(location.search).get('view') === 'know') return true; } catch {}
+    return false;
+  }
+  function syncKnowTab() {
+    const b = document.querySelector('#ltabs [data-pt="know"]');
+    if (!b) return;
+    const show = knowShown();
+    b.hidden = !show;
+    if (!show && paneShows('l', 'know')) paneTab('l', 'files');
+  }
+  function setKnowPopulated(has) {
+    knowPopulated = !!has;
+    try { localStorage.latHasKnow = knowPopulated ? '1' : '0'; } catch {}
+    syncKnowTab();
+  }
+  function revealKnow() {
+    knowForced = true;
+    syncKnowTab();
+  }
   const TABKEY = { l: 'appLTab', r: 'appRTab' };
   const TABDEF = { l: 'files', r: 'page' };
   function paneTab(side, id) {
     if (!PANES[side].some((p) => p[0] === id)) id = TABDEF[side];
+    if (side === 'l' && id === 'know' && !knowShown()) id = TABDEF[side];
     for (const b of document.querySelectorAll('#' + side + 'tabs [data-pt]')) {
       const on = b.dataset.pt === id;
       b.classList.toggle('on', on);
@@ -1283,6 +1309,13 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       b.onclick = () => paneTab(side, b.dataset.pt);
     paneTab(side, localStorage[TABKEY[side]]);
   }
+  syncKnowTab();
+  window.addEventListener('storage', (e) => {
+    if (!e.key || e.key === 'latHasKnow') {
+      try { knowPopulated = localStorage.latHasKnow === '1'; } catch {}
+    }
+    if (!e.key || e.key === 'latShowKnow' || e.key === 'latHasKnow') syncKnowTab();
+  });
   $('treet').onclick = () => paneOpen('l');
   $('ctlt').onclick = () => paneOpen('r');
   paintPanes();
@@ -1378,7 +1411,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       addEventListener(ev, tipHide, true);
   }
 
-  window.latShell = { paneTab, paneOpen, ribbonAdd, drawer };
+  window.latShell = { paneTab, paneOpen, ribbonAdd, drawer, knowShown, syncKnowTab, setKnowPopulated, revealKnow };
 
 // ── src/15-dialog.js ──────────────────────────────────────────────────────
   let dlg, dlgMsg, dlgIn, dlgSel, dlgOpts, dlgKind;
@@ -3774,8 +3807,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
 
   let paletteOpen = () => {};
 
-  ribbonAdd({ id: 'brief', icon: 'cal', name: "Today's brief", run: (ev) => openBrief(ev) });
-  ribbonAdd({ id: 'browser', icon: 'globe', name: 'Browser', run: () => browseIn() });
+  ribbonAdd({ id: 'brief', icon: 'cal', name: "Today's page", run: (ev) => openBrief(ev) });
   ribbonAdd({ id: 'forum', icon: 'forum', name: 'Forum', run: () => toolOpen('forum') });
   ribbonAdd({ id: 'inbox', icon: 'inbox', name: 'Inbox', run: () => toolOpen('inbox') });
   ribbonAdd({ id: 'access', icon: 'key', name: 'Access & groups', run: () => toolOpen('access') });
@@ -6236,6 +6268,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       }
     }
     if (!lastRev && typeof d.since === 'string') noteRev(d.since);
+    if (typeof d.has_know === 'boolean' && typeof setKnowPopulated === 'function') setKnowPopulated(d.has_know);
     const first = !nodes.length;
     nodes = d.nodes;
     if (scadG) scadG.forget();
@@ -11743,6 +11776,12 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       return { title: (n && n.dname) || path.split('/').pop(), text: src.value };
     }, sec);
   }
+  window.addEventListener('storage', (e) => {
+    if (!e.key || e.key === 'latShowOrrery') {
+      if (window.LatticeOrrery && LatticeOrrery.reset) LatticeOrrery.reset();
+      orreryShow();
+    }
+  });
 
 // ── src/75-move.js ────────────────────────────────────────────────────────
   const dropPruned = (j) => {
@@ -12949,7 +12988,14 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     }, 300);
   };
   const bumped = () => revBumped('');
-  const knowBumped = () => { if (knowLive()) bumped(); };
+  const knowBumped = () => {
+    if (knowLive()) bumped();
+    else if (!knowShown()) {
+      fetch(api + '/know-status').then((r) => (r.ok ? r.json() : null))
+        .then((d) => { if (d && typeof d.has_know === 'boolean') setKnowPopulated(d.has_know); })
+        .catch(() => {});
+    }
+  };
   let cmBeaconTimer = null;
   const commentBumped = () => {
     clearTimeout(cmBeaconTimer);
@@ -13140,6 +13186,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     knowKeys = d.keys;
     knowAt = at;
     knowHave = true;
+    if (typeof setKnowPopulated === 'function') setKnowPopulated(knowKeys.length > 0);
     renderKnowChips();
     renderKnowTree();
     coreNote();
@@ -13381,6 +13428,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const k = knowEntry(key);
     if (k) k.bytes = sent.length;
     else knowKeys.push({ key, tags: [], updated: '', bytes: sent.length });
+    if (typeof setKnowPopulated === 'function') setKnowPopulated(knowKeys.length > 0);
     renderKnowChips();
     renderKnowTree();
     flushPending();
@@ -13399,6 +13447,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     st('memory deleted (restorable via know-restore)');
     knowGen++;
     knowKeys = knowKeys.filter((x) => x.key.replace(/^\//, '') !== doomed);
+    if (typeof setKnowPopulated === 'function') setKnowPopulated(knowKeys.length > 0);
     recentsDrop('know', doomed);
     renderKnowChips();
     renderKnowTree();
@@ -13406,6 +13455,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
 
   function setMode(m) {
     mode = m;
+    if (m === 'know' && typeof revealKnow === 'function') revealKnow();
     curKind = null;
     exitGrub();                      // Save must stop pointing at an app file
     exitRev();                       // else readOnly leaks into the memory editor
@@ -13518,9 +13568,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     $('ktrash').setAttribute('aria-pressed', on ? 'true' : 'false');
     if (on) loadTrash();
   };
-  clickAction('knew', 'New memory', 'Knowledge toolbar');
-  clickAction('ktidy', 'Tidy memories', 'Knowledge toolbar');
-  clickAction('ktrash', 'Memory trash', 'Knowledge toolbar');
+  clickAction('knew', 'New memory', 'Knowledge toolbar', undefined, knowShown);
+  clickAction('ktidy', 'Tidy memories', 'Knowledge toolbar', undefined, knowShown);
+  clickAction('ktrash', 'Memory trash', 'Knowledge toolbar', undefined, knowShown);
 
 // ── src/95s-skills.js ─────────────────────────────────────────────────────
   const skWrap = document.createElement('div');
@@ -13545,7 +13595,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     load: () => skReady().then((k) => k.show(skWrap, { api, st, ask, askConfirm, askDanger, md: mdToHtml }),
       () => st('skills.js did not load', false)) };
   $('kskills').onclick = () => toolOpen('skills');
-  clickAction('kskills', 'Skills', 'Knowledge toolbar');
+  clickAction('kskills', 'Skills', 'Knowledge toolbar', undefined, knowShown);
 
 // ── src/96-deskmenu.js ────────────────────────────────────────────────────
   if (window.__TAURI__ && window.__LATTICE_FILE_MENU__) {
@@ -13663,7 +13713,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     };
     mitem('mb-new', 'plus', 'New page', () => newBlank());
     mitem('mb-search', 'search', 'Search', () => qOpen());
-    mitem('mb-brief', 'cal', "Today's brief", (ev) => openBrief(ev));
+    mitem('mb-brief', 'cal', "Today's page", (ev) => openBrief(ev));
     const tabsw = mitem('mtabsw', 'tabs', 'Open tabs', () => {
       if (sheet.hidden) sheetPaint();
       sheet.hidden = !sheet.hidden;

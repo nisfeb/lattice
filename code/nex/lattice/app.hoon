@@ -2876,7 +2876,8 @@
         ;<  recent=(list [pax=path prev=@t])  bind:m  (read-recent 10)
         ;<  bms=bookmarks:lb  bind:m  read-bookmarks
         ;<  kes=(map path know-entry:lk)  bind:m  read-know-map
-        (send-view-long eyre-id (render-page (weld "urb://" (scow %p our)) (keep-url sb "beacon/rev") rv (home-index-html our recent bms (know-quick-html:lkv kes 6))))
+        =/  khtml=(unit tape)  ?~(kes ~ `(know-quick-html:lkv kes 6))
+        (send-view-long eyre-id (render-page (weld "urb://" (scow %p our)) (keep-url sb "beacon/rev") rv (home-index-html our recent bms khtml)))
       =/  ttl=tape  (trip (page-title-of u.home 'lattice'))
       %+  send-view-long  eyre-id
       (render-page-titled (weld "urb://" (scow %p our)) (keep-url sb "beacon/rev") rv ttl (render-gmi u.home))
@@ -5541,6 +5542,37 @@
     (send-ok eyre-id)
       [%'GET' %settings]
     (send-view eyre-id (render-page-titled "" "" "" "settings" settings-html))
+  ::  orrery-status: whether orrery is installed and configured/used on this
+  ::  ship, so the UI hides orrery controls when unconfigured or unused.
+      [%'GET' %'orrery-status']
+    ?^  key  (send-err eyre-id 403 'outside this key\'s scope')
+    ;<  base=(unit path)  bind:m  orrery-base
+    ?~  base
+      (send-json eyre-id (orrery-status-json:lo | |))
+    ;<  wj=(unit json)  bind:m  orrery-world
+    ;<  bs=(list @ta)   bind:m  (orrery-days %briefs)
+    ;<  rs=(list @ta)   bind:m  (orrery-days %reviews)
+    ;<  mv=(unit view:nexus)  bind:m  (peek-soft:io [%& %& u.base %'map.json'] ~)
+    ;<  tk=(unit @t)    bind:m  orrery-map-token
+    ;<  sy=(map @t [at=@t hash=(unit @uv)])  bind:m  read-journal-synced
+    =/  used=?
+      %:  orrery-used:lo
+        &
+        (world-has-text:lo wj)
+        ?=(^ bs)
+        ?=(^ rs)
+        ?=([~ %file *] mv)
+        ?=(^ tk)
+        !=(~ sy)
+      ==
+    (send-json eyre-id (orrery-status-json:lo & used))
+  ::  know-status: whether the private memory store has any entries, so the web
+  ::  reader hamburger menu and live sync keep Knowledge visible for existing
+  ::  users without loading the whole memory list.
+      [%'GET' %'know-status']
+    ?^  key  (send-err eyre-id 403 'outside this key\'s scope')
+    ;<  hk=?  bind:m  has-know
+    (send-json eyre-id (pairs:enjs:format ~[['has_know' b+hk]]))
   ::  maps: whether a Mapbox token is set, and the tile route's limits.
   ::  The token itself is never in any answer (+map-token).
       [%'GET' %'tile-status']
@@ -13626,14 +13658,15 @@
   ::  body a client skips on the strength of it is still checked against
   ::  the node's own rev, so the token only saves bytes.
   =/  tok=json  s+?.(?=([%n *] rev) '0' p.rev)
+  ;<  hk=?  bind:m  has-know
   ;<  sn=view:nexus  bind:m  (peek:fio (rv up /page) ~)
   ?.  ?=([%ball *] sn)
-    (pure:m (pairs:enjs:format ~[['nodes' a+~] ['rev' rev] ['since' tok] ['page_only_del' b+&]]))
+    (pure:m (pairs:enjs:format ~[['nodes' a+~] ['rev' rev] ['since' tok] ['page_only_del' b+&] ['has_know' b+hk]]))
   ;<  [b=ball:tarball w=wave:nexus]  bind:m  (with-links ball.sn wave.sn)
   =/  nodes=(list [pax=path j=json])  (dump-walk b w ~ since)
   =/  srt  (sort nodes |=([a=[pax=path *] b=[pax=path *]] (aor pax.a pax.b)))
   =/  js=(list json)  (turn srt |=([* j=json] j))
-  (pure:m (pairs:enjs:format ~[['nodes' a+js] ['rev' rev] ['since' tok] ['page_only_del' b+&]]))
+  (pure:m (pairs:enjs:format ~[['nodes' a+js] ['rev' rev] ['since' tok] ['page_only_del' b+&] ['has_know' b+hk]]))
 ::  +since-arg: a ?since= token (the digits of a @da) as the date it names.
 ::  Anything else is no token, so a garbled one costs a full dump.
 ++  since-arg
@@ -14324,6 +14357,15 @@
   ;<  seen=view:nexus  bind:m  (peek:fio [%| 2 %| /know/vault] ~)
   ?.  ?=([%ball *] seen)  (pure:m ~)
   (pure:m (collect-entries ~ ball.seen))
+::  +has-know: %.y if the know vault has at least one readable entry,
+::  short-circuiting without unpacking entry vases.
+++  has-know
+  =/  m  (fiber:fiber:nexus ,?)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  seen=view:nexus  bind:m  (peek:fio (rv up /know/vault) ~)
+  ?.  ?=([%ball *] seen)  (pure:m %.n)
+  (pure:m (ball-has-know ball.seen))
 ::  +know-one: one entry by key, one peek, ~ when absent or unreadable.
 ++  know-one
   |=  key=path
@@ -19121,7 +19163,7 @@
     "<span class=\"hamw\"><button type=\"button\" id=\"ham\" title=\"menu\">&#9776;</button>"
     "<div id=\"hammenu\" hidden>"
     "<a href=\"/apps/lattice/app\">&#9998; editor</a>"
-    "<a href=\"/apps/lattice/know\">&#9670; knowledge</a>"
+    "<a id=\"hamknow\" href=\"/apps/lattice/know\" hidden>&#9670; knowledge</a>"
     "<a href=\"/apps/lattice/marks\">&#9733; bookmarks</a>"
     "<a href=\"/apps/lattice/forum\">&#9993; forum</a>"
     "<a href=\"/apps/lattice/settings\">&#9881; settings</a>"
@@ -21631,7 +21673,7 @@
 ++  nav-script
   ^-  tape
   %-  trip
-  '<script>(function(){var b=document.getElementById("navb"),f=document.getElementById("navf");var h=document.getElementById("ham"),m=document.getElementById("hammenu");if(h&&m){h.addEventListener("click",function(e){e.preventDefault();e.stopPropagation();m.hidden=!m.hidden});document.addEventListener("click",function(){m.hidden=true})}if(!b||!f)return;var ents=[],pos=-1;try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}var prev=+(sessionStorage.latNavPos||-1);var st=history.state&&typeof history.state.latI==="number"?history.state.latI:null;if(st!==null&&st<ents.length){pos=st}else if(prev>=0&&ents[prev]===location.href){pos=prev;history.replaceState({latI:pos},"")}else{ents=ents.slice(0,prev+1);ents.push(location.href);if(ents.length>400){ents=[location.href]}pos=ents.length-1;history.replaceState({latI:pos},"")}try{sessionStorage.latNav=JSON.stringify(ents);sessionStorage.latNavPos=String(pos)}catch(e){}function sync(){var si=history.state&&typeof history.state.latI==="number"?history.state.latI:pos;pos=si;try{sessionStorage.latNavPos=String(pos)}catch(e){}if(pos>0){b.removeAttribute("disabled")}else{b.setAttribute("disabled","")}if(pos<ents.length-1){f.removeAttribute("disabled")}else{f.setAttribute("disabled","")}}sync();window.addEventListener("pageshow",function(ev){if(ev.persisted){try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}sync()}});b.addEventListener("click",function(){history.back()});f.addEventListener("click",function(){history.forward()})})();</script>'
+  '<script>(function(){var b=document.getElementById("navb"),f=document.getElementById("navf");var h=document.getElementById("ham"),m=document.getElementById("hammenu");var hk=document.getElementById("hamknow");if(hk){var dh=document.querySelector("[data-has-know]");var dhk=!!(dh&&dh.getAttribute("data-has-know")==="1");if(dh){try{localStorage.latHasKnow=dhk?"1":"0";sessionStorage.latKnowChk="1"}catch(e){}}function sk(){var show=dhk||location.pathname.indexOf("/apps/lattice/know")===0;try{if(localStorage.latShowKnow==="1"||localStorage.latHasKnow==="1")show=true}catch(e){}hk.hidden=!show}sk();addEventListener("storage",function(ev){if(!ev.key||ev.key==="latShowKnow"||ev.key==="latHasKnow")sk()});var kc=null;try{kc=sessionStorage.latKnowChk}catch(e){}if(!dh&&kc!=="1"){addEventListener("load",function(){fetch("/apps/lattice/know-status").then(function(r){return r.ok?r.json():null}).then(function(d){if(!d||typeof d.has_know!=="boolean")return;try{localStorage.latHasKnow=d.has_know?"1":"0";sessionStorage.latKnowChk="1"}catch(e){}sk()}).catch(function(){})})}}if(h&&m){h.addEventListener("click",function(e){e.preventDefault();e.stopPropagation();m.hidden=!m.hidden});document.addEventListener("click",function(){m.hidden=true})}if(!b||!f)return;var ents=[],pos=-1;try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}var prev=+(sessionStorage.latNavPos||-1);var st=history.state&&typeof history.state.latI==="number"?history.state.latI:null;if(st!==null&&st<ents.length){pos=st}else if(prev>=0&&ents[prev]===location.href){pos=prev;history.replaceState({latI:pos},"")}else{ents=ents.slice(0,prev+1);ents.push(location.href);if(ents.length>400){ents=[location.href]}pos=ents.length-1;history.replaceState({latI:pos},"")}try{sessionStorage.latNav=JSON.stringify(ents);sessionStorage.latNavPos=String(pos)}catch(e){}function sync(){var si=history.state&&typeof history.state.latI==="number"?history.state.latI:pos;pos=si;try{sessionStorage.latNavPos=String(pos)}catch(e){}if(pos>0){b.removeAttribute("disabled")}else{b.setAttribute("disabled","")}if(pos<ents.length-1){f.removeAttribute("disabled")}else{f.setAttribute("disabled","")}}sync();window.addEventListener("pageshow",function(ev){if(ev.persisted){try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}sync()}});b.addEventListener("click",function(){history.back()});f.addEventListener("click",function(){history.forward()})})();</script>'
 ::  +busy-script: the reader's loading line, and no second send of a form.
 ::  A link followed or a form sent draws a 2px accent streak along the top
 ::  of the page once the wait has run 180 ms (a quick answer never flashes
@@ -22198,9 +22240,11 @@
     "<span class=\"muted\">modal editing: Esc for normal, i to insert, :w to save.</span></p>"
     "<p><label for=\"wrapdef\"><input type=\"checkbox\" id=\"wrapdef\"> Wrap long lines by default</label></p>"
     "<p><label for=\"autosave\"><input type=\"checkbox\" id=\"autosave\"> Autosave pages</label> "
-    "<span class=\"muted\">pages and memories save two seconds after you stop typing. Off: pages and memories save only when you save them (Ctrl+S, the phone save button, or :w in vim). Closing a tab or leaving the editor asks about unsaved text. App files always wait for Ctrl+S.</span></p></section>"
+    "<span class=\"muted\">pages and memories save two seconds after you stop typing. Off: pages and memories save only when you save them (Ctrl+S, the phone save button, or :w in vim). Closing a tab or leaving the editor asks about unsaved text. App files always wait for Ctrl+S.</span></p>"
+    "<p><label for=\"showknow\"><input type=\"checkbox\" id=\"showknow\"> Show Knowledge tab</label> "
+    "<span class=\"muted\">agent memory store and skills in the sidebar.</span></p></section>"
     %-  trip
-    '<script>(function(){function bind(id,k,on){var e=document.getElementById(id);function rd(){var v=null;try{v=localStorage.getItem(k)}catch(x){}e.checked=on?v!=="0":v==="1"}rd();e.onchange=function(){try{localStorage.setItem(k,e.checked?"1":"0")}catch(x){}};addEventListener("storage",function(ev){if(!ev.key||ev.key===k)rd()})}bind("vimsel","edVim",false);bind("wrapdef","appWrap",true);bind("autosave","latAutosave",true)})();</script>'
+    '<script>(function(){function bind(id,k,on){var e=document.getElementById(id);function rd(){var v=null;try{v=localStorage.getItem(k)}catch(x){}e.checked=on?v!=="0":v==="1"}rd();e.onchange=function(){try{localStorage.setItem(k,e.checked?"1":"0")}catch(x){}};addEventListener("storage",function(ev){if(!ev.key||ev.key===k)rd()})}bind("vimsel","edVim",false);bind("wrapdef","appWrap",true);bind("autosave","latAutosave",true);bind("showknow","latShowKnow",false)})();</script>'
     ::  publishing: the share dialog (15-dialog.js) skips its question once
     ::  "do not ask again" is ticked, and this is the way back. The button
     ::  shows only while that key is set.
@@ -22319,7 +22363,7 @@
     ::  set and never shows it (+map-token).
     "<section class=\"st-panel\" id=\"maps\">"
     "<h2>Map tiles</h2>"
-    "<p class=\"muted\">Map pages draw their features on Mapbox's base maps. Your ship fetches each tile with your own Mapbox token and passes it on without keeping it, so Mapbox sees your ship and not your browser. Each browser keeps the tiles it has seen for up to 30 days. With no token here, the one set in orrery is used. With neither, maps draw on a plain grid.</p>"
+    "<p class=\"muted\">Map pages draw their features on Mapbox's base maps. Your ship fetches each tile with your own Mapbox token and passes it on without keeping it, so Mapbox sees your ship and not your browser. Each browser keeps the tiles it has seen for up to 30 days. Without a token, maps draw on a plain grid.</p>"
     "<p id=\"mapst\" class=\"muted\">Checking&hellip;</p>"
     "<p class=\"bkrow\"><label for=\"maptok\">Mapbox token </label><input id=\"maptok\" type=\"password\" autocomplete=\"off\" spellcheck=\"false\" size=\"40\" style=\"font:inherit;color:inherit;background:transparent;border:1px solid #8886;border-radius:6px;padding:5px 8px\"> <button type=\"button\" id=\"mapsave\" class=\"btn\">Save</button> <button type=\"button\" id=\"mapclear\" class=\"btn\">Remove</button></p>"
     %-  trip
@@ -22332,6 +22376,10 @@
     "<h2>Advanced</h2>"
     "<p class=\"muted\">The explorer browses the files lattice keeps on your ship: each page's source, data and history, as grubbery stores them.</p>"
     "<p><a id=\"openexplorer\" class=\"btn\" href=\"/apps/lattice/x\" data-lat-tool=\"explorer\">Open explorer</a></p>"
+    "<p id=\"orrset\" hidden><label for=\"showorr\"><input type=\"checkbox\" id=\"showorr\"> Show Orrery integration</label> "
+    "<span class=\"muted\">show Send to orrery on pages while orrery is not yet active.</span></p>"
+    %-  trip
+    '<script>(function(){var p=document.getElementById("orrset"),cb=document.getElementById("showorr");function rd(){try{cb.checked=localStorage.getItem("latShowOrrery")==="1"}catch(x){cb.checked=false}}rd();cb.onchange=function(){try{localStorage.setItem("latShowOrrery",cb.checked?"1":"0");sessionStorage.removeItem("latOrrUp")}catch(x){}};addEventListener("storage",function(ev){if(!ev.key||ev.key==="latShowOrrery")rd()});fetch("/apps/lattice/orrery-status").then(function(r){return r.ok?r.json():null}).then(function(d){if(d&&d.installed&&(!d.used||cb.checked))p.hidden=false}).catch(function(){})})();</script>'
     "</section>"
     "</div></div>"
     ::  desktop only. The "This computer" tabs (Connection, Files,
@@ -22349,14 +22397,12 @@
     %-  trip
     '<script>(function(){var w=null;try{w=window.top}catch(x){}var t=w&&w.__TAURI__;if(!t||!t.core||!window.latSettings)return;if(w===window){location.replace("/apps/lattice/app?settings="+encodeURIComponent(location.hash.slice(1)||"appearance"));return}latSettings.desk({invoke:t.core.invoke,leave:function(go){return w.latLeaveThen?w.latLeaveThen(go):go()},older:function(s){if(w.latOpenManager)w.latOpenManager(s);else t.core.invoke("open_manager",{section:s})}});var p=document.getElementById("bksched");p.hidden=false;document.getElementById("bkschedbtn").onclick=function(){if(latSettings.show("backups"))window.scrollTo(0,0);else if(window.stGo)stGo("backups")}})();</script>'
   ==
-::  +home-index-html: the landing page. Always shows navigation (Editor,
-::  Browser, Knowledge) plus a live list of your programmable pages and any
-::  published pages, so an empty store is still a way in, not a dead end.
-::  The Browser card is the reader, this page. The explorer's one home is
-::  Settings > Advanced; a second way in here was its leak.
+::  +home-index-html: the landing page. Shows Editor + Recent and Bookmarks
+::  by default, and Knowledge + Recent memories only when the store has
+::  memories. The explorer's one home is Settings > Advanced.
 ::
 ++  home-index-html
-  |=  [our=@p recent=(list [pax=path prev=@t]) bms=bookmarks:lb know=tape]
+  |=  [our=@p recent=(list [pax=path prev=@t]) bms=bookmarks:lb know=(unit tape)]
   ^-  tape
   =/  ship=tape  (scow %p our)
   ::  under Editor: the 10 most recently edited pages, name + a preview, each
@@ -22378,11 +22424,11 @@
       ==
       `(list tape)`~["</ul>"]
     ==
-  ::  under Browser: the last 10 bookmarks. The title opens the saved url via the
-  ::  reader (which resolves the urb:// address back to the /x view).
+  ::  under Bookmarks: the last 10 bookmarks. The title opens the saved url via
+  ::  the reader (which resolves the urb:// address back to the /x view).
   =/  bm-list=tape
     ?~  bms
-      "<p class=\"muted\">No bookmarks yet &mdash; open a page in the Browser and hit &#9734;.</p>"
+      "<p class=\"muted\">No bookmarks yet. Open any page and hit &#9734;.</p>"
     %-  zing
     ;:  weld
       `(list tape)`~["<ul class=\"qlist\">"]
@@ -22395,28 +22441,36 @@
       ==
       `(list tape)`~["</ul>"]
     ==
+  =/  apps-open=tape
+    ?~  know  "<div class=\"apps\" data-has-know=\"0\">"
+    "<div class=\"apps\" data-has-know=\"1\">"
+  =/  know-col=tape
+    ?~  know  ""
+    ;:  weld
+      "<div class=\"col\">"
+      "<a class=\"appcard\" href=\"/apps/lattice/know\"><span class=\"ico\">&#128218;</span><strong>Knowledge</strong><span class=\"d\">The private memory store: tagged notes your assistant recalls and saves.</span></a>"
+      "<h3 class=\"qh\">Recent memories</h3>"
+      u.know
+      "</div>"
+    ==
   ;:  weld
     home-css
     "<h1>Lattice</h1>"
     "<p class=\"muted\">Programmable pages &amp; published notes &middot; "  ship
     " &middot; <a href=\"/apps/lattice/settings\">settings</a>"
     " &middot; <a href=\"/apps/lattice/forum\">forum</a></p>"
-    ::  two columns: each app card with its quick links below it.
-    "<div class=\"apps\">"
+    ::  columns: Editor + Recent, Bookmarks, and Knowledge (only when populated).
+    apps-open
     "<div class=\"col\">"
     "<a class=\"appcard\" href=\"/apps/lattice/app\"><span class=\"ico\">&#9998;</span><strong>Editor</strong><span class=\"d\">Create, organize, and edit your pages, notes, and files in a tree.</span></a>"
     "<h3 class=\"qh\">Recent</h3>"
     recent-list
     "</div>"
-    "<div class=\"col\"><a class=\"appcard\" href=\"/apps/lattice\"><span class=\"ico\">&#127760;</span><strong>Browser</strong><span class=\"d\">Read and explore content &mdash; your published pages and other ships via urb://.</span></a>"
+    "<div class=\"col\">"
     "<h3 class=\"qh\"><a href=\"/apps/lattice/marks\">Bookmarks &#8594;</a></h3>"
     bm-list
     "</div>"
-    "<div class=\"col\">"
-    "<a class=\"appcard\" href=\"/apps/lattice/know\"><span class=\"ico\">&#128218;</span><strong>Knowledge</strong><span class=\"d\">The private memory store &mdash; tagged notes your assistant recalls and saves.</span></a>"
-    "<h3 class=\"qh\">Recent memories</h3>"
-    know
-    "</div>"
+    know-col
     "</div>"
   ==
 ::  +remote-comment-box: the form that comments on ANOTHER ship's page.
@@ -22524,7 +22578,7 @@
     "<style>"  marks-css  "</style>"
     "<h1>Bookmarks</h1>"
     ?~  bms
-      "<p class=\"muted\">No bookmarks yet &mdash; open a page in the Browser and hit &#9734;.</p>"
+      "<p class=\"muted\">No bookmarks yet. Open any page and hit &#9734;.</p>"
     %+  weld
       "<input id=\"bmq\" type=\"search\" placeholder=\"search bookmarks\" autocomplete=\"off\">"
     groups
@@ -27518,6 +27572,21 @@
   |-
   ?~  kids  acc
   =.  acc  (~(uni by acc) (collect-entries (snoc base seg.i.kids) kid.i.kids))
+  $(kids t.kids)
+::  +ball-has-know: %.y if a know/vault ball holds at least one readable entry.
+++  ball-has-know
+  |=  b=ball:tarball
+  ^-  ?
+  =/  here=?
+    ?~  fil.b  %.n
+    =/  got  (~(get by contents.u.fil.b) entry-leaf:lk)
+    ?~  got  %.n
+    !(is-boom:tarball sang.u.got)
+  ?:  here  %.y
+  =/  kids=(list [seg=@ta kid=ball:tarball])  ~(tap by dir.b)
+  |-
+  ?~  kids  %.n
+  ?:  (ball-has-know kid.i.kids)  %.y
   $(kids t.kids)
 ::
 ::  ── the obelisk commons mirror (docs/obelisk-mirror.md) ─────────────

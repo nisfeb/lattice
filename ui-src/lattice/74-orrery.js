@@ -16,3 +16,9 @@
       return { title: (n && n.dname) || path.split('/').pop(), text: src.value };
     }, sec);
   }
+  window.addEventListener('storage', (e) => {
+    if (!e.key || e.key === 'latShowOrrery') {
+      if (window.LatticeOrrery && LatticeOrrery.reset) LatticeOrrery.reset();
+      orreryShow();
+    }
+  });

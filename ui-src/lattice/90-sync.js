@@ -189,7 +189,14 @@
     }, 300);
   };
   const bumped = () => revBumped('');
-  const knowBumped = () => { if (knowLive()) bumped(); };
+  const knowBumped = () => {
+    if (knowLive()) bumped();
+    else if (!knowShown()) {
+      fetch(api + '/know-status').then((r) => (r.ok ? r.json() : null))
+        .then((d) => { if (d && typeof d.has_know === 'boolean') setKnowPopulated(d.has_know); })
+        .catch(() => {});
+    }
+  };
   // comments never bump /rev (apply-comment stamps only /beacon/comments), so
   // a foreign comment used to reach the badge only by accident, on whatever
   // next refreshAll a focus or poll happened to trigger. Give it the same
