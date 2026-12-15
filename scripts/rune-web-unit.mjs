@@ -158,6 +158,8 @@ await test('app.hoon wires Rune as default tile, PWA start_url, SW cache, Settin
   const appHoon = readFileSync(join(ROOT, 'code', 'nex', 'lattice', 'app.hoon'), 'utf8');
   assert.match(appHoon, /href\+s\+default-ui-href:lrn/, 'tile.json grub uses default-ui-href:lrn');
   assert.match(appHoon, /"start_url":"\/apps\/lattice\/rune"/, 'manifest-json start_url is /apps/lattice/rune');
+  assert.match(appHoon, /\['off' b\+&\]/, 'rune-drop persists opt-out flag in /rune/state.json');
+  assert.match(appHoon, /\['off' b\+\|\]/, 'rune-install clears opt-out flag in /rune/state.json');
   assert.match(appHoon, /"id":"\/apps\/lattice"/, 'manifest-json keeps stable PWA id');
   assert.match(appHoon, /"scope":"\/apps\/lattice"/, 'manifest-json keeps scope');
   assert.match(appHoon, /k!=="lattice-rune"/, 'sw-js preserves lattice-rune cache on activate');
@@ -449,6 +451,44 @@ await test('falls back cleanly when runtime is not installed and no source is co
   });
   assert.equal(await bootMod.runBoot(h.env), 'fallback-uninstalled');
   assert.deepEqual(h.redirects, ['/apps/lattice/app?name=welcome']);
+});
+
+await test('honors uninstall opt-out (off: true) without auto-reinstalling on visit', async () => {
+  const fallback = makeEnv({
+    search: '?name=welcome',
+    onFetch(url) {
+      if (url === '/apps/lattice/rune-status') {
+        return makeResp({ pin: '1.0.61', have: null, busy: false, source: true, off: true, files: null, error: null });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  assert.equal(await bootMod.runBoot(fallback.env), 'fallback-uninstalled');
+  assert.deepEqual(fallback.redirects, ['/apps/lattice/app?name=welcome']);
+  assert.equal(fallback.fetches.filter((f) => f.url === '/apps/lattice/rune-install').length, 0);
+
+  let statusCalls = 0;
+  const explicit = makeEnv({
+    search: '?ui=rune',
+    onFetch(url, opts) {
+      if (url === '/apps/lattice/rune-status') {
+        statusCalls++;
+        if (statusCalls === 1) return makeResp({ pin: '1.0.61', have: null, busy: false, source: true, off: true, files: null, error: null });
+        return makeResp({ pin: '1.0.61', have: '1.0.61', busy: false, source: true, off: false, files: { 'app.js': 'a3', 'app_bg.wasm': 'b3' }, error: null });
+      }
+      if (url === '/apps/lattice/rune-install' && opts.method === 'POST') return makeResp({ ok: true });
+      if (url === '/apps/lattice/rune/app_bg.wasm?h=b3') return makeResp(Buffer.from('\0asm'));
+      throw new Error('unexpected ' + url);
+    },
+  });
+  assert.equal(await bootMod.runBoot(explicit.env), 'uninstalled');
+  assert.equal(explicit.redirects.length, 0);
+  assert.equal(explicit.fetches.filter((f) => f.url === '/apps/lattice/rune-install').length, 0);
+  assert.match(explicit.statuses[0].text, /uninstalled/);
+  assert.equal(explicit.statuses[0].opts.retryLabel, 'Install');
+  assert.equal(typeof explicit.statuses[0].opts.retry, 'function');
+  assert.equal(await explicit.statuses[0].opts.retry(), 'booted');
+  assert.equal(explicit.fetches.filter((f) => f.url === '/apps/lattice/rune-install').length, 1);
 });
 
 await test('redirects to /~/login on 401/403 from rune-status', async () => {

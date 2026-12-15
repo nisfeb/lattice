@@ -147,7 +147,7 @@ export async function runBoot(env) {
   };
 
   const launch = async (st) => {
-    if (st.source && !st.override && st.pin && st.have !== st.pin && !st.busy && !st.error) {
+    if (st.source && !st.override && !st.off && st.pin && st.have !== st.pin && !st.busy && !st.error) {
       env.fetch('/apps/lattice/rune-install', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
     }
     show('Starting Lattice…', { showClassic: false });
@@ -191,18 +191,30 @@ export async function runBoot(env) {
     if (!first.auth) return 'login';
     const st = first.data;
     if (isInstalled(st)) return await launch(st);
-    if (st.source) {
+    if (st.source && !st.off) {
       if (st.error && !st.busy) {
         show(`Could not install the new Lattice UI: ${st.error}`, { showClassic: true, retry: () => installAndWait(false) });
         return 'install-error';
       }
       return await installAndWait(!!st.busy);
     }
-    if (allowAutoFallback) {
+    if (st.off && st.busy) {
+      return await installAndWait(true);
+    }
+    if (allowAutoFallback && uiParam !== 'rune') {
       loc.replace(classic);
       return 'fallback-uninstalled';
     }
-    show('The new Lattice UI runtime is not installed on this ship yet.', { showClassic: true });
+    show(
+      st.off
+        ? 'The new Lattice UI runtime was uninstalled on this ship.'
+        : 'The new Lattice UI runtime is not installed on this ship yet.',
+      {
+        showClassic: true,
+        retry: st.source ? () => installAndWait(false) : undefined,
+        retryLabel: st.off ? 'Install' : 'Retry',
+      },
+    );
     return 'uninstalled';
   } catch (err) {
     show(`Could not start Lattice: ${err && err.message ? err.message : String(err)}`, {
@@ -235,7 +247,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined' && !window.
         const b = document.createElement('button');
         b.type = 'button';
         b.id = 'retry';
-        b.textContent = 'Retry';
+        b.textContent = opts.retryLabel || 'Retry';
         b.onclick = () => opts.retry();
         actionsEl.append(b);
         any = true;

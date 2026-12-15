@@ -480,6 +480,8 @@ jobs:
           git diff --exit-code code/nex/lattice/ui-app/sheet.js ui-src/sheet/vendor/LICENSES
           node --check code/nex/lattice/ui-app/sheet.js
           node scripts/sheet-unit.mjs
+          node scripts/sheet-view-unit.mjs
+          node scripts/sheet-refresh-unit.mjs
       # map.js is the map editor for geojson pages (ui-src/map/): Leaflet,
       # lattice's own drawing tools and the page core. Rebuilt and diffed
       # like sheet.js. build-map.mjs fails over its budget (240 KB raw, 72

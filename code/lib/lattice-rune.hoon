@@ -224,13 +224,22 @@
     $(old t.old)
   $(old t.old, seen (~(put in seen) fil.i.old), out [fil.i.old out])
 ::  +should-auto-install: whether a ship should kick off /rune-job/install
-::  on startup. Installs when nothing is installed; only auto-updates an
-::  existing install when using the pinned source (not a source.json
-::  override, whose manifest version may legitimately differ from +rune-ver).
+::  on startup. Installs when nothing is installed unless the owner opted
+::  out via Uninstall (opt-out=&); only auto-updates an existing install
+::  when using the pinned source (not a source.json override, whose
+::  manifest version may legitimately differ from +rune-ver).
 ++  should-auto-install
-  |=  [has-source=? is-override=? busy=? have=(unit @t) pin=@t has-err=?]
+  |=  $:  has-source=?
+          is-override=?
+          busy=?
+          have=(unit @t)
+          pin=@t
+          has-err=?
+          opt-out=?
+      ==
   ^-  ?
   ?.  has-source  |
+  ?:  opt-out  |
   ?:  busy  |
   ?:  has-err  |
   ?~  have  &
@@ -247,6 +256,7 @@
           busy=?
           has-source=?
           is-override=?
+          opt-out=?
       ==
   ^-  json
   %-  pairs:enjs:format
@@ -258,6 +268,7 @@
       ['busy' b+busy]
       ['source' b+has-source]
       ['override' b+is-override]
+      ['off' b+opt-out]
       ['defaultHref' s+default-ui-href]
       ['classicHref' s+classic-ui-href]
   ==

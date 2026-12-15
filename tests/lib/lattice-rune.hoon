@@ -133,24 +133,34 @@
 ++  test-should-auto-install
   ;:  weld
     ::  no source -> never install
-    (expect-eq !>(|) !>((should-auto-install | | | ~ '1.0.61' |)))
+    (expect-eq !>(|) !>((should-auto-install | | | ~ '1.0.61' | |)))
     ::  pinned source present, nothing installed -> auto-install
-    (expect-eq !>(&) !>((should-auto-install & | | ~ '1.0.61' |)))
+    (expect-eq !>(&) !>((should-auto-install & | | ~ '1.0.61' | |)))
     ::  source.json override present, nothing installed -> auto-install once
-    (expect-eq !>(&) !>((should-auto-install & & | ~ '1.0.61' |)))
+    (expect-eq !>(&) !>((should-auto-install & & | ~ '1.0.61' | |)))
+    ::  explicit uninstall opt-out -> never auto-install or auto-update
+    (expect-eq !>(|) !>((should-auto-install & | | ~ '1.0.61' | &)))
+    (expect-eq !>(|) !>((should-auto-install & & | ~ '1.0.61' | &)))
+    (expect-eq !>(|) !>((should-auto-install & | | `'1.0.60' '1.0.61' | &)))
     ::  already busy -> do not double-start
-    (expect-eq !>(|) !>((should-auto-install & | & ~ '1.0.61' |)))
+    (expect-eq !>(|) !>((should-auto-install & | & ~ '1.0.61' | |)))
     ::  prior error -> wait for manual retry or reload
-    (expect-eq !>(|) !>((should-auto-install & | | ~ '1.0.61' &)))
+    (expect-eq !>(|) !>((should-auto-install & | | ~ '1.0.61' & |)))
     ::  already at pinned version -> no-op
-    (expect-eq !>(|) !>((should-auto-install & | | `'1.0.61' '1.0.61' |)))
+    (expect-eq !>(|) !>((should-auto-install & | | `'1.0.61' '1.0.61' | |)))
     ::  outdated installed version on pinned source -> auto-update
-    (expect-eq !>(&) !>((should-auto-install & | | `'1.0.60' '1.0.61' |)))
+    (expect-eq !>(&) !>((should-auto-install & | | `'1.0.60' '1.0.61' | |)))
     ::  installed version differs from pin on source.json override -> do not re-install loop
-    (expect-eq !>(|) !>((should-auto-install & & | `'1.0.62-dev' '1.0.61' |)))
+    (expect-eq !>(|) !>((should-auto-install & & | `'1.0.62-dev' '1.0.61' | |)))
     ::  installed with empty pin -> stay installed
-    (expect-eq !>(|) !>((should-auto-install & | | `'1.0.61' '' |)))
+    (expect-eq !>(|) !>((should-auto-install & | | `'1.0.61' '' | |)))
   ==
+++  test-status-json-off
+  =/  j=json  (status-json '1.0.61' 100 ~ ~ ~ | & | &)
+  =/  off=(unit json)
+    ?.  ?=([%o *] j)  ~
+    (~(get by p.j) 'off')
+  (expect-eq !>(`[%b %.y]) !>(off))
 ++  test-stale-files
   =/  old=(list rune-file)
     :~  [%'app.js' %'app.js' sample-sha-a 100 'application/javascript' ~]

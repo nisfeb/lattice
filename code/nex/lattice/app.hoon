@@ -5680,6 +5680,7 @@
     ;<  js=json  bind:m  rune-status
     (send-json eyre-id js)
       [%'POST' %rune-install]
+    ;<  ~  bind:m  (rune-put-state up ~[['off' b+|] ['error' ~]])
     ;<  job=?(%none %live %dead)  bind:m  (rune-job up)
     ;<  *  bind:m
       ?.  =(%dead job)  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
@@ -7624,6 +7625,7 @@
     %+  rune-put-state  up
     :~  ['have' s+ver]
         ['error' ~]
+        ['off' b+|]
         ['at' s+(scot %da now)]
         ['files' (file-hashes-json:lrn all)]
         ['manifest' (files-to-json:lrn all)]
@@ -7642,7 +7644,7 @@
   ?^  ws
     ;<  *  bind:m  (cull-soft:io (rf up /rune fil.i.ws))
     $(ws t.ws)
-  (rune-put-state up ~[['have' ~] ['files' ~] ['manifest' ~] ['error' ~]])
+  (rune-put-state up ~[['have' ~] ['files' ~] ['manifest' ~] ['error' ~] ['off' b+&]])
 ++  rune-auto-arm
   |=  root=@ud
   =/  m  (fiber:fiber:nexus ,~)
@@ -7660,8 +7662,11 @@
     ?.  ?=([~ %o *] st)  |
     =/  ev=(unit json)  (~(get by p.u.st) 'error')
     &(?=([~ %s @] ev) !=('' p.u.ev))
+  =/  opt-out=?
+    ?.  ?=([~ %o *] st)  |
+    =(`[%b %.y] (~(get by p.u.st) 'off'))
   =/  is-ov=?  &(?=(^ src) any.u.src)
-  ?.  (should-auto-install:lrn ?=(^ src) is-ov =(%live job) have rune-ver has-err)
+  ?.  (should-auto-install:lrn ?=(^ src) is-ov =(%live job) have rune-ver has-err opt-out)
     (pure:m ~)
   ;<  *  bind:m
     ?.  =(%dead job)  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
@@ -7680,6 +7685,9 @@
   =/  get  |=(k=@t ?.(?=([~ %o *] st) ~ (~(gut by p.u.st) k ~)))
   =/  size=@ud  (total-bytes:lrn (rune-installed-files st))
   =/  is-ov=?  &(?=(^ src) any.u.src)
+  =/  opt-out=?
+    ?.  ?=([~ %o *] st)  |
+    =(`[%b %.y] (~(get by p.u.st) 'off'))
   %-  pure:m
   %:  status-json:lrn
     rune-ver
@@ -7690,6 +7698,7 @@
     busy
     ?=(^ src)
     is-ov
+    opt-out
   ==
 ++  serve-rune-shell
   |=  eyre-id=@ta
@@ -22667,7 +22676,7 @@
     "<p><span id=\"rnst\" class=\"muted\">checking&hellip;</span></p>"
     "<p><a class=\"btn\" href=\"/apps/lattice/rune?ui=rune\">Open Lattice UI</a> <a class=\"btn\" href=\"/apps/lattice/rune?ui=classic\">Open classic web UI</a> <button type=\"button\" id=\"rninst\" class=\"btn\" hidden>Install</button> <button type=\"button\" id=\"rndrop\" class=\"btn\" hidden>Uninstall</button></p>"
     %-  trip
-    '<script>(function(){var st=document.getElementById("rnst"),bi=document.getElementById("rninst"),bd=document.getElementById("rndrop"),T=0;function show(d){var on=!!d.have,upd=on&&!d.override&&d.pin&&d.have!==d.pin;bi.hidden=d.busy||!d.source||(on&&!d.override&&d.pin&&d.have===d.pin);bd.hidden=!on||d.busy;bi.textContent=!on?"Install runtime":d.override?"Reinstall from source":"Update to "+d.pin;st.textContent=d.busy?"installing Rune UI runtime...":on?("Rune UI "+d.have+" is installed and active as the default web UI."+(upd?" Version "+d.pin+" is available.":"")+(d.error?" Last update error: "+d.error:"")):!d.source?"Rune UI runtime is not installed (using classic fallback).":(d.error?"Not installed: "+d.error:"Not installed yet.");clearTimeout(T);if(d.busy)T=setTimeout(load,2000)}function load(){fetch("/apps/lattice/rune-status").then(function(r){return r.json()}).then(show).catch(function(){st.textContent="status unavailable"})}function post(u){bi.disabled=bd.disabled=true;fetch(u,{method:"POST"}).then(function(r){return r.json()}).then(function(j){bi.disabled=false;bd.disabled=false;if(j.error)st.textContent=j.error;setTimeout(load,300)}).catch(function(){bi.disabled=false;bd.disabled=false;st.textContent="request failed, retry."})}bi.onclick=function(){post("/apps/lattice/rune-install")};bd.onclick=function(){try{caches.delete("lattice-rune")}catch(x){}post("/apps/lattice/rune-uninstall")};load()})();</script>'
+    '<script>(function(){var st=document.getElementById("rnst"),bi=document.getElementById("rninst"),bd=document.getElementById("rndrop"),T=0;function show(d){var on=!!d.have,upd=on&&!d.override&&d.pin&&d.have!==d.pin;bi.hidden=d.busy||!d.source||(on&&!d.override&&d.pin&&d.have===d.pin);bd.hidden=!on||d.busy;bi.textContent=!on?"Install runtime":d.override?"Reinstall from source":"Update to "+d.pin;st.textContent=d.busy?"installing Rune UI runtime...":on?("Rune UI "+d.have+" is installed and active as the default web UI."+(upd?" Version "+d.pin+" is available.":"")+(d.error?" Last update error: "+d.error:"")):d.off?"Rune UI runtime was uninstalled (using classic fallback).":!d.source?"Rune UI runtime is not installed (using classic fallback).":(d.error?"Not installed: "+d.error:"Not installed yet.");clearTimeout(T);if(d.busy)T=setTimeout(load,2000)}function load(){fetch("/apps/lattice/rune-status").then(function(r){return r.json()}).then(show).catch(function(){st.textContent="status unavailable"})}function post(u){bi.disabled=bd.disabled=true;fetch(u,{method:"POST"}).then(function(r){return r.json()}).then(function(j){bi.disabled=false;bd.disabled=false;if(j.error)st.textContent=j.error;setTimeout(load,300)}).catch(function(){bi.disabled=false;bd.disabled=false;st.textContent="request failed, retry."})}bi.onclick=function(){post("/apps/lattice/rune-install")};bd.onclick=function(){try{caches.delete("lattice-rune")}catch(x){}post("/apps/lattice/rune-uninstall")};load()})();</script>'
     ::  OpenSCAD pages: the optional runtime (+scad-install-run). Status
     ::  from /scad-status, polled while an install runs. A scad page offers
     ::  the same buttons (ui-src/lattice/26-scad.js).
