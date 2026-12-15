@@ -90,7 +90,7 @@
       item('share', 'Share\u2026', () => knowShareOpen(t));
     } else if (t.kind === 'page') {
       item('link', 'Copy link', () => copyLink(pageUrb(t.path)));
-      item('mv', 'Rename / move', () => askMovePage(t.path));
+      item('mv', 'Rename', () => askMovePage(t.path));
       item('pdf', 'Export PDF', () => exportPagePdf(t.path));
       item('del', 'Delete', () => treeDelete(row));
     } else if (t.kind === 'folder') {
@@ -103,7 +103,7 @@
         const sec = $('sharesec');
         if (sec && sec.scrollIntoView) sec.scrollIntoView({ block: 'nearest' });
       });
-      item('mv', 'Rename / move', () => moveFolder(t.path));
+      item('mv', 'Rename', () => moveFolder(t.path));
       item('del', 'Delete', () => treeDelete(row));
     } else {
       item('link', 'Copy link', () => copyLink(swmUrb(t.it)));

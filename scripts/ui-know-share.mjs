@@ -241,7 +241,7 @@ const show = cut(L + '66-share.js', /function showShare\(m\) \{[\s\S]*?\n {2}\}/
 const know = cut(L + '95-know.js',
   /async function pickKnowFolder\([\s\S]*?\n {2}function setMode\(m\) \{[\s\S]*?\n {2}\}/, 'the memory editor');
 const select = cut(L + '30-tree.js', /function selectFolder\(path\) \{[\s\S]*?\n {2}\}/, 'selectFolder');
-const mv = cut(L + '77-history.js', /\$\('mv'\)\.onclick = async \(\) => \{[\s\S]*?\n {2}\};/, 'the move handler');
+const mv = cut(L + '77-history.js', /async function renameKnowTo\([\s\S]*?\$\('mv'\)\.onclick = async \(\) => \{[\s\S]*?\n {2}\};/, 'the move handler');
 const restore = cut(L + '21-tabs.js',
   /restore: \(t, s\) => \{\n {8}if \(mode !== 'know'\) setMode\('know'\);[\s\S]*?\n {6}\},/, 'the know tab restore')
   .replace(/^restore: /, 'const knowRestore = ').replace(/,$/, ';');

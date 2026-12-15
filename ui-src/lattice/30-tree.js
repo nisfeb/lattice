@@ -47,10 +47,12 @@
     connectedCallback() {
       this.innerHTML = `
 <aside class="tree" id="tree">
+  <div class="newrow">
+    <button type="button" id="newfile" class="newcta" data-action="newfile" aria-haspopup="menu" aria-expanded="false" title="New document" aria-label="New document">${ico('plus')}<span>New</span>${ico('down')}</button>
+  </div>
   <div class="ptool" role="toolbar" aria-label="Files">
     ${sbtn('id="qopen" data-action="qopen"', 'qopen', 'Open a page', 'Ctrl+O')}
     <div class="newbtns">
-      ${sbtn('id="newfile" data-action="newfile"', 'plus', 'New page')}
       ${sbtn('id="newfolder" data-action="newfolder"', 'fplus', 'New folder')}
       ${sbtn('id="newtmpl" data-action="newtmpl"', 'tpl', 'New from template')}
       ${sbtn('id="upfiles" data-action="upfiles"', 'upload', 'Upload files')}
@@ -533,7 +535,7 @@
   };
   // the toolbar's palette actions. The create and upload buttons are wired
   // in 45-templates.js and 70-upload.js; a click reaches those handlers.
-  for (const [id, name] of [['newfile', 'New page'], ['newfolder', 'New folder'],
+  for (const [id, name] of [['newfile', 'New document'], ['newfolder', 'New folder'],
     ['newtmpl', 'New from template'], ['upfiles', 'Upload files'], ['updir', 'Upload a folder'],
     ['tsort', 'Flip sort order'], ['tcoll', 'Collapse all folders']])
     clickAction(id, name, 'Files toolbar');
@@ -631,7 +633,7 @@
   const setCtlLabels = () => {
     const t = mode === 'know' ? 'memory' : curFolder ? 'folder' : 'page';
     $('del').textContent = 'delete ' + t;
-    $('mv').textContent = t === 'page' ? 'move / rename' : 'move / rename ' + t;
+    $('mv').textContent = t === 'page' ? 'rename' : 'rename ' + t;
   };
 
   // a folder picked by the user: it paints over the editor, so it gets a

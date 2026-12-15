@@ -22,8 +22,9 @@
   // applyPage and blankPage move on for each new document in front. Two
   // pages with the same body never share an editor or its undo history.
   // A rename or a new page's first save keeps it.
-  let wrDoc = 0, wrFor = null;
-  const writerNewDoc = () => { wrDoc++; };
+  let wrDoc = 0, wrFor = null, wrFocusNext = null;
+  const wrFocusMatches = (doc) => !!wrFocusNext && wrFocusNext.tab === doc.tab && wrFocusNext.n === doc.n && wrFocusNext.k === doc.k;
+  const writerNewDoc = () => { wrDoc++; wrFocusNext = null; };
   const wrSrc = new Map();     // page -> why it shows as XML
   const wrKey = () => current || '';
   // the rich kind in front, or ''
@@ -150,7 +151,12 @@
     const body = src.value, ed = !src.readOnly && viewingRev === null && !kept;
     wrShow(true);
     const doc = { tab: activeTab, n: wrDoc, k };
-    if (wr && wrFor && wrFor.tab === doc.tab && wrFor.n === doc.n && wrFor.k === k && wr.base() === body) { wrBox(k); return wr.setEditable(ed); }
+    if (wr && wrFor && wrFor.tab === doc.tab && wrFor.n === doc.n && wrFor.k === k && wr.base() === body) {
+      wrBox(k);
+      const r = wr.setEditable(ed);
+      if (wrFocusNext) { const f = wrFocusMatches(doc); wrFocusNext = null; if (f && wr.focus) wr.focus(); }
+      return r;
+    }
     //  a map takes an outside change (an undo, a save from elsewhere) in
     //  place, so its view stays where it was
     if (wr && wrFor && wrFor.tab === doc.tab && wrFor.n === doc.n && wrFor.k === k && wr.update && wr.update(body) !== false) {
@@ -169,8 +175,13 @@
         tiles, layer: mapLayer, md: (t) => mdToHtml(String(t)), openSettings: () => latOpenSettings('maps'),
         openPage: (n) => openPage(String(n)) });
       const c = LW.mount(wrBox(k), opts);
-      if (c.error) { wrSrc.set(wrKey(), c.error); writerApply(); } else { wr = c; wrFor = doc; }
-    }, () => { if (my === wrSeq) wrBox(k, 'The ' + RICH[k].ed + ' did not load. Source in the page menu shows the XML.'); });
+      if (c.error) { wrFocusNext = null; wrSrc.set(wrKey(), c.error); writerApply(); } else {
+        wr = c; wrFor = doc;
+        const wantFocus = wrFocusMatches(doc);
+        wrFocusNext = null;
+        if (wantFocus && c.focus) c.focus();
+      }
+    }, () => { if (my === wrSeq) { wrFocusNext = null; wrBox(k, 'The ' + RICH[k].ed + ' did not load. Source in the page menu shows the XML.'); } });
   }
   function writerChanged() {
     dirty = everTyped = true;
@@ -203,6 +214,7 @@
     wr = null;
   }
   function writerOff() {
+    wrFocusNext = null;
     writerSync();
     writerDrop();
     for (const o of Object.keys(wrHosts)) wrHosts[o].replaceChildren();
@@ -228,8 +240,13 @@
   const kindBack = () => curKind || richOf(src.value.trim()) || 'md';
   // a new rich page: LibreOffice's blank document, from its editor's asset
   async function writerBlank(k = 'fodt') {
-    try { src.value = (await writerReady(k)).blank; } catch { st('the ' + RICH[k].ed + ' did not load', false); return false; }
+    const tab = activeTab, n = wrDoc;
+    let LW;
+    try { LW = await writerReady(k); } catch { st('the ' + RICH[k].ed + ' did not load', false); return false; }
+    if (activeTab !== tab || wrDoc !== n || richHere() !== k) return false;
+    src.value = LW.blank;
     wrSrc.delete(wrKey());
+    wrFocusNext = { tab, n, k };
     render();
     return true;
   }

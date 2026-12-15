@@ -57,10 +57,8 @@
     }
   }
   $('newtmpl').onclick = newFromTemplate;
-  // a new page in place of the front document, with no question. It paints
-  // over the editor, so newBlank puts what is unsaved there through
-  // guardDirty first, like any other way off a document
-  $('newfile').onclick = () => newBlank();
+  // Prominent + New button opens the visual document-type popover.
+  $('newfile').onclick = () => openNewMenu($('newfile'));
   $('newfolder').onclick = newFolder;
   window.addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key === 's') {

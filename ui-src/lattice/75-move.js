@@ -85,42 +85,47 @@
     return r;
   }
 
+  async function renameFolderTo(oldPath, rn) {
+    const newPath = rn.name;
+    st('renaming ' + oldPath + ' \u2192 ' + newPath + '\u2026');
+    const r = await moveReq(oldPath, newPath, rn);
+    if (!(r.ok || r.offline)) {
+      st('rename failed' + await errText(r), false);
+      return false;
+    }
+    dropPruned(r.ok ? await r.clone().json().catch(() => null) : null);
+    const inside = (p) => !!p && (p === oldPath || p.startsWith(oldPath + '/'));
+    //  read before the remap renames the open page in place
+    const wasOpen = mode !== 'know' && !grubPath && inside(current);
+    const moved = remapMoved(oldPath, newPath, rn);
+    //  their revs where they landed are not known here: a row that kept
+    //  the source's would make a save claim it
+    for (const n of nodes) if (inside(n.path) || n.path === newPath || n.path.startsWith(newPath + '/')) delete n.rev;
+    for (const k of [...pageCache.keys()]) if (inside(k) || k.startsWith(newPath + '/')) pageCache.delete(k);
+    for (const k of [...pageRevs.keys()]) if (inside(k) || k.startsWith(newPath + '/')) pageRevs.delete(k);
+    snapTree();
+    renderTree();
+    st('renamed to ' + (rn.dname || newPath) +
+      (r.offline ? ' offline' : '') + ' (' + moved + ' pages)');
+    //  only what was inside the folder reopens: a folder moved from the
+    //  tree's menu (34-treemenu.js) leaves an unrelated open page alone
+    if (wasOpen && current) openPage(current);
+    else if (inside(curFolder)) selectFolder(newPath + curFolder.slice(oldPath.length));
+    return true;
+  }
+
   async function moveFolder(oldPath) {
     const shown = displayPath(oldPath);
     let seed = shown;
     for (;;) {
-      const typed = await askName('move / rename folder ' + shown + ' to:', seed, 'move');
+      const typed = await askName('Rename folder', seed, 'Rename', true);
       if (!typed) return;
       const rn = realName(typed);
       const newPath = rn.name;
       if (newPath === oldPath && sameDnames(oldPath, rn)) return;
-      st('moving ' + oldPath + ' \u2192 ' + newPath + '\u2026');
-      const r = await moveReq(oldPath, newPath, rn);
-      if (!(r.ok || r.offline)) {
-        // the server refused this name \u2014 loop back into askName seeded with
-        // it, so the retry is an edit, not a full retype
-        st('move failed' + await errText(r), false);
-        seed = typed;
-        continue;
-      }
-      dropPruned(r.ok ? await r.clone().json().catch(() => null) : null);
-      const inside = (p) => !!p && (p === oldPath || p.startsWith(oldPath + '/'));
-      //  read before the remap renames the open page in place
-      const wasOpen = mode !== 'know' && !grubPath && inside(current);
-      const moved = remapMoved(oldPath, newPath, rn);
-      //  their revs where they landed are not known here: a row that kept
-      //  the source's would make a save claim it
-      for (const n of nodes) if (inside(n.path) || n.path === newPath || n.path.startsWith(newPath + '/')) delete n.rev;
-      for (const k of [...pageCache.keys()]) if (inside(k) || k.startsWith(newPath + '/')) pageCache.delete(k);
-      for (const k of [...pageRevs.keys()]) if (inside(k) || k.startsWith(newPath + '/')) pageRevs.delete(k);
-      snapTree();
-      renderTree();
-      st('moved ' + oldPath + ' \u2192 ' + newPath +
-        (r.offline ? ' offline' : '') + ' (' + moved + ' pages)');
-      //  only what was inside the folder reopens: a folder moved from the
-      //  tree's menu (34-treemenu.js) leaves an unrelated open page alone
-      if (wasOpen && current) openPage(current);
-      else if (inside(curFolder)) selectFolder(newPath + curFolder.slice(oldPath.length));
-      return;
+      if (await renameFolderTo(oldPath, rn)) return;
+      // the server refused this name \u2014 loop back into askName seeded with
+      // it, so the retry is an edit, not a full retype
+      seed = typed;
     }
   }

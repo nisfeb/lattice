@@ -406,18 +406,141 @@
   //  the Files toolbar, the phone bar and the desktop's Ctrl+N (the front
   //  document, after guardDirty). The cursor goes to the body. `kind` is
   //  the folder dialog's pick when its name was left empty (newFile).
-  async function newBlank({ newTab = false, kind = 'md' } = {}) {
+  async function newBlank({ newTab = false, kind = 'md', into = '' } = {}) {
     if (newTab) await openIn('page', '', { newTab: true });
     else if (!(await docTab()) || !(await guardDirty())) return;
-    else blankPage('');
+    else blankPage(into);
     if (!activeTab || activeTab.kind !== 'page' || activeTab.key || current !== null) return;
     if (kind !== 'md') {
       pkind.value = kind;
-      if (isRich(kind) && !(await writerBlank(kind))) return;
-      if (kind === 'scad' && !(await scadBlank())) return;
+      paintPath();
+      refreshTexButton();
+      if (isRich(kind)) { if (!(await writerBlank(kind))) return; }
+      else if (kind === 'scad') { if (!(await scadBlank())) return; }
+      else render();
     }
-    src.focus();
+    if (!isRich(kind)) src.focus();
   }
+
+  // ── visual + New document-type popover ───────────────────────────────────
+  // Prominent Google-style popover anchored to the + New button: lists every
+  // document type with its icon, human-readable name, and extension in
+  // parentheses, plus folder and template creation.
+  let newMenuEl = null;
+  let newMenuAnchor = null;
+  function closeNewMenu(refocus = false) {
+    if (!newMenuEl) return;
+    newMenuEl.remove();
+    newMenuEl = null;
+    const a = newMenuAnchor;
+    newMenuAnchor = null;
+    if (a) {
+      a.setAttribute('aria-expanded', 'false');
+      if (refocus && a.isConnected) a.focus();
+    }
+  }
+  function openNewMenu(anchor, { newTab = false, into = '' } = {}) {
+    if (newMenuEl && newMenuAnchor === anchor) { closeNewMenu(true); return; }
+    closeNewMenu(false);
+    const m = document.createElement('div');
+    m.id = 'newmenu';
+    m.className = 'dtmenu newpop';
+    m.setAttribute('role', 'menu');
+    m.setAttribute('aria-label', 'Create new');
+    let lastGroup = '';
+    for (const d of DOC_TYPES) {
+      if (d.group !== lastGroup) {
+        lastGroup = d.group;
+        const g = document.createElement('div');
+        g.className = 'newgrp';
+        g.setAttribute('role', 'presentation');
+        g.textContent = d.group;
+        m.append(g);
+      }
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'newopt';
+      b.setAttribute('role', 'menuitem');
+      b.dataset.newKind = d.kind;
+      const ic = document.createElement('span');
+      ic.className = 'newic newic-' + d.icon;
+      ic.innerHTML = ico(d.icon);
+      const lbl = document.createElement('span');
+      lbl.className = 'newlbl';
+      const nm = document.createElement('span');
+      nm.className = 'newname';
+      nm.textContent = d.name;
+      const ext = document.createElement('span');
+      ext.className = 'newext';
+      ext.textContent = '(.' + d.ext + ')';
+      lbl.append(nm, ' ', ext);
+      b.append(ic, lbl);
+      b.onclick = () => { closeNewMenu(false); newBlank({ newTab, kind: d.kind, into }); };
+      m.append(b);
+    }
+    const sep = document.createElement('div');
+    sep.className = 'newsep';
+    sep.setAttribute('role', 'separator');
+    m.append(sep);
+    for (const [act, icon, name, run] of [
+      ['folder', 'fplus', 'New Folder', () => newFolder()],
+      ['template', 'tpl', 'From Template\u2026', () => newFromTemplate()],
+    ]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'newopt newact';
+      b.setAttribute('role', 'menuitem');
+      b.dataset.newAct = act;
+      const ic = document.createElement('span');
+      ic.className = 'newic';
+      ic.innerHTML = ico(icon);
+      const nm = document.createElement('span');
+      nm.className = 'newname';
+      nm.textContent = name;
+      b.append(ic, nm);
+      b.onclick = () => { closeNewMenu(false); run(); };
+      m.append(b);
+    }
+    m.onkeydown = (e) => {
+      const bs = [...m.querySelectorAll('button[role=menuitem]')];
+      const i = bs.indexOf(document.activeElement);
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        bs[(i + (e.key === 'ArrowDown' ? 1 : bs.length - 1)) % bs.length].focus();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        if (bs[0]) bs[0].focus();
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        if (bs.length) bs[bs.length - 1].focus();
+      } else if (e.key === 'Escape' || e.key === 'Tab') {
+        e.preventDefault();
+        closeNewMenu(true);
+      }
+    };
+    m.style.visibility = 'hidden';
+    document.body.append(m);
+    const r = anchor ? anchor.getBoundingClientRect() : { left: 16, bottom: 48, top: 12 };
+    const w = m.offsetWidth, h = m.offsetHeight;
+    let top = r.bottom + 6;
+    if (top + h > innerHeight - 8) top = Math.max(8, r.top - h - 6);
+    const left = Math.max(8, Math.min(r.left, innerWidth - w - 8));
+    m.style.left = Math.round(left) + 'px';
+    m.style.top = Math.round(top) + 'px';
+    m.style.visibility = '';
+    newMenuEl = m;
+    newMenuAnchor = anchor || null;
+    if (anchor) anchor.setAttribute('aria-expanded', 'true');
+    const first = m.querySelector('button[role=menuitem]');
+    if (first) first.focus();
+  }
+  addEventListener('mousedown', (e) => {
+    if (newMenuEl && !newMenuEl.contains(e.target)
+      && (!newMenuAnchor || !newMenuAnchor.contains(e.target))) closeNewMenu(false);
+  }, true);
+  addEventListener('keydown', (e) => {
+    if (newMenuEl && e.key === 'Escape') { e.preventDefault(); closeNewMenu(true); }
+  });
   //  a name a page can be started under when the ship answers 404 for it
   //  (tabStart): one it takes as it is, so the page made is exactly the
   //  linked name, no folder or link, and never a memory's key. The memory

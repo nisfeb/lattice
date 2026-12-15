@@ -214,6 +214,25 @@
     loadHistory();
   };
 
+  async function renameKnowTo(from, newName) {
+    const r = await mutate(api + '/know-move?from=' + encodeURIComponent(from) +
+      '&to=' + encodeURIComponent(newName));
+    if (!(r.ok || r.offline)) {
+      st('rename failed' + await errText(r), false);
+      return false;
+    }
+    // the body is already in the editor. Rename in place, no refetch
+    knowGen++;
+    const k = knowKeys.find((x) => x.key.replace(/^\//, '') === from);
+    if (k) k.key = newName;
+    tabsRemap('know', from, newName);
+    if (mode === 'know' && current === from) setOpen(newName, { readOnly: true });
+    renderKnowChips();
+    renderKnowTree();
+    st('renamed to ' + newName);
+    return true;
+  }
+
   $('mv').onclick = async () => {
     if (viewingRev !== null) { st('viewing rev ' + viewingRev + ' — use restore', false); return; }
     if (curFolder) { moveFolder(curFolder); return; }
@@ -222,32 +241,14 @@
     if (mode !== 'know') { askMovePage(current); return; }
     let seed = current;
     for (;;) {
-      const typed = await askName('move memory ' + current + ' to:', seed, 'move');
+      const typed = await askName('Rename memory', seed, 'Rename', true);
       if (!typed) return;
       const newName = realName(typed).name;
       if (newName === current) return;
-      //  the memory this move is for. A tab switch during the round trip
-      //  moves `current`, and only this memory is renamed or relabeled.
-      const from = current;
-      const r = await mutate(api + '/know-move?from=' + encodeURIComponent(from) +
-        '&to=' + encodeURIComponent(newName));
-      if (!(r.ok || r.offline)) {
-        // the server refused this name — loop back into askName seeded with
-        // it, so the retry is an edit, not a full retype
-        st('move failed' + await errText(r), false);
-        seed = newName;
-        continue;
-      }
-      // the body is already in the editor. Rename in place, no refetch
-      knowGen++;
-      const k = knowKeys.find((x) => x.key.replace(/^\//, '') === from);
-      if (k) k.key = newName;
-      tabsRemap('know', from, newName);
-      if (mode === 'know' && current === from) setOpen(newName, { readOnly: true });
-      renderKnowChips();
-      renderKnowTree();
-      st('moved to ' + newName);
-      return;
+      if (await renameKnowTo(current, newName)) return;
+      // the server refused this name — loop back into askName seeded with
+      // it, so the retry is an edit, not a full retype
+      seed = newName;
     }
   };
   //  move or rename a page, open or not: the page menu (#mv) for the open
@@ -261,14 +262,9 @@
   //  Only a page that can be written: the locked tab of a failed open
   //  (tabBlank, 21-tabs.js) shows a name and no page, and gets nothing.
   const nameable = () => !current && mode !== 'know' && !grubPath && docFront() && !pname.readOnly;
-  async function nameFirst() {
-    const t = activeTab;
-    clearTimeout(autoTimer);
-    const curVal = pname.value.trim();
-    const typed = await askName('page name (e.g. notes/todo)', curVal ? displayPath(curVal) : '', 'name');
-    if (typed) await savesSettled(false);
-    if (typed && activeTab === t && pageHere()) {
-      const rn = realName(typed);
+  async function nameFirstApply(t, rn) {
+    await savesSettled(false);
+    if (activeTab === t && pageHere()) {
       if (current === null) {
         drawnNames.delete(pname.value.trim());
         newRn = rn;
@@ -284,8 +280,19 @@
         st('named ' + (rn.dname || rn.name));
       } else if (rn.name !== current || !sameDnames(current, rn)) {
         const mv = await movePage(current, rn.name, rn);
-        if (mv) st('moved to ' + (rn.dname || rn.name) + (mv.offline ? ' offline' : ''));
+        if (mv) st('renamed to ' + (rn.dname || rn.name) + (mv.offline ? ' offline' : ''));
       }
+    }
+    if (dirty && activeTab === t) autosave();
+  }
+  async function nameFirst() {
+    const t = activeTab;
+    clearTimeout(autoTimer);
+    const curVal = pname.value.trim();
+    const typed = await askName('Document title', curVal ? displayPath(curVal) : '', 'Rename', true);
+    if (typed) {
+      await nameFirstApply(t, realName(typed));
+      return;
     }
     if (dirty && activeTab === t) autosave();
   }
@@ -293,7 +300,7 @@
     const shown = displayPath(from);
     let seed = shown;
     for (;;) {
-      const typed = await askName('move page ' + shown + ' to:', seed, 'move');
+      const typed = await askName('Rename document', seed, 'Rename', true);
       if (!typed) return;
       const rn = realName(typed);
       const newName = rn.name;
@@ -301,7 +308,9 @@
       if (newName === from && sameDnames(from, rn)) return;
       const mv = await movePage(from, newName, rn);
       if (mv) {
-        st('moved to ' + newName + (mv.offline ? ' offline' : ''));
+        const sameDir = (from.includes('/') ? from.slice(0, from.lastIndexOf('/')) : '')
+          === (newName.includes('/') ? newName.slice(0, newName.lastIndexOf('/')) : '');
+        st((sameDir ? 'renamed to ' : 'moved to ') + (rn.dname || newName) + (mv.offline ? ' offline' : ''));
         if (mode !== 'know' && !grubPath && (current === from || current === newName))
           openPage(newName);
         return;
