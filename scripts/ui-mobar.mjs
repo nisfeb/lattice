@@ -523,10 +523,10 @@ try {
   check('desktop: the path still ends in the page\'s own name', await d.evaluate((l) =>
     document.getElementById('tpath').textContent.endsWith('/' + l), LEAF));
   await d.click('#tpath');
-  await until(d, () => !document.getElementById('dlg').hidden);
-  check('desktop: a click on the path is still move / rename, no sheet', await d.evaluate(() =>
-    !document.getElementById('dlg').hidden && !document.getElementById('nsheet')));
-  await d.evaluate(() => document.getElementById('dlgcancel').click());
+  await until(d, () => !!document.getElementById('tpath-in'));
+  check('desktop: a click on the path opens inline rename, no sheet', await d.evaluate(() =>
+    !!document.getElementById('tpath-in') && document.getElementById('dlg').hidden && !document.getElementById('nsheet')));
+  await d.keyboard.press('Escape');
   await d.close();
 } catch (e) {
   check('suite crashed: ' + e.message, false);

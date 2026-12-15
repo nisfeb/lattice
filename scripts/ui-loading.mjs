@@ -174,7 +174,7 @@ try {
   frameDelay = 2500;
   await mark('.toolhost');
   await mark('.dtab', 'tl');
-  await page.evaluate(() => document.getElementById('rb-browser').click());
+  await page.evaluate(() => window.latTabs.openIn('tool', 'frame:/apps/lattice#b' + Date.now().toString(36) + (++window.__bseq || (window.__bseq = 1)), { newTab: true }));
   const frameUp = await until(() => {
     const s = window.latTabs.state();
     const k = s.tabs[s.active]?.key;

@@ -125,7 +125,7 @@ const palette = await desk.evaluate(async () => {
     [r.querySelector('.palname')?.textContent, r.querySelector('.palhome')?.textContent]);
   return { rows, open: !document.getElementById('palette').hidden };
 });
-const fileRows = ['New page', 'New folder', 'New from template', 'Upload files', 'Upload a folder']
+const fileRows = ['New document', 'New folder', 'New from template', 'Upload files', 'Upload a folder']
   .map((n) => palette.rows.find((r) => r[0] === n) || [n, null]);
 check('desktop: the palette lists the File menu actions, homed in the File menu',
   palette.open && fileRows.every((r) => r[1] === 'File menu'), JSON.stringify(fileRows));

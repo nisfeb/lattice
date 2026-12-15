@@ -1128,7 +1128,7 @@ try {
     }
     s = await cmdUp();
     check('C: with nothing run the palette lists the actions as registered',
-      base.length > 5 && base[0] !== 'Move or rename', JSON.stringify(base.slice(0, 3)));
+      base.length > 5 && base[0] !== 'Rename document', JSON.stringify(base.slice(0, 3)));
     await palEsc();
     //  the write is localStorage.latActUse = JSON.stringify({id: ms, ...}),
     //  which no Storage method sees; count the stringify of such an object
@@ -1141,15 +1141,15 @@ try {
         return o.call(this, v, ...r);
       };
     });
-    await runByName('Move or rename');
+    await runByName('Rename document');
     dlgMeant++;
     check('C: one run from the palette writes the use once',
       (await page.evaluate(() => window.__lw)) === 1, String(await page.evaluate(() => window.__lw)));
     await dlgCancel();
     s = await cmdUp();
-    check('C: after running Move or rename it is listed first', names(s)[0] === 'Move or rename', JSON.stringify(names(s).slice(0, 3)));
+    check('C: after running Rename document it is listed first', names(s)[0] === 'Rename document', JSON.stringify(names(s).slice(0, 3)));
     check('C: the never-run actions keep their place after it',
-      JSON.stringify(names(s).slice(1)) === JSON.stringify(base.filter((n) => n !== 'Move or rename')),
+      JSON.stringify(names(s).slice(1)) === JSON.stringify(base.filter((n) => n !== 'Rename document')),
       JSON.stringify({ base, now: names(s) }));
     await page.keyboard.press('Enter');
     await sleep(300);
@@ -1162,7 +1162,7 @@ try {
     await runByName('Show Files');
     s = await cmdUp();
     check('C: a second run goes first and the first one second',
-      names(s)[0] === 'Show Files' && names(s)[1] === 'Move or rename', JSON.stringify(names(s).slice(0, 3)));
+      names(s)[0] === 'Show Files' && names(s)[1] === 'Rename document', JSON.stringify(names(s).slice(0, 3)));
     await palEsc();
     await page.evaluate(() => { window.__lw = 0; });
     await page.evaluate(() => document.querySelector('[data-action="ctlt"]').click());

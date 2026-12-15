@@ -3544,14 +3544,16 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   function editorGo(href) {
     let u;
     try { u = new URL(href, location.href); } catch { return null; }
-    if (u.origin !== location.origin || !/^\/apps\/lattice\/(app|edit)\/?$/.test(u.pathname)) return null;
+    if (u.origin !== location.origin || !/^\/apps\/lattice\/(app|edit|rune)\/?$/.test(u.pathname)) return null;
     const q = u.searchParams;
+    if (/^\/apps\/lattice\/rune\/?$/.test(u.pathname) && q.get('ui') === 'rune') return ['top', u.href];
     return q.get('grub') ? ['grub', q.get('grub'), q.get('ship') || null]
       : q.get('view') === 'know' ? ['know', q.get('key') || '', null]
         : q.get('name') ? ['page', q.get('name'), null]
           : q.get('into') ? ['into', q.get('into')] : ['shell'];
   }
   async function editorOpen(go) {
+    if (go[0] === 'top') { location.assign(go[1]); return; }
     if (go[0] === 'into') {
       if (!(await docTab())) return;
       if (nodes.some((n) => !n.page && n.path === go[1])) selectFolder(go[1]);
