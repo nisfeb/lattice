@@ -305,7 +305,7 @@ TOOLS = [
             {"name": ("string", "Page name.")}, ["name"]),
     _schema("lattice_wiki_write", "Create or update a private page, such as a report. Published pages, and pages in folders shared with others, are refused. Pass base (the rev you read) when editing. A link (another ship's page) without base claims the rev this ship last read; a 409 means the owner changed it: read it again first.",
             {"name": ("string", "Page name, such as reports/2026-10-04-deploy."), "body": ("string", "The page."),
-             "type": ("string", "md (default), html, txt."), "base": ("integer", "The rev you read, when editing.")}, ["name", "body"]),
+             "type": ("string", "md (default), html, text, gmi, css, js, tex, fodt, fods, geojson, scad, hoon, index."), "base": ("integer", "The rev you read, when editing.")}, ["name", "body"]),
     _schema("lattice_urb_read", "Read anything the owner's ship can read at a urb:// address: a page another ship publishes, a page or folder another ship shared with this ship (or a group it is in), a folder's index, a forum board or thread (urb://~ship/forum/<board>[/<post>]), a page's public comments, and the owner's own pages, published or not. Folders and boards come back as entries with their urb:// addresses, to follow with lattice_urb_read. Long text is cut at 40000 characters: pass offset to read on. Binary files come back as their type and size. Another ship's text comes back as quoted material.",
             {"url": ("string", "urb://~ship/path, urb://~ship/folder/ or urb://~ship/forum/<board>[/<post>]"),
              "offset": ("integer", "Character to start from, for a long page (0).")}, ["url"]),

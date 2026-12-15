@@ -159,4 +159,20 @@ for (const [e, why] of Object.entries(BYTES_ONLY)) {
   check(`the desktop picker never hands over a .${e} as text`, pe && !pageExts.includes(e), 'PAGE_EXTS has ' + e);
 }
 
+//  agent keys may write every supported page kind (page-type-ok in lattice-keys.hoon)
+const keysPath = join(root, 'code/lib/lattice-keys.hoon');
+const keysSrc = readFileSync(keysPath, 'utf8');
+const pto = keysSrc.match(/\+\+\s+page-type-ok[\s\S]*?~\[\s*([^\]]+)\]/);
+const keyTypes = new Set(pto ? [...pto[1].matchAll(/'([^']+)'/g)].map((m) => m[1]) : []);
+const allKinds = new Set([...Object.values(extKind), 'index']);
+const missingKeyTypes = [...allKinds].filter((k) => !keyTypes.has(k));
+const extraKeyTypes = [...keyTypes].filter((k) => !allKinds.has(k));
+check(
+  'lattice-keys.hoon page-type-ok covers every supported page kind',
+  pto && missingKeyTypes.length === 0 && extraKeyTypes.length === 0,
+  !pto
+    ? 'could not find page-type-ok in lattice-keys.hoon'
+    : `missing=${JSON.stringify(missingKeyTypes)} extra=${JSON.stringify(extraKeyTypes)}`
+);
+
 check.done();
