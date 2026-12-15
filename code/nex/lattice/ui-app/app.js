@@ -4,7 +4,7 @@
 // the served writer.js's hash (build-ui.mjs, 26-writer.js)
 const WRITER_H = '0v1.oeihn.h47ui.s0kd2.qk8a7.9s5i7';
 // and sheet.js's, the spreadsheet editor (26-writer.js)
-const SHEET_H = '0v93kbk.snp4b.atslq.sk9d3.hgp8a';
+const SHEET_H = '0v2.0tcad.o0071.vhf6k.1ndb0.qmdrm';
 // and map.js's, the map view (26-writer.js)
 const MAP_H = '0v2.qvi4q.9l1pi.jq76v.0pi55.tqmdd';
 // and scad.js's, the 3D pane of scad pages (26-scad.js)
