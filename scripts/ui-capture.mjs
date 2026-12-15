@@ -1141,11 +1141,18 @@ try {
         return o.call(this, v, ...r);
       };
     });
+    const titleCancel = async () => {
+      await sleep(300);
+      if (await page.evaluate(() => !!document.getElementById('tpath-in'))) {
+        await page.keyboard.press('Escape');
+        await waitFor(() => page.evaluate(() => !document.getElementById('tpath-in')), 3000, 100);
+      }
+      await sleep(200);
+    };
     await runByName('Rename document');
-    dlgMeant++;
     check('C: one run from the palette writes the use once',
       (await page.evaluate(() => window.__lw)) === 1, String(await page.evaluate(() => window.__lw)));
-    await dlgCancel();
+    await titleCancel();
     s = await cmdUp();
     check('C: after running Rename document it is listed first', names(s)[0] === 'Rename document', JSON.stringify(names(s).slice(0, 3)));
     check('C: the never-run actions keep their place after it',
@@ -1153,9 +1160,8 @@ try {
       JSON.stringify({ base, now: names(s) }));
     await page.keyboard.press('Enter');
     await sleep(300);
-    dlgMeant++;
-    check('C: Enter on the first row runs it', await dlgOpen());
-    await dlgCancel();
+    check('C: Enter on the first row runs it', await page.evaluate(() => !!document.getElementById('tpath-in')));
+    await titleCancel();
 
     // ── C2. a second action goes first, the first second; a home click counts ──
     step = 'C2 second';
@@ -1303,10 +1309,11 @@ try {
     });
     //  the ship's render writes the name unencoded, the editor's encoded
     const hrefName = (h) => {
-      const m = /^\/apps\/lattice\/app\?name=(.*)$/.exec(h || '');
+      const m = /^\/apps\/lattice\/app\?(?:name|view=know&key)=(.*)$/.exec(h || '');
       try { return m ? decodeURIComponent(m[1]) : null; } catch { return null; }
     };
-    const linkTo = (ls, n) => ls.links.find((l) => hrefName(l.href) === n);
+    const linkTo = (ls, n) => ls.links.find((l) => hrefName(l.href) === n
+      || (n.startsWith('/') && l.href.startsWith('/apps/lattice/app?view=know&key=') && hrefName(l.href) === n.slice(1)));
     const acRows = () => page.evaluate(() => document.getElementById('ac').hidden ? []
       : [...document.querySelectorAll('#ac .row')].map((r) => ({ nm: r.querySelector('.nm').textContent,
         dir: r.querySelector('.dir').textContent, note: (r.querySelector('.new') || {}).textContent || '' })));
