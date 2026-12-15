@@ -401,7 +401,8 @@ console.log('# inline document title renaming and friendly prompt wording');
     isMobile: () => false,
     linkOf: () => null,
     displayPath: (p) => (p === 'notes/my-doc' ? 'notes/My Doc' : p),
-    fitName: (el, s) => { el.textContent = s; },
+    fitName: (el, s) => { el.dataset.full = s; el.textContent = s; },
+    fitStop: (el) => { delete el.dataset.full; },
     nameable: () => !state.current && state.mode !== 'know' && !state.grubPath && !state.pname.readOnly,
     realName,
     sameDnames: () => false,
@@ -450,6 +451,13 @@ console.log('# inline document title renaming and friendly prompt wording');
       && ops[ops.length - 1][1].dname === 'Project Plan',
     JSON.stringify(ops[ops.length - 1]));
 
+  // Root page followed by folder-nested document clears stale fitName observer state
+  state.current = 'welcome';
+  state.pname.value = 'welcome';
+  state.pkind.value = 'md';
+  sandbox.paintPath();
+  check('root page stores dataset.full via fitName', tpath.dataset.full === 'welcome', String(tpath.dataset.full));
+
   // Saved document inside a folder
   state.current = 'notes/my-doc';
   state.pname.value = 'notes/my-doc';
@@ -458,7 +466,8 @@ console.log('# inline document title renaming and friendly prompt wording');
   check('folder-nested document keeps full display path in textContent with split .tdir/.tname',
     tpath.textContent === 'notes/My Doc'
       && tpath.querySelector('.tdir')?.textContent === 'notes/'
-      && tpath.querySelector('.tname')?.textContent === 'My Doc',
+      && tpath.querySelector('.tname')?.textContent === 'My Doc'
+      && tpath.dataset.full === undefined,
     tpath.textContent);
 
   // Renaming title leaf preserves folder prefix

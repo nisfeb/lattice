@@ -227,6 +227,7 @@
     const p = $('tpath');
     p.disabled = tool;
     if (!tool && !v && !grubPath && mode !== 'know' && curFolder === null) {
+      fitStop(p);
       const untitled = 'Untitled ' + docType(pkind.value).name.split(' / ')[0];
       p.textContent = untitled;
       p.classList.add('muted');
@@ -234,6 +235,7 @@
       return;
     }
     if (!tool && shown && shown.includes('/') && !isMobile()) {
+      fitStop(p);
       const cut = shown.lastIndexOf('/');
       p.textContent = '';
       const dir = document.createElement('span');

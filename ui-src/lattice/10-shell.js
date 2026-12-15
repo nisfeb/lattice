@@ -432,6 +432,11 @@
     fitQ.add(el);
     fitKick();
   };
+  const fitStop = (el) => {
+    fitRo.unobserve(el);
+    fitQ.delete(el);
+    delete el.dataset.full;
+  };
   const st = (msg, ok = true) => {
     spinner.classList.remove('on');          // any plain status ends the spin
     status.textContent = msg;

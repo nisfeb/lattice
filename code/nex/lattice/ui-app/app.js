@@ -1098,6 +1098,11 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     fitQ.add(el);
     fitKick();
   };
+  const fitStop = (el) => {
+    fitRo.unobserve(el);
+    fitQ.delete(el);
+    delete el.dataset.full;
+  };
   const st = (msg, ok = true) => {
     spinner.classList.remove('on');          // any plain status ends the spin
     status.textContent = msg;
@@ -2990,6 +2995,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const p = $('tpath');
     p.disabled = tool;
     if (!tool && !v && !grubPath && mode !== 'know' && curFolder === null) {
+      fitStop(p);
       const untitled = 'Untitled ' + docType(pkind.value).name.split(' / ')[0];
       p.textContent = untitled;
       p.classList.add('muted');
@@ -2997,6 +3003,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       return;
     }
     if (!tool && shown && shown.includes('/') && !isMobile()) {
+      fitStop(p);
       const cut = shown.lastIndexOf('/');
       p.textContent = '';
       const dir = document.createElement('span');
