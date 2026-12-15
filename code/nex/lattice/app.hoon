@@ -1276,12 +1276,12 @@
   =/  key-sync=(unit [code=@ud msg=@t])
     ?~  key  ~
     ?.  (levy items |=([* typ=@t *] (page-type-ok:ky typ)))
-      `[403 'a key saves md, gmi, text, tex, css, geojson, scad or index pages only']
+      `[403 'unsupported page type: use md, gmi, html, text, js, css, tex, fodt, fods, geojson, scad, index or hoon']
     ?.  (levy items |=([nam=@t *] (may-path:ky u.key %local (pax-of nam) %write)))
       `[403 'outside this key\'s scope']
     ~
   ?^  key-sync  (send-err eyre-id code.u.key-sync msg.u.key-sync)
-  ::  a key may not save over a fodt or fods page (+fodt-at)
+  ::  a key may not change the kind of a fodt, fods or geojson page (+fodt-at)
   ;<  onto-fodt=(unit rich)  bind:m
     =/  n  (fiber:fiber:nexus ,(unit rich))
     ?~  key  (pure:n ~)
@@ -4288,11 +4288,10 @@
       [%'POST' %page-save]
     ::  owner path: no key, no scope check needed.
     ?~  key  (handle-page-save eyre-id req args (save-wid args))
-    ::  a key writes content that renders escaped. Hoon (also an absent or
-    ::  unknown type) would run with lattice's own authority, and html or js
-    ::  would run in the owner's browser (+page-type-ok:ky).
+    ::  a key may save any page type lattice supports (+page-type-ok:ky).
+    ::  Unknown types stay refused so a typo cannot silently save as hoon.
     ?.  (page-type-ok:ky (~(gut by args) 'type' 'hoon'))
-      (send-err eyre-id 403 'a key saves md, gmi, text, tex, css, geojson, scad or index pages only')
+      (send-err eyre-id 403 'unsupported page type: use md, gmi, html, text, js, css, tex, fodt, fods, geojson, scad, index or hoon')
     =/  name=(unit @t)  (~(get by args) 'name')
     ?~  name  (send-err eyre-id 400 'missing name')
     ?.  (valid-name u.name)  (send-err eyre-id 400 'bad name')
@@ -4323,7 +4322,7 @@
         (send-err eyre-id 403 'outside this key\'s scope')
       ?:  (tainted:ky u.key rnow)  (send-err eyre-id 403 tainted-msg)
       ?.  (page-type-ok:ky kind.l)
-        (send-err eyre-id 403 'a key saves md, gmi, text, tex, css, geojson, scad or index pages only')
+        (send-err eyre-id 403 'unsupported page type: use md, gmi, html, text, js, css, tex, fodt, fods, geojson, scad, index or hoon')
       (link-save-respond eyre-id (pax-of u.name) l args (req-body req))
     ::  cross-surface taint, aligned with the memory surface: a tainted key
     ::  (read sensitive content in the last 12h, so necessarily cleared) may
@@ -13260,11 +13259,9 @@
   ?.  ?=([%file *] cv)  (pure:m [0 ~])
   (pure:m [ud.cass.cv (mole |.(;;(@t (sang-noun:tarball sang.cv))))])
 ::  +fodt-at: is the page at rel a Writer (fodt) page, a spreadsheet
-::  (fods) or a map (geojson), and which? A key may not save the first
-::  two (+page-type-ok:ky), so any keyed save onto one would change its
-::  kind; the keyed save paths refuse it (owner decision 2026-11-02). A
-::  key may save a map, but only as a map: the same paths refuse a keyed
-::  save of any other type onto one.
+::  (fods) or a map (geojson), and which? A key may save each of them
+::  as its own kind, and the keyed save paths refuse a save of any
+::  other type onto one so a default type=md write cannot clobber it.
 ::
 ++  fodt-at
   |=  rel=path
