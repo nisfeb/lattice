@@ -17,7 +17,30 @@ macro_rules! line {
     };
 }
 
-pub(crate) use line;
+/// One of the web client's filled 16x16 Octicons: drawn as `ico()` draws it.
+macro_rules! fill {
+    ($id:ident, $name:literal, $d:literal) => {
+        pub static $id: Icon = Icon {
+            name: $name,
+            view: 16.0,
+            body: concat!(r#"<path d=""#, $d, r#"" fill="currentColor"/>"#),
+        };
+    };
+}
+
+/// One of the web client's cropped Seti-UI filled glyphs (`viewBox="x y s s"`):
+/// shifted by `translate(-x -y)` onto a square `s` viewBox, matching `ico()`.
+macro_rules! seti {
+    ($id:ident, $name:literal, $view:literal, $dx:literal, $dy:literal, $d:literal) => {
+        pub static $id: Icon = Icon {
+            name: $name,
+            view: $view,
+            body: concat!(r#"<path transform="translate("#, $dx, " ", $dy, r#")" d=""#, $d, r#"" fill="currentColor"/>"#),
+        };
+    };
+}
+
+pub(crate) use {fill, line, seti};
 
 line!(CAL, "lat-cal", "M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM8 3v4M16 3v4M3 10h18");
 line!(BACK, "lat-back", "M17 7L7 17M16 17H7V8");
