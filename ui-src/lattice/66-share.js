@@ -197,7 +197,9 @@
     // beacon sync) routes through here. A fuzz run caught it claiming
     // "~nec can now edit this page" while a different page was open, which
     // is a permissions UI telling the user something false.
-    $('shres').textContent = '';
+    const shres = $('shres');
+    if (shres.classList) shres.classList.remove('busy');
+    shres.textContent = '';
     for (const b of document.querySelectorAll('.share button'))
       b.className = b.dataset.m === m ? 'on' : '';
     // the group toggles are about THIS file, so they follow the same
@@ -283,9 +285,27 @@
   // after the ship), then notifies them. The response says whether the notice
   // arrived. The grant is durable either way.
   // `md` and not `mode`, which would hide the global the know check reads
+  // Normalize a typed ship name (including 128-bit Groundwire comet @p names):
+  // trim whitespace, lowercase, and add a leading ~ if omitted.
+  const normShip = (v) => {
+    const t = String(v || '').trim().toLowerCase();
+    if (!t) return '';
+    return t.startsWith('~') ? t : '~' + t;
+  };
+  const setGranting = (on) => {
+    const res = $('shres');
+    if (res) {
+      if (res.classList) res.classList.toggle('busy', !!on);
+      if (on) res.textContent = 'granting…';
+    }
+    for (const id of ['shread', 'shedit']) {
+      const b = $(id);
+      if (b) b.disabled = !!on;
+    }
+  };
   const shareWith = async (md) => {
     if (mode === 'know') { knowShareWith(md); return; }
-    const shp = $('shwith').value.trim();
+    const shp = normShip($('shwith').value);
     if (!current) { st('open a page first', false); return; }
     if (!shp) { st('enter a ship', false); return; }
     // NAME the page rather than saying "this page". The editor's target can
@@ -296,9 +316,14 @@
     // false no matter what the editor does next, which is the property that
     // actually matters for a permissions UI.
     const page = current;
-    $('shres').textContent = 'granting…';
-    const r = await mutate(api + '/share-file?name=' + encodeURIComponent(page) +
-      '&ship=' + encodeURIComponent(shp) + '&mode=' + md);
+    setGranting(true);
+    let r = null;
+    try {
+      r = await mutate(api + '/share-file?name=' + encodeURIComponent(page) +
+        '&ship=' + encodeURIComponent(shp) + '&mode=' + md);
+    } finally {
+      setGranting(false);
+    }
     if (!r || !r.ok) {
       $('shres').textContent = '';
       st('share failed' + await errText(r), false);
@@ -434,6 +459,7 @@
       const nm = document.createElement('span');
       nm.className = 'gname';
       nm.textContent = g.name;
+      nm.title = g.name;
       row.appendChild(nm);
       const mk = (label, on, fn) => {
         const b = document.createElement('button');
@@ -521,7 +547,9 @@
   }
   function knowShareShow() {
     knowChrome(true);
-    $('shres').textContent = '';
+    const shres = $('shres');
+    if (shres.classList) shres.classList.remove('busy');
+    shres.textContent = '';
     const t = knowTarget();
     knowHold = t ? { t, ships: [], groups: [], sensitive: 0, ready: null, err: false } : null;
     knowHoldRows();
@@ -535,6 +563,7 @@
     const nm = document.createElement('span');
     nm.className = 'gname';
     nm.textContent = name;
+    nm.title = name;
     row.appendChild(nm);
     for (const md of ['none', 'read', 'edit']) {
       const b = document.createElement('button');
@@ -610,11 +639,16 @@
   }
   async function knowShareWith(md) {
     const h = knowHold;
-    const shp = $('shwith').value.trim();
+    const shp = normShip($('shwith').value);
     if (!h) { st('open a memory first', false); return; }
     if (!shp) { st('enter a ship', false); return; }
-    $('shres').textContent = 'granting…';
-    const ok = await knowGrant(h, 'ship=' + encodeURIComponent(shp), md);
+    setGranting(true);
+    let ok = false;
+    try {
+      ok = await knowGrant(h, 'ship=' + encodeURIComponent(shp), md);
+    } finally {
+      setGranting(false);
+    }
     $('shres').textContent = ok ? shp + ' can now ' + md + ' ' + h.t.key : '';
     if (ok) { await knowLoad(h); loadPerms(); }
   }

@@ -267,6 +267,10 @@
         ::  /access.sig. An asker peeks it to tell an older host, which
         ::  drops the poke, from one that filed it.
             [%fall %& [/pub %access] [[/ %ud] 1]]
+        ::  /pub/share-move: this lattice takes %mov notices at /shares.sig
+        ::  under [/ %noun], updating shared entries, links and follows in
+        ::  place when a host moves a shared file or folder.
+            [%fall %& [/pub %'share-move'] [[/ %ud] 1]]
         ::  /pub/revs: each page's current rev and id, the list peers read
         ::  (+set-pub-rev). /pub/reconciled: the one-shot marker of
         ::  +pub-reconcile. Both are %stay, not %fall: each is read by its
@@ -369,6 +373,14 @@
         ::  ship and page (+share-tell-do). Covered, so one a reload cut
         ::  short is sent again; each grub's fiber sends it (+del-send).
             [%fall %| /share-dels empty-dir:loader]
+        ::  /share-moves/<id>: a move notice waiting for its ack, one per
+        ::  ship and moved path (+share-move-tell-do). Covered, so a reload
+        ::  resumes delivery; each grub's fiber sends it (+move-send).
+            [%fall %| /share-moves empty-dir:loader]
+        ::  /share-moved: recent [host old-path] -> new-path moves received
+        ::  from hosts, capped at +moved-cap:ls, so stale tabs and links can
+        ::  follow a moved share without breaking.
+            [%fall %& [/ %'share-moved'] [[/ %noun] ~]]
         ::  /page/: programmable pages (docs/platform.md step 2). One dir per
         ::  page; the code grub's on-file fiber is the evaluator.
             [%fall %| /page empty-dir:loader]
@@ -833,6 +845,14 @@
         ;<  ~  bind:m  (rise-later prod "lattice /share-dels" (trip name.rail))
         ;<  job=del-job:ls  bind:m  (get-state-as:io ,del-job:ls)
         (del-send (lent path.rail) name.rail job)
+          [[%share-moves ~] @]
+        ;<  ~  bind:m  (rise-later prod "lattice /share-moves" (trip name.rail))
+        ;<  st=vase  bind:m  get-state:io
+        =/  mj=(unit move-queued:ls)  (decode-move-job:ls q.st)
+        ?~  mj
+          ;<  *  bind:m  (cull-soft:io (rf (lent path.rail) /share-moves name.rail))
+          (pure:m ~)
+        (move-send (lent path.rail) name.rail seq.u.mj job.u.mj)
           [[%sub %pages ~] @]
         ;<  ~  bind:m  (rise-later prod "lattice /sub/pages" (trip name.rail))
         ;<  ps=page-sub:lp  bind:m  (get-state-as:io ,page-sub:lp)
@@ -2019,6 +2039,12 @@
   ^-  form:m
   ;<  got=(unit [kind=@ta body=@t rev=@ud])  bind:m  (link-peek host pax)
   ?^  got  (pure:m `[pax u.got])
+  ::  first follow a share move the host already told us about (/share-moved)
+  ;<  mp=(unit path)  bind:m  (share-moved-to host pax)
+  ;<  gm=(unit [kind=@ta body=@t rev=@ud])  bind:m
+    ?~  mp  (pure:(fiber:fiber:nexus ,(unit [kind=@ta body=@t rev=@ud])) ~)
+    (link-peek host u.mp)
+  ?^  gm  (pure:m `[(need mp) u.gm])
   ::  only the shell's own rename: any other layout may hold another
   ::  copy of the page, and a link must not move onto it
   =/  np=(unit path)  (shell-moved:lu pax)
@@ -2258,6 +2284,21 @@
   %+  skim  (find-links ball.sn ~)
   |=  [* l=link:ll]
   &(?=(%ship -.l) =(host host.l) =(pax pax.l))
+::  +links-under: every %ship link on `host` strictly under folder `old-dir`,
+::  paired with its remapped path under `new-dir`.
+++  links-under
+  |=  [host=@p old-dir=path new-dir=path]
+  =/  m  (fiber:fiber:nexus ,(list [rel=path l=link:ll np=path]))
+  ^-  form:m
+  ;<  sn=view:nexus  bind:m  (peek:fio (rv up /links) ~)
+  ?.  ?=([%ball *] sn)  (pure:m ~)
+  %-  pure:m
+  %+  murn  (find-links ball.sn ~)
+  |=  [rel=path l=link:ll]
+  ^-  (unit [path link:ll path])
+  ?.  &(?=(%ship -.l) =(host host.l))  ~
+  =/  np=(unit path)  (move-path:ls old-dir new-dir pax.l)
+  ?~(np ~ `[rel l u.np])
 ::  +find-links: every link grub in a page-tree ball, with its rel path.
 ++  find-links
   |=  [b=ball:tarball rel=path]
@@ -2309,13 +2350,23 @@
   ;<  r=(each [old=@ud new=@ud] [code=@ud msg=@t])  bind:m
     (remote-save-at key u.shp p.pp (req-body req) base)
   ;<  t1=@da  bind:m  bowl-now
+  ::  if the host moved this shared file since the editor opened it, follow
+  ::  our recorded move (/share-moved) on 404/504 without probing peer layouts
+  ;<  mp=(unit path)  bind:m
+    ?.  &(?=(%| -.r) |(=(404 code.p.r) =(504 code.p.r)))
+      (pure:(fiber:fiber:nexus ,(unit path)) ~)
+    (share-moved-to u.shp p.pp)
+  ?:  &(?=(^ mp) |(?=(~ key) (may-path:ky u.key [%ship u.shp] u.mp %write)))
+    ;<  rm=(each [old=@ud new=@ud] [code=@ud msg=@t])  bind:m
+      (remote-save-at key u.shp u.mp (req-body req) base)
+    (remote-save-respond eyre-id rm ?:(?=(%& -.rm) mp ~))
   ::  a read that ran out its deadline found the host offline: one
   ::  timeout is the whole cost, with no probe of each layout after it
   =/  took=@dr  ?:((gth t1 t0) (sub t1 t0) ~s0)
   ?.  ?&  ?=(%| -.r)
           (save-moved:lu code.p.r =((unacked-msg u.shp) msg.p.r) took ~s10 p.pp)
       ==
-    (remote-save-respond eyre-id r)
+    (remote-save-respond eyre-id r ~)
   ::  nothing reached the host, or it has no such file. The editor may hold
   ::  the host's path as a share recorded it, from before the host's lattice
   ::  moved, and a host answers "no such file" there once its kernel has
@@ -2323,12 +2374,12 @@
   ::  it lives now (+peer-moved) and write the same file there, once, as
   ::  /browse-file reads it. A key must hold that path too.
   ;<  np=(unit path)  bind:m  (peer-moved u.shp p.pp)
-  ?~  np  (remote-save-respond eyre-id r)
+  ?~  np  (remote-save-respond eyre-id r ~)
   ?:  &(?=(^ key) !(may-path:ky u.key [%ship u.shp] u.np %write))
-    (remote-save-respond eyre-id r)
+    (remote-save-respond eyre-id r ~)
   ;<  r=(each [old=@ud new=@ud] [code=@ud msg=@t])  bind:m
     (remote-save-at key u.shp u.np (req-body req) base)
-  (remote-save-respond eyre-id r)
+  (remote-save-respond eyre-id r ?:(?=(%& -.r) np ~))
 ::  +remote-save-respond: /remote-save's answer, naming the outcome the
 ::  write really had, so the editor never reads a host's silence as its
 ::  own ship's, nor a landed write as a lost one: landed (200, with the
@@ -2337,16 +2388,20 @@
 ::  answer within the deadline; nothing was sent, or the ack never came
 ::  and the write may still land), or a bad request.
 ++  remote-save-respond
-  |=  [eyre-id=@ta r=(each [old=@ud new=@ud] [code=@ud msg=@t])]
+  |=  [eyre-id=@ta r=(each [old=@ud new=@ud] [code=@ud msg=@t]) moved=(unit path)]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ?:  ?=(%& -.r)
     %+  send-json  eyre-id
     %-  pairs:enjs:format
-    :~  ['ok' b+&]  ['outcome' s+'landed']
-        ['rev' (numb:enjs:format new.p.r)]
-        ['prev-rev' (numb:enjs:format old.p.r)]
-    ==
+    %+  weld
+      ^-  (list [@t json])
+      :~  ['ok' b+&]  ['outcome' s+'landed']
+          ['rev' (numb:enjs:format new.p.r)]
+          ['prev-rev' (numb:enjs:format old.p.r)]
+      ==
+    ^-  (list [@t json])
+    ?~(moved ~ ~[['moved' s+(spat u.moved)]])
   =/  out=@t
     ?+  code.p.r  'bad-request'
       %202  'unverified'
@@ -3674,19 +3729,29 @@
     =/  file-road=road:tarball  [%& %& (scag n p.pp) (snag n p.pp)]
     ?:  =(u.shp our)
       ;<  sn=view:nexus  bind:m  (peek:fio file-road ~)
-      (browse-file-respond eyre-id key ~ sn)
+      (browse-file-respond eyre-id key ~ sn ~)
     ;<  ms=(unit view:nexus)  bind:m  (peek-remote-wait file-road u.shp)
-    ?:  ?=([~ %file *] ms)  (browse-file-respond eyre-id key `[u.shp p.pp] u.ms)
-    ::  no file there. A share keeps the host's path as it was that day,
+    ?:  ?=([~ %file *] ms)  (browse-file-respond eyre-id key `[u.shp p.pp] u.ms ~)
+    ::  no file there. First check if the host already told us it moved this
+    ::  shared file (/share-moved), before probing for a shell base rename.
+    =/  none=form:m
+      ?~  ms  (send-err eyre-id 504 'unreachable or denied')
+      (browse-file-respond eyre-id key `[u.shp p.pp] u.ms ~)
+    ;<  mp=(unit path)  bind:m  (share-moved-to u.shp p.pp)
+    ;<  mm=(unit view:nexus)  bind:m
+      ?.  &(?=(^ mp) |(?=(~ key) (may-path:ky u.key [%ship u.shp] u.mp %read)))
+        (pure:(fiber:fiber:nexus ,(unit view:nexus)) ~)
+      =/  mk=@ud  (dec (lent u.mp))
+      (peek-remote-wait [%& %& (scag mk u.mp) (snag mk u.mp)] u.shp)
+    ?:  ?=([~ %file *] mm)
+      (browse-file-respond eyre-id key `[u.shp (need mp)] u.mm mp)
+    ::  A share keeps the host's path as it was that day,
     ::  and the host's lattice moves when its kernel moves the shell: ask
     ::  where it lives now and read the same file there (+peer-moved). A
     ::  host may not answer at the old path at all, or may answer that
     ::  nothing is there, as a kernel that moved the shell does: both are
     ::  followed. What the first read said is the answer when the second
     ::  finds no file either
-    =/  none=form:m
-      ?~  ms  (send-err eyre-id 504 'unreachable or denied')
-      (browse-file-respond eyre-id key `[u.shp p.pp] u.ms)
     ;<  np=(unit path)  bind:m  (peer-moved u.shp p.pp)
     ?~  np  none
     ?:  &(?=(^ key) !(may-path:ky u.key [%ship u.shp] u.np %read))
@@ -3696,7 +3761,7 @@
       (peek-remote-wait [%& %& (scag k u.np) (snag k u.np)] u.shp)
     ?.  ?=([~ %file *] ns)  none
     ;<  ~  bind:m  (heal-share u.shp p.pp u.np)
-    (browse-file-respond eyre-id key `[u.shp u.np] u.ns)
+    (browse-file-respond eyre-id key `[u.shp u.np] u.ns np)
   ::  remote-save: overwrite a file on ANOTHER ship. The editor's save button
   ::  pointed across ames. POST /remote-save?ship=~nec&path=/a/b/c, body = the
   ::  new text. The write is a %grubbery-load %make applied on THEIR side as a
@@ -7677,7 +7742,7 @@
 ::  (+move-grants-in), and its grant records at `k` go.
 ::
 ++  know-drop-grants
-  |=  [k=path to=(unit path)]
+  |=  [k=path to=(unit path) tell=?]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
@@ -7689,12 +7754,15 @@
     ::  +revoke-folder-grants names the root first, so a tomb of the
     ::  entry would name it twice
     =/  fl  fil.ball.dv
-    %^  revoke-folder-grants  %know  k
+    %^  revoke-folder-grants-in  %know  k
+    :_  tell
     %=  ball.dv
       dir  ~
       fil  ?~(fl ~ `u.fl(contents (~(del by contents.u.fl) (kind-leaf:ls %know))))
     ==
-  ;<  ~  bind:m  (move-grants-in %know k to &)
+  ;<  ~  bind:m
+    ?.  tell  (pure:m ~)
+    (move-grants-in %know k to &)
   =/  ns=(list @ta)  ~[%'own-grants' %'grant-via']
   |-  ^-  form:m
   ?~  ns  (pure:m ~)
@@ -7711,27 +7779,30 @@
   |=  k=path
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
-  ;<  ~  bind:m  (know-drop-grants k ~)
+  ;<  ~  bind:m  (know-drop-grants k ~ &)
   ;<  root=@ud  bind:m  nexus-up
   (refresh-dir-index-above %know root (snip `path`k))
 ::  +know-move-grants: the memory at `fk` moved to `tk`. It leaves its
 ::  folders' grants, its own grants go with it and are noted there (as a
-::  page move's %grant-own), and the indexes above both keys are written
-::  again. Its new folders' grants come from +grant-new, as for any new
-::  key.
+::  page move's %grant-own), recipients are told of the move, and the
+::  indexes above both keys are written again. Its new folders' grants
+::  come from +grant-new, as for any new key.
 ::
 ++  know-move-grants
   |=  [fk=path tk=path]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
+  ;<  pre=holds:ls  bind:m  (raw-holds-under %know fk)
   ;<  own=(map @t @t)  bind:m  (read-own-grants %know fk)
-  ;<  ~  bind:m  (know-drop-grants fk `tk)
   =/  l=(list [g=@t md=@t])  ~(tap by own)
-  |-  ^-  form:m
-  ?^  l
+  ;<  ~  bind:m
+    |-  ^-  form:m
+    ?~  l  (pure:m ~)
     ;<  ~  bind:m  (grant-own-do %know up tk g.i.l md.i.l)
     $(l t.l)
+  ;<  ~  bind:m  (know-drop-grants fk `tk |)
+  ;<  ~  bind:m  (move-grants-share %know fk tk pre &)
   ;<  ~  bind:m  (refresh-dir-index-above %know up (snip `path`fk))
   (refresh-dir-index-above %know up (snip `path`tk))
 ::  +read-terms: the term cache, ~ when absent or undecodable, or when
@@ -9683,103 +9754,7 @@
       (fall (mole |.(;;(eval-cmd:le (sang-noun:tarball sang.sn)))) [0 '' 0])
     (put-file (rf up pdir %cmd) [/lattice %eval-cmd] `eval-cmd:le`[+(seq.cur) txt.act bud.act])
       %del
-    ::  the links at or under pax first (they are ours, and live apart
-    ::  under /links). Never contacts a host.
-    =/  ldir=path  (weld /links pax.act)
-    ;<  lex=?  bind:m  (peek-exists:fio (rv up ldir))
-    ;<  *  bind:m
-      ?.  lex  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
-      (cull-soft:io (rv up ldir))
-    ::  cull-soft on an absent dir veto-crashes the writer (as apply-sub's
-    ::  %unsub-page guards against). No-op a delete of a gone page. Also
-    ::  drop the data road from the public weir so a deleted page leaves no
-    ::  dangling grant.
-    =/  pdir=path  (weld /page pax.act)
-    ;<  ex=?  bind:m  (peek-exists:fio (rv up pdir))
-    ?.  ex  (pure:m ~)
-    ::  the pages under pax, before anything is touched: unpublishing
-    ::  leaves /page as it is
-    ;<  dv=view:nexus  bind:m  (peek:fio (rv up pdir) ~)
-    =/  rels=(list path)
-      ?.  ?=([%ball *] dv)  ~[/]
-      (murn (collect-tree ball.dv ~) |=([pax=path page=?] ?:(page `pax ~)))
-    ::  what a folder granted these pages goes with them: a move takes it
-    ::  out of the old folder, and their own grants follow (+move-grants-in)
-    ;<  ~  bind:m
-      ?.  ?=([%ball *] dv)  (pure:m ~)
-      (revoke-folder-grants %page pax.act ball.dv)
-    ::  a folder's delete yields between pages (+tree-yield), so it is
-    ::  noted, and a reload mid-way finishes it as the writer starts
-    =/  big=?  (gth (lent rels) 1)
-    ;<  ~  bind:m  ?.(big (pure:m ~) (job-set `act))
-    ::  unpublish FIRST: the vault copy at urb://<name> (and its /pub/index
-    ::  entry) is world-readable and otherwise outlives the page forever.
-    ;<  ~  bind:m
-      (apply-pub root now [%del-page (spat (pub-path (crip (pax-str pax.act))))])
-    ::  cull tombs the CURRENT revision but leaves every stored %firm one, so
-    ::  a deleted page's bodies stayed readable via page-history and could be
-    ::  resurrected onto the next page created with the same name. Drop them
-    ::  first, for every page under the deleted path: a folder delete and a
-    ::  move each send one %del for the whole folder, so the nested pages'
-    ::  history used to survive the cull.
-    ::  keep=0 drops everything, so the window is irrelevant here
-    ;<  ~  bind:m
-      =|  done=@ud
-      |-  ^-  form:m
-      ?~  rels  (pure:m ~)
-      ;<  ~  bind:m  (tree-yield done 2)
-      =/  d=path  (weld pdir i.rels)
-      ;<  ~  bind:m  (prune-hist (rf up d %code) 0 ~s0)
-      ;<  ~  bind:m  (prune-hist (rf up d %data) 0 ~s0)
-      $(rels t.rels, done +(done))
-    ::  a folder's pages go one at a time, deepest first, so each cull is
-    ::  one page's grubs and the ship is answered in between; one cull of
-    ::  the folder took them all in a single event. Each is checked first:
-    ::  cull-soft on an absent dir veto-crashes the writer.
-    ;<  ~  bind:m
-      ?.  big  (pure:m ~)
-      =/  deep=(list path)
-        (sort rels |=([a=path b=path] (gth (lent a) (lent b))))
-      =|  done=@ud
-      |-  ^-  form:m
-      ?~  deep  (pure:m ~)
-      ?~  i.deep  $(deep t.deep)
-      ;<  ~  bind:m  (tree-yield done 2)
-      =/  d=road:tarball  (rv up (weld pdir i.deep))
-      ;<  dx=?  bind:m  (peek-exists:fio d)
-      ;<  *  bind:m
-        ?.  dx  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
-        (cull-soft:io d)
-      $(deep t.deep, done +(done))
-    ;<  *  bind:m  (cull-soft:io (rv up pdir))
-    ;<  ~  bind:m  (links-del-tree pax.act)
-    ;<  ~  bind:m  (delta-del-pages (turn rels |=(r=path (weld pax.act r))))
-    ;<  ~  bind:m  (refresh-dir-index-above %page root (snip `path`pax.act))
-    ::  re-send the public grant act AFTER the cull, so the walk inside
-    ::  +send-public-how sees the deletion and the dead page's data road
-    ::  leaves the group.
-    ;<  ~  bind:m  (send-public-how root)
-    ;<  ~  bind:m  ?.(big (pure:m ~) (job-set ~))
-    ::  Comments live under /comments, not /page, so culling the page left them
-    ::  behind: they stayed in the moderation inbox attached to a path a NEW
-    ::  page could later reuse, which is the same resurrection the history
-    ::  prune above exists to prevent. A folder delete lands here too, and
-    ::  culling /comments/<folder> takes every page beneath it.
-    ::
-    ::  Guarded, because cull-soft on an absent dir veto-crashes the writer,
-    ::  and most pages never had a comment.
-    ::  The held comet comments too: approving one filed it under the dead
-    ::  path, for the next page there to inherit.
-    =/  cdir=path  (weld /comments pax.act)
-    ;<  cex=?  bind:m  (peek-exists:fio (rv up cdir))
-    ;<  *  bind:m
-      ?.  cex  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
-      (cull-soft:io (rv up cdir))
-    =/  hdir=path  (weld /comments-held pax.act)
-    ;<  hex=?  bind:m  (peek-exists:fio (rv up hdir))
-    ?.  hex  (pure:m ~)
-    ;<  *  bind:m  (cull-soft:io (rv up hdir))
-    (pure:m ~)
+    (del-in root now pax.act &)
       %del-page
     ::  the page at pax alone. No page there (a folder, or nothing), or
     ::  a page with nothing under it: that is %del. Else what is under
@@ -9969,7 +9944,7 @@
       %prune-husks  (prune-husks-in root now +.act)
       %del-from
     ;<  ~  bind:m  (del-from root now +.act)
-    (apply-eval root now [%del from.act])
+    (del-in root now from.act |)
       %pub-thread  (put-pub-thread up page.act)
       %pub-threads  (put-pub-threads up)
       %link-seen
@@ -10014,6 +9989,8 @@
     (apply-acl-unshare-item root rid.act sk.act gname.act dir.act pax.act)
       %acl-move-grants
     (move-grants-in sk.act from.act to.act own.act)
+      %acl-move-share
+    (move-grants-share sk.act from.act to.act pre.act |)
       %dname
     ::  the display name sits beside a page's %code or a folder's flags, as
     ::  a %name grub. '' clears it: the name typed at a rename was a valid
@@ -11413,6 +11390,9 @@
   ;<  dv=view:nexus  bind:m  (peek:fio (rv up sdir) ~)
   ;<  lv=view:nexus  bind:m  (peek:fio (rv up (weld /links from)) ~)
   ?.  |(?=([%ball *] dv) ?=([%ball *] lv))  (pure:m ~)
+  ::  capture pre-move raw holds under `from` before any page copies or
+  ::  revocations mutate weirs, so recipients get accurate move notices
+  ;<  pre=holds:ls  bind:m  (raw-holds-under %page from)
   ::  the deep peek holds every page's code, share and name already: each
   ::  is read from this ball, not peeked again per page. The links at or
   ::  under `from` (they live under /links) go in at their paths.
@@ -11461,9 +11441,12 @@
     ?:  ?=(%private d)  ~
     `[%share-dir (weld to p) d]
   ::  and its ship grants, so pages landing there are granted again
+  =/  gdirs=(list path)
+    %+  murn  ^-((list path) [~ (turn all head)])
+    |=(p=path ?:(=(~ (fils-grants (ball-fils bl p))) ~ `p))
   =/  gacts=(list eval-action:le)
     %-  zing
-    %+  turn  ^-((list path) [~ (turn all head)])
+    %+  turn  gdirs
     |=  p=path
     ^-  (list eval-action:le)
     %+  turn  ~(tap by (fils-grants (ball-fils bl p)))
@@ -11501,6 +11484,15 @@
       (move-catch-up sdir bl)
     ?^  pages.cu  $(rels pages.cu, bl bl.cu, late &)
     ;<  ~  bind:m  (poke-eval [%carry from to])
+    ::  ensure moved shared folders have a dir-index at the destination
+    ::  even when empty (no %move-make ran +grant-new on them)
+    ;<  ~  bind:m
+      =/  mm  (fiber:fiber:nexus ,~)
+      =/  gs=(list path)  gdirs
+      |-  ^-  form:mm
+      ?~  gs  (pure:mm ~)
+      ;<  ~  bind:mm  (poke-eval [%dir-index (weld to i.gs)])
+      $(gs t.gs)
     ::  and once more in the writer itself, just before the delete
     ::  (+del-from): past +move-job-ttl a save into the source is no longer
     ::  refused, and one landing after the catch-up above went with it
@@ -11512,7 +11504,7 @@
       `[pax (sham (fils-code (ball-fils bl pax)))]
     ;<  ~  bind:m  (poke-eval [%del-from from to seen])
     ;<  ~  bind:m  (record-move from to)
-    ;<  ~  bind:m  (poke-eval [%acl-move-grants %page from `to |])
+    ;<  ~  bind:m  (poke-eval [%acl-move-share %page from to pre])
     ;<  ~  bind:m  writer-drain
     (pure:m `count)
   =/  pf  (ball-fils bl i.rels)
@@ -11782,6 +11774,92 @@
   ;<  ~  bind:m
     (apply-eval root now ?:(pw [%make-marked dst newcode] [%make dst newcode]))
   $(late t.late)
+::  +del-in: writer body of %del (tell=&) and %del-from's source removal
+::  (tell=|). When tell is |, +revoke-folder-grants-in updates weirs without
+::  sending premature %del notices, because %acl-move-share sends the exact
+::  move or revoke notices right after.
+++  del-in
+  |=  [root=@ud now=@da pax=path tell=?]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ::  the links at or under pax first (they are ours, and live apart
+  ::  under /links). Never contacts a host.
+  =/  ldir=path  (weld /links pax)
+  ;<  lex=?  bind:m  (peek-exists:fio (rv up ldir))
+  ;<  *  bind:m
+    ?.  lex  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
+    (cull-soft:io (rv up ldir))
+  ::  cull-soft on an absent dir veto-crashes the writer (as apply-sub's
+  ::  %unsub-page guards against). No-op a delete of a gone page. Also
+  ::  drop the data road from the public weir so a deleted page leaves no
+  ::  dangling grant.
+  =/  pdir=path  (weld /page pax)
+  ;<  ex=?  bind:m  (peek-exists:fio (rv up pdir))
+  ?.  ex  (pure:m ~)
+  ::  the pages under pax, before anything is touched: unpublishing
+  ::  leaves /page as it is
+  ;<  dv=view:nexus  bind:m  (peek:fio (rv up pdir) ~)
+  =/  rels=(list path)
+    ?.  ?=([%ball *] dv)  ~[/]
+    (murn (collect-tree ball.dv ~) |=([p=path page=?] ?:(page `p ~)))
+  ::  what a folder granted these pages goes with them: a move takes it
+  ::  out of the old folder, and their own grants follow (+move-grants-share)
+  ;<  ~  bind:m
+    ?.  ?=([%ball *] dv)  (pure:m ~)
+    (revoke-folder-grants-in %page pax ball.dv tell)
+  ::  a folder's delete yields between pages (+tree-yield), so it is
+  ::  noted, and a reload mid-way finishes it as the writer starts
+  =/  big=?  (gth (lent rels) 1)
+  ;<  ~  bind:m  ?.(big (pure:m ~) (job-set `[%del pax]))
+  ::  unpublish FIRST: the vault copy at urb://<name> (and its /pub/index
+  ::  entry) is world-readable and otherwise outlives the page forever.
+  ;<  ~  bind:m
+    (apply-pub root now [%del-page (spat (pub-path (crip (pax-str pax))))])
+  ::  cull tombs the CURRENT revision but leaves every stored %firm one.
+  ::  Drop them first, for every page under the deleted path.
+  ;<  ~  bind:m
+    =|  done=@ud
+    |-  ^-  form:m
+    ?~  rels  (pure:m ~)
+    ;<  ~  bind:m  (tree-yield done 2)
+    =/  d=path  (weld pdir i.rels)
+    ;<  ~  bind:m  (prune-hist (rf up d %code) 0 ~s0)
+    ;<  ~  bind:m  (prune-hist (rf up d %data) 0 ~s0)
+    $(rels t.rels, done +(done))
+  ::  a folder's pages go one at a time, deepest first, so each cull is
+  ::  one page's grubs and the ship is answered in between.
+  ;<  ~  bind:m
+    ?.  big  (pure:m ~)
+    =/  deep=(list path)
+      (sort rels |=([a=path b=path] (gth (lent a) (lent b))))
+    =|  done=@ud
+    |-  ^-  form:m
+    ?~  deep  (pure:m ~)
+    ?~  i.deep  $(deep t.deep)
+    ;<  ~  bind:m  (tree-yield done 2)
+    =/  d=road:tarball  (rv up (weld pdir i.deep))
+    ;<  dx=?  bind:m  (peek-exists:fio d)
+    ;<  *  bind:m
+      ?.  dx  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
+      (cull-soft:io d)
+    $(deep t.deep, done +(done))
+  ;<  *  bind:m  (cull-soft:io (rv up pdir))
+  ;<  ~  bind:m  (links-del-tree pax)
+  ;<  ~  bind:m  (delta-del-pages (turn rels |=(r=path (weld pax r))))
+  ;<  ~  bind:m  (refresh-dir-index-above %page root (snip `path`pax))
+  ;<  ~  bind:m  (send-public-how root)
+  ;<  ~  bind:m  ?.(big (pure:m ~) (job-set ~))
+  =/  cdir=path  (weld /comments pax)
+  ;<  cex=?  bind:m  (peek-exists:fio (rv up cdir))
+  ;<  *  bind:m
+    ?.  cex  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
+    (cull-soft:io (rv up cdir))
+  =/  hdir=path  (weld /comments-held pax)
+  ;<  hex=?  bind:m  (peek-exists:fio (rv up hdir))
+  ?.  hex  (pure:m ~)
+  ;<  *  bind:m  (cull-soft:io (rv up hdir))
+  (pure:m ~)
 ::  +move-catch-up: the pages under `sdir` (a move's source, /page/<from>)
 ::  whose code is not what `bl` read, and the ball they are in now
 ++  move-catch-up
@@ -15788,7 +15866,10 @@
 ::  folder, so a road on that folder, or on anything in it, stays. Soft:
 ::  a refused usergroup road leaves the grants as they were, and the move
 ::  or delete stands.
-++  move-grants-in
+::  +move-grants-rewrite: rewrite every usergroup weir road on `from` (or
+::  under it when own is |) to `to`, or drop it when `to` is ~. Also keeps
+::  /code-named.json aligned for page moves and deletes.
+++  move-grants-rewrite
   |=  [sk=share-kind:ls from=path to=(unit path) own=?]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
@@ -15824,21 +15905,69 @@
   ::  there would park each one on an install that refused it.
   ;<  ub=path  bind:m  ug-dir
   ;<  vw=(unit view:nexus)  bind:m  (peek-soft:io [%& %| ub] ~)
-  ?.  ?=([~ %ball *] vw)  (pure:m ~)
-  =/  gs=(list [rel=path gb=ball:tarball])  (all-groups / ball.u.vw)
+  ;<  ~  bind:m
+    ?.  ?=([~ %ball *] vw)  (pure:m ~)
+    =/  gs=(list [rel=path gb=ball:tarball])  (all-groups / ball.u.vw)
+    |-  ^-  form:m
+    ?~  gs  (pure:m ~)
+    =/  fils  ?~(fil.gb.i.gs ~ contents.u.fil.gb.i.gs)
+    =/  hw  (~(get by fils) %'how.weir')
+    =/  w=(unit weir:nexus)
+      ?~  hw  ~
+      (mole |.(;;(weir:nexus (sang-noun:tarball sang.u.hw))))
+    ?~  w  $(gs t.gs)
+    =/  nw=weir:nexus  [(re make.u.w) poke.u.w (re peek.u.w)]
+    ?:  =(nw u.w)  $(gs t.gs)
+    ;<  *  bind:m
+      (ug-over [%& %& (weld ub rel.i.gs) %'how.weir'] [[/ %weir] nw])
+    $(gs t.gs)
+  ?.  ?=(%page sk)  (pure:m ~)
+  ;<  cns=(map @t (set path))  bind:m  read-code-named
+  =/  cl=(list [g=@t ps=(set path)])  ~(tap by cns)
   |-  ^-  form:m
-  ?~  gs  (pure:m ~)
-  =/  fils  ?~(fil.gb.i.gs ~ contents.u.fil.gb.i.gs)
-  =/  hw  (~(get by fils) %'how.weir')
-  =/  w=(unit weir:nexus)
-    ?~  hw  ~
-    (mole |.(;;(weir:nexus (sang-noun:tarball sang.u.hw))))
-  ?~  w  $(gs t.gs)
-  =/  nw=weir:nexus  [(re make.u.w) poke.u.w (re peek.u.w)]
-  ?:  =(nw u.w)  $(gs t.gs)
-  ;<  *  bind:m
-    (ug-over [%& %& (weld ub rel.i.gs) %'how.weir'] [[/ %weir] nw])
-  $(gs t.gs)
+  ?~  cl  (pure:m ~)
+  =/  hit
+    |=  p=path
+    ?:  own  =(old p)
+    =(old (scag n p))
+  =/  nps=(set path)
+    ?~  to  (~(gas in *(set path)) (skip ~(tap in ps.i.cl) hit))
+    =/  new=path  (weld sb (weld (kind-root:ls sk) u.to))
+    %-  ~(run in ps.i.cl)
+    |=  p=path
+    ?.  (hit p)  p
+    (weld new (slag n p))
+  ?:  =(nps ps.i.cl)  $(cl t.cl)
+  ;<  ~  bind:m  (put-code-named g.i.cl nps)
+  $(cl t.cl)
+::  +move-grants-in: grants follow a page or drop on delete, notifying
+::  recipients of any resulting revoke or move.
+++  move-grants-in
+  |=  [sk=share-kind:ls from=path to=(unit path) own=?]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ?^  to
+    ;<  pre=holds:ls  bind:m  (raw-holds-under sk from)
+    (move-grants-share sk from u.to pre own)
+  ;<  h0=holds:ls  bind:m  holds-now
+  ;<  ~  bind:m  (move-grants-rewrite sk from ~ own)
+  ;<  h1=holds:ls  bind:m  holds-now
+  (tell-holds-do h0 h1)
+::  +move-grants-share: move grants from `from` to `to` and notify every
+::  recipient using pre-move raw holds `pre` captured before page copies
+::  and source deletion mutated weirs.
+++  move-grants-share
+  |=  [sk=share-kind:ls from=path to=path pre=holds:ls own=?]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  ~  bind:m  (move-grants-rewrite sk from `to own)
+  ;<  sb=path  bind:m  self-base
+  =/  old-pre=path  (weld sb (weld (kind-root:ls sk) from))
+  =/  new-pre=path  (weld sb (weld (kind-root:ls sk) to))
+  ;<  post=holds:ls  bind:m  (raw-holds-under sk to)
+  ;<  h1=holds:ls  bind:m  holds-now
+  =/  res  (holds-moves:ls pre post h1 old-pre new-pre)
+  (share-move-tell-do mov.res add.res del.res)
 ::  +ug-refused: the answer when lattice may not write usergroups.
 ++  ug-refused
   |=  eyre-id=@ta
@@ -15961,6 +16090,10 @@
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   =/  src=(unit @p)  (get-poke-src:io from)
+  ::  a share move arrives under [/ %noun] (+share-move:ls) so stored
+  ::  lattice-share-types marks stay frozen and never re-check on deploy.
+  ?:  =([/ %noun] p.sage)
+    (apply-share-move root src sage now)
   ::  a poke's sage is [blot VASE] (unlike a peek's sang, whose q is an each).
   ::  The payload noun is q.q.sage. Gate on the blot first so a stray poke of
   ::  some other mark is ignored rather than misparsed.
@@ -16310,6 +16443,119 @@
         ['rev' (numb:enjs:format `@ud`now)]
     ==
   (bump-beacon %rev now)
+::  +bump-shares-move: like +bump-shares, with op 'move' and the previous path
+::  in `old` so open clients remap live tabs without reloading.
+++  bump-shares-move
+  |=  [root=@ud host=@p old=path new=path now=@da]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  ~  bind:m
+    %^  put-file  (rf root /beacon %shares)  [/ %json]
+    %-  pairs:enjs:format
+    :~  ['t' s+(scot %da now)]
+        ['op' s+'move']
+        ['host' s+(scot %p host)]
+        ['old' s+(spat old)]
+        ['path' s+(spat new)]
+        ['rev' (numb:enjs:format `@ud`now)]
+    ==
+  (bump-beacon %rev now)
+::  +read-share-moved / +share-moved-to: recent moves received from hosts,
+::  so stale tabs, links and /remote-save follow moved shares.
+++  read-share-moved
+  =/  m  (fiber:fiber:nexus ,(list [[host=@p old=path] new=path]))
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  vw=view:nexus  bind:m  (peek:fio (rf up / %'share-moved') ~)
+  ?.  ?=([%file *] vw)  (pure:m ~)
+  (pure:m (fall (mole |.(;;((list [[@p path] path]) (sang-noun:tarball sang.vw)))) ~))
+++  share-moved-to
+  |=  [host=@p pax=path]
+  =/  m  (fiber:fiber:nexus ,(unit path))
+  ^-  form:m
+  ;<  mv=(list [[@p path] path])  bind:m  read-share-moved
+  (pure:m (moved-resolve:ls mv host pax))
+::  +apply-share-move: handle a remote host's [%mov old new mode] notice on
+::  /shares.sig. Updates /shared, /links, /sub/folders, /access-sent, and
+::  /share-moved in place, and bumps /beacon/shares with op 'move'. Only
+::  accepted for a path we already know from that host (shared, linked,
+::  followed, asked, or covered by a shared folder).
+++  apply-share-move
+  |=  [root=@ud src=(unit @p) =sage:tarball now=@da]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ?~  src  (pure:m ~)
+  =/  sm=(unit share-move:ls)  (mole |.(;;(share-move:ls q.q.sage)))
+  ?~  sm  (pure:m ~)
+  =/  [old=path new=path mode=@t]  [old.u.sm new.u.sm mode.u.sm]
+  ;<  bans=banned:ls  bind:m  read-banned
+  ?:  (is-banned:ls bans u.src)  (pure:m ~)
+  ?.  &(?=([%apps *] old) ?=([%apps *] new))  (pure:m ~)
+  ?.  &((pax-ok:ls old) (pax-ok:ls new))  (pure:m ~)
+  ?.  (mode-ok:ls mode)  (pure:m ~)
+  ?:  =(old new)  (pure:m ~)
+  ?.  =((dir-key:ls old) (dir-key:ls new))  (pure:m ~)
+  ;<  cur=shared:ls  bind:m  (read-shared-in root)
+  ;<  hits=(list [rel=path l=link:ll])  bind:m  (links-to u.src old)
+  ;<  sub-hits=(list [rel=path l=link:ll np=path])  bind:m
+    ?.  (dir-key:ls old)
+      (pure:(fiber:fiber:nexus ,(list [rel=path l=link:ll np=path])) ~)
+    (links-under u.src (snip `path`old) (snip `path`new))
+  ;<  fs=(list fold:ls)  bind:m  read-folds
+  ;<  se=sent:ls  bind:m  (read-sent root)
+  =/  nse=sent:ls  (sent-move:ls se u.src old new)
+  =/  had-sh=?      ?=(^ (entry-mode cur u.src old))
+  =/  had-lk=?      ?=(^ hits)
+  =/  had-sub-lk=?  ?=(^ sub-hits)
+  =/  had-fl=?      ?=(^ (fold-hit:ls fs u.src old))
+  =/  had-ask=?     !=(nse se)
+  =/  cov-sh=?      (item-covered:ls cur u.src old 'read')
+  ?.  |(had-sh had-lk had-sub-lk had-fl had-ask cov-sh)  (pure:m ~)
+  ::  remember the redirect for stale open tabs and bookmarks
+  ;<  mv=(list [[@p path] path])  bind:m  read-share-moved
+  ;<  ~  bind:m
+    (put-file (rf root / %'share-moved') [/ %noun] (moved-put:ls mv u.src old new))
+  ::  update any links in our tree pointing at old or under a moved folder
+  ;<  ~  bind:m
+    ?.  had-lk  (pure:m ~)
+    %-  put-links
+    %+  turn  hits
+    |=  [rel=path l=link:ll]
+    [rel ?:(?=(%local -.l) l l(pax new, mode mode))]
+  ;<  ~  bind:m
+    ?.  had-sub-lk  (pure:m ~)
+    %-  put-links
+    %+  turn  sub-hits
+    |=  [rel=path l=link:ll np=path]
+    [rel ?:(?=(%local -.l) l l(pax np, mode (mode-max:ls mode.l mode)))]
+  ::  update /shared in place without firing a false unshare notice
+  =/  skip-add=?  |(had-lk &(!had-sh had-sub-lk))
+  =/  nxt=shared:ls  (move-entry:ls cur u.src old new mode now skip-add)
+  ;<  ~  bind:m
+    ?:  =(nxt cur)  (pure:m ~)
+    ;<  ~  bind:m
+      %^  aside-corrupt  root  (rf root / %shared)
+      [%shared |=(n=* ?=(^ (mole |.(;;(shared:ls n)))))]
+    (put-file (rf root / %shared) [/lattice %shared] nxt)
+  ::  update followed folders if a shared folder moved, else mark stale
+  ;<  ~  bind:m
+    ?.  (dir-key:ls old)
+      ;<  *  bind:m  (fold-stale root u.src old now)
+      ;<  *  bind:m  (fold-stale root u.src new now)
+      (pure:m ~)
+    =/  onk  (notice-kind:ls old)
+    =/  nnk  (notice-kind:ls new)
+    ?.  &(?=([~ %page ^ %&] onk) ?=([~ %page ^ %&] nnk))
+      (pure:m ~)
+    =/  nfs=(list fold:ls)  (fold-move:ls fs u.src rel.u.onk rel.u.nnk)
+    ?:  =(nfs fs)  (pure:m ~)
+    ;<  ~  bind:m  (put-file (rf root /sub %folders) [/ %noun] `folds:ls`[%1 nfs])
+    (bump-folds root 'list' u.src rel.u.nnk 0 & now)
+  ::  update any pending edit-access request on old or under it
+  ;<  ~  bind:m
+    ?.  had-ask  (pure:m ~)
+    (put-file (rf root / %'access-sent') [/ %noun] nse)
+  (bump-shares-move root u.src old new now)
 ::  ==  followed folders  ==
 ::
 ::  A reader follows a folder another ship shared (+fold:ls), on a planet
@@ -20865,10 +21111,11 @@
 ::  without its marked rows.
 ::
 ++  browse-file-respond
-  |=  [eyre-id=@ta key=(unit key-row:ky) who=(unit [shp=@p pax=path]) sn=view:nexus]
+  |=  [eyre-id=@ta key=(unit key-row:ky) who=(unit [shp=@p pax=path]) sn=view:nexus moved=(unit path)]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ?.  ?=([%file *] sn)  (send-err eyre-id 404 'not a file')
+  =/  mv=(list [@t json])  ?~(moved ~ ~[['moved' s+(spat u.moved)]])
   ::  a memory shared with us reads as its text. It is editable only when
   ::  its share entry here says edit (+know-editable)
   ?:  =([/lattice %know-entry] p.sang.sn)
@@ -20881,12 +21128,15 @@
       (know-editable u.who)
     %+  send-json  eyre-id
     %-  pairs:enjs:format
-    :~  ['body' s+u.bo]
-        ['mark' s+name.p.sang.sn]
-        ['builder' s+'md']
-        ['editable' b+ed]
-        ['rev' (numb:enjs:format ud.cass.sn)]
-    ==
+    %+  weld
+      ^-  (list [@t json])
+      :~  ['body' s+u.bo]
+          ['mark' s+name.p.sang.sn]
+          ['builder' s+'md']
+          ['editable' b+ed]
+          ['rev' (numb:enjs:format ud.cass.sn)]
+      ==
+    mv
   ::  +grub-text, not a bare @t clam: cord bodies, /txt wains and mime grubs
   ::  are all text a remote editor can round-trip. editable mirrors
   ::  /grub-source's contract so the client can grey out what it must not save.
@@ -20905,13 +21155,16 @@
     (titles-cord:ls (know-key-rows key (peer-titles:ls u.txt)))
   %+  send-json  eyre-id
   %-  pairs:enjs:format
-  :~  ['body' s+bod]
-      ['mark' s+name.p.sang.sn]
-      ['builder' ?~(un ~ s+builder.u.un)]
-      ['editable' b+&]
-      ::  the rev a save claims as its base (/remote-save ?base=)
-      ['rev' (numb:enjs:format ud.cass.sn)]
-  ==
+  %+  weld
+    ^-  (list [@t json])
+    :~  ['body' s+bod]
+        ['mark' s+name.p.sang.sn]
+        ['builder' ?~(un ~ s+builder.u.un)]
+        ['editable' b+&]
+        ::  the rev a save claims as its base (/remote-save ?base=)
+        ['rev' (numb:enjs:format ud.cass.sn)]
+    ==
+  mv
 ::  +know-editable: does a share from `shp` let us edit the memory whose
 ::  entry is at `pax` on it: an edit entry for that entry, or one for a
 ::  folder above the memory (a folder covers the keys under it, not the
@@ -24419,6 +24672,9 @@
 ::  A grant a page was given by hand (`own-grants`) stays at its mode.
 ++  revoke-folder-grants
   |=  [sk=share-kind:ls pax=path bl=ball:tarball]
+  (revoke-folder-grants-in sk pax bl &)
+++  revoke-folder-grants-in
+  |=  [sk=share-kind:ls pax=path bl=ball:tarball tell=?]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  sb=path  bind:m  self-base
@@ -24450,6 +24706,7 @@
       ;<  *  bind:m  (ug-settle i.l ~ (silt ~[code]))
       $(l t.l)
     ;<  *  bind:m  (ug-drop i.l (silt ~[code]))
+    ?.  tell  $(l t.l)
     ;<  our=@p  bind:m  bowl-our
     ;<  ~  bind:m  (notice-group i.l [%del our (item-path:ls sk sb (weld pax i.rels))])
     $(l t.l)
@@ -24603,6 +24860,31 @@
     ;<  ~  bind:m  (share-notice-send known who.i.l na.i.l)
     $(l t.l, done +(done))
   ;<  ~  bind:m  (put-file dr [/ %noun] `del-job:ls`[who.i.l pax])
+  ::  if any unacked move chain landed at `pax` for this ship, drop those
+  ::  moves and queue a revoke for each source path so the peer clears it
+  ;<  pm=(list [id=@ta seq=@ud job=move-job:ls])  bind:m  (pending-moves up)
+  =/  mine=(list [id=@ta seq=@ud job=move-job:ls])
+    (skim pm |=([* * j=move-job:ls] =(who.j who.i.l)))
+  =/  targs=(set path)  (silt ~[pax])
+  ;<  ~  bind:m
+    |-  ^-  form:m
+    =/  hit=(list [id=@ta seq=@ud job=move-job:ls])
+      (skim mine |=([* * j=move-job:ls] (~(has in targs) new.j)))
+    ?~  hit  (pure:m ~)
+    =/  rest=(list [id=@ta seq=@ud job=move-job:ls])
+      (skip mine |=([* * j=move-job:ls] (~(has in targs) new.j)))
+    =/  targs1=(set path)
+      %-  ~(uni in targs)
+      (silt (turn hit |=([* * j=move-job:ls] old.j)))
+    =/  hs=(list [id=@ta seq=@ud job=move-job:ls])  hit
+    ;<  ~  bind:m
+      |-  ^-  form:m
+      ?~  hs  (pure:m ~)
+      ;<  *  bind:m  (cull-soft:io (rf up /share-moves id.i.hs))
+      =/  odr=road:tarball  (rf up /share-dels (del-id who.i.l old.job.i.hs))
+      ;<  ~  bind:m  (put-file odr [/ %noun] `del-job:ls`[who.i.l old.job.i.hs])
+      $(hs t.hs)
+    $(mine rest, targs targs1)
   $(l t.l, done +(done), waiting +(waiting))
 ::  +del-id: a waiting revoke's grub name, one per ship and page
 ++  del-id
@@ -24636,17 +24918,172 @@
     (pure:m ~)
   ;<  ~  bind:m  (sleep-draining u.w)
   $(tries +(tries))
-::  +holds-now: which ship reads which of our pages and folders
-::  (+holds:ls), from every group (+all-groups), as a page road, a folder
-::  road or a folder's index road. A folder held whole is one hold, and
-::  the pages under it are not told one by one (+holds-trim:ls).
-::  Read before and after a grant or a revoke, so +tell-holds tells just
-::  the difference. Soft, as +move-grants-in: an install that refused the
-::  usergroup road holds nothing here, and tells nothing. A memory's
-::  edit is in its records, not the weir (+know-may-edit). Its entry
-::  road is edit for a group when its own grant is, or the grant of a
-::  folder that granted it to that group (+read-via-grants).
-++  holds-now
+::  +move-id: a waiting share-move's grub name, unique per queued sequence
+++  move-id
+  |=  [seq=@ud who=@p old=path new=path]
+  ^-  @ta
+  (scot %uv (sham seq who old new))
+::  +pending-moves: every queued move-job currently under /share-moves
+++  pending-moves
+  |=  up=@ud
+  =/  m  (fiber:fiber:nexus ,(list [id=@ta seq=@ud job=move-job:ls]))
+  ^-  form:m
+  ;<  mv=view:nexus  bind:m  (peek:fio (rv up /share-moves) ~)
+  ?.  ?=([%ball *] mv)  (pure:m ~)
+  ?~  fil.ball.mv  (pure:m ~)
+  %-  pure:m
+  %+  murn  ~(tap by contents.u.fil.ball.mv)
+  |=  [id=@ta =sang:tarball *]
+  ^-  (unit [@ta @ud move-job:ls])
+  =/  j=(unit move-queued:ls)  (decode-move-job:ls (sang-noun:tarball sang))
+  ?~(j ~ `[id seq.u.j job.u.j])
+::  +share-move-tell-do: send share move notices, plus any pure adds and
+::  revokes from a host move. Each move is queued with a monotonic sequence
+::  number and never merged with or cancelled against an earlier unacked move,
+::  since that earlier move may already be in flight; +move-send delivers
+::  moves for each ship strictly in sequence order.
+++  share-move-tell-do
+  |=  $:  mov=(list move-job:ls)
+          add=(list [who=@p pax=path mode=@t])
+          del=(list [who=@p pax=path])
+      ==
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  ~  bind:m  ?:(&(?=(~ add) ?=(~ del)) (pure:m ~) (share-tell-do add del))
+  ?~  mov  (pure:m ~)
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  pend=(list [id=@ta seq=@ud job=move-job:ls])  bind:m  (pending-moves up)
+  =/  max-seq=@ud
+    (roll pend |=([[* s=@ud *] acc=@ud] (max s acc)))
+  =/  waiting=@ud  (lent pend)
+  =/  ms=(list move-job:ls)  mov
+  =|  done=@ud
+  |-  ^-  form:m
+  ?~  ms  (pure:m ~)
+  ;<  ~  bind:m
+    ?.  &(!=(0 done) =(0 (mod done 10)))  (pure:m ~)
+    (sleep-draining (div ~s1 100))
+  =/  job=move-job:ls  i.ms
+  ::  call off any pending revoke for the destination or source path
+  =/  dn=road:tarball  (rf up /share-dels (del-id who.job new.job))
+  ;<  dnx=?  bind:m  (peek-exists:fio dn)
+  ;<  *  bind:m  ?.(dnx (pure:(fiber:fiber:nexus ,?) &) (cull-soft:io dn))
+  =/  do=road:tarball  (rf up /share-dels (del-id who.job old.job))
+  ;<  dox=?  bind:m  (peek-exists:fio do)
+  ;<  *  bind:m  ?.(dox (pure:(fiber:fiber:nexus ,?) &) (cull-soft:io do))
+  ?:  (gte waiting move-cap:ls)
+    %-  (say 2 ~[leaf+"lattice: share move queue full, {<who.job>} told once"])
+    ;<  known=(map @t json)  bind:m  read-peers
+    =/  req=load:remo:nexus
+      :-  [/share-notice %& (known-base:lu known who.job) %'shares.sig']
+      [%poke [/ %noun] `share-move:ls`[%mov old.job new.job mode.job]]
+    ;<  ~  bind:m
+      %+  poke:io  &+&+[/sys/gall %'main.sig']
+      [[/ %gall-poke] [[who.job %grubbery] grubbery-load+req]]
+    $(ms t.ms, done +(done))
+  =/  seq=@ud  +(max-seq)
+  =/  mid=@ta  (move-id seq who.job old.job new.job)
+  ;<  ~  bind:m  (put-file (rf up /share-moves mid) [/ %noun] `move-queued:ls`[seq job])
+  $(ms t.ms, max-seq seq, done +(done), waiting +(waiting))
+::  +take-mwait-news: wait for any change to /share-moves while an earlier
+::  move for the same ship is still finishing.
+++  take-mwait-news
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  |=  input:fiber:nexus
+  :+  ~  q.state
+  ?+  in  [%skip ~]
+      ~  [%wait ~]
+      [~ %news * *]
+    ?.  =(/mwait wire.u.in)  [%skip ~]
+    [%done ~]
+  ==
+::  +wait-move-turn: block until every pending /share-moves job for `who`
+::  with a lower sequence number has finished.
+++  wait-move-turn
+  |=  [root=@ud who=@p seq=@ud]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  pm=(list [id=@ta s=@ud job=move-job:ls])  bind:m  (pending-moves root)
+  =/  ahead=?
+    (lien pm |=([* s=@ud j=move-job:ls] &(=(who who.j) (lth s seq))))
+  ?.  ahead  (pure:m ~)
+  ;<  *  bind:m  (keep:io /mwait (rv root /share-moves) ~)
+  |-  ^-  form:m
+  ;<  pm=(list [id=@ta s=@ud job=move-job:ls])  bind:m  (pending-moves root)
+  =/  ahead=?
+    (lien pm |=([* s=@ud j=move-job:ls] &(=(who who.j) (lth s seq))))
+  ?.  ahead
+    ;<  ~  bind:m  (drop:io /mwait (rv root /share-moves))
+    (pure:m ~)
+  ;<  ~  bind:m  take-mwait-news
+  $
+::  +move-send: a /share-moves grub's fiber. Waits for any earlier move to
+::  the same ship, then checks whether the recipient supports %mov
+::  (/pub/share-move). If so, sends [%mov old new mode] under [/ %noun].
+::  Falls back to %add/%dir of new followed by %del of old only when the
+::  recipient answers /pub/index right now without /pub/share-move; no answer
+::  retries with +del-waits:ls backoff until acked or out of tries.
+++  move-send
+  |=  [root=@ud name=@ta seq=@ud job=move-job:ls]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  ~  bind:m  (wait-move-turn root who.job seq)
+  ;<  our=@p  bind:m  bowl-our
+  =/  me=road:tarball  (rf root /share-moves name)
+  =/  tries=@ud  0
+  |-  ^-  form:m
+  ;<  base=(unit path)  bind:m  (peer-base-cached who.job)
+  ;<  done=?  bind:m
+    =/  bm  (fiber:fiber:nexus ,?)
+    ?~  base  (pure:bm |)
+    =/  send-mov
+      |.  ^-  form:bm
+      =/  req=load:remo:nexus
+        :-  [/share-notice %& u.base %'shares.sig']
+        [%poke [/ %noun] `share-move:ls`[%mov old.job new.job mode.job]]
+      ;<  r=(unit (unit tang))  bind:bm  (remote-load-ack who.job req ~s20)
+      (pure:bm ?=(^ r))
+    ;<  cap=(unit view:nexus)  bind:bm
+      (peek-remote-quiet [%& %& (weld u.base /pub) %'share-move'] who.job ~s8)
+    ?:  ?=([~ %file *] cap)  (send-mov)
+    ::  confirm the peer is alive and running an older lattice (/pub/index
+    ::  answers, /pub/share-move does not); no answer retries with backoff
+    ;<  ix=(unit view:nexus)  bind:bm
+      (peek-remote-quiet [%& %& (weld u.base /pub) %index] who.job ~s8)
+    ?.  ?=([~ %file *] ix)  (pure:bm |)
+    ::  if the first /pub/share-move peek timed out while the peer was
+    ::  waking up, check once more now that /pub/index answered
+    ;<  cap2=(unit view:nexus)  bind:bm
+      ?^  cap  (pure:(fiber:fiber:nexus ,(unit view:nexus)) cap)
+      (peek-remote-quiet [%& %& (weld u.base /pub) %'share-move'] who.job ~s8)
+    ?:  ?=([~ %file *] cap2)  (send-mov)
+    ::  older recipient without /pub/share-move: add new first, then del old
+    =/  add-act=action:ls
+      ?:((dir-key:ls new.job) [%dir new.job mode.job] [%add new.job mode.job])
+    =/  r1=load:remo:nexus
+      :-  [/share-notice %& u.base %'shares.sig']
+      [%poke [/lattice %share-notice] add-act]
+    ;<  a1=(unit (unit tang))  bind:bm  (remote-load-ack who.job r1 ~s20)
+    ?~  a1  (pure:bm |)
+    =/  r2=load:remo:nexus
+      :-  [/share-notice %& u.base %'shares.sig']
+      [%poke [/lattice %share-notice] `action:ls`[%del our old.job]]
+    ;<  a2=(unit (unit tang))  bind:bm  (remote-load-ack who.job r2 ~s20)
+    (pure:bm ?=(^ a2))
+  =/  w=(unit @dr)  (del-waits:ls tries)
+  ?:  |(done ?=(~ w))
+    ;<  ~  bind:m
+      ?:  done  (pure:m ~)
+      %-  (say 2 ~[leaf+"lattice: share move to {<who.job>} unacked after {<+(tries)>} tries, dropped"])
+      (pure:m ~)
+    ;<  *  bind:m  (cull-soft:io me)
+    (pure:m ~)
+  ;<  ~  bind:m  (sleep-draining u.w)
+  $(tries +(tries))
+::  +holds-raw-all: like +holds-now, without +holds-trim: every ship's full
+::  raw map of granted paths and folder indexes.
+++  holds-raw-all
   =/  m  (fiber:fiber:nexus ,holds:ls)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
@@ -24656,11 +25093,6 @@
   ?.  ?=([~ %ball *] vw)  (pure:m ~)
   =/  ours  |=(p=path ?=(^ (kind-rel:ls sb p)))
   =/  gs=(list [g=@t who=(set @p) w=weir:nexus])  (ug-groups ball.u.vw)
-  ::  each memory a group peeks, its own grants and what each folder
-  ::  that granted it gives the groups it granted it to (+read-via-grants)
-  ::  ponytail: an own-grants and a grant-via read per memory held, on
-  ::  each grant. A deep read of the vault if a big memory share makes
-  ::  grants slow.
   =/  keys=(list path)
     %~  tap  in
     %-  ~(gas in *(set path))
@@ -24677,7 +25109,6 @@
     ;<  own=(map @t @t)  bind:m  (read-own-grants %know i.keys)
     ;<  fold=(map @t @t)  bind:m  (read-via-grants i.keys)
     $(keys t.keys, done +(done), kown (~(put by kown) i.keys own), kfold (~(put by kfold) i.keys fold))
-  ::  the memories group `g` (`w` its weir) may edit, by entry path
   =/  know-edit
     |=  [g=@t w=weir:nexus]
     ^-  (set path)
@@ -24692,7 +25123,6 @@
     =/  fold=@t  (~(gut by (~(gut by kfold) u.k ~)) g '')
     ?.  =('edit' (mode-max:ls own fold))  ~
     `(snoc path.p.p.r name.p.p.r)
-  ::  each folder road's pages, read once however many groups name it
   =/  dirs=(list path)
     %~  tap  in
     %-  ~(gas in *(set path))
@@ -24713,8 +25143,6 @@
       %+  murn  (collect-tree-of sk ball.dv ~)
       |=([p=path page=?] ?.(page ~ `:(weld i.dirs p /[(kind-leaf:ls sk)])))
     $(dirs t.dirs, under (~(put by under) i.dirs ps))
-  ::  a folder's index road is a folder shared with a ship whole
-  ::  (+share-folder-with). Its share-grants say the mode, read once each.
   =/  idx
     |=  r=road:tarball
     ^-  (unit path)
@@ -24735,10 +25163,6 @@
     ?~  kr  $(ixs t.ixs)
     ;<  g=(map @t @t)  bind:m  (read-share-grants sk.u.kr rel.u.kr)
     $(ixs t.ixs, sg (~(put by sg) i.ixs g))
-  ::  the folders a group holds whole (+holds-of), by their dir-index: a
-  ::  folder's dir road (a group panel grant, +page-roads), edit when it
-  ::  is a make road too, and a folder's index road, at its share-grants
-  ::  mode. Not our whole /page: that is no one folder.
   =/  whole
     |=  [g=@t w=weir:nexus]
     ^-  (map path @t)
@@ -24776,10 +25200,26 @@
       ~[(snoc path.p.p.r (kind-leaf:ls sk.u.kr))]
     ==
   %-  pure:m
-  %-  holds-of:ls
+  %-  raw-holds-of:ls
   %+  turn  gs
   |=  [g=@t who=(set @p) w=weir:nexus]
   [who (pages peek.w) (~(uni in (pages make.w)) (know-edit g w)) (whole g w)]
+::  +raw-holds-under: every ship's raw holds strictly under `sk`'s `rel`.
+++  raw-holds-under
+  |=  [sk=share-kind:ls rel=path]
+  =/  m  (fiber:fiber:nexus ,holds:ls)
+  ^-  form:m
+  ;<  sb=path  bind:m  self-base
+  ;<  raw=holds:ls  bind:m  holds-raw-all
+  (pure:m (holds-under:ls raw (weld sb (weld (kind-root:ls sk) rel))))
+::  +holds-now: which ship reads which of our pages and folders
+::  (+holds:ls), from every group (+all-groups), as a page road, a folder
+::  road or a folder's index road.
+++  holds-now
+  =/  m  (fiber:fiber:nexus ,holds:ls)
+  ^-  form:m
+  ;<  raw=holds:ls  bind:m  holds-raw-all
+  (pure:m (~(run by raw) holds-trim:ls))
 ::  +ug-groups: each group in a usergroups ball with ships and a weir,
 ::  by name
 ++  ug-groups

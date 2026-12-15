@@ -1304,6 +1304,8 @@ struct ShipSession {
     /// Each folder's own share setting.
     dshares: HashMap<String, String>,
     sharing: bool,
+    /// True while a share grant (`grant` or `know_send`) is in flight on `op_req`.
+    granting: bool,
     /// What the share dialog is about when it is a memory or a folder of memories, and who holds it.
     kshare: Option<KShare>,
     kshare_req: Latest<Result<(String, bool, api::KnowShares), String>>,
@@ -1890,6 +1892,7 @@ impl Default for ShipSession {
             shares: HashMap::new(),
             dshares: HashMap::new(),
             sharing: false,
+            granting: false,
             kshare: None,
             kshare_req: Latest::default(),
             // the pane opens on the page's outgoing links, which cost no request
@@ -14138,8 +14141,12 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     for ev in heard {
         let down = ev == api::Beacon::Down;
         // a page or folder newly shared with this ship: said here and by the system, once
-        if let api::Beacon::Shares { old: false, stamp } = &ev
-            && let Some(n) = notify::share(stamp).filter(|n| notify::once(&mut s.noted, &n.key)) {
+        if let api::Beacon::Shares { old: false, stamp } = &ev {
+            if let Some((host, old_path, new_path)) = notify::share_move(stamp) {
+                remap_remote_move(s, &host, &old_path, &new_path);
+                changed = true;
+            }
+            if let Some(n) = notify::share(stamp).filter(|n| notify::once(&mut s.noted, &n.key)) {
                 s.note = n.title.clone();
                 // the system is told of one in five seconds at most: a ship that shares in a loop fills the app's own line, not the desktop
                 if clock >= s.noted_at + 5.0 {
@@ -14148,6 +14155,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 }
                 changed = true;
             }
+        }
         if let api::Beacon::Folds { old: false, data } = &ev {
             match follow::parse_beacon(data) {
                 follow::FoldEvent::Stale { host, path } => {
@@ -15338,6 +15346,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
     }
     if let Some(r) = s.op_req.take() {
+        s.granting = false;
         changed = true;
         match r {
             Ok(op) => applied(s, op),
@@ -23958,6 +23967,7 @@ fn know_send(s: &mut App, who: api::Holder, edit: bool, sens: u32, again: bool) 
     let (Some(c), Some(ks)) = (s.conn.clone(), &mut s.kshare) else { return };
     ks.ask = None;
     let (key, dir) = (ks.key.clone(), ks.dir);
+    s.granting = true;
     s.op_req.request((c, key, dir, who), move |(c, key, dir, who)| {
         Ok(match c.know_grant(&key, dir, &who, edit, sens)? {
             api::KnowGrant::Done => Op::Know(key, dir, KDone::Granted(who, edit)),
@@ -24016,8 +24026,14 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
             .w_full()
             .gap(8.0)
             .center_y()
-            .child(text(who.name().to_owned()).font(k.ty.mono).color(c.text_base))
-            .child(text(if edit { "can edit" } else { "can read" }).font(k.ty.small).color(c.text_muted).grow(1.0).min_w(0.0).truncate())
+            .child(
+                col()
+                    .gap(1.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(text(who.name().to_owned()).font(k.ty.mono).color(c.text_base).truncate().min_w(0.0))
+                    .child(text(if edit { "can edit" } else { "can read" }).font(k.ty.small).color(c.text_muted).truncate().min_w(0.0)),
+            )
             .child(Button::new(if edit { "Make read" } else { "Make edit" }).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| know_grant(s, flip.clone(), !edit)).build(k).key(format!("holder-mode-{}", who.name())))
             .child(Button::new("Remove").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| know_ungrant(s, gone.clone())).build(k).key(format!("ungrant-{}", who.name())))
     };
@@ -24029,15 +24045,26 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
     if held.is_none_or(|i| i.ships.is_empty()) {
         ships = ships.child(text(if ks.dir { "Let a ship into every memory in this folder." } else { "No ship is let in by name." }).font(k.ty.small).color(c.text_faint));
     }
+    let granting = s.granting && s.op_req.is_pending();
     ships = ships.child(
         row()
             .w_full()
             .gap(6.0)
             .center_y()
             .child(TextInput::new(&s.grant_to).placeholder("~sampel-palnet").on_edit(|s: &mut App| &mut s.grant_to).on_submit(|s: &mut App, _| know_grant_typed(s, false)).build(k).grow(1.0).min_w(0.0).key("grant-ship"))
-            .child(Button::new("Can read").control_size(ControlSize::Small).on_press(|s: &mut App| know_grant_typed(s, false)).build(k).key("grant-read"))
-            .child(Button::new("Can edit").control_size(ControlSize::Small).on_press(|s: &mut App| know_grant_typed(s, true)).build(k).key("grant-edit")),
+            .child(Button::new("Can read").control_size(ControlSize::Small).disabled(granting).on_press(|s: &mut App| know_grant_typed(s, false)).build(k).key("grant-read"))
+            .child(Button::new("Can edit").control_size(ControlSize::Small).disabled(granting).on_press(|s: &mut App| know_grant_typed(s, true)).build(k).key("grant-edit")),
     );
+    if granting {
+        ships = ships.child(
+            row()
+                .key("share-granting")
+                .gap(6.0)
+                .center_y()
+                .child(Spinner::new().build(k))
+                .child(text("Granting\u{2026}").font(k.ty.small).color(c.text_muted)),
+        );
+    }
     body = body.child(ships).child(Divider::horizontal().build(k));
     // the groups holding it, then every group, to give it to
     let mut groups = col().key("share-groups").w_full().gap(4.0).child(text("Groups").font(k.ty.small_medium).color(c.text_muted));
@@ -24066,7 +24093,7 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
                 .child(Button::new("Try again").control_size(ControlSize::Small).on_press(load_kshare).build(k).key("kshare-retry")),
         );
     }
-    if s.op_req.is_pending() || (s.conn.is_some() && ks.info.is_none() && ks.err.is_none()) {
+    if (!granting && s.op_req.is_pending()) || (s.conn.is_some() && ks.info.is_none() && ks.err.is_none()) {
         body = body.child(Spinner::new().build(k));
     }
     body
@@ -24096,10 +24123,32 @@ fn grant(s: &mut App, edit: bool) {
         return;
     };
     s.grant_to = TextEdit::new("");
+    s.granting = true;
     s.op_req.request((c, p.name.clone(), ship), move |(c, n, ship)| {
         let told = c.grant(&n, &ship, edit)?;
         Ok(Op::Granted(n, ship, edit, told))
     });
+}
+
+/// Remaps an open remote shared page or memory in place when its host moves it.
+fn remap_remote_move(s: &mut App, host: &str, old_path: &str, new_path: &str) {
+    let Some(rem) = s.remote.as_mut() else { return };
+    if rem.host != host {
+        return;
+    }
+    let next = if rem.path == old_path {
+        Some(new_path.to_owned())
+    } else if let (Some(od), Some(nd)) = (old_path.strip_suffix("/dir-index"), new_path.strip_suffix("/dir-index")) {
+        rem.path.strip_prefix(od).filter(|r| r.starts_with('/')).map(|r| format!("{nd}{r}"))
+    } else {
+        None
+    };
+    let Some(np) = next else { return };
+    rem.path = np.clone();
+    let label = if rem.know() { swm::name(rem) } else { swm::name_at(&np).to_owned() };
+    if let Some(op) = s.open.as_mut() {
+        op.name = format!("{host}/{label}");
+    }
 }
 
 /// Shares the open page in `mode`, asking first when that makes it public and the asking was not put aside.
@@ -24287,8 +24336,14 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
             .w_full()
             .gap(8.0)
             .center_y()
-            .child(text(r.ship.clone()).font(k.ty.mono).color(c.text_base))
-            .child(text(how).font(k.ty.small).color(c.text_muted).grow(1.0).min_w(0.0).truncate());
+            .child(
+                col()
+                    .gap(1.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(text(r.ship.clone()).font(k.ty.mono).color(c.text_base).truncate().min_w(0.0))
+                    .child(text(how).font(k.ty.small).color(c.text_muted).truncate().min_w(0.0)),
+            );
         // a folder's grant is taken back on the folder, not here
         if r.via.is_none() {
             line = line.child(Button::new("Remove").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
@@ -24304,15 +24359,26 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
     if who.is_empty() {
         ships = ships.child(text(if folder { "Let a ship into every page in this folder." } else { "No ship is let in by name." }).font(k.ty.small).color(c.text_faint));
     }
+    let granting = s.granting && s.op_req.is_pending();
     ships = ships.child(
         row()
             .w_full()
             .gap(6.0)
             .center_y()
             .child(TextInput::new(&s.grant_to).placeholder("~sampel-palnet").on_edit(|s: &mut App| &mut s.grant_to).on_submit(|s: &mut App, _| grant(s, false)).build(k).grow(1.0).min_w(0.0).key("grant-ship"))
-            .child(Button::new("Can read").control_size(ControlSize::Small).on_press(|s: &mut App| grant(s, false)).build(k).key("grant-read"))
-            .child(Button::new("Can edit").control_size(ControlSize::Small).on_press(|s: &mut App| grant(s, true)).build(k).key("grant-edit")),
+            .child(Button::new("Can read").control_size(ControlSize::Small).disabled(granting).on_press(|s: &mut App| grant(s, false)).build(k).key("grant-read"))
+            .child(Button::new("Can edit").control_size(ControlSize::Small).disabled(granting).on_press(|s: &mut App| grant(s, true)).build(k).key("grant-edit")),
     );
+    if granting {
+        ships = ships.child(
+            row()
+                .key("share-granting")
+                .gap(6.0)
+                .center_y()
+                .child(Spinner::new().build(k))
+                .child(text("Granting\u{2026}").font(k.ty.small).color(c.text_muted)),
+        );
+    }
     body = body.child(Divider::horizontal().build(k)).child(ships);
     // each group, and what it may do with this page or folder
     let groups: Vec<&Group> = s.groups.iter().filter(|g| g.name != "public").collect();
@@ -24407,7 +24473,7 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
             .child(orrery_widget(s, k, &p.name, title, text_src, false));
         body = body.child(Divider::horizontal().build(k)).child(orr);
     }
-    if s.op_req.is_pending() {
+    if s.op_req.is_pending() && !granting {
         body = body.child(Spinner::new().build(k));
     }
     Some((p.name.clone(), body))
@@ -38335,6 +38401,51 @@ mod tests {
         rt.key(mac_ctrl_z);
         rt.frame(0.016);
         assert_eq!(rt.state.sheet.as_ref().unwrap().sheets[0].rows[0][2], "35");
+    }
+
+    #[test]
+    fn share_granting_spinner_comet_recipient_and_remote_move_remap() {
+        fn share_panel(s: &App, _: &mut Cx<App>) -> El {
+            share_body(s, &Kit::neutral(true)).expect("share_body").1
+        }
+        let comet = "~foppel-fitdyn-doznux-fithut--somdur-famdev-forpet-daplyd";
+        let mut s = sample("welcome");
+        s.conn = Some(api::Conn { url: "https://ship.example".into(), cookie: "urbauth-~zod=abc".into() });
+        s.base = "/apps/lattice".into();
+        s.open = Some(Page { name: "notes/doc".into(), kind: "md".into(), body: "hi".into(), rev: 1 });
+        s.groups = vec![Group {
+            name: comet[1..].into(),
+            ships: vec![comet.into()],
+            peek: vec!["/apps/lattice/page/notes/doc/code".into()],
+            make: vec![],
+            ship: Some(comet.into()),
+            v: 2,
+            ..Group::default()
+        }];
+        s.granting = true;
+        s.op_req.request((), |_| {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            Ok(Op::Said("ok".into()))
+        });
+        let keys = keys_drawn(s, share_panel);
+        assert!(keys.iter().any(|k| k == "share-granting"), "Granting spinner row missing while granting: {keys:?}");
+        assert!(keys.iter().any(|k| k == &format!("reader-{comet}")), "Groundwire comet reader row missing: {keys:?}");
+        assert!(keys.iter().any(|k| k == &format!("ungrant-{comet}")), "Remove button for comet reader missing: {keys:?}");
+
+        // Host-side move remap updates open remote file and folder-descendant paths in place.
+        let mut m = sample("welcome");
+        m.remote = Some(Shared { host: "~nec".into(), path: "/apps/l/page/notes/foo/code".into(), mode: "edit".into(), ..Shared::default() });
+        m.open = Some(Page { name: "~nec/notes/foo".into(), kind: "md".into(), body: "hi".into(), rev: 2 });
+        remap_remote_move(&mut m, "~nec", "/apps/l/page/notes/foo/code", "/apps/l/page/notes/bar/code");
+        assert_eq!(m.remote.as_ref().unwrap().path, "/apps/l/page/notes/bar/code");
+        assert_eq!(m.open.as_ref().unwrap().name, "~nec/notes/bar");
+
+        // Folder rename (dir-index) remaps an open page inside that folder too.
+        m.remote = Some(Shared { host: "~nec".into(), path: "/apps/l/page/docs/sub/p/code".into(), mode: "read".into(), ..Shared::default() });
+        m.open = Some(Page { name: "~nec/docs/sub/p".into(), kind: "md".into(), body: "hi".into(), rev: 1 });
+        remap_remote_move(&mut m, "~nec", "/apps/l/page/docs/dir-index", "/apps/l/page/handbook/dir-index");
+        assert_eq!(m.remote.as_ref().unwrap().path, "/apps/l/page/handbook/sub/p/code");
+        assert_eq!(m.open.as_ref().unwrap().name, "~nec/handbook/sub/p");
     }
 }
 

@@ -69,6 +69,9 @@
     try { j = JSON.parse(data); } catch {}
     // a folder told again ('touch': a page made in it) reads its pages anew
     if (j && j.host && j.path) swmPages.delete(j.host + ' ' + j.path);
+    if (j && j.host && j.old) swmPages.delete(j.host + ' ' + j.old);
+    // host moved a shared file or folder: remap open remote tabs in place
+    if (j && j.op === 'move' && j.host && j.old && j.path) remapGrubLive(j.host, j.old, j.path);
     // 'add' is a page or folder new to this list; a new mode is 'mode',
     // and one told again 'touch' (+share-op), so neither toasts twice
     if (j && j.op === 'add' && j.host && j.path) { shareToast(j); shareNotify(j); }

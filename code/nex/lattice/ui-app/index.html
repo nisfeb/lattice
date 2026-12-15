@@ -579,6 +579,12 @@ lat-writer > iframe, lat-sheet > iframe { border: 0; width: 100%; height: 90%; }
 .grow-row button.on { border-color: var(--green); color: var(--green);
   background: var(--accent-tint, #4a7c5922); }
 #cwurl { font-size: .85rem; margin-top: 6px; word-break: break-all; }
+#shres { overflow-wrap: anywhere; }
+#shres.busy { display: flex; align-items: center; gap: 6px; }
+#shres.busy::before { content: ""; flex: none; width: 11px; height: 11px;
+  border: 2px solid var(--border); border-top-color: var(--green);
+  border-radius: 50%; animation: latspin .7s linear infinite; }
+@media (prefers-reduced-motion: reduce) { #shres.busy::before { animation-duration: 2.4s; } }
 /* what the picked share mode does (66-share.js) */
 .sharewhat { font-size: .85rem; margin-top: 6px; overflow-wrap: anywhere; }
 /* a checkbox and the words beside it, which are not its label (65-ctl.js) */

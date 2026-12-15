@@ -234,7 +234,7 @@
     const sadd = document.createElement('button');
     sadd.textContent = 'add ship';
     const addShip = () => {
-      const v = sin.value.trim();
+      const v = normShip(sin.value);
       if (!v) return;
       if (!g.ships.includes(v)) { g.ships.push(v); permSave(g); }
       sin.value = '';
@@ -404,8 +404,9 @@
     }
   }
   $('banadd').onclick = async () => {
-    const w = $('banship').value.trim();
-    if (!w) return;
+    const raw = $('banship').value.trim();
+    if (!raw) return;
+    const w = raw.toLowerCase() === 'comets' ? 'comets' : normShip(raw);
     // banning revokes every grant the ship holds right now, and unban does
     // not bring them back (the nexus is explicit about that) — a mistyped
     // ship name is a permanent loss with no online undo, so ask first the

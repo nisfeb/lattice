@@ -262,4 +262,36 @@ const items = [
   check('focus and visibilitychange together fetch shared-with-me once', gets === 1, String(gets));
 }
 
+{
+  //  a host-side move beacon ('move') remaps open grub tabs in place and clears
+  //  cached folder listings without firing a new-share toast
+  const remapped = [];
+  let toasted = 0;
+  const ctx = {
+    treeList: new El('div'), sharedWithMe: [], mode: 'pages', api: '/apps/lattice',
+    localStorage: { appColl: '[]' }, renderTree() {}, guardDirty: async () => true,
+    history: { replaceState() {} }, openIn() {}, ico: () => '', action() {}, rowMore() {},
+    fitName: (el, t) => { el.textContent = t; },
+    tip: (b) => b, bgFetch: async () => ({ ok: true, json: async () => [] }),
+    fetch: async () => ({ ok: true, json: async () => [] }), Date,
+    setTimeout: () => 1, clearTimeout() {},
+    remapGrubLive: (h, o, n) => remapped.push([h, o, n]),
+    shareNotify: () => { toasted++; },
+    document: { createElement: (t) => new El(t), createTextNode: (t) => ({ textContent: t }),
+      body: { appendChild: () => { toasted++; } }, addEventListener() {}, hidden: false },
+    window: { addEventListener() {} },
+  };
+  const { sharesBumped } = vm.runInNewContext(src + '\n({ sharesBumped });', ctx);
+  sharesBumped(JSON.stringify({
+    op: 'move',
+    host: '~nec',
+    old: '/apps/lattice/page/notes/foo/code',
+    path: '/apps/lattice/page/notes/bar/code',
+  }));
+  check('move share beacon remaps open remote tab in place',
+    JSON.stringify(remapped) === JSON.stringify([['~nec', '/apps/lattice/page/notes/foo/code', '/apps/lattice/page/notes/bar/code']]),
+    JSON.stringify(remapped));
+  check('move share beacon does not raise a new-share toast', toasted === 0, 'toasted=' + toasted);
+}
+
 check.done();
