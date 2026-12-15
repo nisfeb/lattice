@@ -622,11 +622,18 @@ struct WriterView {
     entry_was: String,
     undo: Vec<writer::Doc>,
     redo: Vec<writer::Doc>,
-    draft_dismissed: bool,
     last_saved: Option<String>,
     links: Vec<String>,
     pstyle_open: bool,
     cstyle_open: bool,
+}
+
+/// Inline document title editor active in the tab header.
+struct TitleEdit {
+    doc: String,
+    memory: bool,
+    dir: String,
+    input: TextEdit,
 }
 
 /// A question the window is asking: a name for a new page, a new name for
@@ -645,6 +652,7 @@ enum Prompt {
     NewWriter(TextEdit),
     NewSheet(TextEdit),
     NewScad(TextEdit),
+    NewKind(&'static str, TextEdit),
     RenameSheet(usize, TextEdit),
     WriterLink(TextEdit, (usize, usize)),
     Rename(String, TextEdit),
@@ -1631,6 +1639,10 @@ struct ShipSession {
     search_at: Option<usize>,
     /// The page menu in the tab header is open.
     page_menu: bool,
+    /// The + New document-type popover in the Files sidebar is open.
+    new_menu: bool,
+    /// Inline document title editor active in the tab header.
+    title_edit: Option<TitleEdit>,
     /// The tree row a right-click landed on, and where: its menu shows there.
     tree_menu: Option<(String, rune::PointerPress)>,
     /// The link in a page a right-click was on, and where: its menu is open.
@@ -2094,6 +2106,8 @@ impl Default for ShipSession {
             sskipped: 0,
             search_at: None,
             page_menu: false,
+            new_menu: false,
+            title_edit: None,
             tree_menu: None,
             link_menu: None,
             here: Default::default(),
@@ -3952,6 +3966,38 @@ fn confirm(s: &mut App) {
         }
         return;
     }
+    if let Prompt::NewKind(kind, t) = &p {
+        let Some(rn) = api::real_name(&t.text) else {
+            s.note = "that name has nothing a path can keep".into();
+            s.prompt = Some(p);
+            return;
+        };
+        if s.names.contains(&rn.name) {
+            s.note = "there is a page of that name".into();
+            s.prompt = Some(p);
+            return;
+        }
+        let leaf = if rn.dname.is_empty() { rn.name.rsplit('/').next().unwrap_or(&rn.name) } else { rn.dname.as_str() };
+        let body = match *kind {
+            "geojson" => "{\"type\":\"FeatureCollection\",\"lattice\":{},\"features\":[\n]}\n".to_owned(),
+            "gmi" => format!("# {leaf}\n"),
+            "html" => format!("<!doctype html>\n<meta charset=\"utf-8\">\n<title>{leaf}</title>\n<h1>{leaf}</h1>\n"),
+            _ => "\n".to_owned(),
+        };
+        let page = Page { name: rn.name.clone(), body, kind: (*kind).into(), rev: 1 };
+        let say = format!("created {}", page.name);
+        match s.conn.clone() {
+            Some(c) => s.op_req.request((c, page, rn), |(c, page, rn)| {
+                c.save_as(&page, None, true)?;
+                if !rn.dnames.is_empty() || !rn.dname.is_empty() {
+                    let _ = c.rename_as(&rn.name, &rn);
+                }
+                Ok(Op::Wrote(page.name, None, say))
+            }),
+            None => applied(s, Op::Wrote(page.name.clone(), Some(page), say)),
+        }
+        return;
+    }
     if let Prompt::RenameSheet(idx, t) = &p {
         let name = t.text.clone();
         if !rename_sheet_to(s, *idx, &name) {
@@ -5771,14 +5817,14 @@ fn sync_writer(s: &mut App) {
         return;
     };
     let same_as_saved = old.as_ref().is_some_and(|v| v.last_saved.as_deref() == Some(p.body.as_str()));
-    let (cursor, undo, redo, draft_dismissed, last_saved, saved_entry) = match old {
+    let (cursor, undo, redo, last_saved, saved_entry) = match old {
         Some(v) if same_as_saved => {
             let next_cur = v.cursor.clone().filter(|path| doc.block_at(path).is_some());
             let keep = (next_cur == v.cursor).then_some((v.entry, v.entry_was));
-            (next_cur, v.undo, v.redo, v.draft_dismissed, v.last_saved, keep)
+            (next_cur, v.undo, v.redo, v.last_saved, keep)
         }
-        Some(v) => (v.cursor.filter(|path| doc.block_at(path).is_some()), Vec::new(), Vec::new(), v.draft_dismissed, None, None),
-        None => (None, Vec::new(), Vec::new(), false, None, None),
+        Some(v) => (v.cursor.filter(|path| doc.block_at(path).is_some()), Vec::new(), Vec::new(), None, None),
+        None => (None, Vec::new(), Vec::new(), None, None),
     };
     let entry_was = cursor
         .as_ref()
@@ -5802,7 +5848,6 @@ fn sync_writer(s: &mut App) {
         entry_was,
         undo,
         redo,
-        draft_dismissed,
         last_saved,
         links,
         pstyle_open: false,
@@ -7029,38 +7074,6 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .child(text("This document contains macros. Lattice does not run them and preserves them untouched.").font(k.ty.small).color(c.text_muted).wrap()),
         );
     }
-    if !v.draft_dismissed {
-        notices = notices.child(
-            row()
-                .key("wr-draft")
-                .w_full()
-                .padding(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(k.radius.sm)
-                .fill(c.layer_01)
-                .child(
-                    text("Draft layout: lines and page breaks will not fall where LibreOffice puts them, and headers, footers and page numbers are kept in the file.")
-                        .font(k.ty.small)
-                        .color(c.text_muted)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    Button::new("Got it")
-                        .control_size(ControlSize::Small)
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(|s: &mut App| {
-                            if let Some(v) = &mut s.writer {
-                                v.draft_dismissed = true;
-                            }
-                        })
-                        .build(k)
-                        .key("wr-draft-ok"),
-                ),
-        );
-    }
 
     let mut editor_bar: Option<El> = None;
     if editable && v.cursor.is_some() {
@@ -7130,11 +7143,16 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     });
     let wr_find = wr_find_q.map(|q| (q, wr_find_cur.as_deref()));
     let body_els = writer_blocks_el(v, &v.doc.blocks, &writer::BlockPath::Top, editable, s.outline_at, wr_find, &mut heading_idx, 0, k, "wr");
+    // US Letter portrait page sheet (816x1056) on a subtle canvas, matching ui-src/writer/view.js.
     let sheet = col()
         .key(format!("writer-sheet:{}", v.name))
         .w_full()
-        .max_w(760.0)
-        .padding(28.0)
+        .max_w(816.0)
+        .min_h(1056.0)
+        .fill(c.bg_base)
+        .border(1.0, c.border_weak)
+        .radius(k.radius.sm)
+        .padding(48.0)
         .gap(4.0)
         .child(notices)
         .children(body_els);
@@ -7147,7 +7165,7 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(bar)
         .child(Divider::horizontal().build(k))
         .children(editor_bar)
-        .child(col().w_full().grow(1.0).min_h(0.0).items_center().child(sheet).scroll(ScrollSpec { stick_bottom: false }))
+        .child(col().w_full().grow(1.0).min_h(0.0).fill(c.layer_01).px(16.0).py(16.0).items_center().child(sheet).scroll(ScrollSpec { stick_bottom: false }))
 }
 
 /// Maximum number of spreadsheet undo/redo steps retained per open page.
@@ -21061,7 +21079,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("tab-close", "Close this tab"),
     ("split", "Split: hold this page beside, or close the split"),
     ("edit", "Edit"),
-    ("rename", "Rename or move"),
+    ("rename", "Rename document"),
     ("delete", "Delete"),
     ("share", "Share"),
     ("duplicate", "Duplicate this page"),
@@ -21573,7 +21591,7 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         }
         inp
             .on_edit(|s: &mut App| match s.prompt.as_mut().expect("a prompt is open") {
-                Prompt::ShipLabel(_, t) | Prompt::Kind(t) | Prompt::New(t) | Prompt::NewWriter(t) | Prompt::NewSheet(t) | Prompt::NewScad(t) | Prompt::RenameSheet(_, t) | Prompt::WriterLink(t, _) | Prompt::Rename(_, t) | Prompt::Link(t) | Prompt::Ask(_, t) | Prompt::Duplicate(_, t) | Prompt::SendShip { name: t, .. } | Prompt::Token(t) | Prompt::Param(_, _, t) | Prompt::Tag(t) | Prompt::ForumTags(t) | Prompt::MarkMove(_, t) | Prompt::LinkIn(_, t) | Prompt::NewFolder(t) | Prompt::OpenGrub(t) | Prompt::SkillNew(t) | Prompt::SkillNewFile(_, t) | Prompt::KnowSupersede(_, t) | Prompt::KnowPrune(_, t) => t,
+                Prompt::ShipLabel(_, t) | Prompt::Kind(t) | Prompt::New(t) | Prompt::NewWriter(t) | Prompt::NewSheet(t) | Prompt::NewScad(t) | Prompt::NewKind(_, t) | Prompt::RenameSheet(_, t) | Prompt::WriterLink(t, _) | Prompt::Rename(_, t) | Prompt::Link(t) | Prompt::Ask(_, t) | Prompt::Duplicate(_, t) | Prompt::SendShip { name: t, .. } | Prompt::Token(t) | Prompt::Param(_, _, t) | Prompt::Tag(t) | Prompt::ForumTags(t) | Prompt::MarkMove(_, t) | Prompt::LinkIn(_, t) | Prompt::NewFolder(t) | Prompt::OpenGrub(t) | Prompt::SkillNew(t) | Prompt::SkillNewFile(_, t) | Prompt::KnowSupersede(_, t) | Prompt::KnowPrune(_, t) => t,
                 Prompt::Delete(_) | Prompt::ForumDelete(_) | Prompt::ForumRowDelete(..) | Prompt::CommentRemove(..) | Prompt::GroupDelete(_) | Prompt::BanShip(_) | Prompt::BoardDelete(_) | Prompt::KeyRevoke(..) | Prompt::MarkDrop(..) | Prompt::Forget(_) | Prompt::Publish(..) | Prompt::Restore(_) | Prompt::Feature(..) | Prompt::ShipOut(_) | Prompt::GrubDiscard | Prompt::SkillDelete(_) | Prompt::SkillDeleteFile(..) | Prompt::SkillRestoreRev(..) | Prompt::SkillDiscard | Prompt::LegacyImport | Prompt::CloseGuard(_) => unreachable!("it has no field of this kind"),
                 #[cfg(unix)]
                 Prompt::IdOut(..) | Prompt::IdIn(..) | Prompt::IdUse(..) => unreachable!("it has fields of its own"),
@@ -21612,14 +21630,28 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
             }
             ("Use this anonymous identity?", body, "Use it", ButtonVariant::Danger)
         }
-        Prompt::New(t) => ("New page", field(t, "folder/name"), "Create", ButtonVariant::Contrast),
-        Prompt::NewWriter(t) => ("New Writer document", field(t, "folder/document-name"), "Create", ButtonVariant::Contrast),
-        Prompt::NewSheet(t) => ("New spreadsheet", field(t, "folder/sheet-name"), "Create", ButtonVariant::Contrast),
-        Prompt::NewScad(t) => ("New 3D part", field(t, "folder/part-name"), "Create", ButtonVariant::Contrast),
+        Prompt::New(t) => ("New document", field(t, "Document title"), "Create", ButtonVariant::Contrast),
+        Prompt::NewWriter(t) => ("New Document (.fodt)", field(t, "Document title"), "Create", ButtonVariant::Contrast),
+        Prompt::NewSheet(t) => ("New Spreadsheet (.fods)", field(t, "Document title"), "Create", ButtonVariant::Contrast),
+        Prompt::NewScad(t) => ("New 3D Model (.scad)", field(t, "Document title"), "Create", ButtonVariant::Contrast),
+        Prompt::NewKind(kind, t) => {
+            let title = match *kind {
+                "text" => "New Plain Text (.txt)",
+                "geojson" => "New Map (.geojson)",
+                "tex" => "New LaTeX (.tex)",
+                "gmi" => "New Gemtext (.gmi)",
+                "html" => "New Web Page (.html)",
+                "css" => "New Stylesheet (.css)",
+                "js" => "New Script (.js)",
+                "hoon" => "New Hoon Source (.hoon)",
+                _ => "New document",
+            };
+            (title, field(t, "Document title"), "Create", ButtonVariant::Contrast)
+        }
         Prompt::RenameSheet(_, t) => ("Rename sheet", field(t, "Sheet name"), "Rename", ButtonVariant::Contrast),
         Prompt::WriterLink(t, _) => ("Link URL (empty removes link)", field(t, "https:// or urb://"), "Apply", ButtonVariant::Contrast),
         Prompt::NewFolder(t) => ("New folder", field(t, "A folder's name, as notes or notes/sub"), "Create", ButtonVariant::Contrast),
-        Prompt::Rename(_, t) => ("Rename or move", field(t, "folder/name"), "Rename", ButtonVariant::Contrast),
+        Prompt::Rename(_, t) => ("Rename document", field(t, "Document title"), "Rename", ButtonVariant::Contrast),
         Prompt::Link(t) => ("Link the selection to", field(t, "https://"), "Link", ButtonVariant::Contrast),
         Prompt::Ask(_, t) => ("Ask for edit access", field(t, "A short note, if you like"), "Ask", ButtonVariant::Contrast),
         Prompt::Duplicate(_, t) => ("Duplicate this page as", field(t, "folder/name"), "Duplicate", ButtonVariant::Contrast),
@@ -24509,6 +24541,67 @@ fn ask_new(s: &mut App) {
     s.prompt = Some(Prompt::New(t));
 }
 
+fn ask_new_kind(s: &mut App, kind: &'static str) {
+    s.new_menu = false;
+    if no_node(s) || !leave_edit(s) {
+        return;
+    }
+    let dir = match (&s.folder, &s.open) {
+        (Some(f), None) => format!("{f}/"),
+        (_, p) => p.as_ref().and_then(|p| p.name.rsplit_once('/')).map_or(String::new(), |(d, _)| format!("{d}/")),
+    };
+    let mut t = TextEdit::new(dir);
+    t.focused = true;
+    s.prompt = Some(match kind {
+        "fodt" => Prompt::NewWriter(t),
+        "fods" => Prompt::NewSheet(t),
+        "scad" => Prompt::NewScad(t),
+        "md" => Prompt::New(t),
+        other => Prompt::NewKind(other, t),
+    });
+}
+
+fn start_title_edit(s: &mut App) {
+    let Some(p) = &s.open else { return };
+    if s.remote.is_some() || s.editing {
+        return;
+    }
+    let shown = if s.memory { p.name.clone() } else { display_path(&s.dnames, &p.name) };
+    let (dir, leaf) = match shown.rsplit_once('/') {
+        Some((d, l)) if !s.memory => (format!("{d}/"), l.to_owned()),
+        _ => (String::new(), shown),
+    };
+    let mut input = TextEdit::new(leaf.as_str());
+    input.anchor = 0;
+    input.focus = input.text.len();
+    input.focused = true;
+    s.title_edit = Some(TitleEdit { doc: p.name.clone(), memory: s.memory, dir, input });
+}
+
+fn commit_title_edit(s: &mut App) {
+    let Some(te) = s.title_edit.take() else { return };
+    // Stale-document guard: abort if the active document or mode changed while editing.
+    if s.memory != te.memory || !s.open.as_ref().is_some_and(|p| p.name == te.doc) {
+        return;
+    }
+    let typed = te.input.text.trim();
+    if typed.is_empty() {
+        return;
+    }
+    let target = if let Some(rest) = typed.strip_prefix('/') {
+        rest.trim().to_owned()
+    } else if !te.dir.is_empty() && !typed.contains('/') {
+        format!("{}{typed}", te.dir)
+    } else {
+        typed.to_owned()
+    };
+    if target.is_empty() {
+        return;
+    }
+    s.prompt = Some(Prompt::Rename(te.doc, TextEdit::new(target.as_str())));
+    confirm(s);
+}
+
 /// What a tree row's menu offers: its command and its words. A folder has no one file to download.
 fn tree_menu_items(dir: bool, memory: bool) -> Vec<(&'static str, &'static str)> {
     // a memory's "folder" is only the first part of some keys: there is nothing of that name to rename or delete, but it can be shared
@@ -25256,7 +25349,7 @@ fn ribbon_view(s: &App, k: &Kit, top: f32) -> El {
     col().key("ribbon").role("navigation").label("Ribbon").w(40.0).h_full().min_h(0.0).children(drag).child(body)
 }
 
-fn sidebar(s: &App, k: &Kit, pull_up: bool) -> El {
+fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
     let (pages, knows) = if s.memory { (s.other.1.len(), s.names.len()) } else { (s.names.len(), s.other.1.len()) };
     // the pane's head as the web client has it: icon tabs, then a toolbar of icons over the tree
     let mut halves = row().key("halves").role("tablist").label("Left pane").w_full().gap(4.0);
@@ -25430,6 +25523,54 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool) -> El {
         .build(k)
         .w_full()
         .key("filter");
+    let new_cta = (!s.memory).then(|| {
+        let trigger = row()
+            .key("new-doc")
+            .role("button")
+            .label("New document")
+            .help("New document")
+            .h(36.0)
+            .px(12.0)
+            .gap(8.0)
+            .center_y()
+            .radius(10.0)
+            .fill(k.c.layer_01)
+            .border(1.0, if s.new_menu { k.c.text_accent } else { k.c.border_base })
+            .hover(k.c.hover)
+            .on_press(|s: &mut App| s.new_menu ^= true)
+            .child(rune::icon(&head::PLUS, 16.0).color(k.c.text_accent))
+            .child(text("New").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(rune::icon(&head::DOWN, 12.0).color(k.c.text_muted));
+        let mut menu = Menu::new("new-doc-menu")
+            .trigger(trigger)
+            .open(s.new_menu)
+            .min_width(248.0)
+            .on_close(|s: &mut App| s.new_menu = false);
+        let mut last_group = "";
+        for dt in &head::DOC_TYPES {
+            if dt.group != last_group {
+                last_group = dt.group;
+                menu = menu.group_label(dt.group);
+            }
+            let kind = dt.kind;
+            menu = menu.item(
+                MenuItem::new(format!("{} (.{})", dt.name, dt.ext))
+                    .icon(dt.icon)
+                    .on_select(move |s: &mut App| ask_new_kind(s, kind)),
+            );
+        }
+        menu = menu
+            .separator()
+            .item(MenuItem::new("New Folder").icon(&head::FPLUS).on_select_tx(|s: &mut App, tx| {
+                s.new_menu = false;
+                head_go(s, head::Do::NewFolder, tx);
+            }))
+            .item(MenuItem::new("From Template\u{2026}").icon(&head::TPL).on_select_tx(|s: &mut App, tx| {
+                s.new_menu = false;
+                head_go(s, head::Do::Template, tx);
+            }));
+        row().key("new-doc-row").w_full().child(menu.build(k, layer))
+    });
     let mut new = row().key("tree-tools").role("toolbar").label(if s.memory { "Knowledge" } else { "Files" }).w_full().gap(2.0).center_y();
     let mut gap = false;
     for tool in head::tools(s.memory, s.prefs.sort_desc) {
@@ -25548,7 +25689,7 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool) -> El {
         list
     });
     // what is said, the offline state and what waits are the status bar's, along the bottom of the window
-    raised(side.children(core).child(filter).child(new).children(tags_sec).child(heading).child(tree).children(trash).children(s.memory.then_some(row().gap(6.0).child(tidy_toggle).child(trash_toggle))).child(foot))
+    raised(side.children(core).children(new_cta).child(filter).child(new).children(tags_sec).child(heading).child(tree).children(trash).children(s.memory.then_some(row().gap(6.0).child(tidy_toggle).child(trash_toggle))).child(foot))
 }
 
 /// The history pane: the open page's revisions, newest first.
@@ -30697,6 +30838,7 @@ fn focused_edit_state(s: &App) -> primary::FocusedEdit<'_> {
             | Prompt::NewWriter(t)
             | Prompt::NewSheet(t)
             | Prompt::NewScad(t)
+            | Prompt::NewKind(_, t)
             | Prompt::RenameSheet(_, t)
             | Prompt::WriterLink(t, _)
             | Prompt::Rename(_, t)
@@ -30722,6 +30864,9 @@ fn focused_edit_state(s: &App) -> primary::FocusedEdit<'_> {
         .unwrap_or(FocusedEdit::None);
     }
 
+    if let Some(found) = s.title_edit.as_ref().and_then(|te| check(23, &te.input)) {
+        return found;
+    }
     if let Some(found) = s.jump.as_ref().and_then(|e| check(20, e)) {
         return found;
     }
@@ -31059,14 +31204,49 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     share_view(s, &k, &mut layer);
     merge_pick_view(s, &k, &mut layer);
     let nav = |key: &str, icon: &'static rune::Icon, name: &str, by: isize, on: bool| IconButton::new(icon).variant(IconButtonVariant::GhostMuted).help(name).disabled(!on).on_press(move |s: &mut App| step(s, by)).build(&k).key(key.to_owned());
-    let name = text(title.to_owned()).key("title").font(k.ty.ui_medium).color(k.c.text_base).truncate();
-    // the name is the way to move or rename the page, as on the web
-    let name = if page && remote.is_none() && !s.editing {
+    let editing_title = page
+        && remote.is_none()
+        && !s.editing
+        && s.title_edit
+            .as_ref()
+            .zip(s.open.as_ref())
+            .is_some_and(|(te, p)| te.doc == p.name && te.memory == s.memory);
+    let name = if editing_title {
+        let te = s.title_edit.as_ref().expect("checked above");
+        let dir_prefix = (!te.dir.is_empty()).then(|| text(te.dir.clone()).key("title-dir").font(k.ty.small).color(k.c.text_muted));
+        let inp = TextInput::new(&te.input)
+            .label("Document title")
+            .placeholder("Document title")
+            .on_edit(|s: &mut App| &mut s.title_edit.as_mut().expect("title edit active").input)
+            .on_submit(|s: &mut App, _| commit_title_edit(s))
+            .on_key(|s: &mut App, ev: &KeyEvent, _| {
+                if ev.key == Key::Escape {
+                    s.title_edit = None;
+                    true
+                } else {
+                    false
+                }
+            })
+            .build(&k)
+            .grow(1.0)
+            .min_w(120.0)
+            .key("title-edit");
+        row().key("title-edit-row").min_w(0.0).grow(1.0).gap(4.0).center_y().children(dir_prefix).child(inp)
+    } else if page && remote.is_none() && !s.editing {
+        let title_el = match title.rsplit_once('/') {
+            Some((dir, leaf)) if !s.memory => row()
+                .min_w(0.0)
+                .shrink()
+                .center_y()
+                .child(text(format!("{dir}/")).font(k.ty.small).color(k.c.text_muted).truncate())
+                .child(text(leaf.to_owned()).key("title").font(k.ty.ui_medium).color(k.c.text_base).truncate()),
+            _ => row().min_w(0.0).shrink().center_y().child(text(title.to_owned()).key("title").font(k.ty.ui_medium).color(k.c.text_base).truncate()),
+        };
         row()
             .key("rename")
             .role("button")
-            .label(format!("{title}: move or rename"))
-            .help("Move or rename")
+            .label(format!("{title}: rename document"))
+            .help("Rename document")
             .min_w(0.0)
             .shrink()
             .px(6.0)
@@ -31074,10 +31254,11 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             .center_y()
             .radius(k.radius.sm)
             .hover(k.c.hover)
-            .on_press(ask_rename)
-            .child(name.min_w(0.0).shrink().help_when_truncated(title.to_owned()))
+            .on_press(start_title_edit)
+            .child(title_el.help_when_truncated(title.to_owned()))
     } else {
         // a long name gives way to what stands beside it, cut short with its whole self on hover
+        let name = text(title.to_owned()).key("title").font(k.ty.ui_medium).color(k.c.text_base).truncate();
         row().min_w(0.0).shrink().px(6.0).center_y().child(name.min_w(0.0).shrink().help_when_truncated(title.to_owned()))
     };
     let leading = row()
@@ -31283,7 +31464,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                     .fill(k.c.bg_base)
                     .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_base)
                     .child(ribbon_view(s, &k, 0.0))
-                    .child(el().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(tree_menu_view(s, &k, sidebar(s, &k, false), &mut layer))),
+                    .child(el().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(tree_menu_view(s, &k, sidebar(s, &k, false, &mut layer), &mut layer))),
                 MobileDrawer::Right => col()
                     .key("mobile-drawer-right")
                     .pin(None, Some(titlebar_band), Some(0.0), Some(0.0))
@@ -31315,7 +31496,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             Toolbar::new().leading(tab_strip(s, &k)).trailing(right)
         };
         let split_shell = SplitView::new(main)
-            .sidebar(&s.global.sidebar, |s: &mut App| &mut s.global.sidebar, tree_menu_view(s, &k, sidebar(s, &k, inset == 0.0), &mut layer))
+            .sidebar(&s.global.sidebar, |s: &mut App| &mut s.global.sidebar, tree_menu_view(s, &k, sidebar(s, &k, inset == 0.0, &mut layer), &mut layer))
             .inspector(&s.inspector, |s: &mut App| &mut s.inspector, right_pane(s, &k))
             .toolbar(toolbar)
             // the left pane's toggle is the ribbon's first icon, as on the web
@@ -38460,6 +38641,87 @@ mod tests {
         remap_remote_move(&mut m, "~nec", "/apps/l/page/docs/dir-index", "/apps/l/page/handbook/dir-index");
         assert_eq!(m.remote.as_ref().unwrap().path, "/apps/l/page/handbook/sub/p/code");
         assert_eq!(m.open.as_ref().unwrap().name, "~nec/handbook/sub/p");
+    }
+
+    #[test]
+    fn new_doc_popover_portrait_writer_and_inline_title_edit() {
+        // 1. Upgraded icons: padlock, open book, sliders on Page tab, indented outline.
+        assert_eq!(rpane::TABS[0].3.name, "lat-sliders");
+        assert!(ribbon::KEY.body.contains("M7 11V7a5 5 0 0 1 10 0v4"), "Access icon should be padlock");
+        assert!(head::KNOW.body.contains("M2 5h6a4 4"), "Knowledge icon should be open book");
+        assert!(rpane::LIST.body.contains("M4 6h16M8 11h12"), "Outline icon should show indented hierarchy");
+
+        // 2. Prominent + New button in Files sidebar and 12-type document popover.
+        let s = sample("welcome");
+        let keys = keys_drawn(s, |s, _| {
+            let mut layer = Vec::new();
+            let el = sidebar(s, &Kit::neutral(true), false, &mut layer);
+            col().w_full().h_full().child(el).children(layer)
+        });
+        assert!(keys.iter().any(|k| k == "new-doc"), "missing + New CTA button: {keys:?}");
+        let mut s_open = sample("welcome");
+        s_open.new_menu = true;
+        let open_keys = keys_drawn(s_open, |s, _| {
+            let mut layer = Vec::new();
+            let el = sidebar(s, &Kit::neutral(true), false, &mut layer);
+            col().w_full().h_full().child(el).children(layer)
+        });
+        assert!(open_keys.iter().any(|k| k == "new-doc-menu-menu"), "missing open + New popover menu: {open_keys:?}");
+
+        // Creating a map (.geojson) via ask_new_kind populates empty FeatureCollection.
+        let mut s_new = sample("welcome");
+        ask_new_kind(&mut s_new, "geojson");
+        assert!(matches!(s_new.prompt, Some(Prompt::NewKind("geojson", _))));
+        if let Some(Prompt::NewKind(_, t)) = &mut s_new.prompt {
+            *t = TextEdit::new("Trips/Route Map");
+        }
+        confirm(&mut s_new);
+        let made = s_new.open.as_ref().expect("created geojson page");
+        assert_eq!(made.name, "trips/route-map");
+        assert_eq!(made.kind, "geojson");
+        assert!(made.body.contains("\"FeatureCollection\""));
+
+        // 3. Writer (.fodt) view renders portrait sheet without blocking wr-draft / Got it banner.
+        let mut s_wr = sample("welcome");
+        s_wr.open = Some(Page { name: "brief".into(), kind: "fodt".into(), body: writer::BLANK_FODT.to_owned(), rev: 1 });
+        sync_writer(&mut s_wr);
+        let wr_keys = keys_drawn(s_wr, |s, _| {
+            let mut layer = Vec::new();
+            let el = writer_view(s.writer.as_ref().expect("writer open"), s, &Kit::neutral(true), &mut layer);
+            col().w_full().h_full().child(el).children(layer)
+        });
+        assert!(wr_keys.iter().any(|k| k == "writer-sheet:brief"), "missing portrait writer sheet: {wr_keys:?}");
+        assert!(!wr_keys.iter().any(|k| k == "wr-draft" || k == "wr-draft-ok"), "blocking Got it overlay should be removed: {wr_keys:?}");
+
+        // 4. Inline tab-header title editing: folder-preserving rename, root move with leading /, and stale-doc guard.
+        let mut s_rn = sample("welcome");
+        let doc = Page { name: "notes/my-doc".into(), kind: "md".into(), body: "# hi\n".into(), rev: 1 };
+        s_rn.names.push(doc.name.clone());
+        s_rn.cache.insert(doc.name.clone(), doc.clone());
+        s_rn.dnames.insert(doc.name.clone(), "My Doc".into());
+        s_rn.open = Some(doc);
+        start_title_edit(&mut s_rn);
+        let te = s_rn.title_edit.as_ref().expect("inline title edit active");
+        assert_eq!(te.dir, "notes/");
+        assert_eq!(te.input.text, "My Doc");
+        s_rn.title_edit.as_mut().unwrap().input = TextEdit::new("Q4 Report");
+        commit_title_edit(&mut s_rn);
+        assert!(s_rn.title_edit.is_none());
+        assert_eq!(s_rn.open.as_ref().unwrap().name, "notes/q4-report");
+        assert_eq!(s_rn.dnames.get("notes/q4-report").map(String::as_str), Some("Q4 Report"));
+
+        // Leading slash moves document to root.
+        start_title_edit(&mut s_rn);
+        s_rn.title_edit.as_mut().unwrap().input = TextEdit::new("/Top Brief");
+        commit_title_edit(&mut s_rn);
+        assert_eq!(s_rn.open.as_ref().unwrap().name, "top-brief");
+
+        // Stale-doc guard: switching open document before commit aborts without renaming the new document.
+        start_title_edit(&mut s_rn);
+        s_rn.title_edit.as_mut().unwrap().input = TextEdit::new("Wrong Name");
+        s_rn.open = Some(Page { name: "welcome".into(), kind: "md".into(), body: "# welcome\n".into(), rev: 1 });
+        commit_title_edit(&mut s_rn);
+        assert_eq!(s_rn.open.as_ref().unwrap().name, "welcome");
     }
 }
 

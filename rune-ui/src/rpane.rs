@@ -2,11 +2,12 @@
 //! (`PANES.r` in `ui-src/lattice/13-frame.js`): the page (who reads
 //! it), outgoing links, backlinks, the outline, comments and history, each an icon.
 
-use crate::ribbon::{BACK, GEAR};
+use crate::ribbon::BACK;
 use crate::tabhead::{COMMENT, HIST, OUT};
 use rune::Icon;
 
-crate::ribbon::line!(LIST, "lat-list", "M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01");
+crate::ribbon::line!(SLIDERS, "lat-sliders", "M4 7h16M4 17h16M9 4v6M15 14v6");
+crate::ribbon::line!(LIST, "lat-list", "M4 6h16M8 11h12M12 16h8M8 20h12");
 
 /// What a tab of the right pane shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,7 +53,7 @@ impl Tab {
 /// scripts press it by (the one its button in the header had, where it
 /// had one), its name and its icon.
 pub const TABS: [(Tab, &str, &str, &Icon); 6] = [
-    (Tab::Page, "share", "Page", &GEAR),
+    (Tab::Page, "share", "Page", &SLIDERS),
     (Tab::Out, "links-toggle", "Outgoing links", &OUT),
     (Tab::Back, "backlinks-toggle", "Backlinks", &BACK),
     (Tab::Outline, "outline-toggle", "Outline", &LIST),

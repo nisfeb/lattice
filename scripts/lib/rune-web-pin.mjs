@@ -4,7 +4,7 @@
 // hosted bundle URL and file hashes are configured.
 export const PIN = {
   version: '1.0.61',
-  url: 'https://raw.githubusercontent.com/nisfeb/lattice/c6425dd0c1154f402b4e10656ae00964fc8244a6/',
+  url: 'https://raw.githubusercontent.com/nisfeb/lattice/d48d0647a09c07c5eda0a89420375a92d9206666/',
   files: [
     {
       name: 's-rune-bridge.js',
@@ -81,7 +81,7 @@ export const PIN = {
     {
       name: 'app.js',
       file: 'app.js',
-      sha256: 'e4a6eba0ff0bbefa3f8f042f2d59a3aead3bd4aaa00832d72a69514001bcd334',
+      sha256: '91c25c4b75470c46ce4ec64f41bc80eb4b7b0336d7f81e23045546b7f127573c',
       size: 157592,
       type: 'application/javascript',
       encoding: null,
@@ -89,8 +89,8 @@ export const PIN = {
     {
       name: 'app_bg.wasm',
       file: 'app_bg.wasm.gz',
-      sha256: '064b829d417e83feefe8bafb12e4aa9ea3a5d4737e05311e652ef4bb6f5e32cd',
-      size: 5902176,
+      sha256: '488c5272e003f317f9e99a4564420b96068a06b230f67941f7a89588a4995315',
+      size: 5911445,
       type: 'application/wasm',
       encoding: 'gzip',
     },

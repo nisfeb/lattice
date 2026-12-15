@@ -23,7 +23,7 @@ line!(CAL, "lat-cal", "M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a
 line!(BACK, "lat-back", "M17 7L7 17M16 17H7V8");
 line!(FORUM, "lat-forum", "M3 4h12v8H8l-3 3v-3H3zM18 9h3v8h-2v3l-3-3h-6v-2");
 line!(INBOX, "lat-inbox", "M3 13l3-8h12l3 8v6H3zM3 13h5l1 3h6l1-3h5");
-line!(KEY, "lat-key", "M4 15a4 4 0 1 0 8 0a4 4 0 1 0-8 0M11 12l9-9M16 7l3 3M14 9l2 2");
+line!(KEY, "lat-key", "M7 11V7a5 5 0 0 1 10 0v4M5 11h14a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2zM12 15v2");
 line!(CONFLICT, "lat-conflict", "M12 3l10 18H2zM12 10v5M12 18h.01");
 line!(TERM, "lat-term", "M4 17l6-5-6-5M12 19h8");
 // a gear with teeth, not the web client's own, which reads as a sun: the Feather set's, on the same grid
