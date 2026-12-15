@@ -417,6 +417,28 @@ pub struct PageBox {
     pub right: f32,
 }
 
+impl PageBox {
+    /// Scales width, height, and margins proportionally when the available
+    /// container width is narrower than `self.width` (mirrors `view.js` `fit`).
+    pub fn scaled(self, avail_w: f32) -> Self {
+        if !(avail_w > 0.0 && self.width > 0.0) {
+            return self;
+        }
+        let k = (avail_w / self.width).min(1.0);
+        if k >= 1.0 {
+            return self;
+        }
+        Self {
+            width: (self.width * k).round(),
+            height: (self.height * k).round(),
+            top: (self.top * k).round(),
+            bottom: (self.bottom * k).round(),
+            left: (self.left * k).round(),
+            right: (self.right * k).round(),
+        }
+    }
+}
+
 fn len_px(v: Option<&str>) -> Option<f32> {
     let s = v?.trim();
     let (num, unit) = s

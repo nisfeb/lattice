@@ -1316,9 +1316,8 @@ try {
       const m = /^\/apps\/lattice\/app\?view=know&key=(.*)$/.exec(h || '');
       try { return m ? decodeURIComponent(m[1]) : null; } catch { return null; }
     };
-    const linkTo = (ls, n) => ls.links.find((l) => n.startsWith('/')
-      ? hrefKnow(l.href) === n.slice(1) || hrefPage(l.href) === n
-      : hrefPage(l.href) === n);
+    const hits = (h, n) => hrefPage(h) === n || hrefKnow(h) === n.replace(/^\/+/, '');
+    const linkTo = (ls, n) => ls.links.find((l) => hits(l.href, n));
     const acRows = () => page.evaluate(() => document.getElementById('ac').hidden ? []
       : [...document.querySelectorAll('#ac .row')].map((r) => ({ nm: r.querySelector('.nm').textContent,
         dir: r.querySelector('.dir').textContent, note: (r.querySelector('.new') || {}).textContent || '' })));
@@ -1351,7 +1350,7 @@ try {
       const fr = await (await page.$('#prev')).contentFrame();
       let a = null;
       for (const h of await fr.$$('a'))
-        if (hrefName(await h.evaluate((e) => e.getAttribute('href'))) === n) { a = h; break; }
+        if (hits(await h.evaluate((e) => e.getAttribute('href')), n)) { a = h; break; }
       if (!a) return false;
       await leaving();
       await Promise.all([page.waitForNavigation({ timeout: 30000 }), a.click()]);

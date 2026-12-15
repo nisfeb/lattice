@@ -626,6 +626,8 @@ struct WriterView {
     links: Vec<String>,
     pstyle_open: bool,
     cstyle_open: bool,
+    /// Measured canvas width for scaling the page sheet and margins on narrow panes.
+    viewport_w: std::rc::Rc<std::cell::Cell<f32>>,
 }
 
 /// Inline document title editor active in the tab header.
@@ -5063,7 +5065,6 @@ fn open_page(s: &mut App, name: &str) {
     if !leave_edit(s) {
         return;
     }
-    s.title_edit = None;
     // the page to open again next run. Only a ship's: sample pages are not kept
     if !s.memory && s.prefs.recent.first().map(String::as_str) != Some(name) {
         s.prefs.last = name.to_owned();
@@ -5824,14 +5825,14 @@ fn sync_writer(s: &mut App) {
         return;
     };
     let same_as_saved = old.as_ref().is_some_and(|v| v.last_saved.as_deref() == Some(p.body.as_str()));
-    let (cursor, undo, redo, last_saved, saved_entry) = match old {
+    let (cursor, undo, redo, last_saved, saved_entry, viewport_w) = match old {
         Some(v) if same_as_saved => {
             let next_cur = v.cursor.clone().filter(|path| doc.block_at(path).is_some());
             let keep = (next_cur == v.cursor).then_some((v.entry, v.entry_was));
-            (next_cur, v.undo, v.redo, v.last_saved, keep)
+            (next_cur, v.undo, v.redo, v.last_saved, keep, v.viewport_w)
         }
-        Some(v) => (v.cursor.filter(|path| doc.block_at(path).is_some()), Vec::new(), Vec::new(), None, None),
-        None => (None, Vec::new(), Vec::new(), None, None),
+        Some(v) => (v.cursor.filter(|path| doc.block_at(path).is_some()), Vec::new(), Vec::new(), None, None, v.viewport_w),
+        None => (None, Vec::new(), Vec::new(), None, None, std::rc::Rc::new(std::cell::Cell::new(0.0))),
     };
     let entry_was = cursor
         .as_ref()
@@ -5859,6 +5860,7 @@ fn sync_writer(s: &mut App) {
         links,
         pstyle_open: false,
         cstyle_open: false,
+        viewport_w,
     });
 }
 
@@ -7151,9 +7153,10 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     });
     let wr_find = wr_find_q.map(|q| (q, wr_find_cur.as_deref()));
     let body_els = writer_blocks_el(v, &v.doc.blocks, &writer::BlockPath::Top, editable, s.outline_at, wr_find, &mut heading_idx, 0, k, "wr");
-    // Document page sheet sized from `v.doc.layout`, defaulting to US Letter
-    // portrait (816x1056) with 76px margins to match `ui-src/writer/view.js`.
-    let pb = writer::page_box(&v.doc.layout);
+    // Document page sheet sized from `v.doc.layout`, scaled proportionally on
+    // narrow panes to match `ui-src/writer/view.js` (`pageBox` + `fit`).
+    let avail = (v.viewport_w.get() - 32.0).max(0.0);
+    let pb = writer::page_box(&v.doc.layout).scaled(avail);
     let sheet = col()
         .key(format!("writer-sheet:{}", v.name))
         .w_full()
@@ -7170,6 +7173,7 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(notices)
         .children(body_els);
 
+    let vw_cell = v.viewport_w.clone();
     col()
         .key("writer")
         .w_full()
@@ -7178,7 +7182,25 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(bar)
         .child(Divider::horizontal().build(k))
         .children(editor_bar)
-        .child(col().w_full().grow(1.0).min_h(0.0).fill(c.layer_01).px(16.0).py(16.0).items_center().child(sheet).scroll(ScrollSpec { stick_bottom: false }))
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .fill(c.layer_01)
+                .px(16.0)
+                .py(16.0)
+                .items_center()
+                .on_layout_tx(move |_: &mut App, rect: [f32; 4], tx: &mut Tx| {
+                    if (vw_cell.get() - rect[2]).abs() > 1.0 {
+                        vw_cell.set(rect[2]);
+                    } else {
+                        tx.live_only();
+                    }
+                })
+                .child(sheet)
+                .scroll(ScrollSpec { stick_bottom: false }),
+        )
 }
 
 /// Maximum number of spreadsheet undo/redo steps retained per open page.
@@ -12310,6 +12332,7 @@ fn restore(s: &mut App) {
 }
 
 fn show_page(s: &mut App, name: &str) {
+    s.title_edit = None;
     s.global.mobile_drawer = None;
     remote_cancel(s);
     clear_wave2_screens(s);
@@ -17594,7 +17617,6 @@ fn switch_tab(s: &mut App, to: usize) {
     if to >= s.tabs.len() || !leave_edit(s) {
         return;
     }
-    s.title_edit = None;
     park_tab(s);
     load_tab(s, to);
     keep_tabs(s);
@@ -17602,6 +17624,7 @@ fn switch_tab(s: &mut App, to: usize) {
 
 /// Shows tab `to` of the group in front: its history, and the page, memory, browser, or explorer it held.
 fn load_tab(s: &mut App, to: usize) {
+    s.title_edit = None;
     s.tab = to;
     let Tab { trail, at, kind, pinned } = std::mem::take(&mut s.tabs[to]);
     s.tabs[to].pinned = pinned;
@@ -38755,7 +38778,7 @@ mod tests {
         commit_title_edit(&mut s_tr);
         assert_eq!(s_tr.open.as_ref().unwrap().name, "notes/renamed");
 
-        // Navigating or entering edit mode clears any open title_edit.
+        // Navigating, Back/Forward, split-group switching, or entering edit mode clears any open title_edit.
         start_title_edit(&mut s_tr);
         assert!(s_tr.title_edit.is_some());
         start_edit(&mut s_tr);
@@ -38764,6 +38787,17 @@ mod tests {
         start_title_edit(&mut s_tr);
         open_page(&mut s_tr, "welcome");
         assert!(s_tr.title_edit.is_none());
+        start_title_edit(&mut s_tr);
+        step(&mut s_tr, -1);
+        assert!(s_tr.title_edit.is_none(), "Back via step() must clear title_edit");
+        s_tr.tgroups = vec![
+            TabGroup::default(),
+            TabGroup { tabs: vec![Tab { trail: vec!["welcome".into()], at: 0, kind: TabKind::Page, pinned: false }], at: 0, view: None },
+        ];
+        s_tr.front_at = 0;
+        start_title_edit(&mut s_tr);
+        focus_group(&mut s_tr, 1, 0);
+        assert!(s_tr.title_edit.is_none(), "focus_group must clear title_edit");
 
         // HTML starter escapes special characters in the title.
         let mut s_html = sample("welcome");
@@ -38775,9 +38809,11 @@ mod tests {
         let hdoc = s_html.open.as_ref().expect("created html page");
         assert!(hdoc.body.contains("<title>A &amp; &lt;B&gt; &quot;C&quot;</title>"), "html title not escaped: {}", hdoc.body);
 
-        // Writer page_box defaults to US Letter portrait (816x1056, 76px margins) and respects document layout.
+        // Writer page_box defaults to US Letter portrait (816x1056, 76px margins), respects document layout, and scales on narrow panes.
         let def_pb = writer::page_box(&writer::PageLayout::default());
         assert_eq!((def_pb.width, def_pb.height, def_pb.top, def_pb.left), (816.0, 1056.0, 76.0, 76.0));
+        let narrow_pb = def_pb.scaled(408.0);
+        assert_eq!((narrow_pb.width, narrow_pb.height, narrow_pb.top, narrow_pb.left), (408.0, 528.0, 38.0, 38.0));
         let land_pb = writer::page_box(&writer::PageLayout {
             width: Some("8.5in".into()),
             height: Some("11in".into()),

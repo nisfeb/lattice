@@ -7440,7 +7440,7 @@
 ::  scripts/lib/rune-web-pin.mjs.
 ::  Pinned to the standalone rune-web-runtime-1.0.62 branch at a fixed commit
 ::  on raw.githubusercontent.com (plain address, no signed release redirect).
-++  rune-url  ^-(@t 'https://raw.githubusercontent.com/nisfeb/lattice/a820ec3572d1f116bfddb4ff560dbad0a66c0587/')
+++  rune-url  ^-(@t 'https://raw.githubusercontent.com/nisfeb/lattice/f98e6f2ef02be7cf433c7253b1317da9a7c56a40/')
 ++  rune-ver  ^-(@t '1.0.62')
 ++  rune-files
   ^-  (list rune-file:lrn)
@@ -7481,12 +7481,12 @@
           866  'application/javascript'  ~
       ==
       :*  %'app.js'  %'app.js'
-          '91c25c4b75470c46ce4ec64f41bc80eb4b7b0336d7f81e23045546b7f127573c'
+          '5d9a52765fd0a77c201c797e5cf201333637ae28faa1e2e87e1635f6eeb3d6af'
           157.592  'application/javascript'  ~
       ==
       :*  %'app_bg.wasm'  %'app_bg.wasm.gz'
-          '53175155e56e04e391fa4d7bb460f7afce65cfe9d007b3cb44f895a3307bc289'
-          5.912.361  'application/wasm'  `'gzip'
+          'c30c7fecbee0cd4a6154bbbb9e08757276da45540475c987095cd7797b6fa839'
+          5.912.276  'application/wasm'  `'gzip'
       ==
       :*  %'Inter-Medium.ttf'  %'Inter-Medium.ttf.gz'
           '78c514ebf366d3789811ebe754bd4737e2cb8a70006baf5bad9919dbe45d8b81'
