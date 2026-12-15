@@ -29,7 +29,7 @@
     // draws its gap: a blank band in the toolbar that reads as a rendering
     // fault. Hide a group only when everything in it went, so one that keeps
     // a button (a later one added to it) still shows.
-    for (const row of document.querySelectorAll('#tree .newbtns')) {
+    for (const row of document.querySelectorAll('#tree .newbtns, #tree .newrow')) {
       if ([...row.children].every((c) => c.hidden)) row.hidden = true;
     }
     // The palette indexes every action, so these stay listed, homed in the

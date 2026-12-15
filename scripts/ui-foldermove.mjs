@@ -72,7 +72,12 @@ try {
   }, RUN + '/src');
   await wait(() => document.getElementById('del').textContent === 'delete folder');
   await page.evaluate(() => document.getElementById('tpath').click());
-  await dialog(RUN + '/dst');
+  await page.waitForFunction(() => !!document.getElementById('tpath-in'), { timeout: 30000 });
+  await page.evaluate(() => {
+    const inp = document.getElementById('tpath-in');
+    inp.value = 'dst';
+    inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  });
   const moved = await waitFor(async () =>
     JSON.stringify(await under(RUN)) === JSON.stringify([RUN, RUN + '/dst', RUN + '/dst/a2', RUN + '/dst/b', RUN + '/dst/c']),
   60000, 500);

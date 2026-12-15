@@ -681,7 +681,9 @@ pub fn cookie_ship(cookie: &str) -> Option<&str> {
 }
 
 /// A ship's name as typed, with its sig: `nec` and `~nec` are both `~nec`.
-/// `None` for text that cannot be a ship's name.
+/// Accepts 128-bit comet `@p` names (including Groundwire comets, 56 chars
+/// without `~`) and trims surrounding whitespace. `None` for text that cannot
+/// be a ship's name.
 pub fn ship_name(typed: &str) -> Option<String> {
     let t = typed.trim().trim_start_matches('~');
     let ok = !t.is_empty()
@@ -690,6 +692,12 @@ pub fn ship_name(typed: &str) -> Option<String> {
         && !t.ends_with('-')
         && t.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
     ok.then(|| format!("~{t}"))
+}
+
+/// Like [`ship_name`], but also folds ASCII uppercase for interactive share
+/// inputs where a user may paste a capitalized `@p` or Groundwire comet name.
+pub fn ship_name_input(typed: &str) -> Option<String> {
+    ship_name(&typed.to_ascii_lowercase())
 }
 
 #[derive(Deserialize)]
@@ -4295,6 +4303,12 @@ pub struct Prefs {
     /// Whether the Knowledge sidebar tag chips cloud is expanded (expanded by default).
     #[serde(default = "default_true")]
     pub know_tags_open: bool,
+    /// Whether the Knowledge (agent memory) tab is shown in the sidebar even when empty.
+    #[serde(default)]
+    pub show_know: bool,
+    /// Whether Orrery integration is shown when `/apps/orrery` is installed but not yet used.
+    #[serde(default)]
+    pub show_orrery: bool,
     /// Optional local or custom Mapbox tile proxy URL (for example `http://127.0.0.1:8090/tile`
     /// or a template containing `{style}`, `{z}`, `{x}`, `{y}`). Kept on this computer.
     #[serde(default)]
@@ -4341,6 +4355,8 @@ impl Default for Prefs {
             last_dropped_job: String::new(),
             legacy_done: false,
             know_tags_open: true,
+            show_know: false,
+            show_orrery: false,
             tile_proxy: String::new(),
             of: String::new(),
             ship: String::new(),
@@ -5276,17 +5292,47 @@ impl Conn {
         self.call("POST", &format!("folder-seen?host={}&path={}&key={}", enc(host), enc(path), enc(key)), Some("")).map(drop)
     }
 
-    /// Whether `/apps/orrery` is installed on this ship (`GET /apps/orrery/api/version` -> 200).
-    pub fn orrery_present(&self) -> bool {
+    /// Whether `/apps/orrery` is installed and enabled on this ship.
+    /// Checks `/apps/lattice/orrery-status` first so an uninstalled or unused
+    /// orrery stays hidden for new users without probing `/apps/orrery`, unless
+    /// `show_orrery` opts in for an installed but unused instance. On older
+    /// desks without `orrery-status`, falls back to `/apps/orrery/api/version`
+    /// and requires a 200 JSON object (never an HTML fallback or login redirect).
+    pub fn orrery_present(&self, show_orrery: bool) -> bool {
+        let status_url = format!("{}/apps/lattice/orrery-status", self.url);
+        if let Some((installed, used)) = self.get_orrery_status(&status_url)
+            && !orrery_status_allows(installed, used, show_orrery)
+        {
+            return false;
+        }
         let full = format!("{}/apps/orrery/api/version", self.url);
         #[cfg(target_arch = "wasm32")]
         {
-            web::request("GET", &full, None, None, None).is_ok_and(|(code, _)| code == 200)
+            web::request("GET", &full, None, None, None).is_ok_and(|(code, body)| code == 200 && is_json_object(&body))
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            ship_agent().get(&full).timeout(Duration::from_secs(10)).set("cookie", &self.cookie).call().is_ok_and(|r| r.status() == 200)
+            ship_agent()
+                .get(&full)
+                .timeout(Duration::from_secs(10))
+                .set("cookie", &self.cookie)
+                .call()
+                .is_ok_and(|r| r.status() == 200 && read_text(r, ANSWER_LIMIT).is_ok_and(|b| is_json_object(&b)))
         }
+    }
+
+    fn get_orrery_status(&self, full: &str) -> Option<(bool, bool)> {
+        #[cfg(target_arch = "wasm32")]
+        let body = web::request("GET", full, None, None, None).ok().and_then(|(code, b)| (code == 200).then_some(b))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let body = ship_agent()
+            .get(full)
+            .timeout(Duration::from_secs(10))
+            .set("cookie", &self.cookie)
+            .call()
+            .ok()
+            .and_then(|r| (r.status() == 200).then(|| read_text(r, ANSWER_LIMIT).ok()).flatten())?;
+        parse_orrery_status(&body)
     }
 
     /// A page's status in orrery (`GET /apps/orrery/api/follow?path=...`).
@@ -7358,6 +7404,25 @@ pub fn enc(s: &str) -> String {
             _ => format!("%{b:02X}"),
         })
         .collect()
+}
+
+/// Parses `GET /apps/lattice/orrery-status` JSON (`{"installed":bool,"used":bool}`).
+pub(crate) fn parse_orrery_status(text: &str) -> Option<(bool, bool)> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let obj = v.as_object()?;
+    let installed = obj.get("installed")?.as_bool()?;
+    let used = obj.get("used")?.as_bool()?;
+    Some((installed, used))
+}
+
+/// Whether a parsed `/apps/lattice/orrery-status` response allows Orrery UI.
+pub(crate) fn orrery_status_allows(installed: bool, used: bool, show_orrery: bool) -> bool {
+    installed && (used || show_orrery)
+}
+
+/// Whether `text` parses as a JSON object (rejects HTML fallbacks and login redirects).
+pub(crate) fn is_json_object(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_object())
 }
 
 #[cfg(test)]
@@ -9824,6 +9889,23 @@ mod tests {
             assert_eq!(ship_name(bad), None, "{bad}");
         }
 
+        // Groundwire 128-bit comet names work with or without ~, whitespace, or uppercase (via ship_name_input).
+        let comet = "~foppel-fitdyn-doznux-fithut--somdur-famdev-forpet-daplyd";
+        assert_eq!(ship_name(comet), Some(comet.into()));
+        assert_eq!(ship_name(&comet[1..]), Some(comet.into()));
+        assert_eq!(ship_name_input(&format!("  {}  ", comet.to_ascii_uppercase())), Some(comet.into()));
+        assert!(is_comet(comet));
+        let cg = Group {
+            name: comet[1..].into(),
+            ships: vec![comet.into()],
+            peek: vec!["/b/page/notes/today/code".into()],
+            make: vec!["/b/page/notes/today/code".into()],
+            ship: Some(comet.into()),
+            v: 2,
+            ..Group::default()
+        };
+        assert_eq!(readers(&[cg], "notes/today"), vec![Reader { ship: comet.into(), edit: true, via: None }]);
+
         // da_secs rejects out-of-range / overflowing years safely.
         assert_eq!(da_secs("~9223372036854775807.1.1..0.0.0"), None);
         assert_eq!(da_secs("~-9223372036854775808.1.1..0.0.0"), None);
@@ -10203,5 +10285,76 @@ mod tests {
         assert_eq!(dump.nodes[0].path, "notes/a");
         assert_eq!(dump.nodes[0].body.as_deref(), Some("hello"));
         assert!(now_millis() > 0);
+    }
+
+    #[test]
+    fn orrery_status_and_json_object_validation() {
+        assert_eq!(parse_orrery_status(r#"{"installed":false,"used":false}"#), Some((false, false)));
+        assert_eq!(parse_orrery_status(r#"{"installed":true,"used":false}"#), Some((true, false)));
+        assert_eq!(parse_orrery_status(r#"{"installed":true,"used":true}"#), Some((true, true)));
+        assert_eq!(parse_orrery_status("<html>login</html>"), None);
+        assert_eq!(parse_orrery_status("{}"), None);
+
+        assert!(!orrery_status_allows(false, false, false));
+        assert!(!orrery_status_allows(false, false, true));
+        assert!(!orrery_status_allows(true, false, false));
+        assert!(orrery_status_allows(true, false, true));
+        assert!(orrery_status_allows(true, true, false));
+        assert!(orrery_status_allows(true, true, true));
+
+        assert!(is_json_object(r#"{"version":151}"#));
+        assert!(is_json_object("{}"));
+        assert!(!is_json_object("<!doctype html><html>login</html>"));
+        assert!(!is_json_object("[1,2,3]"));
+        assert!(!is_json_object(""));
+
+        // Prefs defaults show_orrery to false.
+        let p: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(!p.show_orrery);
+    }
+
+    #[test]
+    fn orrery_present_respects_status_and_show_orrery_opt_in() {
+        // Installed but unused: hidden by default, enabled when show_orrery is true.
+        let (url_unused, hits_unused) = serve(|r| {
+            if r.path == "/apps/lattice/orrery-status" {
+                ok(r#"{"installed":true,"used":false}"#)
+            } else if r.path == "/apps/orrery/api/version" {
+                ok(r#"{"version":151}"#)
+            } else {
+                answer("404 Not Found", "", b"")
+            }
+        });
+        let c = conn(&url_unused, "~zod");
+        assert!(!c.orrery_present(false), "unused orrery must stay hidden by default");
+        assert!(c.orrery_present(true), "unused installed orrery must show when show_orrery is set");
+        let log = hits_unused.lock().unwrap();
+        assert_eq!(log.iter().filter(|r| r.path == "/apps/orrery/api/version").count(), 1);
+
+        // Uninstalled: stays hidden even with show_orrery = true, without probing /apps/orrery.
+        let (url_absent, hits_absent) = serve(|r| {
+            if r.path == "/apps/lattice/orrery-status" {
+                ok(r#"{"installed":false,"used":false}"#)
+            } else {
+                ok(r#"{"version":151}"#)
+            }
+        });
+        let c2 = conn(&url_absent, "~zod");
+        assert!(!c2.orrery_present(false));
+        assert!(!c2.orrery_present(true));
+        let log2 = hits_absent.lock().unwrap();
+        assert_eq!(log2.iter().filter(|r| r.path == "/apps/orrery/api/version").count(), 0);
+
+        // Installed and used: shown without opt-in.
+        let (url_used, _) = serve(|r| {
+            if r.path == "/apps/lattice/orrery-status" {
+                ok(r#"{"installed":true,"used":true}"#)
+            } else if r.path == "/apps/orrery/api/version" {
+                ok(r#"{"version":151}"#)
+            } else {
+                answer("404 Not Found", "", b"")
+            }
+        });
+        assert!(conn(&url_used, "~zod").orrery_present(false));
     }
 }

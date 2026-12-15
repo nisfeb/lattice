@@ -51,6 +51,7 @@
 /<  lkv  /lib/lattice-know-view.hoon
 /<  lo   /lib/lattice-orrery.hoon
 /<  lfl  /lib/lattice-floor.hoon
+/<  lrn  /lib/lattice-rune.hoon
 ::  imports resolve relative to THIS file's dir (/nex/lattice), not /nex.
 ::  guestbook writes `guestbook/icon.svg` only because its source sits AT /nex.
 /<  icon  icon.svg
@@ -72,6 +73,8 @@
 /<  pdj  ui-app/pdf.js
 ::  the Skills view, loaded when it opens (ui-src/lattice/95s-skills.js)
 /<  skj  ui-app/skills.js
+::  the rewritten Rune Wasm32 web UI boot shell (default UI on ships)
+/<  rnh  ui-app/rune.html
 /<  lc   /lib/lattice-comment.hoon
 /<  lb   /lib/lattice-bookmark.hoon
 /<  lh   /lib/lattice-history.hoon
@@ -126,7 +129,7 @@
                 ::  the tiles icon route matches the app SLUG (name before the
                 ::  first dot), not the folder name.
                 image+s+'/grubbery/tiles/icon/lattice'
-                href+s+'/apps/lattice'
+                href+s+default-ui-href:lrn
                 kind+s+'app'
             ==
         ::  alias.json: WHO THIS NEXUS CLAIMS TO BE. The shell reads it and
@@ -196,6 +199,7 @@
         ::  editor (ui-src/lattice/78-pdf.js) and the reader
             [%over %& [/app %'pdf.js'] [[/ %mime] pdj]]
             [%over %& [/app %'skills.js'] [[/ %mime] skj]]
+            [%over %& [/app %'rune.html'] [[/ %mime] rnh]]
             ::  carried.json: has the one-time carry from the app-tier
             ::  instance run? DECLARED, so it outlives a reload - an
             ::  undeclared grub does not, which is the lesson /mirror/tr
@@ -267,6 +271,10 @@
         ::  /access.sig. An asker peeks it to tell an older host, which
         ::  drops the poke, from one that filed it.
             [%fall %& [/pub %access] [[/ %ud] 1]]
+        ::  /pub/share-move: this lattice takes %mov notices at /shares.sig
+        ::  under [/ %noun], updating shared entries, links and follows in
+        ::  place when a host moves a shared file or folder.
+            [%fall %& [/pub %'share-move'] [[/ %ud] 1]]
         ::  /pub/revs: each page's current rev and id, the list peers read
         ::  (+set-pub-rev). /pub/reconciled: the one-shot marker of
         ::  +pub-reconcile. Both are %stay, not %fall: each is read by its
@@ -369,6 +377,14 @@
         ::  ship and page (+share-tell-do). Covered, so one a reload cut
         ::  short is sent again; each grub's fiber sends it (+del-send).
             [%fall %| /share-dels empty-dir:loader]
+        ::  /share-moves/<id>: a move notice waiting for its ack, one per
+        ::  ship and moved path (+share-move-tell-do). Covered, so a reload
+        ::  resumes delivery; each grub's fiber sends it (+move-send).
+            [%fall %| /share-moves empty-dir:loader]
+        ::  /share-moved: recent [host old-path] -> new-path moves received
+        ::  from hosts, capped at +moved-cap:ls, so stale tabs and links can
+        ::  follow a moved share without breaking.
+            [%fall %& [/ %'share-moved'] [[/ %noun] ~]]
         ::  /page/: programmable pages (docs/platform.md step 2). One dir per
         ::  page; the code grub's on-file fiber is the evaluator.
             [%fall %| /page empty-dir:loader]
@@ -562,6 +578,11 @@
         ::  /scad-job/install: the one install fiber while it runs. Its
         ::  grub is gone when it ends, so its presence means busy.
             [%fall %| /scad-job empty-dir:loader]
+        ::  /rune: the rewritten Rune Wasm32 web UI runtime (+rune-install-run),
+        ::  /rune/state.json what is installed, optional /rune/source.json override.
+            [%fall %| /rune empty-dir:loader]
+        ::  /rune-job/install: background install fiber for the Rune web runtime.
+            [%fall %| /rune-job empty-dir:loader]
         ::  /link-reads: one short-lived fiber per background read of a link
         ::  (+link-read-later), gone when its read is done
             [%fall %| /link-reads empty-dir:loader]
@@ -684,6 +705,10 @@
         ;<  ~  bind:m  (move-resume-arm root)
         ::  publishes a reload cut short, or that were still waiting
         ;<  ~  bind:m  (pub-arm root)
+        ::  auto-install or update the default Rune Wasm32 web UI runtime in
+        ::  the background when a source is configured (+rune-auto-arm).
+        ;<  err=(unit tang)  bind:m  (fiber-try (rune-auto-arm root))
+        %-  (say 2 ?~(err ~ [leaf+"lattice: rune auto-arm failed" u.err]))
         |-
         ;<  =sage:tarball  bind:m  take-poke:io
         ::  a timer: the background publisher's (+pub-tick) or the rest of
@@ -833,6 +858,14 @@
         ;<  ~  bind:m  (rise-later prod "lattice /share-dels" (trip name.rail))
         ;<  job=del-job:ls  bind:m  (get-state-as:io ,del-job:ls)
         (del-send (lent path.rail) name.rail job)
+          [[%share-moves ~] @]
+        ;<  ~  bind:m  (rise-later prod "lattice /share-moves" (trip name.rail))
+        ;<  st=vase  bind:m  get-state:io
+        =/  mj=(unit move-queued:ls)  (decode-move-job:ls q.st)
+        ?~  mj
+          ;<  *  bind:m  (cull-soft:io (rf (lent path.rail) /share-moves name.rail))
+          (pure:m ~)
+        (move-send (lent path.rail) name.rail seq.u.mj job.u.mj)
           [[%sub %pages ~] @]
         ;<  ~  bind:m  (rise-later prod "lattice /sub/pages" (trip name.rail))
         ;<  ps=page-sub:lp  bind:m  (get-state-as:io ,page-sub:lp)
@@ -1096,6 +1129,18 @@
         ;<  ~  bind:m  (replace:io %run)
         ;<  ~  bind:m  scad-install-run
         ;<  *  bind:m  (soft-behn /scad/rest [[/ %timer-rest] `wire`/scad-deadline])
+        (pure:m ~)
+      ::  /rune-job/install: fetch the Rune Wasm32 web UI runtime, verify each
+      ::  file's SHA-256 and byte length, and install under /rune/* (+rune-install-run).
+          [[%rune-job ~] %install]
+        ;<  ~  bind:m  take-kick
+        ?^  prod  (pure:m ~)
+        ;<  st=vase  bind:m  get-state:io
+        ?:  =(%run q.st)
+          (rune-put-state up ~[['error' s+'the install was cut short by a crash or a reload, install again']])
+        ;<  ~  bind:m  (replace:io %run)
+        ;<  ~  bind:m  rune-install-run
+        ;<  *  bind:m  (soft-behn /rune/rest [[/ %timer-rest] `wire`/rune-deadline])
         (pure:m ~)
       ::  /link-writes/<id>: a lick save through a link (+link-write-apart).
       ::  The remote peeks and pokes run here, never in the lick port's own
@@ -2019,6 +2064,12 @@
   ^-  form:m
   ;<  got=(unit [kind=@ta body=@t rev=@ud])  bind:m  (link-peek host pax)
   ?^  got  (pure:m `[pax u.got])
+  ::  first follow a share move the host already told us about (/share-moved)
+  ;<  mp=(unit path)  bind:m  (share-moved-to host pax)
+  ;<  gm=(unit [kind=@ta body=@t rev=@ud])  bind:m
+    ?~  mp  (pure:(fiber:fiber:nexus ,(unit [kind=@ta body=@t rev=@ud])) ~)
+    (link-peek host u.mp)
+  ?^  gm  (pure:m `[(need mp) u.gm])
   ::  only the shell's own rename: any other layout may hold another
   ::  copy of the page, and a link must not move onto it
   =/  np=(unit path)  (shell-moved:lu pax)
@@ -2258,6 +2309,21 @@
   %+  skim  (find-links ball.sn ~)
   |=  [* l=link:ll]
   &(?=(%ship -.l) =(host host.l) =(pax pax.l))
+::  +links-under: every %ship link on `host` strictly under folder `old-dir`,
+::  paired with its remapped path under `new-dir`.
+++  links-under
+  |=  [host=@p old-dir=path new-dir=path]
+  =/  m  (fiber:fiber:nexus ,(list [rel=path l=link:ll np=path]))
+  ^-  form:m
+  ;<  sn=view:nexus  bind:m  (peek:fio (rv up /links) ~)
+  ?.  ?=([%ball *] sn)  (pure:m ~)
+  %-  pure:m
+  %+  murn  (find-links ball.sn ~)
+  |=  [rel=path l=link:ll]
+  ^-  (unit [path link:ll path])
+  ?.  &(?=(%ship -.l) =(host host.l))  ~
+  =/  np=(unit path)  (move-path:ls old-dir new-dir pax.l)
+  ?~(np ~ `[rel l u.np])
 ::  +find-links: every link grub in a page-tree ball, with its rel path.
 ++  find-links
   |=  [b=ball:tarball rel=path]
@@ -2309,13 +2375,23 @@
   ;<  r=(each [old=@ud new=@ud] [code=@ud msg=@t])  bind:m
     (remote-save-at key u.shp p.pp (req-body req) base)
   ;<  t1=@da  bind:m  bowl-now
+  ::  if the host moved this shared file since the editor opened it, follow
+  ::  our recorded move (/share-moved) on 404/504 without probing peer layouts
+  ;<  mp=(unit path)  bind:m
+    ?.  &(?=(%| -.r) |(=(404 code.p.r) =(504 code.p.r)))
+      (pure:(fiber:fiber:nexus ,(unit path)) ~)
+    (share-moved-to u.shp p.pp)
+  ?:  &(?=(^ mp) |(?=(~ key) (may-path:ky u.key [%ship u.shp] u.mp %write)))
+    ;<  rm=(each [old=@ud new=@ud] [code=@ud msg=@t])  bind:m
+      (remote-save-at key u.shp u.mp (req-body req) base)
+    (remote-save-respond eyre-id rm ?:(?=(%& -.rm) mp ~))
   ::  a read that ran out its deadline found the host offline: one
   ::  timeout is the whole cost, with no probe of each layout after it
   =/  took=@dr  ?:((gth t1 t0) (sub t1 t0) ~s0)
   ?.  ?&  ?=(%| -.r)
           (save-moved:lu code.p.r =((unacked-msg u.shp) msg.p.r) took ~s10 p.pp)
       ==
-    (remote-save-respond eyre-id r)
+    (remote-save-respond eyre-id r ~)
   ::  nothing reached the host, or it has no such file. The editor may hold
   ::  the host's path as a share recorded it, from before the host's lattice
   ::  moved, and a host answers "no such file" there once its kernel has
@@ -2323,12 +2399,12 @@
   ::  it lives now (+peer-moved) and write the same file there, once, as
   ::  /browse-file reads it. A key must hold that path too.
   ;<  np=(unit path)  bind:m  (peer-moved u.shp p.pp)
-  ?~  np  (remote-save-respond eyre-id r)
+  ?~  np  (remote-save-respond eyre-id r ~)
   ?:  &(?=(^ key) !(may-path:ky u.key [%ship u.shp] u.np %write))
-    (remote-save-respond eyre-id r)
+    (remote-save-respond eyre-id r ~)
   ;<  r=(each [old=@ud new=@ud] [code=@ud msg=@t])  bind:m
     (remote-save-at key u.shp u.np (req-body req) base)
-  (remote-save-respond eyre-id r)
+  (remote-save-respond eyre-id r ?:(?=(%& -.r) np ~))
 ::  +remote-save-respond: /remote-save's answer, naming the outcome the
 ::  write really had, so the editor never reads a host's silence as its
 ::  own ship's, nor a landed write as a lost one: landed (200, with the
@@ -2337,16 +2413,20 @@
 ::  answer within the deadline; nothing was sent, or the ack never came
 ::  and the write may still land), or a bad request.
 ++  remote-save-respond
-  |=  [eyre-id=@ta r=(each [old=@ud new=@ud] [code=@ud msg=@t])]
+  |=  [eyre-id=@ta r=(each [old=@ud new=@ud] [code=@ud msg=@t]) moved=(unit path)]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ?:  ?=(%& -.r)
     %+  send-json  eyre-id
     %-  pairs:enjs:format
-    :~  ['ok' b+&]  ['outcome' s+'landed']
-        ['rev' (numb:enjs:format new.p.r)]
-        ['prev-rev' (numb:enjs:format old.p.r)]
-    ==
+    %+  weld
+      ^-  (list [@t json])
+      :~  ['ok' b+&]  ['outcome' s+'landed']
+          ['rev' (numb:enjs:format new.p.r)]
+          ['prev-rev' (numb:enjs:format old.p.r)]
+      ==
+    ^-  (list [@t json])
+    ?~(moved ~ ~[['moved' s+(spat u.moved)]])
   =/  out=@t
     ?+  code.p.r  'bad-request'
       %202  'unverified'
@@ -2800,6 +2880,16 @@
   ::  /scad/<file>: the OpenSCAD runtime the owner installed (+serve-scad)
   ?:  &(?=([%scad @ ~] suffix) =(%'GET' method.request.req))
     (serve-scad eyre-id i.t.suffix args)
+  ::  /rune[/<file>]: the rewritten Rune Wasm32 web UI (default UI on ships).
+  ::  Bare /rune serves the boot shell (ui-app/rune.html); /rune/<file> serves
+  ::  installed runtime assets from /rune/* (+serve-rune).
+  ?:  &(?=([%rune *] suffix) =(%'GET' method.request.req))
+    ?~  t.suffix  (serve-rune-shell eyre-id)
+    ?:  ?=([@ ~] t.suffix)  (serve-rune eyre-id i.t.suffix args)
+    (send-err eyre-id 404 'not found')
+  ::  /classic[/asset]: explicit alias for the classic JS web UI (ui-app/).
+  ?:  &(?=([%classic *] suffix) =(%'GET' method.request.req))
+    (serve-ui eyre-id t.suffix args)
   ::  /app[/asset]: the lattice-hosted UI (grub-served; see ui-app/).
   ?:  &(?=([%app *] suffix) =(%'GET' method.request.req))
     (serve-ui eyre-id t.suffix args)
@@ -2821,7 +2911,8 @@
         ;<  recent=(list [pax=path prev=@t])  bind:m  (read-recent 10)
         ;<  bms=bookmarks:lb  bind:m  read-bookmarks
         ;<  kes=(map path know-entry:lk)  bind:m  read-know-map
-        (send-view-long eyre-id (render-page (weld "urb://" (scow %p our)) (keep-url sb "beacon/rev") rv (home-index-html our recent bms (know-quick-html:lkv kes 6))))
+        =/  khtml=(unit tape)  ?~(kes ~ `(know-quick-html:lkv kes 6))
+        (send-view-long eyre-id (render-page (weld "urb://" (scow %p our)) (keep-url sb "beacon/rev") rv (home-index-html our recent bms khtml)))
       =/  ttl=tape  (trip (page-title-of u.home 'lattice'))
       %+  send-view-long  eyre-id
       (render-page-titled (weld "urb://" (scow %p our)) (keep-url sb "beacon/rev") rv ttl (render-gmi u.home))
@@ -3674,19 +3765,29 @@
     =/  file-road=road:tarball  [%& %& (scag n p.pp) (snag n p.pp)]
     ?:  =(u.shp our)
       ;<  sn=view:nexus  bind:m  (peek:fio file-road ~)
-      (browse-file-respond eyre-id key ~ sn)
+      (browse-file-respond eyre-id key ~ sn ~)
     ;<  ms=(unit view:nexus)  bind:m  (peek-remote-wait file-road u.shp)
-    ?:  ?=([~ %file *] ms)  (browse-file-respond eyre-id key `[u.shp p.pp] u.ms)
-    ::  no file there. A share keeps the host's path as it was that day,
+    ?:  ?=([~ %file *] ms)  (browse-file-respond eyre-id key `[u.shp p.pp] u.ms ~)
+    ::  no file there. First check if the host already told us it moved this
+    ::  shared file (/share-moved), before probing for a shell base rename.
+    =/  none=form:m
+      ?~  ms  (send-err eyre-id 504 'unreachable or denied')
+      (browse-file-respond eyre-id key `[u.shp p.pp] u.ms ~)
+    ;<  mp=(unit path)  bind:m  (share-moved-to u.shp p.pp)
+    ;<  mm=(unit view:nexus)  bind:m
+      ?.  &(?=(^ mp) |(?=(~ key) (may-path:ky u.key [%ship u.shp] u.mp %read)))
+        (pure:(fiber:fiber:nexus ,(unit view:nexus)) ~)
+      =/  mk=@ud  (dec (lent u.mp))
+      (peek-remote-wait [%& %& (scag mk u.mp) (snag mk u.mp)] u.shp)
+    ?:  ?=([~ %file *] mm)
+      (browse-file-respond eyre-id key `[u.shp (need mp)] u.mm mp)
+    ::  A share keeps the host's path as it was that day,
     ::  and the host's lattice moves when its kernel moves the shell: ask
     ::  where it lives now and read the same file there (+peer-moved). A
     ::  host may not answer at the old path at all, or may answer that
     ::  nothing is there, as a kernel that moved the shell does: both are
     ::  followed. What the first read said is the answer when the second
     ::  finds no file either
-    =/  none=form:m
-      ?~  ms  (send-err eyre-id 504 'unreachable or denied')
-      (browse-file-respond eyre-id key `[u.shp p.pp] u.ms)
     ;<  np=(unit path)  bind:m  (peer-moved u.shp p.pp)
     ?~  np  none
     ?:  &(?=(^ key) !(may-path:ky u.key [%ship u.shp] u.np %read))
@@ -3696,7 +3797,7 @@
       (peek-remote-wait [%& %& (scag k u.np) (snag k u.np)] u.shp)
     ?.  ?=([~ %file *] ns)  none
     ;<  ~  bind:m  (heal-share u.shp p.pp u.np)
-    (browse-file-respond eyre-id key `[u.shp u.np] u.ns)
+    (browse-file-respond eyre-id key `[u.shp u.np] u.ns np)
   ::  remote-save: overwrite a file on ANOTHER ship. The editor's save button
   ::  pointed across ames. POST /remote-save?ship=~nec&path=/a/b/c, body = the
   ::  new text. The write is a %grubbery-load %make applied on THEIR side as a
@@ -5476,6 +5577,37 @@
     (send-ok eyre-id)
       [%'GET' %settings]
     (send-view eyre-id (render-page-titled "" "" "" "settings" settings-html))
+  ::  orrery-status: whether orrery is installed and configured/used on this
+  ::  ship, so the UI hides orrery controls when unconfigured or unused.
+      [%'GET' %'orrery-status']
+    ?^  key  (send-err eyre-id 403 'outside this key\'s scope')
+    ;<  base=(unit path)  bind:m  orrery-base
+    ?~  base
+      (send-json eyre-id (orrery-status-json:lo | |))
+    ;<  wj=(unit json)  bind:m  orrery-world
+    ;<  bs=(list @ta)   bind:m  (orrery-days %briefs)
+    ;<  rs=(list @ta)   bind:m  (orrery-days %reviews)
+    ;<  mv=(unit view:nexus)  bind:m  (peek-soft:io [%& %& u.base %'map.json'] ~)
+    ;<  tk=(unit @t)    bind:m  orrery-map-token
+    ;<  sy=(map @t [at=@t hash=(unit @uv)])  bind:m  read-journal-synced
+    =/  used=?
+      %:  orrery-used:lo
+        &
+        (world-has-text:lo wj)
+        ?=(^ bs)
+        ?=(^ rs)
+        ?=([~ %file *] mv)
+        ?=(^ tk)
+        !=(~ sy)
+      ==
+    (send-json eyre-id (orrery-status-json:lo & used))
+  ::  know-status: whether the private memory store has any entries, so the web
+  ::  reader hamburger menu and live sync keep Knowledge visible for existing
+  ::  users without loading the whole memory list.
+      [%'GET' %'know-status']
+    ?^  key  (send-err eyre-id 403 'outside this key\'s scope')
+    ;<  hk=?  bind:m  has-know
+    (send-json eyre-id (pairs:enjs:format ~[['has_know' b+hk]]))
   ::  maps: whether a Mapbox token is set, and the tile route's limits.
   ::  The token itself is never in any answer (+map-token).
       [%'GET' %'tile-status']
@@ -5542,6 +5674,25 @@
     ;<  job=?(%none %live %dead)  bind:m  (scad-job up)
     ?:  =(%live job)  (send-err eyre-id 409 'an install is running')
     ;<  ~  bind:m  scad-drop
+    (send-ok eyre-id)
+      ::  the rewritten Rune Wasm32 web UI runtime (+rune-status, +rune-install-run)
+      [%'GET' %rune-status]
+    ;<  js=json  bind:m  rune-status
+    (send-json eyre-id js)
+      [%'POST' %rune-install]
+    ;<  ~  bind:m  (rune-put-state up ~[['off' b+|] ['error' ~]])
+    ;<  job=?(%none %live %dead)  bind:m  (rune-job up)
+    ;<  *  bind:m
+      ?.  =(%dead job)  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
+      (cull-soft:io (rf up /rune-job %install))
+    ;<  *  bind:m
+      %+  make-soft:io  (rf up /rune-job %install)
+      |+[[[/ %noun] `*`~] ~]
+    (send-ok eyre-id)
+      [%'POST' %rune-uninstall]
+    ;<  job=?(%none %live %dead)  bind:m  (rune-job up)
+    ?:  =(%live job)  (send-err eyre-id 409 'an install is running')
+    ;<  ~  bind:m  rune-drop
     (send-ok eyre-id)
       [%'POST' %mirror-config]
     =/  en=(unit @t)  (~(get by args) 'enabled')
@@ -7099,6 +7250,9 @@
 ::  the same wire, held the next one back until the runtime timed it out.
 ++  fetch-octs
   |=  [url=@t any=? now=@da]
+  (fetch-octs-on %scad /scad-deadline url any now)
+++  fetch-octs-on
+  |=  [tag=@tas dl=wire url=@t any=? now=@da]
   =/  m  (fiber:fiber:nexus ,(each octs @t))
   ^-  form:m
   =|  hops=@ud
@@ -7107,7 +7261,7 @@
   ?:  (gth hops fetch-hops)  (pure:m [%| 'too many redirects'])
   ?.  |(any (fetchable:lcl cur))  (pure:m [%| local-refused])
   ;<  sent=?  bind:m
-    %^  soft-poke  /scad/get/(scot %da now)/(scot %uv (sham cur))
+    %^  soft-poke  /[tag]/get/(scot %da now)/(scot %uv (sham cur))
       [%& %& /sys/iris %'main.iris-state']
     [[/ %iris-request] `request:http`[%'GET' cur ~[['User-Agent' 'lattice'] ['Accept' '*/*']] ~]]
   ?.  sent  (pure:m [%| 'the ship may not make the download'])
@@ -7123,7 +7277,7 @@
         =/  r  (mole |.(!<(client-response:iris q.sage.u.in)))
         [%done ?~(r `[%cancel ~] r)]
       ?.  =([/ %timer-wake] p.sage.u.in)  [%skip ~]
-      ?.  =(`/scad-deadline (mole |.(!<(path q.sage.u.in))))  [%skip ~]
+      ?.  =(`dl (mole |.(!<(path q.sage.u.in))))  [%skip ~]
       [%done ~]
     ==
   ?~  got  (pure:m [%| 'the download took too long, given up'])
@@ -7275,6 +7429,306 @@
     'no-cache'
   =/  heds=(list [@t @t])  ~[['content-type' typ.f] ['cache-control' cc]]
   =?  heds  ?=(^ enc.f)  [['content-encoding' u.enc.f] heds]
+  (send-simple:srv eyre-id [[200 heds] `q.p.res])
+::  ── Rune Wasm32 web UI runtime (/rune) ──
+::  The rewritten Lattice UI (rune-ui, compiled to wasm32) with real-time
+::  multi-cursor presence and live streaming. Stored as verified grubs under
+::  /rune/* so the ~6 MB wasm binary never bloats the clay/ames code desk.
+::  Provisioned ships install it automatically on startup when +rune-url or
+::  /rune/source.json is configured, or receive pre-populated /rune/* grubs.
+::  scripts/build-rune-web.mjs --check-pin keeps these constants in step with
+::  scripts/lib/rune-web-pin.mjs.
+::  Pinned to the standalone rune-web-runtime-1.0.62 branch at a fixed commit
+::  on raw.githubusercontent.com (plain address, no signed release redirect).
+++  rune-url  ^-(@t 'https://raw.githubusercontent.com/nisfeb/lattice/f98e6f2ef02be7cf433c7253b1317da9a7c56a40/')
+++  rune-ver  ^-(@t '1.0.62')
+++  rune-files
+  ^-  (list rune-file:lrn)
+  :~  :*  %'s-rune-bridge.js'  %'s-rune-bridge.js'
+          '4a8baa7291dcefa2bd7e65e584f794337d61ef1f141aea995cf58fdf1c6a0007'
+          63.262  'application/javascript'  ~
+      ==
+      :*  %'s-rune-health.js'  %'s-rune-health.js'
+          '0e06cedda4200a137a5d8d7bb1923d98ef8533897fdd189dfd04adca0e03c40e'
+          3.616  'application/javascript'  ~
+      ==
+      :*  %'s-rune-pipelines.js'  %'s-rune-pipelines.js'
+          '0f80a483a9917b23e1e0cb0943fbc37b5be9ed1d2c7eb11dfc6e9343d20bec96'
+          2.361  'application/javascript'  ~
+      ==
+      :*  %'s-rune-platform.js'  %'s-rune-platform.js'
+          '23269e6fc6e4dfa34f1236953c254b74bdb2d25104b4175be76507c35f4de1bd'
+          9.788  'application/javascript'  ~
+      ==
+      :*  %'s-rune-image-from-url.js'  %'s-rune-image-from-url.js'
+          'ba1f0b0cf808474a8ba3cb9a1ca1ecbc21a6dcbe4c5c7256518e3a0c8e4cd2de'
+          2.202  'application/javascript'  ~
+      ==
+      :*  %'s-rune-spell-web.js'  %'s-rune-spell-web.js'
+          '635f08a57a6a25c0d0e63742a3a3e0e92efeea1e95a7309a388422f2156030ca'
+          231  'application/javascript'  ~
+      ==
+      :*  %'s-rune-text-platform-text.js'  %'s-rune-text-platform-text.js'
+          'e2d39ad694699c3eb18204fae9509ac1abaaeac7c977059873d4619462d7c3b9'
+          3.219  'application/javascript'  ~
+      ==
+      :*  %'s-rune-text-browser-platform.js'  %'s-rune-text-browser-platform.js'
+          '09ab5fef2338b9446b014934129ec6f5aae40efc9f3d669766b97f15e0a9a6f9'
+          340  'application/javascript'  ~
+      ==
+      :*  %'s-rune-text-web.js'  %'s-rune-text-web.js'
+          '972800315f80c01e4069f80642e848f31b29b732082e282500b1294179538b99'
+          866  'application/javascript'  ~
+      ==
+      :*  %'app.js'  %'app.js'
+          '5d9a52765fd0a77c201c797e5cf201333637ae28faa1e2e87e1635f6eeb3d6af'
+          157.592  'application/javascript'  ~
+      ==
+      :*  %'app_bg.wasm'  %'app_bg.wasm.gz'
+          'c30c7fecbee0cd4a6154bbbb9e08757276da45540475c987095cd7797b6fa839'
+          5.912.276  'application/wasm'  `'gzip'
+      ==
+      :*  %'Inter-Medium.ttf'  %'Inter-Medium.ttf.gz'
+          '78c514ebf366d3789811ebe754bd4737e2cb8a70006baf5bad9919dbe45d8b81'
+          146.393  'font/ttf'  `'gzip'
+      ==
+      :*  %'Inter-Regular.ttf'  %'Inter-Regular.ttf.gz'
+          'b78312d28f5b824aab11c6d66339c1053485b1cf9e51cb72f08f15e05cf15d88'
+          142.535  'font/ttf'  `'gzip'
+      ==
+      :*  %'Inter-SemiBold.ttf'  %'Inter-SemiBold.ttf.gz'
+          '3aaa863eabced1079b7f40f3cadab29f3d5a84d0f7c3b14f54f34927ca80cba9'
+          146.611  'font/ttf'  `'gzip'
+      ==
+  ==
+++  rune-ttl  ^-(@dr ~m10)
+::  +rune-source: /rune/source.json override (owner/provisioning/tests), else +rune-url.
+++  rune-source
+  |=  up=@ud
+  =/  m  (fiber:fiber:nexus ,(unit [url=@t any=? ttl=@dr]))
+  ^-  form:m
+  ;<  sv=view:nexus  bind:m  (peek:fio (rf up /rune %'source.json') ~)
+  =/  ov=(unit [url=@t ttl=@dr])
+    ?.  ?=([%file *] sv)  ~
+    =/  j=(unit json)  (mole |.(!<(json (need-vase:tarball sang.sv))))
+    ?~  j  ~
+    ?.  ?=([%o *] u.j)  ~
+    =/  u=(unit json)  (~(get by p.u.j) 'url')
+    ?.  ?=([~ %s @] u)  ~
+    ?:  =('' p.u.u)  ~
+    =/  n=(unit json)  (~(get by p.u.j) 'secs')
+    =/  t=(unit @ud)  ?.(?=([~ %n @] n) ~ (rush p.u.n dem))
+    =/  ttl=@dr  ?~(t rune-ttl (min rune-ttl (mul ~s1 (max 1 u.t))))
+    `[p.u.u ttl]
+  ?^  ov  (pure:m `[url.u.ov & ttl.u.ov])
+  ?:  =('' rune-url)  (pure:m ~)
+  (pure:m `[rune-url | rune-ttl])
+++  rune-state
+  |=  up=@ud
+  =/  m  (fiber:fiber:nexus ,(unit json))
+  ^-  form:m
+  ;<  sv=view:nexus  bind:m  (peek:fio (rf up /rune %'state.json') ~)
+  ?.  ?=([%file *] sv)  (pure:m ~)
+  (pure:m (mole |.(!<(json (need-vase:tarball sang.sv)))))
+++  rune-put-state
+  |=  [up=@ud kv=(list [@t json])]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  old=(unit json)  bind:m  (rune-state up)
+  =/  base=(map @t json)  ?.(?=([~ %o *] old) ~ p.u.old)
+  =/  new=(map @t json)
+    |-  ^-  (map @t json)
+    ?~  kv  base
+    $(kv t.kv, base (~(put by base) -.i.kv +.i.kv))
+  (put-file (rf up /rune %'state.json') [/ %json] `json`[%o new])
+++  rune-job
+  |=  up=@ud
+  =/  m  (fiber:fiber:nexus ,?(%none %live %dead))
+  ^-  form:m
+  ;<  v=view:nexus  bind:m  (peek:fio (rf up /rune-job %install) ~)
+  ?.  ?=([%file *] v)  (pure:m %none)
+  (pure:m ?~(bang.v %live %dead))
+++  rune-installed-files
+  |=  st=(unit json)
+  ^-  (list rune-file:lrn)
+  ?.  ?=([~ %o *] st)  rune-files
+  =/  mf=(list rune-file:lrn)  (files-from-json:lrn (~(get by p.u.st) 'manifest'))
+  ?^(mf mf rune-files)
+::  +rune-install-run: fetch every Rune Wasm32 runtime file, verify size and
+::  SHA-256 for every file before writing any grub, then write /rune/* and
+::  update /rune/state.json atomically.
+++  rune-install-run
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  src=(unit [url=@t any=? ttl=@dr])  bind:m  (rune-source up)
+  ?~  src
+    (rune-put-state up ~[['error' s+'this build of lattice names no address to install the Rune UI runtime from']])
+  ;<  clock=(unit @da)  bind:m  soft-now
+  ?~  clock  (rune-put-state up ~[['error' s+'the install could not read the clock']])
+  =/  now=@da  u.clock
+  ;<  set=?  bind:m
+    (soft-behn /rune/set [[/ %timer-set] `[wire @da]`[/rune-deadline (add now ttl.u.src)]])
+  ?.  set  (rune-put-state up ~[['error' s+'the install could not set its deadline']])
+  ::  resolve target manifest: compile-time pin when non-empty and not overridden,
+  ::  otherwise fetch and validate manifest.json from the configured source.
+  ;<  plan=(each rune-manifest:lrn @t)  bind:m
+    =/  pinned=(list rune-file:lrn)  rune-files
+    ?:  &(?=(^ pinned) !any.u.src)
+      (pure:(fiber:fiber:nexus ,(each rune-manifest:lrn @t)) [%& [rune-ver pinned]])
+    ;<  mr=(each octs @t)  bind:(fiber:fiber:nexus ,(each rune-manifest:lrn @t))
+      (fetch-octs-on %rune /rune-deadline (join-url:lrn url.u.src 'manifest.json') any.u.src now)
+    ?:  ?=(%| -.mr)
+      (pure:(fiber:fiber:nexus ,(each rune-manifest:lrn @t)) [%| (rap 3 ~['manifest.json: ' p.mr])])
+    =/  mj=(unit json)  (de:json:html q.p.mr)
+    ?~  mj
+      (pure:(fiber:fiber:nexus ,(each rune-manifest:lrn @t)) [%| 'manifest.json: invalid JSON'])
+    =/  pm=(unit rune-manifest:lrn)  (parse-manifest:lrn u.mj)
+    ?~  pm
+      (pure:(fiber:fiber:nexus ,(each rune-manifest:lrn @t)) [%| 'manifest.json: invalid manifest shape'])
+    (pure:(fiber:fiber:nexus ,(each rune-manifest:lrn @t)) [%& u.pm])
+  ?:  ?=(%| -.plan)
+    (rune-put-state up ~[['error' s+p.plan]])
+  =/  ver=@t  ver.p.plan
+  =/  all=(list rune-file:lrn)  files.p.plan
+  =/  fs=(list rune-file:lrn)  all
+  =|  got=(list [fil=@ta o=octs])
+  |-  ^-  form:m
+  ?^  fs
+    ;<  r=(each octs @t)  bind:m  (fetch-octs-on %rune /rune-deadline (join-url:lrn url.u.src fil.i.fs) any.u.src now)
+    ?:  ?=(%| -.r)
+      (rune-put-state up ~[['error' s+(rap 3 ~[fil.i.fs ': ' p.r])]])
+    ?.  =(len.i.fs p.p.r)
+      (rune-put-state up ~[['error' s+(rap 3 ~[fil.i.fs ': size differs from manifest, refused'])]])
+    ?.  =(sha.i.fs (rune-hex:lrn p.r))
+      (rune-put-state up ~[['error' s+(rap 3 ~[fil.i.fs ': SHA-256 differs from manifest, refused'])]])
+    $(fs t.fs, got [[fil.i.fs p.r] got])
+  ;<  old-st=(unit json)  bind:m  (rune-state up)
+  =/  old-files=(list rune-file:lrn)
+    ?.  ?=([~ %o *] old-st)  ~
+    =/  mf=(list rune-file:lrn)  (files-from-json:lrn (~(get by p.u.old-st) 'manifest'))
+    ?^  mf  mf
+    =/  hv=(unit json)  (~(get by p.u.old-st) 'have')
+    ?.  &(?=([~ %s @] hv) !=('' p.u.hv))  ~
+    rune-files
+  =/  ws=(list rune-file:lrn)  all
+  |-  ^-  form:m
+  ?^  ws
+    =/  o=(unit octs)
+      |-  ^-  (unit octs)
+      ?~  got  ~
+      ?:(=(fil.i.got fil.i.ws) `o.i.got $(got t.got))
+    ?~  o  $(ws t.ws)
+    ;<  ~  bind:m
+      (put-file (rf up /rune fil.i.ws) [/ %mime] `mime`[(rune-mite:lrn typ.i.ws) u.o])
+    $(ws t.ws)
+  ;<  ~  bind:m
+    %+  rune-put-state  up
+    :~  ['have' s+ver]
+        ['error' ~]
+        ['off' b+|]
+        ['at' s+(scot %da now)]
+        ['files' (file-hashes-json:lrn all)]
+        ['manifest' (files-to-json:lrn all)]
+    ==
+  =/  stale=(list @ta)  (stale-files:lrn old-files all)
+  |-  ^-  form:m
+  ?~  stale  (pure:m ~)
+  ;<  *  bind:m  (cull-soft:io (rf up /rune i.stale))
+  $(stale t.stale)
+++  rune-drop
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  st=(unit json)  bind:m  (rune-state up)
+  =/  ws=(list rune-file:lrn)  (weld (rune-installed-files st) rune-files)
+  |-  ^-  form:m
+  ?^  ws
+    ;<  *  bind:m  (cull-soft:io (rf up /rune fil.i.ws))
+    $(ws t.ws)
+  (rune-put-state up ~[['have' ~] ['files' ~] ['manifest' ~] ['error' ~] ['off' b+&]])
+++  rune-auto-arm
+  |=  root=@ud
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  src=(unit [url=@t any=? ttl=@dr])  bind:m  (rune-source root)
+  ;<  job=?(%none %live %dead)  bind:m  (rune-job root)
+  ;<  st=(unit json)  bind:m  (rune-state root)
+  =/  have=(unit @t)
+    ?.  ?=([~ %o *] st)  ~
+    =/  hv=(unit json)  (~(get by p.u.st) 'have')
+    ?.  ?=([~ %s @] hv)  ~
+    ?:  =('' p.u.hv)  ~
+    `p.u.hv
+  =/  has-err=?
+    ?.  ?=([~ %o *] st)  |
+    =/  ev=(unit json)  (~(get by p.u.st) 'error')
+    &(?=([~ %s @] ev) !=('' p.u.ev))
+  =/  opt-out=?
+    ?.  ?=([~ %o *] st)  |
+    =(`[%b %.y] (~(get by p.u.st) 'off'))
+  =/  is-ov=?  &(?=(^ src) any.u.src)
+  ?.  (should-auto-install:lrn ?=(^ src) is-ov =(%live job) have rune-ver has-err opt-out)
+    (pure:m ~)
+  ;<  *  bind:m
+    ?.  =(%dead job)  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
+    (cull-soft:io (rf root /rune-job %install))
+  ;<  *  bind:m
+    %+  make-soft:io  (rf root /rune-job %install)
+    |+[[[/ %noun] `*`~] ~]
+  (pure:m ~)
+++  rune-status
+  =/  m  (fiber:fiber:nexus ,json)
+  ^-  form:m
+  ;<  st=(unit json)  bind:m  (rune-state up)
+  ;<  job=?(%none %live %dead)  bind:m  (rune-job up)
+  =/  busy=?  =(%live job)
+  ;<  src=(unit [url=@t any=? ttl=@dr])  bind:m  (rune-source up)
+  =/  get  |=(k=@t ?.(?=([~ %o *] st) ~ (~(gut by p.u.st) k ~)))
+  =/  size=@ud  (total-bytes:lrn (rune-installed-files st))
+  =/  is-ov=?  &(?=(^ src) any.u.src)
+  =/  opt-out=?
+    ?.  ?=([~ %o *] st)  |
+    =(`[%b %.y] (~(get by p.u.st) 'off'))
+  %-  pure:m
+  %:  status-json:lrn
+    rune-ver
+    size
+    (get 'have')
+    (get 'files')
+    ?:(=(%dead job) s+'the install stopped on an error, install again' (get 'error'))
+    busy
+    ?=(^ src)
+    is-ov
+    opt-out
+  ==
+++  serve-rune-shell
+  |=  eyre-id=@ta
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  pv=view:nexus  bind:m  (peek:fio (rf up /app %'rune.html') ~)
+  ?.  ?=([%file *] pv)  (send-err eyre-id 404 'not found')
+  =/  res=(each mime tang)  (mule |.(!<(mime (need-vase:tarball sang.pv))))
+  ?:  ?=(%| -.res)  (send-err eyre-id 500 'bad asset')
+  =/  heds=(list [@t @t])
+    :~  ['content-type' 'text/html']
+        ['cache-control' 'no-cache']
+        ['x-lattice-sw' (rap 3 ~['lattice-' shell-ver ' ' page-ver])]
+    ==
+  (send-simple:srv eyre-id [[200 heds] `q.p.res])
+++  serve-rune
+  |=  [eyre-id=@ta nam=@ta args=(map @t @t)]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  st=(unit json)  bind:m  (rune-state up)
+  =/  f=(unit rune-file:lrn)  (find-file:lrn (rune-installed-files st) nam)
+  ?~  f  (send-err eyre-id 404 'not found')
+  ;<  pv=view:nexus  bind:m  (peek:fio (rf up /rune fil.u.f) ~)
+  ?.  ?=([%file *] pv)  (send-err eyre-id 404 'the Rune UI runtime is not installed')
+  =/  res=(each mime tang)  (mule |.(!<(mime (need-vase:tarball sang.pv))))
+  ?:  ?=(%| -.res)  (send-err eyre-id 500 'bad asset')
+  =/  cc=@t  (cache-control:lrn sha.u.f (~(get by args) 'h'))
+  =/  heds=(list [@t @t])  ~[['content-type' typ.u.f] ['cache-control' cc]]
+  =?  heds  ?=(^ enc.u.f)  [['content-encoding' u.enc.u.f] heds]
   (send-simple:srv eyre-id [[200 heds] `q.p.res])
 ::  +clip-page: fetch a url, convert it, file it under clips/, and render the
 ::  confirmation. Shared by /clip (bookmarklet) and /share (PWA share target).
@@ -7677,7 +8131,7 @@
 ::  (+move-grants-in), and its grant records at `k` go.
 ::
 ++  know-drop-grants
-  |=  [k=path to=(unit path)]
+  |=  [k=path to=(unit path) tell=?]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
@@ -7689,12 +8143,15 @@
     ::  +revoke-folder-grants names the root first, so a tomb of the
     ::  entry would name it twice
     =/  fl  fil.ball.dv
-    %^  revoke-folder-grants  %know  k
+    %^  revoke-folder-grants-in  %know  k
+    :_  tell
     %=  ball.dv
       dir  ~
       fil  ?~(fl ~ `u.fl(contents (~(del by contents.u.fl) (kind-leaf:ls %know))))
     ==
-  ;<  ~  bind:m  (move-grants-in %know k to &)
+  ;<  ~  bind:m
+    ?.  tell  (pure:m ~)
+    (move-grants-in %know k to &)
   =/  ns=(list @ta)  ~[%'own-grants' %'grant-via']
   |-  ^-  form:m
   ?~  ns  (pure:m ~)
@@ -7711,27 +8168,30 @@
   |=  k=path
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
-  ;<  ~  bind:m  (know-drop-grants k ~)
+  ;<  ~  bind:m  (know-drop-grants k ~ &)
   ;<  root=@ud  bind:m  nexus-up
   (refresh-dir-index-above %know root (snip `path`k))
 ::  +know-move-grants: the memory at `fk` moved to `tk`. It leaves its
 ::  folders' grants, its own grants go with it and are noted there (as a
-::  page move's %grant-own), and the indexes above both keys are written
-::  again. Its new folders' grants come from +grant-new, as for any new
-::  key.
+::  page move's %grant-own), recipients are told of the move, and the
+::  indexes above both keys are written again. Its new folders' grants
+::  come from +grant-new, as for any new key.
 ::
 ++  know-move-grants
   |=  [fk=path tk=path]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
+  ;<  pre=holds:ls  bind:m  (raw-holds-under %know fk)
   ;<  own=(map @t @t)  bind:m  (read-own-grants %know fk)
-  ;<  ~  bind:m  (know-drop-grants fk `tk)
   =/  l=(list [g=@t md=@t])  ~(tap by own)
-  |-  ^-  form:m
-  ?^  l
+  ;<  ~  bind:m
+    |-  ^-  form:m
+    ?~  l  (pure:m ~)
     ;<  ~  bind:m  (grant-own-do %know up tk g.i.l md.i.l)
     $(l t.l)
+  ;<  ~  bind:m  (know-drop-grants fk `tk |)
+  ;<  ~  bind:m  (move-grants-share %know fk tk pre &)
   ;<  ~  bind:m  (refresh-dir-index-above %know up (snip `path`fk))
   (refresh-dir-index-above %know up (snip `path`tk))
 ::  +read-terms: the term cache, ~ when absent or undecodable, or when
@@ -9683,103 +10143,7 @@
       (fall (mole |.(;;(eval-cmd:le (sang-noun:tarball sang.sn)))) [0 '' 0])
     (put-file (rf up pdir %cmd) [/lattice %eval-cmd] `eval-cmd:le`[+(seq.cur) txt.act bud.act])
       %del
-    ::  the links at or under pax first (they are ours, and live apart
-    ::  under /links). Never contacts a host.
-    =/  ldir=path  (weld /links pax.act)
-    ;<  lex=?  bind:m  (peek-exists:fio (rv up ldir))
-    ;<  *  bind:m
-      ?.  lex  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
-      (cull-soft:io (rv up ldir))
-    ::  cull-soft on an absent dir veto-crashes the writer (as apply-sub's
-    ::  %unsub-page guards against). No-op a delete of a gone page. Also
-    ::  drop the data road from the public weir so a deleted page leaves no
-    ::  dangling grant.
-    =/  pdir=path  (weld /page pax.act)
-    ;<  ex=?  bind:m  (peek-exists:fio (rv up pdir))
-    ?.  ex  (pure:m ~)
-    ::  the pages under pax, before anything is touched: unpublishing
-    ::  leaves /page as it is
-    ;<  dv=view:nexus  bind:m  (peek:fio (rv up pdir) ~)
-    =/  rels=(list path)
-      ?.  ?=([%ball *] dv)  ~[/]
-      (murn (collect-tree ball.dv ~) |=([pax=path page=?] ?:(page `pax ~)))
-    ::  what a folder granted these pages goes with them: a move takes it
-    ::  out of the old folder, and their own grants follow (+move-grants-in)
-    ;<  ~  bind:m
-      ?.  ?=([%ball *] dv)  (pure:m ~)
-      (revoke-folder-grants %page pax.act ball.dv)
-    ::  a folder's delete yields between pages (+tree-yield), so it is
-    ::  noted, and a reload mid-way finishes it as the writer starts
-    =/  big=?  (gth (lent rels) 1)
-    ;<  ~  bind:m  ?.(big (pure:m ~) (job-set `act))
-    ::  unpublish FIRST: the vault copy at urb://<name> (and its /pub/index
-    ::  entry) is world-readable and otherwise outlives the page forever.
-    ;<  ~  bind:m
-      (apply-pub root now [%del-page (spat (pub-path (crip (pax-str pax.act))))])
-    ::  cull tombs the CURRENT revision but leaves every stored %firm one, so
-    ::  a deleted page's bodies stayed readable via page-history and could be
-    ::  resurrected onto the next page created with the same name. Drop them
-    ::  first, for every page under the deleted path: a folder delete and a
-    ::  move each send one %del for the whole folder, so the nested pages'
-    ::  history used to survive the cull.
-    ::  keep=0 drops everything, so the window is irrelevant here
-    ;<  ~  bind:m
-      =|  done=@ud
-      |-  ^-  form:m
-      ?~  rels  (pure:m ~)
-      ;<  ~  bind:m  (tree-yield done 2)
-      =/  d=path  (weld pdir i.rels)
-      ;<  ~  bind:m  (prune-hist (rf up d %code) 0 ~s0)
-      ;<  ~  bind:m  (prune-hist (rf up d %data) 0 ~s0)
-      $(rels t.rels, done +(done))
-    ::  a folder's pages go one at a time, deepest first, so each cull is
-    ::  one page's grubs and the ship is answered in between; one cull of
-    ::  the folder took them all in a single event. Each is checked first:
-    ::  cull-soft on an absent dir veto-crashes the writer.
-    ;<  ~  bind:m
-      ?.  big  (pure:m ~)
-      =/  deep=(list path)
-        (sort rels |=([a=path b=path] (gth (lent a) (lent b))))
-      =|  done=@ud
-      |-  ^-  form:m
-      ?~  deep  (pure:m ~)
-      ?~  i.deep  $(deep t.deep)
-      ;<  ~  bind:m  (tree-yield done 2)
-      =/  d=road:tarball  (rv up (weld pdir i.deep))
-      ;<  dx=?  bind:m  (peek-exists:fio d)
-      ;<  *  bind:m
-        ?.  dx  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
-        (cull-soft:io d)
-      $(deep t.deep, done +(done))
-    ;<  *  bind:m  (cull-soft:io (rv up pdir))
-    ;<  ~  bind:m  (links-del-tree pax.act)
-    ;<  ~  bind:m  (delta-del-pages (turn rels |=(r=path (weld pax.act r))))
-    ;<  ~  bind:m  (refresh-dir-index-above %page root (snip `path`pax.act))
-    ::  re-send the public grant act AFTER the cull, so the walk inside
-    ::  +send-public-how sees the deletion and the dead page's data road
-    ::  leaves the group.
-    ;<  ~  bind:m  (send-public-how root)
-    ;<  ~  bind:m  ?.(big (pure:m ~) (job-set ~))
-    ::  Comments live under /comments, not /page, so culling the page left them
-    ::  behind: they stayed in the moderation inbox attached to a path a NEW
-    ::  page could later reuse, which is the same resurrection the history
-    ::  prune above exists to prevent. A folder delete lands here too, and
-    ::  culling /comments/<folder> takes every page beneath it.
-    ::
-    ::  Guarded, because cull-soft on an absent dir veto-crashes the writer,
-    ::  and most pages never had a comment.
-    ::  The held comet comments too: approving one filed it under the dead
-    ::  path, for the next page there to inherit.
-    =/  cdir=path  (weld /comments pax.act)
-    ;<  cex=?  bind:m  (peek-exists:fio (rv up cdir))
-    ;<  *  bind:m
-      ?.  cex  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
-      (cull-soft:io (rv up cdir))
-    =/  hdir=path  (weld /comments-held pax.act)
-    ;<  hex=?  bind:m  (peek-exists:fio (rv up hdir))
-    ?.  hex  (pure:m ~)
-    ;<  *  bind:m  (cull-soft:io (rv up hdir))
-    (pure:m ~)
+    (del-in root now pax.act &)
       %del-page
     ::  the page at pax alone. No page there (a folder, or nothing), or
     ::  a page with nothing under it: that is %del. Else what is under
@@ -9969,7 +10333,7 @@
       %prune-husks  (prune-husks-in root now +.act)
       %del-from
     ;<  ~  bind:m  (del-from root now +.act)
-    (apply-eval root now [%del from.act])
+    (del-in root now from.act |)
       %pub-thread  (put-pub-thread up page.act)
       %pub-threads  (put-pub-threads up)
       %link-seen
@@ -10014,6 +10378,8 @@
     (apply-acl-unshare-item root rid.act sk.act gname.act dir.act pax.act)
       %acl-move-grants
     (move-grants-in sk.act from.act to.act own.act)
+      %acl-move-share
+    (move-grants-share sk.act from.act to.act pre.act |)
       %dname
     ::  the display name sits beside a page's %code or a folder's flags, as
     ::  a %name grub. '' clears it: the name typed at a rename was a valid
@@ -11413,6 +11779,9 @@
   ;<  dv=view:nexus  bind:m  (peek:fio (rv up sdir) ~)
   ;<  lv=view:nexus  bind:m  (peek:fio (rv up (weld /links from)) ~)
   ?.  |(?=([%ball *] dv) ?=([%ball *] lv))  (pure:m ~)
+  ::  capture pre-move raw holds under `from` before any page copies or
+  ::  revocations mutate weirs, so recipients get accurate move notices
+  ;<  pre=holds:ls  bind:m  (raw-holds-under %page from)
   ::  the deep peek holds every page's code, share and name already: each
   ::  is read from this ball, not peeked again per page. The links at or
   ::  under `from` (they live under /links) go in at their paths.
@@ -11461,9 +11830,12 @@
     ?:  ?=(%private d)  ~
     `[%share-dir (weld to p) d]
   ::  and its ship grants, so pages landing there are granted again
+  =/  gdirs=(list path)
+    %+  murn  ^-((list path) [~ (turn all head)])
+    |=(p=path ?:(=(~ (fils-grants (ball-fils bl p))) ~ `p))
   =/  gacts=(list eval-action:le)
     %-  zing
-    %+  turn  ^-((list path) [~ (turn all head)])
+    %+  turn  gdirs
     |=  p=path
     ^-  (list eval-action:le)
     %+  turn  ~(tap by (fils-grants (ball-fils bl p)))
@@ -11501,6 +11873,15 @@
       (move-catch-up sdir bl)
     ?^  pages.cu  $(rels pages.cu, bl bl.cu, late &)
     ;<  ~  bind:m  (poke-eval [%carry from to])
+    ::  ensure moved shared folders have a dir-index at the destination
+    ::  even when empty (no %move-make ran +grant-new on them)
+    ;<  ~  bind:m
+      =/  mm  (fiber:fiber:nexus ,~)
+      =/  gs=(list path)  gdirs
+      |-  ^-  form:mm
+      ?~  gs  (pure:mm ~)
+      ;<  ~  bind:mm  (poke-eval [%dir-index (weld to i.gs)])
+      $(gs t.gs)
     ::  and once more in the writer itself, just before the delete
     ::  (+del-from): past +move-job-ttl a save into the source is no longer
     ::  refused, and one landing after the catch-up above went with it
@@ -11512,7 +11893,7 @@
       `[pax (sham (fils-code (ball-fils bl pax)))]
     ;<  ~  bind:m  (poke-eval [%del-from from to seen])
     ;<  ~  bind:m  (record-move from to)
-    ;<  ~  bind:m  (poke-eval [%acl-move-grants %page from `to |])
+    ;<  ~  bind:m  (poke-eval [%acl-move-share %page from to pre])
     ;<  ~  bind:m  writer-drain
     (pure:m `count)
   =/  pf  (ball-fils bl i.rels)
@@ -11782,6 +12163,92 @@
   ;<  ~  bind:m
     (apply-eval root now ?:(pw [%make-marked dst newcode] [%make dst newcode]))
   $(late t.late)
+::  +del-in: writer body of %del (tell=&) and %del-from's source removal
+::  (tell=|). When tell is |, +revoke-folder-grants-in updates weirs without
+::  sending premature %del notices, because %acl-move-share sends the exact
+::  move or revoke notices right after.
+++  del-in
+  |=  [root=@ud now=@da pax=path tell=?]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ::  the links at or under pax first (they are ours, and live apart
+  ::  under /links). Never contacts a host.
+  =/  ldir=path  (weld /links pax)
+  ;<  lex=?  bind:m  (peek-exists:fio (rv up ldir))
+  ;<  *  bind:m
+    ?.  lex  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
+    (cull-soft:io (rv up ldir))
+  ::  cull-soft on an absent dir veto-crashes the writer (as apply-sub's
+  ::  %unsub-page guards against). No-op a delete of a gone page. Also
+  ::  drop the data road from the public weir so a deleted page leaves no
+  ::  dangling grant.
+  =/  pdir=path  (weld /page pax)
+  ;<  ex=?  bind:m  (peek-exists:fio (rv up pdir))
+  ?.  ex  (pure:m ~)
+  ::  the pages under pax, before anything is touched: unpublishing
+  ::  leaves /page as it is
+  ;<  dv=view:nexus  bind:m  (peek:fio (rv up pdir) ~)
+  =/  rels=(list path)
+    ?.  ?=([%ball *] dv)  ~[/]
+    (murn (collect-tree ball.dv ~) |=([p=path page=?] ?:(page `p ~)))
+  ::  what a folder granted these pages goes with them: a move takes it
+  ::  out of the old folder, and their own grants follow (+move-grants-share)
+  ;<  ~  bind:m
+    ?.  ?=([%ball *] dv)  (pure:m ~)
+    (revoke-folder-grants-in %page pax ball.dv tell)
+  ::  a folder's delete yields between pages (+tree-yield), so it is
+  ::  noted, and a reload mid-way finishes it as the writer starts
+  =/  big=?  (gth (lent rels) 1)
+  ;<  ~  bind:m  ?.(big (pure:m ~) (job-set `[%del pax]))
+  ::  unpublish FIRST: the vault copy at urb://<name> (and its /pub/index
+  ::  entry) is world-readable and otherwise outlives the page forever.
+  ;<  ~  bind:m
+    (apply-pub root now [%del-page (spat (pub-path (crip (pax-str pax))))])
+  ::  cull tombs the CURRENT revision but leaves every stored %firm one.
+  ::  Drop them first, for every page under the deleted path.
+  ;<  ~  bind:m
+    =|  done=@ud
+    |-  ^-  form:m
+    ?~  rels  (pure:m ~)
+    ;<  ~  bind:m  (tree-yield done 2)
+    =/  d=path  (weld pdir i.rels)
+    ;<  ~  bind:m  (prune-hist (rf up d %code) 0 ~s0)
+    ;<  ~  bind:m  (prune-hist (rf up d %data) 0 ~s0)
+    $(rels t.rels, done +(done))
+  ::  a folder's pages go one at a time, deepest first, so each cull is
+  ::  one page's grubs and the ship is answered in between.
+  ;<  ~  bind:m
+    ?.  big  (pure:m ~)
+    =/  deep=(list path)
+      (sort rels |=([a=path b=path] (gth (lent a) (lent b))))
+    =|  done=@ud
+    |-  ^-  form:m
+    ?~  deep  (pure:m ~)
+    ?~  i.deep  $(deep t.deep)
+    ;<  ~  bind:m  (tree-yield done 2)
+    =/  d=road:tarball  (rv up (weld pdir i.deep))
+    ;<  dx=?  bind:m  (peek-exists:fio d)
+    ;<  *  bind:m
+      ?.  dx  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
+      (cull-soft:io d)
+    $(deep t.deep, done +(done))
+  ;<  *  bind:m  (cull-soft:io (rv up pdir))
+  ;<  ~  bind:m  (links-del-tree pax)
+  ;<  ~  bind:m  (delta-del-pages (turn rels |=(r=path (weld pax r))))
+  ;<  ~  bind:m  (refresh-dir-index-above %page root (snip `path`pax))
+  ;<  ~  bind:m  (send-public-how root)
+  ;<  ~  bind:m  ?.(big (pure:m ~) (job-set ~))
+  =/  cdir=path  (weld /comments pax)
+  ;<  cex=?  bind:m  (peek-exists:fio (rv up cdir))
+  ;<  *  bind:m
+    ?.  cex  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
+    (cull-soft:io (rv up cdir))
+  =/  hdir=path  (weld /comments-held pax)
+  ;<  hex=?  bind:m  (peek-exists:fio (rv up hdir))
+  ?.  hex  (pure:m ~)
+  ;<  *  bind:m  (cull-soft:io (rv up hdir))
+  (pure:m ~)
 ::  +move-catch-up: the pages under `sdir` (a move's source, /page/<from>)
 ::  whose code is not what `bl` read, and the ball they are in now
 ++  move-catch-up
@@ -13548,14 +14015,15 @@
   ::  body a client skips on the strength of it is still checked against
   ::  the node's own rev, so the token only saves bytes.
   =/  tok=json  s+?.(?=([%n *] rev) '0' p.rev)
+  ;<  hk=?  bind:m  has-know
   ;<  sn=view:nexus  bind:m  (peek:fio (rv up /page) ~)
   ?.  ?=([%ball *] sn)
-    (pure:m (pairs:enjs:format ~[['nodes' a+~] ['rev' rev] ['since' tok] ['page_only_del' b+&]]))
+    (pure:m (pairs:enjs:format ~[['nodes' a+~] ['rev' rev] ['since' tok] ['page_only_del' b+&] ['has_know' b+hk]]))
   ;<  [b=ball:tarball w=wave:nexus]  bind:m  (with-links ball.sn wave.sn)
   =/  nodes=(list [pax=path j=json])  (dump-walk b w ~ since)
   =/  srt  (sort nodes |=([a=[pax=path *] b=[pax=path *]] (aor pax.a pax.b)))
   =/  js=(list json)  (turn srt |=([* j=json] j))
-  (pure:m (pairs:enjs:format ~[['nodes' a+js] ['rev' rev] ['since' tok] ['page_only_del' b+&]]))
+  (pure:m (pairs:enjs:format ~[['nodes' a+js] ['rev' rev] ['since' tok] ['page_only_del' b+&] ['has_know' b+hk]]))
 ::  +since-arg: a ?since= token (the digits of a @da) as the date it names.
 ::  Anything else is no token, so a garbled one costs a full dump.
 ++  since-arg
@@ -14246,6 +14714,15 @@
   ;<  seen=view:nexus  bind:m  (peek:fio [%| 2 %| /know/vault] ~)
   ?.  ?=([%ball *] seen)  (pure:m ~)
   (pure:m (collect-entries ~ ball.seen))
+::  +has-know: %.y if the know vault has at least one readable entry,
+::  short-circuiting without unpacking entry vases.
+++  has-know
+  =/  m  (fiber:fiber:nexus ,?)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  seen=view:nexus  bind:m  (peek:fio (rv up /know/vault) ~)
+  ?.  ?=([%ball *] seen)  (pure:m %.n)
+  (pure:m (ball-has-know ball.seen))
 ::  +know-one: one entry by key, one peek, ~ when absent or unreadable.
 ++  know-one
   |=  key=path
@@ -14299,6 +14776,7 @@
   =/  nam=@ta  ?~(rest %'index.html' i.rest)
   =/  ct=(unit @t)
     ?:  =(%'index.html' nam)  `'text/html'
+    ?:  =(%'rune.html' nam)   `'text/html'
     ?:  =(%'app.js' nam)      `'application/javascript'
     ?:  =(%'vault.js' nam)    `'application/javascript'
     ?:  =(%'theme.js' nam)    `'application/javascript'
@@ -15788,7 +16266,10 @@
 ::  folder, so a road on that folder, or on anything in it, stays. Soft:
 ::  a refused usergroup road leaves the grants as they were, and the move
 ::  or delete stands.
-++  move-grants-in
+::  +move-grants-rewrite: rewrite every usergroup weir road on `from` (or
+::  under it when own is |) to `to`, or drop it when `to` is ~. Also keeps
+::  /code-named.json aligned for page moves and deletes.
+++  move-grants-rewrite
   |=  [sk=share-kind:ls from=path to=(unit path) own=?]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
@@ -15824,21 +16305,69 @@
   ::  there would park each one on an install that refused it.
   ;<  ub=path  bind:m  ug-dir
   ;<  vw=(unit view:nexus)  bind:m  (peek-soft:io [%& %| ub] ~)
-  ?.  ?=([~ %ball *] vw)  (pure:m ~)
-  =/  gs=(list [rel=path gb=ball:tarball])  (all-groups / ball.u.vw)
+  ;<  ~  bind:m
+    ?.  ?=([~ %ball *] vw)  (pure:m ~)
+    =/  gs=(list [rel=path gb=ball:tarball])  (all-groups / ball.u.vw)
+    |-  ^-  form:m
+    ?~  gs  (pure:m ~)
+    =/  fils  ?~(fil.gb.i.gs ~ contents.u.fil.gb.i.gs)
+    =/  hw  (~(get by fils) %'how.weir')
+    =/  w=(unit weir:nexus)
+      ?~  hw  ~
+      (mole |.(;;(weir:nexus (sang-noun:tarball sang.u.hw))))
+    ?~  w  $(gs t.gs)
+    =/  nw=weir:nexus  [(re make.u.w) poke.u.w (re peek.u.w)]
+    ?:  =(nw u.w)  $(gs t.gs)
+    ;<  *  bind:m
+      (ug-over [%& %& (weld ub rel.i.gs) %'how.weir'] [[/ %weir] nw])
+    $(gs t.gs)
+  ?.  ?=(%page sk)  (pure:m ~)
+  ;<  cns=(map @t (set path))  bind:m  read-code-named
+  =/  cl=(list [g=@t ps=(set path)])  ~(tap by cns)
   |-  ^-  form:m
-  ?~  gs  (pure:m ~)
-  =/  fils  ?~(fil.gb.i.gs ~ contents.u.fil.gb.i.gs)
-  =/  hw  (~(get by fils) %'how.weir')
-  =/  w=(unit weir:nexus)
-    ?~  hw  ~
-    (mole |.(;;(weir:nexus (sang-noun:tarball sang.u.hw))))
-  ?~  w  $(gs t.gs)
-  =/  nw=weir:nexus  [(re make.u.w) poke.u.w (re peek.u.w)]
-  ?:  =(nw u.w)  $(gs t.gs)
-  ;<  *  bind:m
-    (ug-over [%& %& (weld ub rel.i.gs) %'how.weir'] [[/ %weir] nw])
-  $(gs t.gs)
+  ?~  cl  (pure:m ~)
+  =/  hit
+    |=  p=path
+    ?:  own  =(old p)
+    =(old (scag n p))
+  =/  nps=(set path)
+    ?~  to  (~(gas in *(set path)) (skip ~(tap in ps.i.cl) hit))
+    =/  new=path  (weld sb (weld (kind-root:ls sk) u.to))
+    %-  ~(run in ps.i.cl)
+    |=  p=path
+    ?.  (hit p)  p
+    (weld new (slag n p))
+  ?:  =(nps ps.i.cl)  $(cl t.cl)
+  ;<  ~  bind:m  (put-code-named g.i.cl nps)
+  $(cl t.cl)
+::  +move-grants-in: grants follow a page or drop on delete, notifying
+::  recipients of any resulting revoke or move.
+++  move-grants-in
+  |=  [sk=share-kind:ls from=path to=(unit path) own=?]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ?^  to
+    ;<  pre=holds:ls  bind:m  (raw-holds-under sk from)
+    (move-grants-share sk from u.to pre own)
+  ;<  h0=holds:ls  bind:m  holds-now
+  ;<  ~  bind:m  (move-grants-rewrite sk from ~ own)
+  ;<  h1=holds:ls  bind:m  holds-now
+  (tell-holds-do h0 h1)
+::  +move-grants-share: move grants from `from` to `to` and notify every
+::  recipient using pre-move raw holds `pre` captured before page copies
+::  and source deletion mutated weirs.
+++  move-grants-share
+  |=  [sk=share-kind:ls from=path to=path pre=holds:ls own=?]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  ~  bind:m  (move-grants-rewrite sk from `to own)
+  ;<  sb=path  bind:m  self-base
+  =/  old-pre=path  (weld sb (weld (kind-root:ls sk) from))
+  =/  new-pre=path  (weld sb (weld (kind-root:ls sk) to))
+  ;<  post=holds:ls  bind:m  (raw-holds-under sk to)
+  ;<  h1=holds:ls  bind:m  holds-now
+  =/  res  (holds-moves:ls pre post h1 old-pre new-pre)
+  (share-move-tell-do mov.res add.res del.res)
 ::  +ug-refused: the answer when lattice may not write usergroups.
 ++  ug-refused
   |=  eyre-id=@ta
@@ -15961,6 +16490,10 @@
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   =/  src=(unit @p)  (get-poke-src:io from)
+  ::  a share move arrives under [/ %noun] (+share-move:ls) so stored
+  ::  lattice-share-types marks stay frozen and never re-check on deploy.
+  ?:  =([/ %noun] p.sage)
+    (apply-share-move root src sage now)
   ::  a poke's sage is [blot VASE] (unlike a peek's sang, whose q is an each).
   ::  The payload noun is q.q.sage. Gate on the blot first so a stray poke of
   ::  some other mark is ignored rather than misparsed.
@@ -16310,6 +16843,119 @@
         ['rev' (numb:enjs:format `@ud`now)]
     ==
   (bump-beacon %rev now)
+::  +bump-shares-move: like +bump-shares, with op 'move' and the previous path
+::  in `old` so open clients remap live tabs without reloading.
+++  bump-shares-move
+  |=  [root=@ud host=@p old=path new=path now=@da]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  ~  bind:m
+    %^  put-file  (rf root /beacon %shares)  [/ %json]
+    %-  pairs:enjs:format
+    :~  ['t' s+(scot %da now)]
+        ['op' s+'move']
+        ['host' s+(scot %p host)]
+        ['old' s+(spat old)]
+        ['path' s+(spat new)]
+        ['rev' (numb:enjs:format `@ud`now)]
+    ==
+  (bump-beacon %rev now)
+::  +read-share-moved / +share-moved-to: recent moves received from hosts,
+::  so stale tabs, links and /remote-save follow moved shares.
+++  read-share-moved
+  =/  m  (fiber:fiber:nexus ,(list [[host=@p old=path] new=path]))
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  vw=view:nexus  bind:m  (peek:fio (rf up / %'share-moved') ~)
+  ?.  ?=([%file *] vw)  (pure:m ~)
+  (pure:m (fall (mole |.(;;((list [[@p path] path]) (sang-noun:tarball sang.vw)))) ~))
+++  share-moved-to
+  |=  [host=@p pax=path]
+  =/  m  (fiber:fiber:nexus ,(unit path))
+  ^-  form:m
+  ;<  mv=(list [[@p path] path])  bind:m  read-share-moved
+  (pure:m (moved-resolve:ls mv host pax))
+::  +apply-share-move: handle a remote host's [%mov old new mode] notice on
+::  /shares.sig. Updates /shared, /links, /sub/folders, /access-sent, and
+::  /share-moved in place, and bumps /beacon/shares with op 'move'. Only
+::  accepted for a path we already know from that host (shared, linked,
+::  followed, asked, or covered by a shared folder).
+++  apply-share-move
+  |=  [root=@ud src=(unit @p) =sage:tarball now=@da]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ?~  src  (pure:m ~)
+  =/  sm=(unit share-move:ls)  (mole |.(;;(share-move:ls q.q.sage)))
+  ?~  sm  (pure:m ~)
+  =/  [old=path new=path mode=@t]  [old.u.sm new.u.sm mode.u.sm]
+  ;<  bans=banned:ls  bind:m  read-banned
+  ?:  (is-banned:ls bans u.src)  (pure:m ~)
+  ?.  &(?=([%apps *] old) ?=([%apps *] new))  (pure:m ~)
+  ?.  &((pax-ok:ls old) (pax-ok:ls new))  (pure:m ~)
+  ?.  (mode-ok:ls mode)  (pure:m ~)
+  ?:  =(old new)  (pure:m ~)
+  ?.  =((dir-key:ls old) (dir-key:ls new))  (pure:m ~)
+  ;<  cur=shared:ls  bind:m  (read-shared-in root)
+  ;<  hits=(list [rel=path l=link:ll])  bind:m  (links-to u.src old)
+  ;<  sub-hits=(list [rel=path l=link:ll np=path])  bind:m
+    ?.  (dir-key:ls old)
+      (pure:(fiber:fiber:nexus ,(list [rel=path l=link:ll np=path])) ~)
+    (links-under u.src (snip `path`old) (snip `path`new))
+  ;<  fs=(list fold:ls)  bind:m  read-folds
+  ;<  se=sent:ls  bind:m  (read-sent root)
+  =/  nse=sent:ls  (sent-move:ls se u.src old new)
+  =/  had-sh=?      ?=(^ (entry-mode cur u.src old))
+  =/  had-lk=?      ?=(^ hits)
+  =/  had-sub-lk=?  ?=(^ sub-hits)
+  =/  had-fl=?      ?=(^ (fold-hit:ls fs u.src old))
+  =/  had-ask=?     !=(nse se)
+  =/  cov-sh=?      (item-covered:ls cur u.src old 'read')
+  ?.  |(had-sh had-lk had-sub-lk had-fl had-ask cov-sh)  (pure:m ~)
+  ::  remember the redirect for stale open tabs and bookmarks
+  ;<  mv=(list [[@p path] path])  bind:m  read-share-moved
+  ;<  ~  bind:m
+    (put-file (rf root / %'share-moved') [/ %noun] (moved-put:ls mv u.src old new))
+  ::  update any links in our tree pointing at old or under a moved folder
+  ;<  ~  bind:m
+    ?.  had-lk  (pure:m ~)
+    %-  put-links
+    %+  turn  hits
+    |=  [rel=path l=link:ll]
+    [rel ?:(?=(%local -.l) l l(pax new, mode mode))]
+  ;<  ~  bind:m
+    ?.  had-sub-lk  (pure:m ~)
+    %-  put-links
+    %+  turn  sub-hits
+    |=  [rel=path l=link:ll np=path]
+    [rel ?:(?=(%local -.l) l l(pax np, mode (mode-max:ls mode.l mode)))]
+  ::  update /shared in place without firing a false unshare notice
+  =/  skip-add=?  |(had-lk &(!had-sh had-sub-lk))
+  =/  nxt=shared:ls  (move-entry:ls cur u.src old new mode now skip-add)
+  ;<  ~  bind:m
+    ?:  =(nxt cur)  (pure:m ~)
+    ;<  ~  bind:m
+      %^  aside-corrupt  root  (rf root / %shared)
+      [%shared |=(n=* ?=(^ (mole |.(;;(shared:ls n)))))]
+    (put-file (rf root / %shared) [/lattice %shared] nxt)
+  ::  update followed folders if a shared folder moved, else mark stale
+  ;<  ~  bind:m
+    ?.  (dir-key:ls old)
+      ;<  *  bind:m  (fold-stale root u.src old now)
+      ;<  *  bind:m  (fold-stale root u.src new now)
+      (pure:m ~)
+    =/  onk  (notice-kind:ls old)
+    =/  nnk  (notice-kind:ls new)
+    ?.  &(?=([~ %page ^ %&] onk) ?=([~ %page ^ %&] nnk))
+      (pure:m ~)
+    =/  nfs=(list fold:ls)  (fold-move:ls fs u.src rel.u.onk rel.u.nnk)
+    ?:  =(nfs fs)  (pure:m ~)
+    ;<  ~  bind:m  (put-file (rf root /sub %folders) [/ %noun] `folds:ls`[%1 nfs])
+    (bump-folds root 'list' u.src rel.u.nnk 0 & now)
+  ::  update any pending edit-access request on old or under it
+  ;<  ~  bind:m
+    ?.  had-ask  (pure:m ~)
+    (put-file (rf root / %'access-sent') [/ %noun] nse)
+  (bump-shares-move root u.src old new now)
 ::  ==  followed folders  ==
 ::
 ::  A reader follows a folder another ship shared (+fold:ls), on a planet
@@ -18874,8 +19520,8 @@
   ;:  weld
     "<span class=\"hamw\"><button type=\"button\" id=\"ham\" title=\"menu\">&#9776;</button>"
     "<div id=\"hammenu\" hidden>"
-    "<a href=\"/apps/lattice/app\">&#9998; editor</a>"
-    "<a href=\"/apps/lattice/know\">&#9670; knowledge</a>"
+    "<a href=\"/apps/lattice/rune\">&#9998; editor</a>"
+    "<a id=\"hamknow\" href=\"/apps/lattice/know\" hidden>&#9670; knowledge</a>"
     "<a href=\"/apps/lattice/marks\">&#9733; bookmarks</a>"
     "<a href=\"/apps/lattice/forum\">&#9993; forum</a>"
     "<a href=\"/apps/lattice/settings\">&#9881; settings</a>"
@@ -20865,10 +21511,11 @@
 ::  without its marked rows.
 ::
 ++  browse-file-respond
-  |=  [eyre-id=@ta key=(unit key-row:ky) who=(unit [shp=@p pax=path]) sn=view:nexus]
+  |=  [eyre-id=@ta key=(unit key-row:ky) who=(unit [shp=@p pax=path]) sn=view:nexus moved=(unit path)]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ?.  ?=([%file *] sn)  (send-err eyre-id 404 'not a file')
+  =/  mv=(list [@t json])  ?~(moved ~ ~[['moved' s+(spat u.moved)]])
   ::  a memory shared with us reads as its text. It is editable only when
   ::  its share entry here says edit (+know-editable)
   ?:  =([/lattice %know-entry] p.sang.sn)
@@ -20881,12 +21528,15 @@
       (know-editable u.who)
     %+  send-json  eyre-id
     %-  pairs:enjs:format
-    :~  ['body' s+u.bo]
-        ['mark' s+name.p.sang.sn]
-        ['builder' s+'md']
-        ['editable' b+ed]
-        ['rev' (numb:enjs:format ud.cass.sn)]
-    ==
+    %+  weld
+      ^-  (list [@t json])
+      :~  ['body' s+u.bo]
+          ['mark' s+name.p.sang.sn]
+          ['builder' s+'md']
+          ['editable' b+ed]
+          ['rev' (numb:enjs:format ud.cass.sn)]
+      ==
+    mv
   ::  +grub-text, not a bare @t clam: cord bodies, /txt wains and mime grubs
   ::  are all text a remote editor can round-trip. editable mirrors
   ::  /grub-source's contract so the client can grey out what it must not save.
@@ -20905,13 +21555,16 @@
     (titles-cord:ls (know-key-rows key (peer-titles:ls u.txt)))
   %+  send-json  eyre-id
   %-  pairs:enjs:format
-  :~  ['body' s+bod]
-      ['mark' s+name.p.sang.sn]
-      ['builder' ?~(un ~ s+builder.u.un)]
-      ['editable' b+&]
-      ::  the rev a save claims as its base (/remote-save ?base=)
-      ['rev' (numb:enjs:format ud.cass.sn)]
-  ==
+  %+  weld
+    ^-  (list [@t json])
+    :~  ['body' s+bod]
+        ['mark' s+name.p.sang.sn]
+        ['builder' ?~(un ~ s+builder.u.un)]
+        ['editable' b+&]
+        ::  the rev a save claims as its base (/remote-save ?base=)
+        ['rev' (numb:enjs:format ud.cass.sn)]
+    ==
+  mv
 ::  +know-editable: does a share from `shp` let us edit the memory whose
 ::  entry is at `pax` on it: an edit entry for that entry, or one for a
 ::  folder above the memory (a folder covers the keys under it, not the
@@ -21133,7 +21786,7 @@
   ::  cross-site form post and arrive unauthenticated. The action must sit
   ::  inside `scope`. All three params are declared because senders disagree
   ::  about which one carries the url (see +first-url).
-  '{"id":"/apps/lattice","name":"Lattice","short_name":"Lattice","description":"Programmable pages and markdown notes on Urbit.","start_url":"/apps/lattice/app","scope":"/apps/lattice","display":"standalone","theme_color":"#101541","background_color":"#1a1a1a","share_target":{"action":"/apps/lattice/share","method":"GET","params":{"title":"title","text":"text","url":"url"}},"icons":[{"src":"/apps/lattice/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"/apps/lattice/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},{"src":"/apps/lattice/icon-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"},{"src":"/apps/lattice/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any"}]}'
+  '{"id":"/apps/lattice","name":"Lattice","short_name":"Lattice","description":"Programmable pages and markdown notes on Urbit.","start_url":"/apps/lattice/rune","scope":"/apps/lattice","display":"standalone","theme_color":"#101541","background_color":"#1a1a1a","share_target":{"action":"/apps/lattice/share","method":"GET","params":{"title":"title","text":"text","url":"url"}},"icons":[{"src":"/apps/lattice/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"/apps/lattice/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},{"src":"/apps/lattice/icon-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"},{"src":"/apps/lattice/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any"}]}'
 ++  icon-svg
   ^-  @t
   '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><defs><radialGradient id="bg" cx="50%" cy="50%" r="72%"><stop offset="0" stop-color="#171c52"/><stop offset="0.6" stop-color="#101541"/><stop offset="1" stop-color="#080b25"/></radialGradient></defs><rect width="512" height="512" fill="url(#bg)"/><g stroke="#f9a804" stroke-width="14" stroke-linecap="round" fill="#f9a804"><line x1="140" y1="140" x2="372" y2="140"/><line x1="140" y1="256" x2="372" y2="256"/><line x1="140" y1="372" x2="372" y2="372"/><line x1="140" y1="140" x2="140" y2="372"/><line x1="256" y1="140" x2="256" y2="372"/><line x1="372" y1="140" x2="372" y2="372"/><line x1="140" y1="140" x2="372" y2="372"/><line x1="372" y1="140" x2="140" y2="372"/><circle cx="140" cy="140" r="26"/><circle cx="256" cy="140" r="26"/><circle cx="372" cy="140" r="26"/><circle cx="140" cy="256" r="26"/><circle cx="256" cy="256" r="30"/><circle cx="372" cy="256" r="26"/><circle cx="140" cy="372" r="26"/><circle cx="256" cy="372" r="26"/><circle cx="372" cy="372" r="26"/></g></svg>'
@@ -21228,7 +21881,7 @@
 ::  +shell-ver: the worker's cache key, V without its lattice- prefix
 ++  shell-ver
   ^-  @t
-  (scot %ux (mug [uih uij vjs tjs ojs wjs shj mpj scj sjs skj icon pjs manifest-json icon-192-b64 icon-512-b64]))
+  (scot %ux (mug [uih rnh uij vjs tjs ojs wjs shj mpj scj sjs skj icon pjs manifest-json icon-192-b64 icon-512-b64]))
 ::  PV versions the RENDERED reader documents (their inline css + scripts).
 ::  V only covers shell assets, so a deploy that restyled the reader left
 ::  every cached page serving the old markup indefinitely: content revs
@@ -21299,7 +21952,7 @@
       ver
       '";var PV="'
       pv
-      '";var HJ={};var JH="/__jh";var UP=0;function im(r){return /immutable/.test(r.headers.get("cache-control")||"")}function up(e){if(UP)return;UP=1;var p=new Promise(function(r){setTimeout(r,2500)}).then(function(){return fetch("/apps/lattice/sw.js",{cache:"reload"})}).then(function(){return self.registration.update()}).catch(function(){}).then(function(){UP=0});try{e.waitUntil(p)}catch(x){}}var SHELL=["/apps/lattice/app","/apps/lattice/app/app.js","/apps/lattice/app/vault.js","/apps/lattice/app/theme.js","/apps/lattice/app/orrery.js","/apps/lattice/prism.js","/apps/lattice/icon.svg","/apps/lattice/manifest.webmanifest","/apps/lattice/icon-192.png","/apps/lattice/icon-512.png"];var LAZY=["/apps/lattice/app/writer.js","/apps/lattice/app/sheet.js","/apps/lattice/app/map.js","/apps/lattice/app/scad.js","/apps/lattice/app/settings.js","/apps/lattice/app/skills.js"];self.addEventListener("install",function(e){var A="/apps/lattice/app",J="/apps/lattice/app/app.js";e.waitUntil(caches.open(V).then(function(c){return fetch(A).then(function(r){var h=r.ok?r.headers.get("x-lattice-js"):null;return Promise.all([r.ok?c.put(A,r):null,fetch(J+(h?"?h="+h:"?v="+V+"-"+Date.now())).then(function(j){if(j.ok)return c.delete(JH).then(function(){return c.put(J,j)}).then(function(){if(h&&im(j))return c.put(JH,new Response(h))})})])}).catch(function(){}).then(function(){return SHELL.filter(function(u){return u!==A&&u!==J}).reduce(function(p,u){return p.then(function(){return c.add(u).catch(function(){})})},Promise.resolve())})}).catch(function(){}));self.skipWaiting()});self.addEventListener("activate",function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k!==V&&k!=="lattice-pages"&&k!=="lattice-fonts"&&k!=="lattice-tiles"&&k!=="lattice-scad"}).map(function(k){return caches.delete(k)}))}).then(function(){return caches.open("lattice-pages")}).then(function(c){return c.match("/__pv").then(function(r){return r?r.text():""})}).then(function(t){if(t===PV)return;return caches.delete("lattice-pages").then(function(){return caches.open("lattice-pages")}).then(function(c2){return c2.put("/__pv",new Response(PV))})}).then(function(){return self.clients.claim()}))});var TC="lattice-tiles",TAGE=2592e6,TF={},TCAP=2000,TCAT=0,TN=0,TW=[],TLIM=120;function tcap(){if(Date.now()-TCAT<36e5)return Promise.resolve(TCAP);TCAT=Date.now();var st=self.navigator&&navigator.storage;if(!st||!st.estimate)return Promise.resolve(TCAP);return st.estimate().then(function(e){var f=Math.floor(((e.quota||0)-(e.usage||0))/4/40960);TCAP=Math.max(100,Math.min(2000,f));return TCAP}).catch(function(){return TCAP})}function tevict(c){if(++TN%25)return;tcap().then(function(n){return c.keys().then(function(ks){var d=ks.length-n;return Promise.all(ks.slice(0,Math.max(0,d)).map(function(k){return c.delete(k)}))})}).catch(function(){})}function tstamp(r,at,use){return r.blob().then(function(b){return new Response(b,{status:200,headers:{"content-type":r.headers.get("content-type")||"image/png","cache-control":"private, max-age=2592000","x-lat-at":String(at),"x-lat-use":String(use)}})})}function tnet(c,q,k,fresh){if(TF[k]&&!fresh)return TF[k].then(function(r){return r.clone()});var now=Date.now();while(TW.length&&now-TW[0]>6e4)TW.shift();if(TW.length>=TLIM)return Promise.resolve(new Response("too many tiles this minute",{status:429}));TW.push(now);var p=fetch(q.url,{credentials:"same-origin",cache:fresh?"reload":"default"}).then(function(r){if(!r.ok)return r;var t=Date.now();return tstamp(r,t,t).then(function(s){return c.put(k,s.clone()).then(function(){tevict(c);return s},function(){return s})})});TF[k]=p;var done=function(){if(TF[k]===p)delete TF[k]};p.then(done,done);return p.then(function(r){return r.clone()})}function tile(e,q,u){var k=u.origin+u.pathname,fresh=u.searchParams.has("r");e.respondWith(caches.open(TC).then(function(c){return(fresh?Promise.resolve(null):c.match(k)).then(function(hit){var now=Date.now(),at=hit?+hit.headers.get("x-lat-at")||0:0;if(hit&&now-at<TAGE){var use=+hit.headers.get("x-lat-use")||0;if(now-use>864e5){var h2=hit.clone();e.waitUntil(c.delete(k).then(function(){return tstamp(h2,at,now)}).then(function(s){return c.put(k,s)}).catch(function(){}))}return hit}if(hit)e.waitUntil(c.delete(k));return tnet(c,q,k,fresh).catch(function(){return new Response("offline",{status:503})})})}).catch(function(){return fetch(q)}))}self.addEventListener("fetch",function(e){var q=e.request;var u=new URL(q.url);if(q.method!=="GET"||u.origin!==self.location.origin||u.pathname.indexOf("/apps/lattice")!==0){return}if(u.pathname.indexOf("/apps/lattice/tile/")===0){tile(e,q,u);return}if(LAZY.indexOf(u.pathname)>=0){e.respondWith(caches.open(V).then(function(c){return c.match(u.pathname).then(function(hit){return hit||fetch(q).then(function(r){if(r&&r.ok)c.put(u.pathname,r.clone());return r})})}).catch(function(){return fetch(q)}));return}if(SHELL.indexOf(u.pathname)>=0){var nf=(u.pathname==="/apps/lattice/app"||u.pathname==="/apps/lattice/app/app.js");e.respondWith(caches.open(V).then(function(c){if(nf){var js=(u.pathname==="/apps/lattice/app/app.js");var h=js&&e.clientId?HJ[e.clientId]:null;if(js&&e.clientId)delete HJ[e.clientId];var nu=js?(u.origin+u.pathname+(h?"?h="+h:"?v="+V+"-"+Date.now())):q;var net=function(){return fetch(nu).then(function(r){if(!js&&r&&r.ok&&e.resultingClientId){if(Object.keys(HJ).length>32)HJ={};HJ[e.resultingClientId]=r.headers.get("x-lattice-js")}if(!js&&r&&r.ok){var sv=r.headers.get("x-lattice-sw");if(sv&&sv!==V+" "+PV)up(e)}if(r&&r.ok){if(js){var rc=r.clone();c.delete(JH).then(function(){return c.put(u.pathname,rc)}).then(function(){if(h&&im(r))return c.put(JH,new Response(h))}).catch(function(){})}else c.put(u.pathname,r.clone());return r}if(r&&(r.status===401||r.status===403)){return caches.delete("lattice-pages").then(function(){return r})}return c.match(u.pathname).then(function(hit){return hit||r})}).catch(function(){return c.match(u.pathname).then(function(hit){return hit||new Response("offline",{status:503})})})};if(!js||!h)return net();return c.match(JH).then(function(t){return t?t.text():""}).then(function(t){if(t!==h)return net();return c.match(u.pathname).then(function(hit){return hit||net()})},net)}return c.match(u.pathname).then(function(hit){var rv=function(){return fetch(q).then(function(r){if(r&&r.ok){c.put(u.pathname,r.clone())}return r})};if(!hit){return rv().catch(function(){return new Response("offline",{status:503})})}return hit})}).catch(function(){return fetch(q)}));return}if(q.mode==="navigate"&&(q.cache==="default"||q.cache==="force-cache")&&!u.searchParams.has("u")&&u.pathname!=="/apps/lattice/clip"&&u.pathname!=="/apps/lattice/share"){var ru=new URL(q.url),rs=ru.search.replace(/^[?]/,"").replace(/&$/,"");ru.search=(rs?rs+"&":"")+"u=sw"+Date.now();ru=ru.href;e.respondWith(caches.open("lattice-pages").then(function(c){return c.match(q.url)}).then(function(hit){return hit||Response.redirect(ru,303)}).catch(function(){return Response.redirect(ru,303)}));return}});self.addEventListener("message",function(e){if(e.data==="skipWaiting")self.skipWaiting()});'
+      '";var HJ={};var JH="/__jh";var UP=0;function im(r){return /immutable/.test(r.headers.get("cache-control")||"")}function up(e){if(UP)return;UP=1;var p=new Promise(function(r){setTimeout(r,2500)}).then(function(){return fetch("/apps/lattice/sw.js",{cache:"reload"})}).then(function(){return self.registration.update()}).catch(function(){}).then(function(){UP=0});try{e.waitUntil(p)}catch(x){}}var SHELL=["/apps/lattice/app","/apps/lattice/app/app.js","/apps/lattice/app/vault.js","/apps/lattice/app/theme.js","/apps/lattice/app/orrery.js","/apps/lattice/prism.js","/apps/lattice/icon.svg","/apps/lattice/manifest.webmanifest","/apps/lattice/icon-192.png","/apps/lattice/icon-512.png"];var LAZY=["/apps/lattice/app/writer.js","/apps/lattice/app/sheet.js","/apps/lattice/app/map.js","/apps/lattice/app/scad.js","/apps/lattice/app/settings.js","/apps/lattice/app/skills.js"];self.addEventListener("install",function(e){var A="/apps/lattice/app",J="/apps/lattice/app/app.js";e.waitUntil(caches.open(V).then(function(c){return fetch(A).then(function(r){var h=r.ok?r.headers.get("x-lattice-js"):null;return Promise.all([r.ok?c.put(A,r):null,fetch(J+(h?"?h="+h:"?v="+V+"-"+Date.now())).then(function(j){if(j.ok)return c.delete(JH).then(function(){return c.put(J,j)}).then(function(){if(h&&im(j))return c.put(JH,new Response(h))})})])}).catch(function(){}).then(function(){return SHELL.filter(function(u){return u!==A&&u!==J}).reduce(function(p,u){return p.then(function(){return c.add(u).catch(function(){})})},Promise.resolve())})}).catch(function(){}));self.skipWaiting()});self.addEventListener("activate",function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k!==V&&k!=="lattice-pages"&&k!=="lattice-fonts"&&k!=="lattice-tiles"&&k!=="lattice-scad"&&k!=="lattice-rune"}).map(function(k){return caches.delete(k)}))}).then(function(){return caches.open("lattice-pages")}).then(function(c){return c.match("/__pv").then(function(r){return r?r.text():""})}).then(function(t){if(t===PV)return;return caches.delete("lattice-pages").then(function(){return caches.open("lattice-pages")}).then(function(c2){return c2.put("/__pv",new Response(PV))})}).then(function(){return self.clients.claim()}))});var TC="lattice-tiles",TAGE=2592e6,TF={},TCAP=2000,TCAT=0,TN=0,TW=[],TLIM=120;function tcap(){if(Date.now()-TCAT<36e5)return Promise.resolve(TCAP);TCAT=Date.now();var st=self.navigator&&navigator.storage;if(!st||!st.estimate)return Promise.resolve(TCAP);return st.estimate().then(function(e){var f=Math.floor(((e.quota||0)-(e.usage||0))/4/40960);TCAP=Math.max(100,Math.min(2000,f));return TCAP}).catch(function(){return TCAP})}function tevict(c){if(++TN%25)return;tcap().then(function(n){return c.keys().then(function(ks){var d=ks.length-n;return Promise.all(ks.slice(0,Math.max(0,d)).map(function(k){return c.delete(k)}))})}).catch(function(){})}function tstamp(r,at,use){return r.blob().then(function(b){return new Response(b,{status:200,headers:{"content-type":r.headers.get("content-type")||"image/png","cache-control":"private, max-age=2592000","x-lat-at":String(at),"x-lat-use":String(use)}})})}function tnet(c,q,k,fresh){if(TF[k]&&!fresh)return TF[k].then(function(r){return r.clone()});var now=Date.now();while(TW.length&&now-TW[0]>6e4)TW.shift();if(TW.length>=TLIM)return Promise.resolve(new Response("too many tiles this minute",{status:429}));TW.push(now);var p=fetch(q.url,{credentials:"same-origin",cache:fresh?"reload":"default"}).then(function(r){if(!r.ok)return r;var t=Date.now();return tstamp(r,t,t).then(function(s){return c.put(k,s.clone()).then(function(){tevict(c);return s},function(){return s})})});TF[k]=p;var done=function(){if(TF[k]===p)delete TF[k]};p.then(done,done);return p.then(function(r){return r.clone()})}function tile(e,q,u){var k=u.origin+u.pathname,fresh=u.searchParams.has("r");e.respondWith(caches.open(TC).then(function(c){return(fresh?Promise.resolve(null):c.match(k)).then(function(hit){var now=Date.now(),at=hit?+hit.headers.get("x-lat-at")||0:0;if(hit&&now-at<TAGE){var use=+hit.headers.get("x-lat-use")||0;if(now-use>864e5){var h2=hit.clone();e.waitUntil(c.delete(k).then(function(){return tstamp(h2,at,now)}).then(function(s){return c.put(k,s)}).catch(function(){}))}return hit}if(hit)e.waitUntil(c.delete(k));return tnet(c,q,k,fresh).catch(function(){return new Response("offline",{status:503})})})}).catch(function(){return fetch(q)}))}self.addEventListener("fetch",function(e){var q=e.request;var u=new URL(q.url);if(q.method!=="GET"||u.origin!==self.location.origin||u.pathname.indexOf("/apps/lattice")!==0){return}if(u.pathname.indexOf("/apps/lattice/tile/")===0){tile(e,q,u);return}if(LAZY.indexOf(u.pathname)>=0){e.respondWith(caches.open(V).then(function(c){return c.match(u.pathname).then(function(hit){return hit||fetch(q).then(function(r){if(r&&r.ok)c.put(u.pathname,r.clone());return r})})}).catch(function(){return fetch(q)}));return}if(SHELL.indexOf(u.pathname)>=0){var nf=(u.pathname==="/apps/lattice/app"||u.pathname==="/apps/lattice/app/app.js");e.respondWith(caches.open(V).then(function(c){if(nf){var js=(u.pathname==="/apps/lattice/app/app.js");var h=js&&e.clientId?HJ[e.clientId]:null;if(js&&e.clientId)delete HJ[e.clientId];var nu=js?(u.origin+u.pathname+(h?"?h="+h:"?v="+V+"-"+Date.now())):q;var net=function(){return fetch(nu).then(function(r){if(!js&&r&&r.ok&&e.resultingClientId){if(Object.keys(HJ).length>32)HJ={};HJ[e.resultingClientId]=r.headers.get("x-lattice-js")}if(!js&&r&&r.ok){var sv=r.headers.get("x-lattice-sw");if(sv&&sv!==V+" "+PV)up(e)}if(r&&r.ok){if(js){var rc=r.clone();c.delete(JH).then(function(){return c.put(u.pathname,rc)}).then(function(){if(h&&im(r))return c.put(JH,new Response(h))}).catch(function(){})}else c.put(u.pathname,r.clone());return r}if(r&&(r.status===401||r.status===403)){return caches.delete("lattice-pages").then(function(){return r})}return c.match(u.pathname).then(function(hit){return hit||r})}).catch(function(){return c.match(u.pathname).then(function(hit){return hit||new Response("offline",{status:503})})})};if(!js||!h)return net();return c.match(JH).then(function(t){return t?t.text():""}).then(function(t){if(t!==h)return net();return c.match(u.pathname).then(function(hit){return hit||net()})},net)}return c.match(u.pathname).then(function(hit){var rv=function(){return fetch(q).then(function(r){if(r&&r.ok){c.put(u.pathname,r.clone())}return r})};if(!hit){return rv().catch(function(){return new Response("offline",{status:503})})}return hit})}).catch(function(){return fetch(q)}));return}if(q.mode==="navigate"&&(q.cache==="default"||q.cache==="force-cache")&&!u.searchParams.has("u")&&u.pathname!=="/apps/lattice/clip"&&u.pathname!=="/apps/lattice/share"){var ru=new URL(q.url),rs=ru.search.replace(/^[?]/,"").replace(/&$/,"");ru.search=(rs?rs+"&":"")+"u=sw"+Date.now();ru=ru.href;e.respondWith(caches.open("lattice-pages").then(function(c){return c.match(q.url)}).then(function(hit){return hit||Response.redirect(ru,303)}).catch(function(){return Response.redirect(ru,303)}));return}});self.addEventListener("message",function(e){if(e.data==="skipWaiting")self.skipWaiting()});'
   ==
 ++  icon-192-b64
   ^-  @t
@@ -21378,7 +22031,7 @@
 ++  nav-script
   ^-  tape
   %-  trip
-  '<script>(function(){var b=document.getElementById("navb"),f=document.getElementById("navf");var h=document.getElementById("ham"),m=document.getElementById("hammenu");if(h&&m){h.addEventListener("click",function(e){e.preventDefault();e.stopPropagation();m.hidden=!m.hidden});document.addEventListener("click",function(){m.hidden=true})}if(!b||!f)return;var ents=[],pos=-1;try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}var prev=+(sessionStorage.latNavPos||-1);var st=history.state&&typeof history.state.latI==="number"?history.state.latI:null;if(st!==null&&st<ents.length){pos=st}else if(prev>=0&&ents[prev]===location.href){pos=prev;history.replaceState({latI:pos},"")}else{ents=ents.slice(0,prev+1);ents.push(location.href);if(ents.length>400){ents=[location.href]}pos=ents.length-1;history.replaceState({latI:pos},"")}try{sessionStorage.latNav=JSON.stringify(ents);sessionStorage.latNavPos=String(pos)}catch(e){}function sync(){var si=history.state&&typeof history.state.latI==="number"?history.state.latI:pos;pos=si;try{sessionStorage.latNavPos=String(pos)}catch(e){}if(pos>0){b.removeAttribute("disabled")}else{b.setAttribute("disabled","")}if(pos<ents.length-1){f.removeAttribute("disabled")}else{f.setAttribute("disabled","")}}sync();window.addEventListener("pageshow",function(ev){if(ev.persisted){try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}sync()}});b.addEventListener("click",function(){history.back()});f.addEventListener("click",function(){history.forward()})})();</script>'
+  '<script>(function(){var b=document.getElementById("navb"),f=document.getElementById("navf");var h=document.getElementById("ham"),m=document.getElementById("hammenu");var hk=document.getElementById("hamknow");if(hk){var dh=document.querySelector("[data-has-know]");var dhk=!!(dh&&dh.getAttribute("data-has-know")==="1");if(dh){try{localStorage.latHasKnow=dhk?"1":"0";sessionStorage.latKnowChk="1"}catch(e){}}function sk(){var show=dhk||location.pathname.indexOf("/apps/lattice/know")===0;try{if(localStorage.latShowKnow==="1"||localStorage.latHasKnow==="1")show=true}catch(e){}hk.hidden=!show}sk();addEventListener("storage",function(ev){if(!ev.key||ev.key==="latShowKnow"||ev.key==="latHasKnow")sk()});var kc=null;try{kc=sessionStorage.latKnowChk}catch(e){}if(!dh&&kc!=="1"){addEventListener("load",function(){fetch("/apps/lattice/know-status").then(function(r){return r.ok?r.json():null}).then(function(d){if(!d||typeof d.has_know!=="boolean")return;try{localStorage.latHasKnow=d.has_know?"1":"0";sessionStorage.latKnowChk="1"}catch(e){}sk()}).catch(function(){})})}}if(h&&m){h.addEventListener("click",function(e){e.preventDefault();e.stopPropagation();m.hidden=!m.hidden});document.addEventListener("click",function(){m.hidden=true})}if(!b||!f)return;var ents=[],pos=-1;try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}var prev=+(sessionStorage.latNavPos||-1);var st=history.state&&typeof history.state.latI==="number"?history.state.latI:null;if(st!==null&&st<ents.length){pos=st}else if(prev>=0&&ents[prev]===location.href){pos=prev;history.replaceState({latI:pos},"")}else{ents=ents.slice(0,prev+1);ents.push(location.href);if(ents.length>400){ents=[location.href]}pos=ents.length-1;history.replaceState({latI:pos},"")}try{sessionStorage.latNav=JSON.stringify(ents);sessionStorage.latNavPos=String(pos)}catch(e){}function sync(){var si=history.state&&typeof history.state.latI==="number"?history.state.latI:pos;pos=si;try{sessionStorage.latNavPos=String(pos)}catch(e){}if(pos>0){b.removeAttribute("disabled")}else{b.setAttribute("disabled","")}if(pos<ents.length-1){f.removeAttribute("disabled")}else{f.setAttribute("disabled","")}}sync();window.addEventListener("pageshow",function(ev){if(ev.persisted){try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}sync()}});b.addEventListener("click",function(){history.back()});f.addEventListener("click",function(){history.forward()})})();</script>'
 ::  +busy-script: the reader's loading line, and no second send of a form.
 ::  A link followed or a form sent draws a 2px accent streak along the top
 ::  of the page once the wait has run 180 ms (a quick answer never flashes
@@ -21945,9 +22598,11 @@
     "<span class=\"muted\">modal editing: Esc for normal, i to insert, :w to save.</span></p>"
     "<p><label for=\"wrapdef\"><input type=\"checkbox\" id=\"wrapdef\"> Wrap long lines by default</label></p>"
     "<p><label for=\"autosave\"><input type=\"checkbox\" id=\"autosave\"> Autosave pages</label> "
-    "<span class=\"muted\">pages and memories save two seconds after you stop typing. Off: pages and memories save only when you save them (Ctrl+S, the phone save button, or :w in vim). Closing a tab or leaving the editor asks about unsaved text. App files always wait for Ctrl+S.</span></p></section>"
+    "<span class=\"muted\">pages and memories save two seconds after you stop typing. Off: pages and memories save only when you save them (Ctrl+S, the phone save button, or :w in vim). Closing a tab or leaving the editor asks about unsaved text. App files always wait for Ctrl+S.</span></p>"
+    "<p><label for=\"showknow\"><input type=\"checkbox\" id=\"showknow\"> Show Knowledge tab</label> "
+    "<span class=\"muted\">agent memory store and skills in the sidebar.</span></p></section>"
     %-  trip
-    '<script>(function(){function bind(id,k,on){var e=document.getElementById(id);function rd(){var v=null;try{v=localStorage.getItem(k)}catch(x){}e.checked=on?v!=="0":v==="1"}rd();e.onchange=function(){try{localStorage.setItem(k,e.checked?"1":"0")}catch(x){}};addEventListener("storage",function(ev){if(!ev.key||ev.key===k)rd()})}bind("vimsel","edVim",false);bind("wrapdef","appWrap",true);bind("autosave","latAutosave",true)})();</script>'
+    '<script>(function(){function bind(id,k,on){var e=document.getElementById(id);function rd(){var v=null;try{v=localStorage.getItem(k)}catch(x){}e.checked=on?v!=="0":v==="1"}rd();e.onchange=function(){try{localStorage.setItem(k,e.checked?"1":"0")}catch(x){}};addEventListener("storage",function(ev){if(!ev.key||ev.key===k)rd()})}bind("vimsel","edVim",false);bind("wrapdef","appWrap",true);bind("autosave","latAutosave",true);bind("showknow","latShowKnow",false)})();</script>'
     ::  publishing: the share dialog (15-dialog.js) skips its question once
     ::  "do not ask again" is ticked, and this is the way back. The button
     ::  shows only while that key is set.
@@ -22015,6 +22670,13 @@
     "<p><button type=\"button\" id=\"sreidx\" class=\"btn\">Reindex my content</button> <span id=\"srst\" class=\"muted\"></span></p>"
     %-  trip
     '<script>(function(){var b=document.getElementById("sreidx");var s=document.getElementById("srst");b.onclick=function(){b.disabled=true;s.textContent="reindexing...";fetch("/apps/lattice/search-reindex",{method:"POST"}).then(function(r){return r.ok?"done - your pages and notes are searchable.":r.json().then(function(j){return "failed: "+(j.error||r.status)},function(){return "failed ("+r.status+")"})}).then(function(t){s.textContent=t;b.disabled=false}).catch(function(){s.textContent="failed (network error)";b.disabled=false})}})();</script>'
+    ::  Lattice web UI (rewritten Rune Wasm32 default UI + classic fallback)
+    "<h2 id=\"webui\">Lattice web UI</h2>"
+    "<p class=\"muted\">Provisioned ships open the rewritten Rune web UI by default (real-time multi-cursor presence and live streaming). Browsers without WebGPU or WebAssembly JSPI fall back automatically to the classic web UI.</p>"
+    "<p><span id=\"rnst\" class=\"muted\">checking&hellip;</span></p>"
+    "<p><a class=\"btn\" href=\"/apps/lattice/rune?ui=rune\">Open Lattice UI</a> <a class=\"btn\" href=\"/apps/lattice/rune?ui=classic\">Open classic web UI</a> <button type=\"button\" id=\"rninst\" class=\"btn\" hidden>Install</button> <button type=\"button\" id=\"rndrop\" class=\"btn\" hidden>Uninstall</button></p>"
+    %-  trip
+    '<script>(function(){var st=document.getElementById("rnst"),bi=document.getElementById("rninst"),bd=document.getElementById("rndrop"),T=0;function show(d){var on=!!d.have,upd=on&&!d.override&&d.pin&&d.have!==d.pin;bi.hidden=d.busy||!d.source||(on&&!d.override&&d.pin&&d.have===d.pin);bd.hidden=!on||d.busy;bi.textContent=!on?"Install runtime":d.override?"Reinstall from source":"Update to "+d.pin;st.textContent=d.busy?"installing Rune UI runtime...":on?("Rune UI "+d.have+" is installed and active as the default web UI."+(upd?" Version "+d.pin+" is available.":"")+(d.error?" Last update error: "+d.error:"")):d.off?"Rune UI runtime was uninstalled (using classic fallback).":!d.source?"Rune UI runtime is not installed (using classic fallback).":(d.error?"Not installed: "+d.error:"Not installed yet.");clearTimeout(T);if(d.busy)T=setTimeout(load,2000)}function load(){fetch("/apps/lattice/rune-status").then(function(r){return r.json()}).then(show).catch(function(){st.textContent="status unavailable"})}function post(u){bi.disabled=bd.disabled=true;fetch(u,{method:"POST"}).then(function(r){return r.json()}).then(function(j){bi.disabled=false;bd.disabled=false;if(j.error)st.textContent=j.error;setTimeout(load,300)}).catch(function(){bi.disabled=false;bd.disabled=false;st.textContent="request failed, retry."})}bi.onclick=function(){post("/apps/lattice/rune-install")};bd.onclick=function(){try{caches.delete("lattice-rune")}catch(x){}post("/apps/lattice/rune-uninstall")};load()})();</script>'
     ::  OpenSCAD pages: the optional runtime (+scad-install-run). Status
     ::  from /scad-status, polled while an install runs. A scad page offers
     ::  the same buttons (ui-src/lattice/26-scad.js).
@@ -22066,7 +22728,7 @@
     ::  set and never shows it (+map-token).
     "<section class=\"st-panel\" id=\"maps\">"
     "<h2>Map tiles</h2>"
-    "<p class=\"muted\">Map pages draw their features on Mapbox's base maps. Your ship fetches each tile with your own Mapbox token and passes it on without keeping it, so Mapbox sees your ship and not your browser. Each browser keeps the tiles it has seen for up to 30 days. With no token here, the one set in orrery is used. With neither, maps draw on a plain grid.</p>"
+    "<p class=\"muted\">Map pages draw their features on Mapbox's base maps. Your ship fetches each tile with your own Mapbox token and passes it on without keeping it, so Mapbox sees your ship and not your browser. Each browser keeps the tiles it has seen for up to 30 days. Without a token, maps draw on a plain grid.</p>"
     "<p id=\"mapst\" class=\"muted\">Checking&hellip;</p>"
     "<p class=\"bkrow\"><label for=\"maptok\">Mapbox token </label><input id=\"maptok\" type=\"password\" autocomplete=\"off\" spellcheck=\"false\" size=\"40\" style=\"font:inherit;color:inherit;background:transparent;border:1px solid #8886;border-radius:6px;padding:5px 8px\"> <button type=\"button\" id=\"mapsave\" class=\"btn\">Save</button> <button type=\"button\" id=\"mapclear\" class=\"btn\">Remove</button></p>"
     %-  trip
@@ -22079,6 +22741,10 @@
     "<h2>Advanced</h2>"
     "<p class=\"muted\">The explorer browses the files lattice keeps on your ship: each page's source, data and history, as grubbery stores them.</p>"
     "<p><a id=\"openexplorer\" class=\"btn\" href=\"/apps/lattice/x\" data-lat-tool=\"explorer\">Open explorer</a></p>"
+    "<p id=\"orrset\" hidden><label for=\"showorr\"><input type=\"checkbox\" id=\"showorr\"> Show Orrery integration</label> "
+    "<span class=\"muted\">show Send to orrery on pages while orrery is not yet active.</span></p>"
+    %-  trip
+    '<script>(function(){var p=document.getElementById("orrset"),cb=document.getElementById("showorr");function rd(){try{cb.checked=localStorage.getItem("latShowOrrery")==="1"}catch(x){cb.checked=false}}rd();cb.onchange=function(){try{localStorage.setItem("latShowOrrery",cb.checked?"1":"0");sessionStorage.removeItem("latOrrUp")}catch(x){}};addEventListener("storage",function(ev){if(!ev.key||ev.key==="latShowOrrery")rd()});fetch("/apps/lattice/orrery-status").then(function(r){return r.ok?r.json():null}).then(function(d){if(d&&d.installed&&(!d.used||cb.checked))p.hidden=false}).catch(function(){})})();</script>'
     "</section>"
     "</div></div>"
     ::  desktop only. The "This computer" tabs (Connection, Files,
@@ -22096,14 +22762,12 @@
     %-  trip
     '<script>(function(){var w=null;try{w=window.top}catch(x){}var t=w&&w.__TAURI__;if(!t||!t.core||!window.latSettings)return;if(w===window){location.replace("/apps/lattice/app?settings="+encodeURIComponent(location.hash.slice(1)||"appearance"));return}latSettings.desk({invoke:t.core.invoke,leave:function(go){return w.latLeaveThen?w.latLeaveThen(go):go()},older:function(s){if(w.latOpenManager)w.latOpenManager(s);else t.core.invoke("open_manager",{section:s})}});var p=document.getElementById("bksched");p.hidden=false;document.getElementById("bkschedbtn").onclick=function(){if(latSettings.show("backups"))window.scrollTo(0,0);else if(window.stGo)stGo("backups")}})();</script>'
   ==
-::  +home-index-html: the landing page. Always shows navigation (Editor,
-::  Browser, Knowledge) plus a live list of your programmable pages and any
-::  published pages, so an empty store is still a way in, not a dead end.
-::  The Browser card is the reader, this page. The explorer's one home is
-::  Settings > Advanced; a second way in here was its leak.
+::  +home-index-html: the landing page. Shows Editor + Recent and Bookmarks
+::  by default, and Knowledge + Recent memories only when the store has
+::  memories. The explorer's one home is Settings > Advanced.
 ::
 ++  home-index-html
-  |=  [our=@p recent=(list [pax=path prev=@t]) bms=bookmarks:lb know=tape]
+  |=  [our=@p recent=(list [pax=path prev=@t]) bms=bookmarks:lb know=(unit tape)]
   ^-  tape
   =/  ship=tape  (scow %p our)
   ::  under Editor: the 10 most recently edited pages, name + a preview, each
@@ -22125,11 +22789,11 @@
       ==
       `(list tape)`~["</ul>"]
     ==
-  ::  under Browser: the last 10 bookmarks. The title opens the saved url via the
-  ::  reader (which resolves the urb:// address back to the /x view).
+  ::  under Bookmarks: the last 10 bookmarks. The title opens the saved url via
+  ::  the reader (which resolves the urb:// address back to the /x view).
   =/  bm-list=tape
     ?~  bms
-      "<p class=\"muted\">No bookmarks yet &mdash; open a page in the Browser and hit &#9734;.</p>"
+      "<p class=\"muted\">No bookmarks yet. Open any page and hit &#9734;.</p>"
     %-  zing
     ;:  weld
       `(list tape)`~["<ul class=\"qlist\">"]
@@ -22142,28 +22806,36 @@
       ==
       `(list tape)`~["</ul>"]
     ==
+  =/  apps-open=tape
+    ?~  know  "<div class=\"apps\" data-has-know=\"0\">"
+    "<div class=\"apps\" data-has-know=\"1\">"
+  =/  know-col=tape
+    ?~  know  ""
+    ;:  weld
+      "<div class=\"col\">"
+      "<a class=\"appcard\" href=\"/apps/lattice/know\"><span class=\"ico\">&#128218;</span><strong>Knowledge</strong><span class=\"d\">The private memory store: tagged notes your assistant recalls and saves.</span></a>"
+      "<h3 class=\"qh\">Recent memories</h3>"
+      u.know
+      "</div>"
+    ==
   ;:  weld
     home-css
     "<h1>Lattice</h1>"
     "<p class=\"muted\">Programmable pages &amp; published notes &middot; "  ship
     " &middot; <a href=\"/apps/lattice/settings\">settings</a>"
     " &middot; <a href=\"/apps/lattice/forum\">forum</a></p>"
-    ::  two columns: each app card with its quick links below it.
-    "<div class=\"apps\">"
+    ::  columns: Editor + Recent, Bookmarks, and Knowledge (only when populated).
+    apps-open
     "<div class=\"col\">"
-    "<a class=\"appcard\" href=\"/apps/lattice/app\"><span class=\"ico\">&#9998;</span><strong>Editor</strong><span class=\"d\">Create, organize, and edit your pages, notes, and files in a tree.</span></a>"
+    "<a class=\"appcard\" href=\"/apps/lattice/rune\"><span class=\"ico\">&#9998;</span><strong>Editor</strong><span class=\"d\">Create, organize, and edit your pages, notes, and files in a tree.</span></a>"
     "<h3 class=\"qh\">Recent</h3>"
     recent-list
     "</div>"
-    "<div class=\"col\"><a class=\"appcard\" href=\"/apps/lattice\"><span class=\"ico\">&#127760;</span><strong>Browser</strong><span class=\"d\">Read and explore content &mdash; your published pages and other ships via urb://.</span></a>"
+    "<div class=\"col\">"
     "<h3 class=\"qh\"><a href=\"/apps/lattice/marks\">Bookmarks &#8594;</a></h3>"
     bm-list
     "</div>"
-    "<div class=\"col\">"
-    "<a class=\"appcard\" href=\"/apps/lattice/know\"><span class=\"ico\">&#128218;</span><strong>Knowledge</strong><span class=\"d\">The private memory store &mdash; tagged notes your assistant recalls and saves.</span></a>"
-    "<h3 class=\"qh\">Recent memories</h3>"
-    know
-    "</div>"
+    know-col
     "</div>"
   ==
 ::  +remote-comment-box: the form that comments on ANOTHER ship's page.
@@ -22271,7 +22943,7 @@
     "<style>"  marks-css  "</style>"
     "<h1>Bookmarks</h1>"
     ?~  bms
-      "<p class=\"muted\">No bookmarks yet &mdash; open a page in the Browser and hit &#9734;.</p>"
+      "<p class=\"muted\">No bookmarks yet. Open any page and hit &#9734;.</p>"
     %+  weld
       "<input id=\"bmq\" type=\"search\" placeholder=\"search bookmarks\" autocomplete=\"off\">"
     groups
@@ -24419,6 +25091,9 @@
 ::  A grant a page was given by hand (`own-grants`) stays at its mode.
 ++  revoke-folder-grants
   |=  [sk=share-kind:ls pax=path bl=ball:tarball]
+  (revoke-folder-grants-in sk pax bl &)
+++  revoke-folder-grants-in
+  |=  [sk=share-kind:ls pax=path bl=ball:tarball tell=?]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  sb=path  bind:m  self-base
@@ -24450,6 +25125,7 @@
       ;<  *  bind:m  (ug-settle i.l ~ (silt ~[code]))
       $(l t.l)
     ;<  *  bind:m  (ug-drop i.l (silt ~[code]))
+    ?.  tell  $(l t.l)
     ;<  our=@p  bind:m  bowl-our
     ;<  ~  bind:m  (notice-group i.l [%del our (item-path:ls sk sb (weld pax i.rels))])
     $(l t.l)
@@ -24603,6 +25279,31 @@
     ;<  ~  bind:m  (share-notice-send known who.i.l na.i.l)
     $(l t.l, done +(done))
   ;<  ~  bind:m  (put-file dr [/ %noun] `del-job:ls`[who.i.l pax])
+  ::  if any unacked move chain landed at `pax` for this ship, drop those
+  ::  moves and queue a revoke for each source path so the peer clears it
+  ;<  pm=(list [id=@ta seq=@ud job=move-job:ls])  bind:m  (pending-moves up)
+  =/  mine=(list [id=@ta seq=@ud job=move-job:ls])
+    (skim pm |=([* * j=move-job:ls] =(who.j who.i.l)))
+  =/  targs=(set path)  (silt ~[pax])
+  ;<  ~  bind:m
+    |-  ^-  form:m
+    =/  hit=(list [id=@ta seq=@ud job=move-job:ls])
+      (skim mine |=([* * j=move-job:ls] (~(has in targs) new.j)))
+    ?~  hit  (pure:m ~)
+    =/  rest=(list [id=@ta seq=@ud job=move-job:ls])
+      (skip mine |=([* * j=move-job:ls] (~(has in targs) new.j)))
+    =/  targs1=(set path)
+      %-  ~(uni in targs)
+      (silt (turn hit |=([* * j=move-job:ls] old.j)))
+    =/  hs=(list [id=@ta seq=@ud job=move-job:ls])  hit
+    ;<  ~  bind:m
+      |-  ^-  form:m
+      ?~  hs  (pure:m ~)
+      ;<  *  bind:m  (cull-soft:io (rf up /share-moves id.i.hs))
+      =/  odr=road:tarball  (rf up /share-dels (del-id who.i.l old.job.i.hs))
+      ;<  ~  bind:m  (put-file odr [/ %noun] `del-job:ls`[who.i.l old.job.i.hs])
+      $(hs t.hs)
+    $(mine rest, targs targs1)
   $(l t.l, done +(done), waiting +(waiting))
 ::  +del-id: a waiting revoke's grub name, one per ship and page
 ++  del-id
@@ -24636,17 +25337,172 @@
     (pure:m ~)
   ;<  ~  bind:m  (sleep-draining u.w)
   $(tries +(tries))
-::  +holds-now: which ship reads which of our pages and folders
-::  (+holds:ls), from every group (+all-groups), as a page road, a folder
-::  road or a folder's index road. A folder held whole is one hold, and
-::  the pages under it are not told one by one (+holds-trim:ls).
-::  Read before and after a grant or a revoke, so +tell-holds tells just
-::  the difference. Soft, as +move-grants-in: an install that refused the
-::  usergroup road holds nothing here, and tells nothing. A memory's
-::  edit is in its records, not the weir (+know-may-edit). Its entry
-::  road is edit for a group when its own grant is, or the grant of a
-::  folder that granted it to that group (+read-via-grants).
-++  holds-now
+::  +move-id: a waiting share-move's grub name, unique per queued sequence
+++  move-id
+  |=  [seq=@ud who=@p old=path new=path]
+  ^-  @ta
+  (scot %uv (sham seq who old new))
+::  +pending-moves: every queued move-job currently under /share-moves
+++  pending-moves
+  |=  up=@ud
+  =/  m  (fiber:fiber:nexus ,(list [id=@ta seq=@ud job=move-job:ls]))
+  ^-  form:m
+  ;<  mv=view:nexus  bind:m  (peek:fio (rv up /share-moves) ~)
+  ?.  ?=([%ball *] mv)  (pure:m ~)
+  ?~  fil.ball.mv  (pure:m ~)
+  %-  pure:m
+  %+  murn  ~(tap by contents.u.fil.ball.mv)
+  |=  [id=@ta =sang:tarball *]
+  ^-  (unit [@ta @ud move-job:ls])
+  =/  j=(unit move-queued:ls)  (decode-move-job:ls (sang-noun:tarball sang))
+  ?~(j ~ `[id seq.u.j job.u.j])
+::  +share-move-tell-do: send share move notices, plus any pure adds and
+::  revokes from a host move. Each move is queued with a monotonic sequence
+::  number and never merged with or cancelled against an earlier unacked move,
+::  since that earlier move may already be in flight; +move-send delivers
+::  moves for each ship strictly in sequence order.
+++  share-move-tell-do
+  |=  $:  mov=(list move-job:ls)
+          add=(list [who=@p pax=path mode=@t])
+          del=(list [who=@p pax=path])
+      ==
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  ~  bind:m  ?:(&(?=(~ add) ?=(~ del)) (pure:m ~) (share-tell-do add del))
+  ?~  mov  (pure:m ~)
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  pend=(list [id=@ta seq=@ud job=move-job:ls])  bind:m  (pending-moves up)
+  =/  max-seq=@ud
+    (roll pend |=([[* s=@ud *] acc=@ud] (max s acc)))
+  =/  waiting=@ud  (lent pend)
+  =/  ms=(list move-job:ls)  mov
+  =|  done=@ud
+  |-  ^-  form:m
+  ?~  ms  (pure:m ~)
+  ;<  ~  bind:m
+    ?.  &(!=(0 done) =(0 (mod done 10)))  (pure:m ~)
+    (sleep-draining (div ~s1 100))
+  =/  job=move-job:ls  i.ms
+  ::  call off any pending revoke for the destination or source path
+  =/  dn=road:tarball  (rf up /share-dels (del-id who.job new.job))
+  ;<  dnx=?  bind:m  (peek-exists:fio dn)
+  ;<  *  bind:m  ?.(dnx (pure:(fiber:fiber:nexus ,?) &) (cull-soft:io dn))
+  =/  do=road:tarball  (rf up /share-dels (del-id who.job old.job))
+  ;<  dox=?  bind:m  (peek-exists:fio do)
+  ;<  *  bind:m  ?.(dox (pure:(fiber:fiber:nexus ,?) &) (cull-soft:io do))
+  ?:  (gte waiting move-cap:ls)
+    %-  (say 2 ~[leaf+"lattice: share move queue full, {<who.job>} told once"])
+    ;<  known=(map @t json)  bind:m  read-peers
+    =/  req=load:remo:nexus
+      :-  [/share-notice %& (known-base:lu known who.job) %'shares.sig']
+      [%poke [/ %noun] `share-move:ls`[%mov old.job new.job mode.job]]
+    ;<  ~  bind:m
+      %+  poke:io  &+&+[/sys/gall %'main.sig']
+      [[/ %gall-poke] [[who.job %grubbery] grubbery-load+req]]
+    $(ms t.ms, done +(done))
+  =/  seq=@ud  +(max-seq)
+  =/  mid=@ta  (move-id seq who.job old.job new.job)
+  ;<  ~  bind:m  (put-file (rf up /share-moves mid) [/ %noun] `move-queued:ls`[seq job])
+  $(ms t.ms, max-seq seq, done +(done), waiting +(waiting))
+::  +take-mwait-news: wait for any change to /share-moves while an earlier
+::  move for the same ship is still finishing.
+++  take-mwait-news
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  |=  input:fiber:nexus
+  :+  ~  q.state
+  ?+  in  [%skip ~]
+      ~  [%wait ~]
+      [~ %news * *]
+    ?.  =(/mwait wire.u.in)  [%skip ~]
+    [%done ~]
+  ==
+::  +wait-move-turn: block until every pending /share-moves job for `who`
+::  with a lower sequence number has finished.
+++  wait-move-turn
+  |=  [root=@ud who=@p seq=@ud]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  pm=(list [id=@ta s=@ud job=move-job:ls])  bind:m  (pending-moves root)
+  =/  ahead=?
+    (lien pm |=([* s=@ud j=move-job:ls] &(=(who who.j) (lth s seq))))
+  ?.  ahead  (pure:m ~)
+  ;<  *  bind:m  (keep:io /mwait (rv root /share-moves) ~)
+  |-  ^-  form:m
+  ;<  pm=(list [id=@ta s=@ud job=move-job:ls])  bind:m  (pending-moves root)
+  =/  ahead=?
+    (lien pm |=([* s=@ud j=move-job:ls] &(=(who who.j) (lth s seq))))
+  ?.  ahead
+    ;<  ~  bind:m  (drop:io /mwait (rv root /share-moves))
+    (pure:m ~)
+  ;<  ~  bind:m  take-mwait-news
+  $
+::  +move-send: a /share-moves grub's fiber. Waits for any earlier move to
+::  the same ship, then checks whether the recipient supports %mov
+::  (/pub/share-move). If so, sends [%mov old new mode] under [/ %noun].
+::  Falls back to %add/%dir of new followed by %del of old only when the
+::  recipient answers /pub/index right now without /pub/share-move; no answer
+::  retries with +del-waits:ls backoff until acked or out of tries.
+++  move-send
+  |=  [root=@ud name=@ta seq=@ud job=move-job:ls]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  ~  bind:m  (wait-move-turn root who.job seq)
+  ;<  our=@p  bind:m  bowl-our
+  =/  me=road:tarball  (rf root /share-moves name)
+  =/  tries=@ud  0
+  |-  ^-  form:m
+  ;<  base=(unit path)  bind:m  (peer-base-cached who.job)
+  ;<  done=?  bind:m
+    =/  bm  (fiber:fiber:nexus ,?)
+    ?~  base  (pure:bm |)
+    =/  send-mov
+      |.  ^-  form:bm
+      =/  req=load:remo:nexus
+        :-  [/share-notice %& u.base %'shares.sig']
+        [%poke [/ %noun] `share-move:ls`[%mov old.job new.job mode.job]]
+      ;<  r=(unit (unit tang))  bind:bm  (remote-load-ack who.job req ~s20)
+      (pure:bm ?=(^ r))
+    ;<  cap=(unit view:nexus)  bind:bm
+      (peek-remote-quiet [%& %& (weld u.base /pub) %'share-move'] who.job ~s8)
+    ?:  ?=([~ %file *] cap)  (send-mov)
+    ::  confirm the peer is alive and running an older lattice (/pub/index
+    ::  answers, /pub/share-move does not); no answer retries with backoff
+    ;<  ix=(unit view:nexus)  bind:bm
+      (peek-remote-quiet [%& %& (weld u.base /pub) %index] who.job ~s8)
+    ?.  ?=([~ %file *] ix)  (pure:bm |)
+    ::  if the first /pub/share-move peek timed out while the peer was
+    ::  waking up, check once more now that /pub/index answered
+    ;<  cap2=(unit view:nexus)  bind:bm
+      ?^  cap  (pure:(fiber:fiber:nexus ,(unit view:nexus)) cap)
+      (peek-remote-quiet [%& %& (weld u.base /pub) %'share-move'] who.job ~s8)
+    ?:  ?=([~ %file *] cap2)  (send-mov)
+    ::  older recipient without /pub/share-move: add new first, then del old
+    =/  add-act=action:ls
+      ?:((dir-key:ls new.job) [%dir new.job mode.job] [%add new.job mode.job])
+    =/  r1=load:remo:nexus
+      :-  [/share-notice %& u.base %'shares.sig']
+      [%poke [/lattice %share-notice] add-act]
+    ;<  a1=(unit (unit tang))  bind:bm  (remote-load-ack who.job r1 ~s20)
+    ?~  a1  (pure:bm |)
+    =/  r2=load:remo:nexus
+      :-  [/share-notice %& u.base %'shares.sig']
+      [%poke [/lattice %share-notice] `action:ls`[%del our old.job]]
+    ;<  a2=(unit (unit tang))  bind:bm  (remote-load-ack who.job r2 ~s20)
+    (pure:bm ?=(^ a2))
+  =/  w=(unit @dr)  (del-waits:ls tries)
+  ?:  |(done ?=(~ w))
+    ;<  ~  bind:m
+      ?:  done  (pure:m ~)
+      %-  (say 2 ~[leaf+"lattice: share move to {<who.job>} unacked after {<+(tries)>} tries, dropped"])
+      (pure:m ~)
+    ;<  *  bind:m  (cull-soft:io me)
+    (pure:m ~)
+  ;<  ~  bind:m  (sleep-draining u.w)
+  $(tries +(tries))
+::  +holds-raw-all: like +holds-now, without +holds-trim: every ship's full
+::  raw map of granted paths and folder indexes.
+++  holds-raw-all
   =/  m  (fiber:fiber:nexus ,holds:ls)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
@@ -24656,11 +25512,6 @@
   ?.  ?=([~ %ball *] vw)  (pure:m ~)
   =/  ours  |=(p=path ?=(^ (kind-rel:ls sb p)))
   =/  gs=(list [g=@t who=(set @p) w=weir:nexus])  (ug-groups ball.u.vw)
-  ::  each memory a group peeks, its own grants and what each folder
-  ::  that granted it gives the groups it granted it to (+read-via-grants)
-  ::  ponytail: an own-grants and a grant-via read per memory held, on
-  ::  each grant. A deep read of the vault if a big memory share makes
-  ::  grants slow.
   =/  keys=(list path)
     %~  tap  in
     %-  ~(gas in *(set path))
@@ -24677,7 +25528,6 @@
     ;<  own=(map @t @t)  bind:m  (read-own-grants %know i.keys)
     ;<  fold=(map @t @t)  bind:m  (read-via-grants i.keys)
     $(keys t.keys, done +(done), kown (~(put by kown) i.keys own), kfold (~(put by kfold) i.keys fold))
-  ::  the memories group `g` (`w` its weir) may edit, by entry path
   =/  know-edit
     |=  [g=@t w=weir:nexus]
     ^-  (set path)
@@ -24692,7 +25542,6 @@
     =/  fold=@t  (~(gut by (~(gut by kfold) u.k ~)) g '')
     ?.  =('edit' (mode-max:ls own fold))  ~
     `(snoc path.p.p.r name.p.p.r)
-  ::  each folder road's pages, read once however many groups name it
   =/  dirs=(list path)
     %~  tap  in
     %-  ~(gas in *(set path))
@@ -24713,8 +25562,6 @@
       %+  murn  (collect-tree-of sk ball.dv ~)
       |=([p=path page=?] ?.(page ~ `:(weld i.dirs p /[(kind-leaf:ls sk)])))
     $(dirs t.dirs, under (~(put by under) i.dirs ps))
-  ::  a folder's index road is a folder shared with a ship whole
-  ::  (+share-folder-with). Its share-grants say the mode, read once each.
   =/  idx
     |=  r=road:tarball
     ^-  (unit path)
@@ -24735,10 +25582,6 @@
     ?~  kr  $(ixs t.ixs)
     ;<  g=(map @t @t)  bind:m  (read-share-grants sk.u.kr rel.u.kr)
     $(ixs t.ixs, sg (~(put by sg) i.ixs g))
-  ::  the folders a group holds whole (+holds-of), by their dir-index: a
-  ::  folder's dir road (a group panel grant, +page-roads), edit when it
-  ::  is a make road too, and a folder's index road, at its share-grants
-  ::  mode. Not our whole /page: that is no one folder.
   =/  whole
     |=  [g=@t w=weir:nexus]
     ^-  (map path @t)
@@ -24776,10 +25619,26 @@
       ~[(snoc path.p.p.r (kind-leaf:ls sk.u.kr))]
     ==
   %-  pure:m
-  %-  holds-of:ls
+  %-  raw-holds-of:ls
   %+  turn  gs
   |=  [g=@t who=(set @p) w=weir:nexus]
   [who (pages peek.w) (~(uni in (pages make.w)) (know-edit g w)) (whole g w)]
+::  +raw-holds-under: every ship's raw holds strictly under `sk`'s `rel`.
+++  raw-holds-under
+  |=  [sk=share-kind:ls rel=path]
+  =/  m  (fiber:fiber:nexus ,holds:ls)
+  ^-  form:m
+  ;<  sb=path  bind:m  self-base
+  ;<  raw=holds:ls  bind:m  holds-raw-all
+  (pure:m (holds-under:ls raw (weld sb (weld (kind-root:ls sk) rel))))
+::  +holds-now: which ship reads which of our pages and folders
+::  (+holds:ls), from every group (+all-groups), as a page road, a folder
+::  road or a folder's index road.
+++  holds-now
+  =/  m  (fiber:fiber:nexus ,holds:ls)
+  ^-  form:m
+  ;<  raw=holds:ls  bind:m  holds-raw-all
+  (pure:m (~(run by raw) holds-trim:ls))
 ::  +ug-groups: each group in a usergroups ball with ships and a weir,
 ::  by name
 ++  ug-groups
@@ -27078,6 +27937,21 @@
   |-
   ?~  kids  acc
   =.  acc  (~(uni by acc) (collect-entries (snoc base seg.i.kids) kid.i.kids))
+  $(kids t.kids)
+::  +ball-has-know: %.y if a know/vault ball holds at least one readable entry.
+++  ball-has-know
+  |=  b=ball:tarball
+  ^-  ?
+  =/  here=?
+    ?~  fil.b  %.n
+    =/  got  (~(get by contents.u.fil.b) entry-leaf:lk)
+    ?~  got  %.n
+    !(is-boom:tarball sang.u.got)
+  ?:  here  %.y
+  =/  kids=(list [seg=@ta kid=ball:tarball])  ~(tap by dir.b)
+  |-
+  ?~  kids  %.n
+  ?:  (ball-has-know kid.i.kids)  %.y
   $(kids t.kids)
 ::
 ::  ── the obelisk commons mirror (docs/obelisk-mirror.md) ─────────────

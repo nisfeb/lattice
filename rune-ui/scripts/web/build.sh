@@ -40,6 +40,7 @@ pick_local_cargo() {
     return 1
 }
 
+export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
 if [ "${USE_DOCKER:-0}" != "1" ] && tc=$(pick_local_cargo); then
     if [ "$mode" = check ]; then
         if [ "$tc" = "+1.98.0" ]; then
@@ -80,7 +81,7 @@ rune=$(find_rune)
 docker image inspect lattice-rune-web >/dev/null 2>&1 || docker build -q -t lattice-rune-web scripts/web >&2
 name=lattice-rune-web-$$
 trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
-docker run --name "$name" -e MODE="$mode" \
+docker run --name "$name" -e MODE="$mode" -e RUST_MIN_STACK="$RUST_MIN_STACK" \
     -v "$(cd .. && pwd):/src:ro" -v "$rune/scripts:/rune-scripts:ro" -v lattice-rune-web-cache:/cache \
     lattice-rune-web sh -ec '
     mkdir -p /cache/build/rune-ui /cache/build/ui-src/sheet /cache/build/ui-src/writer /cache/build/ui-src/scad /cache/build/desktop/ui-reader

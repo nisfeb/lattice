@@ -48,6 +48,7 @@
     }
     const d = await r.json();
     if (my !== openSeq) return;
+    if (grubShip && d.moved && typeof d.moved === 'string') remapGrubLive(grubShip, p, d.moved);
     src.value = d.text || d.body || '';
     if (grubShip && typeof d.rev === 'number') grubRev = d.rev;
     // a binary/opaque grub has no text form. Show it, never offer to save it
@@ -85,6 +86,25 @@
   // showing the document before it while the grub loaded, the editor
   // offered that text to Save as this grub's, and a tab switch in that
   // window filed it as the grub's unsaved buffer.
+  // Update an open remote grub tab in place when its host moves the shared file
+  // or folder, preserving unsaved edits and updating the header/URL/parked tabs.
+  function grubLabel(p, ship) {
+    const pg = /\/page\/(.+)\/code$/.exec(p);
+    const kn = knowOf(p);
+    return ship ? ship + ': ' + (pg ? pg[1] : kn ? kn.key : p) : p;
+  }
+  function remapGrubLive(ship, oldPath, newPath) {
+    if (!ship || !oldPath || !newPath || oldPath === newPath) return;
+    tabsRemapGrub(ship, oldPath, newPath);
+    if (grubShip === ship && grubPath) {
+      const np = remapMovedPath(grubPath, oldPath, newPath);
+      if (np) {
+        grubPath = np;
+        setOpen(null, { shown: grubLabel(np, ship), readOnly: true,
+          url: '/apps/lattice/app?grub=' + encodeURIComponent(np) + '&ship=' + encodeURIComponent(ship) });
+      }
+    }
+  }
   function enterGrub(p, ship) {
     src.value = '';
     src.readOnly = true;
@@ -101,9 +121,7 @@
     prevBlank();
     // a shared lattice page reads as "~ship: its/name", not its whole ball
     // path; the name field is only a label here (Save goes by grubPath)
-    const pg = /\/page\/(.+)\/code$/.exec(p);
-    const kn = knowOf(p);
-    setOpen(null, { shown: grubShip ? grubShip + ': ' + (pg ? pg[1] : kn ? kn.key : p) : p, readOnly: true,
+    setOpen(null, { shown: grubLabel(p, grubShip), readOnly: true,
       url: '/apps/lattice/app?grub=' + encodeURIComponent(p) +
         (grubShip ? '&ship=' + encodeURIComponent(grubShip) : '') });
   }
@@ -185,9 +203,10 @@
       flushPending();
       return;
     }
+    if (here && j && typeof j.moved === 'string') remapGrubLive(s, p, j.moved);
     if (here && j && typeof j.rev === 'number') grubRev = j.rev;
     if (here && src.value === sent) dirty = false;
-    if (!here) tabLanded('grub', p, sent, null, s);
+    if (!here) tabLanded('grub', (j && typeof j.moved === 'string') ? j.moved : p, sent, null, s);
     if (here) st('saved');
     // bust the page DIRECTORY, not the grub: the cached views are the /x/
     // dir listing and page view, and none of their URLs name '/code'

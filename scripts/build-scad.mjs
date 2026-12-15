@@ -101,7 +101,8 @@ const die = (m) => { console.error('build-scad: ' + m); process.exit(1); };
 export function hoonPin(src = readFileSync(APP, 'utf8')) {
   const ver = /\+\+  scad-ver  \^-\(@t '([^']*)'\)/.exec(src);
   const url = /\+\+  scad-url  \^-\(@t '([^']*)'\)/.exec(src);
-  const rows = [...src.matchAll(/:\*  %'([^']+)'  %'([^']+)'\s+'([0-9a-f]{64})'\s+([0-9.]+)\s/g)]
+  const block = /^\+\+\s+scad-files\b([\s\S]*?)^\+\+\s+/m.exec(src);
+  const rows = [...(block ? block[1] : '').matchAll(/:\*  %'([^']+)'  %'([^']+)'\s+'([0-9a-f]{64})'\s+([0-9.]+)\s/g)]
     .map((m) => ({ name: m[1], file: m[2], sha256: m[3], size: Number(m[4].replace(/\./g, '')) }));
   return { version: ver && ver[1], url: url ? url[1] : null, files: rows };
 }

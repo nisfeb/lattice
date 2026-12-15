@@ -21,11 +21,13 @@
     globe: ['0 0 24 24', 'M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18', 'stroke'],
     forum: ['0 0 24 24', 'M3 4h12v8H8l-3 3v-3H3zM18 9h3v8h-2v3l-3-3h-6v-2', 'stroke'],
     inbox: ['0 0 24 24', 'M3 13l3-8h12l3 8v6H3zM3 13h5l1 3h6l1-3h5', 'stroke'],
-    key: ['0 0 24 24', 'M4 15a4 4 0 1 0 8 0a4 4 0 1 0-8 0M11 12l9-9M16 7l3 3M14 9l2 2', 'stroke'],
+    key: ['0 0 24 24', 'M7 11V7a5 5 0 0 1 10 0v4M5 11h14a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2zM12 15v2', 'stroke'],
+    sliders: ['0 0 24 24', 'M4 7h16M4 17h16M9 4v6M15 14v6', 'stroke'],
+    down: ['0 0 24 24', 'M6 9l6 6 6-6', 'stroke'],
     tree: ['0 0 24 24', 'M4 5h6M4 5v14M4 12h5M4 19h5M12 12h8M12 19h8', 'stroke'],
     conflict: ['0 0 24 24', 'M12 3l10 18H2zM12 10v5M12 18h.01', 'stroke'],
     term: ['0 0 24 24', 'M4 17l6-5-6-5M12 19h8', 'stroke'],
-    gear: ['0 0 24 24', 'M9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1', 'stroke'],
+    gear: ['0 0 24 24', 'M9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z', 'stroke'],
     pen: ['0 0 24 24', 'M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z', 'stroke'],
     fplus: ['0 0 24 24', 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 10v6M9 13h6', 'stroke'],
     tpl: ['0 0 24 24', 'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM3 9h18M9 9v12', 'stroke'],
@@ -37,7 +39,7 @@
     fold: ['0 0 24 24', 'M7 15l5 5 5-5M7 9l5-5 5 5', 'stroke'],
     out: ['0 0 24 24', 'M7 17L17 7M8 7h9v9', 'stroke'],
     back: ['0 0 24 24', 'M17 7L7 17M16 17H7V8', 'stroke'],
-    list: ['0 0 24 24', 'M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01', 'stroke'],
+    list: ['0 0 24 24', 'M4 6h16M8 11h12M12 16h8M8 20h12', 'stroke'],
     hist: ['0 0 24 24', 'M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 3', 'stroke'],
     eye: ['0 0 24 24', 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0', 'stroke'],
     x: ['0 0 24 24', 'M6 6l12 12M18 6L6 18', 'stroke'],
@@ -57,12 +59,19 @@
     splitd: ['0 0 24 24', 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM3 12h18', 'stroke'],
     copy: ['0 0 24 24', 'M9 9h11v11H9zM5 15H4V4h11v1', 'stroke'],
     mark: ['0 0 24 24', 'M6 3h12v18l-6-4-6 4z', 'stroke'],
-    know: ['0 0 24 24', 'M12 3l8 9-8 9-8-9z', 'stroke'],
+    know: ['0 0 24 24', 'M2 5h6a4 4 0 0 1 4 4v11a3 3 0 0 0-3-3H2zM22 5h-6a4 4 0 0 0-4 4v11a3 3 0 0 1 3-3h7z', 'stroke'],
     skill: ['0 0 24 24', 'M13 3L5 13h6l-1 8 8-10h-6z', 'stroke'],
     doc: ['0 0 24 24', 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5', 'stroke'],
     // a link to a page on another ship: a box with an arrow out of it
     link: ['0 0 24 24', 'M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5', 'stroke'],
-    md: ['4 4 24 24', 'M20.7 6.7v9.9h3.8c-2.9 3-5.8 5.9-8.7 8.8-2.7-2.8-5.6-5.8-8.4-8.7h3.5V6.6c1.3.9 4.4 3.1 5 3.1.6 0 3.6-2.2 4.8-3z'],
+    // document type icons: crisp 24x24 line art, distinct per format
+    fodt: ['0 0 24 24', 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M8 11h8M8 14.5h8M8 18h5', 'stroke'],
+    fods: ['0 0 24 24', 'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM3 9h18M3 15h18M9 9v12', 'stroke'],
+    md: ['0 0 24 24', 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM7 15V9l3 3 3-3v6M17 9v6m-2-2l2 2 2-2', 'stroke'],
+    txt: ['0 0 24 24', 'M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM8 9h8M8 13h8M8 17h5', 'stroke'],
+    geojson: ['0 0 24 24', 'M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2zM9 4v14M15 6v14', 'stroke'],
+    gmi: ['0 0 24 24', 'M12 3l2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5z', 'stroke'],
+    hoon: ['0 0 24 24', 'M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16', 'stroke'],
     tex: ['4 4 24 24', 'M7.9 17.5H6.5v1.3h4.4v-1.3H9.6V11h.4c1.2 0 1.4.1 1.6 1h1.2l-.2-2.3H4.8l-.3 3.6h1.2v-.5c.2-1.7.3-1.8 1.8-1.8h.4v6.5zM15.8 21.1h-1.7v-2.8h.6c.7 0 .7 0 .7.9v.5h1.2v-4.1h-1.2v.5c0 .9 0 .9-.7.9h-.6v-2.4h1.6c1.5 0 1.6.4 1.7 1.8h1.2l-.3-3.2h-7v1.3h1v6.4h-1v1.3h7.1l.4-2.6h-1.3c0 1.1-.4 1.5-1.7 1.5zM21.7 17.6h-.5l1.5-2.2 1.5 2.2h-.3v1.1h3.6v-1.2H27c-.6 0-.6 0-.7-.2l-2.4-3.5 1.6-2.3c.2-.2.4-.6 1.1-.6h.5V9.6H24v1.2h.5l-.1.1-1.2 1.7-1.3-1.6h.3V9.6h-3.6V11h.5c.6 0 .6 0 .7.2l2.1 3.1-1.8 2.7-.3.3c-.2.2-.5.3-.8.3h-.5v1.2h3.2v-1.2z'],
     // an OpenSCAD model: a cube
     scad: ['0 0 24 24', 'M12 3l8 4.5v9L12 21l-8-4.5v-9zM12 12l8-4.5M12 12v9M12 12L4 7.5', 'stroke'],
@@ -71,6 +80,26 @@
     js: ['4 4 24 24', 'M11.4 10h2.7v7.6c0 3.4-1.6 4.6-4.3 4.6-.6 0-1.5-.1-2-.3l.3-2.2c.4.2.9.3 1.4.3 1.1 0 1.9-.5 1.9-2.4V10zm5.1 9.2c.7.4 1.9.8 3 .8 1.3 0 1.9-.5 1.9-1.3s-.6-1.2-2-1.7c-2-.7-3.3-1.8-3.3-3.6 0-2.1 1.7-3.6 4.6-3.6 1.4 0 2.4.3 3.1.6l-.6 2.2c-.5-.2-1.3-.6-2.5-.6s-1.8.5-1.8 1.2c0 .8.7 1.1 2.2 1.7 2.1.8 3.1 1.9 3.1 3.6 0 2-1.6 3.7-4.9 3.7-1.4 0-2.7-.4-3.4-.7l.6-2.3z'],
     file: ['250 150 700 700', 'M394.1 537.8h411.7v54.7H394.1v-54.7zm0-130.3H624v54.7H394.1v-54.7zm0-130.3h411.7v54.7H394.1v-54.7zm0 390.9H700v54.7H394.1v-54.7z'],
   };
+  // ── document types ───────────────────────────────────────────────────────
+  // Canonical list of document kinds for the + New popover, the Kind menu,
+  // and untitled document labels. Order: everyday documents first, then
+  // visual/structured formats, then web and code.
+  const DOC_TYPES = [
+    { kind: 'fodt',    ext: 'fodt',    name: 'Document',        icon: 'fodt',    group: 'Documents' },
+    { kind: 'fods',    ext: 'fods',    name: 'Spreadsheet',     icon: 'fods',    group: 'Documents' },
+    { kind: 'md',      ext: 'md',      name: 'Note / Markdown', icon: 'md',      group: 'Documents' },
+    { kind: 'text',    ext: 'txt',     name: 'Plain Text',      icon: 'txt',     group: 'Documents' },
+    { kind: 'geojson', ext: 'geojson', name: 'Map',             icon: 'geojson', group: 'Visual & Structured' },
+    { kind: 'scad',    ext: 'scad',    name: '3D Model',        icon: 'scad',    group: 'Visual & Structured' },
+    { kind: 'tex',     ext: 'tex',     name: 'LaTeX',           icon: 'tex',     group: 'Visual & Structured' },
+    { kind: 'gmi',     ext: 'gmi',     name: 'Gemtext',         icon: 'gmi',     group: 'Visual & Structured' },
+    { kind: 'html',    ext: 'html',    name: 'Web Page',        icon: 'html',    group: 'Web & Code' },
+    { kind: 'css',     ext: 'css',     name: 'Stylesheet',      icon: 'css',     group: 'Web & Code' },
+    { kind: 'js',      ext: 'js',      name: 'Script',          icon: 'js',      group: 'Web & Code' },
+    { kind: 'hoon',    ext: 'hoon',    name: 'Hoon Source',     icon: 'hoon',    group: 'Web & Code' },
+  ];
+  const docType = (k) => DOC_TYPES.find((d) => d.kind === k) || DOC_TYPES[2];
+  const docTypeLabel = (k) => { const d = docType(k); return d.name + ' (.' + d.ext + ')'; };
   const ico = (name) => {
     const k = ICON[name] ? name : 'file';
     if (ICON[k][2] === 'stroke')
@@ -402,6 +431,11 @@
     fitRo.observe(el);
     fitQ.add(el);
     fitKick();
+  };
+  const fitStop = (el) => {
+    fitRo.unobserve(el);
+    fitQ.delete(el);
+    delete el.dataset.full;
   };
   const st = (msg, ok = true) => {
     spinner.classList.remove('on');          // any plain status ends the spin

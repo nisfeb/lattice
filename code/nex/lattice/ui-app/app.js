@@ -2,9 +2,9 @@
 (function () {
 'use strict';
 // the served writer.js's hash (build-ui.mjs, 26-writer.js)
-const WRITER_H = '0v1.oeihn.h47ui.s0kd2.qk8a7.9s5i7';
+const WRITER_H = '0v2.mie1c.vgquf.of3v1.tflpb.l84nt';
 // and sheet.js's, the spreadsheet editor (26-writer.js)
-const SHEET_H = '0vn4nb7.a78dr.co17h.6mnuh.sls6l';
+const SHEET_H = '0v2.0tcad.o0071.vhf6k.1ndb0.qmdrm';
 // and map.js's, the map view (26-writer.js)
 const MAP_H = '0v2.qvi4q.9l1pi.jq76v.0pi55.tqmdd';
 // and scad.js's, the 3D pane of scad pages (26-scad.js)
@@ -842,11 +842,13 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     globe: ['0 0 24 24', 'M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18', 'stroke'],
     forum: ['0 0 24 24', 'M3 4h12v8H8l-3 3v-3H3zM18 9h3v8h-2v3l-3-3h-6v-2', 'stroke'],
     inbox: ['0 0 24 24', 'M3 13l3-8h12l3 8v6H3zM3 13h5l1 3h6l1-3h5', 'stroke'],
-    key: ['0 0 24 24', 'M4 15a4 4 0 1 0 8 0a4 4 0 1 0-8 0M11 12l9-9M16 7l3 3M14 9l2 2', 'stroke'],
+    key: ['0 0 24 24', 'M7 11V7a5 5 0 0 1 10 0v4M5 11h14a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2zM12 15v2', 'stroke'],
+    sliders: ['0 0 24 24', 'M4 7h16M4 17h16M9 4v6M15 14v6', 'stroke'],
+    down: ['0 0 24 24', 'M6 9l6 6 6-6', 'stroke'],
     tree: ['0 0 24 24', 'M4 5h6M4 5v14M4 12h5M4 19h5M12 12h8M12 19h8', 'stroke'],
     conflict: ['0 0 24 24', 'M12 3l10 18H2zM12 10v5M12 18h.01', 'stroke'],
     term: ['0 0 24 24', 'M4 17l6-5-6-5M12 19h8', 'stroke'],
-    gear: ['0 0 24 24', 'M9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1', 'stroke'],
+    gear: ['0 0 24 24', 'M9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z', 'stroke'],
     pen: ['0 0 24 24', 'M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z', 'stroke'],
     fplus: ['0 0 24 24', 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 10v6M9 13h6', 'stroke'],
     tpl: ['0 0 24 24', 'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM3 9h18M9 9v12', 'stroke'],
@@ -858,7 +860,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     fold: ['0 0 24 24', 'M7 15l5 5 5-5M7 9l5-5 5 5', 'stroke'],
     out: ['0 0 24 24', 'M7 17L17 7M8 7h9v9', 'stroke'],
     back: ['0 0 24 24', 'M17 7L7 17M16 17H7V8', 'stroke'],
-    list: ['0 0 24 24', 'M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01', 'stroke'],
+    list: ['0 0 24 24', 'M4 6h16M8 11h12M12 16h8M8 20h12', 'stroke'],
     hist: ['0 0 24 24', 'M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 3', 'stroke'],
     eye: ['0 0 24 24', 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0', 'stroke'],
     x: ['0 0 24 24', 'M6 6l12 12M18 6L6 18', 'stroke'],
@@ -876,11 +878,17 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     splitd: ['0 0 24 24', 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM3 12h18', 'stroke'],
     copy: ['0 0 24 24', 'M9 9h11v11H9zM5 15H4V4h11v1', 'stroke'],
     mark: ['0 0 24 24', 'M6 3h12v18l-6-4-6 4z', 'stroke'],
-    know: ['0 0 24 24', 'M12 3l8 9-8 9-8-9z', 'stroke'],
+    know: ['0 0 24 24', 'M2 5h6a4 4 0 0 1 4 4v11a3 3 0 0 0-3-3H2zM22 5h-6a4 4 0 0 0-4 4v11a3 3 0 0 1 3-3h7z', 'stroke'],
     skill: ['0 0 24 24', 'M13 3L5 13h6l-1 8 8-10h-6z', 'stroke'],
     doc: ['0 0 24 24', 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5', 'stroke'],
     link: ['0 0 24 24', 'M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5', 'stroke'],
-    md: ['4 4 24 24', 'M20.7 6.7v9.9h3.8c-2.9 3-5.8 5.9-8.7 8.8-2.7-2.8-5.6-5.8-8.4-8.7h3.5V6.6c1.3.9 4.4 3.1 5 3.1.6 0 3.6-2.2 4.8-3z'],
+    fodt: ['0 0 24 24', 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M8 11h8M8 14.5h8M8 18h5', 'stroke'],
+    fods: ['0 0 24 24', 'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM3 9h18M3 15h18M9 9v12', 'stroke'],
+    md: ['0 0 24 24', 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM7 15V9l3 3 3-3v6M17 9v6m-2-2l2 2 2-2', 'stroke'],
+    txt: ['0 0 24 24', 'M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM8 9h8M8 13h8M8 17h5', 'stroke'],
+    geojson: ['0 0 24 24', 'M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2zM9 4v14M15 6v14', 'stroke'],
+    gmi: ['0 0 24 24', 'M12 3l2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5z', 'stroke'],
+    hoon: ['0 0 24 24', 'M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16', 'stroke'],
     tex: ['4 4 24 24', 'M7.9 17.5H6.5v1.3h4.4v-1.3H9.6V11h.4c1.2 0 1.4.1 1.6 1h1.2l-.2-2.3H4.8l-.3 3.6h1.2v-.5c.2-1.7.3-1.8 1.8-1.8h.4v6.5zM15.8 21.1h-1.7v-2.8h.6c.7 0 .7 0 .7.9v.5h1.2v-4.1h-1.2v.5c0 .9 0 .9-.7.9h-.6v-2.4h1.6c1.5 0 1.6.4 1.7 1.8h1.2l-.3-3.2h-7v1.3h1v6.4h-1v1.3h7.1l.4-2.6h-1.3c0 1.1-.4 1.5-1.7 1.5zM21.7 17.6h-.5l1.5-2.2 1.5 2.2h-.3v1.1h3.6v-1.2H27c-.6 0-.6 0-.7-.2l-2.4-3.5 1.6-2.3c.2-.2.4-.6 1.1-.6h.5V9.6H24v1.2h.5l-.1.1-1.2 1.7-1.3-1.6h.3V9.6h-3.6V11h.5c.6 0 .6 0 .7.2l2.1 3.1-1.8 2.7-.3.3c-.2.2-.5.3-.8.3h-.5v1.2h3.2v-1.2z'],
     scad: ['0 0 24 24', 'M12 3l8 4.5v9L12 21l-8-4.5v-9zM12 12l8-4.5M12 12v9M12 12L4 7.5', 'stroke'],
     html: ['4 4 24 24', 'M8 15l6-5.6V12l-4.5 4 4.5 4v2.6L8 17v-2zm16 2.1l-6 5.6V20l4.6-4-4.6-4V9.3l6 5.6v2.2z'],
@@ -888,6 +896,22 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     js: ['4 4 24 24', 'M11.4 10h2.7v7.6c0 3.4-1.6 4.6-4.3 4.6-.6 0-1.5-.1-2-.3l.3-2.2c.4.2.9.3 1.4.3 1.1 0 1.9-.5 1.9-2.4V10zm5.1 9.2c.7.4 1.9.8 3 .8 1.3 0 1.9-.5 1.9-1.3s-.6-1.2-2-1.7c-2-.7-3.3-1.8-3.3-3.6 0-2.1 1.7-3.6 4.6-3.6 1.4 0 2.4.3 3.1.6l-.6 2.2c-.5-.2-1.3-.6-2.5-.6s-1.8.5-1.8 1.2c0 .8.7 1.1 2.2 1.7 2.1.8 3.1 1.9 3.1 3.6 0 2-1.6 3.7-4.9 3.7-1.4 0-2.7-.4-3.4-.7l.6-2.3z'],
     file: ['250 150 700 700', 'M394.1 537.8h411.7v54.7H394.1v-54.7zm0-130.3H624v54.7H394.1v-54.7zm0-130.3h411.7v54.7H394.1v-54.7zm0 390.9H700v54.7H394.1v-54.7z'],
   };
+  const DOC_TYPES = [
+    { kind: 'fodt',    ext: 'fodt',    name: 'Document',        icon: 'fodt',    group: 'Documents' },
+    { kind: 'fods',    ext: 'fods',    name: 'Spreadsheet',     icon: 'fods',    group: 'Documents' },
+    { kind: 'md',      ext: 'md',      name: 'Note / Markdown', icon: 'md',      group: 'Documents' },
+    { kind: 'text',    ext: 'txt',     name: 'Plain Text',      icon: 'txt',     group: 'Documents' },
+    { kind: 'geojson', ext: 'geojson', name: 'Map',             icon: 'geojson', group: 'Visual & Structured' },
+    { kind: 'scad',    ext: 'scad',    name: '3D Model',        icon: 'scad',    group: 'Visual & Structured' },
+    { kind: 'tex',     ext: 'tex',     name: 'LaTeX',           icon: 'tex',     group: 'Visual & Structured' },
+    { kind: 'gmi',     ext: 'gmi',     name: 'Gemtext',         icon: 'gmi',     group: 'Visual & Structured' },
+    { kind: 'html',    ext: 'html',    name: 'Web Page',        icon: 'html',    group: 'Web & Code' },
+    { kind: 'css',     ext: 'css',     name: 'Stylesheet',      icon: 'css',     group: 'Web & Code' },
+    { kind: 'js',      ext: 'js',      name: 'Script',          icon: 'js',      group: 'Web & Code' },
+    { kind: 'hoon',    ext: 'hoon',    name: 'Hoon Source',     icon: 'hoon',    group: 'Web & Code' },
+  ];
+  const docType = (k) => DOC_TYPES.find((d) => d.kind === k) || DOC_TYPES[2];
+  const docTypeLabel = (k) => { const d = docType(k); return d.name + ' (.' + d.ext + ')'; };
   const ico = (name) => {
     const k = ICON[name] ? name : 'file';
     if (ICON[k][2] === 'stroke')
@@ -1074,6 +1098,11 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     fitQ.add(el);
     fitKick();
   };
+  const fitStop = (el) => {
+    fitRo.unobserve(el);
+    fitQ.delete(el);
+    delete el.dataset.full;
+  };
   const st = (msg, ok = true) => {
     spinner.classList.remove('on');          // any plain status ends the spin
     status.textContent = msg;
@@ -1138,13 +1167,13 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   const ACTIONS = [];
   const action = (a) => { ACTIONS.push(a); };
   const actionHome = (id) => document.querySelector('[data-action="' + CSS.escape(id) + '"]');
-  const clickAction = (id, name, home, keys) => action({ id, name, home, keys,
+  const clickAction = (id, name, home, keys, when) => action({ id, name, home, keys, when,
     run: () => { const b = actionHome(id); if (b) b.click(); } });
 
   const PANES = {
     l: [['files', 'doc', 'Files', 'Ctrl+Shift+L'], ['know', 'know', 'Knowledge'],
       ['search', 'search', 'Search', 'Ctrl+Shift+F'], ['marks', 'mark', 'Bookmarks']],
-    r: [['page', 'gear', 'Page'], ['out', 'out', 'Outgoing links'],
+    r: [['page', 'sliders', 'Page'], ['out', 'out', 'Outgoing links'],
       ['back', 'back', 'Backlinks'], ['outline', 'list', 'Outline'],
       ['comments', 'comment', 'Comments'], ['hist', 'hist', 'History']],
   };
@@ -1205,10 +1234,36 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     }
   });
 
+  let knowForced = false;
+  let knowPopulated = false;
+  try { if (localStorage.latHasKnow === '1') knowPopulated = true; } catch {}
+  function knowShown() {
+    if (knowForced || knowPopulated) return true;
+    try { if (localStorage.latShowKnow === '1') return true; } catch {}
+    try { if (new URLSearchParams(location.search).get('view') === 'know') return true; } catch {}
+    return false;
+  }
+  function syncKnowTab() {
+    const b = document.querySelector('#ltabs [data-pt="know"]');
+    if (!b) return;
+    const show = knowShown();
+    b.hidden = !show;
+    if (!show && paneShows('l', 'know')) paneTab('l', 'files');
+  }
+  function setKnowPopulated(has) {
+    knowPopulated = !!has;
+    try { localStorage.latHasKnow = knowPopulated ? '1' : '0'; } catch {}
+    syncKnowTab();
+  }
+  function revealKnow() {
+    knowForced = true;
+    syncKnowTab();
+  }
   const TABKEY = { l: 'appLTab', r: 'appRTab' };
   const TABDEF = { l: 'files', r: 'page' };
   function paneTab(side, id) {
     if (!PANES[side].some((p) => p[0] === id)) id = TABDEF[side];
+    if (side === 'l' && id === 'know' && !knowShown()) id = TABDEF[side];
     for (const b of document.querySelectorAll('#' + side + 'tabs [data-pt]')) {
       const on = b.dataset.pt === id;
       b.classList.toggle('on', on);
@@ -1259,6 +1314,13 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       b.onclick = () => paneTab(side, b.dataset.pt);
     paneTab(side, localStorage[TABKEY[side]]);
   }
+  syncKnowTab();
+  window.addEventListener('storage', (e) => {
+    if (!e.key || e.key === 'latHasKnow') {
+      try { knowPopulated = localStorage.latHasKnow === '1'; } catch {}
+    }
+    if (!e.key || e.key === 'latShowKnow' || e.key === 'latHasKnow') syncKnowTab();
+  });
   $('treet').onclick = () => paneOpen('l');
   $('ctlt').onclick = () => paneOpen('r');
   paintPanes();
@@ -1307,7 +1369,54 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     sync();
   }
 
-  window.latShell = { paneTab, paneOpen, ribbonAdd, drawer };
+  {
+    const tipEl = document.createElement('div');
+    tipEl.id = 'lattip';
+    tipEl.className = 'lattip';
+    tipEl.setAttribute('role', 'tooltip');
+    tipEl.hidden = true;
+    document.body.append(tipEl);
+    let tipTimer = 0;
+    let tipFor = null;
+    const tipHide = () => { clearTimeout(tipTimer); tipFor = null; tipEl.hidden = true; };
+    const tipPlace = (el) => {
+      const txt = el.getAttribute('data-tip') || el.title;
+      if (!txt || !el.isConnected) { tipHide(); return; }
+      tipEl.textContent = txt;
+      tipEl.hidden = false;
+      const r = el.getBoundingClientRect();
+      const tw = tipEl.offsetWidth, th = tipEl.offsetHeight;
+      const inRib = !!el.closest('#ribbon');
+      let x = inRib ? r.right + 8 : r.left + (r.width - tw) / 2;
+      let y = inRib ? r.top + (r.height - th) / 2 : r.bottom + 6;
+      if (!inRib && y + th > innerHeight - 4) y = r.top - th - 6;
+      x = Math.max(6, Math.min(x, innerWidth - tw - 6));
+      y = Math.max(6, Math.min(y, innerHeight - th - 6));
+      tipEl.style.left = Math.round(x) + 'px';
+      tipEl.style.top = Math.round(y) + 'px';
+    };
+    const tipTarget = (e) => e.target && e.target.closest
+      && e.target.closest('.sbtn[title], .newcta[title], .tpath[title]');
+    document.addEventListener('pointerover', (e) => {
+      if (e.pointerType === 'touch') return;
+      const el = tipTarget(e);
+      if (!el || el === tipFor) return;
+      tipHide();
+      tipFor = el;
+      tipTimer = setTimeout(() => { if (tipFor === el) tipPlace(el); }, 160);
+    });
+    document.addEventListener('pointerout', (e) => {
+      if (tipFor && (!e.relatedTarget || !tipFor.contains(e.relatedTarget))) tipHide();
+    });
+    document.addEventListener('focusin', (e) => {
+      const el = tipTarget(e);
+      if (el && el.matches && el.matches(':focus-visible')) { tipFor = el; tipPlace(el); }
+    });
+    for (const ev of ['focusout', 'pointerdown', 'keydown', 'scroll'])
+      addEventListener(ev, tipHide, true);
+  }
+
+  window.latShell = { paneTab, paneOpen, ribbonAdd, drawer, knowShown, syncKnowTab, setKnowPopulated, revealKnow };
 
 // ── src/15-dialog.js ──────────────────────────────────────────────────────
   let dlg, dlgMsg, dlgIn, dlgSel, dlgOpts, dlgKind;
@@ -1327,14 +1436,20 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     dlg.hidden = false;
     return new Promise((res) => { dlgDone = res; });
   };
-  const ask = (msg, value, okLabel) => {
+  const ask = (msg, value, okLabel, selectLeaf = false) => {
     dlgSel.hidden = true;
     dlgIn.hidden = false;
     dlgKind.hidden = true;
     dlgIn.value = value || '';
     const p = dlgOpen(msg, okLabel);
     dlgIn.focus();
-    dlgIn.setSelectionRange(dlgIn.value.length, dlgIn.value.length);
+    const len = dlgIn.value.length;
+    if (selectLeaf && len) {
+      const cut = dlgIn.value.lastIndexOf('/');
+      dlgIn.setSelectionRange(cut >= 0 ? cut + 1 : 0, len);
+    } else {
+      dlgIn.setSelectionRange(len, len);
+    }
     return p;
   };
   const NO_NAME = 'that name has nothing to go by — use at least one letter or digit.';
@@ -1365,11 +1480,11 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       note = NO_NAME + ' ';
     }
   };
-  const askName = async (msg, value, okLabel) => {
+  const askName = async (msg, value, okLabel, selectLeaf = false) => {
     let seed = value || '';
     let note = '';
     for (;;) {
-      const raw = await ask(note + msg, seed, okLabel);
+      const raw = await ask(note + msg, seed, okLabel, selectLeaf);
       if (raw === null) return null;
       const name = raw.trim().replace(/^\/+|\/+$/g, '');
       if (!name) return null;
@@ -1493,7 +1608,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   let deletedHere = null;
   const DELETED_NOTE = 'this page was deleted elsewhere — save to recreate it';
   let mode = 'pages';      // 'know' while a memory is in front (95-know.js)
-  window.__latUnsaved = () => !writerSync() || dirty === true
+  window.__latUnsaved = () => (wrLive() && wr.editing && wr.editing())
+    || !writerSync() || dirty === true
     || allTabs().some((t) => t !== activeTab && t.snap && t.snap.dirty)
     || skUnsaved();
   let everTyped = false;
@@ -2276,6 +2392,24 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       : r.key === from ? { kind, key: to }
       : r.key.startsWith(from + '/') ? { kind, key: to + r.key.slice(from.length) } : r)));
   }
+  function remapMovedPath(p, oldPath, newPath) {
+    if (p === oldPath) return newPath;
+    if (oldPath.endsWith('/dir-index') && newPath.endsWith('/dir-index')) {
+      const od = oldPath.slice(0, -'/dir-index'.length);
+      const nd = newPath.slice(0, -'/dir-index'.length);
+      if (p.startsWith(od + '/')) return nd + p.slice(od.length);
+    }
+    return null;
+  }
+  function tabsRemapGrub(ship, oldPath, newPath) {
+    let hit = false;
+    for (const t of allTabs()) {
+      if (t.kind !== 'grub' || t.ship !== ship || !t.key) continue;
+      const np = remapMovedPath(t.key, oldPath, newPath);
+      if (np) { t.key = np; hit = true; }
+    }
+    if (hit) tabsChanged();
+  }
 
   function recentsGet() {
     let v = null;
@@ -2677,7 +2811,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     sbtn('id="tmenu" data-action="tmenu" aria-haspopup="menu"', 'dots', 'Page menu') +
     `<span id="tholder" hidden>
   <input id="pname" autocomplete="off" spellcheck="false">
-  <select id="pkind">${KINDS.map((k) => `<option value="${k}">${k}</option>`).join('')}</select>
+  <select id="pkind">${KINDS.map((k) => `<option value="${k}">${docTypeLabel(k)}</option>`).join('')}</select>
   <!-- LaTeX conversion runs on the user's own machine (71-latex.js); the
        page menu's Convert to HTML clicks this -->
   <button type="button" id="texconv" hidden>convert to html</button>
@@ -2690,13 +2824,134 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
   $('tback').onclick = () => tabBack();
   $('tfwd').onclick = () => tabFwd();
+  let titleEditEl = null;
+  let titleEditTab = null;
+  let titleEditCancel = null;
+  let titleEditSame = null;
+  function titleEditClose(refocus = false) {
+    if (!titleEditEl) return;
+    titleEditEl.remove();
+    titleEditEl = null;
+    titleEditTab = null;
+    titleEditCancel = null;
+    titleEditSame = null;
+    const p = $('tpath');
+    p.hidden = false;
+    if (refocus && p.isConnected) p.focus();
+  }
+  function startTitleEdit() {
+    if (!docFront() || grubPath || viewingRev !== null) return;
+    if (current && mode !== 'know' && linkOf(current)) return;
+    const isFolder = curFolder !== null;
+    const isUnsaved = !current && !isFolder && nameable();
+    const isKnow = mode === 'know' && !!current;
+    if (!isFolder && !isUnsaved && !current) return;
+    if (titleEditEl) return;
+    const t = activeTab;
+    const origCurrent = current;
+    const origFolder = curFolder;
+    const origMode = mode;
+    const origGrub = grubPath;
+    const origSeq = typeof openSeq === 'number' ? openSeq : null;
+    const sameDoc = () => {
+      if (activeTab !== t || grubPath !== origGrub || mode !== origMode || viewingRev !== null) return false;
+      if (origSeq !== null && openSeq !== origSeq) return false;
+      if (isFolder) return curFolder === origFolder;
+      if (isUnsaved) return curFolder === null && (current === null || origSeq !== null);
+      return curFolder === null && current === origCurrent;
+    };
+    const p = $('tpath');
+    const fullShown = isUnsaved
+      ? ((pname.value || '').trim() ? displayPath(pname.value.trim()) : '')
+      : isKnow ? origCurrent : displayPath(isFolder ? origFolder : origCurrent);
+    const cut = fullShown.lastIndexOf('/');
+    const dir = cut > 0 ? fullShown.slice(0, cut) : '';
+    const leaf = cut >= 0 ? fullShown.slice(cut + 1) : fullShown;
+    if (isUnsaved) clearTimeout(autoTimer);
+    const wrap = document.createElement('span');
+    wrap.id = 'tpath-edit';
+    wrap.className = 'tpathed';
+    if (dir) {
+      const pre = document.createElement('span');
+      pre.className = 'tdir';
+      pre.textContent = dir + '/';
+      wrap.append(pre);
+    }
+    const inp = document.createElement('input');
+    inp.id = 'tpath-in';
+    inp.className = 'tpath-in';
+    inp.type = 'text';
+    inp.autocomplete = 'off';
+    inp.spellcheck = false;
+    inp.value = leaf;
+    inp.placeholder = isFolder ? 'Folder name' : 'Untitled ' + docType(pkind.value).name.split(' / ')[0];
+    inp.setAttribute('aria-label', isFolder ? 'Folder name' : 'Document title');
+    wrap.append(inp);
+    let done = false;
+    const cancel = (refocus = true) => {
+      if (done) return;
+      done = true;
+      titleEditClose(refocus);
+      if (isUnsaved && dirty && sameDoc()) autosave();
+    };
+    const commit = async () => {
+      if (done) return;
+      done = true;
+      const rawTrim = inp.value.trim();
+      const rooted = rawTrim.startsWith('/');
+      const raw = rawTrim.replace(/^\/+|\/+$/g, '');
+      titleEditClose(false);
+      if (!sameDoc()) return;
+      if (!raw || (!rooted && raw === leaf)) {
+        if (isUnsaved && dirty && sameDoc()) autosave();
+        return;
+      }
+      const typed = rooted || raw.includes('/') ? raw : (dir ? dir + '/' + raw : raw);
+      const rn = realName(typed);
+      if (!rn) {
+        st(NO_NAME, false);
+        if (isUnsaved && dirty && sameDoc()) autosave();
+        return;
+      }
+      if (isUnsaved) {
+        await nameFirstApply(t, rn);
+      } else if (isFolder) {
+        if (rn.name !== origFolder || !sameDnames(origFolder, rn)) await renameFolderTo(origFolder, rn);
+      } else if (isKnow) {
+        if (rn.name !== origCurrent) await renameKnowTo(origCurrent, rn.name);
+      } else {
+        const from = origCurrent;
+        if (rn.name === from && sameDnames(from, rn)) return;
+        const mv = await movePage(from, rn.name, rn);
+        if (mv) {
+          const sameDir = (from.includes('/') ? from.slice(0, from.lastIndexOf('/')) : '')
+            === (rn.name.includes('/') ? rn.name.slice(0, rn.name.lastIndexOf('/')) : '');
+          st((sameDir ? 'renamed to ' : 'moved to ') + (rn.dname || rn.name) + (mv.offline ? ' offline' : ''));
+          if (mode !== 'know' && !grubPath && (current === from || current === rn.name)) openPage(rn.name);
+        }
+      }
+    };
+    inp.onkeydown = (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); commit(); }
+      else if (e.key === 'Escape') { e.preventDefault(); cancel(true); }
+    };
+    inp.onblur = () => commit();
+    p.hidden = true;
+    p.after(wrap);
+    titleEditEl = wrap;
+    titleEditTab = t;
+    titleEditCancel = cancel;
+    titleEditSame = sameDoc;
+    inp.focus();
+    inp.select();
+  }
   $('tpath').onclick = () => {
     if (!docFront()) return;
-    if (isMobile()) nameSheet(); else $('mv').click();
+    if (isMobile()) nameSheet(); else startTitleEdit();
   };
   clickAction('tback', 'Back', 'Tab header', 'Alt+Left');
   clickAction('tfwd', 'Forward', 'Tab header', 'Alt+Right');
-  clickAction('tpath', 'Move or rename', 'Tab header');
+  clickAction('tpath', 'Rename document', 'Tab header');
   clickAction('edit', 'Edit', 'Tab header', 'Ctrl+E');
   clickAction('read', 'Read', 'Tab header', 'Ctrl+E');
   clickAction('tmenu', 'Page menu', 'Tab header');
@@ -2733,14 +2988,38 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }, true);
 
   function paintPath() {
+    if (titleEditCancel && (titleEditTab !== activeTab || !titleEditSame())) titleEditCancel(false);
     const tool = !docFront();
     const v = tool ? TAB_KINDS[activeTab.kind].label(activeTab) : (pname.value || '').trim();
     const shown = !tool && v && mode !== 'know' && !grubPath && !linkOf(v) ? displayPath(v) : v;
     const p = $('tpath');
     p.disabled = tool;
-    fitName(p, shown || 'no page open');
+    if (!tool && !v && !grubPath && mode !== 'know' && curFolder === null) {
+      fitStop(p);
+      const untitled = 'Untitled ' + docType(pkind.value).name.split(' / ')[0];
+      p.textContent = untitled;
+      p.classList.add('muted');
+      p.title = 'Click to name this document · ' + docTypeLabel(pkind.value);
+      return;
+    }
+    if (!tool && shown && shown.includes('/') && !isMobile()) {
+      fitStop(p);
+      const cut = shown.lastIndexOf('/');
+      p.textContent = '';
+      const dir = document.createElement('span');
+      dir.className = 'tdir';
+      dir.textContent = shown.slice(0, cut + 1);
+      const leaf = document.createElement('span');
+      leaf.className = 'tname';
+      leaf.textContent = shown.slice(cut + 1);
+      p.append(dir, leaf);
+    } else {
+      fitName(p, shown || 'no page open');
+    }
     p.classList.toggle('muted', !v);
-    p.title = v && !tool ? (shown !== v ? shown + ' (' + v + ')' : v) + ' · ' + (pkind.value || '') : '';
+    p.title = v && !tool
+      ? (shown !== v ? shown + ' (' + v + ')' : shown) + ' · ' + docTypeLabel(pkind.value)
+      : '';
   }
   pname.addEventListener('input', paintPath);
   pkind.addEventListener('change', paintPath);
@@ -2752,6 +3031,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     $('ws').classList.toggle('grubfront', !!activeTab && activeTab.kind === 'grub');
     if (pmenuEl && pmenuTab !== activeTab) pmenuClose();
     if (nsheet && nsheetTab !== activeTab) nsheetClose();
+    if (titleEditCancel && (titleEditTab !== activeTab || !titleEditSame())) titleEditCancel(false);
     for (const [id, st_] of [['tback', 'back'], ['tfwd', 'fwd']]) {
       const off = !activeTab || !activeTab[st_].length;
       const b = $(id);
@@ -2793,7 +3073,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       st(ok ? 'name copied: ' + name : 'could not copy ' + name, ok);
     });
     if (current || curFolder || nameable())
-      btn('rename', 'Move or rename', () => $('mv').click());
+      btn('rename', 'Rename', () => $('mv').click());
     const r = $('tpath').getBoundingClientRect();
     m.style.top = r.bottom + 4 + 'px';
     document.body.append(m);
@@ -2886,12 +3166,15 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       sub.className = 'tsub';
       sub.hidden = true;
       for (const k of KINDS) {
+        const d = docType(k);
         const b = document.createElement('button');
         b.type = 'button';
+        b.className = 'kopt';
         b.setAttribute('role', 'menuitemradio');
         b.setAttribute('aria-checked', k === pkind.value ? 'true' : 'false');
         b.dataset.kind = k;
-        b.textContent = k;
+        b.innerHTML = ico(d.icon) + '<span></span>';
+        b.lastChild.textContent = docTypeLabel(k);
         b.onclick = () => {
           pmenuClose();
           if (pkind.value === k) return;
@@ -3268,14 +3551,16 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   function editorGo(href) {
     let u;
     try { u = new URL(href, location.href); } catch { return null; }
-    if (u.origin !== location.origin || !/^\/apps\/lattice\/(app|edit)\/?$/.test(u.pathname)) return null;
+    if (u.origin !== location.origin || !/^\/apps\/lattice\/(app|edit|rune)\/?$/.test(u.pathname)) return null;
     const q = u.searchParams;
+    if (/^\/apps\/lattice\/rune\/?$/.test(u.pathname) && q.get('ui') === 'rune') return ['top', u.href];
     return q.get('grub') ? ['grub', q.get('grub'), q.get('ship') || null]
       : q.get('view') === 'know' ? ['know', q.get('key') || '', null]
         : q.get('name') ? ['page', q.get('name'), null]
           : q.get('into') ? ['into', q.get('into')] : ['shell'];
   }
   async function editorOpen(go) {
+    if (go[0] === 'top') { location.assign(go[1]); return; }
     if (go[0] === 'into') {
       if (!(await docTab())) return;
       if (nodes.some((n) => !n.page && n.path === go[1])) selectFolder(go[1]);
@@ -3531,8 +3816,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
 
   let paletteOpen = () => {};
 
-  ribbonAdd({ id: 'brief', icon: 'cal', name: "Today's brief", run: (ev) => openBrief(ev) });
-  ribbonAdd({ id: 'browser', icon: 'globe', name: 'Browser', run: () => browseIn() });
+  ribbonAdd({ id: 'brief', icon: 'cal', name: "Today's page", run: (ev) => openBrief(ev) });
   ribbonAdd({ id: 'forum', icon: 'forum', name: 'Forum', run: () => toolOpen('forum') });
   ribbonAdd({ id: 'inbox', icon: 'inbox', name: 'Inbox', run: () => toolOpen('inbox') });
   ribbonAdd({ id: 'access', icon: 'key', name: 'Access & groups', run: () => toolOpen('access') });
@@ -3996,8 +4280,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     : /office:mimetype="application\/vnd\.oasis\.opendocument\.spreadsheet/.test(t.slice(0, 8192)) || /<office:spreadsheet[\s>]/.test(t) ? 'fods' : 'fodt');
   let wr = null, wrSeq = 0, wrQ = false;
   const wrLoad = {}, wrHosts = {};
-  let wrDoc = 0, wrFor = null;
-  const writerNewDoc = () => { wrDoc++; };
+  let wrDoc = 0, wrFor = null, wrFocusNext = null;
+  const wrFocusMatches = (doc) => !!wrFocusNext && wrFocusNext.tab === doc.tab && wrFocusNext.n === doc.n && wrFocusNext.k === doc.k;
+  const writerNewDoc = () => { wrDoc++; wrFocusNext = null; };
   const wrSrc = new Map();     // page -> why it shows as XML
   const wrKey = () => current || '';
   const richHere = () => (mode !== 'know' && !grubPath && curFolder === null && isRich(pkind.value) ? pkind.value : '');
@@ -4096,7 +4381,12 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const body = src.value, ed = !src.readOnly && viewingRev === null && !kept;
     wrShow(true);
     const doc = { tab: activeTab, n: wrDoc, k };
-    if (wr && wrFor && wrFor.tab === doc.tab && wrFor.n === doc.n && wrFor.k === k && wr.base() === body) { wrBox(k); return wr.setEditable(ed); }
+    if (wr && wrFor && wrFor.tab === doc.tab && wrFor.n === doc.n && wrFor.k === k && wr.base() === body) {
+      wrBox(k);
+      const r = wr.setEditable(ed);
+      if (wrFocusNext) { const f = wrFocusMatches(doc); wrFocusNext = null; if (f && wr.focus) wr.focus(); }
+      return r;
+    }
     if (wr && wrFor && wrFor.tab === doc.tab && wrFor.n === doc.n && wrFor.k === k && wr.update && wr.update(body) !== false) {
       wrBox(k);
       return wr.setEditable(ed);
@@ -4107,13 +4397,19 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     Promise.all([writerReady(k), k === 'geojson' ? tileStatus() : null]).then(([LW, tiles]) => {
       if (my !== wrSeq || src.value !== body || richHere() !== k || writerSourceOn()) return;
       const opts = { text: body, editable: ed, name: current, cur: () => src.value, onChange: writerChanged,
-        onText: (t) => { src.value = t; edited(); }, onRefuse: (e) => { wrSaid = true; wrWhy = 'not saved: ' + e; st(wrWhy, false); } };
+        onText: (t) => { src.value = t; edited(); flushFresh(); }, onEditEnd: () => flushFresh(),
+        onRefuse: (e) => { wrSaid = true; wrWhy = 'not saved: ' + e; st(wrWhy, false); } };
       if (k === 'geojson') Object.assign(opts, { onText: mapWrite, undo: () => mapUndo(false), redo: () => mapUndo(true),
         tiles, layer: mapLayer, md: (t) => mdToHtml(String(t)), openSettings: () => latOpenSettings('maps'),
         openPage: (n) => openPage(String(n)) });
       const c = LW.mount(wrBox(k), opts);
-      if (c.error) { wrSrc.set(wrKey(), c.error); writerApply(); } else { wr = c; wrFor = doc; }
-    }, () => { if (my === wrSeq) wrBox(k, 'The ' + RICH[k].ed + ' did not load. Source in the page menu shows the XML.'); });
+      if (c.error) { wrFocusNext = null; wrSrc.set(wrKey(), c.error); writerApply(); } else {
+        wr = c; wrFor = doc;
+        const wantFocus = wrFocusMatches(doc);
+        wrFocusNext = null;
+        if (wantFocus && c.focus) c.focus();
+      }
+    }, () => { if (my === wrSeq) { wrFocusNext = null; wrBox(k, 'The ' + RICH[k].ed + ' did not load. Source in the page menu shows the XML.'); } });
   }
   function writerChanged() {
     dirty = everTyped = true;
@@ -4137,6 +4433,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     wr = null;
   }
   function writerOff() {
+    wrFocusNext = null;
     writerSync();
     writerDrop();
     for (const o of Object.keys(wrHosts)) wrHosts[o].replaceChildren();
@@ -4146,6 +4443,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     writerSync();
     if (on) wrSrc.set(wrKey(), ''); else wrSrc.delete(wrKey());
     writerApply();
+    flushFresh();
   }
   function kindSwitchOk(to) {
     const t = src.value.trim();
@@ -4156,8 +4454,13 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
   const kindBack = () => curKind || richOf(src.value.trim()) || 'md';
   async function writerBlank(k = 'fodt') {
-    try { src.value = (await writerReady(k)).blank; } catch { st('the ' + RICH[k].ed + ' did not load', false); return false; }
+    const tab = activeTab, n = wrDoc;
+    let LW;
+    try { LW = await writerReady(k); } catch { st('the ' + RICH[k].ed + ' did not load', false); return false; }
+    if (activeTab !== tab || wrDoc !== n || richHere() !== k) return false;
+    src.value = LW.blank;
     wrSrc.delete(wrKey());
+    wrFocusNext = { tab, n, k };
     render();
     return true;
   }
@@ -5918,10 +6221,12 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     connectedCallback() {
       this.innerHTML = `
 <aside class="tree" id="tree">
+  <div class="newrow">
+    <button type="button" id="newfile" class="newcta" data-action="newfile" aria-haspopup="menu" aria-expanded="false" title="New document" aria-label="New document">${ico('plus')}<span>New</span>${ico('down')}</button>
+  </div>
   <div class="ptool" role="toolbar" aria-label="Files">
     ${sbtn('id="qopen" data-action="qopen"', 'qopen', 'Open a page', 'Ctrl+O')}
     <div class="newbtns">
-      ${sbtn('id="newfile" data-action="newfile"', 'plus', 'New page')}
       ${sbtn('id="newfolder" data-action="newfolder"', 'fplus', 'New folder')}
       ${sbtn('id="newtmpl" data-action="newtmpl"', 'tpl', 'New from template')}
       ${sbtn('id="upfiles" data-action="upfiles"', 'upload', 'Upload files')}
@@ -5972,6 +6277,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       }
     }
     if (!lastRev && typeof d.since === 'string') noteRev(d.since);
+    if (typeof d.has_know === 'boolean' && typeof setKnowPopulated === 'function') setKnowPopulated(d.has_know);
     const first = !nodes.length;
     nodes = d.nodes;
     if (scadG) scadG.forget();
@@ -6261,7 +6567,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       ...nodes.filter((n) => !n.page).map((n) => n.path)])]);
     renderTree();
   };
-  for (const [id, name] of [['newfile', 'New page'], ['newfolder', 'New folder'],
+  for (const [id, name] of [['newfile', 'New document'], ['newfolder', 'New folder'],
     ['newtmpl', 'New from template'], ['upfiles', 'Upload files'], ['updir', 'Upload a folder'],
     ['tsort', 'Flip sort order'], ['tcoll', 'Collapse all folders']])
     clickAction(id, name, 'Files toolbar');
@@ -6348,7 +6654,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   const setCtlLabels = () => {
     const t = mode === 'know' ? 'memory' : curFolder ? 'folder' : 'page';
     $('del').textContent = 'delete ' + t;
-    $('mv').textContent = t === 'page' ? 'move / rename' : 'move / rename ' + t;
+    $('mv').textContent = t === 'page' ? 'rename' : 'rename ' + t;
   };
 
   async function pickFolder(path) {
@@ -6567,7 +6873,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       item('share', 'Share\u2026', () => knowShareOpen(t));
     } else if (t.kind === 'page') {
       item('link', 'Copy link', () => copyLink(pageUrb(t.path)));
-      item('mv', 'Rename / move', () => askMovePage(t.path));
+      item('mv', 'Rename', () => askMovePage(t.path));
       item('pdf', 'Export PDF', () => exportPagePdf(t.path));
       item('del', 'Delete', () => treeDelete(row));
     } else if (t.kind === 'folder') {
@@ -6580,7 +6886,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
         const sec = $('sharesec');
         if (sec && sec.scrollIntoView) sec.scrollIntoView({ block: 'nearest' });
       });
-      item('mv', 'Rename / move', () => moveFolder(t.path));
+      item('mv', 'Rename', () => moveFolder(t.path));
       item('del', 'Delete', () => treeDelete(row));
     } else {
       item('link', 'Copy link', () => copyLink(swmUrb(t.it)));
@@ -6827,7 +7133,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       return;
     }
     if (d.link) { linkSeen(name, true); linkStale.delete(name); linkCf.delete(name); }
-    if (painted && src.value !== shown) {
+    const wrEd = wrLive() && wr.editing && wr.editing();
+    if (painted && (src.value !== shown || dirty || wrEd)) {
       if (current === name && typeof d.comments === 'boolean') cmtShow(name, d.comments);
       reconcileFresh(name, shown, d);
       return true;
@@ -6910,18 +7217,137 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     return 'inbox/' + d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
       + '-' + p(Math.floor(Math.random() * 10000), 4);
   };
-  async function newBlank({ newTab = false, kind = 'md' } = {}) {
+  async function newBlank({ newTab = false, kind = 'md', into = '' } = {}) {
     if (newTab) await openIn('page', '', { newTab: true });
     else if (!(await docTab()) || !(await guardDirty())) return;
-    else blankPage('');
+    else blankPage(into);
     if (!activeTab || activeTab.kind !== 'page' || activeTab.key || current !== null) return;
     if (kind !== 'md') {
       pkind.value = kind;
-      if (isRich(kind) && !(await writerBlank(kind))) return;
-      if (kind === 'scad' && !(await scadBlank())) return;
+      paintPath();
+      refreshTexButton();
+      if (isRich(kind)) { if (!(await writerBlank(kind))) return; }
+      else if (kind === 'scad') { if (!(await scadBlank())) return; }
+      else render();
     }
-    src.focus();
+    if (!isRich(kind)) src.focus();
   }
+
+  let newMenuEl = null;
+  let newMenuAnchor = null;
+  function closeNewMenu(refocus = false) {
+    if (!newMenuEl) return;
+    newMenuEl.remove();
+    newMenuEl = null;
+    const a = newMenuAnchor;
+    newMenuAnchor = null;
+    if (a) {
+      a.setAttribute('aria-expanded', 'false');
+      if (refocus && a.isConnected) a.focus();
+    }
+  }
+  function openNewMenu(anchor, { newTab = false, into = '' } = {}) {
+    if (newMenuEl && newMenuAnchor === anchor) { closeNewMenu(true); return; }
+    closeNewMenu(false);
+    const m = document.createElement('div');
+    m.id = 'newmenu';
+    m.className = 'dtmenu newpop';
+    m.setAttribute('role', 'menu');
+    m.setAttribute('aria-label', 'Create new');
+    let lastGroup = '';
+    for (const d of DOC_TYPES) {
+      if (d.group !== lastGroup) {
+        lastGroup = d.group;
+        const g = document.createElement('div');
+        g.className = 'newgrp';
+        g.setAttribute('role', 'presentation');
+        g.textContent = d.group;
+        m.append(g);
+      }
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'newopt';
+      b.setAttribute('role', 'menuitem');
+      b.dataset.newKind = d.kind;
+      const ic = document.createElement('span');
+      ic.className = 'newic newic-' + d.icon;
+      ic.innerHTML = ico(d.icon);
+      const lbl = document.createElement('span');
+      lbl.className = 'newlbl';
+      const nm = document.createElement('span');
+      nm.className = 'newname';
+      nm.textContent = d.name;
+      const ext = document.createElement('span');
+      ext.className = 'newext';
+      ext.textContent = '(.' + d.ext + ')';
+      lbl.append(nm, ' ', ext);
+      b.append(ic, lbl);
+      b.onclick = () => { closeNewMenu(false); newBlank({ newTab, kind: d.kind, into }); };
+      m.append(b);
+    }
+    const sep = document.createElement('div');
+    sep.className = 'newsep';
+    sep.setAttribute('role', 'separator');
+    m.append(sep);
+    for (const [act, icon, name, run] of [
+      ['folder', 'fplus', 'New Folder', () => newFolder()],
+      ['template', 'tpl', 'From Template\u2026', () => newFromTemplate()],
+    ]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'newopt newact';
+      b.setAttribute('role', 'menuitem');
+      b.dataset.newAct = act;
+      const ic = document.createElement('span');
+      ic.className = 'newic';
+      ic.innerHTML = ico(icon);
+      const nm = document.createElement('span');
+      nm.className = 'newname';
+      nm.textContent = name;
+      b.append(ic, nm);
+      b.onclick = () => { closeNewMenu(false); run(); };
+      m.append(b);
+    }
+    m.onkeydown = (e) => {
+      const bs = [...m.querySelectorAll('button[role=menuitem]')];
+      const i = bs.indexOf(document.activeElement);
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        bs[(i + (e.key === 'ArrowDown' ? 1 : bs.length - 1)) % bs.length].focus();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        if (bs[0]) bs[0].focus();
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        if (bs.length) bs[bs.length - 1].focus();
+      } else if (e.key === 'Escape' || e.key === 'Tab') {
+        e.preventDefault();
+        closeNewMenu(true);
+      }
+    };
+    m.style.visibility = 'hidden';
+    document.body.append(m);
+    const r = anchor ? anchor.getBoundingClientRect() : { left: 16, bottom: 48, top: 12 };
+    const w = m.offsetWidth, h = m.offsetHeight;
+    let top = r.bottom + 6;
+    if (top + h > innerHeight - 8) top = Math.max(8, r.top - h - 6);
+    const left = Math.max(8, Math.min(r.left, innerWidth - w - 8));
+    m.style.left = Math.round(left) + 'px';
+    m.style.top = Math.round(top) + 'px';
+    m.style.visibility = '';
+    newMenuEl = m;
+    newMenuAnchor = anchor || null;
+    if (anchor) anchor.setAttribute('aria-expanded', 'true');
+    const first = m.querySelector('button[role=menuitem]');
+    if (first) first.focus();
+  }
+  addEventListener('mousedown', (e) => {
+    if (newMenuEl && !newMenuEl.contains(e.target)
+      && (!newMenuAnchor || !newMenuAnchor.contains(e.target))) closeNewMenu(false);
+  }, true);
+  addEventListener('keydown', (e) => {
+    if (newMenuEl && e.key === 'Escape') { e.preventDefault(); closeNewMenu(true); }
+  });
   const startable = async (name) => {
     if (!validName(name) || linkOf(name) || nodes.some((n) => !n.page && n.path === name)) return false;
     if (!knowHave) await loadKnow();
@@ -7089,6 +7515,12 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   };
   async function save(kindOverride, fixed, drawn = 0, auto = false) {
     if (!fixed && !writerSync()) return;
+    if (!fixed && current && mode !== 'know' && !grubPath
+        && (freshReconciling.has(current) || (freshPending.get(current) && freshPending.get(current).d))) {
+      const name0 = current, hadHold = casHold.has(name0);
+      await flushFresh(name0, true);
+      if (current !== name0 || (!hadHold && casHold.has(name0))) return;
+    }
     if (!fixed && curFolder) { st('folder selected — open a page to edit', false); return; }
     if (!fixed && viewingRev !== null) { st('viewing rev ' + viewingRev + ' — use restore', false); return; }
     const typed = pname.value.trim();
@@ -7331,18 +7763,44 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   const shipText = new Map();
   const freshPending = new Map();
   const paintRev = new Map();
-  async function reconcileFresh(name, painted, d) {
+  const freshReconciling = new Map();
+  function flushFresh(name = current, flushed = false) {
+    if (!name || current !== name || mode === 'know' || grubPath) return Promise.resolve();
+    if (freshReconciling.has(name)) return freshReconciling.get(name);
+    const fp = freshPending.get(name);
+    if (!fp || !fp.d) return Promise.resolve();
+    if (wrLive() && wr.editing && wr.editing()) return Promise.resolve();
+    if (!flushed && dirty && src.value === fp.body) return Promise.resolve();
+    const p = reconcileFresh(name, fp.body, fp.d, flushed).finally(() => {
+      if (freshReconciling.get(name) === p) freshReconciling.delete(name);
+    });
+    freshReconciling.set(name, p);
+    return p;
+  }
+  async function reconcileFresh(name, painted, d, flushed = false) {
     freshPending.delete(name);
     if (await offGet(name)) return;
     if (!d || typeof d.body !== 'string' || typeof painted !== 'string') return;
     if (current !== name || mode === 'know' || grubPath) return;
-    if (wrLive() && wr.editing && wr.editing()) return;
+    if (wrLive() && wr.editing && wr.editing()) {
+      if (d.body === (painted || '\n')) {
+        curRev = isRev(d.rev) ? d.rev : null;
+        shipText.set(name, d.body);
+      } else {
+        freshPending.set(name, { body: painted, at: Date.now(), d });
+      }
+      return;
+    }
+    if (!flushed && dirty && src.value === painted && d.body !== (painted || '\n')) {
+      freshPending.set(name, { body: painted, at: Date.now(), d });
+      return;
+    }
     curRev = isRev(d.rev) ? d.rev : null;
     shipText.set(name, d.body);
     if (d.body === (painted || '\n')) return;   // an empty paint is the ship's one newline
     ownSent.delete(name);
     if (src.value === painted) {
-      if (!dirty) { src.value = d.body; render(); refreshPreview(); }
+      if (!dirty || flushed) { dirty = false; src.value = d.body; render(); refreshPreview(); }
       return;
     }
     const mb = merge3(painted, src.value, d.body, looseKind(curKind || pkind.value));
@@ -7587,7 +8045,15 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   });
   async function autosave(hiding) {
     if (grubPath) { if (dirty) st('unsaved, Ctrl+S to save'); return; }
+    if (hiding !== true && wrLive() && wr.editing && wr.editing()) {
+      if (dirty) { clearTimeout(autoTimer); autoTimer = setTimeout(autosave, 2000); }
+      return;
+    }
     const whole = writerSync();
+    if (mode !== 'know' && !grubPath && current
+        && (freshReconciling.has(current) || (whole && freshPending.get(current) && freshPending.get(current).d))) {
+      await flushFresh(current, whole);
+    }
     if (curFolder || !dirty || viewingRev !== null) return;
     if (!current && mode === 'know') return;
     if (moving) { clearTimeout(autoTimer); autoTimer = setTimeout(autosave, 1000); return; }
@@ -7919,6 +8385,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     }
     const d = await r.json();
     if (my !== openSeq) return;
+    if (grubShip && d.moved && typeof d.moved === 'string') remapGrubLive(grubShip, p, d.moved);
     src.value = d.text || d.body || '';
     if (grubShip && typeof d.rev === 'number') grubRev = d.rev;
     src.readOnly = !d.editable;
@@ -7935,6 +8402,23 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
        : 'grub ' + blot + ', no autosave here: Ctrl+S to save');
     return true;
   }
+  function grubLabel(p, ship) {
+    const pg = /\/page\/(.+)\/code$/.exec(p);
+    const kn = knowOf(p);
+    return ship ? ship + ': ' + (pg ? pg[1] : kn ? kn.key : p) : p;
+  }
+  function remapGrubLive(ship, oldPath, newPath) {
+    if (!ship || !oldPath || !newPath || oldPath === newPath) return;
+    tabsRemapGrub(ship, oldPath, newPath);
+    if (grubShip === ship && grubPath) {
+      const np = remapMovedPath(grubPath, oldPath, newPath);
+      if (np) {
+        grubPath = np;
+        setOpen(null, { shown: grubLabel(np, ship), readOnly: true,
+          url: '/apps/lattice/app?grub=' + encodeURIComponent(np) + '&ship=' + encodeURIComponent(ship) });
+      }
+    }
+  }
   function enterGrub(p, ship) {
     src.value = '';
     src.readOnly = true;
@@ -7947,9 +8431,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (grubPrevKind === null) grubPrevKind = pkind.value;
     curFolder = null;
     prevBlank();
-    const pg = /\/page\/(.+)\/code$/.exec(p);
-    const kn = knowOf(p);
-    setOpen(null, { shown: grubShip ? grubShip + ': ' + (pg ? pg[1] : kn ? kn.key : p) : p, readOnly: true,
+    setOpen(null, { shown: grubLabel(p, grubShip), readOnly: true,
       url: '/apps/lattice/app?grub=' + encodeURIComponent(p) +
         (grubShip ? '&ship=' + encodeURIComponent(grubShip) : '') });
   }
@@ -8013,9 +8495,10 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       flushPending();
       return;
     }
+    if (here && j && typeof j.moved === 'string') remapGrubLive(s, p, j.moved);
     if (here && j && typeof j.rev === 'number') grubRev = j.rev;
     if (here && src.value === sent) dirty = false;
-    if (!here) tabLanded('grub', p, sent, null, s);
+    if (!here) tabLanded('grub', (j && typeof j.moved === 'string') ? j.moved : p, sent, null, s);
     if (here) st('saved');
     bustPages(String(p).replace(/\/[^/]*$/, ''));
     flushPending();
@@ -8065,7 +8548,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     }
   }
   $('newtmpl').onclick = newFromTemplate;
-  $('newfile').onclick = () => newBlank();
+  $('newfile').onclick = () => openNewMenu($('newfile'));
   $('newfolder').onclick = newFolder;
   window.addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key === 's') {
@@ -8706,7 +9189,13 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (scadOn()) return;
     try {
       if (pkind.value === 'html') { prevDoc(withPreviewScrollbars(src.value)); return; }
-      if (isRich(kindNow())) { writerSync(); prevDoc(withPreviewScrollbars(richLib(kindNow()).show(src.value))); return; }
+      if (isRich(kindNow())) {
+        const activeCell = wrLive() && wr.editing && wr.editing();
+        if (!activeCell) writerSync();
+        const body = activeCell && wr.text ? wr.text() : src.value;
+        prevDoc(withPreviewScrollbars(richLib(kindNow()).show(body)));
+        return;
+      }
       const tasks = taskLive();
       const body = localBody(tasks);
       prevDoc(localShell(previewFit()) + body + (tasks ? TASK_JS : ''));
@@ -8921,7 +9410,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   <lat-share></lat-share>
   <!-- move and delete are reached from the tab header's path and the page
        menu (23-tabhead.js), which click these. They stay, out of sight. -->
-  <div hidden><button id="mv">move / rename</button><button id="del">delete page</button></div>
+  <div hidden><button id="mv">rename</button><button id="del">delete page</button></div>
 </aside>`;
       cerr = $('cerr');
     }
@@ -9287,7 +9776,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (mode === 'know') { knowShareShow(); return; }
     knowChrome(false);
     knowHold = null;         // no memory target outside the know mode
-    $('shres').textContent = '';
+    const shres = $('shres');
+    if (shres.classList) shres.classList.remove('busy');
+    shres.textContent = '';
     for (const b of document.querySelectorAll('.share button'))
       b.className = b.dataset.m === m ? 'on' : '';
     renderGroupAccess();
@@ -9353,15 +9844,36 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     };
   }
 
+  const normShip = (v) => {
+    const t = String(v || '').trim().toLowerCase();
+    if (!t) return '';
+    return t.startsWith('~') ? t : '~' + t;
+  };
+  const setGranting = (on) => {
+    const res = $('shres');
+    if (res) {
+      if (res.classList) res.classList.toggle('busy', !!on);
+      if (on) res.textContent = 'granting…';
+    }
+    for (const id of ['shread', 'shedit']) {
+      const b = $(id);
+      if (b) b.disabled = !!on;
+    }
+  };
   const shareWith = async (md) => {
     if (mode === 'know') { knowShareWith(md); return; }
-    const shp = $('shwith').value.trim();
+    const shp = normShip($('shwith').value);
     if (!current) { st('open a page first', false); return; }
     if (!shp) { st('enter a ship', false); return; }
     const page = current;
-    $('shres').textContent = 'granting…';
-    const r = await mutate(api + '/share-file?name=' + encodeURIComponent(page) +
-      '&ship=' + encodeURIComponent(shp) + '&mode=' + md);
+    setGranting(true);
+    let r = null;
+    try {
+      r = await mutate(api + '/share-file?name=' + encodeURIComponent(page) +
+        '&ship=' + encodeURIComponent(shp) + '&mode=' + md);
+    } finally {
+      setGranting(false);
+    }
     if (!r || !r.ok) {
       $('shres').textContent = '';
       st('share failed' + await errText(r), false);
@@ -9470,6 +9982,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       const nm = document.createElement('span');
       nm.className = 'gname';
       nm.textContent = g.name;
+      nm.title = g.name;
       row.appendChild(nm);
       const mk = (label, on, fn) => {
         const b = document.createElement('button');
@@ -9533,7 +10046,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
   function knowShareShow() {
     knowChrome(true);
-    $('shres').textContent = '';
+    const shres = $('shres');
+    if (shres.classList) shres.classList.remove('busy');
+    shres.textContent = '';
     const t = knowTarget();
     knowHold = t ? { t, ships: [], groups: [], sensitive: 0, ready: null, err: false } : null;
     knowHoldRows();
@@ -9546,6 +10061,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const nm = document.createElement('span');
     nm.className = 'gname';
     nm.textContent = name;
+    nm.title = name;
     row.appendChild(nm);
     for (const md of ['none', 'read', 'edit']) {
       const b = document.createElement('button');
@@ -9614,11 +10130,16 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
   async function knowShareWith(md) {
     const h = knowHold;
-    const shp = $('shwith').value.trim();
+    const shp = normShip($('shwith').value);
     if (!h) { st('open a memory first', false); return; }
     if (!shp) { st('enter a ship', false); return; }
-    $('shres').textContent = 'granting…';
-    const ok = await knowGrant(h, 'ship=' + encodeURIComponent(shp), md);
+    setGranting(true);
+    let ok = false;
+    try {
+      ok = await knowGrant(h, 'ship=' + encodeURIComponent(shp), md);
+    } finally {
+      setGranting(false);
+    }
     $('shres').textContent = ok ? shp + ' can now ' + md + ' ' + h.t.key : '';
     if (ok) { await knowLoad(h); loadPerms(); }
   }
@@ -9727,6 +10248,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     let j = null;
     try { j = JSON.parse(data); } catch {}
     if (j && j.host && j.path) swmPages.delete(j.host + ' ' + j.path);
+    if (j && j.host && j.old) swmPages.delete(j.host + ' ' + j.old);
+    if (j && j.op === 'move' && j.host && j.old && j.path) remapGrubLive(j.host, j.old, j.path);
     if (j && j.op === 'add' && j.host && j.path) { shareToast(j); shareNotify(j); }
   };
   let swmFly = null;
@@ -10610,7 +11133,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const sadd = document.createElement('button');
     sadd.textContent = 'add ship';
     const addShip = () => {
-      const v = sin.value.trim();
+      const v = normShip(sin.value);
       if (!v) return;
       if (!g.ships.includes(v)) { g.ships.push(v); permSave(g); }
       sin.value = '';
@@ -10762,8 +11285,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     }
   }
   $('banadd').onclick = async () => {
-    const w = $('banship').value.trim();
-    if (!w) return;
+    const raw = $('banship').value.trim();
+    if (!raw) return;
+    const w = raw.toLowerCase() === 'comets' ? 'comets' : normShip(raw);
     if (!(await askDanger('ban ' + w + '? this revokes every grant it holds, and unban will not restore them', 'ban'))) return;
     const r = await busyFetch(api + '/ban?ship=' + encodeURIComponent(w), { method: 'POST' })
       .catch(() => null);
@@ -11261,6 +11785,12 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       return { title: (n && n.dname) || path.split('/').pop(), text: src.value };
     }, sec);
   }
+  window.addEventListener('storage', (e) => {
+    if (!e.key || e.key === 'latShowOrrery') {
+      if (window.LatticeOrrery && LatticeOrrery.reset) LatticeOrrery.reset();
+      orreryShow();
+    }
+  });
 
 // ── src/75-move.js ────────────────────────────────────────────────────────
   const dropPruned = (j) => {
@@ -11316,36 +11846,41 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     return r;
   }
 
+  async function renameFolderTo(oldPath, rn) {
+    const newPath = rn.name;
+    st('renaming ' + oldPath + ' \u2192 ' + newPath + '\u2026');
+    const r = await moveReq(oldPath, newPath, rn);
+    if (!(r.ok || r.offline)) {
+      st('rename failed' + await errText(r), false);
+      return false;
+    }
+    dropPruned(r.ok ? await r.clone().json().catch(() => null) : null);
+    const inside = (p) => !!p && (p === oldPath || p.startsWith(oldPath + '/'));
+    const wasOpen = mode !== 'know' && !grubPath && inside(current);
+    const moved = remapMoved(oldPath, newPath, rn);
+    for (const n of nodes) if (inside(n.path) || n.path === newPath || n.path.startsWith(newPath + '/')) delete n.rev;
+    for (const k of [...pageCache.keys()]) if (inside(k) || k.startsWith(newPath + '/')) pageCache.delete(k);
+    for (const k of [...pageRevs.keys()]) if (inside(k) || k.startsWith(newPath + '/')) pageRevs.delete(k);
+    snapTree();
+    renderTree();
+    st('renamed to ' + (rn.dname || newPath) +
+      (r.offline ? ' offline' : '') + ' (' + moved + ' pages)');
+    if (wasOpen && current) openPage(current);
+    else if (inside(curFolder)) selectFolder(newPath + curFolder.slice(oldPath.length));
+    return true;
+  }
+
   async function moveFolder(oldPath) {
     const shown = displayPath(oldPath);
     let seed = shown;
     for (;;) {
-      const typed = await askName('move / rename folder ' + shown + ' to:', seed, 'move');
+      const typed = await askName('Rename folder', seed, 'Rename', true);
       if (!typed) return;
       const rn = realName(typed);
       const newPath = rn.name;
       if (newPath === oldPath && sameDnames(oldPath, rn)) return;
-      st('moving ' + oldPath + ' \u2192 ' + newPath + '\u2026');
-      const r = await moveReq(oldPath, newPath, rn);
-      if (!(r.ok || r.offline)) {
-        st('move failed' + await errText(r), false);
-        seed = typed;
-        continue;
-      }
-      dropPruned(r.ok ? await r.clone().json().catch(() => null) : null);
-      const inside = (p) => !!p && (p === oldPath || p.startsWith(oldPath + '/'));
-      const wasOpen = mode !== 'know' && !grubPath && inside(current);
-      const moved = remapMoved(oldPath, newPath, rn);
-      for (const n of nodes) if (inside(n.path) || n.path === newPath || n.path.startsWith(newPath + '/')) delete n.rev;
-      for (const k of [...pageCache.keys()]) if (inside(k) || k.startsWith(newPath + '/')) pageCache.delete(k);
-      for (const k of [...pageRevs.keys()]) if (inside(k) || k.startsWith(newPath + '/')) pageRevs.delete(k);
-      snapTree();
-      renderTree();
-      st('moved ' + oldPath + ' \u2192 ' + newPath +
-        (r.offline ? ' offline' : '') + ' (' + moved + ' pages)');
-      if (wasOpen && current) openPage(current);
-      else if (inside(curFolder)) selectFolder(newPath + curFolder.slice(oldPath.length));
-      return;
+      if (await renameFolderTo(oldPath, rn)) return;
+      seed = typed;
     }
   }
 
@@ -11759,6 +12294,24 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     loadHistory();
   };
 
+  async function renameKnowTo(from, newName) {
+    const r = await mutate(api + '/know-move?from=' + encodeURIComponent(from) +
+      '&to=' + encodeURIComponent(newName));
+    if (!(r.ok || r.offline)) {
+      st('rename failed' + await errText(r), false);
+      return false;
+    }
+    knowGen++;
+    const k = knowKeys.find((x) => x.key.replace(/^\//, '') === from);
+    if (k) k.key = newName;
+    tabsRemap('know', from, newName);
+    if (mode === 'know' && current === from) setOpen(newName, { readOnly: true });
+    renderKnowChips();
+    renderKnowTree();
+    st('renamed to ' + newName);
+    return true;
+  }
+
   $('mv').onclick = async () => {
     if (viewingRev !== null) { st('viewing rev ' + viewingRev + ' — use restore', false); return; }
     if (curFolder) { moveFolder(curFolder); return; }
@@ -11767,38 +12320,18 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (mode !== 'know') { askMovePage(current); return; }
     let seed = current;
     for (;;) {
-      const typed = await askName('move memory ' + current + ' to:', seed, 'move');
+      const typed = await askName('Rename memory', seed, 'Rename', true);
       if (!typed) return;
       const newName = realName(typed).name;
       if (newName === current) return;
-      const from = current;
-      const r = await mutate(api + '/know-move?from=' + encodeURIComponent(from) +
-        '&to=' + encodeURIComponent(newName));
-      if (!(r.ok || r.offline)) {
-        st('move failed' + await errText(r), false);
-        seed = newName;
-        continue;
-      }
-      knowGen++;
-      const k = knowKeys.find((x) => x.key.replace(/^\//, '') === from);
-      if (k) k.key = newName;
-      tabsRemap('know', from, newName);
-      if (mode === 'know' && current === from) setOpen(newName, { readOnly: true });
-      renderKnowChips();
-      renderKnowTree();
-      st('moved to ' + newName);
-      return;
+      if (await renameKnowTo(current, newName)) return;
+      seed = newName;
     }
   };
   const nameable = () => !current && mode !== 'know' && !grubPath && docFront() && !pname.readOnly;
-  async function nameFirst() {
-    const t = activeTab;
-    clearTimeout(autoTimer);
-    const curVal = pname.value.trim();
-    const typed = await askName('page name (e.g. notes/todo)', curVal ? displayPath(curVal) : '', 'name');
-    if (typed) await savesSettled(false);
-    if (typed && activeTab === t && pageHere()) {
-      const rn = realName(typed);
+  async function nameFirstApply(t, rn) {
+    await savesSettled(false);
+    if (activeTab === t && pageHere()) {
       if (current === null) {
         drawnNames.delete(pname.value.trim());
         newRn = rn;
@@ -11812,8 +12345,19 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
         st('named ' + (rn.dname || rn.name));
       } else if (rn.name !== current || !sameDnames(current, rn)) {
         const mv = await movePage(current, rn.name, rn);
-        if (mv) st('moved to ' + (rn.dname || rn.name) + (mv.offline ? ' offline' : ''));
+        if (mv) st('renamed to ' + (rn.dname || rn.name) + (mv.offline ? ' offline' : ''));
       }
+    }
+    if (dirty && activeTab === t) autosave();
+  }
+  async function nameFirst() {
+    const t = activeTab;
+    clearTimeout(autoTimer);
+    const curVal = pname.value.trim();
+    const typed = await askName('Document title', curVal ? displayPath(curVal) : '', 'Rename', true);
+    if (typed) {
+      await nameFirstApply(t, realName(typed));
+      return;
     }
     if (dirty && activeTab === t) autosave();
   }
@@ -11821,14 +12365,16 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const shown = displayPath(from);
     let seed = shown;
     for (;;) {
-      const typed = await askName('move page ' + shown + ' to:', seed, 'move');
+      const typed = await askName('Rename document', seed, 'Rename', true);
       if (!typed) return;
       const rn = realName(typed);
       const newName = rn.name;
       if (newName === from && sameDnames(from, rn)) return;
       const mv = await movePage(from, newName, rn);
       if (mv) {
-        st('moved to ' + newName + (mv.offline ? ' offline' : ''));
+        const sameDir = (from.includes('/') ? from.slice(0, from.lastIndexOf('/')) : '')
+          === (newName.includes('/') ? newName.slice(0, newName.lastIndexOf('/')) : '');
+        st((sameDir ? 'renamed to ' : 'moved to ') + (rn.dname || newName) + (mv.offline ? ' offline' : ''));
         if (mode !== 'know' && !grubPath && (current === from || current === newName))
           openPage(newName);
         return;
@@ -12451,7 +12997,14 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     }, 300);
   };
   const bumped = () => revBumped('');
-  const knowBumped = () => { if (knowLive()) bumped(); };
+  const knowBumped = () => {
+    if (knowLive()) bumped();
+    else if (!knowShown()) {
+      fetch(api + '/know-status').then((r) => (r.ok ? r.json() : null))
+        .then((d) => { if (d && typeof d.has_know === 'boolean') setKnowPopulated(d.has_know); })
+        .catch(() => {});
+    }
+  };
   let cmBeaconTimer = null;
   const commentBumped = () => {
     clearTimeout(cmBeaconTimer);
@@ -12642,6 +13195,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     knowKeys = d.keys;
     knowAt = at;
     knowHave = true;
+    if (typeof setKnowPopulated === 'function') setKnowPopulated(knowKeys.length > 0);
     renderKnowChips();
     renderKnowTree();
     coreNote();
@@ -12883,6 +13437,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const k = knowEntry(key);
     if (k) k.bytes = sent.length;
     else knowKeys.push({ key, tags: [], updated: '', bytes: sent.length });
+    if (typeof setKnowPopulated === 'function') setKnowPopulated(knowKeys.length > 0);
     renderKnowChips();
     renderKnowTree();
     flushPending();
@@ -12901,6 +13456,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     st('memory deleted (restorable via know-restore)');
     knowGen++;
     knowKeys = knowKeys.filter((x) => x.key.replace(/^\//, '') !== doomed);
+    if (typeof setKnowPopulated === 'function') setKnowPopulated(knowKeys.length > 0);
     recentsDrop('know', doomed);
     renderKnowChips();
     renderKnowTree();
@@ -12908,6 +13464,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
 
   function setMode(m) {
     mode = m;
+    if (m === 'know' && typeof revealKnow === 'function') revealKnow();
     curKind = null;
     exitGrub();                      // Save must stop pointing at an app file
     exitRev();                       // else readOnly leaks into the memory editor
@@ -13020,9 +13577,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     $('ktrash').setAttribute('aria-pressed', on ? 'true' : 'false');
     if (on) loadTrash();
   };
-  clickAction('knew', 'New memory', 'Knowledge toolbar');
-  clickAction('ktidy', 'Tidy memories', 'Knowledge toolbar');
-  clickAction('ktrash', 'Memory trash', 'Knowledge toolbar');
+  clickAction('knew', 'New memory', 'Knowledge toolbar', undefined, knowShown);
+  clickAction('ktidy', 'Tidy memories', 'Knowledge toolbar', undefined, knowShown);
+  clickAction('ktrash', 'Memory trash', 'Knowledge toolbar', undefined, knowShown);
 
 // ── src/95s-skills.js ─────────────────────────────────────────────────────
   const skWrap = document.createElement('div');
@@ -13047,7 +13604,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     load: () => skReady().then((k) => k.show(skWrap, { api, st, ask, askConfirm, askDanger, md: mdToHtml }),
       () => st('skills.js did not load', false)) };
   $('kskills').onclick = () => toolOpen('skills');
-  clickAction('kskills', 'Skills', 'Knowledge toolbar');
+  clickAction('kskills', 'Skills', 'Knowledge toolbar', undefined, knowShown);
 
 // ── src/96-deskmenu.js ────────────────────────────────────────────────────
   if (window.__TAURI__ && window.__LATTICE_FILE_MENU__) {
@@ -13055,7 +13612,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       const el = document.getElementById(id);
       if (el) el.hidden = true;
     }
-    for (const row of document.querySelectorAll('#tree .newbtns')) {
+    for (const row of document.querySelectorAll('#tree .newbtns, #tree .newrow')) {
       if ([...row.children].every((c) => c.hidden)) row.hidden = true;
     }
     for (const a of ACTIONS) {
@@ -13165,7 +13722,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     };
     mitem('mb-new', 'plus', 'New page', () => newBlank());
     mitem('mb-search', 'search', 'Search', () => qOpen());
-    mitem('mb-brief', 'cal', "Today's brief", (ev) => openBrief(ev));
+    mitem('mb-brief', 'cal', "Today's page", (ev) => openBrief(ev));
     const tabsw = mitem('mtabsw', 'tabs', 'Open tabs', () => {
       if (sheet.hidden) sheetPaint();
       sheet.hidden = !sheet.hidden;
@@ -13346,7 +13903,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       const bootShown = pname.value;
       loadTree().then(() => {
         const touched = current !== bootCurrent || curFolder !== null || dirty || everTyped
-          || activeTab !== bootTab || pname.value !== bootShown;
+          || activeTab !== bootTab || pname.value !== bootShown
+          || (wrLive() && wr.editing && wr.editing());
         if (touched) {
           legacyCheck();
           sideScripts();

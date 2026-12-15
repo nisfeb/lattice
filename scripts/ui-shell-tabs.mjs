@@ -164,9 +164,9 @@ try {
       .filter((t) => t.kind === 'tool' && /^frame:\/apps\/lattice\/?(#|$)/.test(t.key)).map((t) => t.key));
     const b0 = (await browserKeys()).length;
     const nb = (await front()).n;
-    await page.evaluate(() => document.getElementById('rb-browser').click());
+    await page.evaluate(() => window.latTabs.openIn('tool', 'frame:/apps/lattice#b' + Date.now().toString(36) + (++window.__bseq || (window.__bseq = 1)), { newTab: true }));
     await sleep(800);
-    await page.evaluate(() => document.getElementById('rb-browser').click());
+    await page.evaluate(() => window.latTabs.openIn('tool', 'frame:/apps/lattice#b' + Date.now().toString(36) + (++window.__bseq || (window.__bseq = 1)), { newTab: true }));
     await sleep(800);
     const bk = await browserKeys();
     const b1 = await front();
@@ -408,7 +408,7 @@ try {
   }, null, 30000);
   await part('streams', async () => {
     for (let i = 0; i < 6; i++) {
-      await page.evaluate(() => document.getElementById('rb-browser').click());
+      await page.evaluate(() => window.latTabs.openIn('tool', 'frame:/apps/lattice#b' + Date.now().toString(36) + (++window.__bseq || (window.__bseq = 1)), { newTab: true }));
       await frontLoaded();
       await sleep(1500);
     }
@@ -474,7 +474,7 @@ try {
       await swControlled(page);
       //  one browser tab in sight until its refetch puts the reader home
       //  in the pages cache, so the tabs after it are cached paints
-      await page.evaluate(() => document.getElementById('rb-browser').click());
+      await page.evaluate(() => window.latTabs.openIn('tool', 'frame:/apps/lattice#b' + Date.now().toString(36) + (++window.__bseq || (window.__bseq = 1)), { newTab: true }));
       await frontLoaded();
       const homeCached = await waitFor(() => page.evaluate(async () => {
         const c = await caches.open('lattice-pages');
@@ -497,7 +497,7 @@ try {
             }
           });
           mo.observe(document.body, { childList: true, subtree: true });
-          document.getElementById('rb-browser').click();
+          window.latTabs.openIn('tool', 'frame:/apps/lattice#b' + Date.now().toString(36) + (++window.__bseq || (window.__bseq = 1)), { newTab: true });
           setTimeout(() => { mo.disconnect(); res(null); }, 10000);
         }), PAGE);
         const sel = `.toolhost iframe[name="${name}"]`;
@@ -790,7 +790,7 @@ try {
       await page.evaluate(() => window.latSplits.split('r'));
       await sleep(800);
       for (let i = 0; i < 2; i++) {
-        await page.evaluate(() => document.getElementById('rb-browser').click());
+        await page.evaluate(() => window.latTabs.openIn('tool', 'frame:/apps/lattice#b' + Date.now().toString(36) + (++window.__bseq || (window.__bseq = 1)), { newTab: true }));
         await sleep(1500);
       }
       const k0 = await kept();
@@ -813,13 +813,13 @@ try {
   //  no editor ever boots inside a frame: a link to it opens the shell's
   //  own tab, and the editor loaded in a frame anyway refuses to start
   await part('nested', async () => {
-    await page.evaluate(() => document.getElementById('rb-browser').click());
+    await page.evaluate(() => window.latTabs.openIn('tool', 'frame:/apps/lattice#b' + Date.now().toString(36) + (++window.__bseq || (window.__bseq = 1)), { newTab: true }));
     await frontLoaded();
     await sleep(1500);
     const bkey = (await front()).key;
     const card = await page.evaluate((s) => {
       const d = document.querySelector(s).contentDocument;
-      const a = [...d.querySelectorAll('a[href]')].find((x) => /\/apps\/lattice\/app\/?$/.test(x.href));
+      const a = [...d.querySelectorAll('a[href]')].find((x) => /\/apps\/lattice\/(app|rune)\/?$/.test(x.href));
       if (!a) return null;
       a.click();
       return a.getAttribute('href');
@@ -837,7 +837,7 @@ try {
       return { at, inner, front: st.tabs[st.active]?.kind };
     }, frameOf(bkey));
     check('the home page\'s Editor link focuses the shell, not an editor in the tab',
-      !!card && after.at !== '/apps/lattice/app' && !after.inner && after.front !== 'tool',
+      !!card && after.at !== '/apps/lattice/app' && after.at !== '/apps/lattice/rune' && !after.inner && after.front !== 'tool',
       JSON.stringify({ card, after }));
     //  loaded in a frame by any other road, the editor does not boot, and
     //  an ?into= hands its folder to the shell
@@ -981,7 +981,7 @@ try {
     const cBase = (await (await fetch(env.base + '/apps/lattice/streams',
       { headers: { Cookie: env.cookie } })).json()).base;
     const view = '/apps/lattice/x/' + cShip + cBase + '/page/' + PAGE + '/';
-    await page.evaluate(() => document.getElementById('rb-browser').click());
+    await page.evaluate(() => window.latTabs.openIn('tool', 'frame:/apps/lattice#b' + Date.now().toString(36) + (++window.__bseq || (window.__bseq = 1)), { newTab: true }));
     await frontLoaded();
     await sleep(3000);
     const ck = (await front()).key;
@@ -1074,7 +1074,7 @@ try {
     const cBase = (await (await fetch(env.base + '/apps/lattice/streams',
       { headers: { Cookie: env.cookie } })).json()).base;
     const view = '/apps/lattice/x/' + cShip + cBase + '/page/' + PAGE + '/';
-    await page.evaluate(() => document.getElementById('rb-browser').click());
+    await page.evaluate(() => window.latTabs.openIn('tool', 'frame:/apps/lattice#b' + Date.now().toString(36) + (++window.__bseq || (window.__bseq = 1)), { newTab: true }));
     await frontLoaded();
     await sleep(3000);
     const ck = (await front()).key;

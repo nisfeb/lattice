@@ -239,8 +239,10 @@ export function layout(st) {
   const m = st.masters[0];
   const p = (m && st.layouts.get(m.layout)?.props) || {};
   const len = (v) => cssLength(v, false) ?? null;
+  const ori = p['style:print-orientation'];
   return {
     width: len(p['fo:page-width']), height: len(p['fo:page-height']),
+    orientation: ori === 'portrait' || ori === 'landscape' ? ori : null,
     marginTop: len(p['fo:margin-top']), marginBottom: len(p['fo:margin-bottom']),
     marginLeft: len(p['fo:margin-left']), marginRight: len(p['fo:margin-right']),
   };

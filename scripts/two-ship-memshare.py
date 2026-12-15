@@ -368,7 +368,10 @@ def main():
     # ── move ──
     kpost(f'know-move?from={q(NS + "/one")}&to={q(NS + "/one-moved")}')
     until('move: B reads one-moved', lambda: reads('one-moved', 'memshare one body'))
-    until('move: B no longer reads one', gone('one'), secs=240)
+    def moved_to_new():
+        st, j, txt = bread(entry('one'))
+        return True if st == 200 and j and j.get('moved') == entry('one-moved') and 'memshare one body' in (j.get('body') or '') else f'{st} {txt[:200]}'
+    until('move: B reading old path follows share-moved to one-moved', moved_to_new, secs=240)
     until('move: no road left on one', no_roads('one'))
     kpost(f'know-move?from={q(NS + "/f/p")}&to={q(NS + "/g/p")}')
     until('move: f/p out of f closes to B', gone('f/p'), secs=240)

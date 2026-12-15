@@ -411,7 +411,8 @@ try {
     await open(ORR);
     await mounted();
     const before = await srcVal();
-    const shown = await page.evaluate(() => [...document.querySelectorAll('lat-map:not([hidden]) [data-tool="point"]')].some((b) => b.offsetParent !== null));
+    const hasPointTool = () => page.evaluate(() => [...document.querySelectorAll('lat-map:not([hidden]) [data-tool="point"]')].some((b) => b.offsetParent !== null));
+    const shown = kept === false ? !!(await waitFor(hasPointTool, 15000, 200)) : await hasPointTool();
     if (kept === false) check('O: with no orrery, orrery/map is an ordinary map with drawing tools', shown);
     else {
       check('O: orrery/map shows no drawing tools', !shown);

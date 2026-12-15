@@ -32,7 +32,7 @@
     sbtn('id="tmenu" data-action="tmenu" aria-haspopup="menu"', 'dots', 'Page menu') +
     `<span id="tholder" hidden>
   <input id="pname" autocomplete="off" spellcheck="false">
-  <select id="pkind">${KINDS.map((k) => `<option value="${k}">${k}</option>`).join('')}</select>
+  <select id="pkind">${KINDS.map((k) => `<option value="${k}">${docTypeLabel(k)}</option>`).join('')}</select>
   <!-- LaTeX conversion runs on the user's own machine (71-latex.js); the
        page menu's Convert to HTML clicks this -->
   <button type="button" id="texconv" hidden>convert to html</button>
@@ -46,17 +46,138 @@
   }
   $('tback').onclick = () => tabBack();
   $('tfwd').onclick = () => tabFwd();
-  // the move / rename flow of the controls pane, unchanged. A tab that is
-  // not a document shows only its title there. On a phone the path is
-  // cut from the front to fit (fitName), so a tap shows the whole name
-  // first, with Copy and Rename (the same flow) under it.
+  // Clicking the document title edits it inline right in the tab header,
+  // like editing a document title instead of a raw filesystem move dialog.
+  // On a phone, tapping opens the name sheet with full wrapped path, Copy,
+  // and Rename.
+  let titleEditEl = null;
+  let titleEditTab = null;
+  let titleEditCancel = null;
+  let titleEditSame = null;
+  function titleEditClose(refocus = false) {
+    if (!titleEditEl) return;
+    titleEditEl.remove();
+    titleEditEl = null;
+    titleEditTab = null;
+    titleEditCancel = null;
+    titleEditSame = null;
+    const p = $('tpath');
+    p.hidden = false;
+    if (refocus && p.isConnected) p.focus();
+  }
+  function startTitleEdit() {
+    if (!docFront() || grubPath || viewingRev !== null) return;
+    if (current && mode !== 'know' && linkOf(current)) return;
+    const isFolder = curFolder !== null;
+    const isUnsaved = !current && !isFolder && nameable();
+    const isKnow = mode === 'know' && !!current;
+    if (!isFolder && !isUnsaved && !current) return;
+    if (titleEditEl) return;
+    const t = activeTab;
+    const origCurrent = current;
+    const origFolder = curFolder;
+    const origMode = mode;
+    const origGrub = grubPath;
+    const origSeq = typeof openSeq === 'number' ? openSeq : null;
+    const sameDoc = () => {
+      if (activeTab !== t || grubPath !== origGrub || mode !== origMode || viewingRev !== null) return false;
+      if (origSeq !== null && openSeq !== origSeq) return false;
+      if (isFolder) return curFolder === origFolder;
+      if (isUnsaved) return curFolder === null && (current === null || origSeq !== null);
+      return curFolder === null && current === origCurrent;
+    };
+    const p = $('tpath');
+    const fullShown = isUnsaved
+      ? ((pname.value || '').trim() ? displayPath(pname.value.trim()) : '')
+      : isKnow ? origCurrent : displayPath(isFolder ? origFolder : origCurrent);
+    const cut = fullShown.lastIndexOf('/');
+    const dir = cut > 0 ? fullShown.slice(0, cut) : '';
+    const leaf = cut >= 0 ? fullShown.slice(cut + 1) : fullShown;
+    if (isUnsaved) clearTimeout(autoTimer);
+    const wrap = document.createElement('span');
+    wrap.id = 'tpath-edit';
+    wrap.className = 'tpathed';
+    if (dir) {
+      const pre = document.createElement('span');
+      pre.className = 'tdir';
+      pre.textContent = dir + '/';
+      wrap.append(pre);
+    }
+    const inp = document.createElement('input');
+    inp.id = 'tpath-in';
+    inp.className = 'tpath-in';
+    inp.type = 'text';
+    inp.autocomplete = 'off';
+    inp.spellcheck = false;
+    inp.value = leaf;
+    inp.placeholder = isFolder ? 'Folder name' : 'Untitled ' + docType(pkind.value).name.split(' / ')[0];
+    inp.setAttribute('aria-label', isFolder ? 'Folder name' : 'Document title');
+    wrap.append(inp);
+    let done = false;
+    const cancel = (refocus = true) => {
+      if (done) return;
+      done = true;
+      titleEditClose(refocus);
+      if (isUnsaved && dirty && sameDoc()) autosave();
+    };
+    const commit = async () => {
+      if (done) return;
+      done = true;
+      const rawTrim = inp.value.trim();
+      const rooted = rawTrim.startsWith('/');
+      const raw = rawTrim.replace(/^\/+|\/+$/g, '');
+      titleEditClose(false);
+      if (!sameDoc()) return;
+      if (!raw || (!rooted && raw === leaf)) {
+        if (isUnsaved && dirty && sameDoc()) autosave();
+        return;
+      }
+      const typed = rooted || raw.includes('/') ? raw : (dir ? dir + '/' + raw : raw);
+      const rn = realName(typed);
+      if (!rn) {
+        st(NO_NAME, false);
+        if (isUnsaved && dirty && sameDoc()) autosave();
+        return;
+      }
+      if (isUnsaved) {
+        await nameFirstApply(t, rn);
+      } else if (isFolder) {
+        if (rn.name !== origFolder || !sameDnames(origFolder, rn)) await renameFolderTo(origFolder, rn);
+      } else if (isKnow) {
+        if (rn.name !== origCurrent) await renameKnowTo(origCurrent, rn.name);
+      } else {
+        const from = origCurrent;
+        if (rn.name === from && sameDnames(from, rn)) return;
+        const mv = await movePage(from, rn.name, rn);
+        if (mv) {
+          const sameDir = (from.includes('/') ? from.slice(0, from.lastIndexOf('/')) : '')
+            === (rn.name.includes('/') ? rn.name.slice(0, rn.name.lastIndexOf('/')) : '');
+          st((sameDir ? 'renamed to ' : 'moved to ') + (rn.dname || rn.name) + (mv.offline ? ' offline' : ''));
+          if (mode !== 'know' && !grubPath && (current === from || current === rn.name)) openPage(rn.name);
+        }
+      }
+    };
+    inp.onkeydown = (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); commit(); }
+      else if (e.key === 'Escape') { e.preventDefault(); cancel(true); }
+    };
+    inp.onblur = () => commit();
+    p.hidden = true;
+    p.after(wrap);
+    titleEditEl = wrap;
+    titleEditTab = t;
+    titleEditCancel = cancel;
+    titleEditSame = sameDoc;
+    inp.focus();
+    inp.select();
+  }
   $('tpath').onclick = () => {
     if (!docFront()) return;
-    if (isMobile()) nameSheet(); else $('mv').click();
+    if (isMobile()) nameSheet(); else startTitleEdit();
   };
   clickAction('tback', 'Back', 'Tab header', 'Alt+Left');
   clickAction('tfwd', 'Forward', 'Tab header', 'Alt+Right');
-  clickAction('tpath', 'Move or rename', 'Tab header');
+  clickAction('tpath', 'Rename document', 'Tab header');
   clickAction('edit', 'Edit', 'Tab header', 'Ctrl+E');
   clickAction('read', 'Read', 'Tab header', 'Ctrl+E');
   clickAction('tmenu', 'Page menu', 'Tab header');
@@ -99,14 +220,38 @@
   }, true);
 
   function paintPath() {
+    if (titleEditCancel && (titleEditTab !== activeTab || !titleEditSame())) titleEditCancel(false);
     const tool = !docFront();
     const v = tool ? TAB_KINDS[activeTab.kind].label(activeTab) : (pname.value || '').trim();
     const shown = !tool && v && mode !== 'know' && !grubPath && !linkOf(v) ? displayPath(v) : v;
     const p = $('tpath');
     p.disabled = tool;
-    fitName(p, shown || 'no page open');
+    if (!tool && !v && !grubPath && mode !== 'know' && curFolder === null) {
+      fitStop(p);
+      const untitled = 'Untitled ' + docType(pkind.value).name.split(' / ')[0];
+      p.textContent = untitled;
+      p.classList.add('muted');
+      p.title = 'Click to name this document · ' + docTypeLabel(pkind.value);
+      return;
+    }
+    if (!tool && shown && shown.includes('/') && !isMobile()) {
+      fitStop(p);
+      const cut = shown.lastIndexOf('/');
+      p.textContent = '';
+      const dir = document.createElement('span');
+      dir.className = 'tdir';
+      dir.textContent = shown.slice(0, cut + 1);
+      const leaf = document.createElement('span');
+      leaf.className = 'tname';
+      leaf.textContent = shown.slice(cut + 1);
+      p.append(dir, leaf);
+    } else {
+      fitName(p, shown || 'no page open');
+    }
     p.classList.toggle('muted', !v);
-    p.title = v && !tool ? (shown !== v ? shown + ' (' + v + ')' : v) + ' · ' + (pkind.value || '') : '';
+    p.title = v && !tool
+      ? (shown !== v ? shown + ' (' + v + ')' : shown) + ' · ' + docTypeLabel(pkind.value)
+      : '';
   }
   // every writer of the name goes through setOpen (20-state.js), which fires
   // 'input' on the field, and typing fires it natively
@@ -124,6 +269,7 @@
     $('ws').classList.toggle('grubfront', !!activeTab && activeTab.kind === 'grub');
     if (pmenuEl && pmenuTab !== activeTab) pmenuClose();
     if (nsheet && nsheetTab !== activeTab) nsheetClose();
+    if (titleEditCancel && (titleEditTab !== activeTab || !titleEditSame())) titleEditCancel(false);
     for (const [id, st_] of [['tback', 'back'], ['tfwd', 'fwd']]) {
       const off = !activeTab || !activeTab[st_].length;
       const b = $(id);
@@ -167,7 +313,7 @@
     });
     //  a page not saved yet gets its name here (77-history.js)
     if (current || curFolder || nameable())
-      btn('rename', 'Move or rename', () => $('mv').click());
+      btn('rename', 'Rename', () => $('mv').click());
     const r = $('tpath').getBoundingClientRect();
     m.style.top = r.bottom + 4 + 'px';
     document.body.append(m);
@@ -271,12 +417,15 @@
       sub.className = 'tsub';
       sub.hidden = true;
       for (const k of KINDS) {
+        const d = docType(k);
         const b = document.createElement('button');
         b.type = 'button';
+        b.className = 'kopt';
         b.setAttribute('role', 'menuitemradio');
         b.setAttribute('aria-checked', k === pkind.value ? 'true' : 'false');
         b.dataset.kind = k;
-        b.textContent = k;
+        b.innerHTML = ico(d.icon) + '<span></span>';
+        b.lastChild.textContent = docTypeLabel(k);
         b.onclick = () => {
           pmenuClose();
           if (pkind.value === k) return;

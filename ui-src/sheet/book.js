@@ -172,8 +172,14 @@ export class Book {
     if (cell.vt === 'string') {
       const t = cell.v ?? cell.text;
       if (cell.bad) return t;
+      if (t[0] === '=' && t.trim().length > 1) {
+        try { toOf(t); return "'" + t; } catch (e) {
+          if (!(e instanceof FormulaError) && !(e instanceof RangeError)) throw e;
+          return t;
+        }
+      }
       const as = readTyped(t, this.doc.nullDate);
-      return as.vt !== 'string' || t[0] === '=' || t[0] === "'" ? "'" + t : t;
+      return as.vt !== 'string' || t[0] === "'" ? "'" + t : t;
     }
     if (cell.vt === 'boolean') return cell.v ? 'TRUE' : 'FALSE';
     if (cell.vt === 'percentage') return general(Number((cell.v * 100).toPrecision(15))) + '%';
@@ -195,7 +201,7 @@ export class Book {
     const was = cellAt(sheet, r, c);
     if (was.covered) return { error: 'that cell is part of a merged cell' };
     this.touched = true;
-    if (typed.length > 1 && typed[0] === '=') {
+    if (typed.trim().length > 1 && typed[0] === '=') {
       let f;
       try { f = toOf(typed); } catch (e) {
         //  RangeError: nested or chained too deep to parse

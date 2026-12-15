@@ -707,6 +707,25 @@
       : r.key === from ? { kind, key: to }
       : r.key.startsWith(from + '/') ? { kind, key: to + r.key.slice(from.length) } : r)));
   }
+  // remap parked remote grub tabs when a host moves a shared file or folder
+  function remapMovedPath(p, oldPath, newPath) {
+    if (p === oldPath) return newPath;
+    if (oldPath.endsWith('/dir-index') && newPath.endsWith('/dir-index')) {
+      const od = oldPath.slice(0, -'/dir-index'.length);
+      const nd = newPath.slice(0, -'/dir-index'.length);
+      if (p.startsWith(od + '/')) return nd + p.slice(od.length);
+    }
+    return null;
+  }
+  function tabsRemapGrub(ship, oldPath, newPath) {
+    let hit = false;
+    for (const t of allTabs()) {
+      if (t.kind !== 'grub' || t.ship !== ship || !t.key) continue;
+      const np = remapMovedPath(t.key, oldPath, newPath);
+      if (np) { t.key = np; hit = true; }
+    }
+    if (hit) tabsChanged();
+  }
 
   // ── recents ──────────────────────────────────────────────────────────
   // The documents opened on this device, newest first, for quick open

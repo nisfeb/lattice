@@ -53,6 +53,17 @@ pub fn share(stamp: &str) -> Option<Share> {
     })
 }
 
+/// A host-side move of a shared file or folder from `/beacon/shares` (`op: "move"`):
+/// returns `(host, old_path, new_path)` so open views remap in place.
+pub fn share_move(stamp: &str) -> Option<(String, String, String)> {
+    let v: serde_json::Value = serde_json::from_str(stamp).ok()?;
+    let word = |k: &str| v.get(k).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty());
+    if word("op") != Some("move") {
+        return None;
+    }
+    Some((word("host")?.to_owned(), word("old")?.to_owned(), word("path")?.to_owned()))
+}
+
 /// Takes a telling's key, and says whether it is new. The last fifty are held.
 // ponytail: held in memory. A share told again after a restart is said again. Kept with the preferences if that annoys
 pub fn once(seen: &mut Vec<String>, key: &str) -> bool {
@@ -300,5 +311,16 @@ mod tests {
             let all = notifiers("title", "<b>hi</b> & <a href='x'>go</a>");
             assert_eq!(all[0].1.last().map(String::as_str), Some("&lt;b&gt;hi&lt;/b&gt; &amp; &lt;a href='x'&gt;go&lt;/a&gt;"));
         }
+    }
+
+    #[test]
+    fn share_move_parses_move_stamp_and_does_not_raise_add_notification() {
+        let stamp = r#"{"t":"~2026.11.19..10.00.00","op":"move","host":"~bus","old":"/apps/l/page/a/code","path":"/apps/l/page/b/code"}"#;
+        assert_eq!(share(stamp), None);
+        assert_eq!(
+            share_move(stamp),
+            Some(("~bus".into(), "/apps/l/page/a/code".into(), "/apps/l/page/b/code".into()))
+        );
+        assert_eq!(share_move(r#"{"op":"add","host":"~bus","path":"/apps/l/page/a/code"}"#), None);
     }
 }

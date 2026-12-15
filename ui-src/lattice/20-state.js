@@ -15,7 +15,8 @@
   // A SKILL.md being edited in the Skills tab (95s-skills.js) counts too.
   // A cell or field typed and not yet written is in no buffer: the view
   // writes it first, and one it cannot write counts as unsaved.
-  window.__latUnsaved = () => !writerSync() || dirty === true
+  window.__latUnsaved = () => (wrLive() && wr.editing && wr.editing())
+    || !writerSync() || dirty === true
     || allTabs().some((t) => t !== activeTab && t.snap && t.snap.dirty)
     || skUnsaved();
   // Whether the user has typed since the current editor view was established.

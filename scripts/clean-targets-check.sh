@@ -17,7 +17,7 @@ g() { git -c user.name=t -c user.email=t@t -c commit.gpgsign=false "$@"; }
 
 # an origin with main, and a clone whose origin/main has merged branch done
 g init -q -b main "$tmp/origin"
-g -C "$tmp/origin" commit -q --allow-empty -m base
+g -C "$tmp/origin" commit -q --allow-empty -m "feat: add base commit"
 g clone -q "$tmp/origin" "$tmp/repo" 2>/dev/null
 mkdir -p "$tmp/repo/scripts"; cp "$here/clean-targets.sh" "$tmp/repo/scripts/"
 R="$tmp/repo"
@@ -28,15 +28,15 @@ old() { find "$tmp/$1/desktop/target" -exec touch -d '3 hours ago' {} +; }
 
 # done: a branch with a commit, merged into main with a merge commit
 for b in done recent busy; do
-  mkwt "$b"; g -C "$tmp/$b" commit -q --allow-empty -m "work on $b"
+  mkwt "$b"; g -C "$tmp/$b" commit -q --allow-empty -m "feat: work on $b"
 done
 for b in done recent busy; do
   g -C "$tmp/origin" fetch -q "$tmp/$b" "$b:$b"
-  g -C "$tmp/origin" merge -q --no-ff "$b" -m "merge $b"
+  g -C "$tmp/origin" merge -q --no-ff "$b" -m "merge: add $b branch"
 done
 g -C "$R" fetch -q origin
 mkwt fresh                       # no commits of its own, on main's tip
-mkwt unmerged; g -C "$tmp/unmerged" commit -q --allow-empty -m wip
+mkwt unmerged; g -C "$tmp/unmerged" commit -q --allow-empty -m "feat: add wip commit"
 for b in done recent busy fresh unmerged; do mktarget "$b"; done
 for b in done busy fresh unmerged; do old "$b"; done
 (cd "$tmp/busy" && exec sleep 300) & sleeper=$!

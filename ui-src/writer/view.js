@@ -87,12 +87,19 @@ export function docCss(st, scope) {
   return out.join('\n');
 }
 
-//  the page: width and margins of the first master page's layout, Letter
-//  with 2 cm margins when the document says nothing usable
-export function pageBox(layout) {
-  const w = toPx(layout.width) || 816;
+//  the page: width, height and margins of the first master page's layout,
+//  US Letter portrait (8.5in x 11in) with 2 cm margins when unspecified
+export function pageBox(layout = {}) {
+  let w = toPx(layout.width) || 816;
+  let h = toPx(layout.height) || 1056;
+  if (layout.orientation === 'portrait' && w > h) [w, h] = [h, w];
+  else if (layout.orientation === 'landscape' && h > w) [w, h] = [h, w];
   const m = (v, d) => { const p = toPx(v); return p != null && p >= 0 && p < w / 2 ? p : d; };
-  return { width: w, top: m(layout.marginTop, 76), bottom: m(layout.marginBottom, 76), left: m(layout.marginLeft, 76), right: m(layout.marginRight, 76) };
+  return {
+    width: w, height: h, orientation: h >= w ? 'portrait' : 'landscape',
+    top: m(layout.marginTop, 76), bottom: m(layout.marginBottom, 76),
+    left: m(layout.marginLeft, 76), right: m(layout.marginRight, 76),
+  };
 }
 
 //  the view's own look, once per document. The toolbar is one scrolling
@@ -119,7 +126,7 @@ lat-writer{display:flex;flex-direction:column;min-height:0;height:100%;overflow:
 .lw-link .lw-warn{flex-basis:100%;color:var(--err,#c33)}
 .lw-link button{font:inherit;font-size:12px;padding:2px 8px}
 .lw-scroll{flex:1;overflow:auto;padding:16px 8px;background:var(--sheet-bg,#8881)}
-.lw-sheet{margin:0 auto;background:#fff;color:#000;box-shadow:0 1px 4px #0003;min-height:60vh;box-sizing:border-box}
+.lw-sheet{margin:0 auto;background:#fff;color:#000;box-shadow:0 1px 4px #0003;min-height:0;box-sizing:border-box}
 .lw-doc{outline:none;white-space:pre-wrap;word-wrap:break-word;font-family:"Liberation Serif","Times New Roman",Times,serif;font-size:12pt;line-height:1.15;color:#000}
 .lw-doc p,.lw-doc h1,.lw-doc h2,.lw-doc h3,.lw-doc h4,.lw-doc h5,.lw-doc h6{margin:0;font-size:inherit;font-weight:inherit;min-height:1.15em}
 .lw-doc h1:not([data-ps]){font-size:1.6em;font-weight:bold}.lw-doc h2:not([data-ps]){font-size:1.4em;font-weight:bold}
@@ -302,8 +309,10 @@ export function mount(host, opts = {}) {
     const avail = Math.max(120, scroll.clientWidth - 16);
     const k = Math.min(1, avail / box.width);
     sheet.style.width = Math.round(box.width * k) + 'px';
+    sheet.style.minHeight = Math.round(box.height * k) + 'px';
     sheet.style.padding = `${Math.round(box.top * k)}px ${Math.round(box.right * k)}px ${Math.round(box.bottom * k)}px ${Math.round(box.left * k)}px`;
     sheet.dataset.scale = k.toFixed(3);
+    sheet.dataset.orientation = box.orientation;
   };
   fit();
   const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(fit) : null;
@@ -341,14 +350,6 @@ export function mount(host, opts = {}) {
   if (ctl.tracking) {
     note('lw-ro lw-track', 'This document records tracked changes, so lattice opens it read-only. '
       + 'Edit it in LibreOffice, or turn off Edit, Track Changes, Record there to edit it here.');
-  }
-  //  once per browser: dismissing it is remembered here, not by the shell
-  let seen = true;
-  try { seen = localStorage.latWriterDraft === '1'; } catch {}
-  if (!seen) {
-    note('lw-draft', 'Draft layout: lines and page breaks will not fall where LibreOffice puts them, '
-      + 'and headers, footers and page numbers are kept in the file but not shown here.',
-    'Got it', () => { try { localStorage.latWriterDraft = '1'; } catch {} });
   }
   let flash = null;
   let flashTimer = 0;

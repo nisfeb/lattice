@@ -10,7 +10,54 @@ use crate::ribbon::line;
 use rune::Icon;
 
 line!(DOC, "lat-doc", "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5");
-line!(KNOW, "lat-know", "M12 3l8 9-8 9-8-9z");
+line!(KNOW, "lat-know", "M2 5h6a4 4 0 0 1 4 4v11a3 3 0 0 0-3-3H2zM22 5h-6a4 4 0 0 0-4 4v11a3 3 0 0 1 3-3h7z");
+line!(DOWN, "lat-down", "M6 9l6 6 6-6");
+line!(FODT, "lat-fodt", "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M8 11h8M8 14.5h8M8 18h5");
+line!(FODS, "lat-fods", "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM3 9h18M3 15h18M9 9v12");
+line!(MD, "lat-md", "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM7 15V9l3 3 3-3v6M17 9v6m-2-2l2 2 2-2");
+line!(TXT, "lat-txt", "M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM8 9h8M8 13h8M8 17h5");
+line!(GEOJSON, "lat-geojson", "M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2zM9 4v14M15 6v14");
+line!(SCAD, "lat-scad", "M12 3l8 4.5v9L12 21l-8-4.5v-9zM12 12l8-4.5M12 12v9M12 12L4 7.5");
+line!(TEX, "lat-tex", "M5 6h14M12 6v13M8 19h8");
+line!(GMI, "lat-gmi", "M12 3l2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5z");
+line!(HTML, "lat-html", "M8 7l-5 5 5 5M16 7l5 5-5 5");
+line!(CSS, "lat-css", "M10 4L8 20M16 4l-2 16M5 9h15M4 15h15");
+line!(JS, "lat-js", "M5 5h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM10 9v5a1.5 1.5 0 0 1-3 0M17 10a1.5 1.5 0 0 0-3 0c0 2 3 1.5 3 3.5a1.5 1.5 0 0 1-3 0");
+line!(HOON, "lat-hoon", "M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16");
+
+/// Canonical document type entry for the + New popover and kind labels.
+#[derive(Clone, Copy, Debug)]
+pub struct DocType {
+    pub kind: &'static str,
+    pub ext: &'static str,
+    pub name: &'static str,
+    pub group: &'static str,
+    pub icon: &'static Icon,
+}
+
+pub const DOC_TYPES: [DocType; 12] = [
+    DocType { kind: "fodt", ext: "fodt", name: "Document", group: "Documents", icon: &FODT },
+    DocType { kind: "fods", ext: "fods", name: "Spreadsheet", group: "Documents", icon: &FODS },
+    DocType { kind: "md", ext: "md", name: "Note / Markdown", group: "Documents", icon: &MD },
+    DocType { kind: "text", ext: "txt", name: "Plain Text", group: "Documents", icon: &TXT },
+    DocType { kind: "geojson", ext: "geojson", name: "Map", group: "Visual & Structured", icon: &GEOJSON },
+    DocType { kind: "scad", ext: "scad", name: "3D Model", group: "Visual & Structured", icon: &SCAD },
+    DocType { kind: "tex", ext: "tex", name: "LaTeX", group: "Visual & Structured", icon: &TEX },
+    DocType { kind: "gmi", ext: "gmi", name: "Gemtext", group: "Visual & Structured", icon: &GMI },
+    DocType { kind: "html", ext: "html", name: "Web Page", group: "Web & Code", icon: &HTML },
+    DocType { kind: "css", ext: "css", name: "Stylesheet", group: "Web & Code", icon: &CSS },
+    DocType { kind: "js", ext: "js", name: "Script", group: "Web & Code", icon: &JS },
+    DocType { kind: "hoon", ext: "hoon", name: "Hoon Source", group: "Web & Code", icon: &HOON },
+];
+
+pub fn doc_type(kind: &str) -> &'static DocType {
+    DOC_TYPES.iter().find(|d| d.kind == kind).unwrap_or(&DOC_TYPES[2])
+}
+
+pub fn doc_type_label(kind: &str) -> String {
+    let d = doc_type(kind);
+    format!("{} (.{})", d.name, d.ext)
+}
 line!(SEARCH, "lat-search", "M4 11a7 7 0 1 0 14 0a7 7 0 1 0-14 0M16 16l5 5");
 line!(MARK, "lat-mark", "M6 3h12v18l-6-4-6 4z");
 line!(FOLDER, "lat-folder", "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z");
@@ -51,6 +98,7 @@ pub struct Tab {
 
 /// The tabs, in the web client's order: files, knowledge, search and
 /// bookmarks. `showing` is the one in front.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn tabs(showing: Half, pages: usize, knows: usize) -> [Tab; 4] {
     let n = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let tab = |what, key, name, keys, icon, said| Tab { what, key, name, keys, icon, on: showing == what, said };
@@ -60,6 +108,13 @@ pub fn tabs(showing: Half, pages: usize, knows: usize) -> [Tab; 4] {
         tab(Half::Search, "half-search", "Search", Some("Ctrl+Shift+F"), &SEARCH, "Search".to_owned()),
         tab(Half::Marks, "half-marks", "Bookmarks", None, &MARK, "Bookmarks".to_owned()),
     ]
+}
+
+/// The visible tabs for the left pane. Knowledge is hidden from the initial
+/// view for new users (zero memories and `show_know` off) unless active.
+pub fn visible_tabs(showing: Half, pages: usize, knows: usize, show_know: bool) -> Vec<Tab> {
+    let keep_know = show_know || knows > 0 || showing == Half::Knowledge;
+    tabs(showing, pages, knows).into_iter().filter(|t| keep_know || t.what != Half::Knowledge).collect()
 }
 
 /// What a press on a tool does.
@@ -225,5 +280,25 @@ mod tests {
         assert_eq!(sort_key("docs/guide/intro", "guide/intro"), "guide/intro");
         // a given name with a slash in it is still not the key
         assert_eq!(sort_key("a/b", "either/or"), "b");
+    }
+
+    #[test]
+    fn knowledge_tab_is_hidden_for_new_users_and_shown_when_enabled_or_populated() {
+        let keys = |v: Vec<Tab>| v.into_iter().map(|t| t.key).collect::<Vec<_>>();
+        assert_eq!(keys(visible_tabs(Half::Files, 0, 0, false)), ["half-pages", "half-search", "half-marks"]);
+        assert_eq!(keys(visible_tabs(Half::Files, 0, 0, true)), ["half-pages", "half-memory", "half-search", "half-marks"]);
+        assert_eq!(keys(visible_tabs(Half::Files, 0, 1, false)), ["half-pages", "half-memory", "half-search", "half-marks"]);
+        assert_eq!(keys(visible_tabs(Half::Knowledge, 0, 0, false)), ["half-pages", "half-memory", "half-search", "half-marks"]);
+    }
+
+    #[test]
+    fn doc_types_cover_all_twelve_kinds_with_expected_top_items() {
+        assert_eq!(DOC_TYPES.len(), 12);
+        assert_eq!(doc_type_label("fodt"), "Document (.fodt)");
+        assert_eq!(doc_type_label("fods"), "Spreadsheet (.fods)");
+        assert_eq!(doc_type_label("md"), "Note / Markdown (.md)");
+        assert_eq!(doc_type_label("text"), "Plain Text (.txt)");
+        assert_eq!(doc_type_label("geojson"), "Map (.geojson)");
+        assert_eq!(doc_type_label("scad"), "3D Model (.scad)");
     }
 }

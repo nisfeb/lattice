@@ -233,7 +233,13 @@
       // scrollbars (an alpha grey that reads on both schemes), so the
       // document's own colour scheme is left exactly as written.
       if (pkind.value === 'html') { prevDoc(withPreviewScrollbars(src.value)); return; }
-      if (isRich(kindNow())) { writerSync(); prevDoc(withPreviewScrollbars(richLib(kindNow()).show(src.value))); return; }
+      if (isRich(kindNow())) {
+        const activeCell = wrLive() && wr.editing && wr.editing();
+        if (!activeCell) writerSync();
+        const body = activeCell && wr.text ? wr.text() : src.value;
+        prevDoc(withPreviewScrollbars(richLib(kindNow()).show(body)));
+        return;
+      }
       // color-scheme belongs on :root, not body — on body it does not reach the
       // canvas, so the frame painted opaque WHITE in dark theme. That was true
       // of every local paint since it landed and went unseen because only the

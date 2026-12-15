@@ -1317,16 +1317,14 @@
 ::  +$  holds: per ship, each page code path it reads and its mode, and
 ::  each folder it reads whole by its dir-index path (+dir-key)
 +$  holds  (map @p (map path @t))
-::  +holds-of: the groups' ships, each with its page code paths: those it
-::  reads (peek) and those it writes (make), and the folders it holds
-::  (`dirs`, dir-index path to mode). Edit wins across groups. Then
-::  +holds-trim, so a folder held whole stands for what is under it.
-++  holds-of
+::  +raw-holds-of: like +holds-of, without +holds-trim, so every page and
+::  folder a ship holds appears beside any folder that covers it.
+++  raw-holds-of
   |=  gs=(list [who=(set @p) peek=(set path) make=(set path) dirs=(map path @t)])
   ^-  holds
   =|  acc=holds
   |-  ^-  holds
-  ?~  gs  (~(run by acc) holds-trim)
+  ?~  gs  acc
   =/  ss=(list @p)  ~(tap in who.i.gs)
   =/  ps=(list [p=path md=@t])
     %+  weld  ~(tap by dirs.i.gs)
@@ -1342,6 +1340,14 @@
     ^$(ss t.ss, acc (~(put by acc) i.ss cur))
   ?:  =(`'edit' (~(get by cur) p.i.l))  $(l t.l)
   $(l t.l, cur (~(put by cur) p.i.l md.i.l))
+::  +holds-of: the groups' ships, each with its page code paths: those it
+::  reads (peek) and those it writes (make), and the folders it holds
+::  (`dirs`, dir-index path to mode). Edit wins across groups. Then
+::  +holds-trim, so a folder held whole stands for what is under it.
+++  holds-of
+  |=  gs=(list [who=(set @p) peek=(set path) make=(set path) dirs=(map path @t)])
+  ^-  holds
+  (~(run by (raw-holds-of gs)) holds-trim)
 ::  +holds-trim: one ship's holds as its shared with me shows them. A
 ::  folder held whole is one entry, so a page under it, or a folder below
 ::  it, is dropped when the folder's mode is as wide: a page shared on its
@@ -1537,4 +1543,244 @@
   ?:  =(%'dir-index' (rear tail))  (crip (weld rel "/"))
   ?:  =(%code (rear tail))  (crip rel)
   (spat pax)
+::
+::  ==  moving shared files and folders  ==
+::
+::  +$  move-job: a queued share move notice waiting for its ack: to whom,
+::  from which path, to which path, at which mode.
++$  move-job  [who=@p old=path new=path mode=@t]
+::  +$  move-queued: a persisted /share-moves grub, carrying its per-host
+::  queue sequence so moves for one ship deliver in order.
++$  move-queued  [seq=@ud job=move-job]
+::  +decode-move-job: decode a /share-moves grub, accepting both the
+::  sequenced shape and legacy bare move-job entries (as seq 0).
+++  decode-move-job
+  |=  n=*
+  ^-  (unit move-queued)
+  =/  q=(unit move-queued)  (mole |.(;;(move-queued n)))
+  ?^  q  q
+  =/  old=(unit move-job)  (mole |.(;;(move-job n)))
+  ?~(old ~ `[0 u.old])
+::  +$  share-move: the wire noun sent to /shares.sig under [/ %noun] when a
+::  shared file or folder moves on the host. Kept outside lattice-share-types
+::  so stored marks never change.
++$  share-move  [%mov old=path new=path mode=@t]
+::  +move-cap: the most move notices waiting at once
+++  move-cap  ^-(@ud 2.000)
+::  +move-path: `pax` remapped from `old-pre` to `new-pre` when `pax` sits
+::  strictly below `old-pre` (a leaf or subpath under it), else ~.
+++  move-path
+  |=  [old-pre=path new-pre=path pax=path]
+  ^-  (unit path)
+  =/  n=@ud  (lent old-pre)
+  ?.  &((gth (lent pax) n) =(old-pre (scag n pax)))  ~
+  `(weld new-pre (slag n pax))
+::  +holds-under: filter raw holds `h` to paths strictly under `pre`.
+++  holds-under
+  |=  [h=holds pre=path]
+  ^-  holds
+  =/  n=@ud  (lent pre)
+  %-  ~(gas by *holds)
+  %+  murn  ~(tap by h)
+  |=  [s=@p ps=(map path @t)]
+  ^-  (unit [@p (map path @t)])
+  =/  sub=(map path @t)
+    %-  ~(gas by *(map path @t))
+    %+  skim  ~(tap by ps)
+    |=([p=path *] &((gth (lent p) n) =(pre (scag n p))))
+  ?~(sub ~ `[s sub])
+::  +holds-moves: what to tell recipients after moving `old-pre` to `new-pre`.
+::  `pre` is raw holds under `old-pre` before the move, `post` is raw holds
+::  under `new-pre` after the move, and `h1` is full trimmed holds after the
+::  move. Items covered by a moved folder both before the move and in trimmed
+::  `h1` are dropped from `mov`, so moving a shared folder sends one folder
+::  notice instead of one per page. Folders come before pages in `mov`
+::  (shallowest first).
+++  holds-moves
+  |=  [pre=holds post=holds h1=holds old-pre=path new-pre=path]
+  ^-  [mov=(list move-job) add=(list [who=@p pax=path mode=@t]) del=(list [who=@p pax=path])]
+  =|  mov=(list move-job)
+  =|  del=(list [who=@p pax=path])
+  =/  ps=(list [s=@p m=(map path @t)])  ~(tap by pre)
+  |-  ^-  [mov=(list move-job) add=(list [who=@p pax=path mode=@t]) del=(list [who=@p pax=path])]
+  ?^  ps
+    =/  s=@p  s.i.ps
+    =/  now-ps=(map path @t)  (~(gut by post) s ~)
+    =/  trim1=(map path @t)  (~(gut by h1) s ~)
+    =/  mdirs=(list [d=path dm=@t])
+      %+  murn  ~(tap by m.i.ps)
+      |=  [p=path md=@t]
+      ^-  (unit [path @t])
+      ?.  (dir-key p)  ~
+      =/  np=(unit path)  (move-path old-pre new-pre p)
+      ?~  np  ~
+      ?.  (~(has by now-ps) u.np)  ~
+      `[(snip p) md]
+    =/  es=(list [old=path md=@t])  ~(tap by m.i.ps)
+    |-
+    ?~  es  ^$(ps t.ps)
+    =/  np=(unit path)  (move-path old-pre new-pre old.i.es)
+    ?~  np  $(es t.es)
+    =/  nm=(unit @t)  (~(get by now-ps) u.np)
+    ?~  nm  $(es t.es, del [[s old.i.es] del])
+    =/  own=path  ?~(old.i.es ~ (snip `path`old.i.es))
+    =/  cov=?
+      ?&  !=(`u.nm (~(get by trim1) u.np))
+          %+  lien  mdirs
+          |=  [d=path dm=@t]
+          ?&  (gth (lent own) (lent d))
+              =(d (scag (lent d) own))
+              |(=('edit' dm) =('read' md.i.es))
+          ==
+      ==
+    ?:  cov  $(es t.es)
+    $(es t.es, mov [[s old.i.es u.np u.nm] mov])
+  =/  add=(list [who=@p pax=path mode=@t])
+    %-  zing
+    %+  turn  ~(tap by post)
+    |=  [s=@p m=(map path @t)]
+    =/  was-ps=(map path @t)  (~(gut by pre) s ~)
+    =/  trim1=(map path @t)  (~(gut by h1) s ~)
+    %+  murn  ~(tap by m)
+    |=  [new=path md=@t]
+    ^-  (unit [@p path @t])
+    =/  op=(unit path)  (move-path new-pre old-pre new)
+    ?:  &(?=(^ op) (~(has by was-ps) u.op))  ~
+    ?.  =(`md (~(get by trim1) new))  ~
+    `[s new md]
+  =/  mov-ord
+    |=  [a=move-job b=move-job]
+    ^-  ?
+    =/  da=?  (dir-key old.a)
+    =/  db=?  (dir-key old.b)
+    ?.  =(da db)  da
+    ?:  &(da !=((lent old.a) (lent old.b)))
+      (lth (lent old.a) (lent old.b))
+    (aor a b)
+  :*  (sort mov mov-ord)
+      (sort add |=([a=[@p path @t] b=[@p path @t]] (aor a b)))
+      (sort del |=([a=[@p path] b=[@p path]] (aor a b)))
+  ==
+::  +item-covered: whether `pax` at `mode` from `host` is already covered by
+::  a folder entry in `cur`. A folder covers itself or subfolders via
+::  +dir-touch; a page is covered only by a strict ancestor folder at >= mode.
+++  item-covered
+  |=  [cur=shared host=@p pax=path mode=@t]
+  ^-  ?
+  ?:  (dir-key pax)
+    (dir-touch (dir-cover cur host pax) pax mode)
+  ?~  pax  |
+  =/  own=path  (snip `path`pax)
+  %+  lien  cur
+  |=  e=entry
+  ?.  &(=(host host.e) (dir-key pax.e))  |
+  =/  d=path  (snip pax.e)
+  ?&  (lth (lent d) (lent own))
+      =(d (scag (lent d) own))
+      (gte (mode-rank mode.e) (mode-rank mode))
+  ==
+::  +move-entry: update a recipient's shared list when `host` moves `old` to
+::  `new` at `mode`. Drops `old`. Keeps `new` out when `linked` (one home) or
+::  when a folder entry in the list already covers `new` at >= `mode`.
+++  move-entry
+  |=  [cur=shared host=@p old=path new=path mode=@t now=@da linked=?]
+  ^-  shared
+  =/  had=?  (lien cur |=(e=entry &(=(host.e host) =(pax.e old))))
+  =/  cur1=shared  (del-entry cur host old)
+  ?:  linked  cur1
+  ?:  (item-covered cur1 host new mode)  cur1
+  ?:  &(!had (host-full cur1 host new))  cur1
+  (put-entry cur1 [host new mode now])
+::  +moved-cap: how many recent host share moves a recipient remembers for
+::  following stale open tabs or bookmarks.
+++  moved-cap  ^-(@ud 200)
+::  +moved-put: record `host`'s move from `old` to `new`, newest first, capped.
+++  moved-put
+  |=  [mv=(list [[host=@p old=path] new=path]) host=@p old=path new=path]
+  ^-  (list [[host=@p old=path] new=path])
+  ?:  =(old new)  mv
+  =/  rest=(list [[host=@p old=path] new=path])
+    (skip mv |=([[h=@p o=path] *] &(=(h host) =(o old))))
+  (scag moved-cap `(list [[@p path] path])`[[[host old] new] rest])
+::  +moved-resolve: follow recorded moves from `host` for `pax` up to 10 hops.
+::  Matches exact paths and also paths under a moved folder (dir-index).
+++  moved-resolve
+  |=  [mv=(list [[host=@p old=path] new=path]) host=@p pax=path]
+  ^-  (unit path)
+  =/  cur=path  pax
+  =/  hops=@ud  0
+  |-  ^-  (unit path)
+  ?:  (gte hops 10)  ?:(=(cur pax) ~ `cur)
+  =/  step=(unit path)
+    =/  l=(list [[h=@p o=path] n=path])  mv
+    |-  ^-  (unit path)
+    ?~  l  ~
+    ?.  =(host h.i.l)  $(l t.l)
+    ?:  =(cur o.i.l)  `n.i.l
+    ?.  &((dir-key o.i.l) (dir-key n.i.l))  $(l t.l)
+    =/  od=path  (snip o.i.l)
+    =/  nd=path  (snip n.i.l)
+    =/  len=@ud  (lent od)
+    ?.  &((gth (lent cur) len) =(od (scag len cur)))  $(l t.l)
+    `(weld nd (slag len cur))
+  ?~  step  ?:(=(cur pax) ~ `cur)
+  ?:  =(u.step cur)  ?:(=(cur pax) ~ `cur)
+  $(cur u.step, hops +(hops))
+::  +fold-move: move any followed folder on `host` at or under `old` to its
+::  new path under `new`, rewriting its stored page keys under the new prefix.
+::  If the destination is already followed, drop the moved one to avoid
+::  duplicates.
+++  fold-move
+  |=  [fs=(list fold) host=@p old=path new=path]
+  ^-  (list fold)
+  ?:  =(old new)  fs
+  %+  murn  fs
+  |=  f=fold
+  ^-  (unit fold)
+  ?.  =(host host.f)  `f
+  =/  nr=(unit path)
+    ?:  =(old rel.f)  `new
+    (move-path old new rel.f)
+  ?~  nr  `f
+  ?^  (fold-get fs host u.nr)  ~
+  =/  opre=tape  (weld (trip (spat rel.f)) "/")
+  =/  npre=tape  (weld (trip (spat u.nr)) "/")
+  =/  olen=@ud  (lent opre)
+  =/  rk
+    |=  k=@t
+    ^-  @t
+    =/  t=tape  (trip k)
+    ?.  =(opre (scag olen t))  k
+    (crip (weld npre (slag olen t)))
+  =/  nseen=(map @t @ud)
+    %-  ~(gas by *(map @t @ud))
+    (turn ~(tap by seen.f) |=([k=@t v=@ud] [(rk k) v]))
+  =/  nlate=(map @t title-row)
+    %-  ~(gas by *(map @t title-row))
+    (turn ~(tap by late.f) |=([k=@t v=title-row] [(rk k) v]))
+  `f(rel u.nr, seen nseen, late nlate)
+::  +sent-move: update any pending outgoing edit request on `host` at `old`,
+::  or strictly under `old` when `old` and `new` are folder dir-indexes.
+++  sent-move
+  |=  [st=sent host=@p old=path new=path]
+  ^-  sent
+  ?:  =(old new)  st
+  =/  dir=?  &((dir-key old) (dir-key new))
+  =/  od=path  ?:(dir (snip old) ~)
+  =/  nd=path  ?:(dir (snip new) ~)
+  =/  remap
+    |=  p=path
+    ^-  (unit path)
+    ?:  =(p old)  `new
+    ?.  dir  ~
+    (move-path od nd p)
+  :-  %1
+  %+  murn  out.st
+  |=  o=ask-req
+  ^-  (unit ask-req)
+  ?.  =(who.o host)  `o
+  =/  np=(unit path)  (remap pax.o)
+  ?~  np  `o
+  ?:  (sent-has st host u.np)  ~
+  `o(pax u.np)
 --

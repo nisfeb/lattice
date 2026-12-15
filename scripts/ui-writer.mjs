@@ -230,9 +230,12 @@ try {
     await mounted();
     const v = await page.evaluate(() => {
       const sheet = document.querySelector('lat-writer .lw-sheet');
+      const r = sheet.getBoundingClientRect();
       return {
         draft: !!document.querySelector('lat-writer .lw-draft'),
-        width: sheet.getBoundingClientRect().width,
+        width: r.width,
+        height: r.height,
+        orientation: sheet.dataset.orientation,
         scale: +sheet.dataset.scale,
         pad: parseFloat(getComputedStyle(sheet).paddingLeft),
         bold: !!document.querySelector('lat-writer .lw-doc strong'),
@@ -240,18 +243,19 @@ try {
         srcHidden: getComputedStyle(document.getElementById('src')).visibility === 'hidden',
       };
     });
-    check('B: the draft layout note shows on first open', v.draft);
+    check('B: no blocking draft layout Got it note shows on open', !v.draft);
     //  the pane may be narrower than the page: the sheet is then the page
-    //  scaled down, width and margins alike
+    //  scaled down, width, height and margins alike
     check('B: the sheet has the page width (US Letter, 816 px at scale 1)', v.scale > 0 && v.scale <= 1
       && Math.abs(v.width - 816 * v.scale) < 2, JSON.stringify(v));
+    check('B: the sheet opens in portrait orientation (height >= 1056 px at scale 1)',
+      v.orientation === 'portrait' && v.height >= 1056 * v.scale - 2 && v.height > v.width, JSON.stringify(v));
     check('B: and its margins (2 cm, 76 px at scale 1)', Math.abs(v.pad - 76 * v.scale) < 1.5, JSON.stringify(v));
     check('B: the document styles are rendered as CSS', v.css > 200 && v.bold, JSON.stringify(v));
     check('B: the textarea is hidden under the editor', v.srcHidden);
-    await page.evaluate(() => [...document.querySelectorAll('lat-writer .lw-draft button')].forEach((b) => b.click()));
     await open(P.links);
     await mounted();
-    check('B: the draft note does not come back once dismissed',
+    check('B: still no draft overlay on subsequent documents',
       await page.evaluate(() => !document.querySelector('lat-writer .lw-draft')));
 
     await open(P.marks);

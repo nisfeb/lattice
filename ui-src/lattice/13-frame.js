@@ -29,7 +29,7 @@
   const action = (a) => { ACTIONS.push(a); };
   const actionHome = (id) => document.querySelector('[data-action="' + CSS.escape(id) + '"]');
   // the common case: the home is one element, and running is clicking it
-  const clickAction = (id, name, home, keys) => action({ id, name, home, keys,
+  const clickAction = (id, name, home, keys, when) => action({ id, name, home, keys, when,
     run: () => { const b = actionHome(id); if (b) b.click(); } });
 
   // [id, icon, name, keys] per pane tab. Their sections are filled by the
@@ -37,7 +37,7 @@
   const PANES = {
     l: [['files', 'doc', 'Files', 'Ctrl+Shift+L'], ['know', 'know', 'Knowledge'],
       ['search', 'search', 'Search', 'Ctrl+Shift+F'], ['marks', 'mark', 'Bookmarks']],
-    r: [['page', 'gear', 'Page'], ['out', 'out', 'Outgoing links'],
+    r: [['page', 'sliders', 'Page'], ['out', 'out', 'Outgoing links'],
       ['back', 'back', 'Backlinks'], ['outline', 'list', 'Outline'],
       ['comments', 'comment', 'Comments'], ['hist', 'hist', 'History']],
   };
@@ -104,10 +104,40 @@
   // default rather than leaving the pane blank. Showing a section announces
   // it (lat-pane on document, detail {side, id}), so a section that loads
   // its list lazily (Knowledge, Bookmarks) fetches when it is first seen.
+  // Knowledge (agent memory) stays hidden from the initial view for new users
+  // until memories exist (page-dump.has_know / know-list / localStorage.latHasKnow),
+  // enabled in Settings (localStorage.latShowKnow === '1'), or opened
+  // directly (?view=know or a memory tab).
+  let knowForced = false;
+  let knowPopulated = false;
+  try { if (localStorage.latHasKnow === '1') knowPopulated = true; } catch {}
+  function knowShown() {
+    if (knowForced || knowPopulated) return true;
+    try { if (localStorage.latShowKnow === '1') return true; } catch {}
+    try { if (new URLSearchParams(location.search).get('view') === 'know') return true; } catch {}
+    return false;
+  }
+  function syncKnowTab() {
+    const b = document.querySelector('#ltabs [data-pt="know"]');
+    if (!b) return;
+    const show = knowShown();
+    b.hidden = !show;
+    if (!show && paneShows('l', 'know')) paneTab('l', 'files');
+  }
+  function setKnowPopulated(has) {
+    knowPopulated = !!has;
+    try { localStorage.latHasKnow = knowPopulated ? '1' : '0'; } catch {}
+    syncKnowTab();
+  }
+  function revealKnow() {
+    knowForced = true;
+    syncKnowTab();
+  }
   const TABKEY = { l: 'appLTab', r: 'appRTab' };
   const TABDEF = { l: 'files', r: 'page' };
   function paneTab(side, id) {
     if (!PANES[side].some((p) => p[0] === id)) id = TABDEF[side];
+    if (side === 'l' && id === 'know' && !knowShown()) id = TABDEF[side];
     for (const b of document.querySelectorAll('#' + side + 'tabs [data-pt]')) {
       const on = b.dataset.pt === id;
       b.classList.toggle('on', on);
@@ -175,6 +205,13 @@
       b.onclick = () => paneTab(side, b.dataset.pt);
     paneTab(side, localStorage[TABKEY[side]]);
   }
+  syncKnowTab();
+  window.addEventListener('storage', (e) => {
+    if (!e.key || e.key === 'latHasKnow') {
+      try { knowPopulated = localStorage.latHasKnow === '1'; } catch {}
+    }
+    if (!e.key || e.key === 'latShowKnow' || e.key === 'latHasKnow') syncKnowTab();
+  });
   $('treet').onclick = () => paneOpen('l');
   $('ctlt').onclick = () => paneOpen('r');
   paintPanes();
@@ -237,5 +274,56 @@
     sync();
   }
 
+  // ── fast floating tooltip for chrome icon buttons ────────────────────────
+  // Native title tooltips wait ~1 s and cannot follow keyboard focus. One
+  // fixed bubble on document.body stays clear of overflow:hidden on the
+  // ribbon and panes while leaving b.title and aria-label untouched.
+  {
+    const tipEl = document.createElement('div');
+    tipEl.id = 'lattip';
+    tipEl.className = 'lattip';
+    tipEl.setAttribute('role', 'tooltip');
+    tipEl.hidden = true;
+    document.body.append(tipEl);
+    let tipTimer = 0;
+    let tipFor = null;
+    const tipHide = () => { clearTimeout(tipTimer); tipFor = null; tipEl.hidden = true; };
+    const tipPlace = (el) => {
+      const txt = el.getAttribute('data-tip') || el.title;
+      if (!txt || !el.isConnected) { tipHide(); return; }
+      tipEl.textContent = txt;
+      tipEl.hidden = false;
+      const r = el.getBoundingClientRect();
+      const tw = tipEl.offsetWidth, th = tipEl.offsetHeight;
+      const inRib = !!el.closest('#ribbon');
+      let x = inRib ? r.right + 8 : r.left + (r.width - tw) / 2;
+      let y = inRib ? r.top + (r.height - th) / 2 : r.bottom + 6;
+      if (!inRib && y + th > innerHeight - 4) y = r.top - th - 6;
+      x = Math.max(6, Math.min(x, innerWidth - tw - 6));
+      y = Math.max(6, Math.min(y, innerHeight - th - 6));
+      tipEl.style.left = Math.round(x) + 'px';
+      tipEl.style.top = Math.round(y) + 'px';
+    };
+    const tipTarget = (e) => e.target && e.target.closest
+      && e.target.closest('.sbtn[title], .newcta[title], .tpath[title]');
+    document.addEventListener('pointerover', (e) => {
+      if (e.pointerType === 'touch') return;
+      const el = tipTarget(e);
+      if (!el || el === tipFor) return;
+      tipHide();
+      tipFor = el;
+      tipTimer = setTimeout(() => { if (tipFor === el) tipPlace(el); }, 160);
+    });
+    document.addEventListener('pointerout', (e) => {
+      if (tipFor && (!e.relatedTarget || !tipFor.contains(e.relatedTarget))) tipHide();
+    });
+    document.addEventListener('focusin', (e) => {
+      const el = tipTarget(e);
+      if (el && el.matches && el.matches(':focus-visible')) { tipFor = el; tipPlace(el); }
+    });
+    for (const ev of ['focusout', 'pointerdown', 'keydown', 'scroll'])
+      addEventListener(ev, tipHide, true);
+  }
+
   // for the browser suites, which cannot reach this scope
-  window.latShell = { paneTab, paneOpen, ribbonAdd, drawer };
+  window.latShell = { paneTab, paneOpen, ribbonAdd, drawer, knowShown, syncKnowTab, setKnowPopulated, revealKnow };

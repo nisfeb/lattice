@@ -319,11 +319,14 @@ const allLocal = [
   ['writer-roundtrip', 'node', [S + '/writer-roundtrip.mjs']],
   ['sheet-built', 'bash', ['-c', 'node scripts/build-sheet.mjs && git diff --exit-code code/nex/lattice/ui-app/sheet.js ui-src/sheet/vendor/LICENSES && node --check code/nex/lattice/ui-app/sheet.js']],
   ['sheet-unit', 'node', [S + '/sheet-unit.mjs']],
+  ['sheet-view-unit', 'node', [S + '/sheet-view-unit.mjs']],
+  ['sheet-refresh-unit', 'node', [S + '/sheet-refresh-unit.mjs']],
   ['sheet-roundtrip', 'node', [S + '/sheet-roundtrip.mjs']],
   ['map-built', 'bash', ['-c', 'node scripts/build-map.mjs && git diff --exit-code code/nex/lattice/ui-app/map.js ui-src/map/vendor/LICENSES && node --check code/nex/lattice/ui-app/map.js']],
   ['map-unit', 'node', [S + '/map-unit.mjs']],
   ['scad-built', 'bash', ['-c', 'node scripts/build-scad.mjs && git diff --exit-code code/nex/lattice/ui-app/scad.js && node --check code/nex/lattice/ui-app/scad.js && node scripts/build-scad.mjs --check-pin']],
   ['scad-unit', 'node', [S + '/scad-unit.mjs']],
+  ['rune-web', 'bash', ['-c', 'node scripts/build-rune-web.mjs --check-pin && node scripts/rune-web-unit.mjs']],
 ];
 //  a misspelt --only name would otherwise run nothing and pass
 for (const n of ONLY || []) {

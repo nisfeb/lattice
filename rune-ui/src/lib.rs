@@ -559,6 +559,15 @@ struct SheetSnap {
     range_end: Option<(usize, usize)>,
 }
 
+/// The last cell or range reference inserted by clicking a cell while editing a `=` formula.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FormulaRef {
+    start: usize,
+    end: usize,
+    text: String,
+    anchor: (usize, usize),
+}
+
 /// A spreadsheet page on screen: its sheets, the one showing, and the grid's state.
 struct SheetView {
     name: String,
@@ -581,6 +590,8 @@ struct SheetView {
     entry: TextEdit,
     /// What the bar held when the cell was picked: its text, or its formula as typed.
     entry_was: String,
+    /// Active click-inserted formula reference span for replacement or Shift+click range extension.
+    formula_ref: Option<FormulaRef>,
     /// The formulas a change reached that could not be worked out here: sheet, row, column.
     /// They keep the values they had, until a later change works them out.
     stale: std::collections::BTreeSet<(usize, usize, usize)>,
@@ -611,11 +622,21 @@ struct WriterView {
     entry_was: String,
     undo: Vec<writer::Doc>,
     redo: Vec<writer::Doc>,
-    draft_dismissed: bool,
     last_saved: Option<String>,
     links: Vec<String>,
     pstyle_open: bool,
     cstyle_open: bool,
+    /// Measured canvas width for scaling the page sheet and margins on narrow panes.
+    viewport_w: std::rc::Rc<std::cell::Cell<f32>>,
+}
+
+/// Inline document title editor active in the tab header.
+struct TitleEdit {
+    doc: String,
+    memory: bool,
+    dir: String,
+    was: String,
+    input: TextEdit,
 }
 
 /// A question the window is asking: a name for a new page, a new name for
@@ -634,6 +655,7 @@ enum Prompt {
     NewWriter(TextEdit),
     NewSheet(TextEdit),
     NewScad(TextEdit),
+    NewKind(&'static str, TextEdit),
     RenameSheet(usize, TextEdit),
     WriterLink(TextEdit, (usize, usize)),
     Rename(String, TextEdit),
@@ -1293,6 +1315,8 @@ struct ShipSession {
     /// Each folder's own share setting.
     dshares: HashMap<String, String>,
     sharing: bool,
+    /// True while a share grant (`grant` or `know_send`) is in flight on `op_req`.
+    granting: bool,
     /// What the share dialog is about when it is a memory or a folder of memories, and who holds it.
     kshare: Option<KShare>,
     kshare_req: Latest<Result<(String, bool, api::KnowShares), String>>,
@@ -1618,6 +1642,10 @@ struct ShipSession {
     search_at: Option<usize>,
     /// The page menu in the tab header is open.
     page_menu: bool,
+    /// The + New document-type popover in the Files sidebar is open.
+    new_menu: bool,
+    /// Inline document title editor active in the tab header.
+    title_edit: Option<TitleEdit>,
     /// The tree row a right-click landed on, and where: its menu shows there.
     tree_menu: Option<(String, rune::PointerPress)>,
     /// The link in a page a right-click was on, and where: its menu is open.
@@ -1879,6 +1907,7 @@ impl Default for ShipSession {
             shares: HashMap::new(),
             dshares: HashMap::new(),
             sharing: false,
+            granting: false,
             kshare: None,
             kshare_req: Latest::default(),
             // the pane opens on the page's outgoing links, which cost no request
@@ -2080,6 +2109,8 @@ impl Default for ShipSession {
             sskipped: 0,
             search_at: None,
             page_menu: false,
+            new_menu: false,
+            title_edit: None,
             tree_menu: None,
             link_menu: None,
             here: Default::default(),
@@ -2660,7 +2691,8 @@ fn load_orrery_up(s: &mut App) {
         return;
     }
     if let Some(c) = s.conn.clone() {
-        s.orrery_up_req.request(c, |c| c.orrery_present());
+        let show_orrery = s.prefs.show_orrery;
+        s.orrery_up_req.request(c, move |c| c.orrery_present(show_orrery));
     }
 }
 
@@ -3130,6 +3162,7 @@ fn flip(s: &mut App) {
     (s.access, s.inbox, s.shared_open, s.exploring) = (false, false, false, false);
     s.find = None;
     s.scrub = None;
+    s.title_edit = None;
     s.page_err = None;
     s.page_req.cancel();
     s.session.cancel_drawings();
@@ -3924,6 +3957,42 @@ fn confirm(s: &mut App) {
             return;
         }
         let page = Page { name: rn.name.clone(), body: scad::BLANK_SCAD.to_owned(), kind: "scad".into(), rev: 1 };
+        let say = format!("created {}", page.name);
+        match s.conn.clone() {
+            Some(c) => s.op_req.request((c, page, rn), |(c, page, rn)| {
+                c.save_as(&page, None, true)?;
+                if !rn.dnames.is_empty() || !rn.dname.is_empty() {
+                    let _ = c.rename_as(&rn.name, &rn);
+                }
+                Ok(Op::Wrote(page.name, None, say))
+            }),
+            None => applied(s, Op::Wrote(page.name.clone(), Some(page), say)),
+        }
+        return;
+    }
+    if let Prompt::NewKind(kind, t) = &p {
+        let Some(rn) = api::real_name(&t.text) else {
+            s.note = "that name has nothing a path can keep".into();
+            s.prompt = Some(p);
+            return;
+        };
+        if s.names.contains(&rn.name) {
+            s.note = "there is a page of that name".into();
+            s.prompt = Some(p);
+            return;
+        }
+        let leaf = if rn.dname.is_empty() { rn.name.rsplit('/').next().unwrap_or(&rn.name) } else { rn.dname.as_str() };
+        let esc_html = |v: &str| v.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+        let body = match *kind {
+            "geojson" => "{\"type\":\"FeatureCollection\",\"lattice\":{},\"features\":[\n]}\n".to_owned(),
+            "gmi" => format!("# {leaf}\n"),
+            "html" => {
+                let safe = esc_html(leaf);
+                format!("<!doctype html>\n<meta charset=\"utf-8\">\n<title>{safe}</title>\n<h1>{safe}</h1>\n")
+            }
+            _ => "\n".to_owned(),
+        };
+        let page = Page { name: rn.name.clone(), body, kind: (*kind).into(), rev: 1 };
         let say = format!("created {}", page.name);
         match s.conn.clone() {
             Some(c) => s.op_req.request((c, page, rn), |(c, page, rn)| {
@@ -5756,14 +5825,14 @@ fn sync_writer(s: &mut App) {
         return;
     };
     let same_as_saved = old.as_ref().is_some_and(|v| v.last_saved.as_deref() == Some(p.body.as_str()));
-    let (cursor, undo, redo, draft_dismissed, last_saved, saved_entry) = match old {
+    let (cursor, undo, redo, last_saved, saved_entry, viewport_w) = match old {
         Some(v) if same_as_saved => {
             let next_cur = v.cursor.clone().filter(|path| doc.block_at(path).is_some());
             let keep = (next_cur == v.cursor).then_some((v.entry, v.entry_was));
-            (next_cur, v.undo, v.redo, v.draft_dismissed, v.last_saved, keep)
+            (next_cur, v.undo, v.redo, v.last_saved, keep, v.viewport_w)
         }
-        Some(v) => (v.cursor.filter(|path| doc.block_at(path).is_some()), Vec::new(), Vec::new(), v.draft_dismissed, None, None),
-        None => (None, Vec::new(), Vec::new(), false, None, None),
+        Some(v) => (v.cursor.filter(|path| doc.block_at(path).is_some()), Vec::new(), Vec::new(), None, None, v.viewport_w),
+        None => (None, Vec::new(), Vec::new(), None, None, std::rc::Rc::new(std::cell::Cell::new(0.0))),
     };
     let entry_was = cursor
         .as_ref()
@@ -5787,11 +5856,11 @@ fn sync_writer(s: &mut App) {
         entry_was,
         undo,
         redo,
-        draft_dismissed,
         last_saved,
         links,
         pstyle_open: false,
         cstyle_open: false,
+        viewport_w,
     });
 }
 
@@ -6076,7 +6145,8 @@ fn writer_key_with(s: &mut App, ev: &KeyEvent, tx: Option<&mut Tx>) -> bool {
         || s.comment.focused
         || s.grant_to.focused
         || s.accent_hex.focused
-        || s.marks_q.focused;
+        || s.marks_q.focused
+        || s.title_edit.as_ref().is_some_and(|t| t.input.focused);
     if over || other_input_focused || s.editing || s.old.is_some() || page_hidden(s) {
         return false;
     }
@@ -7014,38 +7084,6 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .child(text("This document contains macros. Lattice does not run them and preserves them untouched.").font(k.ty.small).color(c.text_muted).wrap()),
         );
     }
-    if !v.draft_dismissed {
-        notices = notices.child(
-            row()
-                .key("wr-draft")
-                .w_full()
-                .padding(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(k.radius.sm)
-                .fill(c.layer_01)
-                .child(
-                    text("Draft layout: lines and page breaks will not fall where LibreOffice puts them, and headers, footers and page numbers are kept in the file.")
-                        .font(k.ty.small)
-                        .color(c.text_muted)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    Button::new("Got it")
-                        .control_size(ControlSize::Small)
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(|s: &mut App| {
-                            if let Some(v) = &mut s.writer {
-                                v.draft_dismissed = true;
-                            }
-                        })
-                        .build(k)
-                        .key("wr-draft-ok"),
-                ),
-        );
-    }
 
     let mut editor_bar: Option<El> = None;
     if editable && v.cursor.is_some() {
@@ -7115,15 +7153,27 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     });
     let wr_find = wr_find_q.map(|q| (q, wr_find_cur.as_deref()));
     let body_els = writer_blocks_el(v, &v.doc.blocks, &writer::BlockPath::Top, editable, s.outline_at, wr_find, &mut heading_idx, 0, k, "wr");
+    // Document page sheet sized from `v.doc.layout`, scaled proportionally on
+    // narrow panes to match `ui-src/writer/view.js` (`pageBox` + `fit`).
+    let avail = (v.viewport_w.get() - 32.0).max(0.0);
+    let pb = writer::page_box(&v.doc.layout).scaled(avail);
     let sheet = col()
         .key(format!("writer-sheet:{}", v.name))
         .w_full()
-        .max_w(760.0)
-        .padding(28.0)
+        .max_w(pb.width)
+        .min_h(pb.height)
+        .fill(c.bg_base)
+        .border(1.0, c.border_weak)
+        .radius(k.radius.sm)
+        .pt(pb.top)
+        .pb(pb.bottom)
+        .pl(pb.left)
+        .pr(pb.right)
         .gap(4.0)
         .child(notices)
         .children(body_els);
 
+    let vw_cell = v.viewport_w.clone();
     col()
         .key("writer")
         .w_full()
@@ -7132,7 +7182,25 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(bar)
         .child(Divider::horizontal().build(k))
         .children(editor_bar)
-        .child(col().w_full().grow(1.0).min_h(0.0).items_center().child(sheet).scroll(ScrollSpec { stick_bottom: false }))
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .fill(c.layer_01)
+                .px(16.0)
+                .py(16.0)
+                .items_center()
+                .on_layout_tx(move |_: &mut App, rect: [f32; 4], tx: &mut Tx| {
+                    if (vw_cell.get() - rect[2]).abs() > 1.0 {
+                        vw_cell.set(rect[2]);
+                    } else {
+                        tx.live_only();
+                    }
+                })
+                .child(sheet)
+                .scroll(ScrollSpec { stick_bottom: false }),
+        )
 }
 
 /// Maximum number of spreadsheet undo/redo steps retained per open page.
@@ -7181,6 +7249,7 @@ fn sync_sheet(s: &mut App) {
     // a sheet just added is the one shown, with no cell of the old one picked
     let want = old.as_ref().and_then(|v| v.want);
     let repick = old.as_ref().is_some_and(|v| v.repick);
+    let active_edit = old.as_ref().is_some_and(|v| v.editing_cell || (v.cursor.is_some() && v.entry.text != v.entry_was));
     let (at, cursor, range_end) = (
         want.or(old.as_ref().map(|v| v.at)).unwrap_or(0).min(sheets.len() - 1),
         if want.is_some() { None } else { old.as_ref().and_then(|v| v.cursor) },
@@ -7190,13 +7259,13 @@ fn sync_sheet(s: &mut App) {
         if want.is_some() { String::new() } else { old.as_ref().map_or(String::new(), |v| v.entry_was.clone()) },
         if own_save { old.as_ref().map_or_else(Default::default, |v| v.stale.clone()) } else { Default::default() },
     );
-    let (undo, redo, last_saved, clip, entry, editing_cell, viewport_h) = match old {
+    let (undo, redo, last_saved, clip, entry, editing_cell, formula_ref, viewport_h) = match old {
         Some(v) => {
             let (u, r, ls, cl) = if own_save { (v.undo, v.redo, v.last_saved, v.clip) } else { (Vec::new(), Vec::new(), None, None) };
-            let (ent, ed) = if want.is_some() { (TextEdit::new(""), false) } else { (v.entry, v.editing_cell) };
-            (u, r, ls, cl, ent, ed, v.viewport_h)
+            let (ent, ed, fref) = if want.is_some() { (TextEdit::new(""), false, None) } else { (v.entry, v.editing_cell, v.formula_ref) };
+            (u, r, ls, cl, ent, ed, fref, v.viewport_h)
         }
-        None => (Vec::new(), Vec::new(), None, None, TextEdit::new(""), false, std::rc::Rc::new(std::cell::Cell::new(0.0))),
+        None => (Vec::new(), Vec::new(), None, None, TextEdit::new(""), false, None, std::rc::Rc::new(std::cell::Cell::new(0.0))),
     };
     let looks = sheet::book(&p.body).ok().map(|b| {
         let styles = styles::Styles::read(&p.body, b.null_date);
@@ -7221,6 +7290,7 @@ fn sync_sheet(s: &mut App) {
         range_end,
         editing_cell,
         entry_was,
+        formula_ref,
         stale,
         entry,
         undo,
@@ -7232,9 +7302,27 @@ fn sync_sheet(s: &mut App) {
         last_click: None,
         viewport_h,
     });
-    if let (true, Some((r, c))) = (repick, cursor) {
-        reload_sheet_entry(s, r, c);
+    if repick && !active_edit {
+        if let Some((r, c)) = cursor {
+            reload_sheet_entry(s, r, c);
+        } else if let Some(v) = &mut s.session.sheet {
+            v.entry = TextEdit::new("");
+            v.entry_was.clear();
+            v.editing_cell = false;
+            v.entry.focused = false;
+            v.formula_ref = None;
+        }
     }
+}
+
+/// Whether the user is actively typing or editing a cell in the open spreadsheet.
+fn sheet_editing(s: &App) -> bool {
+    s.open.as_ref().is_some_and(|p| {
+        p.kind == "fods"
+            && s.sheet.as_ref().is_some_and(|v| {
+                v.name == p.name && (v.editing_cell || v.entry.focused || (v.cursor.is_some() && v.entry.text != v.entry_was))
+            })
+    })
 }
 
 /// Whether the open spreadsheet can be edited (writable page, not tracked-changes, and <= 2 MB).
@@ -7376,10 +7464,169 @@ fn switch_sheet_tab(s: &mut App, idx: usize) {
             v.cursor = None;
             v.range_end = None;
             v.editing_cell = false;
+            v.formula_ref = None;
             v.entry = TextEdit::new("");
             v.entry_was.clear();
         }
     }
+}
+
+/// Formats a zero-based cell coordinate as an A1-style address (e.g., `(6, 1)` -> `"B7"`).
+fn sheet_cell_addr(r: usize, c: usize) -> String {
+    format!("{}{}", sheet::column_name(c), r + 1)
+}
+
+/// Formats a cell or rectangular range as an A1-style reference (e.g., `"B2:B7"`).
+fn sheet_range_addr(a: (usize, usize), b: (usize, usize)) -> String {
+    if a == b {
+        sheet_cell_addr(a.0, a.1)
+    } else {
+        format!("{}:{}", sheet_cell_addr(a.0.min(b.0), a.1.min(b.1)), sheet_cell_addr(a.0.max(b.0), a.1.max(b.1)))
+    }
+}
+
+/// Whether `fref` still matches the current caret and text in the formula editor.
+fn sheet_formula_ref_active(text: &str, sel_start: usize, sel_end: usize, fref: Option<&FormulaRef>) -> bool {
+    fref.is_some_and(|r| sel_start == sel_end && sel_start == r.end && text.get(r.start..r.end) == Some(r.text.as_str()))
+}
+
+/// Whether clicking a cell while editing `text` should insert or update a cell reference
+/// instead of committing and moving selection.
+fn sheet_wants_formula_ref(text: &str, sel_start: usize, sel_end: usize, fref: Option<&FormulaRef>) -> bool {
+    if !text.starts_with('=') {
+        return false;
+    }
+    if sheet_formula_ref_active(text, sel_start, sel_end, fref) {
+        return true;
+    }
+    let Some(before) = text.get(..sel_start) else { return false };
+    // Inside an unclosed string literal: not a cell reference position.
+    if before.bytes().filter(|&b| b == b'"').count() % 2 == 1 {
+        return false;
+    }
+    if sel_start < sel_end && sel_start >= 1 {
+        return true;
+    }
+    before
+        .trim_end()
+        .chars()
+        .last()
+        .is_some_and(|ch| matches!(ch, '=' | '(' | ',' | ';' | ':' | '+' | '-' | '*' | '/' | '^' | '&' | '<' | '>'))
+}
+
+/// Whether the spreadsheet is currently in formula click-to-reference mode.
+fn sheet_formula_pick_mode(v: &SheetView) -> bool {
+    if v.cursor.is_none() || !(v.editing_cell || v.entry.focused) {
+        return false;
+    }
+    let (a, b) = v.entry.range();
+    sheet_wants_formula_ref(&v.entry.text, a, b, v.formula_ref.as_ref())
+}
+
+/// Inserts or updates a cell/range reference in the active `=` formula when a cell is clicked.
+/// Returns `true` if the click was consumed by formula entry (keeping focus on `cell-entry`).
+fn insert_sheet_formula_ref(s: &mut App, r: usize, c: usize, extend: bool, tx: &mut Tx) -> bool {
+    if !sheet_editable(s) {
+        return false;
+    }
+    let Some(v) = &mut s.session.sheet else { return false };
+    if !sheet_formula_pick_mode(v) {
+        return false;
+    }
+    let r = r.min(sheet::MAX_ROWS - 1);
+    let c = c.min(sheet::MAX_COLS - 1);
+    let (r, c) = v.looks.as_ref().map_or((r, c), |(b, _)| b.merge_anchor(v.at, r, c));
+    // Clicking the cell being edited leaves formula entry open without aborting or self-referencing.
+    if !extend && v.cursor == Some((r, c)) {
+        v.editing_cell = true;
+        v.entry.focused = true;
+        tx.focus_when_shown("cell-entry", false);
+        return true;
+    }
+    let (sel_start, sel_end) = v.entry.range();
+    let active = sheet_formula_ref_active(&v.entry.text, sel_start, sel_end, v.formula_ref.as_ref());
+    let (start, end, anchor, ref_text) = if active {
+        let prev = v.formula_ref.as_ref().expect("checked active");
+        let anchor = if extend { prev.anchor } else { (r, c) };
+        let ref_text = if extend { sheet_range_addr(anchor, (r, c)) } else { sheet_cell_addr(r, c) };
+        (prev.start, prev.end, anchor, ref_text)
+    } else {
+        (sel_start, sel_end, (r, c), sheet_cell_addr(r, c))
+    };
+    v.entry.set_selection(start, end);
+    v.entry.insert(&ref_text);
+    let new_end = start + ref_text.len();
+    v.formula_ref = Some(FormulaRef { start, end: new_end, text: ref_text, anchor });
+    v.editing_cell = true;
+    v.entry.focused = true;
+    tx.focus_when_shown("cell-entry", false);
+    true
+}
+
+/// Recognizes spreadsheet undo (`Some(false)`) and redo (`Some(true)`) chords.
+fn sheet_undo_redo_key(ev: &KeyEvent) -> Option<bool> {
+    if ev.mods.alt {
+        return None;
+    }
+    let ctrl_z = ev.mods.ctrl && !ev.mods.cmd && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("z"));
+    if ev.is_command('z') || ctrl_z {
+        return Some(ev.mods.shift);
+    }
+    if ev.is_command('y') && !ev.mods.shift {
+        return Some(true);
+    }
+    None
+}
+
+/// Handles special keys inside the spreadsheet formula bar (`cell-entry`).
+fn sheet_entry_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key == Key::Escape && ev.mods == rune::Mods::default() {
+        if let Some(v) = &mut s.session.sheet {
+            v.entry = TextEdit::new(v.entry_was.as_str());
+            v.editing_cell = false;
+            v.formula_ref = None;
+            v.entry.focused = false;
+        }
+        tx.focus_when_shown("sheet-grid", false);
+        return true;
+    }
+    if ev.key == Key::Enter && ev.mods.shift && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) {
+        commit_cell_move(s, -1, 0, Some(tx));
+        return true;
+    }
+    if ev.key == Key::Tab && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) {
+        commit_cell_move(s, 0, if ev.mods.shift { -1 } else { 1 }, Some(tx));
+        return true;
+    }
+    if let Some(redo) = sheet_undo_redo_key(ev) {
+        if let Some(v) = &s.sheet {
+            let (u_len, r_len) = v.entry.history_len();
+            if (!redo && u_len > 0) || (redo && r_len > 0) {
+                if ev.is_command('z') || ev.is_command('y') {
+                    return false;
+                }
+                if let Some(v) = &mut s.session.sheet {
+                    if redo {
+                        v.entry.redo();
+                    } else {
+                        v.entry.undo();
+                    }
+                    v.formula_ref = None;
+                }
+                return true;
+            }
+        }
+        if redo {
+            sheet_redo(s);
+        } else {
+            sheet_undo(s);
+        }
+        if !s.sheet.as_ref().is_some_and(|v| v.entry.focused) {
+            tx.focus_when_shown("sheet-grid", false);
+        }
+        return true;
+    }
+    false
 }
 
 /// Picks a cell of the sheet showing, with its text ready to be typed over.
@@ -7413,6 +7660,7 @@ fn pick_cell_ex(s: &mut App, r: usize, c: usize, extend: bool) {
     v.cursor = Some((r, c));
     v.range_end = None;
     v.editing_cell = false;
+    v.formula_ref = None;
     // a cell with a formula shows the formula, as it is typed, and not what it came to
     let formula = sess.open.as_ref().and_then(|p| sheet::formula_at(&p.body, v.at, r, c)).map(|f| formula::to_user(&f));
     v.entry_was = formula.unwrap_or_else(|| v.sheets[v.at].rows.get(r).and_then(|row| row.get(c)).cloned().unwrap_or_default());
@@ -7434,9 +7682,13 @@ fn start_sheet_edit(s: &mut App, initial: Option<&str>, tx: &mut Tx) {
     }
     let Some(v) = &mut s.session.sheet else { return };
     v.editing_cell = true;
+    v.formula_ref = None;
     if let Some(typed) = initial {
-        v.entry = TextEdit::new(typed);
-        v.entry.set_selection(typed.len(), typed.len());
+        // Seed from the cell's prior text and replace via insert so Ctrl+Z in the entry restores it.
+        v.entry = TextEdit::new(v.entry_was.as_str());
+        let prior_len = v.entry.text.len();
+        v.entry.set_selection(0, prior_len);
+        v.entry.insert(typed);
     } else {
         let len = v.entry.text.len();
         v.entry.set_selection(len, len);
@@ -7462,6 +7714,7 @@ fn commit_cell_in_place(s: &mut App) -> bool {
     if v.entry.text == v.entry_was {
         if let Some(v) = &mut s.session.sheet {
             v.editing_cell = false;
+            v.formula_ref = None;
             v.entry.focused = false;
         }
         return true;
@@ -7484,6 +7737,7 @@ fn commit_cell_in_place(s: &mut App) -> bool {
                 v.stale.extend(got.stale);
                 v.entry_was = v.entry.text.clone();
                 v.editing_cell = false;
+                v.formula_ref = None;
                 v.entry.focused = false;
             }
             if got.body != p.body {
@@ -7541,6 +7795,7 @@ fn sheet_undo(s: &mut App) {
     if v.cursor.is_some() && v.entry.text != v.entry_was {
         v.entry = TextEdit::new(v.entry_was.as_str());
         v.editing_cell = false;
+        v.formula_ref = None;
         v.entry.focused = false;
         return;
     }
@@ -7550,6 +7805,7 @@ fn sheet_undo(s: &mut App) {
     v.cursor = prev.cursor;
     v.range_end = prev.range_end;
     v.editing_cell = false;
+    v.formula_ref = None;
     v.entry.focused = false;
     v.repick = true;
     if let Some(clip) = &mut v.clip {
@@ -7576,6 +7832,7 @@ fn sheet_redo(s: &mut App) {
     v.cursor = next.cursor;
     v.range_end = next.range_end;
     v.editing_cell = false;
+    v.formula_ref = None;
     v.entry.focused = false;
     v.repick = true;
     if let Some(clip) = &mut v.clip {
@@ -7895,7 +8152,8 @@ fn sheet_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         || s.exp_input.focused
         || s.find.as_ref().is_some_and(|q| q.focused)
         || s.find_replace.focused
-        || s.sheet.as_ref().is_some_and(|v| v.entry.focused);
+        || s.sheet.as_ref().is_some_and(|v| v.entry.focused)
+        || s.title_edit.as_ref().is_some_and(|t| t.input.focused);
     if over || input_focused || s.editing || s.old.is_some() || page_hidden(s) {
         return false;
     }
@@ -7908,16 +8166,12 @@ fn sheet_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let cmd = m.cmd || m.ctrl;
     // Ctrl/Cmd shortcuts
     if cmd && !m.alt {
-        if ev.is_command('z') {
-            if m.shift {
+        if let Some(redo) = sheet_undo_redo_key(ev) {
+            if redo {
                 sheet_redo(s);
             } else {
                 sheet_undo(s);
             }
-            return true;
-        }
-        if ev.is_command('y') && !m.shift {
-            sheet_redo(s);
             return true;
         }
         if ev.is_command('c') && !m.shift && v.cursor.is_some() {
@@ -8831,6 +9085,7 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
                 let sel = sheet_selection(v);
                 let row_on = sel.is_some_and(|(r1, _, r2, _)| (r1..=r2).contains(&i));
                 let editable = sheet_editable(s);
+                let formula_pick = editable && sheet_formula_pick_mode(v);
                 let mut r_el = row()
                     .key(format!("sheet-row-{i}"))
                     .role("row")
@@ -8881,10 +9136,14 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
                                 .w(span_w)
                                 .h(row_h)
                                 .cursor(rune::Cursor::Cell)
+                                .preserve_focus_on_press(formula_pick)
                                 .border_sides([0.0, 1.0, if is_bottom { 1.0 } else { 0.0 }, 0.0], rule)
                                 .label(format!("{}{}", sheet::column_name(ac), ar + 1))
                                 .on_press_tx(move |s: &mut App, tx: &mut Tx| {
                                     let shift = tx.mods().shift;
+                                    if insert_sheet_formula_ref(s, ar, ac, shift, tx) {
+                                        return;
+                                    }
                                     let now = api::now_millis();
                                     let dbl = !shift
                                         && s.sheet.as_ref().and_then(|v| v.last_click).is_some_and(|(lr, lc, t)| lr == ar && lc == ac && now.saturating_sub(t) < 450);
@@ -8968,11 +9227,15 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
                         .center_y()
                         .clip_soft(0.0)
                         .cursor(rune::Cursor::Cell)
+                        .preserve_focus_on_press(formula_pick)
                         .border_sides([0.0, 1.0, if span_r > 1 { 0.0 } else { 1.0 }, 0.0], rule)
                         .label(format!("{}{}", sheet::column_name(at), i + 1))
                         .child(words)
                         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
                             let shift = tx.mods().shift;
+                            if insert_sheet_formula_ref(s, i, at, shift, tx) {
+                                return;
+                            }
                             let now = api::now_millis();
                             let dbl = !shift
                                 && s.sheet.as_ref().and_then(|v| v.last_click).is_some_and(|(lr, lc, t)| lr == i && lc == at && now.saturating_sub(t) < 450);
@@ -9110,26 +9373,7 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
         })
         .on_edit(|s: &mut App| &mut s.sheet.as_mut().expect("a sheet is showing").entry)
         .on_submit(|s: &mut App, tx: &mut Tx| commit_cell_move(s, 1, 0, Some(tx)))
-        .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
-            if ev.key == Key::Escape && ev.mods == rune::Mods::default() {
-                if let Some(v) = &mut s.session.sheet {
-                    v.entry = TextEdit::new(v.entry_was.as_str());
-                    v.editing_cell = false;
-                    v.entry.focused = false;
-                }
-                tx.focus_when_shown("sheet-grid", false);
-                return true;
-            }
-            if ev.key == Key::Enter && ev.mods.shift && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) {
-                commit_cell_move(s, -1, 0, Some(tx));
-                return true;
-            }
-            if ev.key == Key::Tab && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) {
-                commit_cell_move(s, 0, if ev.mods.shift { -1 } else { 1 }, Some(tx));
-                return true;
-            }
-            false
-        })
+        .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| sheet_entry_key(s, ev, tx))
         .build(k)
         .grow(1.0)
         .key("cell-entry");
@@ -9146,7 +9390,7 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
                 Button::new("Undo")
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::Ghost)
-                    .disabled(v.undo.is_empty())
+                    .disabled(v.undo.is_empty() && !(v.cursor.is_some() && v.entry.text != v.entry_was))
                     .help("Undo (Ctrl+Z)")
                     .on_press(sheet_undo)
                     .build(k)
@@ -12088,6 +12332,7 @@ fn restore(s: &mut App) {
 }
 
 fn show_page(s: &mut App, name: &str) {
+    s.title_edit = None;
     s.global.mobile_drawer = None;
     remote_cancel(s);
     clear_wave2_screens(s);
@@ -12573,6 +12818,7 @@ fn start_edit(s: &mut App) {
         return;
     }
     s.old = None;
+    s.title_edit = None;
     if kept_by_orrery(s) {
         s.note = "orrery keeps this map, so it is read-only here. Draw on orrery/map-notes".into();
         return;
@@ -13952,8 +14198,12 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     for ev in heard {
         let down = ev == api::Beacon::Down;
         // a page or folder newly shared with this ship: said here and by the system, once
-        if let api::Beacon::Shares { old: false, stamp } = &ev
-            && let Some(n) = notify::share(stamp).filter(|n| notify::once(&mut s.noted, &n.key)) {
+        if let api::Beacon::Shares { old: false, stamp } = &ev {
+            if let Some((host, old_path, new_path)) = notify::share_move(stamp) {
+                remap_remote_move(s, &host, &old_path, &new_path);
+                changed = true;
+            }
+            if let Some(n) = notify::share(stamp).filter(|n| notify::once(&mut s.noted, &n.key)) {
                 s.note = n.title.clone();
                 // the system is told of one in five seconds at most: a ship that shares in a loop fills the app's own line, not the desktop
                 if clock >= s.noted_at + 5.0 {
@@ -13962,6 +14212,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 }
                 changed = true;
             }
+        }
         if let api::Beacon::Folds { old: false, data } = &ev {
             match follow::parse_beacon(data) {
                 follow::FoldEvent::Stale { host, path } => {
@@ -15002,7 +15253,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     write(s);
                 }
                 // the open page follows any write made elsewhere (including lower-rev recreate or kind change), unless it is being edited
-                if !s.editing && !away
+                if !s.editing && !sheet_editing(s) && !away
                     && let Some(fresh) = s.open.as_ref().and_then(|p| s.cache.get(&p.name).filter(|c| page_diverged(p, c))).cloned() {
                         s.open = Some(fresh);
                     }
@@ -15096,7 +15347,8 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 s.cache.insert(p.name.clone(), p.clone());
                 // shown when it is the page on screen, or the one waited for
                 let waited = s.want.as_deref() == Some(p.name.as_str());
-                if !s.editing && (waited || s.open.as_ref().is_some_and(|o| o.name == p.name)) && s.remote.is_none() {
+                let same_open = s.open.as_ref().is_some_and(|o| o.name == p.name);
+                if !s.editing && !(sheet_editing(s) && same_open) && (waited || same_open) && s.remote.is_none() {
                     if waited {
                         s.files.expand_to(&p.name);
                         s.files.select(&p.name);
@@ -15151,6 +15403,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
     }
     if let Some(r) = s.op_req.take() {
+        s.granting = false;
         changed = true;
         match r {
             Ok(op) => applied(s, op),
@@ -17371,6 +17624,7 @@ fn switch_tab(s: &mut App, to: usize) {
 
 /// Shows tab `to` of the group in front: its history, and the page, memory, browser, or explorer it held.
 fn load_tab(s: &mut App, to: usize) {
+    s.title_edit = None;
     s.tab = to;
     let Tab { trail, at, kind, pinned } = std::mem::take(&mut s.tabs[to]);
     s.tabs[to].pinned = pinned;
@@ -19514,7 +19768,7 @@ fn settings_more(s: &App, st: &Settings, k: &Kit) -> El {
         .w_full()
         .gap(6.0)
         .child(head("Map tiles"))
-        .child(muted("Map pages draw their features on Mapbox's base maps. Your ship fetches each tile with your own Mapbox token and passes it on without keeping it, so Mapbox sees your ship and not this computer. With no token here, the one set in orrery is used. With neither, maps draw on a plain grid."))
+        .child(muted("Map pages draw their features on Mapbox's base maps. Your ship fetches each tile with your own Mapbox token and passes it on without keeping it, so Mapbox sees your ship and not this computer. Without a token, maps draw on a plain grid."))
         .child(text(st.tiles.as_ref().map_or("Checking\u{2026}", api::tiles_say).to_owned()).key("tiles-state").font(k.ty.small).color(c.text_base).wrap())
         .child(TextInput::new(&st.map_token).label("Mapbox token").placeholder("pk\u{2026}").secure().on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").map_token).build(k).w_full().key("tiles-token"))
         .child(row().gap(4.0).child(small("Save".into(), "tiles-save", || SetAct::Token(true))).child(small("Remove".into(), "tiles-remove", || SetAct::Token(false))))
@@ -20478,6 +20732,20 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
             save_prefs(s);
         }).build(k).key("auto-merge"))
         .child(text("When a page changes elsewhere in other sections while you edit, merge it in automatically.").font(k.ty.small).color(c.text_muted).wrap())
+        .child(Switch::new(s.prefs.show_know).label("Show Knowledge tab").on_toggle(|s: &mut App| {
+            s.prefs.show_know = !s.prefs.show_know;
+            save_prefs(s);
+        }).build(k).key("show-know"))
+        .child(text("Show the agent memory store and skills tab in the sidebar.").font(k.ty.small).color(c.text_muted).wrap())
+        .child(Switch::new(s.prefs.show_orrery).label("Show Orrery integration").on_toggle(|s: &mut App| {
+            s.prefs.show_orrery = !s.prefs.show_orrery;
+            save_prefs(s);
+            s.orrery_up = None;
+            s.orrery_up_req.cancel();
+            stop_orrery_polling(s, None);
+            load_orrery_up(s);
+        }).build(k).key("show-orrery"))
+        .child(text("Show Send to orrery on pages when orrery is installed on your ship but not yet used.").font(k.ty.small).color(c.text_muted).wrap())
         .child(el().w_full().padding(10.0).radius(k.radius.md).fill(c.layer_01).child(text("The quick brown fox jumps over the lazy dog \u{b7} 0123456789 \u{b7} il1 O0 \u{b7} |= ^- @ud").key("font-sample").font(sample).color(c.text_base).wrap()));
     // what is worn is chosen here as on the web client's settings page. Themes themselves are made there or in Talon
     let worn = &s.prefs.worn;
@@ -20850,7 +21118,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("tab-close", "Close this tab"),
     ("split", "Split: hold this page beside, or close the split"),
     ("edit", "Edit"),
-    ("rename", "Rename or move"),
+    ("rename", "Rename document"),
     ("delete", "Delete"),
     ("share", "Share"),
     ("duplicate", "Duplicate this page"),
@@ -20927,7 +21195,8 @@ fn usable(s: &App, id: &str) -> bool {
         "comments" => own && !s.memory,
         "find" => page && find_where(s) != FindIn::Nothing,
         "reload" | "map-token" | "explorer" | "open-grub" => s.conn.is_some(),
-        "skills" => s.conn.is_some() || s.sample,
+        "half" => s.prefs.show_know || s.memory || !s.other.1.is_empty(),
+        "skills" => (s.conn.is_some() || s.sample) && (s.prefs.show_know || s.memory || !s.other.1.is_empty()),
         "conflicts" => !conflicts::list(page_names(s)).is_empty() || s.conflicts_open,
         "ships" => s.conn.is_some() && !cfg!(target_arch = "wasm32"),
         "map-base" => own && !s.editing && s.map.as_ref().is_some_and(|m| s.open.as_ref().is_some_and(|p| p.name == m.name)),
@@ -21361,7 +21630,7 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         }
         inp
             .on_edit(|s: &mut App| match s.prompt.as_mut().expect("a prompt is open") {
-                Prompt::ShipLabel(_, t) | Prompt::Kind(t) | Prompt::New(t) | Prompt::NewWriter(t) | Prompt::NewSheet(t) | Prompt::NewScad(t) | Prompt::RenameSheet(_, t) | Prompt::WriterLink(t, _) | Prompt::Rename(_, t) | Prompt::Link(t) | Prompt::Ask(_, t) | Prompt::Duplicate(_, t) | Prompt::SendShip { name: t, .. } | Prompt::Token(t) | Prompt::Param(_, _, t) | Prompt::Tag(t) | Prompt::ForumTags(t) | Prompt::MarkMove(_, t) | Prompt::LinkIn(_, t) | Prompt::NewFolder(t) | Prompt::OpenGrub(t) | Prompt::SkillNew(t) | Prompt::SkillNewFile(_, t) | Prompt::KnowSupersede(_, t) | Prompt::KnowPrune(_, t) => t,
+                Prompt::ShipLabel(_, t) | Prompt::Kind(t) | Prompt::New(t) | Prompt::NewWriter(t) | Prompt::NewSheet(t) | Prompt::NewScad(t) | Prompt::NewKind(_, t) | Prompt::RenameSheet(_, t) | Prompt::WriterLink(t, _) | Prompt::Rename(_, t) | Prompt::Link(t) | Prompt::Ask(_, t) | Prompt::Duplicate(_, t) | Prompt::SendShip { name: t, .. } | Prompt::Token(t) | Prompt::Param(_, _, t) | Prompt::Tag(t) | Prompt::ForumTags(t) | Prompt::MarkMove(_, t) | Prompt::LinkIn(_, t) | Prompt::NewFolder(t) | Prompt::OpenGrub(t) | Prompt::SkillNew(t) | Prompt::SkillNewFile(_, t) | Prompt::KnowSupersede(_, t) | Prompt::KnowPrune(_, t) => t,
                 Prompt::Delete(_) | Prompt::ForumDelete(_) | Prompt::ForumRowDelete(..) | Prompt::CommentRemove(..) | Prompt::GroupDelete(_) | Prompt::BanShip(_) | Prompt::BoardDelete(_) | Prompt::KeyRevoke(..) | Prompt::MarkDrop(..) | Prompt::Forget(_) | Prompt::Publish(..) | Prompt::Restore(_) | Prompt::Feature(..) | Prompt::ShipOut(_) | Prompt::GrubDiscard | Prompt::SkillDelete(_) | Prompt::SkillDeleteFile(..) | Prompt::SkillRestoreRev(..) | Prompt::SkillDiscard | Prompt::LegacyImport | Prompt::CloseGuard(_) => unreachable!("it has no field of this kind"),
                 #[cfg(unix)]
                 Prompt::IdOut(..) | Prompt::IdIn(..) | Prompt::IdUse(..) => unreachable!("it has fields of its own"),
@@ -21370,6 +21639,13 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
             .build(k)
             .w_full()
             .key("prompt-field")
+    };
+    let kind_title = match p {
+        Prompt::NewWriter(_) => format!("New {}", head::doc_type_label("fodt")),
+        Prompt::NewSheet(_) => format!("New {}", head::doc_type_label("fods")),
+        Prompt::NewScad(_) => format!("New {}", head::doc_type_label("scad")),
+        Prompt::NewKind(kind, _) => format!("New {}", head::doc_type_label(kind)),
+        _ => String::new(),
     };
     let (title, body, verb, variant) = match p {
         #[cfg(unix)]
@@ -21400,14 +21676,15 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
             }
             ("Use this anonymous identity?", body, "Use it", ButtonVariant::Danger)
         }
-        Prompt::New(t) => ("New page", field(t, "folder/name"), "Create", ButtonVariant::Contrast),
-        Prompt::NewWriter(t) => ("New Writer document", field(t, "folder/document-name"), "Create", ButtonVariant::Contrast),
-        Prompt::NewSheet(t) => ("New spreadsheet", field(t, "folder/sheet-name"), "Create", ButtonVariant::Contrast),
-        Prompt::NewScad(t) => ("New 3D part", field(t, "folder/part-name"), "Create", ButtonVariant::Contrast),
+        Prompt::New(t) => ("New document", field(t, "Document title"), "Create", ButtonVariant::Contrast),
+        Prompt::NewWriter(t) => (kind_title.as_str(), field(t, "Document title"), "Create", ButtonVariant::Contrast),
+        Prompt::NewSheet(t) => (kind_title.as_str(), field(t, "Document title"), "Create", ButtonVariant::Contrast),
+        Prompt::NewScad(t) => (kind_title.as_str(), field(t, "Document title"), "Create", ButtonVariant::Contrast),
+        Prompt::NewKind(_, t) => (kind_title.as_str(), field(t, "Document title"), "Create", ButtonVariant::Contrast),
         Prompt::RenameSheet(_, t) => ("Rename sheet", field(t, "Sheet name"), "Rename", ButtonVariant::Contrast),
         Prompt::WriterLink(t, _) => ("Link URL (empty removes link)", field(t, "https:// or urb://"), "Apply", ButtonVariant::Contrast),
         Prompt::NewFolder(t) => ("New folder", field(t, "A folder's name, as notes or notes/sub"), "Create", ButtonVariant::Contrast),
-        Prompt::Rename(_, t) => ("Rename or move", field(t, "folder/name"), "Rename", ButtonVariant::Contrast),
+        Prompt::Rename(_, t) => ("Rename document", field(t, "Document title"), "Rename", ButtonVariant::Contrast),
         Prompt::Link(t) => ("Link the selection to", field(t, "https://"), "Link", ButtonVariant::Contrast),
         Prompt::Ask(_, t) => ("Ask for edit access", field(t, "A short note, if you like"), "Ask", ButtonVariant::Contrast),
         Prompt::Duplicate(_, t) => ("Duplicate this page as", field(t, "folder/name"), "Duplicate", ButtonVariant::Contrast),
@@ -23771,6 +24048,7 @@ fn know_send(s: &mut App, who: api::Holder, edit: bool, sens: u32, again: bool) 
     let (Some(c), Some(ks)) = (s.conn.clone(), &mut s.kshare) else { return };
     ks.ask = None;
     let (key, dir) = (ks.key.clone(), ks.dir);
+    s.granting = true;
     s.op_req.request((c, key, dir, who), move |(c, key, dir, who)| {
         Ok(match c.know_grant(&key, dir, &who, edit, sens)? {
             api::KnowGrant::Done => Op::Know(key, dir, KDone::Granted(who, edit)),
@@ -23829,8 +24107,14 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
             .w_full()
             .gap(8.0)
             .center_y()
-            .child(text(who.name().to_owned()).font(k.ty.mono).color(c.text_base))
-            .child(text(if edit { "can edit" } else { "can read" }).font(k.ty.small).color(c.text_muted).grow(1.0).min_w(0.0).truncate())
+            .child(
+                col()
+                    .gap(1.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(text(who.name().to_owned()).font(k.ty.mono).color(c.text_base).truncate().min_w(0.0))
+                    .child(text(if edit { "can edit" } else { "can read" }).font(k.ty.small).color(c.text_muted).truncate().min_w(0.0)),
+            )
             .child(Button::new(if edit { "Make read" } else { "Make edit" }).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| know_grant(s, flip.clone(), !edit)).build(k).key(format!("holder-mode-{}", who.name())))
             .child(Button::new("Remove").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| know_ungrant(s, gone.clone())).build(k).key(format!("ungrant-{}", who.name())))
     };
@@ -23842,15 +24126,26 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
     if held.is_none_or(|i| i.ships.is_empty()) {
         ships = ships.child(text(if ks.dir { "Let a ship into every memory in this folder." } else { "No ship is let in by name." }).font(k.ty.small).color(c.text_faint));
     }
+    let granting = s.granting && s.op_req.is_pending();
     ships = ships.child(
         row()
             .w_full()
             .gap(6.0)
             .center_y()
             .child(TextInput::new(&s.grant_to).placeholder("~sampel-palnet").on_edit(|s: &mut App| &mut s.grant_to).on_submit(|s: &mut App, _| know_grant_typed(s, false)).build(k).grow(1.0).min_w(0.0).key("grant-ship"))
-            .child(Button::new("Can read").control_size(ControlSize::Small).on_press(|s: &mut App| know_grant_typed(s, false)).build(k).key("grant-read"))
-            .child(Button::new("Can edit").control_size(ControlSize::Small).on_press(|s: &mut App| know_grant_typed(s, true)).build(k).key("grant-edit")),
+            .child(Button::new("Can read").control_size(ControlSize::Small).disabled(granting).on_press(|s: &mut App| know_grant_typed(s, false)).build(k).key("grant-read"))
+            .child(Button::new("Can edit").control_size(ControlSize::Small).disabled(granting).on_press(|s: &mut App| know_grant_typed(s, true)).build(k).key("grant-edit")),
     );
+    if granting {
+        ships = ships.child(
+            row()
+                .key("share-granting")
+                .gap(6.0)
+                .center_y()
+                .child(Spinner::new().build(k))
+                .child(text("Granting\u{2026}").font(k.ty.small).color(c.text_muted)),
+        );
+    }
     body = body.child(ships).child(Divider::horizontal().build(k));
     // the groups holding it, then every group, to give it to
     let mut groups = col().key("share-groups").w_full().gap(4.0).child(text("Groups").font(k.ty.small_medium).color(c.text_muted));
@@ -23879,7 +24174,7 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
                 .child(Button::new("Try again").control_size(ControlSize::Small).on_press(load_kshare).build(k).key("kshare-retry")),
         );
     }
-    if s.op_req.is_pending() || (s.conn.is_some() && ks.info.is_none() && ks.err.is_none()) {
+    if (!granting && s.op_req.is_pending()) || (s.conn.is_some() && ks.info.is_none() && ks.err.is_none()) {
         body = body.child(Spinner::new().build(k));
     }
     body
@@ -23887,7 +24182,7 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
 
 /// Lets the ship typed in a memory's share dialog read or edit the memory or folder.
 fn know_grant_typed(s: &mut App, edit: bool) {
-    match (s.conn.is_some(), api::ship_name(&s.grant_to.text)) {
+    match (s.conn.is_some(), api::ship_name_input(&s.grant_to.text)) {
         (false, _) => s.note = "sample pages cannot be shared".into(),
         (_, None) => s.note = "enter a ship's name, like ~sampel-palnet".into(),
         (_, Some(ship)) => {
@@ -23904,15 +24199,37 @@ fn grant(s: &mut App, edit: bool) {
         return;
     };
     let p = Page { name, ..Page::default() };
-    let Some(ship) = api::ship_name(&s.grant_to.text) else {
+    let Some(ship) = api::ship_name_input(&s.grant_to.text) else {
         s.note = "enter a ship's name, like ~sampel-palnet".into();
         return;
     };
     s.grant_to = TextEdit::new("");
+    s.granting = true;
     s.op_req.request((c, p.name.clone(), ship), move |(c, n, ship)| {
         let told = c.grant(&n, &ship, edit)?;
         Ok(Op::Granted(n, ship, edit, told))
     });
+}
+
+/// Remaps an open remote shared page or memory in place when its host moves it.
+fn remap_remote_move(s: &mut App, host: &str, old_path: &str, new_path: &str) {
+    let Some(rem) = s.remote.as_mut() else { return };
+    if rem.host != host {
+        return;
+    }
+    let next = if rem.path == old_path {
+        Some(new_path.to_owned())
+    } else if let (Some(od), Some(nd)) = (old_path.strip_suffix("/dir-index"), new_path.strip_suffix("/dir-index")) {
+        rem.path.strip_prefix(od).filter(|r| r.starts_with('/')).map(|r| format!("{nd}{r}"))
+    } else {
+        None
+    };
+    let Some(np) = next else { return };
+    rem.path = np.clone();
+    let label = if rem.know() { swm::name(rem) } else { swm::name_at(&np).to_owned() };
+    if let Some(op) = s.open.as_mut() {
+        op.name = format!("{host}/{label}");
+    }
 }
 
 /// Shares the open page in `mode`, asking first when that makes it public and the asking was not put aside.
@@ -24100,8 +24417,14 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
             .w_full()
             .gap(8.0)
             .center_y()
-            .child(text(r.ship.clone()).font(k.ty.mono).color(c.text_base))
-            .child(text(how).font(k.ty.small).color(c.text_muted).grow(1.0).min_w(0.0).truncate());
+            .child(
+                col()
+                    .gap(1.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(text(r.ship.clone()).font(k.ty.mono).color(c.text_base).truncate().min_w(0.0))
+                    .child(text(how).font(k.ty.small).color(c.text_muted).truncate().min_w(0.0)),
+            );
         // a folder's grant is taken back on the folder, not here
         if r.via.is_none() {
             line = line.child(Button::new("Remove").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
@@ -24117,15 +24440,26 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
     if who.is_empty() {
         ships = ships.child(text(if folder { "Let a ship into every page in this folder." } else { "No ship is let in by name." }).font(k.ty.small).color(c.text_faint));
     }
+    let granting = s.granting && s.op_req.is_pending();
     ships = ships.child(
         row()
             .w_full()
             .gap(6.0)
             .center_y()
             .child(TextInput::new(&s.grant_to).placeholder("~sampel-palnet").on_edit(|s: &mut App| &mut s.grant_to).on_submit(|s: &mut App, _| grant(s, false)).build(k).grow(1.0).min_w(0.0).key("grant-ship"))
-            .child(Button::new("Can read").control_size(ControlSize::Small).on_press(|s: &mut App| grant(s, false)).build(k).key("grant-read"))
-            .child(Button::new("Can edit").control_size(ControlSize::Small).on_press(|s: &mut App| grant(s, true)).build(k).key("grant-edit")),
+            .child(Button::new("Can read").control_size(ControlSize::Small).disabled(granting).on_press(|s: &mut App| grant(s, false)).build(k).key("grant-read"))
+            .child(Button::new("Can edit").control_size(ControlSize::Small).disabled(granting).on_press(|s: &mut App| grant(s, true)).build(k).key("grant-edit")),
     );
+    if granting {
+        ships = ships.child(
+            row()
+                .key("share-granting")
+                .gap(6.0)
+                .center_y()
+                .child(Spinner::new().build(k))
+                .child(text("Granting\u{2026}").font(k.ty.small).color(c.text_muted)),
+        );
+    }
     body = body.child(Divider::horizontal().build(k)).child(ships);
     // each group, and what it may do with this page or folder
     let groups: Vec<&Group> = s.groups.iter().filter(|g| g.name != "public").collect();
@@ -24220,7 +24554,7 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
             .child(orrery_widget(s, k, &p.name, title, text_src, false));
         body = body.child(Divider::horizontal().build(k)).child(orr);
     }
-    if s.op_req.is_pending() {
+    if s.op_req.is_pending() && !granting {
         body = body.child(Spinner::new().build(k));
     }
     Some((p.name.clone(), body))
@@ -24238,6 +24572,68 @@ fn ask_new(s: &mut App) {
     let mut t = TextEdit::new(dir);
     t.focused = true;
     s.prompt = Some(Prompt::New(t));
+}
+
+fn ask_new_kind(s: &mut App, kind: &'static str) {
+    s.new_menu = false;
+    if no_node(s) || !leave_edit(s) {
+        return;
+    }
+    let dir = match (&s.folder, &s.open) {
+        (Some(f), None) => format!("{f}/"),
+        (_, p) => p.as_ref().and_then(|p| p.name.rsplit_once('/')).map_or(String::new(), |(d, _)| format!("{d}/")),
+    };
+    let mut t = TextEdit::new(dir);
+    t.focused = true;
+    s.prompt = Some(match kind {
+        "fodt" => Prompt::NewWriter(t),
+        "fods" => Prompt::NewSheet(t),
+        "scad" => Prompt::NewScad(t),
+        "md" => Prompt::New(t),
+        other => Prompt::NewKind(other, t),
+    });
+}
+
+fn start_title_edit(s: &mut App) {
+    let Some(p) = &s.open else { return };
+    if s.remote.is_some() || s.editing {
+        return;
+    }
+    let shown = if s.memory { p.name.clone() } else { display_path(&s.dnames, &p.name) };
+    let (dir, leaf) = match shown.rsplit_once('/') {
+        Some((d, l)) if !s.memory => (format!("{d}/"), l.to_owned()),
+        _ => (String::new(), shown),
+    };
+    let mut input = TextEdit::new(leaf.as_str());
+    input.anchor = 0;
+    input.focus = input.text.len();
+    input.focused = true;
+    s.title_edit = Some(TitleEdit { doc: p.name.clone(), memory: s.memory, dir, was: leaf, input });
+}
+
+fn commit_title_edit(s: &mut App) {
+    let Some(te) = s.title_edit.take() else { return };
+    // Stale-document guard: abort if the active document or mode changed while editing.
+    if s.memory != te.memory || !s.open.as_ref().is_some_and(|p| p.name == te.doc) {
+        return;
+    }
+    let typed = te.input.text.trim();
+    let rooted = typed.starts_with('/');
+    let raw = typed.trim_matches('/').trim();
+    if raw.is_empty() || (!rooted && raw == te.was) {
+        return;
+    }
+    let target = if rooted || raw.contains('/') {
+        raw.to_owned()
+    } else if !te.dir.is_empty() {
+        format!("{}{raw}", te.dir)
+    } else {
+        raw.to_owned()
+    };
+    let mut fallback = TextEdit::new(target.as_str());
+    fallback.focused = true;
+    s.prompt = Some(Prompt::Rename(te.doc, fallback));
+    confirm(s);
 }
 
 /// What a tree row's menu offers: its command and its words. A folder has no one file to download.
@@ -24919,7 +25315,6 @@ fn ribbon_go(s: &mut App, go: ribbon::Go, tx: &mut Tx) {
                 tx.focus_when_shown(FIELD, false);
             }
         }
-        Go::Browser => go_browser(s),
         Go::Forum => go_forum(s),
         Go::Inbox => go_inbox(s),
         Go::Conflicts => go_conflicts(s),
@@ -24941,7 +25336,6 @@ fn ribbon_go(s: &mut App, go: ribbon::Go, tx: &mut Tx) {
 /// over its leading corner (a Mac's traffic lights).
 fn ribbon_view(s: &App, k: &Kit, top: f32) -> El {
     let items = ribbon::items(ribbon::Showing {
-        shared: s.shared_open,
         forum: s.forum.is_some(),
         inbox: s.inbox,
         conflicts: s.conflicts_open,
@@ -24989,7 +25383,7 @@ fn ribbon_view(s: &App, k: &Kit, top: f32) -> El {
     col().key("ribbon").role("navigation").label("Ribbon").w(40.0).h_full().min_h(0.0).children(drag).child(body)
 }
 
-fn sidebar(s: &App, k: &Kit, pull_up: bool) -> El {
+fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
     let (pages, knows) = if s.memory { (s.other.1.len(), s.names.len()) } else { (s.names.len(), s.other.1.len()) };
     // the pane's head as the web client has it: icon tabs, then a toolbar of icons over the tree
     let mut halves = row().key("halves").role("tablist").label("Left pane").w_full().gap(4.0);
@@ -24999,7 +25393,7 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool) -> El {
         None if s.memory => head::Half::Knowledge,
         None => head::Half::Files,
     };
-    for tab in head::tabs(front, pages, knows) {
+    for tab in head::visible_tabs(front, pages, knows, s.prefs.show_know) {
         let (on, what, memory) = (tab.on, tab.what, s.memory);
         let mut b = IconButton::new(tab.icon).control_size(ControlSize::Large).variant(if on { IconButtonVariant::Neutral } else { IconButtonVariant::GhostMuted }).label(tab.said).help(tab.name);
         if let Some(keys) = tab.keys {
@@ -25163,6 +25557,55 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool) -> El {
         .build(k)
         .w_full()
         .key("filter");
+    let new_cta = (!s.memory).then(|| {
+        let trigger = row()
+            .key("new-doc")
+            .role("button")
+            .label("New document")
+            .help("New document")
+            .expanded(s.new_menu)
+            .h(36.0)
+            .px(12.0)
+            .gap(8.0)
+            .center_y()
+            .radius(10.0)
+            .fill(k.c.layer_01)
+            .border(1.0, if s.new_menu { k.c.text_accent } else { k.c.border_base })
+            .hover(k.c.hover)
+            .on_press(|s: &mut App| s.new_menu ^= true)
+            .child(rune::icon(&head::PLUS, 16.0).color(k.c.text_accent))
+            .child(text("New").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(rune::icon(&head::DOWN, 12.0).color(k.c.text_muted));
+        let mut menu = Menu::new("new-doc-menu")
+            .trigger(trigger)
+            .open(s.new_menu)
+            .min_width(248.0)
+            .on_close(|s: &mut App| s.new_menu = false);
+        let mut last_group = "";
+        for dt in &head::DOC_TYPES {
+            if dt.group != last_group {
+                last_group = dt.group;
+                menu = menu.group_label(dt.group);
+            }
+            let kind = dt.kind;
+            menu = menu.item(
+                MenuItem::new(head::doc_type_label(kind))
+                    .icon(dt.icon)
+                    .on_select(move |s: &mut App| ask_new_kind(s, kind)),
+            );
+        }
+        menu = menu
+            .separator()
+            .item(MenuItem::new("New Folder").icon(&head::FPLUS).on_select_tx(|s: &mut App, tx| {
+                s.new_menu = false;
+                head_go(s, head::Do::NewFolder, tx);
+            }))
+            .item(MenuItem::new("From Template\u{2026}").icon(&head::TPL).on_select_tx(|s: &mut App, tx| {
+                s.new_menu = false;
+                head_go(s, head::Do::Template, tx);
+            }));
+        row().key("new-doc-row").w_full().child(menu.build(k, layer))
+    });
     let mut new = row().key("tree-tools").role("toolbar").label(if s.memory { "Knowledge" } else { "Files" }).w_full().gap(2.0).center_y();
     let mut gap = false;
     for tool in head::tools(s.memory, s.prefs.sort_desc) {
@@ -25281,7 +25724,7 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool) -> El {
         list
     });
     // what is said, the offline state and what waits are the status bar's, along the bottom of the window
-    raised(side.children(core).child(filter).child(new).children(tags_sec).child(heading).child(tree).children(trash).children(s.memory.then_some(row().gap(6.0).child(tidy_toggle).child(trash_toggle))).child(foot))
+    raised(side.children(core).children(new_cta).child(filter).child(new).children(tags_sec).child(heading).child(tree).children(trash).children(s.memory.then_some(row().gap(6.0).child(tidy_toggle).child(trash_toggle))).child(foot))
 }
 
 /// The history pane: the open page's revisions, newest first.
@@ -30430,6 +30873,7 @@ fn focused_edit_state(s: &App) -> primary::FocusedEdit<'_> {
             | Prompt::NewWriter(t)
             | Prompt::NewSheet(t)
             | Prompt::NewScad(t)
+            | Prompt::NewKind(_, t)
             | Prompt::RenameSheet(_, t)
             | Prompt::WriterLink(t, _)
             | Prompt::Rename(_, t)
@@ -30455,6 +30899,9 @@ fn focused_edit_state(s: &App) -> primary::FocusedEdit<'_> {
         .unwrap_or(FocusedEdit::None);
     }
 
+    if let Some(found) = s.title_edit.as_ref().and_then(|te| check(23, &te.input)) {
+        return found;
+    }
     if let Some(found) = s.jump.as_ref().and_then(|e| check(20, e)) {
         return found;
     }
@@ -30792,14 +31239,49 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     share_view(s, &k, &mut layer);
     merge_pick_view(s, &k, &mut layer);
     let nav = |key: &str, icon: &'static rune::Icon, name: &str, by: isize, on: bool| IconButton::new(icon).variant(IconButtonVariant::GhostMuted).help(name).disabled(!on).on_press(move |s: &mut App| step(s, by)).build(&k).key(key.to_owned());
-    let name = text(title.to_owned()).key("title").font(k.ty.ui_medium).color(k.c.text_base).truncate();
-    // the name is the way to move or rename the page, as on the web
-    let name = if page && remote.is_none() && !s.editing {
+    let editing_title = page
+        && remote.is_none()
+        && !s.editing
+        && s.title_edit
+            .as_ref()
+            .zip(s.open.as_ref())
+            .is_some_and(|(te, p)| te.doc == p.name && te.memory == s.memory);
+    let name = if editing_title {
+        let te = s.title_edit.as_ref().expect("checked above");
+        let dir_prefix = (!te.dir.is_empty()).then(|| text(te.dir.clone()).key("title-dir").font(k.ty.small).color(k.c.text_muted));
+        let inp = TextInput::new(&te.input)
+            .label("Document title")
+            .placeholder("Document title")
+            .on_edit(|s: &mut App| &mut s.title_edit.as_mut().expect("title edit active").input)
+            .on_submit(|s: &mut App, _| commit_title_edit(s))
+            .on_key(|s: &mut App, ev: &KeyEvent, _| {
+                if ev.key == Key::Escape {
+                    s.title_edit = None;
+                    true
+                } else {
+                    false
+                }
+            })
+            .build(&k)
+            .grow(1.0)
+            .min_w(120.0)
+            .key("title-edit");
+        row().key("title-edit-row").min_w(0.0).grow(1.0).gap(4.0).center_y().children(dir_prefix).child(inp)
+    } else if page && remote.is_none() && !s.editing {
+        let title_el = match title.rsplit_once('/') {
+            Some((dir, leaf)) if !s.memory => row()
+                .min_w(0.0)
+                .shrink()
+                .center_y()
+                .child(text(format!("{dir}/")).font(k.ty.small).color(k.c.text_muted).truncate())
+                .child(text(leaf.to_owned()).key("title").font(k.ty.ui_medium).color(k.c.text_base).truncate()),
+            _ => row().min_w(0.0).shrink().center_y().child(text(title.to_owned()).key("title").font(k.ty.ui_medium).color(k.c.text_base).truncate()),
+        };
         row()
             .key("rename")
             .role("button")
-            .label(format!("{title}: move or rename"))
-            .help("Move or rename")
+            .label(format!("{title}: rename document"))
+            .help("Rename document")
             .min_w(0.0)
             .shrink()
             .px(6.0)
@@ -30807,10 +31289,11 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             .center_y()
             .radius(k.radius.sm)
             .hover(k.c.hover)
-            .on_press(ask_rename)
-            .child(name.min_w(0.0).shrink().help_when_truncated(title.to_owned()))
+            .on_press(start_title_edit)
+            .child(title_el.help_when_truncated(title.to_owned()))
     } else {
         // a long name gives way to what stands beside it, cut short with its whole self on hover
+        let name = text(title.to_owned()).key("title").font(k.ty.ui_medium).color(k.c.text_base).truncate();
         row().min_w(0.0).shrink().px(6.0).center_y().child(name.min_w(0.0).shrink().help_when_truncated(title.to_owned()))
     };
     let leading = row()
@@ -31016,7 +31499,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                     .fill(k.c.bg_base)
                     .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_base)
                     .child(ribbon_view(s, &k, 0.0))
-                    .child(el().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(tree_menu_view(s, &k, sidebar(s, &k, false), &mut layer))),
+                    .child(el().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(tree_menu_view(s, &k, sidebar(s, &k, false, &mut layer), &mut layer))),
                 MobileDrawer::Right => col()
                     .key("mobile-drawer-right")
                     .pin(None, Some(titlebar_band), Some(0.0), Some(0.0))
@@ -31048,7 +31531,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             Toolbar::new().leading(tab_strip(s, &k)).trailing(right)
         };
         let split_shell = SplitView::new(main)
-            .sidebar(&s.global.sidebar, |s: &mut App| &mut s.global.sidebar, tree_menu_view(s, &k, sidebar(s, &k, inset == 0.0), &mut layer))
+            .sidebar(&s.global.sidebar, |s: &mut App| &mut s.global.sidebar, tree_menu_view(s, &k, sidebar(s, &k, inset == 0.0, &mut layer), &mut layer))
             .inspector(&s.inspector, |s: &mut App| &mut s.inspector, right_pane(s, &k))
             .toolbar(toolbar)
             // the left pane's toggle is the ribbon's first icon, as on the web
@@ -31283,7 +31766,8 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         || s.map.as_ref().is_some_and(|m| m.list_query.focused)
         || s.forum.as_ref().is_some_and(|f| f.comment.focused || f.address.focused || f.draft.as_ref().is_some_and(|d| d.iter().any(|e| e.focused)))
         || s.grub.as_ref().is_some_and(|g| g.edit.focused)
-        || s.skills.as_ref().and_then(|sk| sk.cur.as_ref()).is_some_and(|cur| cur.editor.focused);
+        || s.skills.as_ref().and_then(|sk| sk.cur.as_ref()).is_some_and(|cur| cur.editor.focused)
+        || s.title_edit.as_ref().is_some_and(|t| t.input.focused);
     if modal_open {
         // Let the open dialog handle Escape/Enter/typing without firing global shortcuts behind it.
         return false;
@@ -36238,6 +36722,93 @@ mod tests {
     }
 
     #[test]
+    fn sheet_refresh_does_not_wipe_active_cell_edit() {
+        let mut s = sample("welcome");
+        let mut tx = Tx::default();
+        let initial = calc::enter(sheet::BLANK_FODS, 0, 0, 0, "10").unwrap().body;
+        let remote = calc::enter(&initial, 0, 0, 1, "99").unwrap().body;
+        let page_v1 = Page { name: "budget".into(), body: initial.clone(), kind: "fods".into(), rev: 1 };
+        let page_v2 = Page { name: "budget".into(), body: remote.clone(), kind: "fods".into(), rev: 2 };
+        s.cache.insert("budget".into(), page_v1.clone());
+        s.open = Some(page_v1.clone());
+        sync_sheet(&mut s);
+
+        // User starts typing in cell A1.
+        pick_cell(&mut s, 0, 0);
+        start_sheet_edit(&mut s, Some("=SUM(A2:A"), &mut tx);
+        assert!(sheet_editing(&s));
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=SUM(A2:A");
+
+        // 1. Background page_req refresh lands while typing: s.open and active cell text must stay intact.
+        let p2 = page_v2.clone();
+        s.page_req.request((), move |()| Ok(p2));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while s.page_req.is_pending() && std::time::Instant::now() < deadline {
+            poll(&mut s, 0.0, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        poll(&mut s, 0.0, &mut tx);
+        assert_eq!(s.open.as_ref().unwrap().rev, 1, "page_req must not replace open sheet while editing a cell");
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=SUM(A2:A", "typed cell text must survive page_req");
+        assert!(s.sheet.as_ref().unwrap().editing_cell);
+
+        // 2. Background tree_req refresh lands with rev 2 while typing: s.open and active cell text must stay intact.
+        let nodes = vec![Node { path: "budget".into(), page: true, kind: "fods".into(), rev: 2, body: Some(remote.clone()), ..Node::default() }];
+        s.tree_req.request((), move |()| Ok(api::Dump { nodes, since: "2".into() }));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while s.tree_req.is_pending() && std::time::Instant::now() < deadline {
+            poll(&mut s, 0.0, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        poll(&mut s, 0.0, &mut tx);
+        assert_eq!(s.open.as_ref().unwrap().rev, 1, "tree_req must not replace open sheet while editing a cell");
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=SUM(A2:A", "typed cell text must survive tree_req");
+        assert!(s.sheet.as_ref().unwrap().editing_cell);
+
+        // 3. Even if sync_sheet runs with repick=true during an active cell edit, it must not wipe entry.
+        s.sheet.as_mut().unwrap().repick = true;
+        s.sheet.as_mut().unwrap().rev = u64::MAX;
+        sync_sheet(&mut s);
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=SUM(A2:A", "sync_sheet must not reload entry during active edit");
+        assert!(s.sheet.as_ref().unwrap().editing_cell);
+
+        // 4. Navigating to a different waited page while editing a sheet cell still opens that page.
+        let other = Page { name: "notes".into(), body: "hello".into(), kind: "md".into(), rev: 1 };
+        s.want = Some("notes".into());
+        let p_other = other.clone();
+        s.page_req.request((), move |()| Ok(p_other));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while s.page_req.is_pending() && std::time::Instant::now() < deadline {
+            poll(&mut s, 0.0, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        poll(&mut s, 0.0, &mut tx);
+        assert_eq!(s.open.as_ref().map(|p| p.name.as_str()), Some("notes"), "waited navigation to another page must not be blocked by sheet_editing");
+        assert!(s.want.is_none(), "s.want must clear once the waited page opens");
+
+        // Restore open sheet and finish editing (Escape / unfocused & clean): a background page_req DOES update s.open.
+        s.open = Some(page_v1.clone());
+        sync_sheet(&mut s);
+        {
+            let v = s.sheet.as_mut().unwrap();
+            v.entry = TextEdit::new(v.entry_was.as_str());
+            v.editing_cell = false;
+            v.entry.focused = false;
+        }
+        assert!(!sheet_editing(&s));
+        let p2 = page_v2.clone();
+        s.page_req.request((), move |()| Ok(p2));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while s.page_req.is_pending() && std::time::Instant::now() < deadline {
+            poll(&mut s, 0.0, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        poll(&mut s, 0.0, &mut tx);
+        assert_eq!(s.open.as_ref().unwrap().rev, 2, "page_req should update open sheet once cell edit ends");
+        assert_eq!(s.sheet.as_ref().unwrap().sheets[0].rows[0][1], "99");
+    }
+
+    #[test]
     fn openscad_phase3b_full_parity() {
         let mut s = sample("welcome");
         let mut tx = Tx::default();
@@ -37919,6 +38490,340 @@ mod tests {
         rt_login.frame(0.0);
         assert_no_overlap(&rt_login, "login screen");
         assert!(rect_of(&rt_login, "login-titlebar").is_some(), "login screen has drag titlebar");
+    }
+
+    #[test]
+    fn sheet_formula_click_to_reference_and_ctrl_z_undo() {
+        // 1. Pure formula-reference eligibility checks.
+        assert!(sheet_wants_formula_ref("=", 1, 1, None));
+        assert!(sheet_wants_formula_ref("=SUM(", 5, 5, None));
+        assert!(sheet_wants_formula_ref("=B2 + ", 6, 6, None));
+        assert!(sheet_wants_formula_ref("=SUM(B2,", 8, 8, None));
+        assert!(sheet_wants_formula_ref("=SUM(B2:", 8, 8, None));
+        assert!(sheet_wants_formula_ref("=A1+B1", 1, 3, None), "replacing a selected range inside a formula");
+        assert!(!sheet_wants_formula_ref("=A1", 3, 3, None), "completed ref without active formula_ref commits on click");
+        assert!(!sheet_wants_formula_ref("=SUM(B2:B6)", 11, 11, None));
+        assert!(!sheet_wants_formula_ref("=\"a+", 4, 4, None), "unclosed string literal is not a ref position");
+        assert!(sheet_wants_formula_ref("=\"a\"&", 5, 5, None));
+        assert!(!sheet_wants_formula_ref("hello+", 6, 6, None));
+        let active = FormulaRef { start: 1, end: 3, text: "B7".into(), anchor: (6, 1) };
+        assert!(sheet_wants_formula_ref("=B7", 3, 3, Some(&active)));
+        assert!(!sheet_wants_formula_ref("=B7+1", 5, 5, Some(&active)));
+
+        // 2. Unit test insert_sheet_formula_ref: single click, replace, operator, Shift+click range, self-click.
+        let mut s = sample("budget");
+        let mut tx = Tx::default();
+        pick_cell(&mut s, 0, 2); // C1
+        start_sheet_edit(&mut s, Some("="), &mut tx);
+        assert!(insert_sheet_formula_ref(&mut s, 6, 1, false, &mut tx)); // B7
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=B7");
+        assert_eq!(s.sheet.as_ref().unwrap().cursor, Some((0, 2)));
+        assert!(s.sheet.as_ref().unwrap().editing_cell);
+        assert!(s.sheet.as_ref().unwrap().entry.focused);
+
+        // Immediately clicking another cell replaces the last clicked reference instead of producing =B7C8.
+        assert!(insert_sheet_formula_ref(&mut s, 7, 2, false, &mut tx)); // C8
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=C8");
+
+        // Typing '+' then clicking B7 appends B7; Shift+clicking B9 turns it into B7:B9.
+        s.sheet.as_mut().unwrap().entry.insert("+");
+        assert!(insert_sheet_formula_ref(&mut s, 6, 1, false, &mut tx)); // B7
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=C8+B7");
+        assert!(insert_sheet_formula_ref(&mut s, 8, 1, true, &mut tx)); // Shift+click B9
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=C8+B7:B9");
+
+        // Clicking the active cell itself keeps formula entry open without aborting or self-referencing.
+        assert!(insert_sheet_formula_ref(&mut s, 0, 2, false, &mut tx));
+        assert_eq!(s.sheet.as_ref().unwrap().entry.text, "=C8+B7:B9");
+        assert!(s.sheet.as_ref().unwrap().editing_cell);
+
+        // 3. Full Rune Runtime test: real clicks on grid cells while editing `=` + Ctrl+Z undo flows.
+        let mut s = sample("budget");
+        // Seed B2 = 10 and B3 = 25 as real numeric cells so =B2+B3 evaluates to 35.
+        pick_cell(&mut s, 1, 1);
+        s.sheet.as_mut().unwrap().entry.text = "10".into();
+        assert!(commit_cell_in_place(&mut s));
+        pick_cell(&mut s, 2, 1);
+        s.sheet.as_mut().unwrap().entry.text = "25".into();
+        assert!(commit_cell_in_place(&mut s));
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.on_key = Some(on_key);
+        rt.window_focus(true);
+        rt.frame(0.0);
+        rt.frame(0.016);
+
+        let click = |rt: &mut rune::Runtime<App>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing element {key}"));
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.016);
+        };
+        let cmd_mods = rune::Mods { cmd: true, ctrl: true, ..rune::Mods::default() };
+        let ctrl_z = KeyEvent { key: Key::Command('z'), mods: cmd_mods };
+        let ctrl_y = KeyEvent { key: Key::Command('y'), mods: cmd_mods };
+        let ctrl_shift_z = KeyEvent { key: Key::Command('z'), mods: rune::Mods { shift: true, ..cmd_mods } };
+        let mac_ctrl_z = KeyEvent { key: Key::Text("z".into()), mods: rune::Mods { ctrl: true, ..rune::Mods::default() } };
+
+        // Click C1 (row 0, col 2), type '=', click B2 (row 1, col 1), type '+', click B3 (row 2, col 1), Enter.
+        click(&mut rt, "cell-0-2");
+        assert_eq!(rt.state.sheet.as_ref().unwrap().cursor, Some((0, 2)));
+        rt.key(KeyEvent { key: Key::Text("=".into()), mods: rune::Mods::default() });
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().entry.text, "=");
+        assert!(rt.state.sheet.as_ref().unwrap().entry.focused);
+
+        click(&mut rt, "cell-1-1"); // B2 (10)
+        assert_eq!(rt.state.sheet.as_ref().unwrap().cursor, Some((0, 2)), "click-to-ref must not abort formula entry");
+        assert!(rt.state.sheet.as_ref().unwrap().entry.focused, "formula bar must keep focus after click-to-ref");
+        assert_eq!(rt.state.sheet.as_ref().unwrap().entry.text, "=B2");
+
+        rt.key(KeyEvent { key: Key::Text("+".into()), mods: rune::Mods::default() });
+        rt.frame(0.016);
+        click(&mut rt, "cell-2-1"); // B3 (25)
+        assert_eq!(rt.state.sheet.as_ref().unwrap().entry.text, "=B2+B3");
+        assert!(rt.state.sheet.as_ref().unwrap().entry.focused);
+
+        rt.key(KeyEvent { key: Key::Enter, mods: rune::Mods::default() });
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().sheets[0].rows[0][2], "35");
+        assert_eq!(
+            sheet::formula_at(&rt.state.open.as_ref().unwrap().body, 0, 0, 2).map(|f| formula::to_user(&f)).as_deref(),
+            Some("=B2+B3")
+        );
+
+        // Select C1, accidentally overwrite formula by typing 'x', press Ctrl+Z while cell-entry is focused -> restores =B2+B3.
+        click(&mut rt, "cell-0-2");
+        rt.key(KeyEvent { key: Key::Text("x".into()), mods: rune::Mods::default() });
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().entry.text, "x");
+        assert!(rt.state.sheet.as_ref().unwrap().entry.focused);
+        rt.key(ctrl_z.clone());
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().entry.text, "=B2+B3", "Ctrl+Z must undo accidental overwrite in focused formula bar");
+
+        // Escape back to grid, press Delete to clear C1, then press Ctrl+Z to restore formula and value.
+        rt.key(KeyEvent { key: Key::Escape, mods: rune::Mods::default() });
+        rt.frame(0.016);
+        rt.key(KeyEvent { key: Key::Delete, mods: rune::Mods::default() });
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().sheets[0].rows[0].get(2).map(String::as_str).unwrap_or(""), "");
+
+        rt.key(ctrl_z.clone());
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().sheets[0].rows[0][2], "35");
+        assert_eq!(rt.state.sheet.as_ref().unwrap().entry.text, "=B2+B3");
+
+        // Ctrl+Y redoes the clear; clicking into cell-entry and pressing Ctrl+Z still undoes the sheet clear!
+        rt.key(ctrl_y);
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().sheets[0].rows[0].get(2).map(String::as_str).unwrap_or(""), "");
+        click(&mut rt, "cell-entry");
+        assert!(rt.state.sheet.as_ref().unwrap().entry.focused);
+        rt.key(ctrl_z.clone());
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().sheets[0].rows[0][2], "35");
+        assert_eq!(rt.state.sheet.as_ref().unwrap().entry.text, "=B2+B3");
+
+        // Ctrl+Shift+Z redoes again, and literal Ctrl+Z (macOS Control+Z) also undoes.
+        rt.key(ctrl_shift_z);
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().sheets[0].rows[0].get(2).map(String::as_str).unwrap_or(""), "");
+        rt.key(mac_ctrl_z);
+        rt.frame(0.016);
+        assert_eq!(rt.state.sheet.as_ref().unwrap().sheets[0].rows[0][2], "35");
+    }
+
+    #[test]
+    fn share_granting_spinner_comet_recipient_and_remote_move_remap() {
+        fn share_panel(s: &App, _: &mut Cx<App>) -> El {
+            share_body(s, &Kit::neutral(true)).expect("share_body").1
+        }
+        let comet = "~foppel-fitdyn-doznux-fithut--somdur-famdev-forpet-daplyd";
+        let mut s = sample("welcome");
+        s.conn = Some(api::Conn { url: "https://ship.example".into(), cookie: "urbauth-~zod=abc".into() });
+        s.base = "/apps/lattice".into();
+        s.open = Some(Page { name: "notes/doc".into(), kind: "md".into(), body: "hi".into(), rev: 1 });
+        s.groups = vec![Group {
+            name: comet[1..].into(),
+            ships: vec![comet.into()],
+            peek: vec!["/apps/lattice/page/notes/doc/code".into()],
+            make: vec![],
+            ship: Some(comet.into()),
+            v: 2,
+            ..Group::default()
+        }];
+        s.granting = true;
+        s.op_req.request((), |_| {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            Ok(Op::Said("ok".into()))
+        });
+        let keys = keys_drawn(s, share_panel);
+        assert!(keys.iter().any(|k| k == "share-granting"), "Granting spinner row missing while granting: {keys:?}");
+        assert!(keys.iter().any(|k| k == &format!("reader-{comet}")), "Groundwire comet reader row missing: {keys:?}");
+        assert!(keys.iter().any(|k| k == &format!("ungrant-{comet}")), "Remove button for comet reader missing: {keys:?}");
+
+        // Host-side move remap updates open remote file and folder-descendant paths in place.
+        let mut m = sample("welcome");
+        m.remote = Some(Shared { host: "~nec".into(), path: "/apps/l/page/notes/foo/code".into(), mode: "edit".into(), ..Shared::default() });
+        m.open = Some(Page { name: "~nec/notes/foo".into(), kind: "md".into(), body: "hi".into(), rev: 2 });
+        remap_remote_move(&mut m, "~nec", "/apps/l/page/notes/foo/code", "/apps/l/page/notes/bar/code");
+        assert_eq!(m.remote.as_ref().unwrap().path, "/apps/l/page/notes/bar/code");
+        assert_eq!(m.open.as_ref().unwrap().name, "~nec/notes/bar");
+
+        // Folder rename (dir-index) remaps an open page inside that folder too.
+        m.remote = Some(Shared { host: "~nec".into(), path: "/apps/l/page/docs/sub/p/code".into(), mode: "read".into(), ..Shared::default() });
+        m.open = Some(Page { name: "~nec/docs/sub/p".into(), kind: "md".into(), body: "hi".into(), rev: 1 });
+        remap_remote_move(&mut m, "~nec", "/apps/l/page/docs/dir-index", "/apps/l/page/handbook/dir-index");
+        assert_eq!(m.remote.as_ref().unwrap().path, "/apps/l/page/handbook/sub/p/code");
+        assert_eq!(m.open.as_ref().unwrap().name, "~nec/handbook/sub/p");
+    }
+
+    #[test]
+    fn new_doc_popover_portrait_writer_and_inline_title_edit() {
+        // 1. Upgraded icons: padlock, open book, sliders on Page tab, indented outline.
+        assert_eq!(rpane::TABS[0].3.name, "lat-sliders");
+        assert!(ribbon::KEY.body.contains("M7 11V7a5 5 0 0 1 10 0v4"), "Access icon should be padlock");
+        assert!(head::KNOW.body.contains("M2 5h6a4 4"), "Knowledge icon should be open book");
+        assert!(rpane::LIST.body.contains("M4 6h16M8 11h12"), "Outline icon should show indented hierarchy");
+
+        // 2. Prominent + New button in Files sidebar and 12-type document popover.
+        let s = sample("welcome");
+        let keys = keys_drawn(s, |s, _| {
+            let mut layer = Vec::new();
+            let el = sidebar(s, &Kit::neutral(true), false, &mut layer);
+            col().w_full().h_full().child(el).children(layer)
+        });
+        assert!(keys.iter().any(|k| k == "new-doc"), "missing + New CTA button: {keys:?}");
+        let mut s_open = sample("welcome");
+        s_open.new_menu = true;
+        let open_keys = keys_drawn(s_open, |s, _| {
+            let mut layer = Vec::new();
+            let el = sidebar(s, &Kit::neutral(true), false, &mut layer);
+            col().w_full().h_full().child(el).children(layer)
+        });
+        assert!(open_keys.iter().any(|k| k == "new-doc-menu-menu"), "missing open + New popover menu: {open_keys:?}");
+
+        // Creating a map (.geojson) via ask_new_kind populates empty FeatureCollection.
+        let mut s_new = sample("welcome");
+        ask_new_kind(&mut s_new, "geojson");
+        assert!(matches!(s_new.prompt, Some(Prompt::NewKind("geojson", _))));
+        if let Some(Prompt::NewKind(_, t)) = &mut s_new.prompt {
+            *t = TextEdit::new("Trips/Route Map");
+        }
+        confirm(&mut s_new);
+        let made = s_new.open.as_ref().expect("created geojson page");
+        assert_eq!(made.name, "trips/route-map");
+        assert_eq!(made.kind, "geojson");
+        assert!(made.body.contains("\"FeatureCollection\""));
+
+        // 3. Writer (.fodt) view renders portrait sheet without blocking wr-draft / Got it banner.
+        let mut s_wr = sample("welcome");
+        s_wr.open = Some(Page { name: "brief".into(), kind: "fodt".into(), body: writer::BLANK_FODT.to_owned(), rev: 1 });
+        sync_writer(&mut s_wr);
+        let wr_keys = keys_drawn(s_wr, |s, _| {
+            let mut layer = Vec::new();
+            let el = writer_view(s.writer.as_ref().expect("writer open"), s, &Kit::neutral(true), &mut layer);
+            col().w_full().h_full().child(el).children(layer)
+        });
+        assert!(wr_keys.iter().any(|k| k == "writer-sheet:brief"), "missing portrait writer sheet: {wr_keys:?}");
+        assert!(!wr_keys.iter().any(|k| k == "wr-draft" || k == "wr-draft-ok"), "blocking Got it overlay should be removed: {wr_keys:?}");
+
+        // 4. Inline tab-header title editing: folder-preserving rename, root move with leading /, and stale-doc guard.
+        let mut s_rn = sample("welcome");
+        let doc = Page { name: "notes/my-doc".into(), kind: "md".into(), body: "# hi\n".into(), rev: 1 };
+        s_rn.names.push(doc.name.clone());
+        s_rn.cache.insert(doc.name.clone(), doc.clone());
+        s_rn.dnames.insert(doc.name.clone(), "My Doc".into());
+        s_rn.open = Some(doc);
+        start_title_edit(&mut s_rn);
+        let te = s_rn.title_edit.as_ref().expect("inline title edit active");
+        assert_eq!(te.dir, "notes/");
+        assert_eq!(te.input.text, "My Doc");
+        s_rn.title_edit.as_mut().unwrap().input = TextEdit::new("Q4 Report");
+        commit_title_edit(&mut s_rn);
+        assert!(s_rn.title_edit.is_none());
+        assert_eq!(s_rn.open.as_ref().unwrap().name, "notes/q4-report");
+        assert_eq!(s_rn.dnames.get("notes/q4-report").map(String::as_str), Some("Q4 Report"));
+
+        // Leading slash moves document to root.
+        start_title_edit(&mut s_rn);
+        s_rn.title_edit.as_mut().unwrap().input = TextEdit::new("/Top Brief");
+        commit_title_edit(&mut s_rn);
+        assert_eq!(s_rn.open.as_ref().unwrap().name, "top-brief");
+
+        // Stale-doc guard: switching open document before commit aborts without renaming the new document.
+        start_title_edit(&mut s_rn);
+        s_rn.title_edit.as_mut().unwrap().input = TextEdit::new("Wrong Name");
+        s_rn.open = Some(Page { name: "welcome".into(), kind: "md".into(), body: "# welcome\n".into(), rev: 1 });
+        commit_title_edit(&mut s_rn);
+        assert_eq!(s_rn.open.as_ref().unwrap().name, "welcome");
+
+        // 5. Inline title keyboard guards, unchanged-title no-op, trailing slash, clearing on nav, HTML escaping, and Writer PageBox.
+        let mut s_key = sample("welcome");
+        s_key.dnames.insert("welcome".into(), "Welcome Page".into());
+        start_title_edit(&mut s_key);
+        let del = KeyEvent { key: Key::Delete, mods: rune::Mods::default() };
+        assert!(!on_key(&mut s_key, &del, &mut Tx::default()), "Delete while renaming must not be eaten by global on_key");
+        assert!(s_key.prompt.is_none(), "Delete while renaming must not open Delete prompt");
+
+        // Pressing Enter without changing a display name whose slug differs is a no-op.
+        commit_title_edit(&mut s_key);
+        assert_eq!(s_key.open.as_ref().unwrap().name, "welcome");
+
+        // Trailing slash stays inside the current folder instead of moving to root.
+        let mut s_tr = sample("notes/today");
+        start_title_edit(&mut s_tr);
+        s_tr.title_edit.as_mut().unwrap().input = TextEdit::new("Renamed/");
+        commit_title_edit(&mut s_tr);
+        assert_eq!(s_tr.open.as_ref().unwrap().name, "notes/renamed");
+
+        // Navigating, Back/Forward, split-group switching, or entering edit mode clears any open title_edit.
+        start_title_edit(&mut s_tr);
+        assert!(s_tr.title_edit.is_some());
+        start_edit(&mut s_tr);
+        assert!(s_tr.title_edit.is_none());
+        leave_edit(&mut s_tr);
+        start_title_edit(&mut s_tr);
+        open_page(&mut s_tr, "welcome");
+        assert!(s_tr.title_edit.is_none());
+        start_title_edit(&mut s_tr);
+        step(&mut s_tr, -1);
+        assert!(s_tr.title_edit.is_none(), "Back via step() must clear title_edit");
+        s_tr.tgroups = vec![
+            TabGroup::default(),
+            TabGroup { tabs: vec![Tab { trail: vec!["welcome".into()], at: 0, kind: TabKind::Page, pinned: false }], at: 0, view: None },
+        ];
+        s_tr.front_at = 0;
+        start_title_edit(&mut s_tr);
+        focus_group(&mut s_tr, 1, 0);
+        assert!(s_tr.title_edit.is_none(), "focus_group must clear title_edit");
+
+        // HTML starter escapes special characters in the title.
+        let mut s_html = sample("welcome");
+        ask_new_kind(&mut s_html, "html");
+        if let Some(Prompt::NewKind(_, t)) = &mut s_html.prompt {
+            *t = TextEdit::new("A & <B> \"C\"");
+        }
+        confirm(&mut s_html);
+        let hdoc = s_html.open.as_ref().expect("created html page");
+        assert!(hdoc.body.contains("<title>A &amp; &lt;B&gt; &quot;C&quot;</title>"), "html title not escaped: {}", hdoc.body);
+
+        // Writer page_box defaults to US Letter portrait (816x1056, 76px margins), respects document layout, and scales on narrow panes.
+        let def_pb = writer::page_box(&writer::PageLayout::default());
+        assert_eq!((def_pb.width, def_pb.height, def_pb.top, def_pb.left), (816.0, 1056.0, 76.0, 76.0));
+        let narrow_pb = def_pb.scaled(408.0);
+        assert_eq!((narrow_pb.width, narrow_pb.height, narrow_pb.top, narrow_pb.left), (408.0, 528.0, 38.0, 38.0));
+        let land_pb = writer::page_box(&writer::PageLayout {
+            width: Some("8.5in".into()),
+            height: Some("11in".into()),
+            orientation: Some("landscape".into()),
+            margin_top: Some("1in".into()),
+            margin_bottom: Some("1in".into()),
+            margin_left: Some("0.5in".into()),
+            margin_right: Some("0.5in".into()),
+        });
+        assert_eq!((land_pb.width, land_pb.height, land_pb.top, land_pb.left), (1056.0, 816.0, 96.0, 48.0));
     }
 }
 

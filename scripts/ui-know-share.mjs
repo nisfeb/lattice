@@ -16,12 +16,19 @@ const L = 'ui-src/lattice/';
 // knowGroupRows, runs with it
 const src = cut(L + '66-share.js',
   /const pagePath = [\s\S]*?\/\/ ── know share: end[^\n]*/, 'the know share section');
-const shareWith = cut(L + '66-share.js', /const shareWith = async \([\s\S]*?\n {2}\};/, 'shareWith');
+const shareWith = cut(L + '66-share.js', /const normShip = [\s\S]*?const shareWith = async \([\s\S]*?\n {2}\};/, 'shareWith');
 const check = makeCheck();
 
 function El(id) {
   this.id = id; this.kids = []; this.className = ''; this.hidden = false; this.text = '';
   this.dataset = {}; this.style = {};
+  const cls = new Set();
+  this.classList = {
+    add: (c) => cls.add(c),
+    remove: (c) => cls.delete(c),
+    toggle: (c, f) => (f === undefined ? (cls.has(c) ? (cls.delete(c), false) : (cls.add(c), true)) : (f ? cls.add(c) : cls.delete(c), !!f)),
+    contains: (c) => cls.has(c),
+  };
 }
 Object.defineProperty(El.prototype, 'textContent', {
   get() { return this.text + this.kids.map((k) => k.textContent).join(''); },
@@ -234,7 +241,7 @@ const show = cut(L + '66-share.js', /function showShare\(m\) \{[\s\S]*?\n {2}\}/
 const know = cut(L + '95-know.js',
   /async function pickKnowFolder\([\s\S]*?\n {2}function setMode\(m\) \{[\s\S]*?\n {2}\}/, 'the memory editor');
 const select = cut(L + '30-tree.js', /function selectFolder\(path\) \{[\s\S]*?\n {2}\}/, 'selectFolder');
-const mv = cut(L + '77-history.js', /\$\('mv'\)\.onclick = async \(\) => \{[\s\S]*?\n {2}\};/, 'the move handler');
+const mv = cut(L + '77-history.js', /async function renameKnowTo\([\s\S]*?\$\('mv'\)\.onclick = async \(\) => \{[\s\S]*?\n {2}\};/, 'the move handler');
 const restore = cut(L + '21-tabs.js',
   /restore: \(t, s\) => \{\n {8}if \(mode !== 'know'\) setMode\('know'\);[\s\S]*?\n {6}\},/, 'the know tab restore')
   .replace(/^restore: /, 'const knowRestore = ').replace(/,$/, ';');
@@ -264,7 +271,7 @@ function panel() {
     'prevBlank', 'markCurrent', 'setCtlLabels', 'loadKnow', 'loadTree', 'sync', 'paintLocal',
     'resetPanels', 'drawersClose', 'queueSave', 'tabLanded', 'flushPending', 'renderKnowChips',
     'renderKnowTree', 'recentsDrop', 'paintShareCopy', 'paintVia', 'orreryShow', 'refreshSensitive',
-    'loadPerms', 'permSave', 'tabsRemap', 'save']) ctx[f] = () => {};
+    'loadPerms', 'permSave', 'tabsRemap', 'save', 'revealKnow']) ctx[f] = () => {};
   vm.runInNewContext([setOpen, flush, show, src, know, select, mv, restore].join('\n') +
     '\nthis.__t = { hold: () => knowHold, pickKnowFolder, applyKnow, saveKnow, deleteKnow,'
     + ' setMode, selectFolder, flushNoAsk, knowRestore };', ctx);
@@ -334,6 +341,48 @@ for (const [road, go] of [['Ctrl+S', (b) => b.t.saveKnow()], ['a flush on the wa
   b.t.knowRestore({ key: '' }, { shown: '', body: '' });
   check('a blank memory tab drops the picked folder as share target',
     b.ctx.knowFolder === null && b.at() === null, b.ctx.knowFolder + ' ' + b.at());
+}
+
+// granting spinner (.busy + disabled buttons) and Groundwire comet recipient normalization
+{
+  const comet = '~foppel-fitdyn-doznux-fithut--somdur-famdev-forpet-daplyd';
+  const bareComet = comet.slice(1);
+  let release = null;
+  let busyWhilePending = false;
+  let disabledWhilePending = false;
+  let textWhilePending = '';
+  const els = {};
+  const calls = [];
+  const ctx = {
+    mode: 'pages', current: 'notes/doc', curFolder: null, knowFolder: null, api: '/apps/lattice',
+    $: (id) => (els[id] = els[id] || new El(id)),
+    document: { createElement: (t) => new El(t) },
+    permsLoaded: true, permGroups: [], permsErr: null, selfBase: '/apps/lattice',
+    nodes: [], st() {}, errText: async () => '', loadPerms() {},
+    mutate: (u) => {
+      calls.push(u);
+      busyWhilePending = els.shres.classList.contains('busy');
+      disabledWhilePending = els.shread.disabled === true && els.shedit.disabled === true;
+      textWhilePending = els.shres.textContent;
+      return new Promise((res) => { release = () => res(json(200, { ok: true, notified: true })); });
+    },
+    askConfirm: async () => true,
+  };
+  const { shareWith: runShare } = vm.runInNewContext(shareWith + '\n' + src + '\n({ shareWith });', ctx);
+  ctx.$('shwith').value = '  ' + bareComet.toUpperCase() + '  ';
+  const p = runShare('edit');
+  check('granting sets .busy spinner class on #shres while in flight', busyWhilePending);
+  check('granting sets textContent to granting… while in flight', textWhilePending === 'granting…', textWhilePending);
+  check('granting disables read and edit buttons while in flight', disabledWhilePending);
+  release();
+  await p;
+  check('granting clears .busy after response', !els.shres.classList.contains('busy'));
+  check('granting re-enables read and edit buttons after response', !els.shread.disabled && !els.shedit.disabled);
+  check('Groundwire comet name without ~ is normalized to ~comet in share-file URL',
+    calls[0] === '/apps/lattice/share-file?name=notes%2Fdoc&ship=' + encodeURIComponent(comet) + '&mode=edit',
+    calls[0]);
+  check('result message names the normalized Groundwire comet',
+    els.shres.textContent.startsWith(comet + ' can now edit notes/doc'), els.shres.textContent);
 }
 
 check.done();
