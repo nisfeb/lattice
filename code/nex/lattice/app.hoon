@@ -125,7 +125,7 @@
             %-  pairs:enjs:format
             :~  title+s+'Lattice'
                 info+s+'Pages, knowledge & publishing'
-                color+s+'#101541'
+                color+s+'#4c51bf'
                 ::  the tiles icon route matches the app SLUG (name before the
                 ::  first dot), not the folder name.
                 image+s+'/grubbery/tiles/icon/lattice'

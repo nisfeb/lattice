@@ -1,18 +1,14 @@
-<!-- the lattice tile icon: the same hatch as before, now square and
-     full-bleed (the tile does its own rounding; a rounded rect here let the
-     tile's colour show at the corners) on the vignetted navy the desktop
-     icon and the other apps (auspex, talon, calendar) use. -->
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 64 64">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <defs>
-    <radialGradient id="bg" cx="50%" cy="50%" r="72%">
-      <stop offset="0" stop-color="#171c52"/>
-      <stop offset="0.6" stop-color="#101541"/>
-      <stop offset="1" stop-color="#080b25"/>
-    </radialGradient>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4c51bf"/>
+      <stop offset="100%" stop-color="#343894"/>
+    </linearGradient>
   </defs>
   <rect width="64" height="64" fill="url(#bg)"/>
-  <g stroke="#f9a804" stroke-width="3" stroke-linecap="round" fill="none">
-    <path d="M8 24 24 8M8 40 40 8M8 56 56 8M24 56 56 24M40 56 56 40"/>
-    <path d="M40 8 56 24M24 8 56 40M8 8 56 56M8 24 40 56M8 40 24 56"/>
+  <polygon points="32,24 40,32 32,40 24,32" fill="#ffffff" fill-opacity="0.16"/>
+  <g fill="none" stroke="#f4f6fb" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M18 38L38 18M26 46L46 26"/>
+    <path d="M26 18L46 38M18 26L38 46"/>
   </g>
 </svg>
