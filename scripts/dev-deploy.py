@@ -238,6 +238,7 @@ def main():
     ap.add_argument('--code', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'code'))
     ap.add_argument('--manifest', help='sha256s of what this ship holds; skips a GET per file')
     ap.add_argument('--dry-run', action='store_true', help='list what the manifest says differs, send nothing')
+    ap.add_argument('--rune-source', help='URL of a packed Rune Wasm32 web bundle; writes /rune/source.json and triggers /rune-install')
     a = ap.parse_args()
     code = os.path.normpath(a.code)
     if a.dry_run:
@@ -337,6 +338,19 @@ def main():
             print(f'dev-deploy: {path}: {st}')
             if st not in (200, 303):
                 sys.exit(out[:400].decode(errors='replace'))
+
+    if a.rune_source:
+        ensure_dir(ship, app + '/rune')
+        kids = ship.children(app + '/rune') or {}
+        if 'source.json' not in kids:
+            ship.post(app + '/rune', {'action': 'create-file', 'filename': 'source.json', 'blot': '/json'})
+        src_url = a.rune_source if a.rune_source.endswith('/') else a.rune_source + '/'
+        ship.post(app + '/rune/source.json',
+                  {'action': 'write-text', 'content': json.dumps({'url': src_url})}, ok=(200,))
+        st, out = ship.req('/apps/lattice/rune-install', '', 'text/plain')
+        print(f'dev-deploy: rune-source={src_url} rune-install: {st}')
+        if st != 200:
+            sys.exit(out[:400].decode(errors='replace'))
 
 
 if __name__ == '__main__':

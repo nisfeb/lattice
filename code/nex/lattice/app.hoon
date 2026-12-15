@@ -51,6 +51,7 @@
 /<  lkv  /lib/lattice-know-view.hoon
 /<  lo   /lib/lattice-orrery.hoon
 /<  lfl  /lib/lattice-floor.hoon
+/<  lrn  /lib/lattice-rune.hoon
 ::  imports resolve relative to THIS file's dir (/nex/lattice), not /nex.
 ::  guestbook writes `guestbook/icon.svg` only because its source sits AT /nex.
 /<  icon  icon.svg
@@ -72,6 +73,8 @@
 /<  pdj  ui-app/pdf.js
 ::  the Skills view, loaded when it opens (ui-src/lattice/95s-skills.js)
 /<  skj  ui-app/skills.js
+::  the rewritten Rune Wasm32 web UI boot shell (default UI on ships)
+/<  rnh  ui-app/rune.html
 /<  lc   /lib/lattice-comment.hoon
 /<  lb   /lib/lattice-bookmark.hoon
 /<  lh   /lib/lattice-history.hoon
@@ -126,7 +129,7 @@
                 ::  the tiles icon route matches the app SLUG (name before the
                 ::  first dot), not the folder name.
                 image+s+'/grubbery/tiles/icon/lattice'
-                href+s+'/apps/lattice'
+                href+s+default-ui-href:lrn
                 kind+s+'app'
             ==
         ::  alias.json: WHO THIS NEXUS CLAIMS TO BE. The shell reads it and
@@ -196,6 +199,7 @@
         ::  editor (ui-src/lattice/78-pdf.js) and the reader
             [%over %& [/app %'pdf.js'] [[/ %mime] pdj]]
             [%over %& [/app %'skills.js'] [[/ %mime] skj]]
+            [%over %& [/app %'rune.html'] [[/ %mime] rnh]]
             ::  carried.json: has the one-time carry from the app-tier
             ::  instance run? DECLARED, so it outlives a reload - an
             ::  undeclared grub does not, which is the lesson /mirror/tr
@@ -574,6 +578,11 @@
         ::  /scad-job/install: the one install fiber while it runs. Its
         ::  grub is gone when it ends, so its presence means busy.
             [%fall %| /scad-job empty-dir:loader]
+        ::  /rune: the rewritten Rune Wasm32 web UI runtime (+rune-install-run),
+        ::  /rune/state.json what is installed, optional /rune/source.json override.
+            [%fall %| /rune empty-dir:loader]
+        ::  /rune-job/install: background install fiber for the Rune web runtime.
+            [%fall %| /rune-job empty-dir:loader]
         ::  /link-reads: one short-lived fiber per background read of a link
         ::  (+link-read-later), gone when its read is done
             [%fall %| /link-reads empty-dir:loader]
@@ -696,6 +705,10 @@
         ;<  ~  bind:m  (move-resume-arm root)
         ::  publishes a reload cut short, or that were still waiting
         ;<  ~  bind:m  (pub-arm root)
+        ::  auto-install or update the default Rune Wasm32 web UI runtime in
+        ::  the background when a source is configured (+rune-auto-arm).
+        ;<  err=(unit tang)  bind:m  (fiber-try (rune-auto-arm root))
+        %-  (say 2 ?~(err ~ [leaf+"lattice: rune auto-arm failed" u.err]))
         |-
         ;<  =sage:tarball  bind:m  take-poke:io
         ::  a timer: the background publisher's (+pub-tick) or the rest of
@@ -1116,6 +1129,18 @@
         ;<  ~  bind:m  (replace:io %run)
         ;<  ~  bind:m  scad-install-run
         ;<  *  bind:m  (soft-behn /scad/rest [[/ %timer-rest] `wire`/scad-deadline])
+        (pure:m ~)
+      ::  /rune-job/install: fetch the Rune Wasm32 web UI runtime, verify each
+      ::  file's SHA-256 and byte length, and install under /rune/* (+rune-install-run).
+          [[%rune-job ~] %install]
+        ;<  ~  bind:m  take-kick
+        ?^  prod  (pure:m ~)
+        ;<  st=vase  bind:m  get-state:io
+        ?:  =(%run q.st)
+          (rune-put-state up ~[['error' s+'the install was cut short by a crash or a reload, install again']])
+        ;<  ~  bind:m  (replace:io %run)
+        ;<  ~  bind:m  rune-install-run
+        ;<  *  bind:m  (soft-behn /rune/rest [[/ %timer-rest] `wire`/rune-deadline])
         (pure:m ~)
       ::  /link-writes/<id>: a lick save through a link (+link-write-apart).
       ::  The remote peeks and pokes run here, never in the lick port's own
@@ -2855,6 +2880,16 @@
   ::  /scad/<file>: the OpenSCAD runtime the owner installed (+serve-scad)
   ?:  &(?=([%scad @ ~] suffix) =(%'GET' method.request.req))
     (serve-scad eyre-id i.t.suffix args)
+  ::  /rune[/<file>]: the rewritten Rune Wasm32 web UI (default UI on ships).
+  ::  Bare /rune serves the boot shell (ui-app/rune.html); /rune/<file> serves
+  ::  installed runtime assets from /rune/* (+serve-rune).
+  ?:  &(?=([%rune *] suffix) =(%'GET' method.request.req))
+    ?~  t.suffix  (serve-rune-shell eyre-id)
+    ?:  ?=([@ ~] t.suffix)  (serve-rune eyre-id i.t.suffix args)
+    (send-err eyre-id 404 'not found')
+  ::  /classic[/asset]: explicit alias for the classic JS web UI (ui-app/).
+  ?:  &(?=([%classic *] suffix) =(%'GET' method.request.req))
+    (serve-ui eyre-id t.suffix args)
   ::  /app[/asset]: the lattice-hosted UI (grub-served; see ui-app/).
   ?:  &(?=([%app *] suffix) =(%'GET' method.request.req))
     (serve-ui eyre-id t.suffix args)
@@ -5640,6 +5675,24 @@
     ?:  =(%live job)  (send-err eyre-id 409 'an install is running')
     ;<  ~  bind:m  scad-drop
     (send-ok eyre-id)
+      ::  the rewritten Rune Wasm32 web UI runtime (+rune-status, +rune-install-run)
+      [%'GET' %rune-status]
+    ;<  js=json  bind:m  rune-status
+    (send-json eyre-id js)
+      [%'POST' %rune-install]
+    ;<  job=?(%none %live %dead)  bind:m  (rune-job up)
+    ;<  *  bind:m
+      ?.  =(%dead job)  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
+      (cull-soft:io (rf up /rune-job %install))
+    ;<  *  bind:m
+      %+  make-soft:io  (rf up /rune-job %install)
+      |+[[[/ %noun] `*`~] ~]
+    (send-ok eyre-id)
+      [%'POST' %rune-uninstall]
+    ;<  job=?(%none %live %dead)  bind:m  (rune-job up)
+    ?:  =(%live job)  (send-err eyre-id 409 'an install is running')
+    ;<  ~  bind:m  rune-drop
+    (send-ok eyre-id)
       [%'POST' %mirror-config]
     =/  en=(unit @t)  (~(get by args) 'enabled')
     ?~  en  (send-err eyre-id 400 'enabled=true|false required')
@@ -7196,6 +7249,9 @@
 ::  the same wire, held the next one back until the runtime timed it out.
 ++  fetch-octs
   |=  [url=@t any=? now=@da]
+  (fetch-octs-on %scad /scad-deadline url any now)
+++  fetch-octs-on
+  |=  [tag=@tas dl=wire url=@t any=? now=@da]
   =/  m  (fiber:fiber:nexus ,(each octs @t))
   ^-  form:m
   =|  hops=@ud
@@ -7204,7 +7260,7 @@
   ?:  (gth hops fetch-hops)  (pure:m [%| 'too many redirects'])
   ?.  |(any (fetchable:lcl cur))  (pure:m [%| local-refused])
   ;<  sent=?  bind:m
-    %^  soft-poke  /scad/get/(scot %da now)/(scot %uv (sham cur))
+    %^  soft-poke  /[tag]/get/(scot %da now)/(scot %uv (sham cur))
       [%& %& /sys/iris %'main.iris-state']
     [[/ %iris-request] `request:http`[%'GET' cur ~[['User-Agent' 'lattice'] ['Accept' '*/*']] ~]]
   ?.  sent  (pure:m [%| 'the ship may not make the download'])
@@ -7220,7 +7276,7 @@
         =/  r  (mole |.(!<(client-response:iris q.sage.u.in)))
         [%done ?~(r `[%cancel ~] r)]
       ?.  =([/ %timer-wake] p.sage.u.in)  [%skip ~]
-      ?.  =(`/scad-deadline (mole |.(!<(path q.sage.u.in))))  [%skip ~]
+      ?.  =(`dl (mole |.(!<(path q.sage.u.in))))  [%skip ~]
       [%done ~]
     ==
   ?~  got  (pure:m [%| 'the download took too long, given up'])
@@ -7372,6 +7428,297 @@
     'no-cache'
   =/  heds=(list [@t @t])  ~[['content-type' typ.f] ['cache-control' cc]]
   =?  heds  ?=(^ enc.f)  [['content-encoding' u.enc.f] heds]
+  (send-simple:srv eyre-id [[200 heds] `q.p.res])
+::  ── Rune Wasm32 web UI runtime (/rune) ──
+::  The rewritten Lattice UI (rune-ui, compiled to wasm32) with real-time
+::  multi-cursor presence and live streaming. Stored as verified grubs under
+::  /rune/* so the ~6 MB wasm binary never bloats the clay/ames code desk.
+::  Provisioned ships install it automatically on startup when +rune-url or
+::  /rune/source.json is configured, or receive pre-populated /rune/* grubs.
+::  scripts/build-rune-web.mjs --check-pin keeps these constants in step with
+::  scripts/lib/rune-web-pin.mjs.
+::  Pinned to the standalone rune-web-runtime-1.0.61 branch at a fixed commit
+::  on raw.githubusercontent.com (plain address, no signed release redirect).
+++  rune-url  ^-(@t 'https://raw.githubusercontent.com/nisfeb/lattice/c6425dd0c1154f402b4e10656ae00964fc8244a6/')
+++  rune-ver  ^-(@t '1.0.61')
+++  rune-files
+  ^-  (list rune-file:lrn)
+  :~  :*  %'s-rune-bridge.js'  %'s-rune-bridge.js'
+          '4a8baa7291dcefa2bd7e65e584f794337d61ef1f141aea995cf58fdf1c6a0007'
+          63.262  'application/javascript'  ~
+      ==
+      :*  %'s-rune-health.js'  %'s-rune-health.js'
+          '0e06cedda4200a137a5d8d7bb1923d98ef8533897fdd189dfd04adca0e03c40e'
+          3.616  'application/javascript'  ~
+      ==
+      :*  %'s-rune-pipelines.js'  %'s-rune-pipelines.js'
+          '0f80a483a9917b23e1e0cb0943fbc37b5be9ed1d2c7eb11dfc6e9343d20bec96'
+          2.361  'application/javascript'  ~
+      ==
+      :*  %'s-rune-platform.js'  %'s-rune-platform.js'
+          '23269e6fc6e4dfa34f1236953c254b74bdb2d25104b4175be76507c35f4de1bd'
+          9.788  'application/javascript'  ~
+      ==
+      :*  %'s-rune-image-from-url.js'  %'s-rune-image-from-url.js'
+          'ba1f0b0cf808474a8ba3cb9a1ca1ecbc21a6dcbe4c5c7256518e3a0c8e4cd2de'
+          2.202  'application/javascript'  ~
+      ==
+      :*  %'s-rune-spell-web.js'  %'s-rune-spell-web.js'
+          '635f08a57a6a25c0d0e63742a3a3e0e92efeea1e95a7309a388422f2156030ca'
+          231  'application/javascript'  ~
+      ==
+      :*  %'s-rune-text-platform-text.js'  %'s-rune-text-platform-text.js'
+          'e2d39ad694699c3eb18204fae9509ac1abaaeac7c977059873d4619462d7c3b9'
+          3.219  'application/javascript'  ~
+      ==
+      :*  %'s-rune-text-browser-platform.js'  %'s-rune-text-browser-platform.js'
+          '09ab5fef2338b9446b014934129ec6f5aae40efc9f3d669766b97f15e0a9a6f9'
+          340  'application/javascript'  ~
+      ==
+      :*  %'s-rune-text-web.js'  %'s-rune-text-web.js'
+          '972800315f80c01e4069f80642e848f31b29b732082e282500b1294179538b99'
+          866  'application/javascript'  ~
+      ==
+      :*  %'app.js'  %'app.js'
+          'e4a6eba0ff0bbefa3f8f042f2d59a3aead3bd4aaa00832d72a69514001bcd334'
+          157.592  'application/javascript'  ~
+      ==
+      :*  %'app_bg.wasm'  %'app_bg.wasm.gz'
+          '064b829d417e83feefe8bafb12e4aa9ea3a5d4737e05311e652ef4bb6f5e32cd'
+          5.902.176  'application/wasm'  `'gzip'
+      ==
+      :*  %'Inter-Medium.ttf'  %'Inter-Medium.ttf.gz'
+          '78c514ebf366d3789811ebe754bd4737e2cb8a70006baf5bad9919dbe45d8b81'
+          146.393  'font/ttf'  `'gzip'
+      ==
+      :*  %'Inter-Regular.ttf'  %'Inter-Regular.ttf.gz'
+          'b78312d28f5b824aab11c6d66339c1053485b1cf9e51cb72f08f15e05cf15d88'
+          142.535  'font/ttf'  `'gzip'
+      ==
+      :*  %'Inter-SemiBold.ttf'  %'Inter-SemiBold.ttf.gz'
+          '3aaa863eabced1079b7f40f3cadab29f3d5a84d0f7c3b14f54f34927ca80cba9'
+          146.611  'font/ttf'  `'gzip'
+      ==
+  ==
+++  rune-ttl  ^-(@dr ~m10)
+::  +rune-source: /rune/source.json override (owner/provisioning/tests), else +rune-url.
+++  rune-source
+  |=  up=@ud
+  =/  m  (fiber:fiber:nexus ,(unit [url=@t any=? ttl=@dr]))
+  ^-  form:m
+  ;<  sv=view:nexus  bind:m  (peek:fio (rf up /rune %'source.json') ~)
+  =/  ov=(unit [url=@t ttl=@dr])
+    ?.  ?=([%file *] sv)  ~
+    =/  j=(unit json)  (mole |.(!<(json (need-vase:tarball sang.sv))))
+    ?~  j  ~
+    ?.  ?=([%o *] u.j)  ~
+    =/  u=(unit json)  (~(get by p.u.j) 'url')
+    ?.  ?=([~ %s @] u)  ~
+    ?:  =('' p.u.u)  ~
+    =/  n=(unit json)  (~(get by p.u.j) 'secs')
+    =/  t=(unit @ud)  ?.(?=([~ %n @] n) ~ (rush p.u.n dem))
+    =/  ttl=@dr  ?~(t rune-ttl (min rune-ttl (mul ~s1 (max 1 u.t))))
+    `[p.u.u ttl]
+  ?^  ov  (pure:m `[url.u.ov & ttl.u.ov])
+  ?:  =('' rune-url)  (pure:m ~)
+  (pure:m `[rune-url | rune-ttl])
+++  rune-state
+  |=  up=@ud
+  =/  m  (fiber:fiber:nexus ,(unit json))
+  ^-  form:m
+  ;<  sv=view:nexus  bind:m  (peek:fio (rf up /rune %'state.json') ~)
+  ?.  ?=([%file *] sv)  (pure:m ~)
+  (pure:m (mole |.(!<(json (need-vase:tarball sang.sv)))))
+++  rune-put-state
+  |=  [up=@ud kv=(list [@t json])]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  old=(unit json)  bind:m  (rune-state up)
+  =/  base=(map @t json)  ?.(?=([~ %o *] old) ~ p.u.old)
+  =/  new=(map @t json)
+    |-  ^-  (map @t json)
+    ?~  kv  base
+    $(kv t.kv, base (~(put by base) -.i.kv +.i.kv))
+  (put-file (rf up /rune %'state.json') [/ %json] `json`[%o new])
+++  rune-job
+  |=  up=@ud
+  =/  m  (fiber:fiber:nexus ,?(%none %live %dead))
+  ^-  form:m
+  ;<  v=view:nexus  bind:m  (peek:fio (rf up /rune-job %install) ~)
+  ?.  ?=([%file *] v)  (pure:m %none)
+  (pure:m ?~(bang.v %live %dead))
+++  rune-installed-files
+  |=  st=(unit json)
+  ^-  (list rune-file:lrn)
+  ?.  ?=([~ %o *] st)  rune-files
+  =/  mf=(list rune-file:lrn)  (files-from-json:lrn (~(get by p.u.st) 'manifest'))
+  ?^(mf mf rune-files)
+::  +rune-install-run: fetch every Rune Wasm32 runtime file, verify size and
+::  SHA-256 for every file before writing any grub, then write /rune/* and
+::  update /rune/state.json atomically.
+++  rune-install-run
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  src=(unit [url=@t any=? ttl=@dr])  bind:m  (rune-source up)
+  ?~  src
+    (rune-put-state up ~[['error' s+'this build of lattice names no address to install the Rune UI runtime from']])
+  ;<  clock=(unit @da)  bind:m  soft-now
+  ?~  clock  (rune-put-state up ~[['error' s+'the install could not read the clock']])
+  =/  now=@da  u.clock
+  ;<  set=?  bind:m
+    (soft-behn /rune/set [[/ %timer-set] `[wire @da]`[/rune-deadline (add now ttl.u.src)]])
+  ?.  set  (rune-put-state up ~[['error' s+'the install could not set its deadline']])
+  ::  resolve target manifest: compile-time pin when non-empty and not overridden,
+  ::  otherwise fetch and validate manifest.json from the configured source.
+  ;<  plan=(each rune-manifest:lrn @t)  bind:m
+    ?:  &(?=(^ rune-files) !any.u.src)
+      (pure:(fiber:fiber:nexus ,(each rune-manifest:lrn @t)) [%& [rune-ver rune-files]])
+    ;<  mr=(each octs @t)  bind:(fiber:fiber:nexus ,(each rune-manifest:lrn @t))
+      (fetch-octs-on %rune /rune-deadline (join-url:lrn url.u.src 'manifest.json') any.u.src now)
+    ?:  ?=(%| -.mr)
+      (pure:(fiber:fiber:nexus ,(each rune-manifest:lrn @t)) [%| (rap 3 ~['manifest.json: ' p.mr])])
+    =/  mj=(unit json)  (de:json:html q.p.mr)
+    ?~  mj
+      (pure:(fiber:fiber:nexus ,(each rune-manifest:lrn @t)) [%| 'manifest.json: invalid JSON'])
+    =/  pm=(unit rune-manifest:lrn)  (parse-manifest:lrn u.mj)
+    ?~  pm
+      (pure:(fiber:fiber:nexus ,(each rune-manifest:lrn @t)) [%| 'manifest.json: invalid manifest shape'])
+    (pure:(fiber:fiber:nexus ,(each rune-manifest:lrn @t)) [%& u.pm])
+  ?:  ?=(%| -.plan)
+    (rune-put-state up ~[['error' s+p.plan]])
+  =/  ver=@t  ver.p.plan
+  =/  all=(list rune-file:lrn)  files.p.plan
+  =/  fs=(list rune-file:lrn)  all
+  =|  got=(list [fil=@ta o=octs])
+  |-  ^-  form:m
+  ?^  fs
+    ;<  r=(each octs @t)  bind:m  (fetch-octs-on %rune /rune-deadline (join-url:lrn url.u.src fil.i.fs) any.u.src now)
+    ?:  ?=(%| -.r)
+      (rune-put-state up ~[['error' s+(rap 3 ~[fil.i.fs ': ' p.r])]])
+    ?.  =(len.i.fs p.p.r)
+      (rune-put-state up ~[['error' s+(rap 3 ~[fil.i.fs ': size differs from manifest, refused'])]])
+    ?.  =(sha.i.fs (rune-hex:lrn p.r))
+      (rune-put-state up ~[['error' s+(rap 3 ~[fil.i.fs ': SHA-256 differs from manifest, refused'])]])
+    $(fs t.fs, got [[fil.i.fs p.r] got])
+  ;<  old-st=(unit json)  bind:m  (rune-state up)
+  =/  old-files=(list rune-file:lrn)
+    ?.  ?=([~ %o *] old-st)  ~
+    =/  mf=(list rune-file:lrn)  (files-from-json:lrn (~(get by p.u.old-st) 'manifest'))
+    ?^  mf  mf
+    =/  hv=(unit json)  (~(get by p.u.old-st) 'have')
+    ?.  &(?=([~ %s @] hv) !=('' p.u.hv))  ~
+    rune-files
+  =/  ws=(list rune-file:lrn)  all
+  |-  ^-  form:m
+  ?^  ws
+    =/  o=(unit octs)
+      |-  ^-  (unit octs)
+      ?~  got  ~
+      ?:(=(fil.i.got fil.i.ws) `o.i.got $(got t.got))
+    ?~  o  $(ws t.ws)
+    ;<  ~  bind:m
+      (put-file (rf up /rune fil.i.ws) [/ %mime] `mime`[(rune-mite:lrn typ.i.ws) u.o])
+    $(ws t.ws)
+  ;<  ~  bind:m
+    %+  rune-put-state  up
+    :~  ['have' s+ver]
+        ['error' ~]
+        ['at' s+(scot %da now)]
+        ['files' (file-hashes-json:lrn all)]
+        ['manifest' (files-to-json:lrn all)]
+    ==
+  =/  stale=(list @ta)  (stale-files:lrn old-files all)
+  |-  ^-  form:m
+  ?~  stale  (pure:m ~)
+  ;<  *  bind:m  (cull-soft:io (rf up /rune i.stale))
+  $(stale t.stale)
+++  rune-drop
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  st=(unit json)  bind:m  (rune-state up)
+  =/  ws=(list rune-file:lrn)  (weld (rune-installed-files st) rune-files)
+  |-  ^-  form:m
+  ?^  ws
+    ;<  *  bind:m  (cull-soft:io (rf up /rune fil.i.ws))
+    $(ws t.ws)
+  (rune-put-state up ~[['have' ~] ['files' ~] ['manifest' ~] ['error' ~]])
+++  rune-auto-arm
+  |=  root=@ud
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  src=(unit [url=@t any=? ttl=@dr])  bind:m  (rune-source root)
+  ;<  job=?(%none %live %dead)  bind:m  (rune-job root)
+  ;<  st=(unit json)  bind:m  (rune-state root)
+  =/  have=(unit @t)
+    ?.  ?=([~ %o *] st)  ~
+    =/  hv=(unit json)  (~(get by p.u.st) 'have')
+    ?.  ?=([~ %s @] hv)  ~
+    ?:  =('' p.u.hv)  ~
+    `p.u.hv
+  =/  has-err=?
+    ?.  ?=([~ %o *] st)  |
+    =/  ev=(unit json)  (~(get by p.u.st) 'error')
+    &(?=([~ %s @] ev) !=('' p.u.ev))
+  =/  is-ov=?  &(?=(^ src) any.u.src)
+  ?.  (should-auto-install:lrn ?=(^ src) is-ov =(%live job) have rune-ver has-err)
+    (pure:m ~)
+  ;<  *  bind:m
+    ?.  =(%dead job)  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
+    (cull-soft:io (rf root /rune-job %install))
+  ;<  *  bind:m
+    %+  make-soft:io  (rf root /rune-job %install)
+    |+[[[/ %noun] `*`~] ~]
+  (pure:m ~)
+++  rune-status
+  =/  m  (fiber:fiber:nexus ,json)
+  ^-  form:m
+  ;<  st=(unit json)  bind:m  (rune-state up)
+  ;<  job=?(%none %live %dead)  bind:m  (rune-job up)
+  =/  busy=?  =(%live job)
+  ;<  src=(unit [url=@t any=? ttl=@dr])  bind:m  (rune-source up)
+  =/  get  |=(k=@t ?.(?=([~ %o *] st) ~ (~(gut by p.u.st) k ~)))
+  =/  size=@ud  (total-bytes:lrn (rune-installed-files st))
+  =/  is-ov=?  &(?=(^ src) any.u.src)
+  %-  pure:m
+  %:  status-json:lrn
+    rune-ver
+    size
+    (get 'have')
+    (get 'files')
+    ?:(=(%dead job) s+'the install stopped on an error, install again' (get 'error'))
+    busy
+    ?=(^ src)
+    is-ov
+  ==
+++  serve-rune-shell
+  |=  eyre-id=@ta
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  pv=view:nexus  bind:m  (peek:fio (rf up /app %'rune.html') ~)
+  ?.  ?=([%file *] pv)  (send-err eyre-id 404 'not found')
+  =/  res=(each mime tang)  (mule |.(!<(mime (need-vase:tarball sang.pv))))
+  ?:  ?=(%| -.res)  (send-err eyre-id 500 'bad asset')
+  =/  heds=(list [@t @t])
+    :~  ['content-type' 'text/html']
+        ['cache-control' 'no-cache']
+        ['x-lattice-sw' (rap 3 ~['lattice-' shell-ver ' ' page-ver])]
+    ==
+  (send-simple:srv eyre-id [[200 heds] `q.p.res])
+++  serve-rune
+  |=  [eyre-id=@ta nam=@ta args=(map @t @t)]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  st=(unit json)  bind:m  (rune-state up)
+  =/  f=(unit rune-file:lrn)  (find-file:lrn (rune-installed-files st) nam)
+  ?~  f  (send-err eyre-id 404 'not found')
+  ;<  pv=view:nexus  bind:m  (peek:fio (rf up /rune fil.u.f) ~)
+  ?.  ?=([%file *] pv)  (send-err eyre-id 404 'the Rune UI runtime is not installed')
+  =/  res=(each mime tang)  (mule |.(!<(mime (need-vase:tarball sang.pv))))
+  ?:  ?=(%| -.res)  (send-err eyre-id 500 'bad asset')
+  =/  cc=@t  (cache-control:lrn sha.u.f (~(get by args) 'h'))
+  =/  heds=(list [@t @t])  ~[['content-type' typ.u.f] ['cache-control' cc]]
+  =?  heds  ?=(^ enc.u.f)  [['content-encoding' u.enc.u.f] heds]
   (send-simple:srv eyre-id [[200 heds] `q.p.res])
 ::  +clip-page: fetch a url, convert it, file it under clips/, and render the
 ::  confirmation. Shared by /clip (bookmarklet) and /share (PWA share target).
@@ -14419,6 +14766,7 @@
   =/  nam=@ta  ?~(rest %'index.html' i.rest)
   =/  ct=(unit @t)
     ?:  =(%'index.html' nam)  `'text/html'
+    ?:  =(%'rune.html' nam)   `'text/html'
     ?:  =(%'app.js' nam)      `'application/javascript'
     ?:  =(%'vault.js' nam)    `'application/javascript'
     ?:  =(%'theme.js' nam)    `'application/javascript'
@@ -19162,7 +19510,7 @@
   ;:  weld
     "<span class=\"hamw\"><button type=\"button\" id=\"ham\" title=\"menu\">&#9776;</button>"
     "<div id=\"hammenu\" hidden>"
-    "<a href=\"/apps/lattice/app\">&#9998; editor</a>"
+    "<a href=\"/apps/lattice/rune\">&#9998; editor</a>"
     "<a id=\"hamknow\" href=\"/apps/lattice/know\" hidden>&#9670; knowledge</a>"
     "<a href=\"/apps/lattice/marks\">&#9733; bookmarks</a>"
     "<a href=\"/apps/lattice/forum\">&#9993; forum</a>"
@@ -21428,7 +21776,7 @@
   ::  cross-site form post and arrive unauthenticated. The action must sit
   ::  inside `scope`. All three params are declared because senders disagree
   ::  about which one carries the url (see +first-url).
-  '{"id":"/apps/lattice","name":"Lattice","short_name":"Lattice","description":"Programmable pages and markdown notes on Urbit.","start_url":"/apps/lattice/app","scope":"/apps/lattice","display":"standalone","theme_color":"#101541","background_color":"#1a1a1a","share_target":{"action":"/apps/lattice/share","method":"GET","params":{"title":"title","text":"text","url":"url"}},"icons":[{"src":"/apps/lattice/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"/apps/lattice/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},{"src":"/apps/lattice/icon-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"},{"src":"/apps/lattice/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any"}]}'
+  '{"id":"/apps/lattice","name":"Lattice","short_name":"Lattice","description":"Programmable pages and markdown notes on Urbit.","start_url":"/apps/lattice/rune","scope":"/apps/lattice","display":"standalone","theme_color":"#101541","background_color":"#1a1a1a","share_target":{"action":"/apps/lattice/share","method":"GET","params":{"title":"title","text":"text","url":"url"}},"icons":[{"src":"/apps/lattice/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"/apps/lattice/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},{"src":"/apps/lattice/icon-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"},{"src":"/apps/lattice/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any"}]}'
 ++  icon-svg
   ^-  @t
   '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><defs><radialGradient id="bg" cx="50%" cy="50%" r="72%"><stop offset="0" stop-color="#171c52"/><stop offset="0.6" stop-color="#101541"/><stop offset="1" stop-color="#080b25"/></radialGradient></defs><rect width="512" height="512" fill="url(#bg)"/><g stroke="#f9a804" stroke-width="14" stroke-linecap="round" fill="#f9a804"><line x1="140" y1="140" x2="372" y2="140"/><line x1="140" y1="256" x2="372" y2="256"/><line x1="140" y1="372" x2="372" y2="372"/><line x1="140" y1="140" x2="140" y2="372"/><line x1="256" y1="140" x2="256" y2="372"/><line x1="372" y1="140" x2="372" y2="372"/><line x1="140" y1="140" x2="372" y2="372"/><line x1="372" y1="140" x2="140" y2="372"/><circle cx="140" cy="140" r="26"/><circle cx="256" cy="140" r="26"/><circle cx="372" cy="140" r="26"/><circle cx="140" cy="256" r="26"/><circle cx="256" cy="256" r="30"/><circle cx="372" cy="256" r="26"/><circle cx="140" cy="372" r="26"/><circle cx="256" cy="372" r="26"/><circle cx="372" cy="372" r="26"/></g></svg>'
@@ -21523,7 +21871,7 @@
 ::  +shell-ver: the worker's cache key, V without its lattice- prefix
 ++  shell-ver
   ^-  @t
-  (scot %ux (mug [uih uij vjs tjs ojs wjs shj mpj scj sjs skj icon pjs manifest-json icon-192-b64 icon-512-b64]))
+  (scot %ux (mug [uih rnh uij vjs tjs ojs wjs shj mpj scj sjs skj icon pjs manifest-json icon-192-b64 icon-512-b64]))
 ::  PV versions the RENDERED reader documents (their inline css + scripts).
 ::  V only covers shell assets, so a deploy that restyled the reader left
 ::  every cached page serving the old markup indefinitely: content revs
@@ -21594,7 +21942,7 @@
       ver
       '";var PV="'
       pv
-      '";var HJ={};var JH="/__jh";var UP=0;function im(r){return /immutable/.test(r.headers.get("cache-control")||"")}function up(e){if(UP)return;UP=1;var p=new Promise(function(r){setTimeout(r,2500)}).then(function(){return fetch("/apps/lattice/sw.js",{cache:"reload"})}).then(function(){return self.registration.update()}).catch(function(){}).then(function(){UP=0});try{e.waitUntil(p)}catch(x){}}var SHELL=["/apps/lattice/app","/apps/lattice/app/app.js","/apps/lattice/app/vault.js","/apps/lattice/app/theme.js","/apps/lattice/app/orrery.js","/apps/lattice/prism.js","/apps/lattice/icon.svg","/apps/lattice/manifest.webmanifest","/apps/lattice/icon-192.png","/apps/lattice/icon-512.png"];var LAZY=["/apps/lattice/app/writer.js","/apps/lattice/app/sheet.js","/apps/lattice/app/map.js","/apps/lattice/app/scad.js","/apps/lattice/app/settings.js","/apps/lattice/app/skills.js"];self.addEventListener("install",function(e){var A="/apps/lattice/app",J="/apps/lattice/app/app.js";e.waitUntil(caches.open(V).then(function(c){return fetch(A).then(function(r){var h=r.ok?r.headers.get("x-lattice-js"):null;return Promise.all([r.ok?c.put(A,r):null,fetch(J+(h?"?h="+h:"?v="+V+"-"+Date.now())).then(function(j){if(j.ok)return c.delete(JH).then(function(){return c.put(J,j)}).then(function(){if(h&&im(j))return c.put(JH,new Response(h))})})])}).catch(function(){}).then(function(){return SHELL.filter(function(u){return u!==A&&u!==J}).reduce(function(p,u){return p.then(function(){return c.add(u).catch(function(){})})},Promise.resolve())})}).catch(function(){}));self.skipWaiting()});self.addEventListener("activate",function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k!==V&&k!=="lattice-pages"&&k!=="lattice-fonts"&&k!=="lattice-tiles"&&k!=="lattice-scad"}).map(function(k){return caches.delete(k)}))}).then(function(){return caches.open("lattice-pages")}).then(function(c){return c.match("/__pv").then(function(r){return r?r.text():""})}).then(function(t){if(t===PV)return;return caches.delete("lattice-pages").then(function(){return caches.open("lattice-pages")}).then(function(c2){return c2.put("/__pv",new Response(PV))})}).then(function(){return self.clients.claim()}))});var TC="lattice-tiles",TAGE=2592e6,TF={},TCAP=2000,TCAT=0,TN=0,TW=[],TLIM=120;function tcap(){if(Date.now()-TCAT<36e5)return Promise.resolve(TCAP);TCAT=Date.now();var st=self.navigator&&navigator.storage;if(!st||!st.estimate)return Promise.resolve(TCAP);return st.estimate().then(function(e){var f=Math.floor(((e.quota||0)-(e.usage||0))/4/40960);TCAP=Math.max(100,Math.min(2000,f));return TCAP}).catch(function(){return TCAP})}function tevict(c){if(++TN%25)return;tcap().then(function(n){return c.keys().then(function(ks){var d=ks.length-n;return Promise.all(ks.slice(0,Math.max(0,d)).map(function(k){return c.delete(k)}))})}).catch(function(){})}function tstamp(r,at,use){return r.blob().then(function(b){return new Response(b,{status:200,headers:{"content-type":r.headers.get("content-type")||"image/png","cache-control":"private, max-age=2592000","x-lat-at":String(at),"x-lat-use":String(use)}})})}function tnet(c,q,k,fresh){if(TF[k]&&!fresh)return TF[k].then(function(r){return r.clone()});var now=Date.now();while(TW.length&&now-TW[0]>6e4)TW.shift();if(TW.length>=TLIM)return Promise.resolve(new Response("too many tiles this minute",{status:429}));TW.push(now);var p=fetch(q.url,{credentials:"same-origin",cache:fresh?"reload":"default"}).then(function(r){if(!r.ok)return r;var t=Date.now();return tstamp(r,t,t).then(function(s){return c.put(k,s.clone()).then(function(){tevict(c);return s},function(){return s})})});TF[k]=p;var done=function(){if(TF[k]===p)delete TF[k]};p.then(done,done);return p.then(function(r){return r.clone()})}function tile(e,q,u){var k=u.origin+u.pathname,fresh=u.searchParams.has("r");e.respondWith(caches.open(TC).then(function(c){return(fresh?Promise.resolve(null):c.match(k)).then(function(hit){var now=Date.now(),at=hit?+hit.headers.get("x-lat-at")||0:0;if(hit&&now-at<TAGE){var use=+hit.headers.get("x-lat-use")||0;if(now-use>864e5){var h2=hit.clone();e.waitUntil(c.delete(k).then(function(){return tstamp(h2,at,now)}).then(function(s){return c.put(k,s)}).catch(function(){}))}return hit}if(hit)e.waitUntil(c.delete(k));return tnet(c,q,k,fresh).catch(function(){return new Response("offline",{status:503})})})}).catch(function(){return fetch(q)}))}self.addEventListener("fetch",function(e){var q=e.request;var u=new URL(q.url);if(q.method!=="GET"||u.origin!==self.location.origin||u.pathname.indexOf("/apps/lattice")!==0){return}if(u.pathname.indexOf("/apps/lattice/tile/")===0){tile(e,q,u);return}if(LAZY.indexOf(u.pathname)>=0){e.respondWith(caches.open(V).then(function(c){return c.match(u.pathname).then(function(hit){return hit||fetch(q).then(function(r){if(r&&r.ok)c.put(u.pathname,r.clone());return r})})}).catch(function(){return fetch(q)}));return}if(SHELL.indexOf(u.pathname)>=0){var nf=(u.pathname==="/apps/lattice/app"||u.pathname==="/apps/lattice/app/app.js");e.respondWith(caches.open(V).then(function(c){if(nf){var js=(u.pathname==="/apps/lattice/app/app.js");var h=js&&e.clientId?HJ[e.clientId]:null;if(js&&e.clientId)delete HJ[e.clientId];var nu=js?(u.origin+u.pathname+(h?"?h="+h:"?v="+V+"-"+Date.now())):q;var net=function(){return fetch(nu).then(function(r){if(!js&&r&&r.ok&&e.resultingClientId){if(Object.keys(HJ).length>32)HJ={};HJ[e.resultingClientId]=r.headers.get("x-lattice-js")}if(!js&&r&&r.ok){var sv=r.headers.get("x-lattice-sw");if(sv&&sv!==V+" "+PV)up(e)}if(r&&r.ok){if(js){var rc=r.clone();c.delete(JH).then(function(){return c.put(u.pathname,rc)}).then(function(){if(h&&im(r))return c.put(JH,new Response(h))}).catch(function(){})}else c.put(u.pathname,r.clone());return r}if(r&&(r.status===401||r.status===403)){return caches.delete("lattice-pages").then(function(){return r})}return c.match(u.pathname).then(function(hit){return hit||r})}).catch(function(){return c.match(u.pathname).then(function(hit){return hit||new Response("offline",{status:503})})})};if(!js||!h)return net();return c.match(JH).then(function(t){return t?t.text():""}).then(function(t){if(t!==h)return net();return c.match(u.pathname).then(function(hit){return hit||net()})},net)}return c.match(u.pathname).then(function(hit){var rv=function(){return fetch(q).then(function(r){if(r&&r.ok){c.put(u.pathname,r.clone())}return r})};if(!hit){return rv().catch(function(){return new Response("offline",{status:503})})}return hit})}).catch(function(){return fetch(q)}));return}if(q.mode==="navigate"&&(q.cache==="default"||q.cache==="force-cache")&&!u.searchParams.has("u")&&u.pathname!=="/apps/lattice/clip"&&u.pathname!=="/apps/lattice/share"){var ru=new URL(q.url),rs=ru.search.replace(/^[?]/,"").replace(/&$/,"");ru.search=(rs?rs+"&":"")+"u=sw"+Date.now();ru=ru.href;e.respondWith(caches.open("lattice-pages").then(function(c){return c.match(q.url)}).then(function(hit){return hit||Response.redirect(ru,303)}).catch(function(){return Response.redirect(ru,303)}));return}});self.addEventListener("message",function(e){if(e.data==="skipWaiting")self.skipWaiting()});'
+      '";var HJ={};var JH="/__jh";var UP=0;function im(r){return /immutable/.test(r.headers.get("cache-control")||"")}function up(e){if(UP)return;UP=1;var p=new Promise(function(r){setTimeout(r,2500)}).then(function(){return fetch("/apps/lattice/sw.js",{cache:"reload"})}).then(function(){return self.registration.update()}).catch(function(){}).then(function(){UP=0});try{e.waitUntil(p)}catch(x){}}var SHELL=["/apps/lattice/app","/apps/lattice/app/app.js","/apps/lattice/app/vault.js","/apps/lattice/app/theme.js","/apps/lattice/app/orrery.js","/apps/lattice/prism.js","/apps/lattice/icon.svg","/apps/lattice/manifest.webmanifest","/apps/lattice/icon-192.png","/apps/lattice/icon-512.png"];var LAZY=["/apps/lattice/app/writer.js","/apps/lattice/app/sheet.js","/apps/lattice/app/map.js","/apps/lattice/app/scad.js","/apps/lattice/app/settings.js","/apps/lattice/app/skills.js"];self.addEventListener("install",function(e){var A="/apps/lattice/app",J="/apps/lattice/app/app.js";e.waitUntil(caches.open(V).then(function(c){return fetch(A).then(function(r){var h=r.ok?r.headers.get("x-lattice-js"):null;return Promise.all([r.ok?c.put(A,r):null,fetch(J+(h?"?h="+h:"?v="+V+"-"+Date.now())).then(function(j){if(j.ok)return c.delete(JH).then(function(){return c.put(J,j)}).then(function(){if(h&&im(j))return c.put(JH,new Response(h))})})])}).catch(function(){}).then(function(){return SHELL.filter(function(u){return u!==A&&u!==J}).reduce(function(p,u){return p.then(function(){return c.add(u).catch(function(){})})},Promise.resolve())})}).catch(function(){}));self.skipWaiting()});self.addEventListener("activate",function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k!==V&&k!=="lattice-pages"&&k!=="lattice-fonts"&&k!=="lattice-tiles"&&k!=="lattice-scad"&&k!=="lattice-rune"}).map(function(k){return caches.delete(k)}))}).then(function(){return caches.open("lattice-pages")}).then(function(c){return c.match("/__pv").then(function(r){return r?r.text():""})}).then(function(t){if(t===PV)return;return caches.delete("lattice-pages").then(function(){return caches.open("lattice-pages")}).then(function(c2){return c2.put("/__pv",new Response(PV))})}).then(function(){return self.clients.claim()}))});var TC="lattice-tiles",TAGE=2592e6,TF={},TCAP=2000,TCAT=0,TN=0,TW=[],TLIM=120;function tcap(){if(Date.now()-TCAT<36e5)return Promise.resolve(TCAP);TCAT=Date.now();var st=self.navigator&&navigator.storage;if(!st||!st.estimate)return Promise.resolve(TCAP);return st.estimate().then(function(e){var f=Math.floor(((e.quota||0)-(e.usage||0))/4/40960);TCAP=Math.max(100,Math.min(2000,f));return TCAP}).catch(function(){return TCAP})}function tevict(c){if(++TN%25)return;tcap().then(function(n){return c.keys().then(function(ks){var d=ks.length-n;return Promise.all(ks.slice(0,Math.max(0,d)).map(function(k){return c.delete(k)}))})}).catch(function(){})}function tstamp(r,at,use){return r.blob().then(function(b){return new Response(b,{status:200,headers:{"content-type":r.headers.get("content-type")||"image/png","cache-control":"private, max-age=2592000","x-lat-at":String(at),"x-lat-use":String(use)}})})}function tnet(c,q,k,fresh){if(TF[k]&&!fresh)return TF[k].then(function(r){return r.clone()});var now=Date.now();while(TW.length&&now-TW[0]>6e4)TW.shift();if(TW.length>=TLIM)return Promise.resolve(new Response("too many tiles this minute",{status:429}));TW.push(now);var p=fetch(q.url,{credentials:"same-origin",cache:fresh?"reload":"default"}).then(function(r){if(!r.ok)return r;var t=Date.now();return tstamp(r,t,t).then(function(s){return c.put(k,s.clone()).then(function(){tevict(c);return s},function(){return s})})});TF[k]=p;var done=function(){if(TF[k]===p)delete TF[k]};p.then(done,done);return p.then(function(r){return r.clone()})}function tile(e,q,u){var k=u.origin+u.pathname,fresh=u.searchParams.has("r");e.respondWith(caches.open(TC).then(function(c){return(fresh?Promise.resolve(null):c.match(k)).then(function(hit){var now=Date.now(),at=hit?+hit.headers.get("x-lat-at")||0:0;if(hit&&now-at<TAGE){var use=+hit.headers.get("x-lat-use")||0;if(now-use>864e5){var h2=hit.clone();e.waitUntil(c.delete(k).then(function(){return tstamp(h2,at,now)}).then(function(s){return c.put(k,s)}).catch(function(){}))}return hit}if(hit)e.waitUntil(c.delete(k));return tnet(c,q,k,fresh).catch(function(){return new Response("offline",{status:503})})})}).catch(function(){return fetch(q)}))}self.addEventListener("fetch",function(e){var q=e.request;var u=new URL(q.url);if(q.method!=="GET"||u.origin!==self.location.origin||u.pathname.indexOf("/apps/lattice")!==0){return}if(u.pathname.indexOf("/apps/lattice/tile/")===0){tile(e,q,u);return}if(LAZY.indexOf(u.pathname)>=0){e.respondWith(caches.open(V).then(function(c){return c.match(u.pathname).then(function(hit){return hit||fetch(q).then(function(r){if(r&&r.ok)c.put(u.pathname,r.clone());return r})})}).catch(function(){return fetch(q)}));return}if(SHELL.indexOf(u.pathname)>=0){var nf=(u.pathname==="/apps/lattice/app"||u.pathname==="/apps/lattice/app/app.js");e.respondWith(caches.open(V).then(function(c){if(nf){var js=(u.pathname==="/apps/lattice/app/app.js");var h=js&&e.clientId?HJ[e.clientId]:null;if(js&&e.clientId)delete HJ[e.clientId];var nu=js?(u.origin+u.pathname+(h?"?h="+h:"?v="+V+"-"+Date.now())):q;var net=function(){return fetch(nu).then(function(r){if(!js&&r&&r.ok&&e.resultingClientId){if(Object.keys(HJ).length>32)HJ={};HJ[e.resultingClientId]=r.headers.get("x-lattice-js")}if(!js&&r&&r.ok){var sv=r.headers.get("x-lattice-sw");if(sv&&sv!==V+" "+PV)up(e)}if(r&&r.ok){if(js){var rc=r.clone();c.delete(JH).then(function(){return c.put(u.pathname,rc)}).then(function(){if(h&&im(r))return c.put(JH,new Response(h))}).catch(function(){})}else c.put(u.pathname,r.clone());return r}if(r&&(r.status===401||r.status===403)){return caches.delete("lattice-pages").then(function(){return r})}return c.match(u.pathname).then(function(hit){return hit||r})}).catch(function(){return c.match(u.pathname).then(function(hit){return hit||new Response("offline",{status:503})})})};if(!js||!h)return net();return c.match(JH).then(function(t){return t?t.text():""}).then(function(t){if(t!==h)return net();return c.match(u.pathname).then(function(hit){return hit||net()})},net)}return c.match(u.pathname).then(function(hit){var rv=function(){return fetch(q).then(function(r){if(r&&r.ok){c.put(u.pathname,r.clone())}return r})};if(!hit){return rv().catch(function(){return new Response("offline",{status:503})})}return hit})}).catch(function(){return fetch(q)}));return}if(q.mode==="navigate"&&(q.cache==="default"||q.cache==="force-cache")&&!u.searchParams.has("u")&&u.pathname!=="/apps/lattice/clip"&&u.pathname!=="/apps/lattice/share"){var ru=new URL(q.url),rs=ru.search.replace(/^[?]/,"").replace(/&$/,"");ru.search=(rs?rs+"&":"")+"u=sw"+Date.now();ru=ru.href;e.respondWith(caches.open("lattice-pages").then(function(c){return c.match(q.url)}).then(function(hit){return hit||Response.redirect(ru,303)}).catch(function(){return Response.redirect(ru,303)}));return}});self.addEventListener("message",function(e){if(e.data==="skipWaiting")self.skipWaiting()});'
   ==
 ++  icon-192-b64
   ^-  @t
@@ -22312,6 +22660,13 @@
     "<p><button type=\"button\" id=\"sreidx\" class=\"btn\">Reindex my content</button> <span id=\"srst\" class=\"muted\"></span></p>"
     %-  trip
     '<script>(function(){var b=document.getElementById("sreidx");var s=document.getElementById("srst");b.onclick=function(){b.disabled=true;s.textContent="reindexing...";fetch("/apps/lattice/search-reindex",{method:"POST"}).then(function(r){return r.ok?"done - your pages and notes are searchable.":r.json().then(function(j){return "failed: "+(j.error||r.status)},function(){return "failed ("+r.status+")"})}).then(function(t){s.textContent=t;b.disabled=false}).catch(function(){s.textContent="failed (network error)";b.disabled=false})}})();</script>'
+    ::  Lattice web UI (rewritten Rune Wasm32 default UI + classic fallback)
+    "<h2 id=\"webui\">Lattice web UI</h2>"
+    "<p class=\"muted\">Provisioned ships open the rewritten Rune web UI by default (real-time multi-cursor presence and live streaming). Browsers without WebGPU or WebAssembly JSPI fall back automatically to the classic web UI.</p>"
+    "<p><span id=\"rnst\" class=\"muted\">checking&hellip;</span></p>"
+    "<p><a class=\"btn\" href=\"/apps/lattice/rune?ui=rune\">Open Lattice UI</a> <a class=\"btn\" href=\"/apps/lattice/rune?ui=classic\">Open classic web UI</a> <button type=\"button\" id=\"rninst\" class=\"btn\" hidden>Install</button> <button type=\"button\" id=\"rndrop\" class=\"btn\" hidden>Uninstall</button></p>"
+    %-  trip
+    '<script>(function(){var st=document.getElementById("rnst"),bi=document.getElementById("rninst"),bd=document.getElementById("rndrop"),T=0;function show(d){var on=!!d.have,upd=on&&!d.override&&d.pin&&d.have!==d.pin;bi.hidden=d.busy||!d.source||(on&&!d.override&&d.pin&&d.have===d.pin);bd.hidden=!on||d.busy;bi.textContent=!on?"Install runtime":d.override?"Reinstall from source":"Update to "+d.pin;st.textContent=d.busy?"installing Rune UI runtime...":on?("Rune UI "+d.have+" is installed and active as the default web UI."+(upd?" Version "+d.pin+" is available.":"")+(d.error?" Last update error: "+d.error:"")):!d.source?"Rune UI runtime is not installed (using classic fallback).":(d.error?"Not installed: "+d.error:"Not installed yet.");clearTimeout(T);if(d.busy)T=setTimeout(load,2000)}function load(){fetch("/apps/lattice/rune-status").then(function(r){return r.json()}).then(show).catch(function(){st.textContent="status unavailable"})}function post(u){bi.disabled=bd.disabled=true;fetch(u,{method:"POST"}).then(function(r){return r.json()}).then(function(j){bi.disabled=false;bd.disabled=false;if(j.error)st.textContent=j.error;setTimeout(load,300)}).catch(function(){bi.disabled=false;bd.disabled=false;st.textContent="request failed, retry."})}bi.onclick=function(){post("/apps/lattice/rune-install")};bd.onclick=function(){try{caches.delete("lattice-rune")}catch(x){}post("/apps/lattice/rune-uninstall")};load()})();</script>'
     ::  OpenSCAD pages: the optional runtime (+scad-install-run). Status
     ::  from /scad-status, polled while an install runs. A scad page offers
     ::  the same buttons (ui-src/lattice/26-scad.js).
@@ -22462,7 +22817,7 @@
     ::  columns: Editor + Recent, Bookmarks, and Knowledge (only when populated).
     apps-open
     "<div class=\"col\">"
-    "<a class=\"appcard\" href=\"/apps/lattice/app\"><span class=\"ico\">&#9998;</span><strong>Editor</strong><span class=\"d\">Create, organize, and edit your pages, notes, and files in a tree.</span></a>"
+    "<a class=\"appcard\" href=\"/apps/lattice/rune\"><span class=\"ico\">&#9998;</span><strong>Editor</strong><span class=\"d\">Create, organize, and edit your pages, notes, and files in a tree.</span></a>"
     "<h3 class=\"qh\">Recent</h3>"
     recent-list
     "</div>"

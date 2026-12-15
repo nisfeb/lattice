@@ -506,6 +506,10 @@ jobs:
           node scripts/build-scad.mjs --check-pin
           node scripts/scad-unit.mjs
           node scripts/ui-openscad-grammar.mjs
+      - name: Rune default web UI pin, packer, and boot shell tests
+        run: |
+          node scripts/build-rune-web.mjs --check-pin
+          node scripts/rune-web-unit.mjs
       # the writer core (tokenizer, model, styles, minimal-diff serializer),
       # pure node: no-op round trips, minimal diffs, style reuse, pairs,
       # hostile files and the 13-large time budget
