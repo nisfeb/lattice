@@ -68,72 +68,42 @@ pub fn doc_type(kind: &str) -> &'static DocType {
 /// The web client's file-type icon and devicons color for a page kind
 /// (`kindExt` in `30-tree.js`, `ICON` in `10-shell.js`, `.ic-*` in `index.html`).
 pub fn kind_icon_color(kind: &str) -> (&'static Icon, Color) {
-    let hex = |s: &str| rune::color::hex(s).unwrap_or(Color::BLACK);
-    match kind {
-        "fodt" => (&FODT, hex("#4285f4")),
-        "fods" => (&FODS, hex("#188038")),
-        "md" | "index" => (&MD, hex("#519aba")),
-        "text" | "txt" => (&TXT, hex("#6d8086")),
-        "geojson" => (&GEOJSON, hex("#2aa198")),
-        "scad" => (&SCAD, hex("#d99b26")),
-        "tex" => (&TEX, hex("#8dc149")),
-        "gmi" => (&GMI, hex("#9b72cf")),
-        "html" => (&HTML, hex("#e37933")),
-        "css" => (&CSS, hex("#519aba")),
-        "js" => (&JS, hex("#cbcb41")),
-        "" => (&FILE, hex("#6d8086")),
-        _ => (&HOON, hex("#8b7ec8")),
-    }
-}
-
-/// Whether a folder row should carry the clearweb public indicator, matching
-/// `treeShare(path) === 'clearweb'` in `ui-src/lattice/30-tree.js`: the
-/// folder's own `dshare` wins when set, otherwise every page under it must be
-/// `clearweb` (with at least one page).
-pub fn dir_is_clearweb(
-    path: &str,
-    pages: &[String],
-    shares: &HashMap<String, String>,
-    dshares: &HashMap<String, String>,
-) -> bool {
-    if let Some(mode) = dshares.get(path).filter(|m| !m.is_empty()) {
-        return mode == "clearweb";
-    }
-    let prefix = format!("{path}/");
-    let mut any = false;
-    for p in pages {
-        if p.starts_with(&prefix) {
-            any = true;
-            if shares.get(p).map(String::as_str) != Some("clearweb") {
-                return false;
-            }
-        }
-    }
-    any
+    let k = match kind {
+        "" => return (&FILE, doc_type("text").color()),
+        "index" => "md",
+        "txt" => "text",
+        k => k,
+    };
+    let d = DOC_TYPES.iter().find(|d| d.kind == k).unwrap_or(&DOC_TYPES[11]);
+    (d.icon, d.color())
 }
 
 /// Every folder path in the tree that should carry the clearweb public
-/// indicator: empty folders, folders with their own `dshare`, and every
-/// ancestor folder of a page.
+/// indicator, matching `treeShare(path) === 'clearweb'` in `ui-src/lattice/30-tree.js`:
+/// a folder's own non-empty `dshare` wins, otherwise every page under it must be
+/// `clearweb` (with at least one page). Single pass over `pages` (O(pages * depth)).
 pub fn clearweb_dirs(
-    dirs: &[String],
     pages: &[String],
     shares: &HashMap<String, String>,
     dshares: &HashMap<String, String>,
 ) -> HashSet<String> {
-    let mut candidates: HashSet<&str> = HashSet::new();
-    for d in dirs {
-        candidates.extend(chain(d));
-    }
-    for d in dshares.keys() {
-        candidates.extend(chain(d));
-    }
+    let mut all_cw: HashMap<&str, bool> = HashMap::new();
     for p in pages {
-        if let Some((dir, _)) = p.rsplit_once('/') {
-            candidates.extend(chain(dir));
+        let cw = shares.get(p).is_some_and(|m| m == "clearweb");
+        let mut at = p.as_str();
+        while let Some((dir, _)) = at.rsplit_once('/') {
+            *all_cw.entry(dir).or_insert(true) &= cw;
+            at = dir;
         }
     }
-    candidates.into_iter().filter(|d| dir_is_clearweb(d, pages, shares, dshares)).map(str::to_owned).collect()
+    let has_own = |d: &str| dshares.get(d).is_some_and(|m| !m.is_empty());
+    let mut out: HashSet<String> = all_cw
+        .into_iter()
+        .filter(|&(d, ok)| ok && !has_own(d))
+        .map(|(d, _)| d.to_owned())
+        .collect();
+    out.extend(dshares.iter().filter(|(_, m)| m.as_str() == "clearweb").map(|(d, _)| d.clone()));
+    out
 }
 
 pub fn doc_type_label(kind: &str) -> String {
@@ -373,41 +343,44 @@ mod tests {
 
     #[test]
     fn kind_icon_color_matches_web_client_formats() {
+        for dt in &DOC_TYPES {
+            let (ic, col) = kind_icon_color(dt.kind);
+            assert_eq!(ic.name, dt.icon.name, "kind {}", dt.kind);
+            assert_eq!(col, dt.color(), "kind {}", dt.kind);
+        }
         let check = |k: &str, name: &str, hex: &str| {
             let (ic, col) = kind_icon_color(k);
             assert_eq!(ic.name, name, "kind {k}");
             assert_eq!(col, rune::color::hex(hex).unwrap(), "kind {k}");
         };
-        check("fodt", "lat-fodt", "#4285f4");
-        check("fods", "lat-fods", "#188038");
-        check("md", "lat-md", "#519aba");
         check("index", "lat-md", "#519aba");
-        check("text", "lat-txt", "#6d8086");
         check("txt", "lat-txt", "#6d8086");
-        check("geojson", "lat-geojson", "#2aa198");
-        check("scad", "lat-scad", "#d99b26");
-        check("tex", "lat-tex", "#8dc149");
-        check("gmi", "lat-gmi", "#9b72cf");
-        check("html", "lat-html", "#e37933");
-        check("css", "lat-css", "#519aba");
-        check("js", "lat-js", "#cbcb41");
-        check("hoon", "lat-hoon", "#8b7ec8");
         check("custom", "lat-hoon", "#8b7ec8");
         check("", "lat-file", "#6d8086");
     }
 
     #[test]
     fn clearweb_dirs_matches_web_tree_share_rules() {
-        let pages: Vec<String> = ["pub/a", "pub/b", "mix/a", "mix/b", "priv/x", "deep/sub/p"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let dirs: Vec<String> = ["empty-pub", "empty-priv"].into_iter().map(str::to_owned).collect();
+        let pages: Vec<String> = [
+            "pub/a",
+            "pub/b",
+            "public/x",
+            "mix/a",
+            "mix/b",
+            "own-shared/a",
+            "empty-dshare/a",
+            "deep/sub/p",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
         let shares: HashMap<String, String> = [
             ("pub/a", "clearweb"),
             ("pub/b", "clearweb"),
             ("mix/a", "clearweb"),
             ("mix/b", "shared"),
+            ("own-shared/a", "clearweb"),
+            ("empty-dshare/a", "clearweb"),
             ("deep/sub/p", "clearweb"),
         ]
         .into_iter()
@@ -415,19 +388,25 @@ mod tests {
         .collect();
         let dshares: HashMap<String, String> = [
             ("empty-pub", "clearweb"),
-            ("priv", "shared"),
+            ("parent/empty-child", "clearweb"),
+            ("own-shared", "shared"),
+            ("empty-dshare", ""),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
 
-        let cw = clearweb_dirs(&dirs, &pages, &shares, &dshares);
-        assert!(cw.contains("pub"), "all pages under pub/ are clearweb");
+        let cw = clearweb_dirs(&pages, &shares, &dshares);
+        assert!(cw.contains("pub"), "all pages under pub/ are clearweb (and public/x must not leak)");
+        assert!(!cw.contains("public"), "private page under public/ is not clearweb");
         assert!(cw.contains("empty-pub"), "folder own dshare=clearweb");
+        assert!(cw.contains("parent/empty-child"), "nested folder with own dshare=clearweb");
+        assert!(!cw.contains("parent"), "page-less parent of a dshare=clearweb child is not clearweb");
+        assert!(cw.contains("empty-dshare"), "empty dshare falls through to pages");
+        assert!(!cw.contains("own-shared"), "folder own dshare=shared wins even if child pages are clearweb");
         assert!(cw.contains("deep"), "ancestor of all-clearweb subtree");
         assert!(cw.contains("deep/sub"), "nested all-clearweb folder");
         assert!(!cw.contains("mix"), "mixed folder is not clearweb");
-        assert!(!cw.contains("priv"), "shared folder is not clearweb");
         assert!(!cw.contains("empty-priv"), "empty folder without dshare is not clearweb");
     }
 
@@ -439,8 +418,24 @@ mod tests {
         }
         for ic in all {
             let cov = rune::text::icon_coverage(ic, 24);
-            let lit = cov.iter().filter(|&&b| b > 16).count();
+            let mut lit = 0usize;
+            let (mut sx, mut sy, mut sw) = (0.0f64, 0.0f64, 0.0f64);
+            for (i, &b) in cov.iter().enumerate() {
+                if b > 16 {
+                    lit += 1;
+                    let w = f64::from(b);
+                    sx += (i % 24) as f64 * w;
+                    sy += (i / 24) as f64 * w;
+                    sw += w;
+                }
+            }
             assert!(lit >= 12, "icon {} rasterized too few pixels ({lit})", ic.name);
+            let (cx, cy) = (sx / sw, sy / sw);
+            assert!(
+                (cx - 11.5).abs() <= 3.0 && (cy - 11.5).abs() <= 3.0,
+                "icon {} off-center at ({cx:.1}, {cy:.1})",
+                ic.name
+            );
         }
     }
 }

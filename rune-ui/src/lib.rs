@@ -25487,17 +25487,15 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
     let tree = Tree::new(|s: &App| &s.files, |s: &mut App| &mut s.files, |n: &FileNode<Node>| n.name.as_str())
         .name(if s.memory { "Memories" } else { "Pages" })
         .row({
+            use std::collections::HashSet;
             let memory = s.memory;
-            let (shared, following, links) = (s.shared.clone(), s.following.clone(), s.links.keys().cloned().collect::<std::collections::HashSet<String>>());
-            let cw_pages: std::collections::HashSet<String> = if memory {
-                std::collections::HashSet::new()
+            let (shared, following, links) = (s.shared.clone(), s.following.clone(), s.links.keys().cloned().collect::<HashSet<String>>());
+            let (cw_pages, cw_dirs) = if memory {
+                (HashSet::new(), HashSet::new())
             } else {
-                s.shares.iter().filter(|(_, mode)| mode.as_str() == "clearweb").map(|(p, _)| p.clone()).collect()
-            };
-            let cw_dirs: std::collections::HashSet<String> = if memory {
-                std::collections::HashSet::new()
-            } else {
-                head::clearweb_dirs(&s.dirs, &s.names, &s.shares, &s.dshares)
+                let pages = s.shares.iter().filter(|(_, mode)| mode.as_str() == "clearweb").map(|(p, _)| p.clone()).collect();
+                let dirs = head::clearweb_dirs(&s.names, &s.shares, &s.dshares);
+                (pages, dirs)
             };
             let (muted, hover, accent) = (k.c.text_muted, k.c.hover, k.c.text_accent);
             let follow_total = follow::total_new(&following);
@@ -25510,7 +25508,8 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
                     // a page that is another ship's, moved here as a link
                     item.icon(&head::LINK).icon_color(accent)
                 } else if memory || is_remote_tree {
-                    item.icon(&head::FILE)
+                    let (ic, col) = head::kind_icon_color("");
+                    item.icon(ic).icon_color(col)
                 } else {
                     let kind = n.data.as_ref().map(|d| d.kind.as_str()).unwrap_or("");
                     let (ic, col) = head::kind_icon_color(kind);
@@ -25521,29 +25520,27 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
                 let item = if is_remote_tree {
                     item
                 } else {
-                    let (at, mid, page) = (n.path.clone(), n.path.clone(), !n.dir);
-                    let sheet = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_secondary_press(move |s: &mut App, p, _| {
-                        s.files.select(&at);
-                        s.tree_menu = Some((at.clone(), p));
-                    });
-                    // a middle click on a page opens it in a new tab, as a browser opens a link
-                    let item = item.trailing(if page { sheet.on_middle_press(move |s: &mut App, _| tab_for(s, &mid)) } else { sheet });
-                    let is_cw = !memory && ((!n.dir && cw_pages.contains(&n.path)) || (n.dir && cw_dirs.contains(&n.path)));
+                    let page = !n.dir;
+                    let bind_row = |e: El| {
+                        let (at, mid) = (n.path.clone(), n.path.clone());
+                        let e = e.on_secondary_press(move |s: &mut App, p, _| {
+                            s.files.select(&at);
+                            s.tree_menu = Some((at.clone(), p));
+                        });
+                        // a middle click on a page opens it in a new tab, as a browser opens a link
+                        if page { e.on_middle_press(move |s: &mut App, _| tab_for(s, &mid)) } else { e }
+                    };
+                    let item = item.trailing(bind_row(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))));
+                    let is_cw = (!n.dir && cw_pages.contains(&n.path)) || (n.dir && cw_dirs.contains(&n.path));
                     if is_cw {
-                        let (at_cw, mid_cw) = (n.path.clone(), n.path.clone());
                         let tip = format!("{} is clearweb public", n.path);
-                        let mut globe = rune::icon(&head::GLOBE, 14.0)
-                            .key(format!("cw:{}", n.path))
-                            .label(tip.clone())
-                            .help(tip)
-                            .color(accent)
-                            .on_secondary_press(move |s: &mut App, p, _| {
-                                s.files.select(&at_cw);
-                                s.tree_menu = Some((at_cw.clone(), p));
-                            });
-                        if page {
-                            globe = globe.on_middle_press(move |s: &mut App, _| tab_for(s, &mid_cw));
-                        }
+                        let globe = bind_row(
+                            rune::icon(&head::GLOBE, 14.0)
+                                .key(format!("cw:{}", n.path))
+                                .label(tip.clone())
+                                .help(tip)
+                                .color(accent),
+                        );
                         item.trailing(globe)
                     } else {
                         item
@@ -39047,7 +39044,9 @@ mod tests {
         let mut app = sample("welcome");
         app.shares.insert("budget".into(), "clearweb".into());
         app.shares.insert("journal/2026-11-17".into(), "clearweb".into());
-        app.dshares.insert("notes".into(), "clearweb".into());
+        // `notes` has two pages (`notes/today`, `notes/ideas/maps`); sharing only one leaves `notes` mixed.
+        app.shares.insert("notes/today".into(), "clearweb".into());
+        app.links.insert("region".into(), api::LinkTo { host: "~nec".into(), path: "/apps/lattice/x/page/r/code".into(), mode: "read".into() });
         let mut rt = rune::Runtime::new(app, view, (1200.0, 800.0), rune::Env::new(true, 1.0));
         for _ in 0..10 {
             rt.frame(1.0 / 60.0);
@@ -39055,8 +39054,42 @@ mod tests {
         let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
         assert!(keys.iter().any(|k| k == "cw:budget"), "clearweb page must show globe indicator: {keys:?}");
         assert!(keys.iter().any(|k| k == "cw:journal"), "folder with all clearweb pages must show globe indicator: {keys:?}");
-        assert!(keys.iter().any(|k| k == "cw:notes"), "folder with clearweb dshare must show globe indicator: {keys:?}");
+        assert!(!keys.iter().any(|k| k == "cw:notes"), "mixed folder must not show globe indicator");
         assert!(!keys.iter().any(|k| k == "cw:places"), "private page must not show globe indicator");
+        assert!(!keys.iter().any(|k| k == "cw:region"), "linked page must not show globe indicator");
+
+        // Left-clicking directly on the globe opens the page.
+        let (gx, gy) = rt.find("cw:budget").expect("cw:budget globe");
+        rt.pointer_down(gx, gy);
+        rt.pointer_up(gx, gy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.open.as_ref().map(|p| p.name.as_str()), Some("budget"), "left-clicking globe must open page");
+
+        // Middle-clicking a clearweb page's globe opens it in a new tab.
+        let tabs_before = rt.state.tabs.len();
+        let (gx2, gy2) = rt.find("cw:notes/today").expect("cw:notes/today globe");
+        rt.button_down(gx2, gy2, rune::PointerButton::Middle);
+        rt.button_up(gx2, gy2, rune::PointerButton::Middle);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tabs.len(), tabs_before + 1, "middle-clicking globe must open page in a new tab");
+
+        // Right-clicking the globe opens the tree context menu for that row.
+        rt.secondary_down(gx, gy);
+        rt.secondary_up(gx, gy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tree_menu.as_ref().map(|(p, _)| p.as_str()), Some("budget"), "right-clicking globe must open tree menu");
+
+        // Memory mode shows no clearweb globes even when `shares` is populated.
+        let mut mem_app = sample("welcome");
+        mem_app.memory = true;
+        mem_app.shares.insert("budget".into(), "clearweb".into());
+        mem_app.dshares.insert("notes".into(), "clearweb".into());
+        let mut mem_rt = rune::Runtime::new(mem_app, view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        for _ in 0..5 {
+            mem_rt.frame(1.0 / 60.0);
+        }
+        let mem_keys: Vec<String> = mem_rt.elements().into_iter().filter_map(|e| e.key).collect();
+        assert!(!mem_keys.iter().any(|k| k.starts_with("cw:")), "memory mode must show no clearweb globes");
     }
 }
 
