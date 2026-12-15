@@ -5,27 +5,31 @@
 //! worked out here, and `lib.rs` draws it.
 
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
-use crate::ribbon::line;
-use rune::Icon;
+use crate::ribbon::{fill, line, seti};
+use rune::{Color, Icon};
 
 line!(DOC, "lat-doc", "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5");
 line!(KNOW, "lat-know", "M2 5h6a4 4 0 0 1 4 4v11a3 3 0 0 0-3-3H2zM22 5h-6a4 4 0 0 0-4 4v11a3 3 0 0 1 3-3h7z");
 line!(DOWN, "lat-down", "M6 9l6 6 6-6");
+line!(GLOBE, "lat-globe", "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18");
+line!(LINK, "lat-link", "M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5");
 line!(FODT, "lat-fodt", "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M8 11h8M8 14.5h8M8 18h5");
 line!(FODS, "lat-fods", "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM3 9h18M3 15h18M9 9v12");
 line!(MD, "lat-md", "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM7 15V9l3 3 3-3v6M17 9v6m-2-2l2 2 2-2");
 line!(TXT, "lat-txt", "M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM8 9h8M8 13h8M8 17h5");
 line!(GEOJSON, "lat-geojson", "M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2zM9 4v14M15 6v14");
 line!(SCAD, "lat-scad", "M12 3l8 4.5v9L12 21l-8-4.5v-9zM12 12l8-4.5M12 12v9M12 12L4 7.5");
-line!(TEX, "lat-tex", "M5 6h14M12 6v13M8 19h8");
+seti!(TEX, "lat-tex", 24.0, -4, -4, "M7.9 17.5H6.5v1.3h4.4v-1.3H9.6V11h.4c1.2 0 1.4.1 1.6 1h1.2l-.2-2.3H4.8l-.3 3.6h1.2v-.5c.2-1.7.3-1.8 1.8-1.8h.4v6.5zM15.8 21.1h-1.7v-2.8h.6c.7 0 .7 0 .7.9v.5h1.2v-4.1h-1.2v.5c0 .9 0 .9-.7.9h-.6v-2.4h1.6c1.5 0 1.6.4 1.7 1.8h1.2l-.3-3.2h-7v1.3h1v6.4h-1v1.3h7.1l.4-2.6h-1.3c0 1.1-.4 1.5-1.7 1.5zM21.7 17.6h-.5l1.5-2.2 1.5 2.2h-.3v1.1h3.6v-1.2H27c-.6 0-.6 0-.7-.2l-2.4-3.5 1.6-2.3c.2-.2.4-.6 1.1-.6h.5V9.6H24v1.2h.5l-.1.1-1.2 1.7-1.3-1.6h.3V9.6h-3.6V11h.5c.6 0 .6 0 .7.2l2.1 3.1-1.8 2.7-.3.3c-.2.2-.5.3-.8.3h-.5v1.2h3.2v-1.2z");
 line!(GMI, "lat-gmi", "M12 3l2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5z");
-line!(HTML, "lat-html", "M8 7l-5 5 5 5M16 7l5 5-5 5");
-line!(CSS, "lat-css", "M10 4L8 20M16 4l-2 16M5 9h15M4 15h15");
-line!(JS, "lat-js", "M5 5h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM10 9v5a1.5 1.5 0 0 1-3 0M17 10a1.5 1.5 0 0 0-3 0c0 2 3 1.5 3 3.5a1.5 1.5 0 0 1-3 0");
+seti!(HTML, "lat-html", 24.0, -4, -4, "M8 15l6-5.6V12l-4.5 4 4.5 4v2.6L8 17v-2zm16 2.1l-6 5.6V20l4.6-4-4.6-4V9.3l6 5.6v2.2z");
+seti!(CSS, "lat-css", 24.0, -4, -4, "M10.3 23.3l.8-4H8.6v-2.1h3l.5-2.5H9.5v-2.1h3.1l.8-3.9h2.8l-.8 3.9h2.8l.8-3.9h2.8l-.8 3.9h2.5v2.1h-2.9l-.6 2.5h2.6v2.1h-3l-.8 4H16l.8-4H14l-.8 4h-2.9zm6.9-6.1l.5-2.5h-2.8l-.5 2.5h2.8z");
+seti!(JS, "lat-js", 24.0, -4, -4, "M11.4 10h2.7v7.6c0 3.4-1.6 4.6-4.3 4.6-.6 0-1.5-.1-2-.3l.3-2.2c.4.2.9.3 1.4.3 1.1 0 1.9-.5 1.9-2.4V10zm5.1 9.2c.7.4 1.9.8 3 .8 1.3 0 1.9-.5 1.9-1.3s-.6-1.2-2-1.7c-2-.7-3.3-1.8-3.3-3.6 0-2.1 1.7-3.6 4.6-3.6 1.4 0 2.4.3 3.1.6l-.6 2.2c-.5-.2-1.3-.6-2.5-.6s-1.8.5-1.8 1.2c0 .8.7 1.1 2.2 1.7 2.1.8 3.1 1.9 3.1 3.6 0 2-1.6 3.7-4.9 3.7-1.4 0-2.7-.4-3.4-.7l.6-2.3z");
 line!(HOON, "lat-hoon", "M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16");
+seti!(FILE, "lat-file", 700.0, -250, -150, "M394.1 537.8h411.7v54.7H394.1v-54.7zm0-130.3H624v54.7H394.1v-54.7zm0-130.3h411.7v54.7H394.1v-54.7zm0 390.9H700v54.7H394.1v-54.7z");
 
-/// Canonical document type entry for the + New popover and kind labels.
+/// Canonical document type entry for the + New popover, tree icons, and kind labels.
 #[derive(Clone, Copy, Debug)]
 pub struct DocType {
     pub kind: &'static str,
@@ -33,34 +37,113 @@ pub struct DocType {
     pub name: &'static str,
     pub group: &'static str,
     pub icon: &'static Icon,
+    pub color_hex: &'static str,
+}
+
+impl DocType {
+    pub fn color(self) -> Color {
+        rune::color::hex(self.color_hex).unwrap_or(Color::BLACK)
+    }
 }
 
 pub const DOC_TYPES: [DocType; 12] = [
-    DocType { kind: "fodt", ext: "fodt", name: "Document", group: "Documents", icon: &FODT },
-    DocType { kind: "fods", ext: "fods", name: "Spreadsheet", group: "Documents", icon: &FODS },
-    DocType { kind: "md", ext: "md", name: "Note / Markdown", group: "Documents", icon: &MD },
-    DocType { kind: "text", ext: "txt", name: "Plain Text", group: "Documents", icon: &TXT },
-    DocType { kind: "geojson", ext: "geojson", name: "Map", group: "Visual & Structured", icon: &GEOJSON },
-    DocType { kind: "scad", ext: "scad", name: "3D Model", group: "Visual & Structured", icon: &SCAD },
-    DocType { kind: "tex", ext: "tex", name: "LaTeX", group: "Visual & Structured", icon: &TEX },
-    DocType { kind: "gmi", ext: "gmi", name: "Gemtext", group: "Visual & Structured", icon: &GMI },
-    DocType { kind: "html", ext: "html", name: "Web Page", group: "Web & Code", icon: &HTML },
-    DocType { kind: "css", ext: "css", name: "Stylesheet", group: "Web & Code", icon: &CSS },
-    DocType { kind: "js", ext: "js", name: "Script", group: "Web & Code", icon: &JS },
-    DocType { kind: "hoon", ext: "hoon", name: "Hoon Source", group: "Web & Code", icon: &HOON },
+    DocType { kind: "fodt", ext: "fodt", name: "Document", group: "Documents", icon: &FODT, color_hex: "#4285f4" },
+    DocType { kind: "fods", ext: "fods", name: "Spreadsheet", group: "Documents", icon: &FODS, color_hex: "#188038" },
+    DocType { kind: "md", ext: "md", name: "Note / Markdown", group: "Documents", icon: &MD, color_hex: "#519aba" },
+    DocType { kind: "text", ext: "txt", name: "Plain Text", group: "Documents", icon: &TXT, color_hex: "#6d8086" },
+    DocType { kind: "geojson", ext: "geojson", name: "Map", group: "Visual & Structured", icon: &GEOJSON, color_hex: "#2aa198" },
+    DocType { kind: "scad", ext: "scad", name: "3D Model", group: "Visual & Structured", icon: &SCAD, color_hex: "#d99b26" },
+    DocType { kind: "tex", ext: "tex", name: "LaTeX", group: "Visual & Structured", icon: &TEX, color_hex: "#8dc149" },
+    DocType { kind: "gmi", ext: "gmi", name: "Gemtext", group: "Visual & Structured", icon: &GMI, color_hex: "#9b72cf" },
+    DocType { kind: "html", ext: "html", name: "Web Page", group: "Web & Code", icon: &HTML, color_hex: "#e37933" },
+    DocType { kind: "css", ext: "css", name: "Stylesheet", group: "Web & Code", icon: &CSS, color_hex: "#519aba" },
+    DocType { kind: "js", ext: "js", name: "Script", group: "Web & Code", icon: &JS, color_hex: "#cbcb41" },
+    DocType { kind: "hoon", ext: "hoon", name: "Hoon Source", group: "Web & Code", icon: &HOON, color_hex: "#8b7ec8" },
 ];
 
 pub fn doc_type(kind: &str) -> &'static DocType {
     DOC_TYPES.iter().find(|d| d.kind == kind).unwrap_or(&DOC_TYPES[2])
 }
 
+/// The web client's file-type icon and devicons color for a page kind
+/// (`kindExt` in `30-tree.js`, `ICON` in `10-shell.js`, `.ic-*` in `index.html`).
+pub fn kind_icon_color(kind: &str) -> (&'static Icon, Color) {
+    let hex = |s: &str| rune::color::hex(s).unwrap_or(Color::BLACK);
+    match kind {
+        "fodt" => (&FODT, hex("#4285f4")),
+        "fods" => (&FODS, hex("#188038")),
+        "md" | "index" => (&MD, hex("#519aba")),
+        "text" | "txt" => (&TXT, hex("#6d8086")),
+        "geojson" => (&GEOJSON, hex("#2aa198")),
+        "scad" => (&SCAD, hex("#d99b26")),
+        "tex" => (&TEX, hex("#8dc149")),
+        "gmi" => (&GMI, hex("#9b72cf")),
+        "html" => (&HTML, hex("#e37933")),
+        "css" => (&CSS, hex("#519aba")),
+        "js" => (&JS, hex("#cbcb41")),
+        "" => (&FILE, hex("#6d8086")),
+        _ => (&HOON, hex("#8b7ec8")),
+    }
+}
+
+/// Whether a folder row should carry the clearweb public indicator, matching
+/// `treeShare(path) === 'clearweb'` in `ui-src/lattice/30-tree.js`: the
+/// folder's own `dshare` wins when set, otherwise every page under it must be
+/// `clearweb` (with at least one page).
+pub fn dir_is_clearweb(
+    path: &str,
+    pages: &[String],
+    shares: &HashMap<String, String>,
+    dshares: &HashMap<String, String>,
+) -> bool {
+    if let Some(mode) = dshares.get(path).filter(|m| !m.is_empty()) {
+        return mode == "clearweb";
+    }
+    let prefix = format!("{path}/");
+    let mut any = false;
+    for p in pages {
+        if p.starts_with(&prefix) {
+            any = true;
+            if shares.get(p).map(String::as_str) != Some("clearweb") {
+                return false;
+            }
+        }
+    }
+    any
+}
+
+/// Every folder path in the tree that should carry the clearweb public
+/// indicator: empty folders, folders with their own `dshare`, and every
+/// ancestor folder of a page.
+pub fn clearweb_dirs(
+    dirs: &[String],
+    pages: &[String],
+    shares: &HashMap<String, String>,
+    dshares: &HashMap<String, String>,
+) -> HashSet<String> {
+    let mut candidates: HashSet<&str> = HashSet::new();
+    for d in dirs {
+        candidates.extend(chain(d));
+    }
+    for d in dshares.keys() {
+        candidates.extend(chain(d));
+    }
+    for p in pages {
+        if let Some((dir, _)) = p.rsplit_once('/') {
+            candidates.extend(chain(dir));
+        }
+    }
+    candidates.into_iter().filter(|d| dir_is_clearweb(d, pages, shares, dshares)).map(str::to_owned).collect()
+}
+
 pub fn doc_type_label(kind: &str) -> String {
     let d = doc_type(kind);
     format!("{} (.{})", d.name, d.ext)
 }
-line!(SEARCH, "lat-search", "M4 11a7 7 0 1 0 14 0a7 7 0 1 0-14 0M16 16l5 5");
+fill!(SEARCH, "lat-search", "M10.68 11.74a6 6 0 0 1-7.922-8.982 6 6 0 0 1 8.982 7.922l3.04 3.04a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215ZM11.5 7a4.499 4.499 0 1 0-8.997 0A4.499 4.499 0 0 0 11.5 7Z");
 line!(MARK, "lat-mark", "M6 3h12v18l-6-4-6 4z");
-line!(FOLDER, "lat-folder", "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z");
+fill!(FOLDER, "lat-folder", "M1.75 1A1.75 1.75 0 0 0 0 2.75v10.5C0 14.216.784 15 1.75 15h12.5A1.75 1.75 0 0 0 16 13.25v-8.5A1.75 1.75 0 0 0 14.25 3H7.5a.25.25 0 0 1-.2-.1l-.9-1.2C6.07 1.26 5.55 1 5 1H1.75Z");
+fill!(FOLDER_OPEN, "lat-folder-open", "M.513 1.513A1.75 1.75 0 0 1 1.75 1h3.5c.55 0 1.07.26 1.4.7l.9 1.2a.25.25 0 0 0 .2.1H13a1 1 0 0 1 1 1v.5H2.75a.75.75 0 0 0 0 1.5h11.978a1 1 0 0 1 .994 1.117L15 13.25A1.75 1.75 0 0 1 13.25 15H1.75A1.75 1.75 0 0 1 0 13.25V2.75c0-.464.184-.91.513-1.237Z");
 line!(X, "lat-x", "M6 6l12 12M18 6L6 18");
 line!(PLUS, "lat-plus", "M12 5v14M5 12h14");
 line!(FPLUS, "lat-fplus", "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 10v6M9 13h6");
@@ -286,5 +369,78 @@ mod tests {
         assert_eq!(doc_type_label("text"), "Plain Text (.txt)");
         assert_eq!(doc_type_label("geojson"), "Map (.geojson)");
         assert_eq!(doc_type_label("scad"), "3D Model (.scad)");
+    }
+
+    #[test]
+    fn kind_icon_color_matches_web_client_formats() {
+        let check = |k: &str, name: &str, hex: &str| {
+            let (ic, col) = kind_icon_color(k);
+            assert_eq!(ic.name, name, "kind {k}");
+            assert_eq!(col, rune::color::hex(hex).unwrap(), "kind {k}");
+        };
+        check("fodt", "lat-fodt", "#4285f4");
+        check("fods", "lat-fods", "#188038");
+        check("md", "lat-md", "#519aba");
+        check("index", "lat-md", "#519aba");
+        check("text", "lat-txt", "#6d8086");
+        check("txt", "lat-txt", "#6d8086");
+        check("geojson", "lat-geojson", "#2aa198");
+        check("scad", "lat-scad", "#d99b26");
+        check("tex", "lat-tex", "#8dc149");
+        check("gmi", "lat-gmi", "#9b72cf");
+        check("html", "lat-html", "#e37933");
+        check("css", "lat-css", "#519aba");
+        check("js", "lat-js", "#cbcb41");
+        check("hoon", "lat-hoon", "#8b7ec8");
+        check("custom", "lat-hoon", "#8b7ec8");
+        check("", "lat-file", "#6d8086");
+    }
+
+    #[test]
+    fn clearweb_dirs_matches_web_tree_share_rules() {
+        let pages: Vec<String> = ["pub/a", "pub/b", "mix/a", "mix/b", "priv/x", "deep/sub/p"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let dirs: Vec<String> = ["empty-pub", "empty-priv"].into_iter().map(str::to_owned).collect();
+        let shares: HashMap<String, String> = [
+            ("pub/a", "clearweb"),
+            ("pub/b", "clearweb"),
+            ("mix/a", "clearweb"),
+            ("mix/b", "shared"),
+            ("deep/sub/p", "clearweb"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let dshares: HashMap<String, String> = [
+            ("empty-pub", "clearweb"),
+            ("priv", "shared"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+
+        let cw = clearweb_dirs(&dirs, &pages, &shares, &dshares);
+        assert!(cw.contains("pub"), "all pages under pub/ are clearweb");
+        assert!(cw.contains("empty-pub"), "folder own dshare=clearweb");
+        assert!(cw.contains("deep"), "ancestor of all-clearweb subtree");
+        assert!(cw.contains("deep/sub"), "nested all-clearweb folder");
+        assert!(!cw.contains("mix"), "mixed folder is not clearweb");
+        assert!(!cw.contains("priv"), "shared folder is not clearweb");
+        assert!(!cw.contains("empty-priv"), "empty folder without dshare is not clearweb");
+    }
+
+    #[test]
+    fn all_web_icons_rasterize_to_visible_pixels() {
+        let mut all: Vec<&Icon> = vec![&FOLDER, &FOLDER_OPEN, &SEARCH, &GLOBE, &LINK, &FILE, &crate::tabhead::COMMENT];
+        for dt in &DOC_TYPES {
+            all.push(dt.icon);
+        }
+        for ic in all {
+            let cov = rune::text::icon_coverage(ic, 24);
+            let lit = cov.iter().filter(|&&b| b > 16).count();
+            assert!(lit >= 12, "icon {} rasterized too few pixels ({lit})", ic.name);
+        }
     }
 }
