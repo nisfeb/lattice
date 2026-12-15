@@ -7571,8 +7571,9 @@
   ::  resolve target manifest: compile-time pin when non-empty and not overridden,
   ::  otherwise fetch and validate manifest.json from the configured source.
   ;<  plan=(each rune-manifest:lrn @t)  bind:m
-    ?:  &(?=(^ rune-files) !any.u.src)
-      (pure:(fiber:fiber:nexus ,(each rune-manifest:lrn @t)) [%& [rune-ver rune-files]])
+    =/  pinned=(list rune-file:lrn)  rune-files
+    ?:  &(?=(^ pinned) !any.u.src)
+      (pure:(fiber:fiber:nexus ,(each rune-manifest:lrn @t)) [%& [rune-ver pinned]])
     ;<  mr=(each octs @t)  bind:(fiber:fiber:nexus ,(each rune-manifest:lrn @t))
       (fetch-octs-on %rune /rune-deadline (join-url:lrn url.u.src 'manifest.json') any.u.src now)
     ?:  ?=(%| -.mr)
