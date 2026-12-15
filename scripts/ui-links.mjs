@@ -223,7 +223,7 @@ try {
   check('the ship has the link', (await node('notes/doc'))?.link?.host === BSHIP);
 
   // open: B's text, the tab titled with the local path
-  await d.click(LP('notes/doc'));
+  await d.evaluate((s) => document.querySelector(s)?.click(), LP('notes/doc'));
   check('opening it shows B\'s text',
     await until(d, () => document.getElementById('src').value === '# from B'),
     await d.evaluate(() => document.getElementById('src').value));
