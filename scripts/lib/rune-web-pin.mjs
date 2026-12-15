@@ -3,8 +3,8 @@
 // rune-ui/Cargo.toml, code/tile.json, and this file stay in sync and that a real
 // hosted bundle URL and file hashes are configured.
 export const PIN = {
-  version: '1.0.61',
-  url: 'https://raw.githubusercontent.com/nisfeb/lattice/d48d0647a09c07c5eda0a89420375a92d9206666/',
+  version: '1.0.62',
+  url: 'https://raw.githubusercontent.com/nisfeb/lattice/a820ec3572d1f116bfddb4ff560dbad0a66c0587/',
   files: [
     {
       name: 's-rune-bridge.js',
@@ -89,8 +89,8 @@ export const PIN = {
     {
       name: 'app_bg.wasm',
       file: 'app_bg.wasm.gz',
-      sha256: '488c5272e003f317f9e99a4564420b96068a06b230f67941f7a89588a4995315',
-      size: 5911445,
+      sha256: '53175155e56e04e391fa4d7bb460f7afce65cfe9d007b3cb44f895a3307bc289',
+      size: 5912361,
       type: 'application/wasm',
       encoding: 'gzip',
     },
