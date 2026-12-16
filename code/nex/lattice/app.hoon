@@ -15198,12 +15198,13 @@
   $(days t.days)
 ::  +journal-put: %journal-put, in the writer. The page is rewritten whole
 ::  only when it is still exactly what the mirror last wrote (the hash
-::  kept in /journal-synced.json). One the owner edited, or one from
-::  before the hash was kept, takes the new brief's [T<n>] lines folded
-::  in (+journal-fold:lo), keeping all of the owner's other text. A page
-::  that is not a markdown page is never touched. The read and the write
-::  are one writer step, so no save lands between them: the base this
-::  write is made from is the page as it stands.
+::  kept in /journal-synced.json). Once the owner edits it, or for a page
+::  without a stored hash, +journal-next:lo folds the new brief in
+::  (+journal-fold:lo) and clears the hash to ~ so later intraday refreshes
+::  keep folding instead of overwriting owner edits. A page that is not a
+::  markdown page is never touched. The read and the write are one writer
+::  step, so no save lands between them: the base this write is made from
+::  is the page as it stands.
 ++  journal-put
   |=  [root=@ud now=@da name=@ta at=@t fresh=@t]
   =/  m  (fiber:fiber:nexus ,~)
@@ -15213,20 +15214,19 @@
   =/  last=(unit @uv)  (biff (~(get by synced) `@t`name) |=([* h=(unit @uv)] h))
   ;<  pc=[rev=@ud src=(unit @t)]  bind:m  (page-head pax)
   =/  was=(unit [builder=@tas body=@t])  ?~(src.pc ~ (unwrap-content u.src.pc))
-  =/  body=(unit @t)
-    ?~  src.pc  `fresh
+  =/  res=(unit [body=@t hash=(unit @uv)])
+    ?~  src.pc  `(journal-next:lo last ~ fresh)
     ?.  ?=([~ %md *] was)  ~
-    ?:  =(last `(sham body.u.was))  `fresh
-    `(journal-fold:lo body.u.was fresh)
+    `(journal-next:lo last `body.u.was fresh)
   ;<  ~  bind:m
     =/  n  (fiber:fiber:nexus ,~)
-    ?~  body  (pure:n ~)
-    ?:  &(?=(^ was) =(body.u.was u.body))  (pure:n ~)
+    ?~  res  (pure:n ~)
+    ?:  &(?=(^ was) =(body.u.was body.u.res))  (pure:n ~)
     ::  marked first: between a make and a later mark, a key without
     ::  clearance could read the new brief
     ;<  ~  bind:n  (apply-eval root now [%page-sensitive pax &])
-    (apply-eval root now [%make pax (wrap-content %md u.body)])
-  =/  hash=(unit @uv)  ?~(body last `(sham u.body))
+    (apply-eval root now [%make pax (wrap-content %md body.u.res)])
+  =/  hash=(unit @uv)  ?~(res last hash.u.res)
   (write-journal-synced (~(put by synced) `@t`name [at hash]))
 ::  +orrery-map-pass: mirror orrery's map document (<base>/map.json) into
 ::  the private page orrery/map. A no-op when orrery or its map.json is
@@ -15308,11 +15308,11 @@
   =/  tx=(unit json)  (~(get by p.j) 'text')
   ?.  ?&(?=([~ %s *] at) ?=([~ %s *] tx))  ~
   `[p.u.at p.u.tx]
-::  +read-journal-synced: the day -> [last-synced `at`, hash of the body
-::  the mirror last wrote] map, the root json grub /journal-synced.json.
-::  A value is {"at": .., "hash": "0v.."}, or a bare `at` string as an
-::  older lattice wrote it (no hash: the page is taken as edited). Empty
-::  when absent or not an object.
+::  +read-journal-synced: the day -> [last-synced `at`, hash of the raw
+::  unmodified body the mirror wrote] map, the root json grub
+::  /journal-synced.json. A value is {"at": .., "raw-hash": "0v.."}, or
+::  an older entry without "raw-hash" (no hash: the page is taken as
+::  edited and folded safely). Empty when absent or not an object.
 ::
 ++  read-journal-synced
   =/  m  (fiber:fiber:nexus ,(map @t [at=@t hash=(unit @uv)]))
@@ -15331,7 +15331,7 @@
   ?.  ?=([%o *] v)  ~
   =/  a=(unit json)  (~(get by p.v) 'at')
   ?.  ?=([~ %s *] a)  ~
-  =/  h=(unit json)  (~(get by p.v) 'hash')
+  =/  h=(unit json)  (~(get by p.v) 'raw-hash')
   `[k p.u.a ?.(?=([~ %s *] h) ~ (slaw %uv p.u.h))]
 ::  +write-journal-synced: persist the map as the root json grub.
 ::
@@ -15349,7 +15349,7 @@
     %-  pairs:enjs:format
     %+  weld  ~[['at' s+at]]
     ^-  (list [@t json])
-    ?~(hash ~ ~[['hash' s+(scot %uv u.hash)]])
+    ?~(hash ~ ~[['raw-hash' s+(scot %uv u.hash)]])
   (put-file (rf up / %'journal-synced.json') [/ %json] jon)
 ::  +peer-base-cached: +peer-base, remembered. The probe asks the peer for
 ::  its /pub/index to learn which layout it runs: a remote round trip, and

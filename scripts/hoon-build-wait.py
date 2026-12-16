@@ -91,6 +91,23 @@ def main():
         if time.time() > end:
             out_of_time('a build status from ' + ', '.join(left))
         time.sleep(3)
+    # Re-check non-vase files after every file has reported: when desk/version.json
+    # lands before sync-dir finishes copying code/lib/, early polls can latch a
+    # transient "not found" tang that turns into vase once the copy finishes.
+    settle_until = min(end, time.time() + 90)
+    while True:
+        retry = [f for f, s in status.items() if s[0] != 'vase']
+        if not retry:
+            break
+        for rel in retry:
+            j = info(base, ck, desk + '/desk/code/' + rel)
+            b = (j or {}).get('build') or {}
+            if b.get('status'):
+                status[rel] = (b['status'], b.get('detail') or '')
+        still_missing = [f for f in retry if status[f][0] != 'vase' and 'not found' in status[f][1]]
+        if not still_missing or time.time() > settle_until:
+            break
+        time.sleep(3)
     bad = {f: s for f, s in status.items() if s[0] != 'vase'}
     print(f'hoon-build: {len(files)} files reported after {time.time() - t0:.0f} s, {len(bad)} not a vase', flush=True)
 
