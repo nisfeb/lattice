@@ -15198,12 +15198,13 @@
   $(days t.days)
 ::  +journal-put: %journal-put, in the writer. The page is rewritten whole
 ::  only when it is still exactly what the mirror last wrote (the hash
-::  kept in /journal-synced.json). One the owner edited, or one from
-::  before the hash was kept, takes the new brief's [T<n>] lines folded
-::  in (+journal-fold:lo), keeping all of the owner's other text. A page
-::  that is not a markdown page is never touched. The read and the write
-::  are one writer step, so no save lands between them: the base this
-::  write is made from is the page as it stands.
+::  kept in /journal-synced.json). Once the owner edits it, or for a page
+::  without a stored hash, +journal-next:lo folds the new brief in
+::  (+journal-fold:lo) and clears the hash to ~ so later intraday refreshes
+::  keep folding instead of overwriting owner edits. A page that is not a
+::  markdown page is never touched. The read and the write are one writer
+::  step, so no save lands between them: the base this write is made from
+::  is the page as it stands.
 ++  journal-put
   |=  [root=@ud now=@da name=@ta at=@t fresh=@t]
   =/  m  (fiber:fiber:nexus ,~)
@@ -15213,20 +15214,19 @@
   =/  last=(unit @uv)  (biff (~(get by synced) `@t`name) |=([* h=(unit @uv)] h))
   ;<  pc=[rev=@ud src=(unit @t)]  bind:m  (page-head pax)
   =/  was=(unit [builder=@tas body=@t])  ?~(src.pc ~ (unwrap-content u.src.pc))
-  =/  body=(unit @t)
-    ?~  src.pc  `fresh
+  =/  res=(unit [body=@t hash=(unit @uv)])
+    ?~  src.pc  `(journal-next:lo last ~ fresh)
     ?.  ?=([~ %md *] was)  ~
-    ?:  =(last `(sham body.u.was))  `fresh
-    `(journal-fold:lo body.u.was fresh)
+    `(journal-next:lo last `body.u.was fresh)
   ;<  ~  bind:m
     =/  n  (fiber:fiber:nexus ,~)
-    ?~  body  (pure:n ~)
-    ?:  &(?=(^ was) =(body.u.was u.body))  (pure:n ~)
+    ?~  res  (pure:n ~)
+    ?:  &(?=(^ was) =(body.u.was body.u.res))  (pure:n ~)
     ::  marked first: between a make and a later mark, a key without
     ::  clearance could read the new brief
     ;<  ~  bind:n  (apply-eval root now [%page-sensitive pax &])
-    (apply-eval root now [%make pax (wrap-content %md u.body)])
-  =/  hash=(unit @uv)  ?~(body last `(sham u.body))
+    (apply-eval root now [%make pax (wrap-content %md body.u.res)])
+  =/  hash=(unit @uv)  ?~(res last hash.u.res)
   (write-journal-synced (~(put by synced) `@t`name [at hash]))
 ::  +orrery-map-pass: mirror orrery's map document (<base>/map.json) into
 ::  the private page orrery/map. A no-op when orrery or its map.json is

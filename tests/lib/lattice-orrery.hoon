@@ -91,6 +91,11 @@
     (expect-eq !>(`"T12") !>((tag-of:lo "- [ ] a [T12] [T3]")))
     (expect-eq !>(~) !>((tag-of:lo "a [T] [Tx]")))
     (expect-eq !>(`"T3") !>((tag-of:lo "[T] [T3]")))
+    (expect-eq !>(`"S-a4f2") !>((tag-of:lo "- [ ] **reins** [S-a4f2]")))
+    (expect-eq !>(`"S-a4f2") !>((tag-of:lo "- [ ] **reins** [S-A4F2]")))
+    (expect-eq !>(`"S-a4f2b9") !>((tag-of:lo "x [S-a4f2b9]")))
+    (expect-eq !>(`"S-b91c") !>((tag-of:lo "[S-xyz] [S-b91c]")))
+    (expect-eq !>(~) !>((tag-of:lo "a [S-] [S-abc] [S-zzzz] [S-a4f2g]")))
   ==
 ++  test-task-at
   ;:  weld
@@ -107,6 +112,152 @@
     (expect-eq !>(&) !>((has-tag:lo "a [T12]")))
     (expect-eq !>(|) !>((has-tag:lo "a [T]")))
     (expect-eq !>(|) !>((has-tag:lo "a [Tx]")))
+    (expect-eq !>(&) !>((has-tag:lo "a [S-a4f2]")))
+    (expect-eq !>(|) !>((has-tag:lo "a [S-abc]")))
+  ==
+++  test-rewrite-keeps-s-tag
+  %+  expect-eq
+    !>("- [ ] **lattice: folder ACLs** (`feat/folder-acl`, active) [S-b91c]")
+  !>((brief-link-rewrite:lo "- [ ] **lattice: folder ACLs** (`feat/folder-acl`, active) [S-b91c]"))
+++  test-active-head
+  ;:  weld
+    (expect-eq !>(&) !>((active-head:lo "## Active Work")))
+    (expect-eq !>(&) !>((active-head:lo "### ACTIVE WORK  ")))
+    (expect-eq !>(&) !>((active-head:lo "  # active work")))
+    (expect-eq !>(|) !>((active-head:lo "##Active Work")))
+    (expect-eq !>(|) !>((active-head:lo "## Active Work Extra")))
+  ==
+::  Active Work fold: updates multi-line [S-xxxx] items, preserves owner
+::  [x] ticks across metadata changes, keeps Orrery [x] auto-close, drops
+::  removed [S-xxxx] items, preserves owner untagged tasks and notes, and
+::  is idempotent on repeat folds.
+++  test-fold-active-updates-multiline
+  =/  own=@t
+    %^  cat  3
+      '# Brief, 2026-12-16\0a\0a## Active Work\0a'
+    %^  cat  3
+      '- [x] **reins: alerts** (`watchdog`, active) [S-a4f2]\0a  Old desc. Status: in progress.\0a'
+    %^  cat  3
+      '- [ ] **lattice: ACLs** (`feat/acl`, active) [S-b91c]\0a  Inheriting read grants.\0a'
+    %^  cat  3
+      '- [ ] **old: dropped** (`old`, cleared) [S-9999]\0a  Gone now.\0a'
+    %^  cat  3
+      '- [ ] look into backup cron\0a  check beast logs\0a'
+    'my note inside active\0a\0a## Notes\0a\0acalled Sam at 3'
+  =/  new=@t
+    %^  cat  3
+      '# Brief, 2026-12-16\0a\0a## Active Work\0a'
+    %^  cat  3
+      '- [ ] **reins: alerts** (`watchdog`, session cleared) [S-a4f2]\0a  Dead-man switch. Status: committed locally.\0a'
+    %^  cat  3
+      '- [x] **lattice: ACLs** (`feat/acl`, session cleared) [S-b91c]\0a  Inheriting read grants. Status: merged.\0a'
+    '- [ ] **orrery: reader** (`feat/reins`, active) [S-c3d4]\0a  Hourly polling. Status: writing tests.\0a\0a## Notes\0a'
+  =/  want=@t
+    %^  cat  3
+      '# Brief, 2026-12-16\0a\0a## Active Work\0a'
+    %^  cat  3
+      '- [x] **reins: alerts** (`watchdog`, session cleared) [S-a4f2]\0a  Dead-man switch. Status: committed locally.\0a'
+    %^  cat  3
+      '- [x] **lattice: ACLs** (`feat/acl`, session cleared) [S-b91c]\0a  Inheriting read grants. Status: merged.\0a'
+    %^  cat  3
+      '- [ ] **orrery: reader** (`feat/reins`, active) [S-c3d4]\0a  Hourly polling. Status: writing tests.\0a'
+    %^  cat  3
+      '- [ ] look into backup cron\0a  check beast logs\0a'
+    'my note inside active\0a\0a## Notes\0a\0acalled Sam at 3'
+  =/  r1=@t  (journal-fold:lo own new)
+  =/  r2=@t  (journal-fold:lo r1 new)
+  ;:  weld
+    (expect-eq !>(want) !>(r1))
+    (expect-eq !>(want) !>(r2))
+  ==
+::  Active Work missing on owner's page: inserted before Notes (or at end
+::  when no Notes), idempotent on subsequent refreshes.
+++  test-fold-active-inserts-before-notes
+  =/  new=@t
+    '# Brief\0a\0a## Active Work\0a- [ ] **reins: alerts** (`main`, active) [S-a4f2]\0a  Status: active.'
+  =/  own1=@t  '# My day\0a\0a- [ ] Call Sam [T1]\0a\0a## Notes\0a\0amine'
+  =/  want1=@t
+    '# My day\0a\0a- [ ] Call Sam [T1]\0a\0a## Active Work\0a- [ ] **reins: alerts** (`main`, active) [S-a4f2]\0a  Status: active.\0a\0a## Notes\0a\0amine'
+  =/  own2=@t  '- [ ] Call Sam [T1]\0a## Notes\0amine'
+  =/  want2=@t
+    '- [ ] Call Sam [T1]\0a\0a## Active Work\0a- [ ] **reins: alerts** (`main`, active) [S-a4f2]\0a  Status: active.\0a\0a## Notes\0amine'
+  =/  own3=@t  '# My day\0a\0amy note\0a'
+  =/  want3=@t
+    '# My day\0a\0amy note\0a\0a## Active Work\0a- [ ] **reins: alerts** (`main`, active) [S-a4f2]\0a  Status: active.\0a'
+  ;:  weld
+    (expect-eq !>(want1) !>((journal-fold:lo own1 new)))
+    (expect-eq !>(want1) !>((journal-fold:lo want1 new)))
+    (expect-eq !>(want2) !>((journal-fold:lo own2 new)))
+    (expect-eq !>(want2) !>((journal-fold:lo want2 new)))
+    (expect-eq !>(want3) !>((journal-fold:lo own3 new)))
+    (expect-eq !>(want3) !>((journal-fold:lo want3 new)))
+  ==
+::  new [T<n>] todos land before Active Work rather than inside it
+++  test-fold-active-and-todos-together
+  =/  own=@t
+    '# Brief\0a\0a## Today\0a- [ ] Call Sam [T1]\0a\0a## Active Work\0a- [ ] **a** [S-a4f2]\0a  Status: old\0a\0a## Notes\0amine'
+  =/  new=@t
+    '# Brief\0a\0a## Today\0a- [ ] Call Sam [T1]\0a- [ ] Email Bob [T2]\0a\0a## Active Work\0a- [ ] **a** [S-a4f2]\0a  Status: new'
+  =/  want=@t
+    '# Brief\0a\0a## Today\0a- [ ] Call Sam [T1]\0a- [ ] Email Bob [T2]\0a\0a## Active Work\0a- [ ] **a** [S-a4f2]\0a  Status: new\0a\0a## Notes\0amine'
+  ;:  weld
+    (expect-eq !>(want) !>((journal-fold:lo own new)))
+    (expect-eq !>(want) !>((journal-fold:lo want new)))
+  ==
+::  emptied Active Work clears managed [S-xxxx] items and keeps owner tasks;
+::  a brief without Active Work leaves owner's Active Work alone.
+++  test-fold-active-empty-and-absent
+  =/  own=@t
+    '## Active Work\0a- [ ] **a** [S-a4f2]\0a  Status: old\0a- [ ] owner task\0a\0a## Notes\0amine'
+  =/  emptied=@t  '## Active Work\0a\0a## Notes\0a'
+  =/  absent=@t   '# Brief\0a\0a- [ ] Call Sam [T1]'
+  ;:  weld
+    (expect-eq !>('## Active Work\0a- [ ] owner task\0a\0a## Notes\0amine') !>((journal-fold:lo own emptied)))
+    (expect-eq !>('- [ ] Call Sam [T1]\0a## Active Work\0a- [ ] **a** [S-a4f2]\0a  Status: old\0a- [ ] owner task\0a\0a## Notes\0amine') !>((journal-fold:lo own absent)))
+  ==
+::  loose [S-xxxx] blocks without an Active Work heading fold in place
+++  test-fold-loose-s-tag
+  =/  own=@t  '- [X] **a** (`b1`, active) [S-a4f2]\0a  old line\0a## Notes\0amine'
+  =/  new=@t  '- [ ] **a** (`b1`, cleared) [S-a4f2]\0a  new line\0a- [ ] **b** [S-b91c]\0a  b desc'
+  =/  want=@t  '- [x] **a** (`b1`, cleared) [S-a4f2]\0a  new line\0a- [ ] **b** [S-b91c]\0a  b desc\0a## Notes\0amine'
+  (expect-eq !>(want) !>((journal-fold:lo own new)))
+::  CRLF in Active Work on either side folds as LF
+++  test-fold-active-crlf
+  =/  own=@t  '## Active Work\0d\0a- [x] **a** [S-a4f2]\0d\0a  old\0d\0a\0d\0a## Notes\0d\0amine'
+  =/  new=@t  '## Active Work\0d\0a- [ ] **a** (cleared) [S-a4f2]\0d\0a  new\0d\0a'
+  =/  want=@t  '## Active Work\0a- [x] **a** (cleared) [S-a4f2]\0a  new\0a\0a## Notes\0amine'
+  (expect-eq !>(want) !>((journal-fold:lo own new)))
+::  journal-next: unedited pages rewrite whole with a stored hash; once
+::  edited, refresh #1 folds and clears the hash so refresh #2 and #3
+::  keep folding instead of wiping owner edits.
+++  test-journal-next-multi-refresh
+  =/  b0=@t  '# Brief, 2026-12-16\0a\0a## Active Work\0a- [ ] **a** (`m`, active) [S-a4f2]\0a  Status: s0'
+  =/  b1=@t  '# Brief, 2026-12-16\0a\0a## Active Work\0a- [ ] **a** (`m`, active) [S-a4f2]\0a  Status: s1'
+  =/  b2=@t  '# Brief, 2026-12-16\0a\0a## Active Work\0a- [ ] **a** (`m`, cleared) [S-a4f2]\0a  Status: s2\0a- [ ] **b** [S-b91c]\0a  Status: new'
+  =/  b3=@t  '# Brief, 2026-12-16\0a\0a## Active Work\0a- [x] **a** (`m`, cleared) [S-a4f2]\0a  Status: done\0a- [ ] **b** [S-b91c]\0a  Status: testing'
+  ::  initial write and unedited refresh take fresh whole and keep hash
+  =/  s0  (journal-next:lo ~ ~ b0)
+  =/  s1  (journal-next:lo hash.s0 `body.s0 b1)
+  ::  owner ticks [S-a4f2], adds untagged task and ## Notes
+  =/  edited=@t
+    '# Brief, 2026-12-16\0a\0a## Active Work\0a- [x] **a** (`m`, active) [S-a4f2]\0a  Status: s1\0a- [ ] my queued item\0a\0a## Notes\0akeep this note'
+  ::  refresh #1 folds and clears hash to ~
+  =/  s2  (journal-next:lo hash.s1 `edited b2)
+  ::  refresh #2 (owner made no further edits) MUST keep folding
+  =/  s3  (journal-next:lo hash.s2 `body.s2 b3)
+  =/  want2=@t
+    '# Brief, 2026-12-16\0a\0a## Active Work\0a- [x] **a** (`m`, cleared) [S-a4f2]\0a  Status: s2\0a- [ ] **b** [S-b91c]\0a  Status: new\0a- [ ] my queued item\0a\0a## Notes\0akeep this note'
+  =/  want3=@t
+    '# Brief, 2026-12-16\0a\0a## Active Work\0a- [x] **a** (`m`, cleared) [S-a4f2]\0a  Status: done\0a- [ ] **b** [S-b91c]\0a  Status: testing\0a- [ ] my queued item\0a\0a## Notes\0akeep this note'
+  ;:  weld
+    (expect-eq !>(b0) !>(body.s0))
+    (expect-eq !>(`(sham b0)) !>(hash.s0))
+    (expect-eq !>(b1) !>(body.s1))
+    (expect-eq !>(`(sham b1)) !>(hash.s1))
+    (expect-eq !>(want2) !>(body.s2))
+    (expect-eq !>(~) !>(hash.s2))
+    (expect-eq !>(want3) !>(body.s3))
+    (expect-eq !>(~) !>(hash.s3))
   ==
 ::  map-body: orrery's map.json as the orrery/map page body
 ++  map-head

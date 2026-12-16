@@ -27,31 +27,52 @@
   ^-  @t
   %-  crip
   :(weld "# " head ", " (trip day) "\0a\0a" (brief-link-rewrite (trip text)))
+::  +journal-next: the body and stored hash for +journal-put given the
+::  last stored hash, the current markdown page body (~ when absent),
+::  and the fresh brief. An unedited page (absent, or still matching
+::  `last`) takes `fresh` whole and stores its hash. Once the owner has
+::  edited it (or `last` is ~), it folds `fresh` in and clears the hash
+::  to ~ so later intraday refreshes keep folding instead of overwriting.
+++  journal-next
+  |=  [last=(unit @uv) was=(unit @t) fresh=@t]
+  ^-  [body=@t hash=(unit @uv)]
+  ?:  |(?=(~ was) =(last `(sham u.was)))
+    [fresh `(sham fresh)]
+  [(journal-fold u.was fresh) ~]
 ::  +journal-fold: the new brief `new` folded into the owner's page `own`,
 ::  for a journal page the owner edited since the mirror last wrote it.
-::  All of the owner's text stays. Only lines carrying a [T<n>] tag move:
-::  an owner line whose tag is in `new` takes the brief's line, keeping
-::  the owner's tick when the task reads the same, and a tag `new` has
-::  that the page lacks goes in before the page's Notes heading (any
-::  level, any case), or at its end. Untagged lines of the brief are not
-::  added: they would repeat the brief already on the page. CRLF on
-::  either side is read as LF.
+::  All of the owner's text stays. [T<n>] lines update in place, keeping
+::  the owner's tick when the task text matches, and new [T<n>] tags go
+::  in before Active Work or Notes (or at the end). Managed [S-<hex>]
+::  blocks (the tagged line plus indented continuation lines) under an
+::  Active Work heading replace the page's managed [S-<hex>] blocks while
+::  keeping owner [x] ticks by tag and keeping any owner untagged lines
+::  inside Active Work. If `own` lacks an Active Work heading, `new`'s
+::  Active Work section is inserted before Notes (or at the end). Loose
+::  [S-<hex>] blocks without an Active Work heading fold in place. CRLF
+::  on either side is read as LF.
 ++  journal-fold
   |=  [own=@t new=@t]
   ^-  @t
   =/  ol=(list tape)  (turn (lines-of (trip own)) un-cr)
   =/  nl=(list tape)  (turn (lines-of (trip new)) un-cr)
+  =/  out=(list tape)  (fold-todos ol nl)
+  (crip (join-lines (fold-active out nl)))
+::  +fold-todos: fold [T<n>] lines from `nl` into `ol`.
+++  fold-todos
+  |=  [ol=(list tape) nl=(list tape)]
+  ^-  (list tape)
   =/  tagged=(list [tag=tape l=tape])
-    (murn nl |=(l=tape (bind (tag-of l) |=(t=tape [t l]))))
+    (murn nl |=(l=tape (bind (t-tag-of l) |=(t=tape [t l]))))
   =/  by-tag=(map tape tape)
     %-  ~(gas by *(map tape tape))
     (flop tagged)
-  =/  had=(set tape)  (silt (murn ol tag-of))
+  =/  had=(set tape)  (silt (murn ol t-tag-of))
   =/  out=(list tape)
     %+  turn  ol
     |=  l=tape
     ^-  tape
-    =/  tg=(unit tape)  (tag-of l)
+    =/  tg=(unit tape)  (t-tag-of l)
     ?~  tg  l
     =/  nw=(unit tape)  (~(get by by-tag) u.tg)
     ?~  nw  l
@@ -64,13 +85,233 @@
     =|  seen=(set tape)
     |-  ^-  (list tape)
     ?~  more  ~
-    =/  t=(unit tape)  (tag-of i.more)
+    =/  t=(unit tape)  (t-tag-of i.more)
     ?:  &(?=(^ t) (~(has in seen) u.t))  $(more t.more)
     [i.more $(more t.more, seen ?~(t seen (~(put in seen) u.t)))]
-  ?~  more  (crip (join-lines out))
-  =/  at=(unit @ud)  (notes-at out)
-  ?~  at  (crip (join-lines (weld out more)))
-  (crip (join-lines :(weld (scag u.at out) more (slag u.at out))))
+  ?~  more  out
+  =/  at=(unit @ud)  (todo-insert-at out)
+  ?~  at  (weld out more)
+  :(weld (scag u.at out) more (slag u.at out))
+::  +todo-insert-at: where new [T<n>] lines go. Before Notes, or before
+::  Active Work (and its leading blank line) when Active Work appears
+::  before Notes.
+++  todo-insert-at
+  |=  ls=(list tape)
+  ^-  (unit @ud)
+  =/  na=(unit @ud)  (notes-at ls)
+  =/  aa=(unit @ud)  (active-at ls)
+  ?~  aa  na
+  ?:  &(?=(^ na) (lte u.na u.aa))  na
+  ?:  &((gth u.aa 0) (is-blank (snag (dec u.aa) ls)))
+    `(dec u.aa)
+  aa
+::  +fold-active: fold ## Active Work and [S-<hex>] blocks from `nl` into
+::  `ol`, keeping owner [x] ticks by [S-<hex>] tag and keeping all owner
+::  untagged lines.
+++  fold-active
+  |=  [ol=(list tape) nl=(list tape)]
+  ^-  (list tape)
+  =/  ticked=(set tape)  (s-ticked-in ol)
+  =/  nsec=(unit [head=tape start=@ud end=@ud body=(list tape)])
+    (find-active nl)
+  ?~  nsec  (fold-loose-s ol nl ticked)
+  =/  blocks=(list [tag=tape lines=(list tape)])
+    (s-blocks body.u.nsec)
+  =/  managed=(list tape)
+    %-  zing
+    %+  turn  blocks
+    |=  [tag=tape lines=(list tape)]
+    (apply-s-tick ticked tag lines)
+  =/  osec=(unit [head=tape start=@ud end=@ud body=(list tape)])
+    (find-active ol)
+  ?^  osec
+    =/  [core=(list tape) trail=(list tape)]  (split-trail-blank body.u.osec)
+    =/  [lead=(list tape) mid=(list tape)]  (split-lead-blank core)
+    =/  extra=(list tape)  (trim-blank-ends (strip-s-blocks mid))
+    =/  nbody=(list tape)
+      ?:  &(?=(~ managed) ?=(~ extra))  trail
+      :(weld lead managed extra trail)
+    :(weld (scag +(start.u.osec) ol) nbody (slag end.u.osec ol))
+  ?~  managed  ol
+  =/  sec=(list tape)  [head.u.nsec managed]
+  =/  na=(unit @ud)  (notes-at ol)
+  ?^  na
+    =/  pre=(list tape)  (scag u.na ol)
+    =/  post=(list tape)  (slag u.na ol)
+    =/  sep=(list tape)
+      ?:  |(?=(~ pre) (is-blank (rear pre)))  ~
+      ~[""]
+    :(weld pre sep sec ~[""] post)
+  =/  [base=(list tape) trail=(list tape)]  (split-trail-blank ol)
+  ?:  ?=(~ base)  (weld sec trail)
+  :(weld base ~[""] sec trail)
+::  +fold-loose-s: fold [S-<hex>] blocks when `nl` has no Active Work
+::  heading. Existing tags update in place (with their continuation
+::  lines); new tags go in before Notes or at the end.
+++  fold-loose-s
+  |=  [ol=(list tape) nl=(list tape) ticked=(set tape)]
+  ^-  (list tape)
+  =/  blocks=(list [tag=tape lines=(list tape)])  (s-blocks nl)
+  ?~  blocks  ol
+  =/  by-tag=(map tape (list tape))
+    %-  ~(gas by *(map tape (list tape)))
+    %+  turn  (flop blocks)
+    |=  [tag=tape lines=(list tape)]
+    [tag (apply-s-tick ticked tag lines)]
+  =/  had=(set tape)  (silt (murn ol s-tag-of))
+  =/  out=(list tape)
+    =|  acc=(list tape)
+    =/  cur=(list tape)  ol
+    |-  ^-  (list tape)
+    ?~  cur  (flop acc)
+    =/  tg=(unit tape)  (s-tag-of i.cur)
+    ?~  tg  $(cur t.cur, acc [i.cur acc])
+    =/  nw=(unit (list tape))  (~(get by by-tag) u.tg)
+    ?~  nw  $(cur t.cur, acc [i.cur acc])
+    =/  rest=(list tape)  (drop-cont t.cur)
+    $(cur rest, acc (weld (flop u.nw) acc))
+  =/  more=(list tape)
+    %-  zing
+    %+  murn  blocks
+    |=  [tag=tape lines=(list tape)]
+    ?:  (~(has in had) tag)  ~
+    `(apply-s-tick ticked tag lines)
+  ?~  more  out
+  =/  na=(unit @ud)  (notes-at out)
+  ?~  na  (weld out more)
+  :(weld (scag u.na out) more (slag u.na out))
+::  +apply-s-tick: apply owner's [x] tick to the head line of an [S-<hex>]
+::  block when `tag` was ticked on the owner's page.
+++  apply-s-tick
+  |=  [ticked=(set tape) tag=tape lines=(list tape)]
+  ^-  (list tape)
+  ?~  lines  ~
+  [(keep-s-tick ticked tag i.lines) t.lines]
+::  +keep-s-tick: keep an owner's [x] tick on a stable [S-<hex>] tag even
+::  when the line's status or branch metadata changed.
+++  keep-s-tick
+  |=  [ticked=(set tape) tag=tape nw=tape]
+  ^-  tape
+  ?.  (~(has in ticked) tag)  nw
+  =/  bt=(unit @ud)  (task-at nw)
+  ?~  bt  nw
+  (snap nw u.bt 'x')
+::  +s-ticked-in: set of [S-<hex>] tags whose task box is ticked in `ls`.
+++  s-ticked-in
+  |=  ls=(list tape)
+  ^-  (set tape)
+  %-  silt
+  %+  murn  ls
+  |=  l=tape
+  ^-  (unit tape)
+  =/  tg=(unit tape)  (s-tag-of l)
+  ?~  tg  ~
+  =/  at=(unit @ud)  (task-at l)
+  ?~  at  ~
+  ?:  =(' ' (snag u.at l))  ~
+  tg
+::  +s-blocks: extract unique [S-<hex>] blocks (tagged line plus indented
+::  continuation lines) from `ls`, first occurrence per tag wins.
+++  s-blocks
+  |=  ls=(list tape)
+  ^-  (list [tag=tape lines=(list tape)])
+  =|  seen=(set tape)
+  =|  acc=(list [tag=tape lines=(list tape)])
+  =/  cur=(list tape)  ls
+  |-  ^-  (list [tag=tape lines=(list tape)])
+  ?~  cur  (flop acc)
+  =/  tg=(unit tape)  (s-tag-of i.cur)
+  ?~  tg  $(cur t.cur)
+  =/  [cont=(list tape) rest=(list tape)]  (take-cont t.cur)
+  ?:  (~(has in seen) u.tg)  $(cur rest)
+  %=  $
+    cur   rest
+    seen  (~(put in seen) u.tg)
+    acc   [[u.tg [i.cur cont]] acc]
+  ==
+::  +strip-s-blocks: remove [S-<hex>] lines and their indented
+::  continuation lines from `ls`, keeping all other lines.
+++  strip-s-blocks
+  |=  ls=(list tape)
+  ^-  (list tape)
+  =|  acc=(list tape)
+  =/  cur=(list tape)  ls
+  |-  ^-  (list tape)
+  ?~  cur  (flop acc)
+  ?^  (s-tag-of i.cur)
+    $(cur (drop-cont t.cur))
+  $(cur t.cur, acc [i.cur acc])
+::  +take-cont: split leading continuation lines from `ls`.
+++  take-cont
+  |=  ls=(list tape)
+  ^-  [(list tape) (list tape)]
+  =|  acc=(list tape)
+  |-  ^-  [(list tape) (list tape)]
+  ?~  ls  [(flop acc) ~]
+  ?.  (is-cont i.ls)  [(flop acc) ls]
+  $(ls t.ls, acc [i.ls acc])
+::  +drop-cont: drop leading continuation lines from `ls`.
+++  drop-cont
+  |=  ls=(list tape)
+  ^-  (list tape)
+  ?~  ls  ~
+  ?.  (is-cont i.ls)  ls
+  $(ls t.ls)
+::  +is-cont: an indented non-blank line that is not a task, tagged line,
+::  or heading: belongs to the preceding [S-<hex>] item.
+++  is-cont
+  |=  l=tape
+  ^-  ?
+  ?&  ?=(^ l)
+      (is-sp i.l)
+      ?=(^ (trim-sp l))
+      ?=(~ (task-at l))
+      ?=(~ (tag-of l))
+      ?=(~ (head-text l))
+  ==
+::  +is-blank: empty or whitespace-only line.
+++  is-blank
+  |=  l=tape
+  ^-  ?
+  ?=(~ (trim-sp l))
+::  +split-lead-blank: split leading blank lines from `ls`.
+++  split-lead-blank
+  |=  ls=(list tape)
+  ^-  [(list tape) (list tape)]
+  =|  acc=(list tape)
+  |-  ^-  [(list tape) (list tape)]
+  ?~  ls  [(flop acc) ~]
+  ?.  (is-blank i.ls)  [(flop acc) ls]
+  $(ls t.ls, acc [i.ls acc])
+::  +split-trail-blank: split trailing blank lines from `ls`.
+++  split-trail-blank
+  |=  ls=(list tape)
+  ^-  [(list tape) (list tape)]
+  =/  [tr=(list tape) rev=(list tape)]  (split-lead-blank (flop ls))
+  [(flop rev) (flop tr)]
+::  +trim-blank-ends: drop leading and trailing blank lines from `ls`.
+++  trim-blank-ends
+  |=  ls=(list tape)
+  ^-  (list tape)
+  =/  [* mid=(list tape)]  (split-lead-blank ls)
+  =/  [core=(list tape) *]  (split-trail-blank mid)
+  core
+::  +find-active: locate the Active Work section in `ls` (heading line,
+::  start index, end index before next heading or EOF, and body lines).
+++  find-active
+  |=  ls=(list tape)
+  ^-  (unit [head=tape start=@ud end=@ud body=(list tape)])
+  =/  at=(unit @ud)  (active-at ls)
+  ?~  at  ~
+  =/  hd=tape  (snag u.at ls)
+  =/  i=@ud  +(u.at)
+  =/  rest=(list tape)  (slag i ls)
+  =/  end=@ud
+    |-  ^-  @ud
+    ?~  rest  i
+    ?:  ?=(^ (head-text i.rest))  i
+    $(rest t.rest, i +(i))
+  `[hd u.at end (scag (sub end +(u.at)) (slag +(u.at) ls))]
 ::  +keep-tick: the brief's line `nw` for the owner's `ol`, ticked when
 ::  the owner ticked the very same task (same tag, text and indent)
 ++  keep-tick
@@ -83,32 +324,81 @@
   ?~  bt  nw
   ?.  =((snap ol u.at ' ') (snap nw u.bt ' '))  nw
   (snap nw u.bt 'x')
-::  +tag-of: the first [T<n>] tag on a line, as "T<n>"
+::  +tag-of: the first [T<n>] or [S-<hex>] tag on a line, as "T<n>" or
+::  "S-<hex>" (lowercased hex).
 ++  tag-of
   |=  l=tape
   ^-  (unit tape)
   ?~  l  ~
+  ?:  ?=([%'[' %'T' *] l)
+    =/  t=(unit tape)  (t-tag-here t.t.l)
+    ?^  t  t
+    $(l t.l)
+  ?:  ?=([%'[' %'S' %'-' *] l)
+    =/  s=(unit tape)  (s-tag-here t.t.t.l)
+    ?^  s  s
+    $(l t.l)
+  $(l t.l)
+::  +t-tag-of: the first [T<n>] tag on a line, as "T<n>"
+++  t-tag-of
+  |=  l=tape
+  ^-  (unit tape)
+  ?~  l  ~
   ?.  ?=([%'[' %'T' *] l)  $(l t.l)
-  =/  r=tape  t.t.l
+  =/  t=(unit tape)  (t-tag-here t.t.l)
+  ?^  t  t
+  $(l t.l)
+++  t-tag-here
+  |=  r=tape
+  ^-  (unit tape)
   =|  d=tape
   |-  ^-  (unit tape)
   ?~  r  ~
   ?:  (is-dig i.r)  $(r t.r, d [i.r d])
   ?:  &(?=(^ d) =(']' i.r))  `['T' (flop d)]
-  ^$(l t.l)
+  ~
+::  +s-tag-of: the first [S-<4+hex>] tag on a line, as "S-<hex>"
+++  s-tag-of
+  |=  l=tape
+  ^-  (unit tape)
+  ?~  l  ~
+  ?.  ?=([%'[' %'S' %'-' *] l)  $(l t.l)
+  =/  s=(unit tape)  (s-tag-here t.t.t.l)
+  ?^  s  s
+  $(l t.l)
+++  s-tag-here
+  |=  r=tape
+  ^-  (unit tape)
+  =|  d=tape
+  |-  ^-  (unit tape)
+  ?~  r  ~
+  ?:  (is-hex i.r)  $(r t.r, d [i.r d])
+  ?:  &((gte (lent d) 4) =(']' i.r))  `['S' '-' (cass (flop d))]
+  ~
+::  +head-text: normalized text of an ATX heading (1..6 #, blank, text),
+::  or ~ when the line is not a heading.
+++  head-text
+  |=  l=tape
+  ^-  (unit tape)
+  =/  t=tape  (trim-sp l)
+  =/  h=@ud  0
+  |-  ^-  (unit tape)
+  ?:  &(?=(^ t) =('#' i.t))  $(t t.t, h +(h))
+  ?.  &((gte h 1) (lte h 6))  ~
+  ?~  t  ~
+  ?.  (is-sp i.t)  ~
+  `(cass (flop (trim-sp (flop (trim-sp t)))))
 ::  +notes-head: is the line a Notes heading: one to six #, blanks, then
 ::  "notes" in any case, trailing blanks allowed
 ++  notes-head
   |=  l=tape
   ^-  ?
-  =/  t=tape  (trim-sp l)
-  =/  h=@ud  0
-  |-  ^-  ?
-  ?:  &(?=(^ t) =('#' i.t))  $(t t.t, h +(h))
-  ?.  &((gte h 1) (lte h 6))  |
-  ?~  t  |
-  ?.  (is-sp i.t)  |
-  =("notes" (cass (flop (trim-sp (flop (trim-sp t))))))
+  =(`"notes" (head-text l))
+::  +active-head: is the line an Active Work heading, any level or case
+++  active-head
+  |=  l=tape
+  ^-  ?
+  =(`"active work" (head-text l))
 ::  +notes-at: the index of the first Notes heading, ~ when there is none
 ++  notes-at
   |=  ls=(list tape)
@@ -117,6 +407,15 @@
   |-  ^-  (unit @ud)
   ?~  ls  ~
   ?:  (notes-head i.ls)  `i
+  $(ls t.ls, i +(i))
+::  +active-at: the index of the first Active Work heading, ~ when none
+++  active-at
+  |=  ls=(list tape)
+  ^-  (unit @ud)
+  =/  i=@ud  0
+  |-  ^-  (unit @ud)
+  ?~  ls  ~
+  ?:  (active-head i.ls)  `i
   $(ls t.ls, i +(i))
 ::  +lines-of: split on newlines; "" is one empty line.
 ++  lines-of
@@ -147,6 +446,13 @@
   t
 ++  is-sp  |=(c=@tD |(=(' ' c) =('\09' c)))
 ++  is-dig  |=(c=@tD &((gte c '0') (lte c '9')))
+++  is-hex
+  |=  c=@tD
+  ^-  ?
+  ?|  (is-dig c)
+      &((gte c 'a') (lte c 'f'))
+      &((gte c 'A') (lte c 'F'))
+  ==
 ::  +task-at: the index of a task line's box character, the shape
 ::  59-md.js's TASK_RE takes: quote marks and blanks, a - * + or 1. 1)
 ::  marker, blanks, then [ ] [x] or [X] and a blank. ~ for no task.
@@ -172,21 +478,11 @@
   =/  m=@tD  (snag +(j) l)
   ?.  |(=(' ' m) =('x' m) =('X' m))  ~
   `+(j)
-::  +has-tag: does the line carry a [T<n>] tag (orrery's +todo-tags)?
+::  +has-tag: does the line carry a [T<n>] or [S-<hex>] tag?
 ++  has-tag
   |=  l=tape
   ^-  ?
-  ?~  l  |
-  ?:  ?&  ?=([%'[' %'T' *] l)
-          =/  r=tape  t.t.l
-          =/  d=@ud  0
-          |-  ^-  ?
-          ?~  r  |
-          ?:  (is-dig i.r)  $(r t.r, d +(d))
-          &((gth d 0) =(']' i.r))
-      ==
-    &
-  $(l t.l)
+  ?=(^ (tag-of l))
 ::  +map-body: orrery's map document (<base>/map.json) as the page body
 ::  of orrery/map, a FeatureCollection whose view lists orrery/map-notes
 ::  as a layer, one feature to a line. ~ when the document is not an
