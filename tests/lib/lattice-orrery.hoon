@@ -215,21 +215,111 @@
     (expect-eq !>('## Active Work\0a- [ ] owner task\0a\0a## Notes\0amine') !>((journal-fold:lo own emptied)))
     (expect-eq !>('- [ ] Call Sam [T1]\0a## Active Work\0a- [ ] **a** [S-a4f2]\0a  Status: old\0a- [ ] owner task\0a\0a## Notes\0amine') !>((journal-fold:lo own absent)))
   ==
-::  loose [S-xxxx] blocks without an Active Work heading fold in place
-++  test-fold-loose-s-tag
-  =/  own=@t  '- [X] **a** (`b1`, active) [S-a4f2]\0a  old line\0a## Notes\0amine'
-  =/  new=@t  '- [ ] **a** (`b1`, cleared) [S-a4f2]\0a  new line\0a- [ ] **b** [S-b91c]\0a  b desc'
-  =/  want=@t  '- [x] **a** (`b1`, cleared) [S-a4f2]\0a  new line\0a- [ ] **b** [S-b91c]\0a  b desc\0a## Notes\0amine'
-  (expect-eq !>(want) !>((journal-fold:lo own new)))
-::  CRLF in Active Work on either side folds as LF
+::  s-head-tag: only a task line ending in a space and [S-<4+hex>] is a
+::  managed Active Work item head.
+++  test-s-head-tag
+  ;:  weld
+    (expect-eq !>(`"S-a4f2") !>((s-head-tag:lo "- [ ] **reins** [S-a4f2]")))
+    (expect-eq !>(`"S-a4f2") !>((s-head-tag:lo "- [X] **reins** [S-A4F2]  ")))
+    (expect-eq !>(~) !>((s-head-tag:lo "  Blocked on [S-b91c].")))
+    (expect-eq !>(~) !>((s-head-tag:lo "  Blocked on [S-b91c]")))
+    (expect-eq !>(~) !>((s-head-tag:lo "- [ ] ask Bob about [S-a4f2] tomorrow")))
+    (expect-eq !>(~) !>((s-head-tag:lo "- [ ] glued[S-a4f2]")))
+    (expect-eq !>(~) !>((s-head-tag:lo "- [ ] short [S-abc]")))
+  ==
+::  prose mentioning [S-...] in a description line does not shadow the
+::  real item; an owner task mentioning [S-...] in the middle stays and
+::  ticking it does not tick the managed item.
+++  test-fold-active-tag-in-prose-and-owner-task
+  =/  own=@t
+    %^  cat  3
+      '## Active Work\0a'
+    %^  cat  3
+      '- [ ] **a** [S-a4f2]\0a  Blocked on [S-b91c].\0a'
+    %^  cat  3
+      '- [x] **b** [S-b91c]\0a  old b\0a'
+    '- [x] ask Bob about [S-a4f2] tomorrow\0a\0a## Notes\0amine'
+  =/  new=@t
+    %^  cat  3
+      '## Active Work\0a'
+    %^  cat  3
+      '- [ ] **a** [S-a4f2]\0a  Blocked on [S-b91c].\0a'
+    '- [ ] **b** [S-b91c]\0a  new b'
+  =/  want=@t
+    %^  cat  3
+      '## Active Work\0a'
+    %^  cat  3
+      '- [ ] **a** [S-a4f2]\0a  Blocked on [S-b91c].\0a'
+    %^  cat  3
+      '- [x] **b** [S-b91c]\0a  new b\0a'
+    '- [x] ask Bob about [S-a4f2] tomorrow\0a\0a## Notes\0amine'
+  =/  r1=@t  (journal-fold:lo own new)
+  =/  r2=@t  (journal-fold:lo r1 new)
+  ;:  weld
+    (expect-eq !>(want) !>(r1))
+    (expect-eq !>(want) !>(r2))
+  ==
+::  indented owner notes (at top of Active Work or as a second line under
+::  a managed item) and owner paragraphs stay separated by a blank line
+::  and survive repeated folds without being eaten as continuations.
+++  test-fold-active-indented-owner-notes
+  =/  own=@t
+    %^  cat  3
+      '## Active Work\0a  top indented note\0a'
+    %^  cat  3
+      '- [ ] **a** [S-a4f2]\0a  old desc\0a  my annotation under a\0a'
+    'plain owner note\0a\0a## Notes\0amine'
+  =/  new=@t
+    '## Active Work\0a- [ ] **a** [S-a4f2]\0a  new desc'
+  =/  want=@t
+    %^  cat  3
+      '## Active Work\0a- [ ] **a** [S-a4f2]\0a  new desc\0a\0a'
+    '  top indented note\0a  my annotation under a\0aplain owner note\0a\0a## Notes\0amine'
+  =/  r1=@t  (journal-fold:lo own new)
+  =/  r2=@t  (journal-fold:lo r1 new)
+  ;:  weld
+    (expect-eq !>(want) !>(r1))
+    (expect-eq !>(want) !>(r2))
+  ==
+::  uppercase [X] and uppercase hex [S-A4F2] inside Active Work match
+::  and normalize to [x], idempotently across folds.
+++  test-fold-active-uppercase-hex-and-x
+  =/  own=@t  '## Active Work\0a- [X] **a** (`b1`, active) [S-A4F2]\0a  old\0a\0a## Schedule\0a10am sync'
+  =/  new=@t  '## Active Work\0a- [ ] **a** (`b1`, cleared) [S-a4f2]\0a  new\0a\0a## Schedule\0aignored'
+  =/  want=@t  '## Active Work\0a- [x] **a** (`b1`, cleared) [S-a4f2]\0a  new\0a\0a## Schedule\0a10am sync'
+  =/  r1=@t  (journal-fold:lo own new)
+  =/  r2=@t  (journal-fold:lo r1 new)
+  ;:  weld
+    (expect-eq !>(want) !>(r1))
+    (expect-eq !>(want) !>(r2))
+  ==
+::  Active Work placed above Today: new [T<n>] still lands right after
+::  existing [T<n>] lines inside Today.
+++  test-fold-active-above-today
+  =/  own=@t
+    '# Brief\0a\0a## Active Work\0a- [ ] **a** [S-a4f2]\0a  old\0a\0a## Today\0a- [ ] Call Sam [T1]\0a\0a## Notes\0amine'
+  =/  new=@t
+    '# Brief\0a\0a## Active Work\0a- [ ] **a** [S-a4f2]\0a  new\0a\0a## Today\0a- [ ] Call Sam [T1]\0a- [ ] Email Bob [T2]'
+  =/  want=@t
+    '# Brief\0a\0a## Active Work\0a- [ ] **a** [S-a4f2]\0a  new\0a\0a## Today\0a- [ ] Call Sam [T1]\0a- [ ] Email Bob [T2]\0a\0a## Notes\0amine'
+  ;:  weld
+    (expect-eq !>(want) !>((journal-fold:lo own new)))
+    (expect-eq !>(want) !>((journal-fold:lo want new)))
+  ==
+::  CRLF in Active Work on either side folds as LF and is idempotent
 ++  test-fold-active-crlf
   =/  own=@t  '## Active Work\0d\0a- [x] **a** [S-a4f2]\0d\0a  old\0d\0a\0d\0a## Notes\0d\0amine'
   =/  new=@t  '## Active Work\0d\0a- [ ] **a** (cleared) [S-a4f2]\0d\0a  new\0d\0a'
   =/  want=@t  '## Active Work\0a- [x] **a** (cleared) [S-a4f2]\0a  new\0a\0a## Notes\0amine'
-  (expect-eq !>(want) !>((journal-fold:lo own new)))
+  =/  r1=@t  (journal-fold:lo own new)
+  ;:  weld
+    (expect-eq !>(want) !>(r1))
+    (expect-eq !>(want) !>((journal-fold:lo r1 new)))
+  ==
 ::  journal-next: unedited pages rewrite whole with a stored hash; once
-::  edited, refresh #1 folds and clears the hash so refresh #2 and #3
-::  keep folding instead of wiping owner edits.
+::  edited, refresh #1 folds and clears the hash so refresh #2 keeps
+::  folding; when Orrery absorbs the edit (folded == fresh), the hash
+::  re-arms; an existing page with last=~ also folds safely.
 ++  test-journal-next-multi-refresh
   =/  b0=@t  '# Brief, 2026-12-16\0a\0a## Active Work\0a- [ ] **a** (`m`, active) [S-a4f2]\0a  Status: s0'
   =/  b1=@t  '# Brief, 2026-12-16\0a\0a## Active Work\0a- [ ] **a** (`m`, active) [S-a4f2]\0a  Status: s1'
@@ -245,6 +335,12 @@
   =/  s2  (journal-next:lo hash.s1 `edited b2)
   ::  refresh #2 (owner made no further edits) MUST keep folding
   =/  s3  (journal-next:lo hash.s2 `body.s2 b3)
+  ::  owner only ticked [S-a4f2]; once Orrery absorbs the tick (folded == fresh), hash re-arms
+  =/  tick-only=@t  '# Brief, 2026-12-16\0a\0a## Active Work\0a- [x] **a** (`m`, active) [S-a4f2]\0a  Status: s1'
+  =/  b-closed=@t   '# Brief, 2026-12-16\0a\0a## Active Work\0a- [x] **a** (`m`, cleared) [S-a4f2]\0a  Status: done'
+  =/  sa  (journal-next:lo hash.s1 `tick-only b-closed)
+  ::  existing page with last=~ folds instead of overwriting
+  =/  sb  (journal-next:lo ~ `edited b2)
   =/  want2=@t
     '# Brief, 2026-12-16\0a\0a## Active Work\0a- [x] **a** (`m`, cleared) [S-a4f2]\0a  Status: s2\0a- [ ] **b** [S-b91c]\0a  Status: new\0a- [ ] my queued item\0a\0a## Notes\0akeep this note'
   =/  want3=@t
@@ -258,6 +354,10 @@
     (expect-eq !>(~) !>(hash.s2))
     (expect-eq !>(want3) !>(body.s3))
     (expect-eq !>(~) !>(hash.s3))
+    (expect-eq !>(b-closed) !>(body.sa))
+    (expect-eq !>(`(sham b-closed)) !>(hash.sa))
+    (expect-eq !>(want2) !>(body.sb))
+    (expect-eq !>(~) !>(hash.sb))
   ==
 ::  map-body: orrery's map.json as the orrery/map page body
 ++  map-head

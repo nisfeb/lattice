@@ -15308,11 +15308,11 @@
   =/  tx=(unit json)  (~(get by p.j) 'text')
   ?.  ?&(?=([~ %s *] at) ?=([~ %s *] tx))  ~
   `[p.u.at p.u.tx]
-::  +read-journal-synced: the day -> [last-synced `at`, hash of the body
-::  the mirror last wrote] map, the root json grub /journal-synced.json.
-::  A value is {"at": .., "hash": "0v.."}, or a bare `at` string as an
-::  older lattice wrote it (no hash: the page is taken as edited). Empty
-::  when absent or not an object.
+::  +read-journal-synced: the day -> [last-synced `at`, hash of the raw
+::  unmodified body the mirror wrote] map, the root json grub
+::  /journal-synced.json. A value is {"at": .., "raw-hash": "0v.."}, or
+::  an older entry without "raw-hash" (no hash: the page is taken as
+::  edited and folded safely). Empty when absent or not an object.
 ::
 ++  read-journal-synced
   =/  m  (fiber:fiber:nexus ,(map @t [at=@t hash=(unit @uv)]))
@@ -15331,7 +15331,7 @@
   ?.  ?=([%o *] v)  ~
   =/  a=(unit json)  (~(get by p.v) 'at')
   ?.  ?=([~ %s *] a)  ~
-  =/  h=(unit json)  (~(get by p.v) 'hash')
+  =/  h=(unit json)  (~(get by p.v) 'raw-hash')
   `[k p.u.a ?.(?=([~ %s *] h) ~ (slaw %uv p.u.h))]
 ::  +write-journal-synced: persist the map as the root json grub.
 ::
@@ -15349,7 +15349,7 @@
     %-  pairs:enjs:format
     %+  weld  ~[['at' s+at]]
     ^-  (list [@t json])
-    ?~(hash ~ ~[['hash' s+(scot %uv u.hash)]])
+    ?~(hash ~ ~[['raw-hash' s+(scot %uv u.hash)]])
   (put-file (rf up / %'journal-synced.json') [/ %json] jon)
 ::  +peer-base-cached: +peer-base, remembered. The probe asks the peer for
 ::  its /pub/index to learn which layout it runs: a remote round trip, and
