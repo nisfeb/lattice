@@ -542,6 +542,7 @@ function makeEnv(opts = {}) {
   const clearwebBar = hoonArm(appHoon, 'clearweb-bar');
   const forumDoc = hoonArm(appHoon, 'forum-doc');
   const renderPageTitled = hoonArm(appHoon, 'render-page-titled');
+  const renderPageChrome = hoonArm(appHoon, 'render-page-chrome');
   const renderBrowserPage = hoonArm(appHoon, 'render-browser-page');
 
   check('app.hoon imports, lays, serves, versions, and SW-caches ui-app/topbar.js',
@@ -560,7 +561,8 @@ function makeEnv(opts = {}) {
 
   check('app.hoon gates +forum-doc topbar slot on authed and mounts it in owner reader/browser views',
     forumDoc.includes('?:(authed grubbery-topbar-slot "")')
-      && /<\/head><body>"\s+grubbery-topbar-slot/.test(renderPageTitled)
+      && renderPageTitled.includes('render-page-chrome')
+      && /<\/head><body>"\s+grubbery-topbar-slot/.test(renderPageChrome)
       && /<body class=\\"bp\\">"\s+grubbery-topbar-slot/.test(renderBrowserPage));
 
   check('app.hoon adds desktop @media(pointer:fine) button sizing across bar, clearweb, comments, home, settings, marks, browser page',
@@ -575,7 +577,7 @@ function makeEnv(opts = {}) {
       && /\.bmops button\{min-height:24px;padding:2px 7px/.test(hoonArm(appHoon, 'marks-css')));
 
   check('app.hoon keeps .hamw as the last control inside form.bar (ui-navbar invariant)',
-    /nav-hamburger\s+"<\/form><main>"/.test(renderPageTitled)
+    /nav-hamburger\s+"<\/form><main>"/.test(renderPageChrome)
       && /nav-hamburger\s+"<\/form>"\s+"<main><iframe/.test(renderBrowserPage));
 
   check('24-tools.js hides .gtb-host and grubbery-topbar inside editor iframes',
