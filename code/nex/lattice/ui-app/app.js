@@ -3339,6 +3339,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     toolShown = t ? t.key : null;
     $('docarea').hidden = !!t;
     const open = allTabs();
+    if (open.some((x) => x.kind === 'tool' && x.key === FRAME_KEYS.forum)) revealForum();
     for (const f of allFrames())
       if (!open.some((x) => x.kind === 'tool' && x.key === f.dataset.tool)) {
         delete frameTitles[f.dataset.tool];
@@ -3755,11 +3756,12 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (found) return openIn('page', key, { ev });
     const existing = allTabs().find((t) => t.kind === 'page' && !t.key && t.start === key);
     if (existing) {
-      await tabTo(existing);
-      if (src && src.focus) src.focus();
+      const ok = await switchTab(existing.id);
+      if (ok !== false && src && src.focus) src.focus();
       return;
     }
-    await openIn('page', '', { ev });
+    const ok = await openIn('page', '', { ev });
+    if (ok === false) return;
     if (activeTab && activeTab.kind === 'page' && !activeTab.key && current === null) {
       activeTab.start = key;
       startNamed(key);
@@ -11106,7 +11108,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     <section class="aclold aclsec" id="aclold" hidden aria-labelledby="acloldh">
       <div class="aclsec-h">
         <h3 id="acloldh">Legacy sharing groups</h3>
-        <p class="aclnote">Older ship-level groups that lattice cannot edit. Your shares are already in the groups above; remove these on the Peers page when no longer needed.</p>
+        <p class="aclnote">Older ship-level groups that lattice cannot edit. Your shares are already in the groups above. Remove these on the Peers page when no longer needed.</p>
       </div>
       <div id="acloldlist"></div>
     </section>
@@ -11137,7 +11139,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (!permsLoaded) loadPerms(); else renderAcl();
     loadBans();
     renderPublished();
-    loadAsks(false).then(renderAsks);
+    loadAsks().then(renderAsks);
   };
 
   function renderPublished() {
@@ -11336,9 +11338,13 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       perm.type = 'button';
       perm.className = 'acl-perm ' + (gr.edit ? 'is-edit' : 'is-read');
       perm.textContent = gr.edit ? 'Edit' : 'Read';
+      const labelName = disp(gr.path);
       perm.title = gr.edit ? 'Switch to read-only' : 'Allow editing';
+      perm.setAttribute('aria-label', (gr.edit ? 'Edit access to ' : 'Read access to ') + labelName);
+      perm.setAttribute('aria-pressed', String(gr.edit));
       perm.onclick = () => {
         if (gr.edit) {
+          if (!g.peek.includes(gr.path)) g.peek.push(gr.path);
           g.make = g.make.filter((x) => x !== gr.path);
         } else {
           if (!g.peek.includes(gr.path)) g.peek.push(gr.path);
@@ -11471,6 +11477,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
 
   let banned = [];
+  let bansAutoOpened = false;
   async function loadBans() {
     try {
       const r = await fetch(api + '/banlist');
@@ -11486,7 +11493,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const bn = $('aclbann');
     if (bn) { bn.textContent = String(banned.length); bn.hidden = !banned.length; }
     const det = $('aclbans');
-    if (det && banned.length) det.open = true;
+    if (det && banned.length && !bansAutoOpened) { det.open = true; bansAutoOpened = true; }
     if (!banned.length) {
       const e = document.createElement('span');
       e.className = 'aclnote';
@@ -11567,30 +11574,35 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   let cmGen = 0;
   let cmLoaded = false;
   let cmCommentsLoaded = false;
+  let cmCommentsGen = 0;
   let cmCommentsFly = null;
-  async function loadComments() {
-    if (cmCommentsFly) return cmCommentsFly;
+  async function loadComments(force = false) {
+    if (!force && cmCommentsFly) return cmCommentsFly;
+    const gen = ++cmCommentsGen;
     const host = $('cmlist');
     if (host && !host.childElementCount) {
       host.className = 'aclempty';
       host.textContent = 'loading\u2026';
     }
-    cmCommentsFly = (async () => {
+    const p = (async () => {
       let d = null;
       try {
         const r = await busyFetch(api + '/comments-inbox');
+        if (gen !== cmCommentsGen) return;
         if (!r.ok) { st('comments failed' + await errText(r), false); return; }
         d = await r.json();
-      } catch { st('comments failed', false); return; }
+      } catch { if (gen === cmCommentsGen) st('comments failed', false); return; }
+      if (gen !== cmCommentsGen) return;
       inbox = d.items || [];
       cmCommentsLoaded = true;
       renderComments(d.total || inbox.length);
-    })().finally(() => { cmCommentsFly = null; });
-    return cmCommentsFly;
+    })().finally(() => { if (cmCommentsFly === p) cmCommentsFly = null; });
+    cmCommentsFly = p;
+    return p;
   }
 
   function renderComments(total, {
-    host = $('cmlist'), items = inbox, sum = $('cmsum'), reload = loadComments,
+    host = $('cmlist'), items = inbox, sum = $('cmsum'), reload = () => loadComments(true),
     empty = 'No comments. They are opt-in per page: switch them on in a '
       + 'page\'s Page tab.',
     pageLink = true,
@@ -11656,12 +11668,12 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
 
   let ibTab = null;
-  let ibUserPicked = false;
+  let ibPickGen = 0;
   let held = [];
   let acts = [];
   const ago = (ms) => new Date(ms).toLocaleString();
 
-  function ibShow(tab) {
+  function ibShow(tab, { fetchCm = true } = {}) {
     ibTab = tab;
     for (const b of document.querySelectorAll('#cmwrap .ibtabs button')) {
       b.setAttribute('aria-selected', String(b.dataset.ib === tab));
@@ -11675,13 +11687,15 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     else if (tab === 'act') {
       const n = acts.filter((a) => !a.read).length;
       sum.textContent = n ? n + ' unread' : '';
-    } else {
-      if (!cmCommentsLoaded && !cmCommentsFly) loadComments();
-      else renderComments(inbox.length);
-    }
+    } else if (!cmCommentsLoaded) {
+      const host = $('cmlist');
+      if (host && !host.childElementCount) ibEmpty(host, 'loading\u2026');
+      sum.textContent = '';
+      if (fetchCm && !cmCommentsFly) loadComments();
+    } else renderComments(inbox.length);
   }
   for (const b of document.querySelectorAll('#cmwrap .ibtabs button')) {
-    b.onclick = () => { ibUserPicked = true; ibShow(b.dataset.ib); };
+    b.onclick = () => { ibPickGen++; ibShow(b.dataset.ib); };
   }
 
   function ibCard(author, label, onLabel, body, when) {
@@ -11756,10 +11770,11 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   async function loadHeld() {
     try {
       const r = await busyFetch(api + '/held-comments');
-      if (!r.ok) { st('held comments failed' + await errText(r), false); return; }
+      if (!r.ok) { st('held comments failed' + await errText(r), false); return false; }
       held = (await r.json()).items || [];
-    } catch { st('held comments failed', false); return; }
+    } catch { st('held comments failed', false); return false; }
     renderHeld();
+    return true;
   }
 
   const actLabel = (a) => {
@@ -11820,11 +11835,12 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
 
   async function loadActivity() {
     try {
-      const [r] = await Promise.all([busyFetch(api + '/notify'), loadAsks(false)]);
-      if (!r.ok) { st('activity failed' + await errText(r), false); return; }
+      const [r] = await Promise.all([busyFetch(api + '/notify'), loadAsks()]);
+      if (!r.ok) { st('activity failed' + await errText(r), false); return false; }
       acts = (await r.json()).items || [];
-    } catch { st('activity failed', false); return; }
+    } catch { st('activity failed', false); return false; }
     renderActivity();
+    return true;
   }
   $('ibreadall').onclick = async () => {
     if (!(await markRead('all=1'))) return;
@@ -11859,14 +11875,18 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
 
   async function cmLoad() {
     const gen = ++cmGen;
+    const prevTab = ibTab;
+    const pickAt = ibPickGen;
     if (!cmLoaded) {
       for (const id of ['ibheld', 'ibact']) {
         const el = $(id);
         if (el && !el.childElementCount) ibEmpty(el, 'loading\u2026');
       }
     }
-    ibShow(ibUserPicked && ibTab ? ibTab : (held.length ? 'held' : 'act'));
-    let combined = false;
+    ibShow(prevTab || (held.length ? 'held' : 'act'), { fetchCm: false });
+    let ok = false;
+    let fallback = false;
+    let inboxErr = null;
     try {
       const r = await busyFetch(api + '/inbox');
       if (r && r.ok) {
@@ -11881,18 +11901,29 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
         renderHeld();
         renderActivity();
         renderAsks();
-        combined = true;
+        ok = true;
+      } else if (r && r.status === 404) {
+        fallback = true;
+      } else {
+        inboxErr = r;
       }
-    } catch {}
-    if (!combined) {
-      await Promise.all([loadHeld(), loadActivity()]);
+    } catch { inboxErr = null; }
+    if (fallback) {
+      const [heldOk, actOk] = await Promise.all([loadHeld(), loadActivity()]);
       if (gen !== cmGen) return;
+      ok = heldOk && actOk;
+    } else if (!ok) {
+      if (gen !== cmGen) return;
+      st('inbox failed' + await errText(inboxErr), false);
     }
-    cmLoaded = true;
-    ibShow(ibUserPicked && ibTab ? ibTab : (held.length ? 'held' : 'act'));
-    paintUnread(held.length + acts.filter((a) => !a.read).length);
-    badgeAt = Date.now();
-    loadComments();
+    if (ok) {
+      cmLoaded = true;
+      paintUnread(held.length + acts.filter((a) => !a.read).length);
+      badgeAt = Date.now();
+    }
+    const targetTab = ibPickGen !== pickAt ? ibTab : (prevTab || (held.length ? 'held' : 'act'));
+    ibShow(targetTab, { fetchCm: false });
+    loadComments(true);
   }
   $('cmreload').onclick = () => { cmCommentsLoaded = false; cmLoad(); };
 
@@ -11901,9 +11932,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   const SHARE_KINDS = new Set(['share', 'reshare', 'unshare', 'asked']);
   let askPend = [];
   let askSent = [];
-  async function loadAsks(bg = false) {
+  async function loadAsks() {
     try {
-      const r = await (bg ? bgFetch : fetch)(api + '/access-requests');
+      const r = await fetch(api + '/access-requests');
       if (!r.ok) return false;
       const d = await r.json();
       askPend = d.pending || [];

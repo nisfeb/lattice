@@ -4009,20 +4009,7 @@
       [%'GET' %access-requests]
     ;<  st=asks:ls  bind:m  (read-asks up)
     ;<  se=sent:ls  bind:m  (read-sent up)
-    =/  row
-      |=  [k=@t r=ask-req:ls]
-      %-  pairs:enjs:format
-      :~  [k s+(scot %p who.r)]
-          ['path' s+(spat pax.r)]
-          ['name' s+(share-name:ls pax.r)]
-          ['note' s+note.r]
-          ['when' (numb:enjs:format (rise-da-ms when.r))]
-      ==
-    %+  send-json  eyre-id
-    %-  pairs:enjs:format
-    :~  ['pending' a+(turn pend.st (cury row 'ship'))]
-        ['sent' a+(turn out.se (cury row 'host'))]
-    ==
+    (send-json eyre-id (asks-json st se))
   ::  ask a host for edit on a page or folder it shares with us read-only.
   ::  The note is the body. The poke must be acked, and the host must
   ::  say it takes asks (/pub/access): an older lattice acks and drops
@@ -4861,18 +4848,7 @@
       [%'GET' %held-comments]
     ;<  held=(list [pax=path id=@ta c=comment:lc])  bind:m  notify-held
     %+  send-json  eyre-id
-    %-  pairs:enjs:format
-    :~  :-  'items'
-        :-  %a
-        %+  turn  held
-        |=  [pax=path id=@ta c=comment:lc]
-        %-  pairs:enjs:format
-        :~  ['page' s+(crip (pax-str pax))]  ['id' s+id]
-            ['author' s+(scot %p author.c)]
-            ['when' (numb:enjs:format (rise-da-ms when.c))]
-            ['body' s+body.c]
-        ==
-    ==
+    (pairs:enjs:format ~[['items' (held-json held)]])
       ::  owner: the activity items, newest first, each with its read state
       [%'GET' %notify]
     ;<  items=(list [id=@ta i=item:ln])  bind:m  notify-items
@@ -4880,18 +4856,7 @@
     %+  send-json  eyre-id
     %-  pairs:enjs:format
     :~  ['unread' (numb:enjs:format (unread:ln sn items))]
-        :-  'items'
-        :-  %a
-        %+  turn  (newest-first:ln items)
-        |=  [id=@ta i=item:ln]
-        %-  pairs:enjs:format
-        :~  ['id' s+id]  ['kind' s+kind.i]
-            ['when' (numb:enjs:format (rise-da-ms when.i))]
-            ['who' s+(scot %p who.i)]  ['host' s+(scot %p host.i)]
-            ['where' s+where.i]  ['post' (numb:enjs:format post.i)]
-            ['title' s+title.i]  ['body' s+body.i]
-            ['read' b+(is-read:ln sn id i)]
-        ==
+        ['items' (notify-items-json sn items)]
     ==
       ::  owner: fast combined inbox payload (held, activity, edit asks) in one
       ::  pier round-trip so opening Inbox does not serialize three separate
@@ -4902,45 +4867,12 @@
     ;<  sn=seen:ln  bind:m  notify-seen
     ;<  st=asks:ls  bind:m  (read-asks up)
     ;<  se=sent:ls  bind:m  (read-sent up)
-    =/  ask-row
-      |=  [k=@t r=ask-req:ls]
-      %-  pairs:enjs:format
-      :~  [k s+(scot %p who.r)]
-          ['path' s+(spat pax.r)]
-          ['name' s+(share-name:ls pax.r)]
-          ['note' s+note.r]
-          ['when' (numb:enjs:format (rise-da-ms when.r))]
-      ==
     %+  send-json  eyre-id
     %-  pairs:enjs:format
-    :~  :-  'held'
-        :-  %a
-        %+  turn  held
-        |=  [pax=path id=@ta c=comment:lc]
-        %-  pairs:enjs:format
-        :~  ['page' s+(crip (pax-str pax))]  ['id' s+id]
-            ['author' s+(scot %p author.c)]
-            ['when' (numb:enjs:format (rise-da-ms when.c))]
-            ['body' s+body.c]
-        ==
+    :~  ['held' (held-json held)]
         ['unread' (numb:enjs:format (unread:ln sn items))]
-        :-  'items'
-        :-  %a
-        %+  turn  (newest-first:ln items)
-        |=  [id=@ta i=item:ln]
-        %-  pairs:enjs:format
-        :~  ['id' s+id]  ['kind' s+kind.i]
-            ['when' (numb:enjs:format (rise-da-ms when.i))]
-            ['who' s+(scot %p who.i)]  ['host' s+(scot %p host.i)]
-            ['where' s+where.i]  ['post' (numb:enjs:format post.i)]
-            ['title' s+title.i]  ['body' s+body.i]
-            ['read' b+(is-read:ln sn id i)]
-        ==
-        :-  'asks'
-        %-  pairs:enjs:format
-        :~  ['pending' a+(turn pend.st (cury ask-row 'ship'))]
-            ['sent' a+(turn out.se (cury ask-row 'host'))]
-        ==
+        ['items' (notify-items-json sn items)]
+        ['asks' (asks-json st se)]
     ==
       ::  owner: mark one activity item read (id=), or all of them (all=1)
       [%'POST' %notify-read]
@@ -10718,6 +10650,51 @@
   ;<  cv=view:nexus  bind:m  (peek:fio (rv up /comments-held) ~)
   ?.  ?=([%ball *] cv)  (pure:m ~)
   (pure:m (held-sorted:ln (comment-walk ball.cv ~)))
+::  +held-json: encode held comet comments for /held-comments and /inbox
+++  held-json
+  |=  held=(list [pax=path id=@ta c=comment:lc])
+  ^-  json
+  :-  %a
+  %+  turn  held
+  |=  [pax=path id=@ta c=comment:lc]
+  %-  pairs:enjs:format
+  :~  ['page' s+(crip (pax-str pax))]  ['id' s+id]
+      ['author' s+(scot %p author.c)]
+      ['when' (numb:enjs:format (rise-da-ms when.c))]
+      ['body' s+body.c]
+  ==
+::  +notify-items-json: encode activity items newest-first for /notify and /inbox
+++  notify-items-json
+  |=  [sn=seen:ln items=(list [id=@ta i=item:ln])]
+  ^-  json
+  :-  %a
+  %+  turn  (newest-first:ln items)
+  |=  [id=@ta i=item:ln]
+  %-  pairs:enjs:format
+  :~  ['id' s+id]  ['kind' s+kind.i]
+      ['when' (numb:enjs:format (rise-da-ms when.i))]
+      ['who' s+(scot %p who.i)]  ['host' s+(scot %p host.i)]
+      ['where' s+where.i]  ['post' (numb:enjs:format post.i)]
+      ['title' s+title.i]  ['body' s+body.i]
+      ['read' b+(is-read:ln sn id i)]
+  ==
+::  +asks-json: encode pending and sent edit access requests for /access-requests and /inbox
+++  asks-json
+  |=  [st=asks:ls se=sent:ls]
+  ^-  json
+  =/  row
+    |=  [k=@t r=ask-req:ls]
+    %-  pairs:enjs:format
+    :~  [k s+(scot %p who.r)]
+        ['path' s+(spat pax.r)]
+        ['name' s+(share-name:ls pax.r)]
+        ['note' s+note.r]
+        ['when' (numb:enjs:format (rise-da-ms when.r))]
+    ==
+  %-  pairs:enjs:format
+  :~  ['pending' a+(turn pend.st (cury row 'ship'))]
+      ['sent' a+(turn out.se (cury row 'host'))]
+  ==
 ::  +forum-reply-tell: a comment by `src` landed on `post` of a board we
 ::  host. Each author it replies to hears of it (+reply-targets:ln): we
 ::  file an activity item, and a planet or moon is poked a reply note on

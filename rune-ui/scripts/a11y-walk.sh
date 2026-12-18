@@ -54,14 +54,14 @@ if [ -n "${A11Y_SHIP:-}" ]; then
     for e in "$@"; do ev="$ev${ev:+, }{\"t\": $t, ${e#\{}"; t=$((t + 3)); done
     echo "{\"events\": [$ev]}" > "$out/walk.script"
     XDG_CONFIG_HOME="$out/cfg-ship" timeout 120 "$bin" --theme dark --scale 1 --size 1100x1800 --script "$out/walk.script" --tree "$out/walk-ship-$name.json" --at $((t + 3)) 2>&1 | grep -v '^rune:' | sed "s/^/ship-$name: /"; }
-  ship boards "$(tap forum-open)"
-  ship board-new "$(tap forum-open)" "$(tap board-new)"
-  ship notes "$(tap forum-open)" "$(tap notes-open)"
-  ship board "$(tap forum-open)" "$(tap board-modt)"
-  ship board-edit "$(tap forum-open)" "$(tap board-modt)" "$(tap board-edit)"
-  ship board-mod "$(tap forum-open)" "$(tap board-modt)" "$(tap board-mod)"
-  ship thread-new "$(tap forum-open)" "$(tap board-modt)" "$(tap forum-new)"
-  ship thread "$(tap forum-open)" "$(tap board-modt)" "$(tap post-1)"
+  ship boards "$(tap settings-open)" "$(tap show-forum)" "$(tap forum-open)"
+  ship board-new "$(tap settings-open)" "$(tap show-forum)" "$(tap forum-open)" "$(tap board-new)"
+  ship notes "$(tap settings-open)" "$(tap show-forum)" "$(tap forum-open)" "$(tap notes-open)"
+  ship board "$(tap settings-open)" "$(tap show-forum)" "$(tap forum-open)" "$(tap board-modt)"
+  ship board-edit "$(tap settings-open)" "$(tap show-forum)" "$(tap forum-open)" "$(tap board-modt)" "$(tap board-edit)"
+  ship board-mod "$(tap settings-open)" "$(tap show-forum)" "$(tap forum-open)" "$(tap board-modt)" "$(tap board-mod)"
+  ship thread-new "$(tap settings-open)" "$(tap show-forum)" "$(tap forum-open)" "$(tap board-modt)" "$(tap forum-new)"
+  ship thread "$(tap settings-open)" "$(tap show-forum)" "$(tap forum-open)" "$(tap board-modt)" "$(tap post-1)"
   ship settings "$(tap settings-open)"
   ship address "$(tap browser-open)" "$(tap browser-address)" '{"type": "type", "text": "~zod/udir/"}' '{"type": "key", "name": "Enter"}'
 fi

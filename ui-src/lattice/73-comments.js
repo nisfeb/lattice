@@ -35,33 +35,38 @@
   let cmGen = 0;
   let cmLoaded = false;
   let cmCommentsLoaded = false;
+  let cmCommentsGen = 0;
   let cmCommentsFly = null;
-  async function loadComments() {
-    if (cmCommentsFly) return cmCommentsFly;
+  async function loadComments(force = false) {
+    if (!force && cmCommentsFly) return cmCommentsFly;
+    const gen = ++cmCommentsGen;
     const host = $('cmlist');
     if (host && !host.childElementCount) {
       host.className = 'aclempty';
       host.textContent = 'loading\u2026';
     }
-    cmCommentsFly = (async () => {
+    const p = (async () => {
       let d = null;
       try {
         const r = await busyFetch(api + '/comments-inbox');
+        if (gen !== cmCommentsGen) return;
         if (!r.ok) { st('comments failed' + await errText(r), false); return; }
         d = await r.json();
-      } catch { st('comments failed', false); return; }
+      } catch { if (gen === cmCommentsGen) st('comments failed', false); return; }
+      if (gen !== cmCommentsGen) return;
       inbox = d.items || [];
       cmCommentsLoaded = true;
       renderComments(d.total || inbox.length);
-    })().finally(() => { cmCommentsFly = null; });
-    return cmCommentsFly;
+    })().finally(() => { if (cmCommentsFly === p) cmCommentsFly = null; });
+    cmCommentsFly = p;
+    return p;
   }
 
   // The inbox by default. The Comments tab (76-outline.js) passes one
   // page's share of it, its own host and empty line, and its own reload,
   // and leaves out the page link, which would only point at itself.
   function renderComments(total, {
-    host = $('cmlist'), items = inbox, sum = $('cmsum'), reload = loadComments,
+    host = $('cmlist'), items = inbox, sum = $('cmsum'), reload = () => loadComments(true),
     // say WHY it might be empty. Comments are opt-in per page, so "none yet"
     // and "never enabled anywhere" look identical and mean different things
     empty = 'No comments. They are opt-in per page: switch them on in a '
@@ -140,12 +145,12 @@
   // the ship, so every tab and device agrees. Comments: every comment, with
   // remove, as before.
   let ibTab = null;
-  let ibUserPicked = false;
+  let ibPickGen = 0;
   let held = [];
   let acts = [];
   const ago = (ms) => new Date(ms).toLocaleString();
 
-  function ibShow(tab) {
+  function ibShow(tab, { fetchCm = true } = {}) {
     ibTab = tab;
     for (const b of document.querySelectorAll('#cmwrap .ibtabs button')) {
       b.setAttribute('aria-selected', String(b.dataset.ib === tab));
@@ -159,13 +164,15 @@
     else if (tab === 'act') {
       const n = acts.filter((a) => !a.read).length;
       sum.textContent = n ? n + ' unread' : '';
-    } else {
-      if (!cmCommentsLoaded && !cmCommentsFly) loadComments();
-      else renderComments(inbox.length);
-    }
+    } else if (!cmCommentsLoaded) {
+      const host = $('cmlist');
+      if (host && !host.childElementCount) ibEmpty(host, 'loading\u2026');
+      sum.textContent = '';
+      if (fetchCm && !cmCommentsFly) loadComments();
+    } else renderComments(inbox.length);
   }
   for (const b of document.querySelectorAll('#cmwrap .ibtabs button')) {
-    b.onclick = () => { ibUserPicked = true; ibShow(b.dataset.ib); };
+    b.onclick = () => { ibPickGen++; ibShow(b.dataset.ib); };
   }
 
   function ibCard(author, label, onLabel, body, when) {
@@ -240,10 +247,11 @@
   async function loadHeld() {
     try {
       const r = await busyFetch(api + '/held-comments');
-      if (!r.ok) { st('held comments failed' + await errText(r), false); return; }
+      if (!r.ok) { st('held comments failed' + await errText(r), false); return false; }
       held = (await r.json()).items || [];
-    } catch { st('held comments failed', false); return; }
+    } catch { st('held comments failed', false); return false; }
     renderHeld();
+    return true;
   }
 
   // where an activity item points: a page of ours, a thread on a board we
@@ -309,13 +317,14 @@
 
   async function loadActivity() {
     try {
-      // the asks waiting on us too, so an ask's card offers approve and
-      // deny only while it waits (foreground fetch, never bgFetch)
-      const [r] = await Promise.all([busyFetch(api + '/notify'), loadAsks(false)]);
-      if (!r.ok) { st('activity failed' + await errText(r), false); return; }
+      // Fetch asks alongside activity on the foreground lane so an ask card
+      // offers approve and deny only while it waits.
+      const [r] = await Promise.all([busyFetch(api + '/notify'), loadAsks()]);
+      if (!r.ok) { st('activity failed' + await errText(r), false); return false; }
       acts = (await r.json()).items || [];
-    } catch { st('activity failed', false); return; }
+    } catch { st('activity failed', false); return false; }
     renderActivity();
+    return true;
   }
   $('ibreadall').onclick = async () => {
     if (!(await markRead('all=1'))) return;
@@ -369,14 +378,18 @@
   // so it never blocks Activity or Held on the single-threaded pier.
   async function cmLoad() {
     const gen = ++cmGen;
+    const prevTab = ibTab;
+    const pickAt = ibPickGen;
     if (!cmLoaded) {
       for (const id of ['ibheld', 'ibact']) {
         const el = $(id);
         if (el && !el.childElementCount) ibEmpty(el, 'loading\u2026');
       }
     }
-    ibShow(ibUserPicked && ibTab ? ibTab : (held.length ? 'held' : 'act'));
-    let combined = false;
+    ibShow(prevTab || (held.length ? 'held' : 'act'), { fetchCm: false });
+    let ok = false;
+    let fallback = false;
+    let inboxErr = null;
     try {
       const r = await busyFetch(api + '/inbox');
       if (r && r.ok) {
@@ -391,18 +404,29 @@
         renderHeld();
         renderActivity();
         renderAsks();
-        combined = true;
+        ok = true;
+      } else if (r && r.status === 404) {
+        fallback = true;
+      } else {
+        inboxErr = r;
       }
-    } catch {}
-    if (!combined) {
-      await Promise.all([loadHeld(), loadActivity()]);
+    } catch { inboxErr = null; }
+    if (fallback) {
+      const [heldOk, actOk] = await Promise.all([loadHeld(), loadActivity()]);
       if (gen !== cmGen) return;
+      ok = heldOk && actOk;
+    } else if (!ok) {
+      if (gen !== cmGen) return;
+      st('inbox failed' + await errText(inboxErr), false);
     }
-    cmLoaded = true;
-    ibShow(ibUserPicked && ibTab ? ibTab : (held.length ? 'held' : 'act'));
-    paintUnread(held.length + acts.filter((a) => !a.read).length);
-    badgeAt = Date.now();
-    // fetch all-page comments after the fast primary views have painted
-    loadComments();
+    if (ok) {
+      cmLoaded = true;
+      paintUnread(held.length + acts.filter((a) => !a.read).length);
+      badgeAt = Date.now();
+    }
+    const targetTab = ibPickGen !== pickAt ? ibTab : (prevTab || (held.length ? 'held' : 'act'));
+    ibShow(targetTab, { fetchCm: false });
+    // Fetch all-page comments after the fast primary views have painted.
+    loadComments(true);
   }
   $('cmreload').onclick = () => { cmCommentsLoaded = false; cmLoad(); };

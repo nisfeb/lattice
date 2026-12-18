@@ -135,6 +135,7 @@
     toolShown = t ? t.key : null;
     $('docarea').hidden = !!t;
     const open = allTabs();
+    if (open.some((x) => x.kind === 'tool' && x.key === FRAME_KEYS.forum)) revealForum();
     for (const f of allFrames())
       if (!open.some((x) => x.kind === 'tool' && x.key === f.dataset.tool)) {
         delete frameTitles[f.dataset.tool];
@@ -689,8 +690,8 @@
     const d = new Date();
     let key = briefKey(d);
     let found = hasPage(key);
-    // only probe the ship before the first tree dump lands; a new user whose
-    // loaded tree is empty should not pay three sequential 404 round-trips
+    // Only probe the ship before the first tree dump lands. A new user whose
+    // loaded tree is empty should not pay three sequential 404 round-trips.
     if (!nodes.length && !treeLoaded) {
       for (const k of briefForms(d)) {
         const r = await fetch(api + '/page-source?name=' + encodeURIComponent(k)).catch(() => null);
@@ -698,14 +699,16 @@
       }
     }
     if (found) return openIn('page', key, { ev });
-    // if an unsaved tab for today's page is already open, focus it
+    // If an unsaved tab for today's page is already open, switch through the
+    // serialized tab path and focus only if the switch succeeded.
     const existing = allTabs().find((t) => t.kind === 'page' && !t.key && t.start === key);
     if (existing) {
-      await tabTo(existing);
-      if (src && src.focus) src.focus();
+      const ok = await switchTab(existing.id);
+      if (ok !== false && src && src.focus) src.focus();
       return;
     }
-    await openIn('page', '', { ev });
+    const ok = await openIn('page', '', { ev });
+    if (ok === false) return;
     if (activeTab && activeTab.kind === 'page' && !activeTab.key && current === null) {
       activeTab.start = key;
       startNamed(key);

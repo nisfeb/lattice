@@ -195,21 +195,72 @@ const json = (status, body) => ({
       T.ibTab === 'held' && els.ibheld.hidden === false && els['rb-inbox'].dataset.n === '1');
   }
 
-  // User switching tabs while /inbox is in flight is not yanked back when /inbox settles.
+  // User switching tabs while /inbox is in flight is not yanked back when /inbox settles,
+  // and loading placeholder in Comments tab is kept while /comments-inbox is in flight.
   {
     let releaseInbox;
+    let releaseComments;
     const inboxGate = new Promise((r) => { releaseInbox = r; });
-    const { T, tabs } = bootInbox({
+    const commentsGate = new Promise((r) => { releaseComments = r; });
+    const { T, els, tabs, calls } = bootInbox({
       routes: {
         '/inbox': async () => { await inboxGate; return json(200, { held: [], items: [], asks: { pending: [], sent: [] } }); },
-        '/comments-inbox': async () => json(200, { items: [], total: 0 }),
+        '/comments-inbox': async () => { await commentsGate; return json(200, { items: [], total: 0 }); },
       },
     });
     const loadP = T.cmLoad();
     tabs.tabCm.onclick();
+    check('switching to Comments while loading keeps loading placeholder',
+      /loading/.test(els.cmlist.textContent));
     releaseInbox();
     await loadP;
     check('switching tabs mid-load keeps the user on their chosen tab', T.ibTab === 'cm');
+    check('re-entering cmLoad while on Comments still requests /inbox before /comments-inbox',
+      calls.busyFetch[0] === '/apps/lattice/inbox');
+    releaseComments();
+    await new Promise((r) => setTimeout(r, 0));
+  }
+
+  // Non-404 /inbox failure (e.g. 500) does not spam split fallback endpoints and does not paint badge.
+  {
+    const { T, els, calls } = bootInbox({
+      routes: {
+        '/inbox': async () => json(500, { error: 'boom' }),
+        '/comments-inbox': async () => json(200, { items: [], total: 0 }),
+      },
+    });
+    await T.cmLoad();
+    check('500 from /inbox reports error without hammering split fallback routes',
+      !calls.busyFetch.includes('/apps/lattice/held-comments')
+      && !calls.busyFetch.includes('/apps/lattice/notify')
+      && calls.st.some(([m, ok]) => /inbox failed/.test(m) && ok === false));
+    check('500 from /inbox does not overwrite badge', els['rb-inbox'].dataset.n === undefined);
+  }
+
+  // Forced loadComments(true) supersedes an older in-flight comments fetch.
+  {
+    let releaseFirst;
+    let callsN = 0;
+    const firstGate = new Promise((r) => { releaseFirst = r; });
+    const { T, els } = bootInbox({
+      routes: {
+        '/comments-inbox': async () => {
+          callsN++;
+          if (callsN === 1) {
+            await firstGate;
+            return json(200, { items: [{ page: 'stale', id: 'c1', author: '~nec', when: 'old', body: 'deleted' }], total: 1 });
+          }
+          return json(200, { items: [], total: 0 });
+        },
+      },
+    });
+    const p1 = T.loadComments(false);
+    const p2 = T.loadComments(true);
+    await p2;
+    releaseFirst();
+    await p1;
+    check('forced loadComments(true) discards stale earlier response',
+      !els.cmlist.textContent.includes('deleted'));
   }
 }
 
@@ -218,8 +269,8 @@ const json = (status, body) => ({
   const briefSrc = cut(L + '24-tools.js', /const briefForms = [\s\S]*?async function openBrief[\s\S]*?\n {2}\}/, 'openBrief')
     + '\n;this.T = { openBrief, briefKey, briefForms };';
 
-  function bootBrief({ nodes = [], treeLoaded = true, tabs = [], autosave = true } = {}) {
-    const calls = { fetch: [], openIn: [], startNamed: [], tabTo: [], st: [], tabsChanged: 0, focused: 0, replaceState: [] };
+  function bootBrief({ nodes = [], treeLoaded = true, tabs = [], autosave = true, switchOk = true, openOk = true } = {}) {
+    const calls = { fetch: [], openIn: [], startNamed: [], switchTab: [], st: [], tabsChanged: 0, focused: 0, replaceState: [] };
     let activeTab = tabs[0] || null;
     let current = null;
     const ctx = {
@@ -235,13 +286,20 @@ const json = (status, body) => ({
       fetch: async (u) => { calls.fetch.push(u); return json(404, {}); },
       openIn: async (kind, key) => {
         calls.openIn.push([kind, key]);
+        if (!openOk) return false;
         if (key === '') {
-          activeTab = { kind: 'page', key: '', start: null };
+          activeTab = { id: 't' + (tabs.length + 1), kind: 'page', key: '', start: null };
           tabs.push(activeTab);
           current = null;
         }
+        return true;
       },
-      tabTo: async (t) => { calls.tabTo.push(t); activeTab = t; },
+      switchTab: async (id) => {
+        calls.switchTab.push(id);
+        if (!switchOk) return false;
+        activeTab = tabs.find((t) => t.id === id) || activeTab;
+        return true;
+      },
       startNamed: (k) => { calls.startNamed.push(k); },
       tabsChanged: () => { calls.tabsChanged++; },
       st: (m) => { calls.st.push(m); },
@@ -264,10 +322,29 @@ const json = (status, body) => ({
     check('openBrief gives clear non-Orrery status hint with autosave on',
       calls.st[0].includes("Today's note: " + want) && calls.st[0].includes('saves as you write'),
       calls.st[0]);
-    // Clicking Today's page a second time focuses the existing unsaved daily note tab.
+    // Clicking Today's page a second time routes through switchTab without duplicating.
     await T.openBrief({});
-    check('re-clicking Today\'s page focuses existing unsaved tab without duplicating',
-      calls.tabTo.length === 1 && calls.openIn.length === 1 && calls.focused === 2);
+    check('re-clicking Today\'s page switches via switchTab without duplicating',
+      calls.switchTab.length === 1 && calls.switchTab[0] === tabs[0].id
+      && calls.openIn.length === 1 && calls.focused === 2);
+  }
+
+  // Cancelling unsaved prompt on openIn does not wipe current unsaved tab.
+  {
+    const existingUnsaved = { id: 'u1', kind: 'page', key: '', start: null };
+    const { T, calls } = bootBrief({ nodes: [], treeLoaded: true, tabs: [existingUnsaved], openOk: false });
+    await T.openBrief({});
+    check('cancelled openIn does not clobber unsaved page with startNamed',
+      calls.startNamed.length === 0 && existingUnsaved.start === null);
+  }
+
+  // Failed switchTab to existing today tab does not steal focus.
+  {
+    const want = 'journal/' + (() => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); })();
+    const existing = { id: 't1', kind: 'page', key: '', start: want };
+    const { T, calls } = bootBrief({ nodes: [], treeLoaded: true, tabs: [existing], switchOk: false });
+    await T.openBrief({});
+    check('failed switchTab does not steal focus', calls.switchTab.length === 1 && calls.focused === 0);
   }
 
   // Autosave off gives accurate manual-save status hint.
@@ -376,22 +453,33 @@ const json = (status, body) => ({
     && removeLinks[0].title === 'remove /apps/lattice/page/notes/plan'
     && removeLinks[0].textContent === 'notes/plan \u00d7');
 
-  // Toggle Edit -> Read on first grant
+  // Toggle Edit -> Read on first grant, and verify accessible label/pressed state
   const permBtns = card.all('button').filter((b) => b.className.includes('acl-perm'));
-  check('unified grant renders Edit badge for edit grant and Read badge for read grant',
-    permBtns.length === 2 && permBtns[0].textContent === 'Edit' && permBtns[1].textContent === 'Read');
+  check('unified grant renders Edit badge with accessible name and pressed state',
+    permBtns.length === 2 && permBtns[0].textContent === 'Edit' && permBtns[1].textContent === 'Read'
+    && permBtns[0].attrs['aria-label'] === 'Edit access to notes/plan'
+    && permBtns[0].attrs['aria-pressed'] === 'true'
+    && permBtns[1].attrs['aria-pressed'] === 'false');
   permBtns[0].onclick();
   check('clicking Edit badge switches grant to read-only while preserving peek',
     saved.length === 1 && saved[0].make.length === 0 && saved[0].peek.includes('/apps/lattice/page/notes/plan'));
 
+  // Downgrading a make-only grant adds it to peek so read access is not revoked
+  const makeOnly = { name: 'legacy-make', ships: ['~nec'], peek: [], make: ['/apps/lattice/page/notes/only'] };
+  T.setGroups([makeOnly]);
+  T.renderAcl();
+  const makeOnlyBtn = els.aclgrid.kids[0].all('button').find((b) => b.className.includes('acl-perm'));
+  makeOnlyBtn.onclick();
+  check('downgrading a make-only grant adds the path to peek before dropping make',
+    saved.at(-1).make.length === 0 && saved.at(-1).peek.includes('/apps/lattice/page/notes/only'));
+
   // Removing folder grant drops both folder path and its /dir-index bookkeeping line
   removeLinks[1].onclick();
   check('removing folder grant strips both folder path and /dir-index',
-    saved.length === 2
-    && !saved[1].peek.includes('/apps/lattice/page/docs')
-    && !saved[1].peek.includes('/apps/lattice/page/docs/dir-index'));
+    saved.at(-1).peek.indexOf('/apps/lattice/page/docs') === -1
+    && saved.at(-1).peek.indexOf('/apps/lattice/page/docs/dir-index') === -1);
 
-  // Banlist disclosure stays collapsed when empty and opens when non-empty
+  // Banlist disclosure stays collapsed when empty, opens once when non-empty, and stays shut if user closes it
   T.setBans([]);
   T.renderBans();
   check('banned ships disclosure stays collapsed with hidden count when empty',
@@ -400,6 +488,10 @@ const json = (status, body) => ({
   T.renderBans();
   check('banned ships disclosure opens with count badge when ships are banned',
     els.aclbans.open === true && els.aclbann.hidden === false && els.aclbann.textContent === '1');
+  els.aclbans.open = false;
+  T.renderBans();
+  check('banned ships disclosure does not pop back open after user collapses it',
+    els.aclbans.open === false);
 }
 
 check.done();

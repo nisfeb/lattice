@@ -45,7 +45,7 @@
     <section class="aclold aclsec" id="aclold" hidden aria-labelledby="acloldh">
       <div class="aclsec-h">
         <h3 id="acloldh">Legacy sharing groups</h3>
-        <p class="aclnote">Older ship-level groups that lattice cannot edit. Your shares are already in the groups above; remove these on the Peers page when no longer needed.</p>
+        <p class="aclnote">Older ship-level groups that lattice cannot edit. Your shares are already in the groups above. Remove these on the Peers page when no longer needed.</p>
       </div>
       <div id="acloldlist"></div>
     </section>
@@ -83,7 +83,7 @@
     if (!permsLoaded) loadPerms(); else renderAcl();
     loadBans();
     renderPublished();
-    loadAsks(false).then(renderAsks);
+    loadAsks().then(renderAsks);
   };
 
   // ── published pages: every address worth handing out ─────────────────────
@@ -305,9 +305,14 @@
       perm.type = 'button';
       perm.className = 'acl-perm ' + (gr.edit ? 'is-edit' : 'is-read');
       perm.textContent = gr.edit ? 'Edit' : 'Read';
+      const labelName = disp(gr.path);
       perm.title = gr.edit ? 'Switch to read-only' : 'Allow editing';
+      perm.setAttribute('aria-label', (gr.edit ? 'Edit access to ' : 'Read access to ') + labelName);
+      perm.setAttribute('aria-pressed', String(gr.edit));
       perm.onclick = () => {
         if (gr.edit) {
+          // Ensure peek holds the path so downgrading a make-only rule keeps read access.
+          if (!g.peek.includes(gr.path)) g.peek.push(gr.path);
           g.make = g.make.filter((x) => x !== gr.path);
         } else {
           if (!g.peek.includes(gr.path)) g.peek.push(gr.path);
@@ -452,6 +457,7 @@
   // revokes group membership server-side. The response says how many groups
   // changed, because "banned" with grants still live would be a lie.
   let banned = [];
+  let bansAutoOpened = false;
   async function loadBans() {
     try {
       const r = await fetch(api + '/banlist');
@@ -467,7 +473,7 @@
     const bn = $('aclbann');
     if (bn) { bn.textContent = String(banned.length); bn.hidden = !banned.length; }
     const det = $('aclbans');
-    if (det && banned.length) det.open = true;
+    if (det && banned.length && !bansAutoOpened) { det.open = true; bansAutoOpened = true; }
     if (!banned.length) {
       const e = document.createElement('span');
       e.className = 'aclnote';

@@ -11,9 +11,9 @@
   const SHARE_KINDS = new Set(['share', 'reshare', 'unshare', 'asked']);
   let askPend = [];
   let askSent = [];
-  async function loadAsks(bg = false) {
+  async function loadAsks() {
     try {
-      const r = await (bg ? bgFetch : fetch)(api + '/access-requests');
+      const r = await fetch(api + '/access-requests');
       if (!r.ok) return false;
       const d = await r.json();
       askPend = d.pending || [];

@@ -1403,7 +1403,7 @@ struct ShipSession {
     asks_req: Latest<Result<Asks, String>>,
     notices: Vec<Notice>,
     notices_req: Latest<Result<Vec<Notice>, String>>,
-    inbox_fast_req: Latest<Result<api::InboxFast, String>>,
+    inbox_fast_req: Latest<Result<Option<api::InboxFast>, String>>,
     waiting: Waiting,
     waiting_req: Latest<Result<Waiting, String>>,
     held: Vec<Comment>,
@@ -4901,6 +4901,7 @@ fn setup_session(s: &mut App, waker: Waker) {
     s.comments_on_req.set_waker(waker.clone());
     s.held_req.set_waker(waker.clone());
     s.notices_req.set_waker(waker.clone());
+    s.inbox_fast_req.set_waker(waker.clone());
     s.tile_status_req.set_waker(waker.clone());
     s.kept_req.set_waker(waker.clone());
     s.templates_req.set_waker(waker.clone());
@@ -13193,7 +13194,7 @@ fn open_today(s: &mut App) {
         return;
     }
     let forms = api::journal_forms(&api::today());
-    // already on today's unsaved page: keep it open instead of cancelling the empty capture
+    // Keep today's unsaved page open on repeat clicks instead of cancelling it.
     if !s.memory && s.capture && s.open.as_ref().is_some_and(|p| p.name == forms[0]) {
         return;
     }
@@ -13212,7 +13213,7 @@ fn open_today(s: &mut App) {
         None => {
             let name = forms[0].clone();
             start_named(s, name.clone());
-            s.note = format!("Today's note ({name}): start writing; it is kept when you save");
+            s.note = format!("Today's note ({name}). Start writing, and it is kept when you save.");
         }
     }
 }
@@ -14805,20 +14806,42 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if let Some(r) = s.inbox_fast_req.take() {
         changed = true;
         match r {
-            Ok(fast) => {
+            Ok(Some(fast)) => {
                 s.waiting.held = fast.held.len() as u32;
                 s.waiting.unread = fast.items.iter().filter(|n| !n.read).count() as u32;
                 s.held = fast.held;
                 s.notices = fast.items;
                 s.asks = fast.asks;
-                // fetch all-page comments after the fast inbox view has populated
+                // Fetch all-page comments after the fast inbox view has populated.
                 if s.inbox
+                    && !s.comments_req.is_pending()
                     && let Some(c) = s.conn.clone()
                 {
                     s.comments_req.request(c, |c| c.comments());
                 }
             }
-            Err(e) => s.note = format!("inbox: {e}"),
+            Ok(None) => {
+                // Older ship without /inbox: fall back to independent split requests.
+                if s.inbox
+                    && let Some(c) = s.conn.clone()
+                {
+                    s.held_req.request(c.clone(), |c| c.held());
+                    s.notices_req.request(c.clone(), |c| c.notices());
+                    s.asks_req.request(c.clone(), |c| c.asks());
+                    if !s.comments_req.is_pending() {
+                        s.comments_req.request(c, |c| c.comments());
+                    }
+                }
+            }
+            Err(e) => {
+                s.note = format!("inbox: {e}");
+                if s.inbox
+                    && !s.comments_req.is_pending()
+                    && let Some(c) = s.conn.clone()
+                {
+                    s.comments_req.request(c, |c| c.comments());
+                }
+            }
         }
     }
     if let Some(r) = s.notices_req.take() {
@@ -23065,13 +23088,15 @@ fn forget_visit(s: &mut App, url: Option<String>) {
 fn load_comments(s: &mut App) {
     let Some(c) = s.conn.clone() else { return };
     if s.inbox {
-        // load held, activity, and asks in one fast round-trip first; comments-inbox
-        // starts once that lands so it never blocks Activity/Held on the pier
+        // Load held, activity, and asks in one fast round-trip first.
+        // Comments start after that lands so they never block Activity on the pier.
         s.inbox_fast_req.request(c.clone(), |c| c.inbox_fast());
     }
     let Some(p) = &s.open else { return };
     if s.inspector.is_open() && s.pane == rpane::Tab::Comments && !s.memory && s.remote.is_none() {
-        s.comments_req.request(c.clone(), |c| c.comments());
+        if !s.inbox {
+            s.comments_req.request(c.clone(), |c| c.comments());
+        }
         s.comments_on_req.request((c.clone(), p.name.clone()), |(c, n)| c.comments_on(&n).map(|on| (n, on)));
         s.comets_req.request((c, p.name.clone()), |(c, n)| c.comets(&n).map(|m| (n, m)));
     }
@@ -23823,13 +23848,14 @@ fn access_view(s: &App, k: &Kit) -> El {
                     .help(if is_edit { format!("Switch {short} to read-only") } else { format!("Allow editing on {short}") })
                     .on_press(move |s: &mut App| {
                         if let Some(cur) = s.groups.iter().find(|x| x.name == gname_p).cloned() {
-                            let next = if is_edit { cur.without_edit_path(&full_p) } else { cur.with_path_grant(&full_p, true) };
+                            let next = if is_edit { cur.downgrade_to_read(&full_p) } else { cur.with_path_grant(&full_p, true) };
                             let verb = if is_edit { "switched to read-only" } else { "granted edit" };
                             save_group(s, next, format!("{verb} on {full_p} for {gname_p}"));
                         }
                     })
                     .build(k)
-                    .key(format!("acl-perm-{}-{gi}", g.name));
+                    .key(format!("acl-perm-{}-{gi}", g.name))
+                    .label(format!("{} access to {short}", if is_edit { "Edit" } else { "Read" }));
                 let rm_btn = Button::new(format!("{short} \u{d7}"))
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::GhostMuted)
@@ -37576,6 +37602,10 @@ mod tests {
         // Unified grant chip merges read+edit onto one row and collapses the raw path input by default.
         let s = mk_access_app(false);
         assert_eq!(s.groups[0].merged_grants(), vec![("/apps/lattice/page/notes/code", true)]);
+        // Downgrading a make-only grant adds it to peek so read access is preserved on v2 save.
+        let make_only = Group { name: "g".into(), make: vec!["/apps/lattice/page/a".into()], ..Group::default() };
+        let downgraded = make_only.downgrade_to_read("/apps/lattice/page/a");
+        assert!(downgraded.make.is_empty() && downgraded.peek == vec!["/apps/lattice/page/a"]);
         let collapsed_keys = keys_drawn(s, |s, _| access_view(s, &Kit::neutral(true)));
         assert!(collapsed_keys.iter().any(|k| k == "acl-perm-friends-0"), "unified perm toggle missing: {collapsed_keys:?}");
         assert!(collapsed_keys.iter().any(|k| k == "acl-grant-friends-0"), "unified grant remove button missing: {collapsed_keys:?}");

@@ -504,8 +504,20 @@ impl Group {
     }
 
     /// Removes edit access (`make`) for `path`, keeping read access (`peek`).
+    /// Removes an edit grant (`make`) while keeping the read grant (`peek`).
     pub fn without_edit_path(&self, path: &str) -> Group {
         let mut g = self.clone();
+        g.make.retain(|x| x != path);
+        g
+    }
+
+    /// Downgrades a grant from edit to read-only, adding `path` to `peek` if
+    /// it was stored in `make` alone so saving never revokes read access.
+    pub fn downgrade_to_read(&self, path: &str) -> Group {
+        let mut g = self.clone();
+        if !g.peek.iter().any(|x| x == path) {
+            g.peek.push(path.to_owned());
+        }
         g.make.retain(|x| x != path);
         g
     }
@@ -6957,18 +6969,18 @@ impl Conn {
     }
 
     /// Fast combined inbox payload: held comments, activity notices, and edit
-    /// access requests in a single round-trip (`/inbox`), falling back to the
-    /// split routes on older ships.
-    pub fn inbox_fast(&self) -> Result<InboxFast, String> {
-        if let Ok(raw) = self.call_in(60, "GET", "inbox", None)
-            && let Ok(v) = serde_json::from_str::<InboxFast>(&raw)
-        {
-            return Ok(v);
+    /// access requests in a single round-trip (`/inbox`). Returns `Ok(None)`
+    /// when an older ship answers 404 or a non-matching body so the caller can
+    /// fall back to the independent split endpoints without retrying timeouts.
+    pub fn inbox_fast(&self) -> Result<Option<InboxFast>, String> {
+        match self.call_in(60, "GET", "inbox", None) {
+            Ok(raw) => match serde_json::from_str::<InboxFast>(&raw) {
+                Ok(v) => Ok(Some(v)),
+                Err(_) => Ok(None),
+            },
+            Err(e) if e.starts_with("404") => Ok(None),
+            Err(e) => Err(e),
         }
-        let held = self.held()?;
-        let items = self.notices()?;
-        let asks = self.asks().unwrap_or_default();
-        Ok(InboxFast { held, items, asks })
     }
 
     /// The activity notices, newest first, each with whether it is read.
