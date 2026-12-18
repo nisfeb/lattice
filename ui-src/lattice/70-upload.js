@@ -16,39 +16,105 @@
       upMsg.textContent = 'offline — uploads need the ship (queued edits will sync first)';
       return;
     }
-    const list = [];
+    const textList = [];
+    const s3Raw = [];
     //  names, not just a count: a batch of thirty dropped files that skips
     //  three leaves the user guessing which three without this
     const skippedNames = [];
+    const usedNames = new Set();
     for (const { file, rel } of items) {
+      const segs = String(rel || '').split('/');
+      if (segs.some((s) => s.startsWith('.'))) continue;
+      const slash = rel.lastIndexOf('/');
       const dot = rel.lastIndexOf('.');
+      const hasExt = dot > slash + 1;
+      const ext = hasExt ? rel.slice(dot + 1) : '';
       //  a .csv comes in as a spreadsheet page (sheet.js reads it)
-      const csv = dot > 0 && /^csv$/i.test(rel.slice(dot + 1));
-      const kind = csv ? 'fods' : dot > 0 ? extKind(rel.slice(dot + 1)) : null;
-      if (!kind) { skippedNames.push(rel); continue; }
-      const stem = rel.slice(0, dot);
+      const csv = hasExt && /^csv$/i.test(ext);
+      const kind = csv ? 'fods' : hasExt ? extKind(ext) : null;
+      const stem = hasExt ? rel.slice(0, dot) : rel;
       const parts = stem.split('/').map(slugSeg).filter(Boolean);
       if (folderCtx) parts.unshift(...folderCtx.split('/'));
-      const name = parts.join('/');
-      if (!name) { skippedNames.push(rel); continue; }
-      list.push({ file, name, kind, odt: /\.(odt|ods)$/i.test(rel), csv });
+      const baseName = parts.join('/');
+      if (!baseName) { skippedNames.push(rel); continue; }
+      if (kind) {
+        usedNames.add(baseName);
+        textList.push({ file, name: baseName, kind, odt: /\.(odt|ods)$/i.test(rel), csv });
+      } else {
+        const filename = rel.slice(slash + 1);
+        s3Raw.push({ file, rel, filename, baseName, ext: ext.toLowerCase() });
+      }
     }
-    if (!list.length) {
+    const s3List = [];
+    for (const it of s3Raw) {
+      let name = it.baseName;
+      if (usedNames.has(name)) {
+        const suf = slugSeg(it.ext) || 'file';
+        let cand = name + '-' + suf;
+        let n = 2;
+        while (usedNames.has(cand)) cand = name + '-' + suf + '-' + (n++);
+        name = cand;
+      }
+      usedNames.add(name);
+      s3List.push({ file: it.file, rel: it.rel, filename: it.filename, name, kind: 'md', s3: true });
+    }
+    if (!textList.length && !s3List.length) {
       upShow();
-      // EXT_KIND (30-tree.js) is the one table the picker filter and this
-      // message both have to agree with, so read it instead of hand-listing
-      // extensions that drift the moment a new kind is added.
       upMsg.textContent = 'no supported files (' + Object.keys(EXT_KIND).join(' ') + ')';
       return;
     }
     upShow();
-    upProg(0, list.length, '');
     if (skippedNames.length) {
       const shown = skippedNames.length > 6
         ? skippedNames.slice(0, 6).join(', ') + ', and ' + (skippedNames.length - 6) + ' more'
         : skippedNames.join(', ');
       upErr.textContent = `skipped ${skippedNames.length} unsupported\n  ${shown}\n`;
     }
+
+    let fails = 0;
+    let s3Missing = false;
+    const s3ReadyItems = [];
+    const totalFiles = textList.length + s3List.length;
+    if (s3List.length) {
+      upProg(0, totalFiles, '', 'checking storage');
+      const s3cfg = await s3LoadConfig();
+      if (!s3cfg) {
+        if (!textList.length) {
+          upMsg.textContent = 'S3 storage is not configured on this ship';
+          upErr.textContent = 'configure %storage to upload media/binary files, or upload page files ('
+            + Object.keys(EXT_KIND).join(' ') + ')';
+          return;
+        }
+        s3Missing = true;
+        const names = s3List.map((it) => it.rel);
+        const shown = names.length > 6
+          ? names.slice(0, 6).join(', ') + ', and ' + (names.length - 6) + ' more'
+          : names.join(', ');
+        upErr.textContent += `skipped ${s3List.length} media/binary file(s) — S3 storage is not configured on this ship\n  ${shown}\n`;
+      } else {
+        let s3Done = 0;
+        for (const it of s3List) {
+          upProg(s3Done, totalFiles, it.filename, 'uploading to S3');
+          try {
+            const put = await s3PutFile(it.file, it.rel, s3cfg);
+            const body = s3RefMarkdown({
+              filename: it.filename,
+              url: put.url,
+              contentType: put.contentType,
+              size: put.size,
+              mediaKind: put.mediaKind,
+            });
+            s3ReadyItems.push({ name: it.name, kind: 'md', body, s3: true });
+          } catch (e) {
+            fails++;
+            upErr.textContent += it.filename + ': ' + (e && e.message ? e.message : 'S3 upload failed') + '\n';
+          }
+          s3Done++;
+        }
+      }
+    }
+
+    const list = [...textList, ...s3ReadyItems];
     // No folder-new first: every name in the batch is a full path, and the
     // ship's %make-many creates each page's missing parent folders itself
     // (make-page, ensure-dirs), the way a single save does. A folder-new per
@@ -60,22 +126,27 @@
     // route bounds a single transaction (200) and a whole folder should not
     // become one unbounded write.
     const CHUNK = 50;
-    let fails = 0, done = 0;
+    let done = 0, saved = 0;
+    if (list.length) upProg(0, list.length, '');
     for (let i = 0; i < list.length; i += CHUNK) {
       const part = list.slice(i, i + CHUNK);
       let r = null;
       const payload = [];
+      const s3Names = new Set();
       let readFails = 0;
       try {
         for (const it of part) {
-          // an .odt goes through writer.js, an .ods or a .csv through sheet.js
+          // an .odt goes through writer.js, an .ods or a .csv through sheet.js,
+          // and an S3 media item already carries its generated reference page
           let c;
-          if (it.odt) { const L = await writerReady(it.kind); c = await (L.importOds || L.importOdt)(await it.file.arrayBuffer()); }
+          if (it.s3) c = { text: it.body };
+          else if (it.odt) { const L = await writerReady(it.kind); c = await (L.importOds || L.importOdt)(await it.file.arrayBuffer()); }
           else if (it.csv) c = (await writerReady('fods')).importCsv(await it.file.text());
           else c = { text: await it.file.text() };
           if (c.error || c.note) upErr.textContent += it.name + ': ' + (c.error || c.note) + '\n';
           if (c.error) { fails++; readFails++; continue; }
           payload.push({ name: it.name, type: it.kind, body: c.text || '\n' });
+          if (it.s3) s3Names.add(it.name);
           // the read is awaited one file at a time, so the bar can move with
           // it instead of sitting at 0% for the whole chunk and then jumping
           upProg(done + payload.length, list.length, it.name, 'reading');
@@ -107,17 +178,19 @@
           const nd = nodes.find((n) => n.page && n.path === it.name);
           if (nd) { nd.body = it.body; nd.kind = it.type; }
           else addTreeNode(it.name, it.type);
+          if (s3Names.has(it.name) && typeof outsideAllow === 'function') outsideAllow(it.name);
         }
+        saved += payload.length;
         // and the SW pages cache, blind to POST bodies the same way
         bustAll();
       }
       done += part.length;
     }
-    upProg(list.length, list.length, '');
-    upMsg.textContent = fails ? `done with ${fails} failures` : `uploaded ${list.length} files`;
+    upProg(Math.max(list.length, 1), Math.max(list.length, 1), '');
+    upMsg.textContent = fails ? `done with ${fails} failures` : `uploaded ${saved} files`;
     snapTree();
     renderTree();
-    if (!fails) setTimeout(() => { upPanel.hidden = true; }, 2500);
+    if (!fails && !s3Missing) setTimeout(() => { upPanel.hidden = true; }, 2500);
   }
 
   const fromFileList = (fl) =>
@@ -138,8 +211,14 @@
   });
   $('upfiles').onclick = deskPick ? () => deskPick(false) : () => $('fpick').click();
   $('updir').onclick = deskPick ? () => deskPick(true) : () => $('dpick').click();
-  $('fpick').onchange = () => { if ($('fpick').files.length) uploadItems(fromFileList($('fpick').files)); };
-  $('dpick').onchange = () => { if ($('dpick').files.length) uploadItems(fromFileList($('dpick').files)); };
+  $('fpick').onchange = () => {
+    const f = $('fpick');
+    if (f.files.length) { const items = fromFileList(f.files); f.value = ''; uploadItems(items); }
+  };
+  $('dpick').onchange = () => {
+    const f = $('dpick');
+    if (f.files.length) { const items = fromFileList(f.files); f.value = ''; uploadItems(items); }
+  };
 
   // single Upload button popover: chooses files or a whole folder
   let upMenuEl = null;

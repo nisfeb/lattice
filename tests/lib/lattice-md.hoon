@@ -495,4 +495,32 @@
     (expect-eq !>(~) !>((take-ref:md "[a[b]" "lbl" refs)))
     (expect !>(?=(^ (take-ref:md "[k]rest" "lbl" refs))))
   ==
+::  audio and video embeds via ![label](url)
+++  test-media-embeds
+  =/  ro  ~(render-md md &)
+  ;:  weld
+    ::  same-origin audio and video render native controls
+    (yes (has "<audio controls preload=\"metadata\" src=\"/a.mp3\"></audio>" (r '![song](/a.mp3)')))
+    (yes (has "<audio controls preload=\"metadata\" src=\"/a.MP3?data\"></audio>" (r '![song](/a.MP3?data)')))
+    (yes (has "<audio controls preload=\"metadata\" src=\"/a.ogg#t=10\"></audio>" (r '![clip](/a.ogg#t=10)')))
+    (yes (has "<audio controls preload=\"metadata\" src=\"/a.wav\" title=\"T\"></audio>" (r '![clip](/a.wav "T")')))
+    (yes (has "<video controls preload=\"metadata\" src=\"/v.mp4\"></video>" (r '![vid](/v.mp4)')))
+    (yes (has "<video controls preload=\"metadata\" src=\"/v.webm\"></video>" (r '![vid](/v.webm)')))
+    ::  remote media stays a link when outside is off (no IP leak)
+    (yes ?!((has "<audio" (r '![song](https://cdn.example/s.mp3)'))))
+    (yes (has "<a href=\"https://cdn.example/s.mp3\"" (r '![song](https://cdn.example/s.mp3)')))
+    (yes ?!((has "<video" (r '![vid](https://cdn.example/v.mp4)'))))
+    ::  remote media embeds when outside is on
+    (yes (has "<audio controls preload=\"metadata\" src=\"https://cdn.example/lattice/abc.mp3\"></audio>" (ro '![song](https://cdn.example/lattice/abc.mp3)')))
+    (yes (has "<audio controls preload=\"metadata\" src=\"https://cdn.example/a.flac?v=1\"></audio>" (ro '![song](https://cdn.example/a.flac?v=1)')))
+    (yes (has "<video controls preload=\"metadata\" src=\"https://cdn.example/lattice/abc.mp4\"></video>" (ro '![vid](https://cdn.example/lattice/abc.mp4)')))
+    ::  hostname-only, folder-with-dot, dotfile, route-url, and bad schemes are not media
+    (yes (has "<img src=\"https://example.mp3\"" (ro '![a](https://example.mp3)')))
+    (yes (has "<img src=\"https://example.com/a.mp3/file\"" (ro '![a](https://example.com/a.mp3/file)')))
+    (yes (has "<img src=\"/.mp3\"" (ro '![a](/.mp3)')))
+    (yes ?!((has "<audio" (ro '![a](/apps/lattice/clip?url=x.mp3)'))))
+    (yes (has "<a href=\"/apps/lattice/clip?url=x.mp3\"" (ro '![a](/apps/lattice/clip?url=x.mp3)')))
+    (yes ?!((has "<audio" (ro '![a](javascript:alert(1).mp3)'))))
+    (yes ?!((has "<audio" (ro '![a](//evil.example/s.mp3)'))))
+  ==
 --

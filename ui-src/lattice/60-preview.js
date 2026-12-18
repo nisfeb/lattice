@@ -185,8 +185,8 @@
   outBar.id = 'outbar';
   outBar.className = 'lnkcf';
   outBar.hidden = true;
-  outBar.innerHTML = '<span>This page has images from other sites. They were not loaded, '
-    + 'because loading them would show those sites your IP address.</span> '
+  outBar.innerHTML = '<span>This page has media from other sites. It was not loaded, '
+    + 'because loading it would show those sites your IP address.</span> '
     + '<button type="button" id="outload">Load outside content for this page</button>';
   const outShow = (on) => {
     const w = document.querySelector('.prevwrap');
@@ -384,7 +384,7 @@
         // previewFit appends. Inner scroll boxes (a wide <pre>) keep flat bars.
         + 'pre::-webkit-scrollbar{width:10px;height:10px}'
         + 'pre::-webkit-scrollbar-thumb{background:#8886;border-radius:5px;border:2px solid transparent;background-clip:padding-box}'
-        + 'img{max-width:100%}pre{overflow-x:auto}'
+        + 'img{max-width:100%}audio{width:100%;max-width:100%}video{max-width:100%;height:auto;border-radius:6px}pre{overflow-x:auto}'
         + 'table{border-collapse:collapse}td,th{border:1px solid #8886;padding:.3em .5em}'
         + GHOST_CSS
         + '</style>' + fit;

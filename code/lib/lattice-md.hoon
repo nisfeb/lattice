@@ -110,6 +110,45 @@
       |(outside !(remote-url u))
       |((remote-url u) !(route-url u))
   ==
+::  +url-ext: lowercased file extension of a url's path (no query/frag).
+::  Skips the authority of a scheme://host url so a bare hostname is never
+::  mistaken for a media extension.
+++  url-ext
+  |=  u=tape
+  ^-  tape
+  =/  s=tape  (trim u)
+  =/  h  (find "#" s)
+  =?  s  ?=(^ h)  (sc u.h s)
+  =/  q  (find "?" s)
+  =?  s  ?=(^ q)  (sc u.q s)
+  =/  sc-sep  (find "://" s)
+  =?  s  ?=(^ sc-sep)
+    =/  aft=tape  (sl (add u.sc-sep 3) s)
+    =/  p  (find "/" aft)
+    ?~(p "" (sl +(u.p) aft))
+  =/  r=tape  (flop s)
+  =/  d  (find "." r)
+  ?~  d  ""
+  ?:  =(0 u.d)  ""
+  =/  slash  (find "/" r)
+  ?:  &(?=(^ slash) (lth u.slash u.d))  ""
+  ?:  ?=(^ slash)
+    ?:  =(+(u.d) u.slash)  ""
+    (cass (flop (sc u.d r)))
+  ?:  =(+(u.d) (lent r))  ""
+  (cass (flop (sc u.d r)))
+++  media-kind
+  |=  u=tape
+  ^-  ?(%audio %video %img)
+  =/  e=tape  (url-ext u)
+  ?:  ?|  =("mp3" e)  =("wav" e)  =("ogg" e)  =("oga" e)
+          =("opus" e)  =("flac" e)  =("m4a" e)  =("aac" e)  =("weba" e)
+      ==
+    %audio
+  ?:  ?|  =("mp4" e)  =("m4v" e)  =("webm" e)  =("ogv" e)  =("mov" e)
+      ==
+    %video
+  %img
 ++  img-html
   |=  [alt=tape url=tape title=tape]
   ^-  tape
@@ -117,6 +156,11 @@
     (a-html (esc ?~(alt url alt)) url title)
   ?.  (safe-img url)  (esc alt)
   =/  ti=tape  ?~(title "" :(weld " title=\"" (esc title) "\""))
+  =/  mk  (media-kind url)
+  ?:  =(%audio mk)
+    :(weld "<audio controls preload=\"metadata\" src=\"" (esc url) "\"" ti "></audio>")
+  ?:  =(%video mk)
+    :(weld "<video controls preload=\"metadata\" src=\"" (esc url) "\"" ti "></video>")
   :(weld "<img src=\"" (esc url) "\" alt=\"" (esc alt) "\"" ti " loading=\"lazy\">")
 ::  +scan-cap: how far an INLINE scan looks for its closing delimiter before
 ::  giving up and treating the opener as literal text.
