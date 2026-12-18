@@ -7230,7 +7230,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     showShare(d.share || 'private');
     cmtShow(name, d.comments);
     cerr.textContent = '\u00a0'; cerr.className = 'ok';
-    if (typeof d.html === 'string' && d.kind !== 'tex' && !(taskLive() && hasTask(d.body))) shipPaint(d);
+    if (typeof d.html === 'string' && d.kind !== 'tex' && !(taskLive() && hasTask(d.body)) && !(d.kind === 'md' && outsideOn(name))) shipPaint(d);
     else if (!quiet) refreshPreview();
     else paintLocal();
     if (!CONTENT() && !quiet) checkErrors();
@@ -8911,6 +8911,28 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   const NW = '[^\\w\\u0080-\\uffff]';
   const UBOLD_RE = new RegExp('(^|' + NW + ')__((?:[^_]|_(?!_))+)__(?=' + NW + '|$)', 'g');
   const UEM_RE = new RegExp('(^|' + NW + ')_([^_]+)_(?=' + NW + '|$)', 'g');
+  const MD_AUDIO_EXT = new Set(['mp3', 'wav', 'ogg', 'oga', 'opus', 'flac', 'm4a', 'aac', 'weba']);
+  const MD_VIDEO_EXT = new Set(['mp4', 'm4v', 'webm', 'ogv', 'mov']);
+  const mdUrlExt = (u) => {
+    let s = mdUnesc(u).trim();
+    const h = s.indexOf('#'); if (h >= 0) s = s.slice(0, h);
+    const q = s.indexOf('?'); if (q >= 0) s = s.slice(0, q);
+    const sc = s.indexOf('://');
+    if (sc >= 0) {
+      const p = s.indexOf('/', sc + 3);
+      if (p < 0) return '';
+      s = s.slice(p + 1);
+    }
+    const leaf = s.slice(s.lastIndexOf('/') + 1);
+    const d = leaf.lastIndexOf('.');
+    return d > 0 && d < leaf.length - 1 ? leaf.slice(d + 1).toLowerCase() : '';
+  };
+  const mdMediaKind = (u) => {
+    const e = mdUrlExt(u);
+    if (MD_AUDIO_EXT.has(e)) return 'audio';
+    if (MD_VIDEO_EXT.has(e)) return 'video';
+    return 'img';
+  };
   const mdInline = (t) => {
     let s = mdEsc(t);
     const code = [];
@@ -8921,13 +8943,18 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     const tags = [];
     const tag = (html) => { tags.push(html); return '&TG' + (tags.length - 1) + ';'; };
     s = s.replace(IMG_RE, (m, alt, u) => {
+      const mk = mdMediaKind(u);
       if (remoteUrl(u) && !mdOutside) {
         mdBlocked = true;
-        return tag('<span class="ximg">[image from another site' + (alt ? ': ' + alt : '') + ']</span>');
+        const what = mk === 'audio' ? 'audio' : mk === 'video' ? 'video' : 'image';
+        return tag('<span class="ximg">[' + what + ' from another site' + (alt ? ': ' + alt : '') + ']</span>');
       }
       const h = mdHref(u);
       if (h && sameOrigin(u) && routeUrl(u)) return tag('<a href="' + h + '">') + (alt || h) + '</a>';
-      return h ? tag('<img alt="' + alt + '" src="' + h + '">') : m;
+      if (!h) return m;
+      if (mk === 'audio') return tag('<audio controls preload="metadata" src="' + h + '"></audio>');
+      if (mk === 'video') return tag('<video controls preload="metadata" src="' + h + '"></video>');
+      return tag('<img alt="' + alt + '" src="' + h + '">');
     });
     s = s.replace(LINK_RE, (m, txt, u) => {
       const h = mdHref(u);
@@ -9213,8 +9240,8 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   outBar.id = 'outbar';
   outBar.className = 'lnkcf';
   outBar.hidden = true;
-  outBar.innerHTML = '<span>This page has images from other sites. They were not loaded, '
-    + 'because loading them would show those sites your IP address.</span> '
+  outBar.innerHTML = '<span>This page has media from other sites. It was not loaded, '
+    + 'because loading it would show those sites your IP address.</span> '
     + '<button type="button" id="outload">Load outside content for this page</button>';
   const outShow = (on) => {
     const w = document.querySelector('.prevwrap');
@@ -9358,7 +9385,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
         + '@media(prefers-color-scheme:dark){body{background:var(--bg,#1a1a1a)}}' + themeRoot()
         + 'pre::-webkit-scrollbar{width:10px;height:10px}'
         + 'pre::-webkit-scrollbar-thumb{background:#8886;border-radius:5px;border:2px solid transparent;background-clip:padding-box}'
-        + 'img{max-width:100%}pre{overflow-x:auto}'
+        + 'img{max-width:100%}audio{width:100%;max-width:100%}video{max-width:100%;height:auto;border-radius:6px}pre{overflow-x:auto}'
         + 'table{border-collapse:collapse}td,th{border:1px solid #8886;padding:.3em .5em}'
         + GHOST_CSS
         + '</style>' + fit;
@@ -10676,6 +10703,330 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     return b;
   }
 
+// ── src/69z-s3.js ─────────────────────────────────────────────────────────
+
+  const S3_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+  const S3_ENC = new TextEncoder();
+  const s3Bytes = (v) => (v instanceof Uint8Array ? v : S3_ENC.encode(String(v)));
+  const s3Hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+
+  function s3Sha256(input) {
+    const msg = s3Bytes(input);
+    const len = msg.length;
+    const blocks = Math.ceil((len + 9) / 64);
+    const buf = new Uint8Array(blocks * 64);
+    buf.set(msg);
+    buf[len] = 0x80;
+    const dv = new DataView(buf.buffer);
+    const hi = Math.floor(len / 0x20000000);
+    const lo = (len << 3) >>> 0;
+    dv.setUint32(buf.length - 8, hi, false);
+    dv.setUint32(buf.length - 4, lo, false);
+    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+    let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+    const w = new Uint32Array(64);
+    for (let off = 0; off < buf.length; off += 64) {
+      for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+      for (let i = 16; i < 64; i++) {
+        const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+        const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      }
+      let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        const ch = (e & f) ^ (~e & g);
+        const t1 = (h + S1 + ch + S3_K[i] + w[i]) >>> 0;
+        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) >>> 0;
+        h = g; g = f; f = e; e = (d + t1) >>> 0;
+        d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+      h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+    }
+    const out = new Uint8Array(32);
+    const odv = new DataView(out.buffer);
+    odv.setUint32(0, h0, false); odv.setUint32(4, h1, false);
+    odv.setUint32(8, h2, false); odv.setUint32(12, h3, false);
+    odv.setUint32(16, h4, false); odv.setUint32(20, h5, false);
+    odv.setUint32(24, h6, false); odv.setUint32(28, h7, false);
+    return out;
+  }
+
+  function s3Hmac(key, data) {
+    let k = s3Bytes(key);
+    if (k.length > 64) k = s3Sha256(k);
+    const pad = new Uint8Array(64);
+    pad.set(k);
+    const ipad = new Uint8Array(64), opad = new Uint8Array(64);
+    for (let i = 0; i < 64; i++) { ipad[i] = pad[i] ^ 0x36; opad[i] = pad[i] ^ 0x5c; }
+    const d = s3Bytes(data);
+    const inner = new Uint8Array(64 + d.length);
+    inner.set(ipad); inner.set(d, 64);
+    const ih = s3Sha256(inner);
+    const outer = new Uint8Array(96);
+    outer.set(opad); outer.set(ih, 64);
+    return s3Sha256(outer);
+  }
+
+  const s3UriEnc = (s) => {
+    const bytes = S3_ENC.encode(String(s));
+    let out = '';
+    for (const c of bytes) {
+      if ((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39)
+        || c === 0x2d || c === 0x5f || c === 0x2e || c === 0x7e) {
+        out += String.fromCharCode(c);
+      } else {
+        out += '%' + c.toString(16).toUpperCase().padStart(2, '0');
+      }
+    }
+    return out;
+  };
+  const s3EncPath = (k) => String(k).split('/').map(s3UriEnc).join('/');
+
+  const s3Str = (v) => (typeof v === 'string' ? v.trim() : '');
+
+  function s3ParseCreds(body) {
+    if (!body || typeof body !== 'object') return null;
+    const inner = (body['storage-update'] && body['storage-update'].credentials)
+      || body.credentials || body;
+    if (!inner || typeof inner !== 'object') return null;
+    return {
+      endpoint: s3Str(inner.endpoint),
+      accessKeyId: s3Str(inner['access-key-id'] || inner.accessKeyId),
+      secretAccessKey: s3Str(inner['secret-access-key'] || inner.secretAccessKey),
+    };
+  }
+
+  function s3ParseConfig(body) {
+    if (!body || typeof body !== 'object') return null;
+    const inner = (body['storage-update'] && body['storage-update'].configuration)
+      || body.configuration || body;
+    if (!inner || typeof inner !== 'object') return null;
+    return {
+      bucket: s3Str(inner['current-bucket'] || inner.currentBucket),
+      region: s3Str(inner.region) || 'us-east-1',
+      publicUrlBase: s3Str(inner['public-url-base'] || inner.publicUrlBase),
+      service: s3Str(inner.service),
+    };
+  }
+
+  const s3Ready = (creds, cfg) => !!(creds && cfg
+    && creds.endpoint && creds.accessKeyId && creds.secretAccessKey && cfg.bucket);
+
+  const s3PrefixEndpoint = (ep) => {
+    const t = s3Str(ep).replace(/\/+$/, '');
+    return /^https?:\/\//i.test(t) ? t : 'https://' + t;
+  };
+
+  async function s3LoadConfig() {
+    try {
+      const [cr, cf] = await Promise.all([
+        fetch('/~/scry/storage/credentials.json'),
+        fetch('/~/scry/storage/configuration.json'),
+      ]);
+      if (!cr.ok || !cf.ok) return null;
+      const creds = s3ParseCreds(await cr.json());
+      const cfg = s3ParseConfig(await cf.json());
+      return s3Ready(creds, cfg) ? { creds, cfg } : null;
+    } catch { return null; }
+  }
+
+  const S3_MIME = {
+    mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', oga: 'audio/ogg',
+    opus: 'audio/opus', flac: 'audio/flac', m4a: 'audio/mp4', aac: 'audio/aac',
+    weba: 'audio/webm',
+    mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', ogv: 'video/ogg',
+    mov: 'video/quicktime', mkv: 'video/x-matroska',
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+    webp: 'image/webp', avif: 'image/avif', bmp: 'image/bmp', ico: 'image/x-icon',
+    svg: 'image/svg+xml',
+    pdf: 'application/pdf', zip: 'application/zip', gz: 'application/gzip',
+    tar: 'application/x-tar', json: 'application/json', xml: 'application/xml',
+  };
+  const S3_AUDIO_EXT = new Set(['mp3', 'wav', 'ogg', 'oga', 'opus', 'flac', 'm4a', 'aac', 'weba']);
+  const S3_VIDEO_EXT = new Set(['mp4', 'm4v', 'webm', 'ogv', 'mov']);
+  const S3_IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'ico', 'svg']);
+
+  function s3Ext(rel) {
+    const s = String(rel || '');
+    const leaf = s.slice(s.lastIndexOf('/') + 1);
+    const dot = leaf.lastIndexOf('.');
+    return dot > 0 ? leaf.slice(dot + 1).toLowerCase() : '';
+  }
+
+  function s3MediaKind(ext) {
+    const e = String(ext || '').toLowerCase();
+    if (S3_AUDIO_EXT.has(e)) return 'audio';
+    if (S3_VIDEO_EXT.has(e)) return 'video';
+    if (S3_IMAGE_EXT.has(e)) return 'image';
+    return 'file';
+  }
+
+  function s3MimeOf(rel, fileType) {
+    let t = String(fileType || '').split(';')[0].trim().toLowerCase();
+    if (t === 'audio/mp3') t = 'audio/mpeg';
+    if (t && t !== 'application/octet-stream') return t;
+    return S3_MIME[s3Ext(rel)] || 'application/octet-stream';
+  }
+
+  function s3UploadKey(rel, mime) {
+    const ok = (x) => /^[a-z0-9]{1,8}$/.test(x) ? x : '';
+    const sub = String(mime || '').split('/')[1] || '';
+    const ext = ok(s3Ext(rel)) || ok(sub.split(';')[0].trim().toLowerCase());
+    if (typeof crypto === 'undefined' || !crypto.getRandomValues) {
+      throw new Error('secure random generator unavailable for S3 upload key');
+    }
+    const rnd = new Uint8Array(16);
+    crypto.getRandomValues(rnd);
+    const id = s3Hex(rnd);
+    return 'lattice/' + (ext ? id + '.' + ext : id);
+  }
+
+  function s3PublicUrl(cfg, endpoint, key) {
+    const enc = s3EncPath(key);
+    const base = s3Str(cfg.publicUrlBase).replace(/\/+$/, '');
+    return base ? base + '/' + enc : endpoint + '/' + s3UriEnc(cfg.bucket) + '/' + enc;
+  }
+
+  function s3PresignPut({ creds, cfg, key, contentType, now }) {
+    const endpoint = s3PrefixEndpoint(creds.endpoint);
+    const baseUrl = endpoint + '/' + s3UriEnc(cfg.bucket) + '/' + s3EncPath(key);
+    const parsed = new URL(baseUrl);
+    const host = parsed.host;
+    const canonicalUri = parsed.pathname;
+    const d = now || new Date();
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const dateStamp = '' + d.getUTCFullYear() + pad2(d.getUTCMonth() + 1) + pad2(d.getUTCDate());
+    const amzDate = dateStamp + 'T' + pad2(d.getUTCHours()) + pad2(d.getUTCMinutes()) + pad2(d.getUTCSeconds()) + 'Z';
+    const region = cfg.region || 'us-east-1';
+    const isDO = host.toLowerCase().includes('digitaloceanspaces.com');
+    const extra = isDO ? {
+      'cache-control': 'public, max-age=3600',
+      'content-type': contentType,
+      'x-amz-acl': 'public-read',
+    } : {};
+    const signedNames = ['host', ...Object.keys(extra)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const signedHeaders = signedNames.join(';');
+    const scope = dateStamp + '/' + region + '/s3/aws4_request';
+    const credential = creds.accessKeyId + '/' + scope;
+    const qEntries = [
+      ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
+      ['X-Amz-Credential', credential],
+      ['X-Amz-Date', amzDate],
+      ['X-Amz-Expires', '3600'],
+      ['X-Amz-SignedHeaders', signedHeaders],
+    ].map(([k, v]) => [s3UriEnc(k), s3UriEnc(v)])
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    const canonicalQuery = qEntries.map(([k, v]) => k + '=' + v).join('&');
+    const canonicalHeaders = signedNames.map((n) => n + ':' + (n === 'host' ? host : extra[n]).trim() + '\n').join('');
+    const canonicalRequest = 'PUT\n' + canonicalUri + '\n' + canonicalQuery + '\n'
+      + canonicalHeaders + '\n' + signedHeaders + '\nUNSIGNED-PAYLOAD';
+    const stringToSign = 'AWS4-HMAC-SHA256\n' + amzDate + '\n' + scope + '\n' + s3Hex(s3Sha256(canonicalRequest));
+    const kDate = s3Hmac('AWS4' + creds.secretAccessKey, dateStamp);
+    const kRegion = s3Hmac(kDate, region);
+    const kService = s3Hmac(kRegion, 's3');
+    const kSigning = s3Hmac(kService, 'aws4_request');
+    const sig = s3Hex(s3Hmac(kSigning, stringToSign));
+    const headers = { 'Content-Type': contentType };
+    if (isDO) {
+      headers['Cache-Control'] = extra['cache-control'];
+      headers['x-amz-acl'] = extra['x-amz-acl'];
+    }
+    return {
+      url: baseUrl + '?' + canonicalQuery + '&X-Amz-Signature=' + sig,
+      headers,
+      publicUrl: s3PublicUrl(cfg, endpoint, key),
+    };
+  }
+
+  const S3_MAX_BYTES = 500 * 1024 * 1024;
+  function s3TimeoutMs(size) {
+    const n = typeof size === 'number' && Number.isFinite(size) && size > 0 ? size : 0;
+    return Math.min(3500000, Math.max(120000, Math.ceil(n / 102400) * 1000));
+  }
+
+  async function s3PutFile(file, rel, s3cfg) {
+    const size = file && typeof file.size === 'number' ? file.size : null;
+    if (size !== null && size > S3_MAX_BYTES) {
+      throw new Error('file exceeds 500 MB upload limit');
+    }
+    const contentType = s3MimeOf(rel, file && file.type);
+    const key = s3UploadKey(rel, contentType);
+    const req = s3PresignPut({ creds: s3cfg.creds, cfg: s3cfg.cfg, key, contentType });
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctl ? setTimeout(() => ctl.abort(), s3TimeoutMs(size)) : 0;
+    let r;
+    try {
+      r = await fetch(req.url, {
+        method: 'PUT',
+        headers: req.headers,
+        body: file,
+        signal: ctl ? ctl.signal : undefined,
+      });
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw new Error('S3 upload timed out');
+      throw new Error('S3 upload failed (network or CORS)');
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (!r.ok) {
+      let detail = '';
+      try { detail = (await r.text()).trim().slice(0, 160); } catch {}
+      if (r.status === 413 || /quota|limit|too large/i.test(detail)) {
+        throw new Error('S3 storage quota or size limit exceeded (HTTP ' + r.status + ')');
+      }
+      if (r.status === 401 || r.status === 403) {
+        throw new Error('S3 storage rejected the upload (HTTP ' + r.status + ')');
+      }
+      throw new Error('S3 upload failed (HTTP ' + r.status + ')');
+    }
+    return {
+      url: req.publicUrl,
+      contentType,
+      size,
+      mediaKind: s3MediaKind(s3Ext(rel)),
+    };
+  }
+
+  function s3FormatBytes(n) {
+    if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return '';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1).replace(/\.0$/, '') + ' KB';
+    if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1).replace(/\.0$/, '') + ' MB';
+    return (n / (1024 * 1024 * 1024)).toFixed(2).replace(/\.?0+$/, '') + ' GB';
+  }
+
+  function s3RefMarkdown({ filename, url, contentType, size, mediaKind }) {
+    const cleanName = String(filename || 'file').replace(/[\r\n]+/g, ' ').trim() || 'file';
+    const safeLabel = cleanName.replace(/\[/g, '(').replace(/\]/g, ')').replace(/\\/g, '/');
+    const safeHeading = safeLabel.replace(/([*_`])/g, '\\$1');
+    const safeUrl = String(url || '').trim().replace(/[()<>'"\s]/g, (ch) =>
+      '%' + ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'));
+    if (!/^https?:\/\//i.test(safeUrl)) throw new Error('invalid S3 public URL');
+    const meta = [contentType, s3FormatBytes(size)].filter(Boolean).join(' \u00b7 ');
+    const lines = ['# ' + safeHeading, ''];
+    if (mediaKind === 'audio' || mediaKind === 'video' || mediaKind === 'image') {
+      lines.push('![' + safeLabel + '](' + safeUrl + ')', '');
+      lines.push('[Download ' + safeLabel + '](' + safeUrl + ')' + (meta ? ' \u00b7 ' + meta : ''));
+    } else {
+      lines.push('[Download ' + safeLabel + '](' + safeUrl + ')');
+      if (meta) lines.push('', '*' + meta + '*');
+    }
+    return lines.join('\n') + '\n';
+  }
+
 // ── src/70-upload.js ──────────────────────────────────────────────────────
   const upPanel = $('uppanel'), upMsg = $('upmsg'), upFill = $('upfill'), upErr = $('uperr');
 
@@ -10691,49 +11042,142 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
       upMsg.textContent = 'offline — uploads need the ship (queued edits will sync first)';
       return;
     }
-    const list = [];
+    const textList = [];
+    const s3Raw = [];
     const skippedNames = [];
+    const usedNames = new Set();
+    for (const n of nodes) if (n.page && n.path) usedNames.add(n.path);
     for (const { file, rel } of items) {
+      const slash = rel.lastIndexOf('/');
       const dot = rel.lastIndexOf('.');
-      const csv = dot > 0 && /^csv$/i.test(rel.slice(dot + 1));
-      const kind = csv ? 'fods' : dot > 0 ? extKind(rel.slice(dot + 1)) : null;
-      if (!kind) { skippedNames.push(rel); continue; }
-      const stem = rel.slice(0, dot);
+      const hasExt = dot > slash + 1;
+      const ext = hasExt ? rel.slice(dot + 1) : '';
+      const csv = hasExt && /^csv$/i.test(ext);
+      const kind = csv ? 'fods' : hasExt ? extKind(ext) : null;
+      if (!kind) {
+        const segs = String(rel || '').split('/');
+        if (segs.some((s) => s.startsWith('.'))) { skippedNames.push(rel); continue; }
+      }
+      const stem = hasExt ? rel.slice(0, dot) : rel;
       const parts = stem.split('/').map(slugSeg).filter(Boolean);
       if (folderCtx) parts.unshift(...folderCtx.split('/'));
-      const name = parts.join('/');
-      if (!name) { skippedNames.push(rel); continue; }
-      list.push({ file, name, kind, odt: /\.(odt|ods)$/i.test(rel), csv });
+      const baseName = parts.join('/');
+      if (!baseName) { skippedNames.push(rel); continue; }
+      if (kind) {
+        usedNames.add(baseName);
+        textList.push({ file, name: baseName, kind, odt: /\.(odt|ods)$/i.test(rel), csv });
+      } else {
+        const filename = rel.slice(slash + 1);
+        s3Raw.push({ file, rel, filename, baseName, ext: ext.toLowerCase() });
+      }
     }
-    if (!list.length) {
+    const s3List = [];
+    for (const it of s3Raw) {
+      let name = it.baseName;
+      if (usedNames.has(name)) {
+        const suf = slugSeg(it.ext) || 'file';
+        let cand = name + '-' + suf;
+        let n = 2;
+        while (usedNames.has(cand)) cand = name + '-' + suf + '-' + (n++);
+        name = cand;
+      }
+      usedNames.add(name);
+      s3List.push({ file: it.file, rel: it.rel, filename: it.filename, name, kind: 'md', s3: true });
+    }
+    if (!textList.length && !s3List.length) {
       upShow();
       upMsg.textContent = 'no supported files (' + Object.keys(EXT_KIND).join(' ') + ')';
       return;
     }
     upShow();
-    upProg(0, list.length, '');
     if (skippedNames.length) {
       const shown = skippedNames.length > 6
         ? skippedNames.slice(0, 6).join(', ') + ', and ' + (skippedNames.length - 6) + ' more'
         : skippedNames.join(', ');
-      upErr.textContent = `skipped ${skippedNames.length} unsupported\n  ${shown}\n`;
+      upErr.textContent = `skipped ${skippedNames.length} hidden/unsupported\n  ${shown}\n`;
     }
+
+    let fails = 0;
+    let s3Skipped = 0;
+    const s3ReadyItems = [];
+    let activeS3 = s3List;
+    if (activeS3.length) {
+      const s3BytesTotal = activeS3.reduce((acc, it) => acc + (it.file && typeof it.file.size === 'number' ? it.file.size : 0), 0);
+      const bulkWarn = activeS3.length > 25 || (activeS3.length > 1 && s3BytesTotal > 100 * 1024 * 1024);
+      if (bulkWarn && typeof confirm === 'function') {
+        const sizeNote = s3BytesTotal ? ' (' + s3FormatBytes(s3BytesTotal) + ')' : '';
+        if (!confirm(`Upload ${activeS3.length} media/binary files${sizeNote} to your S3 bucket?`)) {
+          if (!textList.length) {
+            upMsg.textContent = 'upload cancelled';
+            return;
+          }
+          s3Skipped = activeS3.length;
+          upErr.textContent += `cancelled ${activeS3.length} S3 upload(s)\n`;
+          activeS3 = [];
+        }
+      }
+    }
+    const totalFiles = textList.length + activeS3.length;
+    if (activeS3.length) {
+      upProg(0, totalFiles, '', 'checking storage');
+      const s3cfg = await s3LoadConfig();
+      if (!s3cfg) {
+        if (!textList.length) {
+          upMsg.textContent = 'S3 storage is not configured on this ship';
+          upErr.textContent = 'configure %storage to upload media/binary files, or upload page files ('
+            + Object.keys(EXT_KIND).join(' ') + ')';
+          return;
+        }
+        s3Skipped += activeS3.length;
+        const names = activeS3.map((it) => it.rel);
+        const shown = names.length > 6
+          ? names.slice(0, 6).join(', ') + ', and ' + (names.length - 6) + ' more'
+          : names.join(', ');
+        upErr.textContent += `skipped ${activeS3.length} media/binary file(s) — S3 storage is not configured on this ship\n  ${shown}\n`;
+      } else {
+        let s3Done = 0;
+        for (const it of activeS3) {
+          upProg(s3Done, totalFiles, it.filename, 'uploading to S3');
+          try {
+            const put = await s3PutFile(it.file, it.rel, s3cfg);
+            const body = s3RefMarkdown({
+              filename: it.filename,
+              url: put.url,
+              contentType: put.contentType,
+              size: put.size,
+              mediaKind: put.mediaKind,
+            });
+            s3ReadyItems.push({ name: it.name, kind: 'md', body, s3: true });
+          } catch (e) {
+            fails++;
+            upErr.textContent += it.filename + ': ' + (e && e.message ? e.message : 'S3 upload failed') + '\n';
+          }
+          s3Done++;
+        }
+      }
+    }
+
+    const list = [...textList, ...s3ReadyItems];
     const CHUNK = 50;
-    let fails = 0, done = 0;
+    let done = 0, saved = 0;
+    if (list.length) upProg(0, list.length, '');
     for (let i = 0; i < list.length; i += CHUNK) {
       const part = list.slice(i, i + CHUNK);
       let r = null;
       const payload = [];
+      const s3Names = new Set();
       let readFails = 0;
       try {
         for (const it of part) {
           let c;
-          if (it.odt) { const L = await writerReady(it.kind); c = await (L.importOds || L.importOdt)(await it.file.arrayBuffer()); }
+          if (it.s3) c = { text: it.body };
+          else if (it.odt) { const L = await writerReady(it.kind); c = await (L.importOds || L.importOdt)(await it.file.arrayBuffer()); }
           else if (it.csv) c = (await writerReady('fods')).importCsv(await it.file.text());
           else c = { text: await it.file.text() };
           if (c.error || c.note) upErr.textContent += it.name + ': ' + (c.error || c.note) + '\n';
           if (c.error) { fails++; readFails++; continue; }
           payload.push({ name: it.name, type: it.kind, body: c.text || '\n' });
+          if (it.s3) s3Names.add(it.name);
           upProg(done + payload.length, list.length, it.name, 'reading');
         }
         if (!payload.length) { done += part.length; continue; }
@@ -10749,23 +11193,31 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
         const held = names.length > 6
           ? names.slice(0, 6).join(', ') + ', and ' + (names.length - 6) + ' more'
           : names.join(', ');
-        upErr.textContent += `failed: ${lost} file(s) — ${msg}\n  ${held}\n`;
+        const s3Note = s3Names.size ? ' (S3 object(s) already uploaded to bucket)' : '';
+        upErr.textContent += `failed: ${lost} file(s) — ${msg}${s3Note}\n  ${held}\n`;
       } else {
         for (const it of payload) {
           pageCache.delete(it.name);
           const nd = nodes.find((n) => n.page && n.path === it.name);
+          const existed = !!nd;
           if (nd) { nd.body = it.body; nd.kind = it.type; }
           else addTreeNode(it.name, it.type);
+          if (!existed && s3Names.has(it.name) && typeof outsideAllow === 'function') outsideAllow(it.name);
         }
+        saved += payload.length;
         bustAll();
       }
       done += part.length;
     }
-    upProg(list.length, list.length, '');
-    upMsg.textContent = fails ? `done with ${fails} failures` : `uploaded ${list.length} files`;
+    upProg(Math.max(list.length, 1), Math.max(list.length, 1), '');
+    upMsg.textContent = fails
+      ? `done with ${fails} failures`
+      : s3Skipped
+        ? `uploaded ${saved} files (${s3Skipped} skipped)`
+        : `uploaded ${saved} files`;
     snapTree();
     renderTree();
-    if (!fails) setTimeout(() => { upPanel.hidden = true; }, 2500);
+    if (!fails && !s3Skipped) setTimeout(() => { upPanel.hidden = true; }, 2500);
   }
 
   const fromFileList = (fl) =>
@@ -10783,8 +11235,14 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   });
   $('upfiles').onclick = deskPick ? () => deskPick(false) : () => $('fpick').click();
   $('updir').onclick = deskPick ? () => deskPick(true) : () => $('dpick').click();
-  $('fpick').onchange = () => { if ($('fpick').files.length) uploadItems(fromFileList($('fpick').files)); };
-  $('dpick').onchange = () => { if ($('dpick').files.length) uploadItems(fromFileList($('dpick').files)); };
+  $('fpick').onchange = () => {
+    const f = $('fpick');
+    if (f.files.length) { const items = fromFileList(f.files); f.value = ''; uploadItems(items); }
+  };
+  $('dpick').onchange = () => {
+    const f = $('dpick');
+    if (f.files.length) { const items = fromFileList(f.files); f.value = ''; uploadItems(items); }
+  };
 
   let upMenuEl = null;
   let upMenuAnchor = null;

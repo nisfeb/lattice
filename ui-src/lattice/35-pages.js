@@ -349,7 +349,7 @@
     //  local paint, so a page opened in Read (the daily journal from its
     //  button) showed dead boxes. The local paint carries their lines.
     //  A link to a page not written yet is marked in it (shipPaint).
-    if (typeof d.html === 'string' && d.kind !== 'tex' && !(taskLive() && hasTask(d.body))) shipPaint(d);
+    if (typeof d.html === 'string' && d.kind !== 'tex' && !(taskLive() && hasTask(d.body)) && !(d.kind === 'md' && outsideOn(name))) shipPaint(d);
     else if (!quiet) refreshPreview();
     // A quiet open is the COMMON one: the tree dump already carried the body,
     // so the editor painted instantly and the render=1 fetch is an upgrade.

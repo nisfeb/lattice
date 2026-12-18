@@ -793,8 +793,8 @@
 ::  loads from another host: no image, style, font, fetch or frame. The
 ::  chrome's own scripts and styles are inline, so those take
 ::  'unsafe-inline' (a peer's markup is escaped or framed sandboxed, and
-::  this is the backstop). `outside` lets images load over https, for a
-::  page the owner chose to load outside content on.
+::  this is the backstop). `outside` lets images and media load over https,
+::  for a page the owner chose to load outside content on.
 ++  peer-csp
   |=  outside=?
   ^-  @t
@@ -803,8 +803,9 @@
     "default-src 'self'; script-src 'self' 'unsafe-inline'; "
     "style-src 'self' 'unsafe-inline'; img-src 'self' data:"
     ?:(outside " https:" "")
-    "; font-src 'self' data:; connect-src 'self'; media-src 'self' data:; "
-    "object-src 'none'; base-uri 'self'"
+    "; font-src 'self' data:; connect-src 'self'; media-src 'self' data:"
+    ?:(outside " https:" "")
+    "; object-src 'none'; base-uri 'self'"
   ==
 ::  +peer-doc: a reader document with `csp` in a <meta> at the top of its
 ::  head, and `foot` before its </body>. The meta keeps the policy when
