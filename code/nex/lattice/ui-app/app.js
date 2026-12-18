@@ -6157,6 +6157,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     star.setAttribute('aria-pressed', on ? 'true' : 'false');
     star.style.visibility = live ? '' : 'hidden';
     tip(star, on ? 'Remove bookmark' : 'Bookmark this page');
+    star.setAttribute('aria-label', 'Bookmark this page');
     star.onclick = live ? () => bm.click() : null;
     if (!bar || !bar.isConnected) return;
     for (const el of bar.querySelectorAll('#orw button, #orw a, a[href*="forum-notes"]')) {

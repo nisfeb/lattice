@@ -481,6 +481,7 @@
     star.setAttribute('aria-pressed', on ? 'true' : 'false');
     star.style.visibility = live ? '' : 'hidden';
     tip(star, on ? 'Remove bookmark' : 'Bookmark this page');
+    star.setAttribute('aria-label', 'Bookmark this page');
     star.onclick = live ? () => bm.click() : null;
     if (!bar || !bar.isConnected) return;
     for (const el of bar.querySelectorAll('#orw button, #orw a, a[href*="forum-notes"]')) {

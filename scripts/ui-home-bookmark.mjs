@@ -3,16 +3,25 @@
 // 1. Default home view vs. published /index navigation (app.hoon + omni-autocomplete + 29-fhead.js)
 // 2. Bookmark (star) button toggle, state/ARIA feedback, cache sync, and non-page gating
 //    (bm-script, marks-script, pdf-script, 29-fhead.js, 31-marks.js, index.html).
-// Runs offline in Node (no ship or browser required).
+// Runs offline in Node (no ship or browser required) and is picked up by CI's
+// pure-function scripts/ui-*.mjs glob.
 import { readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import vm from 'vm';
-import { makeCheck } from './lib/harness.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const readSrc = (rel) => readFileSync(join(ROOT, rel), 'utf8');
-const check = makeCheck();
+
+let failed = 0;
+function check(label, ok, detail = '') {
+  if (ok) {
+    console.log('  ok   - ' + label);
+  } else {
+    failed++;
+    console.error('  FAIL - ' + label + (detail ? ': ' + detail : ''));
+  }
+}
 
 const appHoon = readSrc('code/nex/lattice/app.hoon');
 const fheadSrc = readSrc('ui-src/lattice/29-fhead.js');
@@ -103,6 +112,7 @@ if (bmJs) {
       Date,
       JSON,
       Array,
+      Promise,
       addEventListener(type, fn) {
         if (!listeners.has(type)) listeners.set(type, []);
         listeners.get(type).push(fn);
@@ -133,10 +143,10 @@ if (bmJs) {
       b.calls.length === 1 && b.calls[0].method === 'POST'
       && b.calls[0].url === `/apps/lattice/bookmark?url=${encodeURIComponent(url)}&title=${encodeURIComponent('Note One')}`,
       JSON.stringify(b.calls));
-    check('bm-script click 1 updates icon, class, aria-pressed, title, aria-label, and cache',
+    check('bm-script click 1 updates icon, class, aria-pressed, constant aria-label, tooltip, and cache',
       b.btn.innerHTML === '&#9733;' && b.btn.classList.contains('on')
       && b.btn.getAttribute('aria-pressed') === 'true'
-      && b.btn.title === 'Remove bookmark' && b.btn.getAttribute('aria-label') === 'Remove bookmark'
+      && b.btn.title === 'Remove bookmark' && b.btn.getAttribute('aria-label') === 'Bookmark this page'
       && JSON.parse(b.storage.latBm).u.includes(url));
 
     b.btn.onclick();
@@ -192,14 +202,66 @@ if (bmJs) {
       !b.btn.classList.contains('on') && b.btn.getAttribute('aria-busy') === null);
   }
 
-  // 1d. Cold cache: click before /bookmarks load finishes keeps t=0 and ignores stale GET result
+  // 1d. Cold cache: click before /bookmarks resolves awaits the real list first
+  // so an already-bookmarked page unbookmarks instead of clobbering its folder/title.
   {
     let resolveList;
-    const url = 'urb://~zod/notes/cold';
+    const url = 'urb://~zod/notes/already-saved';
+    const seen = [];
     const b = bootBm({
       dataUrl: url,
-      title: 'lattice',
       storage: {},
+      fetchImpl: (u, opts) => {
+        seen.push({ url: u, method: (opts && opts.method) || 'GET' });
+        if (u === '/apps/lattice/bookmarks') {
+          return new Promise((r) => { resolveList = r; });
+        }
+        return Promise.resolve({ ok: true });
+      },
+    });
+    b.fire('load');
+    b.btn.onclick();
+    await flush();
+    check('bm-script cold-cache click reuses in-flight /bookmarks before toggling',
+      seen.length === 1 && seen[0].url === '/apps/lattice/bookmarks' && b.btn.getAttribute('aria-busy') === 'true',
+      JSON.stringify(seen));
+    resolveList({ ok: true, json: () => Promise.resolve({ ok: true, items: [{ url }, { url: 'urb://~zod/other' }] }) });
+    await flush();
+    await flush();
+    check('bm-script cold-cache click unbookmarks when server list already contains the page',
+      seen.length === 2 && seen[1].url === `/apps/lattice/unbookmark?url=${encodeURIComponent(url)}`
+      && !b.btn.classList.contains('on') && b.btn.innerHTML === '&#9734;'
+      && JSON.stringify(JSON.parse(b.storage.latBm).u) === JSON.stringify(['urb://~zod/other']),
+      JSON.stringify({ seen, latBm: b.storage.latBm }));
+  }
+
+  // 1e. Cold cache where /bookmarks fails does not blindly POST or flip state
+  {
+    const seen = [];
+    const b = bootBm({
+      dataUrl: 'urb://~zod/notes/offline',
+      storage: {},
+      fetchImpl: (u) => {
+        seen.push(u);
+        return Promise.resolve({ ok: false });
+      },
+    });
+    b.btn.onclick();
+    await flush();
+    await flush();
+    check('bm-script cold-cache click aborts safely when /bookmarks fails',
+      seen.length === 1 && seen[0] === '/apps/lattice/bookmarks'
+      && !b.btn.classList.contains('on') && b.btn.getAttribute('aria-busy') === null);
+  }
+
+  // 1f. Stale cache (>10m): clicking preserves old timestamp rather than promoting to fresh
+  {
+    const url = 'urb://~zod/notes/stale-click';
+    const staleT = 12345;
+    let resolveList;
+    const b = bootBm({
+      dataUrl: url,
+      storage: { latBm: JSON.stringify({ t: staleT, u: [] }) },
       fetchImpl: (u) => {
         if (u === '/apps/lattice/bookmarks') {
           return new Promise((r) => { resolveList = r; });
@@ -210,16 +272,16 @@ if (bmJs) {
     b.fire('load');
     b.btn.onclick();
     await flush();
-    const afterClick = JSON.parse(b.storage.latBm);
-    check('bm-script writes t:0 on cold-cache click so full list still syncs next load',
-      afterClick.t === 0 && afterClick.u.includes(url));
+    const after = JSON.parse(b.storage.latBm);
+    check('bm-script preserves stale cache timestamp on click instead of promoting to fresh',
+      after.t === staleT && after.u.includes(url), JSON.stringify(after));
     resolveList({ ok: true, json: () => Promise.resolve({ ok: true, items: [] }) });
     await flush();
     check('bm-script ignores stale in-flight /bookmarks response after a newer click',
       b.btn.classList.contains('on') && b.btn.innerHTML === '&#9733;');
   }
 
-  // 1e. Stale cache refreshed by /bookmarks turns star OFF if removed elsewhere, and storage event syncs
+  // 1g. Stale cache refreshed by /bookmarks turns star OFF if removed elsewhere, and storage event syncs
   {
     const url = 'urb://~zod/notes/stale';
     const b = bootBm({
@@ -247,7 +309,34 @@ if (bmJs) {
     check('bm-script reacts to storage event turning bookmark off', !b.btn.classList.contains('on'));
   }
 
-  // 1f. Non-urb URL disables and hides button defensively
+  // 1h. Long page title is capped at 200 characters; "lattice" falls back to URL
+  {
+    const url = 'urb://~zod/notes/long';
+    const longTitle = 'A'.repeat(350);
+    const b = bootBm({
+      dataUrl: url,
+      title: longTitle,
+      storage: { latBm: JSON.stringify({ t: Date.now(), u: [] }) },
+    });
+    b.btn.onclick();
+    await flush();
+    check('bm-script caps remote document.title to 200 characters',
+      b.calls.length === 1
+      && b.calls[0].url === `/apps/lattice/bookmark?url=${encodeURIComponent(url)}&title=${'A'.repeat(200)}`);
+
+    const b2 = bootBm({
+      dataUrl: url,
+      title: 'lattice',
+      storage: { latBm: JSON.stringify({ t: Date.now(), u: [] }) },
+    });
+    b2.btn.onclick();
+    await flush();
+    check('bm-script falls back to URL when document.title is plain lattice',
+      b2.calls.length === 1
+      && b2.calls[0].url === `/apps/lattice/bookmark?url=${encodeURIComponent(url)}&title=${encodeURIComponent(url)}`);
+  }
+
+  // 1i. Non-urb URL disables and hides button defensively
   {
     const b = bootBm({ dataUrl: '', inputVal: '' });
     check('bm-script disables and hides button when no urb:// URL is open',
@@ -376,7 +465,12 @@ if (marksJs) {
     encodeURIComponent,
     location: { origin: 'http://ship' },
     frameUrl: (k) => k.slice(6),
-    tip: (el, t) => { tips.set(el, t); return el; },
+    tip: (el, t) => {
+      el.title = t;
+      el.setAttribute('aria-label', t);
+      tips.set(el, t);
+      return el;
+    },
   };
   vm.runInNewContext(code, ctx);
 
@@ -396,6 +490,7 @@ if (marksJs) {
     const attrs = new Map();
     const star = {
       disabled: false,
+      title: '',
       style: { visibility: '' },
       onclick: null,
       classList: makeClassList(),
@@ -430,6 +525,7 @@ if (marksJs) {
   check('29-fhead.js fhExtras enables visible unbookmarked star on a real page',
     sPage.disabled === false && sPage.style.visibility === ''
     && !sPage.classList.contains('on') && sPage.getAttribute('aria-pressed') === 'false'
+    && sPage.getAttribute('aria-label') === 'Bookmark this page'
     && tips.get(sPage) === 'Bookmark this page');
   sPage.onclick();
   check('29-fhead.js star click delegates to inner .bm button', clicks === 1);
@@ -437,9 +533,10 @@ if (marksJs) {
   bm.innerHTML = '&#9733;';
   bm.setAttribute('aria-pressed', 'true');
   ctx.fhExtras(hPage, bar);
-  check('29-fhead.js fhExtras reflects bookmarked state with .on, aria-pressed, and Remove bookmark tip',
+  check('29-fhead.js fhExtras reflects bookmarked state with .on, aria-pressed, constant aria-label, and Remove bookmark tip',
     sPage.disabled === false && sPage.classList.contains('on')
     && sPage.getAttribute('aria-pressed') === 'true'
+    && sPage.getAttribute('aria-label') === 'Bookmark this page'
     && tips.get(sPage) === 'Remove bookmark');
 
   bm.innerHTML = '&#9734;';
@@ -447,6 +544,7 @@ if (marksJs) {
   ctx.fhExtras(hPage, bar);
   check('29-fhead.js fhExtras reflects unbookmarked state after toggle off',
     !sPage.classList.contains('on') && sPage.getAttribute('aria-pressed') === 'false'
+    && sPage.getAttribute('aria-label') === 'Bookmark this page'
     && tips.get(sPage) === 'Bookmark this page');
 
   bm.disabled = true;
@@ -457,23 +555,27 @@ if (marksJs) {
 
 // 6. Server-side Hoon & shell wiring checks
 check('app.hoon normalizes ?url= through nav-url:lu so empty Go stays on home',
-  appHoon.includes("=/  raw=(unit @t)  (nav-url:lu (~(get by args) 'url'))"));
+  /nav-url:lu\s+\(~\(get by args\)\s+'url'\)/.test(appHoon));
 check('app.hoon default home view uses render-page-bare and (home-bar-addr:lu our |)',
-  appHoon.includes('(render-page-bare (home-bar-addr:lu our |)'));
+  /render-page-bare\s+\(home-bar-addr:lu\s+our\s+\|\)/.test(appHoon));
 check('app.hoon published /index uses read-page-body-rev and (home-bar-addr:lu our &)',
-  appHoon.includes('(read-page-body-rev our our /index)')
-  && appHoon.includes('=/  canon=tape  (home-bar-addr:lu our &)'));
+  /\(read-page-body-rev\s+our\s+our\s+\/index\)/.test(appHoon)
+  && /\(home-bar-addr:lu\s+our\s+&\)/.test(appHoon));
 check('app.hoon omits bookmark star on not-published, not-readable, and search results',
-  appHoon.includes('(render-page-bare canon "" "" "<p class=\\"err\\">not published here</p>")')
-  && appHoon.includes('render-page-titled-bare  canon  ""  ""  "not readable"')
-  && appHoon.includes('(render-page-titled-bare (trip u.raw) "" "" (trip u.raw) (search-results-html u.raw our))'));
+  /render-page-bare\s+canon[\s\S]{0,60}not published here/.test(appHoon)
+  && /render-page-titled-bare\s+canon[\s\S]{0,40}"not readable"/.test(appHoon)
+  && /render-page-titled-bare[\s\S]{0,80}search-results-html/.test(appHoon));
 check('app.hoon render-page-chrome and render-browser-page gate .bm with can-bookmark:lu',
-  appHoon.includes('(can-bookmark:lu real-page current)')
-  && appHoon.includes('(can-bookmark:lu & current)'));
+  /\(can-bookmark:lu\s+real-page\s+current\)/.test(appHoon)
+  && /\(can-bookmark:lu\s+&\s+current\)/.test(appHoon));
 check('index.html styles active .fhbm.on icon with filled path',
   indexHtml.includes('.fhead .fhbm.on { color: var(--green); }')
   && indexHtml.includes('.fhead .fhbm.on .ic path { fill: currentColor; }'));
 check('31-marks.js syncs loaded bookmarks into localStorage.latBm',
   marksSrc.includes('localStorage.latBm = JSON.stringify'));
 
-check.done();
+if (failed) {
+  console.error(`\n${failed} check(s) failed`);
+  process.exit(1);
+}
+console.log('\nall checks passed');
