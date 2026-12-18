@@ -647,6 +647,21 @@
     $('mv').textContent = t === 'page' ? 'rename' : 'rename ' + t;
   };
 
+  // expand `path` and every ancestor folder in Files, bring Files forward on
+  // desktop, and scroll the created folder or page row into view.
+  function revealFolder(path) {
+    const segs = String(path || '').split('/').filter(Boolean);
+    if (!segs.length) return;
+    const open = new Set();
+    for (let i = 1; i <= segs.length; i++) open.add(segs.slice(0, i).join('/'));
+    const cur = paneColl.get();
+    if (cur.some((c) => open.has(c))) paneColl.set(cur.filter((c) => !open.has(c)));
+    if (!isMobile()) { paneTab('l', 'files'); paneOpen('l', true); }
+    renderTree();
+    const row = rowByPath.get(path);
+    if (row && row.scrollIntoView) row.scrollIntoView({ block: 'nearest' });
+  }
+
   // a folder picked by the user: it paints over the editor, so it gets a
   // document tab if a tool is in front, and what is unsaved there goes
   // through guardDirty first, like any other way off a document
@@ -655,6 +670,11 @@
     dirty = false;
     clearTimeout(autoTimer);
     selectFolder(path);
+    if (nodes.some((n) => n.page && n.path === path + '/index')) {
+      const was = !!(activeTab && activeTab.read);
+      if (typeof setRead === 'function') setRead(true);
+      if (was && typeof refreshPreview === 'function') refreshPreview();
+    }
   }
   function selectFolder(path) {
     // a page folder is pages work: the memory editor and its panel go

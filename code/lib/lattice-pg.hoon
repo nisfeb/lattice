@@ -127,9 +127,9 @@
   ?~  deps  ~
   ?:  =(p -.i.deps)  (fall (mole |.(;;((list entry) +.i.deps))) ~)
   $(deps t.deps)
-::  +folder-index: a ready-made builder BODY. It lists every page in `dir` as a
-::  nav of links (skipping the conventional `index` page itself, so a folder's
-::  index can live inside it). It depends on `dir`, so it stays live as pages
+::  +folder-index: a ready-made builder BODY. It lists every content page in
+::  `dir` as a nav of links (skipping the conventional `index` page and the
+::  folder's `theme` stylesheet). It depends on `dir`, so it stays live as pages
 ::  come and go. This is the whole "auto-index": a page whose gate is only
 ::    (folder-index deps /my/folder)
 ::  lists /my/folder with no other code. The clearweb serving layer themes it.
@@ -144,7 +144,7 @@
   =/  title=tape  ?~(dir "index" (e (trip (rear `path`dir))))
   =/  items=(list entry)
     %+  skim  (tree-in deps dir)
-    |=(i=entry &(page.i ?!(=(/index pax.i))))
+    |=(i=entry &(page.i ?!(=(/index pax.i)) ?!(=(/theme pax.i))))
   =/  cards=tape
     %-  zing
     %+  turn  items

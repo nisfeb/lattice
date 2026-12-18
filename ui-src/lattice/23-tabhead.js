@@ -125,7 +125,7 @@
       done = true;
       const rawTrim = inp.value.trim();
       const rooted = rawTrim.startsWith('/');
-      const raw = rawTrim.replace(/^\/+|\/+$/g, '');
+      const raw = rawTrim.replace(/^[\s/]+|[\s/]+$/g, '');
       titleEditClose(false);
       if (!sameDoc()) return;
       if (!raw || (!rooted && raw === leaf)) {
@@ -199,6 +199,7 @@
     scadFollow();
     // the vim indicator reads PREVIEW in Read
     if (window.latVimSetInd) window.latVimSetInd();
+    if (typeof tmplPaint === 'function') tmplPaint();
   }
   function setRead(on) {
     if (!activeTab || !docFront()) return;

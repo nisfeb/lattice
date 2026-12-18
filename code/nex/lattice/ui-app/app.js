@@ -957,11 +957,12 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     (s) => s.length && s !== '.' && s !== '..' && /^[a-z0-9._~-]+$/.test(s));
   const slugSeg = (s) => s.toLowerCase().replace(/[^a-z0-9._~-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '');
   const realName = (typed) => {
-    const t = String(typed || '').trim().replace(/^\/+|\/+$/g, '');
+    const t = String(typed || '').replace(/^[\s/]+|[\s/]+$/g, '');
     if (!t) return null;
     if (validName(t)) return { name: t, dname: '', dnames: '' };
-    const segs = t.split('/').map((s) => s.trim());
-    const slugs = segs.map(slugSeg);
+    const segs = t.split('/').map((s) => s.trim()).filter(Boolean);
+    if (!segs.length) return null;
+    const slugs = segs.map((s) => (validName(s) ? s : slugSeg(s)));
     const name = slugs.join('/');
     if (!validName(name)) return null;
     const per = segs.map((s, i) => (s === slugs[i] ? '' : s));
@@ -1473,9 +1474,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       const picked = dlgKind.value;
       dlgKind.hidden = true;
       if (raw === null) return null;
-      const name = raw.trim().replace(/^\/+|\/+$/g, '');
+      const name = raw.replace(/^[\s/]+|[\s/]+$/g, '');
       if (!name) return optional ? { name, kind: picked } : null;
-      if (realName(name)) return { name, kind: picked };
+      if (realName(name)) return { name: name.split('/').map((s) => s.trim()).filter(Boolean).join('/'), kind: picked };
       seed = name;
       note = NO_NAME + ' ';
     }
@@ -1486,9 +1487,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     for (;;) {
       const raw = await ask(note + msg, seed, okLabel, selectLeaf);
       if (raw === null) return null;
-      const name = raw.trim().replace(/^\/+|\/+$/g, '');
+      const name = raw.replace(/^[\s/]+|[\s/]+$/g, '');
       if (!name) return null;
-      if (realName(name)) return name;
+      if (realName(name)) return name.split('/').map((s) => s.trim()).filter(Boolean).join('/');
       seed = name;
       note = NO_NAME + ' ';
     }
@@ -2899,7 +2900,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       done = true;
       const rawTrim = inp.value.trim();
       const rooted = rawTrim.startsWith('/');
-      const raw = rawTrim.replace(/^\/+|\/+$/g, '');
+      const raw = rawTrim.replace(/^[\s/]+|[\s/]+$/g, '');
       titleEditClose(false);
       if (!sameDoc()) return;
       if (!raw || (!rooted && raw === leaf)) {
@@ -2969,6 +2970,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (on && was) showPreview();
     scadFollow();
     if (window.latVimSetInd) window.latVimSetInd();
+    if (typeof tmplPaint === 'function') tmplPaint();
   }
   function setRead(on) {
     if (!activeTab || !docFront()) return;
@@ -6667,11 +6669,29 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     $('mv').textContent = t === 'page' ? 'rename' : 'rename ' + t;
   };
 
+  function revealFolder(path) {
+    const segs = String(path || '').split('/').filter(Boolean);
+    if (!segs.length) return;
+    const open = new Set();
+    for (let i = 1; i <= segs.length; i++) open.add(segs.slice(0, i).join('/'));
+    const cur = paneColl.get();
+    if (cur.some((c) => open.has(c))) paneColl.set(cur.filter((c) => !open.has(c)));
+    if (!isMobile()) { paneTab('l', 'files'); paneOpen('l', true); }
+    renderTree();
+    const row = rowByPath.get(path);
+    if (row && row.scrollIntoView) row.scrollIntoView({ block: 'nearest' });
+  }
+
   async function pickFolder(path) {
     if (!(await docTab()) || !(await guardDirty())) return;
     dirty = false;
     clearTimeout(autoTimer);
     selectFolder(path);
+    if (nodes.some((n) => n.page && n.path === path + '/index')) {
+      const was = !!(activeTab && activeTab.read);
+      if (typeof setRead === 'function') setRead(true);
+      if (was && typeof refreshPreview === 'function') refreshPreview();
+    }
   }
   function selectFolder(path) {
     if (mode === 'know') setMode('pages');
@@ -8531,6 +8551,114 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     else save();
   };
   $('save').onclick = saveFront;
+  let tmplBanner = null;
+  let tmplPublishing = false;
+  const tmplBar = document.createElement('div');
+  tmplBar.id = 'tmplbar';
+  tmplBar.className = 'lnkcf tmplbar';
+  tmplBar.hidden = true;
+  tmplBar.setAttribute('role', 'status');
+  const tmplBtn = (label, fn, cls) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    if (cls) b.className = cls;
+    b.textContent = label;
+    b.onclick = fn;
+    return b;
+  };
+  async function publishTemplateFolder(folder) {
+    if (tmplPublishing) return;
+    const share = treeShare(folder);
+    const pub = share === 'shared' || share === 'clearweb';
+    if (!pub && !(await askPublish())) return;
+    tmplPublishing = true;
+    tmplPaint();
+    stWork('publishing ' + folder + '\u2026');
+    let r = null;
+    try {
+      r = await mutate(api + '/page-share-dir?name=' + encodeURIComponent(folder) + '&mode=clearweb');
+      if (!r || !r.ok) { st('publish failed' + await errText(r), false); return; }
+      const fn = nodes.find((n) => !n.page && n.path === folder);
+      if (fn) fn.dshare = 'clearweb';
+      await loadTree();
+      if (curFolder === folder) showShare('clearweb');
+      st('published ' + displayPath(folder) + ' at /c/' + folder + '/');
+    } finally {
+      tmplPublishing = false;
+      tmplPaint();
+    }
+  }
+  function tmplPaint() {
+    if (!tmplBanner) { tmplBar.hidden = true; return; }
+    const { folder, tmpl } = tmplBanner;
+    const active = mode !== 'know' && !grubPath
+      && (curFolder === folder || (current && (current === folder || current.startsWith(folder + '/'))));
+    if (!active) { tmplBanner = null; tmplBar.hidden = true; return; }
+    const d = $('docarea');
+    if (d && !tmplBar.isConnected) d.before(tmplBar);
+    const pages = nodes.filter((n) => n.page && n.path.startsWith(folder + '/'));
+    const leaves = pages.map((p) => p.dname || p.path.slice(folder.length + 1)).sort();
+    const shown = displayPath(folder);
+    const share = treeShare(folder);
+    const hasIndex = nodes.some((n) => n.page && n.path === folder + '/index');
+    const hasWelcome = nodes.some((n) => n.page && n.path === folder + '/welcome');
+    const onIndex = curFolder === folder || current === folder + '/index';
+    const reading = !!(activeTab && activeTab.read);
+    tmplBar.textContent = '';
+    const msg = document.createElement('span');
+    if (share === 'clearweb') {
+      msg.append('Published "', shown, '/" to the web at ');
+      const a = document.createElement('a');
+      a.href = cwUrl(folder + '/');
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.textContent = '/c/' + folder + '/';
+      msg.append(a, '.');
+    } else if (share === 'shared') {
+      msg.textContent = 'Shared "' + shown + '/" over Urbit. Choose clearweb in Folder sharing to also put it on the web.';
+    } else {
+      const list = leaves.length
+        ? ' (' + pages.length + ' page' + (pages.length === 1 ? '' : 's') + ': '
+          + leaves.slice(0, 5).join(', ') + (leaves.length > 5 ? ', \u2026' : '') + ')'
+        : '';
+      msg.textContent = 'Created ' + tmpl + ' folder "' + shown + '/"' + list
+        + '. Preview the site below, edit pages in Files, or publish the whole folder when ready.';
+    }
+    tmplBar.append(msg);
+    if (hasIndex && (!onIndex || !reading)) {
+      tmplBar.append(tmplBtn('Preview site', async () => {
+        if (current !== folder + '/index') await openIn('page', folder + '/index');
+        if (typeof setRead === 'function') setRead(true);
+      }));
+    }
+    if (hasWelcome && current !== folder + '/welcome') {
+      tmplBar.append(tmplBtn('Edit welcome', async () => {
+        await openIn('page', folder + '/welcome');
+        if (typeof setRead === 'function') setRead(false);
+      }));
+    }
+    if (share !== 'clearweb') {
+      const pb = tmplBtn(tmplPublishing ? 'Publishing\u2026' : 'Publish to web',
+        () => publishTemplateFolder(folder), 'primary');
+      pb.disabled = tmplPublishing;
+      tmplBar.append(pb);
+    } else {
+      tmplBar.append(tmplBtn('Copy web link', () => copyLink(cwUrl(folder + '/'))));
+    }
+    tmplBar.append(tmplBtn('Folder sharing', async () => {
+      await pickFolder(folder);
+      paneTab('r', 'page');
+      paneOpen('r', true);
+    }));
+    const close = tmplBtn('\u00d7', () => { tmplBanner = null; tmplBar.hidden = true; });
+    close.setAttribute('aria-label', 'Dismiss');
+    close.title = 'Dismiss';
+    tmplBar.append(close);
+    tmplBar.hidden = false;
+  }
+  const tmplShow = (folder, tmpl) => { tmplBanner = { folder, tmpl }; tmplPaint(); };
+  if (pname) pname.addEventListener('input', tmplPaint);
+
   async function newFromTemplate() {
     let names = [];
     try {
@@ -8540,11 +8668,14 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (!names.length) { st('no templates available', false); return; }
     const tmpl = await askChoice('start from which template?', names, 'next');
     if (!tmpl) return;
-    let seed = folderCtx ? folderCtx + '/' + tmpl : tmpl;
+    const baseDir = folderCtx && folderCtx !== 'inbox' ? folderCtx : '';
+    let seed = baseDir ? baseDir + '/' + tmpl : tmpl;
+    let err = '';
     for (;;) {
-      const typed = await askName('name for the new ' + tmpl, seed, 'create');
+      const typed = await askName(err + 'name for the new ' + tmpl, seed, 'create', true);
       if (!typed) return;
       const rn = realName(typed);
+      if (!rn) { err = NO_NAME + ' '; seed = typed; continue; }
       const name = rn.name;
       stWork('creating ' + name + ' from ' + tmpl + '\u2026 (one save per page)');
       let r = null;
@@ -8554,16 +8685,28 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       } catch {}
       if (r && (r.ok || r.offline)) {
         await loadTree();
+        revealFolder(name);
         const has = (p) => nodes.some((n) => n.page && n.path === p);
-        if (has(name)) await openIn('page', name);
-        else if (has(name + '/index')) await openIn('page', name + '/index');
-        else if (nodes.some((n) => !n.page && n.path === name)) await pickFolder(name);
-        st('created ' + name + ' from ' + tmpl);
+        const isDir = !has(name) && nodes.some((n) => n.page && n.path.startsWith(name + '/'));
+        if (has(name)) {
+          await openIn('page', name);
+          if (typeof setRead === 'function') setRead(true);
+        } else if (has(name + '/index')) {
+          await openIn('page', name + '/index');
+          if (typeof setRead === 'function') setRead(true);
+          tmplShow(name, tmpl);
+        } else if (nodes.some((n) => !n.page && n.path === name)) {
+          await pickFolder(name);
+          if (isDir) tmplShow(name, tmpl);
+        }
+        st('created ' + (rn.dname || name) + ' from ' + tmpl);
         return;
       }
-      if (r && r.status === 409) st('a page by that name exists', false);
-      else st('template failed' + await errText(r), false);
-      seed = name;
+      const why = r && r.status === 409 ? 'a page or folder by that name exists'
+        : 'template failed' + await errText(r);
+      st(why, false);
+      err = why + '. ';
+      seed = typed;
     }
   }
   $('newtmpl').onclick = newFromTemplate;
@@ -9312,6 +9455,13 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (m && m.latOutside) outShow(true);
     if (m && Number.isInteger(m.latTask) && m.latTask >= 0) taskFlip(m.latTask, !!m.on, m.h);
     if (m && typeof m.latHeadingY === 'number' && prev.parentNode) prev.parentNode.scrollTop = m.latHeadingY;
+    if (m && typeof m.latOpenPage === 'string') {
+      const p = m.latOpenPage.replace(/^[\s/]+|[\s/]+$/g, '');
+      if (validName(p)) {
+        if (nodes.some((n) => n.page && n.path === p)) openIn('page', p);
+        else if (nodes.some((n) => n.page && n.path === p + '/index')) openIn('page', p + '/index');
+      }
+    }
   });
   const localShell = (fit) => '<!doctype html><meta charset="utf-8"><base target="_top">'
         + '<style>:root{color-scheme:light dark}'
@@ -9358,7 +9508,14 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     outShow(false);
     if (document.hidden) return;
     if (previewHidden()) return;
-    if (CONTENT()) {
+    if (curFolder) {
+      if (nodes.some((n) => n.page && n.path === curFolder + '/index')) {
+        fitCur = null; prev.style.minHeight = '';
+        prevUrl(api + '/f/' + curFolder + '/index?preview=1&t=' + Date.now());
+      } else {
+        prevBlank();
+      }
+    } else if (CONTENT()) {
       paintLocal();
     } else if (grubPath) {
       prevNone();
@@ -9371,7 +9528,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const n = prev.cloneNode(false);
     n.removeAttribute('srcdoc'); n.removeAttribute('src'); n.style.minHeight = '';
     prev.replaceWith(n); prev = n; fitCur = null;
-    if (CONTENT() || current || grubPath) refreshPreview(); else prevBlank();
+    if (CONTENT() || current || curFolder || grubPath) refreshPreview(); else prevBlank();
   }
   let localTimer = null;
   src.addEventListener('input', () => {
@@ -9820,6 +9977,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     } else if (m === 'mixed') {
       cwurl.textContent = 'mixed: pages under this folder differ';
     }
+    if (typeof tmplPaint === 'function') tmplPaint();
   }
   for (const b of document.querySelectorAll('.share button')) {
     b.onclick = async () => {

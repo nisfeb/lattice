@@ -227,6 +227,7 @@
     } else if (m === 'mixed') {
       cwurl.textContent = 'mixed: pages under this folder differ';
     }
+    if (typeof tmplPaint === 'function') tmplPaint();
   }
   for (const b of document.querySelectorAll('.share button')) {
     b.onclick = async () => {

@@ -179,6 +179,20 @@
     (expect-eq !>(|) !>(?=(^ (find "<b id=v02>" out))))
     (expect-eq !>(&) !>(?=(^ (find "&lt;b id=v02&gt;" out))))
   ==
+::  +folder-index: skips /index and /theme while listing content pages
+++  test-folder-index-skips-index-and-theme
+  =/  deps=(list [path *])
+    :~  :-  /page/site
+        `(list entry:pg)`~[[/index %.y] [/theme %.y] [/about %.y] [/welcome %.y]]
+    ==
+  =/  r  (folder-index:pg deps /site)
+  =/  out=tape  (trip ;;(@t (need dat.r)))
+  ;:  weld
+    (expect-eq !>(&) !>(?=(^ (find "/site/about\">about</a>" out))))
+    (expect-eq !>(&) !>(?=(^ (find "/site/welcome\">welcome</a>" out))))
+    (expect-eq !>(|) !>(?=(^ (find "/site/index\"" out))))
+    (expect-eq !>(|) !>(?=(^ (find "/site/theme\"" out))))
+  ==
 ::  +fodt: a Writer document's page keeps its XML as data, byte for byte,
 ::  and renders by its own view-mode
 ++  test-fodt-result

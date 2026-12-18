@@ -201,11 +201,12 @@
   // null when even the slug is empty: there is nothing to name it by.
   const slugSeg = (s) => s.toLowerCase().replace(/[^a-z0-9._~-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '');
   const realName = (typed) => {
-    const t = String(typed || '').trim().replace(/^\/+|\/+$/g, '');
+    const t = String(typed || '').replace(/^[\s/]+|[\s/]+$/g, '');
     if (!t) return null;
     if (validName(t)) return { name: t, dname: '', dnames: '' };
-    const segs = t.split('/').map((s) => s.trim());
-    const slugs = segs.map(slugSeg);
+    const segs = t.split('/').map((s) => s.trim()).filter(Boolean);
+    if (!segs.length) return null;
+    const slugs = segs.map((s) => (validName(s) ? s : slugSeg(s)));
     const name = slugs.join('/');
     if (!validName(name)) return null;
     const per = segs.map((s, i) => (s === slugs[i] ? '' : s));
