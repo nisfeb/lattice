@@ -217,11 +217,13 @@ const json = (status, body) => ({
     check('switching tabs mid-load keeps the user on their chosen tab', T.ibTab === 'cm');
     check('re-entering cmLoad while on Comments still requests /inbox before /comments-inbox',
       calls.busyFetch[0] === '/apps/lattice/inbox');
+    check('clicking Comments mid-load does not issue a duplicate /comments-inbox request',
+      calls.busyFetch.filter((u) => u === '/apps/lattice/comments-inbox').length === 1);
     releaseComments();
     await new Promise((r) => setTimeout(r, 0));
   }
 
-  // Non-404 /inbox failure (e.g. 500) does not spam split fallback endpoints and does not paint badge.
+  // Non-404 /inbox failure (e.g. 500) does not spam split fallback endpoints, clears loading text, and does not paint badge.
   {
     const { T, els, calls } = bootInbox({
       routes: {
@@ -234,6 +236,8 @@ const json = (status, body) => ({
       !calls.busyFetch.includes('/apps/lattice/held-comments')
       && !calls.busyFetch.includes('/apps/lattice/notify')
       && calls.st.some(([m, ok]) => /inbox failed/.test(m) && ok === false));
+    check('500 from /inbox replaces loading placeholder with error text',
+      els.ibact.textContent === 'Could not load inbox.' && els.ibheld.textContent === 'Could not load inbox.');
     check('500 from /inbox does not overwrite badge', els['rb-inbox'].dataset.n === undefined);
   }
 
@@ -327,6 +331,16 @@ const json = (status, body) => ({
     check('re-clicking Today\'s page switches via switchTab without duplicating',
       calls.switchTab.length === 1 && calls.switchTab[0] === tabs[0].id
       && calls.openIn.length === 1 && calls.focused === 2);
+  }
+
+  // Real 21-tabs.js openIn and switchTab return false on cancel/failure so openBrief's guards fire.
+  {
+    const tabsSrc = read(L + '21-tabs.js');
+    check('21-tabs.js openIn returns false on failed tabTo and cancelled guardDirty',
+      tabsSrc.includes('if ((await tabTo(t)) === false) { tabs.splice(tabs.indexOf(t), 1); tabsChanged(); return false; }')
+      && tabsSrc.includes('if (!(await guardDirty())) return false;'));
+    check('21-tabs.js switchTab propagates tabTo result and returns false for unknown id',
+      tabsSrc.includes('return t ? tabTo(t) : false;'));
   }
 
   // Cancelling unsaved prompt on openIn does not wipe current unsaved tab.

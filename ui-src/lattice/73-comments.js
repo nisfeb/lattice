@@ -418,6 +418,12 @@
     } else if (!ok) {
       if (gen !== cmGen) return;
       st('inbox failed' + await errText(inboxErr), false);
+      if (!cmLoaded) {
+        for (const id of ['ibheld', 'ibact']) {
+          const el = $(id);
+          if (el && !el.childElementCount) ibEmpty(el, 'Could not load inbox.');
+        }
+      }
     }
     if (ok) {
       cmLoaded = true;
@@ -426,7 +432,8 @@
     }
     const targetTab = ibPickGen !== pickAt ? ibTab : (prevTab || (held.length ? 'held' : 'act'));
     ibShow(targetTab, { fetchCm: false });
-    // Fetch all-page comments after the fast primary views have painted.
-    loadComments(true);
+    // Fetch all-page comments after the fast primary views have painted,
+    // unless clicking the Comments tab already started one.
+    if (!cmCommentsFly) loadComments(true);
   }
   $('cmreload').onclick = () => { cmCommentsLoaded = false; cmLoad(); };

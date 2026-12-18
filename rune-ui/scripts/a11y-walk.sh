@@ -51,6 +51,7 @@ walk folder welcome "$(tap notes)"
 # The ship needs a private board `modt` with a thread on it (scripts/forum-seed.sh makes boards) and a folder `udir`.
 if [ -n "${A11Y_SHIP:-}" ]; then
   ship() { local name=$1; shift; local ev='' t=2
+    rm -rf "$out/cfg-ship"
     for e in "$@"; do ev="$ev${ev:+, }{\"t\": $t, ${e#\{}"; t=$((t + 3)); done
     echo "{\"events\": [$ev]}" > "$out/walk.script"
     XDG_CONFIG_HOME="$out/cfg-ship" timeout 120 "$bin" --theme dark --scale 1 --size 1100x1800 --script "$out/walk.script" --tree "$out/walk-ship-$name.json" --at $((t + 3)) 2>&1 | grep -v '^rune:' | sed "s/^/ship-$name: /"; }

@@ -453,12 +453,6 @@ impl Group {
         if self.holds_folder(base, name) { Group::code_road(base, name) } else { Group::road(base, name) }
     }
 
-    /// The paths a group holds that are its own to show: the ship's index lines (`<folder>/dir-index`)
-    /// are sent back as they came and not counted.
-    pub fn shown(paths: &[String]) -> usize {
-        paths.iter().filter(|p| !p.ends_with("/dir-index")).count()
-    }
-
     /// Visible read paths (`peek` without the ship's `/dir-index` bookkeeping entries).
     pub fn visible_peek(&self) -> Vec<&str> {
         self.peek.iter().map(String::as_str).filter(|p| !p.ends_with("/dir-index")).collect()
@@ -499,14 +493,6 @@ impl Group {
         let idx = format!("{path}/dir-index");
         let mut g = self.clone();
         g.peek.retain(|x| x != path && x != &idx);
-        g.make.retain(|x| x != path);
-        g
-    }
-
-    /// Removes edit access (`make`) for `path`, keeping read access (`peek`).
-    /// Removes an edit grant (`make`) while keeping the read grant (`peek`).
-    pub fn without_edit_path(&self, path: &str) -> Group {
-        let mut g = self.clone();
         g.make.retain(|x| x != path);
         g
     }
@@ -7979,7 +7965,7 @@ mod tests {
         let other = Group { name: "bud".into(), ships: vec![], peek: vec![], make: vec![], ..Group::default() };
         assert_eq!(other.with_level(base, "trip", Level::Read).peek, vec![folder.clone()]);
         // index lines are not counted as paths the group reads
-        assert_eq!(Group::shown(&g.peek), 1);
+        assert_eq!(g.visible_peek().len(), 1);
     }
 
     #[test]
@@ -10165,7 +10151,7 @@ mod tests {
         let added = g.with_path_grant("/x/page/plan/code", true);
         assert!(added.peek.contains(&"/x/page/plan/code".to_owned()));
         assert!(added.make.contains(&"/x/page/plan/code".to_owned()));
-        let no_edit = added.without_edit_path("/x/page/plan/code");
+        let no_edit = added.downgrade_to_read("/x/page/plan/code");
         assert!(no_edit.peek.contains(&"/x/page/plan/code".to_owned()));
         assert!(!no_edit.make.contains(&"/x/page/plan/code".to_owned()));
         let no_read = no_edit.without_read_path("/x/page/plan/code");

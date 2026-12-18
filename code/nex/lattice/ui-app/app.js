@@ -2282,10 +2282,10 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
         const t = mkTab(kind, key, ship);
         if (rn) t.startRn = rn;
         tabs.splice(activeTab ? tabs.indexOf(activeTab) + 1 : tabs.length, 0, t);
-        if ((await tabTo(t)) === false) { tabs.splice(tabs.indexOf(t), 1); tabsChanged(); }
+        if ((await tabTo(t)) === false) { tabs.splice(tabs.indexOf(t), 1); tabsChanged(); return false; }
         return;
       }
-      if (!(await guardDirty())) return;
+      if (!(await guardDirty())) return false;
       dirty = false;
       const t = activeTab;
       if (tabKey(t)) { t.back.push(tabEnc(t)); t.fwd = []; }
@@ -2298,7 +2298,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
   const switchTab = (id) => tabSerial(async () => {
     const t = allTabs().find((x) => x.id === id);
-    if (t) await tabTo(t);
+    return t ? tabTo(t) : false;
   });
   const closeTab = (id) => tabSerial(async () => {
     const t = allTabs().find((x) => x.id === id);
@@ -11915,6 +11915,12 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     } else if (!ok) {
       if (gen !== cmGen) return;
       st('inbox failed' + await errText(inboxErr), false);
+      if (!cmLoaded) {
+        for (const id of ['ibheld', 'ibact']) {
+          const el = $(id);
+          if (el && !el.childElementCount) ibEmpty(el, 'Could not load inbox.');
+        }
+      }
     }
     if (ok) {
       cmLoaded = true;
@@ -11923,7 +11929,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     }
     const targetTab = ibPickGen !== pickAt ? ibTab : (prevTab || (held.length ? 'held' : 'act'));
     ibShow(targetTab, { fetchCm: false });
-    loadComments(true);
+    if (!cmCommentsFly) loadComments(true);
   }
   $('cmreload').onclick = () => { cmCommentsLoaded = false; cmLoad(); };
 
