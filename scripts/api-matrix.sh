@@ -502,7 +502,7 @@ HOME_HTML="$(G "$B")"
 if printf '%s' "$HOME_HTML" | grep -qF 'class="apps"'; then
   hasnt "default home view omits the bookmark star" 'class="bm"' "$HOME_HTML"
   hasnt "default home view does not prefill urb:// in the bar" 'value="urb://' "$HOME_HTML"
-  has "default home view leaves the omnibar empty" 'value=""' "$HOME_HTML"
+  has "default home view leaves the omnibar empty" 'name="url" value=""' "$HOME_HTML"
 fi
 hasnt "empty ?url= stays off not-published error" 'not published here' "$(G "$B?url=")"
 MISS_HTML="$(G "$B?url=urb%3A%2F%2F$(G "$URL/~/host")%2F$P-no-such-page")"
