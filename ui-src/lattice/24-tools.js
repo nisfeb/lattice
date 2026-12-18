@@ -310,7 +310,7 @@
     new MutationObserver(() => frameTheme(f))
       .observe(d.documentElement, { attributes: true, attributeFilter: ['style'] });
     const s = d.createElement('style');
-    s.textContent = 'form.bar,form.cbar{display:none}';
+    s.textContent = 'form.bar,form.cbar,.gtb-host,grubbery-topbar{display:none}';
     d.head.append(s);
     if (browsing(key)) {
       const title = () => {

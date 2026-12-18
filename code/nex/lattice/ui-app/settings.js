@@ -103,6 +103,10 @@
     '@media(max-width:640px){.st{grid-template-columns:minmax(0,1fr);gap:1rem}',
     '.st-nav{position:static;flex-direction:row;overflow-x:auto;gap:.6rem;padding-bottom:4px;border-bottom:1px solid var(--border-soft,#8883)}',
     '.st-group{flex-direction:row;align-items:center}.st-gh{display:none}.st-tab{white-space:nowrap}}',
+    '@media(pointer:fine) and (min-width:821px){',
+    ':where(.st,.st-top) :where(button,.btn){padding:4px 10px;font-size:.85rem;line-height:1.3;border-radius:6px}',
+    ':where(.st) :where(input:not([type=checkbox],[type=radio],[type=range]),select){padding:4px 8px;font-size:.85rem}',
+    '.st-tab{padding:4px 9px;font-size:.88rem}}',
   ].join('');
   const style = document.createElement('style');
   style.id = 'st-css';

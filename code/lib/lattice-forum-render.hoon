@@ -94,6 +94,9 @@
     .board-sidebar { display: none; }
     .mobile-sidebar { display: block; }
   }
+  @media (pointer: fine) and (min-width: 821px) {
+    .btn { padding: 5px 14px; font-size: 13px; border-radius: 5px; }
+  }
   '''
 ::
 ::  +commafy: 10000 -> "10,000"

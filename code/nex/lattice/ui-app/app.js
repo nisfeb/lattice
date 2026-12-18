@@ -12,7 +12,7 @@ const SCAD_H = '0v4.50udo.0qbj6.9njfd.j9can.rl7ma';
 // and pdf.js's (78-pdf.js)
 const PDF_H = '0vsfmrl.oc0ab.tuss5.vl8kv.smcmm';
 // and skills.js's (95s-skills.js)
-const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
+const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
 
 // ── src/00-framed.js ──────────────────────────────────────────────────────
   if (window.top !== window) {
@@ -3454,7 +3454,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     new MutationObserver(() => frameTheme(f))
       .observe(d.documentElement, { attributes: true, attributeFilter: ['style'] });
     const s = d.createElement('style');
-    s.textContent = 'form.bar,form.cbar{display:none}';
+    s.textContent = 'form.bar,form.cbar,.gtb-host,grubbery-topbar{display:none}';
     d.head.append(s);
     if (browsing(key)) {
       const title = () => {
@@ -14192,7 +14192,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (window.__latSwReg) window.__latSwReg();
     const ready = { '/apps/lattice/app/vault.js': vaultHook, '/apps/lattice/app/orrery.js': orreryShow };
     for (const u of ['/apps/lattice/app/theme.js', '/apps/lattice/prism.js',
-      '/apps/lattice/app/vault.js', '/apps/lattice/app/orrery.js']) {
+      '/apps/lattice/app/vault.js', '/apps/lattice/app/orrery.js', '/apps/lattice/app/topbar.js']) {
       const s = document.createElement('script');
       s.src = u;
       s.async = false;
