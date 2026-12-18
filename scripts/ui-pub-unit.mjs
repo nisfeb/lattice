@@ -196,6 +196,17 @@ await test('slugifyTitle, defaultPostPath, validatePostPath, and isEditablePostK
   assert.equal(isEditablePostKind('html'), false);
   assert.equal(isEditablePostKind('text'), false);
   assert.equal(isEditablePostKind('css'), false);
+
+  const headOnly = parsePostDoc('# Only Title\n\n> Short subtitle\n', '', 'posts/only-title');
+  assert.equal(headOnly.hasHeading, true);
+  assert.equal(headOnly.title, 'Only Title');
+  assert.equal(headOnly.subtitle, 'Short subtitle');
+  assert.equal(headOnly.bodyWithoutHeader, '');
+
+  const noHead = parsePostDoc('Just a plain paragraph.', 'Fallback', 'posts/plain');
+  assert.equal(noHead.hasHeading, false);
+  assert.equal(noHead.title, 'Fallback');
+  assert.equal(noHead.bodyWithoutHeader, 'Just a plain paragraph.');
 });
 
 await test('formatMediaSnippet encodes #audio/#video for extensionless URLs and buildShareLinks encodes paths', () => {

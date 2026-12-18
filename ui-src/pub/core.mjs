@@ -226,6 +226,7 @@ export function parsePostDoc(body, fallbackTitle, path) {
 
   return {
     title: resolvedTitle,
+    hasHeading: Boolean(title),
     subtitle,
     bodyWithoutHeader: contentBody,
     excerpt,

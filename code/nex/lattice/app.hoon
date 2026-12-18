@@ -4442,12 +4442,15 @@
     =/  qt=@t    (end [3 max-query-bytes:ld] (~(gut by args) 'q' ''))
     =/  cat=@t   (~(gut by args) 'category' '')
     =/  qts=(list tape)  (tokenize:ld qt)
-    ;<  loc=(list json)  bind:m
-      ?:  =(~ qts)  (pure:(fiber:fiber:nexus ,(list json)) ~)
-      ;<  sn=view:nexus  bind:m  (peek:fio (rv up /page) ~)
-      ;<  pages=(list [rel=path body=@t shr=share-mode:le])  bind:m
-        ?.  ?=([%ball *] sn)  (pure:(fiber:fiber:nexus ,(list [rel=path body=@t shr=share-mode:le])) ~)
-        (search-walk ball.sn)
+    ?:  =(~ qts)
+      (send-json eyre-id (search-curated-json:ld qt cat ~ ~))
+    ;<  sn=view:nexus  bind:m  (peek:fio (rv up /page) ~)
+    ;<  pages=(list [rel=path body=@t shr=share-mode:le])  bind:m
+      ?.  ?=([%ball *] sn)
+        (pure:(fiber:fiber:nexus ,(list [rel=path body=@t shr=share-mode:le])) ~)
+      (search-walk ball.sn)
+    ;<  all=bookmarks:lb  bind:m  read-bookmarks
+    =/  loc=(list json)
       =/  by-rel=(map path [body=@t shr=share-mode:le])
         (malt (turn pages |=([r=path b=@t s=share-mode:le] [r b s])))
       =/  hs=(list hit:lk)
@@ -4457,7 +4460,6 @@
           =|  e=know-entry:lk
           (to-doc:lk r e(body b))
         qt
-      %-  pure:(fiber:fiber:nexus ,(list json))
       %+  turn  (scag 20 hs)
       |=  h=hit:lk
       =/  p  (~(got by by-rel) key.h)
@@ -4467,9 +4469,7 @@
           ['score' (numb:enjs:format score.h)]
           ['snippet' s+(snippet:lk body.p qt)]
       ==
-    ;<  bms=(list json)  bind:m
-      ?:  =(~ qts)  (pure:(fiber:fiber:nexus ,(list json)) ~)
-      ;<  all=bookmarks:lb  bind:m  read-bookmarks
+    =/  bms=(list json)
       =/  hits=(list bookmark:lb)
         %+  skim  all
         |=  b=bookmark:lb
@@ -4479,7 +4479,6 @@
             ?=(^ (find t (cass (trip url.b))))
             ?=(^ (find t (cass (trip folder.b))))
         ==
-      %-  pure:(fiber:fiber:nexus ,(list json))
       %+  turn  (scag 20 hits)
       |=  b=bookmark:lb
       (pairs:enjs:format ~[['url' s+url.b] ['title' s+title.b] ['folder' s+folder.b]])

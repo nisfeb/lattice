@@ -25,6 +25,7 @@ import {
   publishPostWorkflow,
   renderRichContent,
   searchCatalog,
+  tokenizeQuery,
 } from './core.mjs';
 
 const API = '/apps/lattice';
@@ -98,6 +99,7 @@ let modalHostEl = null;
 let shellMounted = false;
 let navSeq = 0;
 let searchSeq = 0;
+let currentHash = '#discover';
 let lastFocusBeforeModal = null;
 const inFlightFollows = new Set();
 const inFlightBookmarks = new Set();
@@ -528,7 +530,7 @@ async function openEditComposer(path) {
     type: r.data.kind === 'gmi' ? 'gmi' : 'md',
     title: parsed.title,
     subtitle: parsed.subtitle,
-    body: parsed.bodyWithoutHeader || r.data.body || '',
+    body: parsed.hasHeading ? parsed.bodyWithoutHeader : (r.data.body || ''),
     visibility: vis.mode,
     allowComments: commentsFlag,
     initialComments: commentsFlag,
@@ -857,7 +859,16 @@ function navigate(hash) {
 }
 
 function syncFromHash() {
-  const raw = (location.hash || '#discover').replace(/^#/, '');
+  const targetHash = location.hash || '#discover';
+  if (state.view === 'write' && state.composer.dirty && !state.composer.saving && targetHash !== currentHash) {
+    if (history && history.replaceState) {
+      history.replaceState(null, '', currentHash);
+    }
+    guardDirtyNavigation(() => navigate(targetHash));
+    return;
+  }
+  currentHash = targetHash;
+  const raw = targetHash.replace(/^#/, '');
   const [routePart, queryPart] = raw.split('?');
   const segs = routePart.split('/');
   const head = segs[0] || 'discover';
@@ -1186,22 +1197,32 @@ function renderSearchView() {
   });
   const srv = state.serverSearch;
   if (srv && String(srv.query || '').trim() === state.searchQuery.trim()) {
+    const qTerms = tokenizeQuery(state.searchQuery);
+    const matchesAllTerms = (haystack) => {
+      if (!qTerms.length) return false;
+      const lc = String(haystack || '').toLowerCase();
+      return qTerms.every((t) => lc.includes(t));
+    };
     const seenLocal = new Set(res.local.map((n) => n.path));
     for (const hit of srv.local || []) {
       if (!hit || !hit.name || seenLocal.has(hit.name)) continue;
       const knownNode = state.localPages.find((p) => p.path === hit.name);
       if (knownNode && !isUserPostNode(knownNode, false)) continue;
+      const title = (knownNode && knownNode._meta && knownNode._meta.title) || humanizePath(hit.name);
+      const hay = [title, hit.name, hit.snippet || '', (knownNode && knownNode.body) || ''].join(' ');
+      if (!matchesAllTerms(hay)) continue;
       seenLocal.add(hit.name);
       res.local.push({
         path: hit.name,
         kind: (knownNode && knownNode.kind) || 'md',
         share: hit.scope || 'private',
-        _meta: { title: (knownNode && knownNode._meta && knownNode._meta.title) || humanizePath(hit.name), excerpt: hit.snippet || '', readMinutes: 1 },
+        _meta: { title, excerpt: hit.snippet || '', readMinutes: 1 },
       });
     }
     const seenBm = new Set(res.bookmarks.map((b) => b.url));
     for (const bm of srv.bookmarks || []) {
       if (!bm || !bm.url || seenBm.has(bm.url)) continue;
+      if (!matchesAllTerms([bm.title || '', bm.url || '', bm.folder || ''].join(' '))) continue;
       seenBm.add(bm.url);
       res.bookmarks.push(bm);
     }
@@ -2361,6 +2382,12 @@ function init() {
   rootEl.addEventListener('click', handleClick);
   document.addEventListener('keydown', handleKeydown);
   window.addEventListener('hashchange', syncFromHash);
+  window.addEventListener('beforeunload', (e) => {
+    if (state.view === 'write' && state.composer.dirty && !state.composer.saving) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
   bootData();
 }
 
