@@ -254,31 +254,42 @@ if (bmJs) {
       && !b.btn.classList.contains('on') && b.btn.getAttribute('aria-busy') === null);
   }
 
-  // 1f. Stale cache (>10m): clicking preserves old timestamp rather than promoting to fresh
+  // 1f. Stale cache (>10m): click awaits the refresh so toggles act on fresh server state
   {
     const url = 'urb://~zod/notes/stale-click';
     const staleT = 12345;
     let resolveList;
+    const seen = [];
     const b = bootBm({
       dataUrl: url,
-      storage: { latBm: JSON.stringify({ t: staleT, u: [] }) },
-      fetchImpl: (u) => {
+      title: 'Stale Page',
+      storage: { latBm: JSON.stringify({ t: staleT, u: [url] }) },
+      fetchImpl: (u, opts) => {
+        seen.push({ url: u, method: (opts && opts.method) || 'GET' });
         if (u === '/apps/lattice/bookmarks') {
           return new Promise((r) => { resolveList = r; });
         }
         return Promise.resolve({ ok: true });
       },
     });
+    check('bm-script paints stale cached state immediately before refresh finishes',
+      b.btn.classList.contains('on'));
     b.fire('load');
     b.btn.onclick();
     await flush();
-    const after = JSON.parse(b.storage.latBm);
-    check('bm-script preserves stale cache timestamp on click instead of promoting to fresh',
-      after.t === staleT && after.u.includes(url), JSON.stringify(after));
+    check('bm-script stale-cache click awaits in-flight /bookmarks before toggling',
+      seen.length === 1 && seen[0].url === '/apps/lattice/bookmarks', JSON.stringify(seen));
+    // Server says the bookmark was already removed elsewhere; toggling from false adds it.
     resolveList({ ok: true, json: () => Promise.resolve({ ok: true, items: [] }) });
     await flush();
-    check('bm-script ignores stale in-flight /bookmarks response after a newer click',
-      b.btn.classList.contains('on') && b.btn.innerHTML === '&#9733;');
+    await flush();
+    const after = JSON.parse(b.storage.latBm);
+    check('bm-script stale-cache click toggles from reconciled server state and keeps fresh timestamp',
+      seen.length === 2
+      && seen[1].url === `/apps/lattice/bookmark?url=${encodeURIComponent(url)}&title=${encodeURIComponent('Stale Page')}`
+      && b.btn.classList.contains('on') && b.btn.innerHTML === '&#9733;'
+      && after.t > staleT && after.u.includes(url),
+      JSON.stringify({ seen, after }));
   }
 
   // 1g. Stale cache refreshed by /bookmarks turns star OFF if removed elsewhere, and storage event syncs
