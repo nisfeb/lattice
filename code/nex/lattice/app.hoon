@@ -19760,12 +19760,13 @@
     ?.  &(preview ?=(%html vmode) !eg)  (pure:(fiber:fiber:nexus ,(unit @t)) ~)
     (find-theme-css pax)
   ;<  is-idx=?  bind:m
-    ?.  &(preview ?=(%html vmode) !eg)  (pure:(fiber:fiber:nexus ,?) |)
-    ;<  csn=view:nexus  bind:m  (peek:fio (rf up pdir %code) ~)
-    ?.  ?=([%file *] csn)  (pure:(fiber:fiber:nexus ,?) |)
+    =/  mb  (fiber:fiber:nexus ,?)
+    ?.  &(preview ?=(%html vmode) !eg)  (pure:mb |)
+    ;<  csn=view:nexus  bind:mb  (peek:fio (rf up pdir %code) ~)
+    ?.  ?=([%file *] csn)  (pure:mb |)
     =/  cr=(each @t tang)  (mule |.(;;(@t (sang-noun:tarball sang.csn))))
-    ?:  ?=(%| -.cr)  (pure:(fiber:fiber:nexus ,?) |)
-    (pure:(fiber:fiber:nexus ,?) (folder-index-src p.cr pax))
+    ?:  ?=(%| -.cr)  (pure:mb |)
+    (pure:mb (folder-index-src p.cr pax))
   =/  theme-tag=@t
     ?~  tcss  ''
     (crip :(weld "<style>" (style-text:pg u.tcss) "</style>"))
