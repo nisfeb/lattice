@@ -11890,18 +11890,23 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     try {
       const r = await busyFetch(api + '/inbox');
       if (r && r.ok) {
-        const d = await r.json();
+        let d = null;
+        try { d = await r.json(); } catch {}
         if (gen !== cmGen) return;
-        held = d.held || [];
-        acts = d.items || [];
-        if (d.asks) {
-          askPend = d.asks.pending || [];
-          askSent = d.asks.sent || [];
+        if (d && Array.isArray(d.held) && Array.isArray(d.items)) {
+          held = d.held;
+          acts = d.items;
+          if (d.asks) {
+            askPend = d.asks.pending || [];
+            askSent = d.asks.sent || [];
+          }
+          renderHeld();
+          renderActivity();
+          renderAsks();
+          ok = true;
+        } else {
+          fallback = true;
         }
-        renderHeld();
-        renderActivity();
-        renderAsks();
-        ok = true;
       } else if (r && r.status === 404) {
         fallback = true;
       } else {

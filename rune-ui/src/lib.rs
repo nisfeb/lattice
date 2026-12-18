@@ -14814,7 +14814,6 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 s.asks = fast.asks;
                 // Fetch all-page comments after the fast inbox view has populated.
                 if s.inbox
-                    && !s.comments_req.is_pending()
                     && let Some(c) = s.conn.clone()
                 {
                     s.comments_req.request(c, |c| c.comments());
@@ -14828,15 +14827,12 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     s.held_req.request(c.clone(), |c| c.held());
                     s.notices_req.request(c.clone(), |c| c.notices());
                     s.asks_req.request(c.clone(), |c| c.asks());
-                    if !s.comments_req.is_pending() {
-                        s.comments_req.request(c, |c| c.comments());
-                    }
+                    s.comments_req.request(c, |c| c.comments());
                 }
             }
             Err(e) => {
                 s.note = format!("inbox: {e}");
                 if s.inbox
-                    && !s.comments_req.is_pending()
                     && let Some(c) = s.conn.clone()
                 {
                     s.comments_req.request(c, |c| c.comments());
