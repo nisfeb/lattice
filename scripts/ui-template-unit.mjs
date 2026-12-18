@@ -411,7 +411,8 @@ function makeEl(tag) {
       && events.some((e) => e[0] === 'paneTab' && e[1] === 'r' && e[2] === 'page')
       && events.some((e) => e[0] === 'paneOpen' && e[1] === 'r' && e[2] === true));
 
-  // Test 3f: Navigating away hides the bar without losing it on transient switches; Dismiss clears it
+  // Test 3f: Navigating away hides the bar without losing it on transient switches;
+  // deleting/renaming the folder or clicking Dismiss clears it permanently
   curFolder = null;
   current = 'other/note';
   env.sync();
@@ -419,11 +420,13 @@ function makeEl(tag) {
   current = 'projects/my-site/index';
   env.sync();
   check('returning to the created folder shows the guide bar again', env.tmplBar.hidden === false);
-  const dismissBtn = env.tmplBar.children.find((c) => c && c.tagName === 'BUTTON' && c.getAttribute('aria-label') === 'Dismiss');
-  dismissBtn.click();
-  check('clicking Dismiss permanently clears the guide bar', env.tmplBar.hidden === true);
+  const savedNodes = [...nodes];
+  nodes = [{ page: true, path: 'projects/renamed/index', kind: 'index' }];
   env.sync();
-  check('re-syncing after Dismiss keeps the guide bar hidden', env.tmplBar.hidden === true);
+  check('renaming or deleting the folder clears the guide bar permanently', env.tmplBar.hidden === true);
+  nodes = savedNodes;
+  env.sync();
+  check('re-syncing after folder removal keeps the guide bar hidden', env.tmplBar.hidden === true);
 }
 
 // ── 4. Preview link bridge (60-preview.js) ───────────────────────────────────

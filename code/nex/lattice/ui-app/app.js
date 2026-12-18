@@ -8590,6 +8590,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   function tmplPaint() {
     if (!tmplBanner) { tmplBar.hidden = true; return; }
     const { folder, tmpl } = tmplBanner;
+    const exists = nodes.some((n) => n.path === folder || n.path.startsWith(folder + '/'));
+    if (!exists) { tmplBanner = null; tmplBar.hidden = true; return; }
     const active = mode !== 'know' && !grubPath
       && (curFolder === folder || (current && (current === folder || current.startsWith(folder + '/'))));
     if (!active) { tmplBar.hidden = true; return; }
@@ -8689,7 +8691,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
         const isDir = !has(name) && nodes.some((n) => n.page && n.path.startsWith(name + '/'));
         if (has(name)) {
           await openIn('page', name);
-          setRead(true);
+          const nd = nodes.find((n) => n.page && n.path === name);
+          if (nd && nd.kind === 'hoon') setRead(true);
         } else if (has(name + '/index')) {
           await openIn('page', name + '/index');
           setRead(true);

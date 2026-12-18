@@ -19606,15 +19606,23 @@
     (peer-written pax)
   ::  in editor preview (?preview=1), inline the nearest theme stylesheet on
   ::  our own html pages (such as a site folder's index) so the preview matches
-  ::  the published site before it is published.
+  ::  the published site before it is published. Only folder-index pages get
+  ::  +preview-link-bridge so custom html pages keep normal link navigation.
   ;<  tcss=(unit @t)  bind:m
     ?.  &(preview ?=(%html vmode) !eg)  (pure:(fiber:fiber:nexus ,(unit @t)) ~)
     (find-theme-css pax)
+  ;<  is-idx=?  bind:m
+    ?.  &(preview ?=(%html vmode) !eg)  (pure:(fiber:fiber:nexus ,?) |)
+    ;<  csn=view:nexus  bind:m  (peek:fio (rf up pdir %code) ~)
+    ?.  ?=([%file *] csn)  (pure:(fiber:fiber:nexus ,?) |)
+    =/  cr=(each @t tang)  (mule |.(;;(@t (sang-noun:tarball sang.csn))))
+    ?:  ?=(%| -.cr)  (pure:(fiber:fiber:nexus ,?) |)
+    (pure:(fiber:fiber:nexus ,?) (folder-index-src p.cr pax))
   =/  theme-tag=@t
     ?~  tcss  ''
     (crip :(weld "<style>" (style-text:pg u.tcss) "</style>"))
   =/  link-bridge=@t
-    ?:  eg  ''
+    ?.  is-idx  ''
     preview-link-bridge
   =/  body=@t
     ?.  &(preview ?=(%html vmode))  p.res
@@ -19911,6 +19919,10 @@
   =/  tdir=path  (weld /page (weld anc /theme))
   ;<  show=view-mode:pg  bind:m  (read-show-mode tdir)
   ?:  ?=(%css show)
+    ;<  teg=?  bind:m  (peer-written (weld anc /theme))
+    ?:  teg
+      ?~  anc  (pure:m ~)
+      $(anc (snip `path`anc))
     ;<  dsn=view:nexus  bind:m  (peek:fio (rf up tdir %data) ~)
     =/  css=(unit @t)
       ?.  ?=([%file *] dsn)  ~
