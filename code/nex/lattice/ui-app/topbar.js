@@ -43,6 +43,7 @@
     if (host === 'tauri.localhost' || host.slice(-16) === '.tauri.localhost') return false;
     var path = String(loc.pathname || '');
     if (path !== '/apps/lattice' && path.indexOf('/apps/lattice/') !== 0) return false;
+    if (path === '/apps/lattice/c' || path.indexOf('/apps/lattice/c/') === 0) return false;
     var html = doc.documentElement;
     var body = doc.body;
     if ((html && html.hasAttribute && html.hasAttribute('data-no-grubbery-topbar'))

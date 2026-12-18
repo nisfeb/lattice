@@ -34,7 +34,7 @@ const bootSrc = read('ui-src/lattice/99-boot.js');
 
 // Extract a named Hoon arm body (from ++  name to the next arm at the same or outer indent).
 function hoonArm(src, name) {
-  const re = new RegExp(`^([ \\t]*)\\+\\+  ${name}\\b[\\s\\S]*?(?=^\\1\\+\\+  |(?![\\s\\S]))`, 'm');
+  const re = new RegExp(`^([ \\t]*)\\+\\+  ${name}(?![\\w-])[\\s\\S]*?(?=^\\1\\+\\+  |(?![\\s\\S]))`, 'm');
   const m = re.exec(src);
   return m ? m[0] : '';
 }
@@ -301,6 +301,7 @@ function makeEnv(opts = {}) {
   check('subdomain.tauri.localhost skips Grubbery top bar', makeEnv({ hostname: 'app.tauri.localhost' }).api.isHosted() === false);
   check('iframe inside editor tool tab skips Grubbery top bar', makeEnv({ framed: true }).api.isHosted() === false);
   check('clearweb /c/ route skips Grubbery top bar', makeEnv({ pathname: '/c/hello' }).api.isHosted() === false);
+  check('clearweb /apps/lattice/c/ route skips Grubbery top bar', makeEnv({ pathname: '/apps/lattice/c/hello' }).api.isHosted() === false);
   check('file:// standalone protocol skips Grubbery top bar', makeEnv({ protocol: 'file:' }).api.isHosted() === false);
   check('tauri:// protocol skips Grubbery top bar', makeEnv({ protocol: 'tauri:' }).api.isHosted() === false);
   check('?standalone=1 opt-out skips Grubbery top bar', makeEnv({ search: '?standalone=1' }).api.isHosted() === false);
@@ -499,7 +500,8 @@ function makeEnv(opts = {}) {
       && /\.aclbody > \.row button,\s*\.aclban button\s*\{[^}]*padding:\s*4px 10px/.test(desktopBlock[1])
       && /\.dlgbtns button\s*\{[^}]*padding:\s*4px 11px/.test(desktopBlock[1])
       && /\.dlgopt\s*\{[^}]*padding:\s*6px 10px/.test(desktopBlock[1])
-      && /\.tread button\s*\{[^}]*padding:\s*2px 8px/.test(desktopBlock[1]));
+      && /\.tread button\s*\{[^}]*min-height:\s*24px;[^}]*padding:\s*2px 8px/.test(desktopBlock[1])
+      && /\.grow-row button\s*\{[^}]*min-height:\s*24px;[^}]*padding:\s*2px 7px/.test(desktopBlock[1]));
   check('index.html preserves touch/mobile targets (.newcta base 36px, .mbar .sbtn 48x40, pointer: coarse)',
     /\.newcta\s*\{[^}]*height:\s*36px/.test(indexHtml)
       && /\.mbar \.sbtn\s*\{[^}]*width:\s*48px;\s*height:\s*40px/.test(indexHtml)
@@ -563,13 +565,14 @@ function makeEnv(opts = {}) {
 
   check('app.hoon adds desktop @media(pointer:fine) button sizing across bar, clearweb, comments, home, settings, marks, browser page',
     /\+\+  bar-css-desktop\b/.test(appHoon)
-      && /\.bar button,\.bar a\.home,\.bar a\.nav,\.bar \.eb,\.bar \.bm\{height:28px;padding:0 9px/.test(appHoon)
-      && /\.cbar button,\.cbar a\.home\{height:28px;padding:0 9px/.test(clearwebBar)
+      && /\.bar button,\.bar a\.home,\.bar a\.nav,\.bar \.eb,\.bar \.bm\{box-sizing:border-box;height:28px;padding:0 9px/.test(appHoon)
+      && /\.cbar input\{box-sizing:border-box;padding:3px 8px;font-size:\.875rem;height:28px\}/.test(clearwebBar)
+      && /\.cbar button,\.cbar a\.home\{box-sizing:border-box;height:28px;padding:0 9px/.test(clearwebBar)
       && /@media\(pointer:fine\)\s*and\s*\(min-width:821px\)\{\.bar \.eb,\.bar \.bm\{[^}]*justify-content:center/.test(renderBrowserPage)
       && /\.cbox button\{padding:3px 10px/.test(hoonArm(appHoon, 'comments-css'))
       && /\.appcard\{padding:14px 16px/.test(hoonArm(appHoon, 'home-css'))
       && /\.btn\{padding:4px 10px/.test(hoonArm(appHoon, 'settings-html'))
-      && /\.bmops button\{padding:2px 7px/.test(hoonArm(appHoon, 'marks-css')));
+      && /\.bmops button\{min-height:24px;padding:2px 7px/.test(hoonArm(appHoon, 'marks-css')));
 
   check('app.hoon keeps .hamw as the last control inside form.bar (ui-navbar invariant)',
     /nav-hamburger\s+"<\/form><main>"/.test(renderPageTitled)
