@@ -31,19 +31,53 @@ function escAttr(s) {
   return escHtml(s);
 }
 
-function isSafeUrl(raw) {
+function encodePathSegments(path) {
+  return String(path || '')
+    .replace(/^\/+/, '')
+    .split('/')
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
+function hasPathTraversal(s) {
+  if (s.includes('\\') || s.includes('..')) return true;
+  if (/%2e/i.test(s) || /%2f/i.test(s) || /%5c/i.test(s)) return true;
+  return false;
+}
+
+function isSafeUrl(raw, opts = {}) {
   const s = String(raw || '').trim();
   if (!s || /[\u0000-\u001f\u007f]/.test(s)) return false;
-  if (s.startsWith('//')) return false;
+  if (s.startsWith('//') || s.includes('\\')) return false;
   if (/^https?:\/\//i.test(s)) return true;
-  if (/^urb:\/\/~[a-z][a-z0-9-]*/i.test(s)) return true;
-  if (s.startsWith('/apps/lattice/') && !s.includes('..')) return true;
-  if (/^[a-zA-Z0-9._-]+(\/[a-zA-Z0-9._-]+)*$/.test(s) && !s.includes('..')) return true;
+  if (/^urb:\/\/~[a-z][a-z0-9-]*/i.test(s)) return !hasPathTraversal(s);
+  if (s.startsWith('/apps/lattice/')) {
+    if (opts.own === false) return false;
+    if (hasPathTraversal(s)) return false;
+    if (s.includes('?')) return false;
+    return s.startsWith('/apps/lattice/f/') || s.startsWith('/apps/lattice/c/');
+  }
   return false;
+}
+
+function isSafeEmbedUrl(raw, opts = {}) {
+  if (!isSafeUrl(raw, opts)) return false;
+  const s = String(raw || '').trim();
+  if (isUrbUrl(s)) return false;
+  return true;
 }
 
 function isExternalHttpUrl(raw) {
   return /^https?:\/\//i.test(String(raw || '').trim());
+}
+
+function hostOfUrl(raw) {
+  try {
+    return new URL(String(raw || '')).host;
+  } catch {
+    return 'external host';
+  }
 }
 
 function isUrbUrl(raw) {
@@ -63,7 +97,15 @@ function urlExt(raw) {
 }
 
 function mediaKindOfUrl(raw) {
-  const ext = urlExt(raw);
+  const s = String(raw || '').trim();
+  const hashIdx = s.indexOf('#');
+  if (hashIdx >= 0) {
+    const hash = s.slice(hashIdx + 1).toLowerCase();
+    if (hash === 'audio') return 'audio';
+    if (hash === 'video') return 'video';
+    if (hash === 'image') return 'image';
+  }
+  const ext = urlExt(s);
   if (AUDIO_EXTS.has(ext)) return 'audio';
   if (VIDEO_EXTS.has(ext)) return 'video';
   if (IMAGE_EXTS.has(ext)) return 'image';
@@ -99,6 +141,11 @@ function validatePostPath(path) {
     }
   }
   return { ok: true, path: segs.map((s) => s.toLowerCase()).join('/') };
+}
+
+function isEditablePostKind(kind) {
+  const k = String(kind || '').toLowerCase();
+  return k === 'md' || k === 'gmi';
 }
 
 function humanizePath(path) {
@@ -197,20 +244,35 @@ function composePostMarkdown({ title, subtitle, body }) {
 }
 
 function formatMediaSnippet(kind, url, caption) {
-  const u = String(url || '').trim();
+  let u = String(url || '').trim();
   const label = String(caption || '').trim();
-  if (!isSafeUrl(u)) return '';
+  if (!isSafeEmbedUrl(u)) return '';
+  if (kind === 'audio' && mediaKindOfUrl(u) !== 'audio' && !u.includes('#')) {
+    u += '#audio';
+  } else if (kind === 'video' && mediaKindOfUrl(u) !== 'video' && !u.includes('#')) {
+    u += '#video';
+  }
   if (kind === 'image') return `![${label || 'Image'}](${u})`;
   if (kind === 'audio') return `![${label || 'Audio'}](${u})`;
   if (kind === 'video') return `![${label || 'Video'}](${u})`;
   return `[${label || u}](${u})`;
 }
 
-function renderMediaEmbed(url, label, forceKind) {
-  if (!isSafeUrl(url)) return escHtml(label || url);
+function renderMediaEmbed(url, label, forceKind, opts = {}) {
+  const own = opts.own !== false;
+  const allowRemoteMedia = own || opts.allowRemoteMedia === true;
+  if (!isSafeEmbedUrl(url, { own })) return escHtml(label || url);
   const kind = forceKind || mediaKindOfUrl(url);
   const safeUrl = escAttr(url);
   const safeLabel = escHtml(label || '');
+
+  if (!allowRemoteMedia && isExternalHttpUrl(url)) {
+    const host = escHtml(hostOfUrl(url));
+    const kindWord = kind === 'audio' ? 'audio' : kind === 'video' ? 'video' : 'image';
+    const title = safeLabel || `${kindWord} from ${host}`;
+    return `<div class="pub-media pub-media-gated"><div class="pub-media-head"><span>${title}</span><span class="pub-muted">External ${kindWord} (${host})</span></div><div class="pub-row-gap"><button type="button" class="pub-btn sm" data-load-remote-media="1">Load external media</button><a class="pub-text-btn" href="${safeUrl}" target="_blank" rel="noopener noreferrer">Open source &#8599;</a></div></div>`;
+  }
+
   if (kind === 'audio') {
     const title = safeLabel || escHtml(humanizePath(url.split(/[?#]/)[0].replace(/\.[^.]+$/, '')));
     return `<div class="pub-media pub-audio"><div class="pub-media-head"><span class="pub-media-ico" aria-hidden="true">&#9835;</span><span class="pub-media-title">${title}</span></div><audio controls preload="metadata" src="${safeUrl}">Your browser does not support audio playback.</audio></div>`;
@@ -223,12 +285,13 @@ function renderMediaEmbed(url, label, forceKind) {
     const cap = safeLabel ? `<figcaption>${safeLabel}</figcaption>` : '';
     return `<figure class="pub-media pub-image"><img src="${safeUrl}" alt="${escAttr(label || '')}" loading="lazy">${cap}</figure>`;
   }
-  return renderLinkHtml(url, label || url);
+  return renderLinkHtml(url, label || url, opts);
 }
 
-function renderLinkHtml(url, text) {
-  const safeText = escHtml(text || url);
-  if (!isSafeUrl(url)) return safeText;
+function renderLinkHtml(url, text, opts = {}) {
+  const own = opts.own !== false;
+  const safeText = opts.rawHtmlText ? text : escHtml(text || url);
+  if (!isSafeUrl(url, { own })) return safeText;
   const safeHref = escAttr(url);
   if (isUrbUrl(url)) {
     return `<a href="#read/${encodeURIComponent(url)}" class="pub-urb-link" data-urb="${safeHref}">${safeText}</a>`;
@@ -239,7 +302,9 @@ function renderLinkHtml(url, text) {
   return `<a href="${safeHref}">${safeText}</a>`;
 }
 
-function renderInlineMarkdown(line) {
+function renderInlineMarkdown(line, opts = {}) {
+  const own = opts.own !== false;
+  const allowRemoteMedia = own || opts.allowRemoteMedia === true;
   const tokens = [];
   const hold = (html) => {
     const idx = tokens.length;
@@ -247,20 +312,22 @@ function renderInlineMarkdown(line) {
     return `\u0000T${idx}\u0000`;
   };
 
-  let s = String(line || '');
+  let s = String(line || '').replace(/\u0000/g, '');
+
   s = s.replace(/`([^`\n]+)`/g, (_, code) => hold(`<code>${escHtml(code)}</code>`));
 
   s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, alt, url) => {
-    if (!isSafeUrl(url)) return escHtml(alt);
+    if (!isSafeEmbedUrl(url, { own })) return hold(escHtml(alt));
     const kind = mediaKindOfUrl(url);
-    if (kind === 'audio' || kind === 'video') {
-      return hold(renderMediaEmbed(url, alt, kind));
+    if (kind === 'audio' || kind === 'video' || (!allowRemoteMedia && isExternalHttpUrl(url))) {
+      return hold(renderMediaEmbed(url, alt, kind === 'link' ? 'image' : kind, opts));
     }
     return hold(`<img src="${escAttr(url)}" alt="${escAttr(alt)}" loading="lazy" class="pub-inline-img">`);
   });
 
   s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, label, url) => {
-    return hold(renderLinkHtml(url, label));
+    const labelHtml = escHtml(label);
+    return hold(renderLinkHtml(url, labelHtml, { ...opts, rawHtmlText: true }));
   });
 
   s = escHtml(s);
@@ -271,10 +338,15 @@ function renderInlineMarkdown(line) {
   s = s.replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>');
   s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
 
-  return s.replace(/\u0000T(\d+)\u0000/g, (_, i) => tokens[Number(i)] || '');
+  let guard = 0;
+  while (/\u0000T\d+\u0000/.test(s) && guard++ < 10) {
+    s = s.replace(/\u0000T(\d+)\u0000/g, (_, i) => tokens[Number(i)] || '');
+  }
+  return s;
 }
 
-function renderMarkdown(source) {
+function renderMarkdown(source, opts = {}) {
+  const own = opts.own !== false;
   const lines = String(source || '').replace(/\r\n?/g, '\n').split('\n');
   const out = [];
   let inCode = false;
@@ -290,32 +362,32 @@ function renderMarkdown(source) {
     paraBuf = [];
     if (!raw) return;
     const soloEmbed = /^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)$/.exec(raw);
-    if (soloEmbed && isSafeUrl(soloEmbed[2])) {
+    if (soloEmbed && isSafeEmbedUrl(soloEmbed[2], { own })) {
       const k = mediaKindOfUrl(soloEmbed[2]);
-      out.push(renderMediaEmbed(soloEmbed[2], soloEmbed[1], k === 'link' ? 'image' : k));
+      out.push(renderMediaEmbed(soloEmbed[2], soloEmbed[1], k === 'link' ? 'image' : k, opts));
       return;
     }
     const soloMediaLink = /^\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)$/.exec(raw);
-    if (soloMediaLink && isSafeUrl(soloMediaLink[2])) {
+    if (soloMediaLink && isSafeEmbedUrl(soloMediaLink[2], { own })) {
       const k = mediaKindOfUrl(soloMediaLink[2]);
       if (k === 'audio' || k === 'video') {
-        out.push(renderMediaEmbed(soloMediaLink[2], soloMediaLink[1], k));
+        out.push(renderMediaEmbed(soloMediaLink[2], soloMediaLink[1], k, opts));
         return;
       }
     }
-    if (isSafeUrl(raw) && (isExternalHttpUrl(raw) || raw.startsWith('/apps/lattice/'))) {
+    if (isSafeEmbedUrl(raw, { own })) {
       const k = mediaKindOfUrl(raw);
       if (k === 'audio' || k === 'video') {
-        out.push(renderMediaEmbed(raw, '', k));
+        out.push(renderMediaEmbed(raw, '', k, opts));
         return;
       }
     }
-    out.push(`<p>${renderInlineMarkdown(raw)}</p>`);
+    out.push(`<p>${renderInlineMarkdown(raw, opts)}</p>`);
   };
 
   const flushQuote = () => {
     if (!quoteBuf.length) return;
-    const html = quoteBuf.map((l) => renderInlineMarkdown(l)).join('<br>');
+    const html = quoteBuf.map((l) => renderInlineMarkdown(l, opts)).join('<br>');
     quoteBuf = [];
     out.push(`<blockquote><p>${html}</p></blockquote>`);
   };
@@ -372,7 +444,7 @@ function renderMarkdown(source) {
       flushQuote();
       flushList();
       const lvl = heading[1].length;
-      out.push(`<h${lvl}>${renderInlineMarkdown(heading[2].trim())}</h${lvl}>`);
+      out.push(`<h${lvl}>${renderInlineMarkdown(heading[2].trim(), opts)}</h${lvl}>`);
       continue;
     }
 
@@ -384,7 +456,7 @@ function renderMarkdown(source) {
       continue;
     }
 
-    const ul = /^[-*+]\s+(.*)$/.exec(line);
+    const ul = /^[ \t]*[-*+]\s+(.*)$/.exec(line);
     if (ul) {
       flushPara();
       flushQuote();
@@ -393,11 +465,11 @@ function renderMarkdown(source) {
         listType = 'ul';
         out.push('<ul>');
       }
-      out.push(`<li>${renderInlineMarkdown(ul[1])}</li>`);
+      out.push(`<li>${renderInlineMarkdown(ul[1], opts)}</li>`);
       continue;
     }
 
-    const ol = /^\d+\.\s+(.*)$/.exec(line);
+    const ol = /^[ \t]*\d+\.\s+(.*)$/.exec(line);
     if (ol) {
       flushPara();
       flushQuote();
@@ -406,7 +478,7 @@ function renderMarkdown(source) {
         listType = 'ol';
         out.push('<ol>');
       }
-      out.push(`<li>${renderInlineMarkdown(ol[1])}</li>`);
+      out.push(`<li>${renderInlineMarkdown(ol[1], opts)}</li>`);
       continue;
     }
 
@@ -424,7 +496,7 @@ function renderMarkdown(source) {
   return out.join('\n');
 }
 
-function renderGemtext(source) {
+function renderGemtext(source, opts = {}) {
   const lines = String(source || '').replace(/\r\n?/g, '\n').split('\n');
   const out = [];
   let inPre = false;
@@ -475,9 +547,9 @@ function renderGemtext(source) {
         const label = (m[2] || '').trim() || url;
         const kind = mediaKindOfUrl(url);
         if (kind === 'audio' || kind === 'video' || kind === 'image') {
-          out.push(renderMediaEmbed(url, label, kind));
+          out.push(renderMediaEmbed(url, label, kind, opts));
         } else {
-          out.push(`<p class="pub-gmi-link">${renderLinkHtml(url, label)}</p>`);
+          out.push(`<p class="pub-gmi-link">${renderLinkHtml(url, label, opts)}</p>`);
         }
       }
       continue;
@@ -505,11 +577,11 @@ function renderGemtext(source) {
   return out.join('\n');
 }
 
-function renderRichContent(body, mode) {
+function renderRichContent(body, mode, opts = {}) {
   const m = String(mode || 'md').toLowerCase();
-  if (m === 'gmi') return renderGemtext(body);
+  if (m === 'gmi') return renderGemtext(body, opts);
   if (m === 'text') return `<pre class="pub-plain">${escHtml(body || '')}</pre>`;
-  return renderMarkdown(body);
+  return renderMarkdown(body, opts);
 }
 
 function normalizeVisibility(share) {
@@ -525,11 +597,12 @@ function normalizeVisibility(share) {
 
 function buildShareLinks({ origin, ship, path, mode }) {
   const cleanPath = String(path || '').replace(/^\/+/, '');
+  const encodedPath = encodePathSegments(cleanPath);
   const cleanOrigin = String(origin || '').replace(/\/+$/, '');
   const vis = normalizeVisibility(mode);
   return {
-    webUrl: vis.mode === 'clearweb' ? `${cleanOrigin}/apps/lattice/c/${cleanPath}` : '',
-    urbUrl: vis.published && ship ? `urb://${ship}/${cleanPath}` : '',
+    webUrl: vis.mode === 'clearweb' && encodedPath ? `${cleanOrigin}/apps/lattice/c/${encodedPath}` : '',
+    urbUrl: vis.published && ship && encodedPath ? `urb://${ship}/${encodedPath}` : '',
     readerUrl: `#read/${encodeURIComponent('local:' + cleanPath)}`,
   };
 }
@@ -540,15 +613,14 @@ function isUserPostNode(node, showAll = false) {
   const p = String(node.path || '');
   if (!p) return false;
   if (p.startsWith('conflicts/') || p.startsWith('clips/') || p.startsWith('journal/')) return false;
-  const kind = String(node.kind || '').toLowerCase();
-  return kind === 'md' || kind === 'gmi' || kind === 'text' || kind === 'html';
+  return isEditablePostKind(node.kind);
 }
 
 function tokenizeQuery(raw) {
   return String(raw || '')
     .slice(0, 256)
     .toLowerCase()
-    .split(/[^a-z0-9~_-]+/)
+    .split(/[^\p{L}\p{N}~_-]+/u)
     .filter(Boolean)
     .slice(0, 12);
 }
@@ -569,7 +641,12 @@ function scoreAllTerms(terms, fields) {
     let best = 0;
     for (const [val, w] of fields) {
       if (Array.isArray(val)) {
-        for (const item of val) best += scoreField(term, item, w);
+        let tagBest = 0;
+        for (const item of val) {
+          const s = scoreField(term, item, w);
+          if (s > tagBest) tagBest = s;
+        }
+        best += tagBest;
       } else {
         best += scoreField(term, val, w);
       }
@@ -613,8 +690,23 @@ function searchCatalog({
   folderFollows = [],
   bookmarks = [],
 } = {}) {
-  const terms = tokenizeQuery(query);
-  const directTarget = detectDirectTarget(query);
+  const trimmed = String(query || '').trim();
+  const terms = tokenizeQuery(trimmed);
+  const directTarget = detectDirectTarget(trimmed);
+
+  if (trimmed && !terms.length) {
+    return {
+      query: String(query || ''),
+      category: String(category || 'all'),
+      directTarget,
+      creators: [],
+      featured: [],
+      local: [],
+      following: [],
+      bookmarks: [],
+      total: 0,
+    };
+  }
 
   const matchedCreators = [];
   for (const c of creators) {
@@ -651,7 +743,7 @@ function searchCatalog({
   const matchedLocal = [];
   if (terms.length || category === 'media') {
     for (const p of localPages) {
-      if (!p || !p.page) continue;
+      if (!isUserPostNode(p, false)) continue;
       const meta = p._meta || parsePostDoc(p.body || '', p.dname, p.path);
       if (category === 'media' && meta.mediaType === 'article') continue;
       const score = scoreAllTerms(terms, [
@@ -729,21 +821,35 @@ async function publishPostWorkflow(apiClient, opts) {
   if (!title) throw new Error('Add a title before publishing.');
   if (!body) throw new Error('Write something in your post before publishing.');
 
-  const rawPath = String(opts.path || '').trim() || defaultPostPath(title);
-  const v = validatePostPath(rawPath);
-  if (!v.ok) throw new Error(v.error);
+  let basePath = '';
+  if (opts.isNew) {
+    const rawPath = String(opts.path || '').trim() || defaultPostPath(title);
+    const v = validatePostPath(rawPath);
+    if (!v.ok) throw new Error(v.error);
+    basePath = v.path;
+  } else {
+    basePath = String(opts.path || '').trim().replace(/^\/+|\/+$/g, '');
+    if (!basePath || hasPathTraversal(basePath)) {
+      throw new Error('Post address is invalid.');
+    }
+  }
 
   const md = composePostMarkdown({ title, subtitle: opts.subtitle, body });
   const visibility = ['clearweb', 'shared', 'private'].includes(opts.visibility)
     ? opts.visibility
     : 'clearweb';
-
-  let finalPath = v.path;
-  let saveResult = null;
   const pageType = opts.type === 'gmi' ? 'gmi' : 'md';
+
+  let finalPath = basePath;
+  let saveResult = null;
   if (opts.isNew) {
-    for (let attempt = 1; attempt <= 10; attempt++) {
-      const candidate = attempt === 1 ? v.path : `${v.path}-${attempt}`;
+    const candidates = [basePath];
+    for (let i = 2; i <= 10; i++) candidates.push(`${basePath}-${i}`);
+    const fallbackSuffix = typeof opts.now === 'number' ? opts.now.toString(36) : Date.now().toString(36);
+    candidates.push(`${basePath}-${fallbackSuffix}`);
+
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const candidate = candidates[idx];
       const res = await apiClient.savePage({
         name: candidate,
         type: pageType,
@@ -756,7 +862,7 @@ async function publishPostWorkflow(apiClient, opts) {
         saveResult = res;
         break;
       }
-      if (res.status === 409 && attempt < 10) continue;
+      if (res.status === 409 && idx < candidates.length - 1) continue;
       throw new Error(res.error || `Could not save post (${res.status})`);
     }
   } else {
@@ -772,13 +878,30 @@ async function publishPostWorkflow(apiClient, opts) {
     saveResult = res;
   }
 
+  const savedRev = saveResult && typeof saveResult.rev === 'number' ? saveResult.rev : 0;
+
   const shareRes = await apiClient.setShare({ name: finalPath, mode: visibility });
   if (!shareRes.ok) {
-    throw new Error(shareRes.error || `Post saved, but visibility update failed (${shareRes.status})`);
+    const err = new Error(shareRes.error || `Post saved, but visibility update failed (${shareRes.status})`);
+    err.saved = true;
+    err.savedPath = finalPath;
+    err.savedRev = savedRev;
+    throw err;
   }
 
-  if (typeof opts.allowComments === 'boolean' && apiClient.setComments) {
-    await apiClient.setComments({ name: finalPath, on: opts.allowComments }).catch(() => {});
+  let commentsWarning = '';
+  const shouldSetComments =
+    typeof opts.allowComments === 'boolean' &&
+    apiClient.setComments &&
+    (opts.isNew || opts.allowComments !== opts.initialComments);
+  if (shouldSetComments) {
+    const cRes = await apiClient.setComments({ name: finalPath, on: opts.allowComments }).catch((e) => ({
+      ok: false,
+      error: String(e && e.message ? e.message : e),
+    }));
+    if (!cRes || !cRes.ok) {
+      commentsWarning = (cRes && cRes.error) || 'Could not update comments setting.';
+    }
   }
 
   return {
@@ -786,8 +909,9 @@ async function publishPostWorkflow(apiClient, opts) {
     path: finalPath,
     title,
     visibility,
-    rev: saveResult && typeof saveResult.rev === 'number' ? saveResult.rev : 0,
+    rev: savedRev,
     markdown: md,
+    commentsWarning,
     links: buildShareLinks({
       origin: opts.origin || '',
       ship: opts.ship || '',
@@ -826,7 +950,8 @@ const state = {
   readerTarget: '',
   readerLoading: false,
   readerError: '',
-  readerDoc: null, // { isLocal, path, url, ship, author, title, subtitle, body, mode, share, commentsOpen, comments, clearweb, summary, rev }
+  readerDoc: null,
+  readerAllowRemoteMedia: false,
   readerCommentText: '',
   readerCommentBusy: false,
 
@@ -836,6 +961,7 @@ const state = {
   creatorEntries: [],
 
   composer: {
+    loading: false,
     isNew: true,
     path: '',
     customPath: false,
@@ -845,12 +971,15 @@ const state = {
     body: '',
     visibility: 'clearweb',
     allowComments: true,
+    initialComments: true,
     baseRev: null,
     mode: 'write', // write | split | preview
     saving: false,
     dirty: false,
     publishedResult: null,
     error: '',
+    selStart: null,
+    selEnd: null,
   },
 
   modal: null,
@@ -860,9 +989,38 @@ const state = {
 let toastTimer = null;
 let searchDebounce = null;
 let rootEl = null;
+let mainEl = null;
+let modalHostEl = null;
+let shellMounted = false;
+let navSeq = 0;
+let searchSeq = 0;
+let lastFocusBeforeModal = null;
+const inFlightFollows = new Set();
+const inFlightBookmarks = new Set();
 
 function $(sel, scope) {
   return (scope || document).querySelector(sel);
+}
+
+function safeDecode(s) {
+  try {
+    return decodeURIComponent(String(s || ''));
+  } catch {
+    return String(s || '');
+  }
+}
+
+function daSortKey(mtime) {
+  const m = /^~(\d{4})\.(\d{1,2})\.(\d{1,2})(?:\.\.(\d{1,2})\.(\d{1,2})\.(\d{1,2}))?/.exec(String(mtime || ''));
+  if (!m) return 0;
+  return Date.UTC(
+    Number(m[1]),
+    Number(m[2]) - 1,
+    Number(m[3]),
+    Number(m[4] || 0),
+    Number(m[5] || 0),
+    Number(m[6] || 0),
+  );
 }
 
 function showToast(message, tone = 'info') {
@@ -872,7 +1030,7 @@ function showToast(message, tone = 'info') {
   toastTimer = setTimeout(() => {
     state.toast = null;
     renderToast();
-  }, 3200);
+  }, 3400);
 }
 
 function renderToast() {
@@ -886,7 +1044,8 @@ function renderToast() {
   }
   el.hidden = false;
   el.textContent = state.toast.message;
-  el.className = 'pub-toast ' + (state.toast.tone === 'error' ? 'err' : 'ok');
+  const cls = state.toast.tone === 'error' ? 'err' : state.toast.tone === 'ok' ? 'ok' : 'info';
+  el.className = 'pub-toast ' + cls;
 }
 
 async function copyText(text, label = 'Link copied') {
@@ -969,6 +1128,46 @@ function enrichLocalNode(n) {
   return { ...n, _meta: parsePostDoc(n.body || '', n.dname, n.path) };
 }
 
+function openModal(modalObj) {
+  if (typeof document !== 'undefined' && document.activeElement) {
+    lastFocusBeforeModal = document.activeElement;
+  }
+  state.modal = modalObj;
+  renderModalHost();
+  if (modalHostEl) {
+    const focusEl = modalHostEl.querySelector('input, button');
+    if (focusEl && typeof focusEl.focus === 'function') focusEl.focus();
+  }
+}
+
+function closeModal() {
+  state.modal = null;
+  renderModalHost();
+  if (lastFocusBeforeModal && typeof lastFocusBeforeModal.focus === 'function') {
+    try { lastFocusBeforeModal.focus(); } catch {}
+  }
+  lastFocusBeforeModal = null;
+}
+
+function guardDirtyNavigation(proceed) {
+  if (state.view === 'write' && state.composer.dirty && !state.composer.saving) {
+    openModal({
+      kind: 'confirm',
+      title: 'Discard unsaved changes?',
+      message: 'You have unsaved edits in your post. Leaving now will discard them.',
+      confirmLabel: 'Discard & leave',
+      danger: true,
+      onConfirm: () => {
+        state.composer.dirty = false;
+        closeModal();
+        proceed();
+      },
+    });
+    return;
+  }
+  proceed();
+}
+
 async function bootData() {
   state.loading = true;
   state.loadError = '';
@@ -1019,26 +1218,35 @@ async function toggleFollow(ship) {
     showToast('Enter a valid ship name like ~nisfeb', 'error');
     return;
   }
+  if (inFlightFollows.has(s)) return;
+  inFlightFollows.add(s);
+
   const was = state.follows.has(s);
   if (was) state.follows.delete(s);
   else state.follows.add(s);
-  render();
+  renderMain();
 
-  const ep = was ? 'unfollow' : 'follow';
-  const r = await apiJson(`${API}/${ep}?ship=${encodeURIComponent(s)}`, { method: 'POST' });
-  if (!r.ok) {
-    if (was) state.follows.add(s);
-    else state.follows.delete(s);
-    showToast(r.error || `Could not ${ep} ${s}`, 'error');
-    render();
-    return;
+  try {
+    const ep = was ? 'unfollow' : 'follow';
+    const r = await apiJson(`${API}/${ep}?ship=${encodeURIComponent(s)}`, { method: 'POST' });
+    if (!r.ok) {
+      if (was) state.follows.add(s);
+      else state.follows.delete(s);
+      showToast(r.error || `Could not ${ep} ${s}`, 'error');
+      renderMain();
+      return;
+    }
+    showToast(was ? `Unfollowed ${s}` : `Following ${s}`, 'ok');
+  } finally {
+    inFlightFollows.delete(s);
   }
-  showToast(was ? `Unfollowed ${s}` : `Following ${s}`, 'ok');
 }
 
 async function toggleBookmark(url, title) {
   const u = String(url || '').trim();
-  if (!u) return;
+  if (!u || inFlightBookmarks.has(u)) return;
+  inFlightBookmarks.add(u);
+
   const was = isBookmarked(u);
   const prev = state.bookmarks.slice();
   if (was) {
@@ -1046,89 +1254,116 @@ async function toggleBookmark(url, title) {
   } else {
     state.bookmarks = [{ url: u, title: title || u, folder: '' }, ...state.bookmarks];
   }
-  render();
+  renderMain();
 
-  const qs = new URLSearchParams({ url: u });
-  if (!was && title) qs.set('title', title);
-  const r = await apiJson(`${API}/${was ? 'unbookmark' : 'bookmark'}?${qs.toString()}`, { method: 'POST' });
-  if (!r.ok) {
-    state.bookmarks = prev;
-    showToast(r.error || 'Could not update saved posts', 'error');
-    render();
-    return;
+  try {
+    const qs = new URLSearchParams({ url: u });
+    if (!was && title) qs.set('title', title);
+    const r = await apiJson(`${API}/${was ? 'unbookmark' : 'bookmark'}?${qs.toString()}`, { method: 'POST' });
+    if (!r.ok) {
+      state.bookmarks = prev;
+      showToast(r.error || 'Could not update saved posts', 'error');
+      renderMain();
+      return;
+    }
+    showToast(was ? 'Removed from Saved' : 'Saved to your reading list', 'ok');
+  } finally {
+    inFlightBookmarks.delete(u);
   }
-  showToast(was ? 'Removed from Saved' : 'Saved to your reading list', 'ok');
 }
 
-async function quickPublishToggle(node) {
-  if (!node || !node.path) return;
+function requestPublishToggle(node) {
+  if (!node || !node.path || !isUserPostNode(node, false)) return;
   const vis = normalizeVisibility(node.share);
-  const nextMode = vis.published ? 'private' : 'clearweb';
+  const title = (node._meta && node._meta.title) || node.dname || node.path;
+  if (!vis.published) {
+    openModal({
+      kind: 'confirm',
+      title: 'Publish to the public web?',
+      message: `Make "${title}" (/${node.path}) publicly readable on the web and the Urbit network?`,
+      confirmLabel: 'Publish now',
+      danger: false,
+      onConfirm: async () => {
+        closeModal();
+        await applyPublishToggle(node, 'clearweb');
+      },
+    });
+    return;
+  }
+  openModal({
+    kind: 'confirm',
+    title: 'Move post back to Drafts?',
+    message: `Unpublish "${title}" (/${node.path}) so only you can view it?`,
+    confirmLabel: 'Unpublish',
+    danger: false,
+    onConfirm: async () => {
+      closeModal();
+      await applyPublishToggle(node, 'private');
+    },
+  });
+}
+
+async function applyPublishToggle(node, nextMode) {
   const r = await apiClient.setShare({ name: node.path, mode: nextMode });
   if (!r.ok) {
     showToast(r.error || 'Could not update visibility', 'error');
     return;
   }
   node.share = nextMode;
-  render();
-  if (nextMode === 'clearweb') {
-    const links = buildShareLinks({
-      origin: location.origin,
-      ship: state.our,
-      path: node.path,
-      mode: nextMode,
-    });
-    showToast('Published! Shareable web link is live.', 'ok');
-    if (links.webUrl) copyText(links.webUrl, 'Published! Public link copied.');
-  } else {
-    showToast('Moved back to Drafts', 'ok');
-  }
+  renderMain();
+  showToast(nextMode === 'clearweb' ? 'Published! Use Copy Link to share.' : 'Moved back to Drafts', 'ok');
 }
 
 function confirmDeletePost(node) {
   if (!node || !node.path) return;
   const title = (node._meta && node._meta.title) || node.dname || node.path;
-  state.modal = {
+  openModal({
     kind: 'confirm',
     title: 'Delete post?',
-    message: `Delete "${title}" (${node.path})? This removes the page from your ship.`,
+    message: `Delete "${title}" (/${node.path})? This removes the page from your ship.`,
     confirmLabel: 'Delete post',
     danger: true,
     onConfirm: async () => {
       const r = await apiJson(`${API}/page-del?name=${encodeURIComponent(node.path)}`, { method: 'POST' });
-      state.modal = null;
+      closeModal();
       if (!r.ok) {
         showToast(r.error || 'Could not delete post', 'error');
-        render();
+        renderMain();
         return;
       }
       state.localPages = state.localPages.filter((p) => p.path !== node.path);
       showToast('Post deleted', 'ok');
-      render();
+      renderMain();
     },
-  };
-  render();
+  });
 }
 
 function openNewComposer() {
-  state.composer = {
-    isNew: true,
-    path: '',
-    customPath: false,
-    type: 'md',
-    title: '',
-    subtitle: '',
-    body: '',
-    visibility: 'clearweb',
-    allowComments: true,
-    baseRev: null,
-    mode: 'write',
-    saving: false,
-    dirty: false,
-    publishedResult: null,
-    error: '',
-  };
-  navigate('#write');
+  guardDirtyNavigation(() => {
+    navSeq++;
+    state.composer = {
+      loading: false,
+      isNew: true,
+      path: '',
+      customPath: false,
+      type: 'md',
+      title: '',
+      subtitle: '',
+      body: '',
+      visibility: 'clearweb',
+      allowComments: true,
+      initialComments: true,
+      baseRev: null,
+      mode: 'write',
+      saving: false,
+      dirty: false,
+      publishedResult: null,
+      error: '',
+      selStart: null,
+      selEnd: null,
+    };
+    navigate('#write');
+  });
 }
 
 async function openEditComposer(path) {
@@ -1137,21 +1372,51 @@ async function openEditComposer(path) {
     openNewComposer();
     return;
   }
+  const seq = ++navSeq;
   state.view = 'write';
-  state.composer.saving = false;
-  state.composer.error = '';
-  state.composer.publishedResult = null;
+  state.composer = {
+    loading: true,
+    isNew: false,
+    path: cleanPath,
+    customPath: true,
+    type: 'md',
+    title: '',
+    subtitle: '',
+    body: '',
+    visibility: 'private',
+    allowComments: true,
+    initialComments: true,
+    baseRev: null,
+    mode: 'write',
+    saving: false,
+    dirty: false,
+    publishedResult: null,
+    error: '',
+    selStart: null,
+    selEnd: null,
+  };
   render();
 
   const r = await apiJson(`${API}/page-source?name=${encodeURIComponent(cleanPath)}&render=0`);
+  if (seq !== navSeq) return;
   if (!r.ok || !r.data) {
+    state.composer.loading = false;
     showToast(r.error || 'Could not open post for editing', 'error');
+    navigate('#studio');
+    return;
+  }
+  if (!isEditablePostKind(r.data.kind)) {
+    state.composer.loading = false;
+    showToast(`/${cleanPath} is a ${r.data.kind || 'custom'} file. Edit it in Workspace.`, 'info');
     navigate('#studio');
     return;
   }
   const existingNode = state.localPages.find((n) => n.path === cleanPath);
   const parsed = parsePostDoc(r.data.body || '', existingNode && existingNode.dname, cleanPath);
+  const vis = normalizeVisibility(r.data.share);
+  const commentsFlag = Boolean(r.data.comments);
   state.composer = {
+    loading: false,
     isNew: false,
     path: cleanPath,
     customPath: true,
@@ -1159,26 +1424,29 @@ async function openEditComposer(path) {
     title: parsed.title,
     subtitle: parsed.subtitle,
     body: parsed.bodyWithoutHeader || r.data.body || '',
-    visibility: ['clearweb', 'shared', 'private'].includes(r.data.share) ? r.data.share : 'private',
-    allowComments: Boolean(r.data.comments),
+    visibility: vis.mode,
+    allowComments: commentsFlag,
+    initialComments: commentsFlag,
     baseRev: typeof r.data.rev === 'number' ? r.data.rev : null,
     mode: 'write',
     saving: false,
     dirty: false,
     publishedResult: null,
     error: '',
+    selStart: null,
+    selEnd: null,
   };
-  render();
+  renderMain();
 }
 
 async function runPublish(overrideVisibility) {
   const c = state.composer;
-  if (c.saving) return;
+  if (c.saving || c.loading) return;
   const vis = overrideVisibility || c.visibility;
   c.saving = true;
   c.error = '';
   c.publishedResult = null;
-  render();
+  renderMain();
   try {
     const result = await publishPostWorkflow(apiClient, {
       path: c.customPath ? c.path : defaultPostPath(c.title),
@@ -1188,6 +1456,7 @@ async function runPublish(overrideVisibility) {
       body: c.body,
       visibility: vis,
       allowComments: c.allowComments,
+      initialComments: c.initialComments,
       isNew: c.isNew,
       baseRev: c.baseRev,
       origin: location.origin,
@@ -1197,45 +1466,90 @@ async function runPublish(overrideVisibility) {
     c.path = result.path;
     c.customPath = true;
     c.visibility = result.visibility;
+    c.initialComments = c.allowComments;
     c.baseRev = result.rev;
     c.dirty = false;
     c.publishedResult = result;
-    await refreshLocalPages();
-    showToast(vis === 'private' ? 'Draft saved' : 'Published!', 'ok');
+    if (result.commentsWarning) {
+      showToast('Post saved, but comments setting could not be updated.', 'error');
+    } else {
+      showToast(vis === 'private' ? 'Draft saved' : 'Published!', 'ok');
+    }
+    refreshLocalPages().then(() => { if (state.view === 'studio') renderMain(); }).catch(() => {});
   } catch (err) {
+    if (err && err.saved && err.savedPath) {
+      c.isNew = false;
+      c.path = err.savedPath;
+      c.customPath = true;
+      if (typeof err.savedRev === 'number') c.baseRev = err.savedRev;
+    }
     c.error = String(err && err.message ? err.message : err);
   } finally {
     c.saving = false;
-    render();
+    renderMain();
   }
 }
 
+function triggerPrimaryPublish() {
+  const vis = state.composer.visibility === 'private' ? 'clearweb' : state.composer.visibility;
+  runPublish(vis);
+}
+
+function triggerDraftOrUnpublish() {
+  const c = state.composer;
+  const currentlyLive = !c.isNew && normalizeVisibility(c.visibility).published;
+  if (currentlyLive) {
+    openModal({
+      kind: 'confirm',
+      title: 'Save and unpublish?',
+      message: 'This post is currently published. Saving as a draft will take it offline until you publish again.',
+      confirmLabel: 'Save & Unpublish',
+      danger: false,
+      onConfirm: () => {
+        closeModal();
+        runPublish('private');
+      },
+    });
+    return;
+  }
+  runPublish('private');
+}
+
 async function openReader(target) {
+  const seq = ++navSeq;
   state.view = 'read';
   state.readerTarget = target;
   state.readerLoading = true;
   state.readerError = '';
   state.readerDoc = null;
+  state.readerAllowRemoteMedia = false;
   state.readerCommentText = '';
   render();
 
   if (target.startsWith('local:')) {
     const path = target.slice(6);
-    const r = await apiJson(`${API}/page-source?name=${encodeURIComponent(path)}&render=0`);
+    const [r, cmtRes] = await Promise.all([
+      apiJson(`${API}/page-source?name=${encodeURIComponent(path)}&render=0`),
+      apiJson(`${API}/page-comments?name=${encodeURIComponent(path)}`).catch(() => ({ ok: false })),
+    ]);
+    if (seq !== navSeq) return;
     state.readerLoading = false;
     if (!r.ok || !r.data) {
       state.readerError = r.error || 'Could not load this post.';
-      render();
+      renderMain();
       return;
     }
     const localNode = state.localPages.find((n) => n.path === path);
     const parsed = parsePostDoc(r.data.body || '', localNode && localNode.dname, path);
     const vis = normalizeVisibility(r.data.share);
     const links = buildShareLinks({ origin: location.origin, ship: state.our, path, mode: vis.mode });
+    const commentsList = cmtRes && cmtRes.ok && cmtRes.data && Array.isArray(cmtRes.data.comments)
+      ? cmtRes.data.comments
+      : [];
     state.readerDoc = {
       isLocal: true,
       path,
-      url: links.urbUrl || (state.our ? `urb://${state.our}/${path}` : ''),
+      url: links.urbUrl || (state.our ? `urb://${state.our}/${encodePathSegments(path)}` : ''),
       ship: state.our,
       author: state.our || 'You',
       title: parsed.title,
@@ -1244,19 +1558,20 @@ async function openReader(target) {
       mode: r.data.kind || 'md',
       share: vis.mode,
       commentsOpen: Boolean(r.data.comments),
-      comments: [],
+      comments: commentsList,
       clearweb: links.webUrl,
       summary: parsed.excerpt,
       words: parsed.words,
       readMinutes: parsed.readMinutes,
       rev: r.data.rev,
     };
-    render();
+    renderMain();
     return;
   }
 
   const featured = findFeaturedByUrl(target);
   const r = await apiJson(`${API}/urb-read?url=${encodeURIComponent(target)}`);
+  if (seq !== navSeq) return;
   state.readerLoading = false;
 
   if (!r.ok || !r.data) {
@@ -1278,7 +1593,7 @@ async function openReader(target) {
         commentsOpen: false,
       };
     }
-    render();
+    renderMain();
     return;
   }
 
@@ -1299,7 +1614,7 @@ async function openReader(target) {
       comments: [],
       commentsOpen: false,
     };
-    render();
+    renderMain();
     return;
   }
 
@@ -1326,10 +1641,11 @@ async function openReader(target) {
     words: parsed.words,
     readMinutes: parsed.readMinutes,
   };
-  render();
+  renderMain();
 }
 
 async function openCreatorProfile(ship) {
+  const seq = ++navSeq;
   const s = String(ship || '').trim().toLowerCase();
   state.view = 'creator';
   state.creatorShip = s;
@@ -1341,19 +1657,20 @@ async function openCreatorProfile(ship) {
   if (!isShipHandle(s)) {
     state.creatorLoading = false;
     state.creatorError = 'Invalid creator address.';
-    render();
+    renderMain();
     return;
   }
 
   const r = await apiJson(`${API}/urb-read?url=${encodeURIComponent(`urb://${s}`)}&list=1`);
+  if (seq !== navSeq) return;
   state.creatorLoading = false;
   if (!r.ok || !r.data) {
     state.creatorError = r.error || 'Could not load live posts from this creator right now.';
-    render();
+    renderMain();
     return;
   }
   state.creatorEntries = Array.isArray(r.data.entries) ? r.data.entries : [];
-  render();
+  renderMain();
 }
 
 async function submitReaderComment() {
@@ -1361,7 +1678,7 @@ async function submitReaderComment() {
   const text = String(state.readerCommentText || '').trim();
   if (!doc || !text || state.readerCommentBusy) return;
   state.readerCommentBusy = true;
-  render();
+  renderMain();
   try {
     const body = new URLSearchParams({ body: text }).toString();
     let url = '';
@@ -1394,30 +1711,34 @@ async function submitReaderComment() {
     showToast('Could not send comment', 'error');
   } finally {
     state.readerCommentBusy = false;
-    render();
+    renderMain();
   }
 }
 
 async function runServerSearch(query, category) {
   const q = String(query || '').trim();
+  const seq = ++searchSeq;
   if (!q) {
     state.serverSearch = null;
     state.serverSearchBusy = false;
-    render();
+    renderMain();
     return;
   }
   state.serverSearchBusy = true;
-  render();
+  renderMain();
   try {
     const qs = new URLSearchParams({ q });
     if (category && category !== 'all') qs.set('category', category);
     const r = await apiJson(`${API}/discover-search?${qs.toString()}`);
+    if (seq !== searchSeq) return;
     if (r.ok && r.data && state.searchQuery.trim() === q) {
       state.serverSearch = r.data;
     }
   } finally {
-    state.serverSearchBusy = false;
-    render();
+    if (seq === searchSeq) {
+      state.serverSearchBusy = false;
+      renderMain();
+    }
   }
 }
 
@@ -1438,27 +1759,32 @@ function syncFromHash() {
   const params = new URLSearchParams(queryPart || '');
 
   if (head === 'discover' || head === '') {
+    navSeq++;
     state.view = 'discover';
     if (params.has('cat')) state.category = params.get('cat') || 'all';
     render();
     return;
   }
   if (head === 'following') {
+    navSeq++;
     state.view = 'following';
     render();
     return;
   }
   if (head === 'saved') {
+    navSeq++;
     state.view = 'saved';
     render();
     return;
   }
   if (head === 'studio') {
+    navSeq++;
     state.view = 'studio';
     render();
     return;
   }
   if (head === 'search') {
+    navSeq++;
     state.view = 'search';
     if (params.has('q')) state.searchQuery = params.get('q') || '';
     if (params.has('cat')) state.category = params.get('cat') || 'all';
@@ -1467,57 +1793,59 @@ function syncFromHash() {
   }
   if (head === 'write') {
     if (rest) {
-      openEditComposer(decodeURIComponent(rest));
+      openEditComposer(safeDecode(rest));
     } else {
+      navSeq++;
       state.view = 'write';
       render();
     }
     return;
   }
   if (head === 'read' && rest) {
-    openReader(decodeURIComponent(rest));
+    openReader(safeDecode(rest));
     return;
   }
   if (head === 'creator' && rest) {
-    openCreatorProfile(decodeURIComponent(rest));
+    openCreatorProfile(safeDecode(rest));
     return;
   }
+  navSeq++;
   state.view = 'discover';
   render();
 }
 
-function insertAtCursor(snippet) {
-  const ta = $('#comp-body');
-  if (!ta) {
-    state.composer.body = (state.composer.body ? state.composer.body + '\n\n' : '') + snippet;
-    state.composer.dirty = true;
-    render();
-    return;
-  }
-  const start = ta.selectionStart ?? ta.value.length;
-  const end = ta.selectionEnd ?? start;
-  const before = ta.value.slice(0, start);
-  const after = ta.value.slice(end);
-  const next = before + snippet + after;
+function insertAtSavedCursor(snippet) {
+  const ta = $('#comp-body', mainEl);
+  const curText = ta ? ta.value : state.composer.body;
+  const start = typeof state.composer.selStart === 'number'
+    ? Math.min(state.composer.selStart, curText.length)
+    : (ta ? (ta.selectionStart ?? curText.length) : curText.length);
+  const end = typeof state.composer.selEnd === 'number'
+    ? Math.min(state.composer.selEnd, curText.length)
+    : (ta ? (ta.selectionEnd ?? start) : start);
+  const next = curText.slice(0, start) + snippet + curText.slice(end);
   state.composer.body = next;
   state.composer.dirty = true;
-  ta.value = next;
-  const pos = start + snippet.length;
-  ta.focus();
-  ta.setSelectionRange(pos, pos);
-  updateComposerFooter();
-  if (state.composer.mode === 'split') updateComposerPreview();
+  state.composer.selStart = start + snippet.length;
+  state.composer.selEnd = start + snippet.length;
+  if (ta) {
+    ta.value = next;
+    ta.focus();
+    ta.setSelectionRange(state.composer.selStart, state.composer.selEnd);
+    updateComposerFooter();
+    if (state.composer.mode === 'split') updateComposerPreview();
+  } else {
+    renderMain();
+  }
 }
 
 function wrapSelection(prefix, suffix, placeholder) {
-  const ta = $('#comp-body');
+  const ta = $('#comp-body', mainEl);
   if (!ta) return;
   const start = ta.selectionStart ?? 0;
   const end = ta.selectionEnd ?? start;
   const sel = ta.value.slice(start, end) || placeholder;
-  const before = ta.value.slice(0, start);
-  const after = ta.value.slice(end);
-  const next = before + prefix + sel + suffix + after;
+  const next = ta.value.slice(0, start) + prefix + sel + suffix + ta.value.slice(end);
   state.composer.body = next;
   state.composer.dirty = true;
   ta.value = next;
@@ -1528,7 +1856,7 @@ function wrapSelection(prefix, suffix, placeholder) {
 }
 
 function updateComposerFooter() {
-  const el = $('#comp-stats');
+  const el = $('#comp-stats', mainEl);
   if (!el) return;
   const md = composePostMarkdown(state.composer);
   const meta = parsePostDoc(md, state.composer.title, state.composer.path);
@@ -1539,10 +1867,10 @@ function updateComposerFooter() {
 }
 
 function updateComposerPreview() {
-  const el = $('#comp-preview');
+  const el = $('#comp-preview', mainEl);
   if (!el) return;
   const md = composePostMarkdown(state.composer);
-  el.innerHTML = renderRichContent(md, 'md');
+  el.innerHTML = renderRichContent(md, state.composer.type || 'md', { own: true });
 }
 
 async function handleImportFile(file) {
@@ -1560,30 +1888,24 @@ async function handleImportFile(file) {
       : (parsed.bodyWithoutHeader || text);
     state.composer.dirty = true;
     showToast(`Imported ${name}`, 'ok');
-    render();
-    return;
-  }
-  if (ext === 'svg') {
-    const svg = await file.text();
-    const assetName = 'posts/media/' + slugifyTitle(name.replace(/\.[^.]+$/, '')) + '.svg';
-    const r = await apiClient.savePage({ name: assetName, type: 'html', body: svg, isNew: false });
-    if (r.ok) {
-      await apiClient.setShare({ name: assetName, mode: 'clearweb' });
-      const url = `/apps/lattice/f/${assetName}`;
-      insertAtCursor(`\n${formatMediaSnippet('image', url, humanizePath(name.replace(/\.[^.]+$/, '')))}\n`);
-      showToast('SVG uploaded and inserted', 'ok');
-    } else {
-      showToast(r.error || 'Could not save SVG', 'error');
-    }
+    renderMain();
     return;
   }
   const kind = mediaKindOfUrl(name);
   showToast(
-    `Paste a hosted ${kind === 'link' ? 'media' : kind} URL (or S3 link) in the media box to embed ${name}.`,
+    `Paste a hosted ${kind === 'link' ? 'media' : kind} URL (for example an S3 link) to embed ${name}.`,
     'info',
   );
-  state.modal = { kind: 'media', mediaKind: kind === 'link' ? 'image' : kind, presetCaption: humanizePath(name.replace(/\.[^.]+$/, '')) };
-  render();
+  openMediaModal(kind === 'link' ? 'image' : kind, humanizePath(name.replace(/\.[^.]+$/, '')));
+}
+
+function openMediaModal(mediaKind, presetCaption = '') {
+  const ta = $('#comp-body', mainEl);
+  if (ta) {
+    state.composer.selStart = ta.selectionStart ?? ta.value.length;
+    state.composer.selEnd = ta.selectionEnd ?? state.composer.selStart;
+  }
+  openModal({ kind: 'media', mediaKind, presetCaption });
 }
 
 function renderAvatar(name, accent) {
@@ -1656,6 +1978,7 @@ function renderDiscoverView() {
   });
   const myPublished = state.localPages
     .filter((n) => isUserPostNode(n, false) && normalizeVisibility(n.share).published)
+    .sort((a, b) => daSortKey(b.mtime) - daSortKey(a.mtime))
     .slice(0, 4);
 
   const cats = CURATED_CATEGORIES.filter((c) => state.categories.includes(c.id) || c.id === 'media' || c.id === 'all');
@@ -1680,9 +2003,9 @@ function renderDiscoverView() {
       </form>
     </section>
 
-    <div class="pub-catbar" role="tablist" aria-label="Categories">
+    <div class="pub-catbar" role="group" aria-label="Categories">
       ${cats.map((c) => `
-        <button type="button" role="tab" aria-selected="${state.category === c.id ? 'true' : 'false'}"
+        <button type="button" aria-pressed="${state.category === c.id ? 'true' : 'false'}"
           class="pub-cat-pill ${state.category === c.id ? 'on' : ''}" data-cat="${escAttr(c.id)}">
           ${escHtml(c.label)}
         </button>
@@ -1721,12 +2044,13 @@ function renderDiscoverView() {
           ${myPublished.map((n) => {
             const vis = normalizeVisibility(n.share);
             const links = buildShareLinks({ origin: location.origin, ship: state.our, path: n.path, mode: vis.mode });
+            const mins = (n._meta && n._meta.readMinutes) || 1;
             return `
               <article class="pub-story-card">
                 <div class="pub-story-meta">
                   <span class="pub-badge ${vis.badge}">${escHtml(vis.label)}</span>
                   <span class="pub-dot">&middot;</span>
-                  <span class="pub-muted">${n._meta.readMinutes} min read</span>
+                  <span class="pub-muted">${mins} min read</span>
                 </div>
                 <h3><a href="${escAttr(links.readerUrl)}" class="pub-story-title">${escHtml(n._meta.title)}</a></h3>
                 <p class="pub-story-summary">${escHtml(n._meta.excerpt || 'Published from your ship.')}</p>
@@ -1759,11 +2083,14 @@ function renderSearchView() {
     const seenLocal = new Set(res.local.map((n) => n.path));
     for (const hit of srv.local || []) {
       if (!hit || !hit.name || seenLocal.has(hit.name)) continue;
+      const knownNode = state.localPages.find((p) => p.path === hit.name);
+      if (knownNode && !isUserPostNode(knownNode, false)) continue;
       seenLocal.add(hit.name);
       res.local.push({
         path: hit.name,
+        kind: (knownNode && knownNode.kind) || 'md',
         share: hit.scope || 'private',
-        _meta: { title: humanizePath(hit.name), excerpt: hit.snippet || '' },
+        _meta: { title: (knownNode && knownNode._meta && knownNode._meta.title) || humanizePath(hit.name), excerpt: hit.snippet || '', readMinutes: 1 },
       });
     }
     const seenBm = new Set(res.bookmarks.map((b) => b.url));
@@ -1788,9 +2115,9 @@ function renderSearchView() {
         <h2>${q ? `Search results for "${escHtml(q)}"` : 'Browse & Search'}</h2>
         <span class="pub-muted">${res.total} result${res.total === 1 ? '' : 's'}${state.serverSearchBusy ? ' · searching ship...' : ''}</span>
       </div>
-      <div class="pub-catbar" role="tablist" aria-label="Filter results by category">
+      <div class="pub-catbar" role="group" aria-label="Filter results by category">
         ${cats.map((c) => `
-          <button type="button" role="tab" aria-selected="${state.category === c.id ? 'true' : 'false'}"
+          <button type="button" aria-pressed="${state.category === c.id ? 'true' : 'false'}"
             class="pub-cat-pill ${state.category === c.id ? 'on' : ''}" data-cat="${escAttr(c.id)}">
             ${escHtml(c.label)}
           </button>
@@ -1825,19 +2152,22 @@ function renderSearchView() {
 
       ${res.local.length ? `
         <div class="pub-search-group">
-          <h3>Your Posts &amp; Pages</h3>
+          <h3>Your Posts</h3>
           <div class="pub-list">
             ${res.local.map((n) => {
               const vis = normalizeVisibility(n.share);
+              const canEdit = isEditablePostKind(n.kind);
               return `
                 <div class="pub-list-row">
                   <div class="pub-list-main">
-                    <a href="#read/${encodeURIComponent('local:' + n.path)}" class="pub-row-title">${escHtml(n._meta.title)}</a>
-                    <p class="pub-muted">${escHtml(n._meta.excerpt || n.path)}</p>
+                    <a href="#read/${encodeURIComponent('local:' + n.path)}" class="pub-row-title">${escHtml((n._meta && n._meta.title) || n.path)}</a>
+                    <p class="pub-muted">${escHtml((n._meta && n._meta.excerpt) || n.path)}</p>
                   </div>
                   <div class="pub-list-actions">
                     <span class="pub-badge ${vis.badge}">${escHtml(vis.label)}</span>
-                    <a href="#write/${encodeURIComponent(n.path)}" class="pub-btn sm">Edit</a>
+                    ${canEdit
+                      ? `<a href="#write/${encodeURIComponent(n.path)}" class="pub-btn sm">Edit</a>`
+                      : `<a href="/apps/lattice/rune" class="pub-btn sm">Workspace</a>`}
                   </div>
                 </div>
               `;
@@ -1948,7 +2278,7 @@ function renderCreatorProfileView() {
       ${state.creatorEntries.length ? `
         <div class="pub-list">
           ${state.creatorEntries.map((ent) => {
-            const url = ent.url || `urb://${shp}/${String(ent.name || '').replace(/^\/+/, '')}`;
+            const url = ent.url || `urb://${shp}/${encodePathSegments(ent.name || '')}`;
             const label = ent.title || humanizePath(ent.name || url);
             return `
               <div class="pub-list-row">
@@ -1995,6 +2325,7 @@ function renderReaderView() {
   const following = doc.ship && state.follows.has(String(doc.ship).toLowerCase());
   const saved = doc.url && isBookmarked(doc.url);
   const shareUrl = doc.clearweb || doc.url;
+  const canEdit = doc.isLocal && doc.path && isEditablePostKind(doc.mode);
 
   return `
     <div class="pub-back-row">
@@ -2006,7 +2337,8 @@ function renderReaderView() {
           </button>
         ` : ''}
         ${shareUrl ? `<button type="button" class="pub-btn sm" data-copy="${escAttr(shareUrl)}">Copy Link</button>` : ''}
-        ${doc.isLocal && doc.path ? `<a href="#write/${encodeURIComponent(doc.path)}" class="pub-btn sm primary">Edit Post</a>` : ''}
+        ${canEdit ? `<a href="#write/${encodeURIComponent(doc.path)}" class="pub-btn sm primary">Edit Post</a>` : ''}
+        ${doc.isLocal && doc.path && !canEdit ? `<a href="/apps/lattice/rune" class="pub-btn sm">Open in Workspace</a>` : ''}
       </div>
     </div>
 
@@ -2059,10 +2391,10 @@ function renderReaderView() {
       ` : doc.mode === 'html' ? `
         <div class="pub-html-note">
           <p class="pub-muted">This page uses custom HTML layout. Open it directly to view full interactive styling.</p>
-          <a class="pub-btn" href="${doc.isLocal && doc.path ? `/apps/lattice/f/${doc.path.split('/').map(encodeURIComponent).join('/')}` : `/apps/lattice?url=${encodeURIComponent(doc.url)}`}" target="_blank" rel="noopener noreferrer">Open Full Page &#8599;</a>
+          <a class="pub-btn" href="${doc.isLocal && doc.path ? `/apps/lattice/f/${encodePathSegments(doc.path)}` : `/apps/lattice?url=${encodeURIComponent(doc.url)}`}" target="_blank" rel="noopener noreferrer">Open Full Page &#8599;</a>
         </div>
       ` : `
-        <div class="pub-prose">${renderRichContent(stripLeadingTitle(doc.body, doc.title, doc.subtitle), doc.mode)}</div>
+        <div class="pub-prose">${renderRichContent(stripLeadingTitle(doc.body, doc.title, doc.subtitle), doc.mode, { own: doc.isLocal, allowRemoteMedia: doc.isLocal || state.readerAllowRemoteMedia })}</div>
       `}
 
       ${!doc.offlineFallback && !doc.isFolder && doc.commentsOpen ? `
@@ -2113,7 +2445,7 @@ function stripLeadingTitle(body, title, subtitle) {
 function renderStudioView() {
   const allPosts = state.localPages
     .filter((n) => isUserPostNode(n, state.studioShowAll))
-    .sort((a, b) => String(b.mtime || '').localeCompare(String(a.mtime || '')));
+    .sort((a, b) => daSortKey(b.mtime) - daSortKey(a.mtime));
 
   const publishedPosts = allPosts.filter((n) => normalizeVisibility(n.share).published);
   const draftPosts = allPosts.filter((n) => !normalizeVisibility(n.share).published);
@@ -2142,14 +2474,14 @@ function renderStudioView() {
     </div>
 
     <div class="pub-studio-bar">
-      <div class="pub-tabs" role="tablist">
-        <button type="button" class="pub-tab ${state.studioTab === 'all' ? 'on' : ''}" data-studio-tab="all">All (${allPosts.length})</button>
-        <button type="button" class="pub-tab ${state.studioTab === 'published' ? 'on' : ''}" data-studio-tab="published">Published (${publishedPosts.length})</button>
-        <button type="button" class="pub-tab ${state.studioTab === 'drafts' ? 'on' : ''}" data-studio-tab="drafts">Drafts (${draftPosts.length})</button>
+      <div class="pub-tabs" role="group" aria-label="Filter posts">
+        <button type="button" aria-pressed="${state.studioTab === 'all' ? 'true' : 'false'}" class="pub-tab ${state.studioTab === 'all' ? 'on' : ''}" data-studio-tab="all">All (${allPosts.length})</button>
+        <button type="button" aria-pressed="${state.studioTab === 'published' ? 'true' : 'false'}" class="pub-tab ${state.studioTab === 'published' ? 'on' : ''}" data-studio-tab="published">Published (${publishedPosts.length})</button>
+        <button type="button" aria-pressed="${state.studioTab === 'drafts' ? 'true' : 'false'}" class="pub-tab ${state.studioTab === 'drafts' ? 'on' : ''}" data-studio-tab="drafts">Drafts (${draftPosts.length})</button>
       </div>
       <label class="pub-check">
         <input type="checkbox" id="studio-show-all" ${state.studioShowAll ? 'checked' : ''}>
-        <span>Show all vault pages</span>
+        <span>Show all vault pages (read-only for non-posts)</span>
       </label>
     </div>
 
@@ -2165,24 +2497,28 @@ function renderStudioView() {
           const vis = normalizeVisibility(n.share);
           const links = buildShareLinks({ origin: location.origin, ship: state.our, path: n.path, mode: vis.mode });
           const shareLink = links.webUrl || links.urbUrl;
+          const isPost = isUserPostNode(n, false);
           return `
             <article class="pub-list-row studio-row">
               <div class="pub-list-main">
                 <div class="pub-row-meta">
                   <span class="pub-badge ${vis.badge}">${escHtml(vis.label)}</span>
                   ${n._meta.mediaType !== 'article' ? renderMediaPill(n._meta.mediaType) : ''}
+                  ${!isPost ? `<span class="pub-pill">${escHtml(n.kind || 'file')}</span>` : ''}
                   <span class="pub-muted">${n._meta.readMinutes} min read &middot; /${escHtml(n.path)}</span>
                 </div>
                 <a href="${escAttr(links.readerUrl)}" class="pub-row-title">${escHtml(n._meta.title)}</a>
                 ${n._meta.excerpt ? `<p class="pub-muted">${escHtml(n._meta.excerpt)}</p>` : ''}
               </div>
               <div class="pub-list-actions">
-                <a href="#write/${encodeURIComponent(n.path)}" class="pub-btn sm">Edit</a>
-                <button type="button" class="pub-btn sm ${vis.published ? '' : 'primary'}" data-toggle-pub="${escAttr(n.path)}">
-                  ${vis.published ? 'Unpublish' : 'Publish'}
-                </button>
+                ${isPost
+                  ? `<a href="#write/${encodeURIComponent(n.path)}" class="pub-btn sm">Edit</a>
+                     <button type="button" class="pub-btn sm ${vis.published ? '' : 'primary'}" data-toggle-pub="${escAttr(n.path)}">
+                       ${vis.published ? 'Unpublish' : 'Publish'}
+                     </button>`
+                  : `<a href="/apps/lattice/rune" class="pub-btn sm">Open in Workspace</a>`}
                 ${shareLink ? `<button type="button" class="pub-btn sm" data-copy="${escAttr(shareLink)}">Copy Link</button>` : ''}
-                <button type="button" class="pub-icon-btn danger" data-del-post="${escAttr(n.path)}" title="Delete post" aria-label="Delete post">&#10005;</button>
+                ${isPost ? `<button type="button" class="pub-icon-btn danger" data-del-post="${escAttr(n.path)}" title="Delete post" aria-label="Delete post">&#10005;</button>` : ''}
               </div>
             </article>
           `;
@@ -2194,21 +2530,29 @@ function renderStudioView() {
 
 function renderComposerView() {
   const c = state.composer;
+  if (c.loading) {
+    return `
+      <div class="pub-back-row"><a href="#studio" class="pub-text-btn">&#8592; My Posts</a></div>
+      <div class="pub-loading-card">Loading post for editing...</div>
+    `;
+  }
+
   const slugPreview = c.customPath ? c.path : defaultPostPath(c.title || 'untitled');
   const md = composePostMarkdown(c);
   const meta = parsePostDoc(md, c.title, slugPreview);
   const res = c.publishedResult;
+  const currentlyLive = !c.isNew && normalizeVisibility(c.visibility).published;
 
   return `
     <div class="pub-comp-topbar">
-      <a href="#studio" class="pub-text-btn">&#8592; My Posts</a>
-      <div class="pub-comp-modes" role="tablist" aria-label="Editor view">
-        <button type="button" class="pub-tab ${c.mode === 'write' ? 'on' : ''}" data-comp-mode="write">Write</button>
-        <button type="button" class="pub-tab ${c.mode === 'split' ? 'on' : ''}" data-comp-mode="split">Split</button>
-        <button type="button" class="pub-tab ${c.mode === 'preview' ? 'on' : ''}" data-comp-mode="preview">Preview</button>
+      <a href="#studio" class="pub-text-btn" data-nav-guard="#studio">&#8592; My Posts</a>
+      <div class="pub-comp-modes" role="group" aria-label="Editor view">
+        <button type="button" aria-pressed="${c.mode === 'write' ? 'true' : 'false'}" class="pub-tab ${c.mode === 'write' ? 'on' : ''}" data-comp-mode="write">Write</button>
+        <button type="button" aria-pressed="${c.mode === 'split' ? 'true' : 'false'}" class="pub-tab ${c.mode === 'split' ? 'on' : ''}" data-comp-mode="split">Split</button>
+        <button type="button" aria-pressed="${c.mode === 'preview' ? 'true' : 'false'}" class="pub-tab ${c.mode === 'preview' ? 'on' : ''}" data-comp-mode="preview">Preview</button>
       </div>
       <div class="pub-comp-actions">
-        <button type="button" class="pub-btn sm" id="comp-draft-btn" ${c.saving ? 'disabled' : ''}>Save Draft</button>
+        <button type="button" class="pub-btn sm" id="comp-draft-btn" ${c.saving ? 'disabled' : ''}>${currentlyLive ? 'Save & Unpublish' : 'Save Draft'}</button>
         <button type="button" class="pub-btn primary sm" id="comp-pub-btn" ${c.saving ? 'disabled' : ''}>
           ${c.saving ? 'Publishing...' : (c.isNew ? 'Publish' : 'Update & Publish')}
         </button>
@@ -2261,8 +2605,8 @@ function renderComposerView() {
       <button type="button" data-media-modal="image" title="Insert image">+ Image</button>
       <button type="button" data-media-modal="audio" title="Insert audio player">+ Audio</button>
       <button type="button" data-media-modal="video" title="Insert video player">+ Video</button>
-      <button type="button" id="comp-import-btn" title="Import markdown or text file">Import File</button>
-      <input type="file" id="comp-file-input" hidden accept=".md,.markdown,.txt,.gmi,.svg,.mp3,.m4a,.wav,.ogg,.mp4,.webm,.png,.jpg,.jpeg,.webp">
+      <button type="button" id="comp-import-btn" title="Import markdown or text file">Import Text</button>
+      <input type="file" id="comp-file-input" hidden accept=".md,.markdown,.txt,.gmi">
     </div>
 
     <div class="pub-comp-stage mode-${escAttr(c.mode)}">
@@ -2279,7 +2623,7 @@ function renderComposerView() {
       ` : ''}
       ${c.mode !== 'write' ? `
         <div class="pub-comp-preview-wrap">
-          <div class="pub-prose" id="comp-preview">${renderRichContent(md, 'md')}</div>
+          <div class="pub-prose" id="comp-preview">${renderRichContent(md, c.type || 'md', { own: true })}</div>
         </div>
       ` : ''}
     </div>
@@ -2396,7 +2740,7 @@ function renderSavedView() {
   `;
 }
 
-function renderModal() {
+function renderModalHtml() {
   const m = state.modal;
   if (!m) return '';
   if (m.kind === 'confirm') {
@@ -2429,13 +2773,13 @@ function renderModal() {
           <h3 id="modal-ttl">${escHtml(heading)}</h3>
           <label class="pub-field">
             <span>Media URL</span>
-            <input id="media-url-input" type="url" required placeholder="${escAttr(placeholder)}" autocomplete="off">
+            <input id="media-url-input" type="text" required placeholder="${escAttr(placeholder)}" autocomplete="off">
           </label>
           <label class="pub-field">
             <span>Caption or Title (optional)</span>
             <input id="media-cap-input" type="text" value="${escAttr(m.presetCaption || '')}" placeholder="Episode 1, Cover photo, ...">
           </label>
-          <p class="pub-muted pub-small">Supports direct image, MP3/M4A/WAV/OGG audio, and MP4/WebM video links (including S3 links).</p>
+          <p class="pub-muted pub-small">Supports https:// or /apps/lattice/f/... image, MP3/M4A/WAV/OGG audio, and MP4/WebM video links (including S3 links).</p>
           <div class="pub-modal-btns">
             <button type="button" class="pub-btn" data-close-modal="1">Cancel</button>
             <button type="submit" class="pub-btn primary">Insert</button>
@@ -2447,8 +2791,88 @@ function renderModal() {
   return '';
 }
 
-function render() {
+function mountShell() {
+  if (!rootEl || shellMounted) return;
+  rootEl.innerHTML = `
+    <header class="pub-header" id="pub-header">
+      <div class="pub-header-inner">
+        <a href="#discover" class="pub-brand" data-nav-guard="#discover">
+          <img src="/apps/lattice/icon.svg" alt="" width="24" height="24">
+          <span>Lattice</span>
+        </a>
+        <form class="pub-search-bar" id="global-search-form" role="search">
+          <input id="global-search-input" type="search"
+            placeholder="Search creators, posts, or ~ship..." aria-label="Search creators and posts" autocomplete="off">
+          <button type="button" id="global-search-clear" class="pub-search-clear" data-action="clear-search" aria-label="Clear search" hidden>&times;</button>
+        </form>
+        <nav class="pub-nav" aria-label="Primary">
+          <a href="#discover" data-nav-tab="discover" data-nav-guard="#discover">Discover</a>
+          <a href="#following" data-nav-tab="following" data-nav-guard="#following">Following</a>
+          <a href="#saved" data-nav-tab="saved" data-nav-guard="#saved">Saved</a>
+          <a href="#studio" data-nav-tab="studio" data-nav-guard="#studio">My Posts</a>
+        </nav>
+        <div class="pub-header-cta">
+          <button type="button" class="pub-btn primary sm" data-action="new-post">+ Write</button>
+          <a href="/apps/lattice/rune" class="pub-workspace-link" title="Open full Lattice Workspace">Workspace</a>
+        </div>
+      </div>
+    </header>
+    <main class="pub-main" id="pub-main"></main>
+    <div id="pub-modal-host"></div>
+    <div id="pub-toast" class="pub-toast" role="status" aria-live="polite" hidden></div>
+  `;
+  mainEl = $('#pub-main', rootEl);
+  modalHostEl = $('#pub-modal-host', rootEl);
+  shellMounted = true;
+  bindHeaderEvents();
+}
+
+function updateHeaderState() {
+  if (!shellMounted || !rootEl) return;
+  const active = state.view;
+  const links = rootEl.querySelectorAll ? rootEl.querySelectorAll('[data-nav-tab]') : [];
+  for (const a of links) {
+    if (a.dataset.navTab === active) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
+  }
+  const inp = $('#global-search-input', rootEl);
+  if (inp && document.activeElement !== inp && inp.value !== state.searchQuery) {
+    inp.value = state.searchQuery;
+  }
+  const clr = $('#global-search-clear', rootEl);
+  if (clr) clr.hidden = !state.searchQuery;
+}
+
+function renderModalHost() {
+  if (!modalHostEl) return;
+  modalHostEl.innerHTML = renderModalHtml();
+  const mediaForm = $('#media-modal-form', modalHostEl);
+  if (mediaForm) {
+    mediaForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const url = ($('#media-url-input', modalHostEl)?.value || '').trim();
+      const cap = ($('#media-cap-input', modalHostEl)?.value || '').trim();
+      if (!isSafeEmbedUrl(url, { own: true })) {
+        showToast('Enter a valid https:// or /apps/lattice/f/... media URL', 'error');
+        return;
+      }
+      const mk = (state.modal && state.modal.mediaKind) || mediaKindOfUrl(url);
+      const snippet = formatMediaSnippet(mk, url, cap);
+      closeModal();
+      insertAtSavedCursor(`\n\n${snippet}\n\n`);
+      showToast('Media added to post', 'ok');
+    });
+  }
+  const confirmBtn = $('#modal-confirm-btn', modalHostEl);
+  if (confirmBtn && state.modal && typeof state.modal.onConfirm === 'function') {
+    confirmBtn.addEventListener('click', () => state.modal.onConfirm());
+  }
+}
+
+function renderMain() {
   if (!rootEl) return;
+  mountShell();
+  updateHeaderState();
   const active = state.view;
   let bodyHtml = '';
   if (state.loading && !state.loaded) {
@@ -2470,69 +2894,55 @@ function render() {
   } else if (active === 'saved') {
     bodyHtml = renderSavedView();
   }
-
-  rootEl.innerHTML = `
-    <header class="pub-header">
-      <div class="pub-header-inner">
-        <a href="#discover" class="pub-brand">
-          <img src="/apps/lattice/icon.svg" alt="" width="24" height="24">
-          <span>Lattice</span>
-        </a>
-        <form class="pub-search-bar" id="global-search-form" role="search">
-          <input id="global-search-input" type="search" value="${escAttr(state.searchQuery)}"
-            placeholder="Search creators, posts, or ~ship..." aria-label="Search creators and posts" autocomplete="off">
-          ${state.searchQuery ? '<button type="button" class="pub-search-clear" data-action="clear-search" aria-label="Clear search">&times;</button>' : ''}
-        </form>
-        <nav class="pub-nav" aria-label="Primary">
-          <a href="#discover" ${active === 'discover' ? 'aria-current="page"' : ''}>Discover</a>
-          <a href="#following" ${active === 'following' ? 'aria-current="page"' : ''}>Following</a>
-          <a href="#saved" ${active === 'saved' ? 'aria-current="page"' : ''}>Saved</a>
-          <a href="#studio" ${active === 'studio' ? 'aria-current="page"' : ''}>My Posts</a>
-        </nav>
-        <div class="pub-header-cta">
-          <button type="button" class="pub-btn primary sm" data-action="new-post">+ Write</button>
-          <a href="/apps/lattice/rune" class="pub-workspace-link" title="Open full Lattice Workspace">Workspace</a>
-        </div>
-      </div>
-    </header>
-    <main class="pub-main">${bodyHtml}</main>
-    ${renderModal()}
-    <div id="pub-toast" class="pub-toast" role="status" aria-live="polite" hidden></div>
-  `;
-  renderToast();
-  bindEvents();
+  if (mainEl) {
+    mainEl.innerHTML = bodyHtml;
+    bindMainEvents();
+  } else {
+    rootEl.innerHTML = bodyHtml;
+  }
 }
 
-function bindEvents() {
+function render() {
+  renderMain();
+  renderModalHost();
+  renderToast();
+}
+
+function bindHeaderEvents() {
   const searchForm = $('#global-search-form', rootEl);
   const searchInput = $('#global-search-input', rootEl);
-  if (searchForm && searchInput) {
-    searchInput.addEventListener('input', () => {
-      state.searchQuery = searchInput.value;
-      clearTimeout(searchDebounce);
-      if (state.searchQuery.trim()) {
-        if (state.view !== 'search') {
-          state.view = 'search';
-          history.replaceState(null, '', `#search?q=${encodeURIComponent(state.searchQuery)}`);
-        }
-        render();
-        const nextIn = $('#global-search-input', rootEl);
-        if (nextIn) {
-          nextIn.focus();
-          nextIn.setSelectionRange(nextIn.value.length, nextIn.value.length);
-        }
-        searchDebounce = setTimeout(() => runServerSearch(state.searchQuery, state.category), 320);
-      } else if (state.view === 'search') {
-        state.serverSearch = null;
-        render();
-        const nextIn = $('#global-search-input', rootEl);
-        if (nextIn) nextIn.focus();
+  if (!searchForm || !searchInput) return;
+
+  searchInput.addEventListener('input', () => {
+    const val = searchInput.value;
+    state.searchQuery = val;
+    const clr = $('#global-search-clear', rootEl);
+    if (clr) clr.hidden = !val;
+    clearTimeout(searchDebounce);
+
+    if (state.view === 'write' && state.composer.dirty) return;
+
+    if (val.trim()) {
+      state.view = 'search';
+      if (history && history.replaceState) {
+        history.replaceState(null, '', `#search?q=${encodeURIComponent(val)}`);
       }
-    });
-    searchForm.addEventListener('submit', (e) => {
-      e.preventDefault();
-      const q = searchInput.value.trim();
-      state.searchQuery = q;
+      renderMain();
+      if (val.trim().length >= 3) {
+        searchDebounce = setTimeout(() => runServerSearch(val, state.category), 550);
+      }
+    } else if (state.view === 'search') {
+      state.serverSearch = null;
+      if (history && history.replaceState) history.replaceState(null, '', '#search');
+      renderMain();
+    }
+  });
+
+  searchForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const q = searchInput.value.trim();
+    state.searchQuery = q;
+    const go = () => {
       const direct = detectDirectTarget(q);
       if (direct && direct.kind === 'urb') {
         navigate(`#read/${encodeURIComponent(direct.url)}`);
@@ -2544,14 +2954,19 @@ function bindEvents() {
       }
       navigate(`#search?q=${encodeURIComponent(q)}`);
       runServerSearch(q, state.category);
-    });
-  }
+    };
+    guardDirtyNavigation(go);
+  });
+}
 
-  const quickForm = $('#quick-open-form', rootEl);
+function bindMainEvents() {
+  if (!mainEl) return;
+
+  const quickForm = $('#quick-open-form', mainEl);
   if (quickForm) {
     quickForm.addEventListener('submit', (e) => {
       e.preventDefault();
-      const raw = ($('#quick-open-input', rootEl)?.value || '').trim();
+      const raw = ($('#quick-open-input', mainEl)?.value || '').trim();
       if (!raw) return;
       if (isUrbUrl(raw)) {
         navigate(`#read/${encodeURIComponent(raw)}`);
@@ -2565,11 +2980,11 @@ function bindEvents() {
     });
   }
 
-  const followAdd = $('#follow-add-form', rootEl);
+  const followAdd = $('#follow-add-form', mainEl);
   if (followAdd) {
     followAdd.addEventListener('submit', (e) => {
       e.preventDefault();
-      const inp = $('#follow-add-input', rootEl);
+      const inp = $('#follow-add-input', mainEl);
       const val = (inp?.value || '').trim().toLowerCase();
       if (!val) return;
       const normalized = val.startsWith('~') ? val : '~' + val;
@@ -2586,23 +3001,32 @@ function bindEvents() {
     });
   }
 
-  const checkFoldersBtn = $('#check-folders-btn', rootEl);
+  const checkFoldersBtn = $('#check-folders-btn', mainEl);
   if (checkFoldersBtn) {
     checkFoldersBtn.addEventListener('click', async () => {
       checkFoldersBtn.disabled = true;
       checkFoldersBtn.textContent = 'Checking...';
-      await apiJson(`${API}/folder-check`, { method: 'POST' });
-      const disc = await apiJson(`${API}/discover`);
-      if (disc.ok && disc.data && Array.isArray(disc.data.folder_follows)) {
-        state.folderFollows = disc.data.folder_follows;
+      try {
+        const chk = await apiJson(`${API}/folder-check`, { method: 'POST' });
+        if (!chk.ok) {
+          showToast(chk.error || 'Could not check subscribed feeds', 'error');
+          return;
+        }
+        const disc = await apiJson(`${API}/discover`);
+        if (disc.ok && disc.data && Array.isArray(disc.data.folder_follows)) {
+          state.folderFollows = disc.data.folder_follows;
+        }
+        showToast('Checked subscribed feeds', 'ok');
+      } catch {
+        showToast('Could not check subscribed feeds', 'error');
+      } finally {
+        renderMain();
       }
-      showToast('Checked subscribed feeds', 'ok');
-      render();
     });
   }
 
-  const commentForm = $('#reader-comment-form', rootEl);
-  const commentInput = $('#reader-comment-input', rootEl);
+  const commentForm = $('#reader-comment-form', mainEl);
+  const commentInput = $('#reader-comment-input', mainEl);
   if (commentInput) {
     commentInput.addEventListener('input', () => {
       state.readerCommentText = commentInput.value;
@@ -2615,24 +3039,24 @@ function bindEvents() {
     });
   }
 
-  const studioAll = $('#studio-show-all', rootEl);
+  const studioAll = $('#studio-show-all', mainEl);
   if (studioAll) {
     studioAll.addEventListener('change', () => {
       state.studioShowAll = studioAll.checked;
-      render();
+      renderMain();
     });
   }
 
-  const compTitle = $('#comp-title', rootEl);
-  const compSub = $('#comp-subtitle', rootEl);
-  const compBody = $('#comp-body', rootEl);
-  const compVis = $('#comp-vis', rootEl);
-  const compPath = $('#comp-path', rootEl);
-  const compComments = $('#comp-comments', rootEl);
-  const compPubBtn = $('#comp-pub-btn', rootEl);
-  const compDraftBtn = $('#comp-draft-btn', rootEl);
-  const compImportBtn = $('#comp-import-btn', rootEl);
-  const compFileInput = $('#comp-file-input', rootEl);
+  const compTitle = $('#comp-title', mainEl);
+  const compSub = $('#comp-subtitle', mainEl);
+  const compBody = $('#comp-body', mainEl);
+  const compVis = $('#comp-vis', mainEl);
+  const compPath = $('#comp-path', mainEl);
+  const compComments = $('#comp-comments', mainEl);
+  const compPubBtn = $('#comp-pub-btn', mainEl);
+  const compDraftBtn = $('#comp-draft-btn', mainEl);
+  const compImportBtn = $('#comp-import-btn', mainEl);
+  const compFileInput = $('#comp-file-input', mainEl);
 
   if (compTitle) {
     compTitle.addEventListener('input', () => {
@@ -2662,7 +3086,7 @@ function bindEvents() {
     compBody.addEventListener('keydown', (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
         e.preventDefault();
-        runPublish();
+        triggerPrimaryPublish();
       }
     });
     compBody.addEventListener('dragover', (e) => { e.preventDefault(); });
@@ -2694,13 +3118,10 @@ function bindEvents() {
     });
   }
   if (compPubBtn) {
-    compPubBtn.addEventListener('click', () => {
-      const vis = state.composer.visibility === 'private' ? 'clearweb' : state.composer.visibility;
-      runPublish(vis);
-    });
+    compPubBtn.addEventListener('click', triggerPrimaryPublish);
   }
   if (compDraftBtn) {
-    compDraftBtn.addEventListener('click', () => runPublish('private'));
+    compDraftBtn.addEventListener('click', triggerDraftOrUnpublish);
   }
   if (compImportBtn && compFileInput) {
     compImportBtn.addEventListener('click', () => compFileInput.click());
@@ -2710,32 +3131,6 @@ function bindEvents() {
       compFileInput.value = '';
     });
   }
-
-  const mediaForm = $('#media-modal-form', rootEl);
-  if (mediaForm) {
-    const urlInput = $('#media-url-input', rootEl);
-    if (urlInput) urlInput.focus();
-    mediaForm.addEventListener('submit', (e) => {
-      e.preventDefault();
-      const url = ($('#media-url-input', rootEl)?.value || '').trim();
-      const cap = ($('#media-cap-input', rootEl)?.value || '').trim();
-      if (!isSafeUrl(url)) {
-        showToast('Enter a valid http(s):// or /apps/lattice/ media URL', 'error');
-        return;
-      }
-      const mk = (state.modal && state.modal.mediaKind) || mediaKindOfUrl(url);
-      const snippet = formatMediaSnippet(mk, url, cap);
-      state.modal = null;
-      render();
-      insertAtCursor(`\n\n${snippet}\n\n`);
-      showToast('Media added to post', 'ok');
-    });
-  }
-
-  const confirmBtn = $('#modal-confirm-btn', rootEl);
-  if (confirmBtn && state.modal && typeof state.modal.onConfirm === 'function') {
-    confirmBtn.addEventListener('click', () => state.modal.onConfirm());
-  }
 }
 
 function handleClick(e) {
@@ -2743,8 +3138,13 @@ function handleClick(e) {
   if (!target) return;
 
   if (target.dataset.closeModal && (e.target === target || target.tagName === 'BUTTON')) {
-    state.modal = null;
-    render();
+    closeModal();
+    return;
+  }
+  if (target.dataset.navGuard && state.view === 'write' && state.composer.dirty && !state.composer.saving) {
+    e.preventDefault();
+    const dest = target.dataset.navGuard;
+    guardDirtyNavigation(() => navigate(dest));
     return;
   }
   if (target.dataset.action === 'new-post') {
@@ -2755,12 +3155,13 @@ function handleClick(e) {
     state.searchQuery = '';
     state.serverSearch = null;
     state.category = 'all';
-    navigate('#discover');
+    updateHeaderState();
+    guardDirtyNavigation(() => navigate('#discover'));
     return;
   }
   if (target.dataset.cat) {
     state.category = target.dataset.cat;
-    render();
+    renderMain();
     if (state.view === 'search' && state.searchQuery.trim()) {
       runServerSearch(state.searchQuery, state.category);
     }
@@ -2787,14 +3188,19 @@ function handleClick(e) {
     openReader(state.readerTarget);
     return;
   }
+  if (target.dataset.loadRemoteMedia) {
+    state.readerAllowRemoteMedia = true;
+    renderMain();
+    return;
+  }
   if (target.dataset.studioTab) {
     state.studioTab = target.dataset.studioTab;
-    render();
+    renderMain();
     return;
   }
   if (target.dataset.togglePub) {
     const node = state.localPages.find((n) => n.path === target.dataset.togglePub);
-    if (node) quickPublishToggle(node);
+    if (node) requestPublishToggle(node);
     return;
   }
   if (target.dataset.delPost) {
@@ -2804,7 +3210,7 @@ function handleClick(e) {
   }
   if (target.dataset.compMode) {
     state.composer.mode = target.dataset.compMode;
-    render();
+    renderMain();
     return;
   }
   if (target.dataset.fmt) {
@@ -2818,16 +3224,14 @@ function handleClick(e) {
     return;
   }
   if (target.dataset.mediaModal) {
-    state.modal = { kind: 'media', mediaKind: target.dataset.mediaModal };
-    render();
+    openMediaModal(target.dataset.mediaModal);
     return;
   }
 }
 
 function handleKeydown(e) {
   if (e.key === 'Escape' && state.modal) {
-    state.modal = null;
-    render();
+    closeModal();
     return;
   }
   if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {

@@ -4439,11 +4439,11 @@
   ::  pages, and saved bookmarks without a distributed crawler.
       [%'GET' %discover-search]
     ?^  key  (send-err eyre-id 403 'outside this key\'s scope')
-    =/  q=@t     (~(gut by args) 'q' '')
+    =/  qt=@t    (end [3 max-query-bytes:ld] (~(gut by args) 'q' ''))
     =/  cat=@t   (~(gut by args) 'category' '')
-    =/  ql=tape  (cass (trip (end [3 max-query-bytes:ld] q)))
+    =/  qts=(list tape)  (tokenize:ld qt)
     ;<  loc=(list json)  bind:m
-      ?:  =('' q)  (pure:(fiber:fiber:nexus ,(list json)) ~)
+      ?:  =(~ qts)  (pure:(fiber:fiber:nexus ,(list json)) ~)
       ;<  sn=view:nexus  bind:m  (peek:fio (rv up /page) ~)
       ;<  pages=(list [rel=path body=@t shr=share-mode:le])  bind:m
         ?.  ?=([%ball *] sn)  (pure:(fiber:fiber:nexus ,(list [rel=path body=@t shr=share-mode:le])) ~)
@@ -4456,7 +4456,7 @@
           |=  [r=path b=@t *]
           =|  e=know-entry:lk
           (to-doc:lk r e(body b))
-        q
+        qt
       %-  pure:(fiber:fiber:nexus ,(list json))
       %+  turn  (scag 20 hs)
       |=  h=hit:lk
@@ -4465,23 +4465,25 @@
       :~  ['name' s+(crip (pax-str key.h))]
           ['scope' s+(scope-of shr.p)]
           ['score' (numb:enjs:format score.h)]
-          ['snippet' s+(snippet:lk body.p q)]
+          ['snippet' s+(snippet:lk body.p qt)]
       ==
     ;<  bms=(list json)  bind:m
-      ?:  =('' q)  (pure:(fiber:fiber:nexus ,(list json)) ~)
+      ?:  =(~ qts)  (pure:(fiber:fiber:nexus ,(list json)) ~)
       ;<  all=bookmarks:lb  bind:m  read-bookmarks
       =/  hits=(list bookmark:lb)
         %+  skim  all
         |=  b=bookmark:lb
-        ?|  ?=(^ (find ql (cass (trip title.b))))
-            ?=(^ (find ql (cass (trip url.b))))
-            ?=(^ (find ql (cass (trip folder.b))))
+        %+  levy  qts
+        |=  t=tape
+        ?|  ?=(^ (find t (cass (trip title.b))))
+            ?=(^ (find t (cass (trip url.b))))
+            ?=(^ (find t (cass (trip folder.b))))
         ==
       %-  pure:(fiber:fiber:nexus ,(list json))
       %+  turn  (scag 20 hits)
       |=  b=bookmark:lb
       (pairs:enjs:format ~[['url' s+url.b] ['title' s+title.b] ['folder' s+folder.b]])
-    (send-json eyre-id (search-curated-json:ld q cat loc bms))
+    (send-json eyre-id (search-curated-json:ld qt cat loc bms))
   ::  agent keys (/lib/lattice-keys, docs/agent-knowledge.md): the owner's
   ::  alone, whatever a key's scope. The secret is answered once and kept
   ::  only as a salted hash; every change goes through the writer.
@@ -4878,6 +4880,28 @@
     ;<  ~  bind:m  (poke-eval [%pub-thread (pax-of u.pg)])
     (send-ok eyre-id)
   ::
+      [%'GET' %page-comments]
+    ?^  key  (send-err eyre-id 403 'outside this key\'s scope')
+    =/  name=(unit @t)  (~(get by args) 'name')
+    ?~  name  (send-err eyre-id 400 'missing name')
+    ?.  (valid-name u.name)  (send-err eyre-id 400 'bad name')
+    =/  pax=path  (pax-of u.name)
+    ;<  con=?  bind:m  (comments-on pax)
+    ;<  thr=(list [id=@ta c=comment:lc])  bind:m  (page-thread our our pax |)
+    %+  send-json  eyre-id
+    %-  pairs:enjs:format
+    :~  ['open' b+con]
+        :-  'comments'
+        :-  %a
+        %+  turn  thr
+        |=  [id=@ta c=comment:lc]
+        %-  pairs:enjs:format
+        :~  ['id' s+id]
+            ['author' s+(scot %p author.c)]
+            ['when' s+(scot %da when.c)]
+            ['body' s+body.c]
+        ==
+    ==
       [%'POST' %page-comments]
     =/  name=(unit @t)  (~(get by args) 'name')
     ?~  name  (send-err eyre-id 400 'missing name')
@@ -14880,7 +14904,7 @@
     =/  jr=(each mime tang)  (mule |.(!<(mime (need-vase:tarball sang.jv))))
     ?:(?=(%| -.jr) ~ `(js-tag q.p.jr))
   =?  heds  ?=(^ jt)  [['x-lattice-js' u.jt] heds]
-  =?  heds  |(=(%'index.html' nam) =(%'pub.html' nam))
+  =?  heds  =(%'index.html' nam)
     [['x-lattice-sw' (rap 3 ~['lattice-' shell-ver ' ' page-ver])] heds]
   %+  send-simple:srv  eyre-id
   :-  [200 heds]
@@ -21954,7 +21978,7 @@
 ::  +shell-ver: the worker's cache key, V without its lattice- prefix
 ++  shell-ver
   ^-  @t
-  (scot %ux (mug [uih rnh uij vjs tjs ojs wjs shj mpj scj sjs skj pbh pbj icon pjs manifest-json icon-192-b64 icon-512-b64]))
+  (scot %ux (mug [uih rnh uij vjs tjs ojs wjs shj mpj scj sjs skj icon pjs manifest-json icon-192-b64 icon-512-b64]))
 ::  PV versions the RENDERED reader documents (their inline css + scripts).
 ::  V only covers shell assets, so a deploy that restyled the reader left
 ::  every cached page serving the old markup indefinitely: content revs
@@ -22025,7 +22049,7 @@
       ver
       '";var PV="'
       pv
-      '";var HJ={};var JH="/__jh";var UP=0;function im(r){return /immutable/.test(r.headers.get("cache-control")||"")}function up(e){if(UP)return;UP=1;var p=new Promise(function(r){setTimeout(r,2500)}).then(function(){return fetch("/apps/lattice/sw.js",{cache:"reload"})}).then(function(){return self.registration.update()}).catch(function(){}).then(function(){UP=0});try{e.waitUntil(p)}catch(x){}}var SHELL=["/apps/lattice/app","/apps/lattice/app/app.js","/apps/lattice/app/vault.js","/apps/lattice/app/theme.js","/apps/lattice/app/orrery.js","/apps/lattice/prism.js","/apps/lattice/icon.svg","/apps/lattice/manifest.webmanifest","/apps/lattice/icon-192.png","/apps/lattice/icon-512.png"];var LAZY=["/apps/lattice/app/writer.js","/apps/lattice/app/sheet.js","/apps/lattice/app/map.js","/apps/lattice/app/scad.js","/apps/lattice/app/settings.js","/apps/lattice/app/skills.js"];self.addEventListener("install",function(e){var A="/apps/lattice/app",J="/apps/lattice/app/app.js";e.waitUntil(caches.open(V).then(function(c){return fetch(A).then(function(r){var h=r.ok?r.headers.get("x-lattice-js"):null;return Promise.all([r.ok?c.put(A,r):null,fetch(J+(h?"?h="+h:"?v="+V+"-"+Date.now())).then(function(j){if(j.ok)return c.delete(JH).then(function(){return c.put(J,j)}).then(function(){if(h&&im(j))return c.put(JH,new Response(h))})})])}).catch(function(){}).then(function(){return SHELL.filter(function(u){return u!==A&&u!==J}).reduce(function(p,u){return p.then(function(){return c.add(u).catch(function(){})})},Promise.resolve())})}).catch(function(){}));self.skipWaiting()});self.addEventListener("activate",function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k!==V&&k!=="lattice-pages"&&k!=="lattice-fonts"&&k!=="lattice-tiles"&&k!=="lattice-scad"&&k!=="lattice-rune"}).map(function(k){return caches.delete(k)}))}).then(function(){return caches.open("lattice-pages")}).then(function(c){return c.match("/__pv").then(function(r){return r?r.text():""})}).then(function(t){if(t===PV)return;return caches.delete("lattice-pages").then(function(){return caches.open("lattice-pages")}).then(function(c2){return c2.put("/__pv",new Response(PV))})}).then(function(){return self.clients.claim()}))});var TC="lattice-tiles",TAGE=2592e6,TF={},TCAP=2000,TCAT=0,TN=0,TW=[],TLIM=120;function tcap(){if(Date.now()-TCAT<36e5)return Promise.resolve(TCAP);TCAT=Date.now();var st=self.navigator&&navigator.storage;if(!st||!st.estimate)return Promise.resolve(TCAP);return st.estimate().then(function(e){var f=Math.floor(((e.quota||0)-(e.usage||0))/4/40960);TCAP=Math.max(100,Math.min(2000,f));return TCAP}).catch(function(){return TCAP})}function tevict(c){if(++TN%25)return;tcap().then(function(n){return c.keys().then(function(ks){var d=ks.length-n;return Promise.all(ks.slice(0,Math.max(0,d)).map(function(k){return c.delete(k)}))})}).catch(function(){})}function tstamp(r,at,use){return r.blob().then(function(b){return new Response(b,{status:200,headers:{"content-type":r.headers.get("content-type")||"image/png","cache-control":"private, max-age=2592000","x-lat-at":String(at),"x-lat-use":String(use)}})})}function tnet(c,q,k,fresh){if(TF[k]&&!fresh)return TF[k].then(function(r){return r.clone()});var now=Date.now();while(TW.length&&now-TW[0]>6e4)TW.shift();if(TW.length>=TLIM)return Promise.resolve(new Response("too many tiles this minute",{status:429}));TW.push(now);var p=fetch(q.url,{credentials:"same-origin",cache:fresh?"reload":"default"}).then(function(r){if(!r.ok)return r;var t=Date.now();return tstamp(r,t,t).then(function(s){return c.put(k,s.clone()).then(function(){tevict(c);return s},function(){return s})})});TF[k]=p;var done=function(){if(TF[k]===p)delete TF[k]};p.then(done,done);return p.then(function(r){return r.clone()})}function tile(e,q,u){var k=u.origin+u.pathname,fresh=u.searchParams.has("r");e.respondWith(caches.open(TC).then(function(c){return(fresh?Promise.resolve(null):c.match(k)).then(function(hit){var now=Date.now(),at=hit?+hit.headers.get("x-lat-at")||0:0;if(hit&&now-at<TAGE){var use=+hit.headers.get("x-lat-use")||0;if(now-use>864e5){var h2=hit.clone();e.waitUntil(c.delete(k).then(function(){return tstamp(h2,at,now)}).then(function(s){return c.put(k,s)}).catch(function(){}))}return hit}if(hit)e.waitUntil(c.delete(k));return tnet(c,q,k,fresh).catch(function(){return new Response("offline",{status:503})})})}).catch(function(){return fetch(q)}))}self.addEventListener("fetch",function(e){var q=e.request;var u=new URL(q.url);if(q.method!=="GET"||u.origin!==self.location.origin||u.pathname.indexOf("/apps/lattice")!==0){return}if(u.pathname.indexOf("/apps/lattice/tile/")===0){tile(e,q,u);return}if(LAZY.indexOf(u.pathname)>=0){e.respondWith(caches.open(V).then(function(c){return c.match(u.pathname).then(function(hit){return hit||fetch(q).then(function(r){if(r&&r.ok)c.put(u.pathname,r.clone());return r})})}).catch(function(){return fetch(q)}));return}if(SHELL.indexOf(u.pathname)>=0){var nf=(u.pathname==="/apps/lattice/app"||u.pathname==="/apps/lattice/app/app.js");e.respondWith(caches.open(V).then(function(c){if(nf){var js=(u.pathname==="/apps/lattice/app/app.js");var h=js&&e.clientId?HJ[e.clientId]:null;if(js&&e.clientId)delete HJ[e.clientId];var nu=js?(u.origin+u.pathname+(h?"?h="+h:"?v="+V+"-"+Date.now())):q;var net=function(){return fetch(nu).then(function(r){if(!js&&r&&r.ok&&e.resultingClientId){if(Object.keys(HJ).length>32)HJ={};HJ[e.resultingClientId]=r.headers.get("x-lattice-js")}if(!js&&r&&r.ok){var sv=r.headers.get("x-lattice-sw");if(sv&&sv!==V+" "+PV)up(e)}if(r&&r.ok){if(js){var rc=r.clone();c.delete(JH).then(function(){return c.put(u.pathname,rc)}).then(function(){if(h&&im(r))return c.put(JH,new Response(h))}).catch(function(){})}else c.put(u.pathname,r.clone());return r}if(r&&(r.status===401||r.status===403)){return caches.delete("lattice-pages").then(function(){return r})}return c.match(u.pathname).then(function(hit){return hit||r})}).catch(function(){return c.match(u.pathname).then(function(hit){return hit||new Response("offline",{status:503})})})};if(!js||!h)return net();return c.match(JH).then(function(t){return t?t.text():""}).then(function(t){if(t!==h)return net();return c.match(u.pathname).then(function(hit){return hit||net()})},net)}return c.match(u.pathname).then(function(hit){var rv=function(){return fetch(q).then(function(r){if(r&&r.ok){c.put(u.pathname,r.clone())}return r})};if(!hit){return rv().catch(function(){return new Response("offline",{status:503})})}return hit})}).catch(function(){return fetch(q)}));return}if(q.mode==="navigate"&&(q.cache==="default"||q.cache==="force-cache")&&!u.searchParams.has("u")&&u.pathname!=="/apps/lattice/clip"&&u.pathname!=="/apps/lattice/share"){var ru=new URL(q.url),rs=ru.search.replace(/^[?]/,"").replace(/&$/,"");ru.search=(rs?rs+"&":"")+"u=sw"+Date.now();ru=ru.href;e.respondWith(caches.open("lattice-pages").then(function(c){return c.match(q.url)}).then(function(hit){return hit||Response.redirect(ru,303)}).catch(function(){return Response.redirect(ru,303)}));return}});self.addEventListener("message",function(e){if(e.data==="skipWaiting")self.skipWaiting()});'
+      '";var HJ={};var JH="/__jh";var UP=0;function im(r){return /immutable/.test(r.headers.get("cache-control")||"")}function up(e){if(UP)return;UP=1;var p=new Promise(function(r){setTimeout(r,2500)}).then(function(){return fetch("/apps/lattice/sw.js",{cache:"reload"})}).then(function(){return self.registration.update()}).catch(function(){}).then(function(){UP=0});try{e.waitUntil(p)}catch(x){}}var SHELL=["/apps/lattice/app","/apps/lattice/app/app.js","/apps/lattice/app/vault.js","/apps/lattice/app/theme.js","/apps/lattice/app/orrery.js","/apps/lattice/prism.js","/apps/lattice/icon.svg","/apps/lattice/manifest.webmanifest","/apps/lattice/icon-192.png","/apps/lattice/icon-512.png"];var LAZY=["/apps/lattice/app/writer.js","/apps/lattice/app/sheet.js","/apps/lattice/app/map.js","/apps/lattice/app/scad.js","/apps/lattice/app/settings.js","/apps/lattice/app/skills.js"];self.addEventListener("install",function(e){var A="/apps/lattice/app",J="/apps/lattice/app/app.js";e.waitUntil(caches.open(V).then(function(c){return fetch(A).then(function(r){var h=r.ok?r.headers.get("x-lattice-js"):null;return Promise.all([r.ok?c.put(A,r):null,fetch(J+(h?"?h="+h:"?v="+V+"-"+Date.now())).then(function(j){if(j.ok)return c.delete(JH).then(function(){return c.put(J,j)}).then(function(){if(h&&im(j))return c.put(JH,new Response(h))})})])}).catch(function(){}).then(function(){return SHELL.filter(function(u){return u!==A&&u!==J}).reduce(function(p,u){return p.then(function(){return c.add(u).catch(function(){})})},Promise.resolve())})}).catch(function(){}));self.skipWaiting()});self.addEventListener("activate",function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k!==V&&k!=="lattice-pages"&&k!=="lattice-fonts"&&k!=="lattice-tiles"&&k!=="lattice-scad"&&k!=="lattice-rune"}).map(function(k){return caches.delete(k)}))}).then(function(){return caches.open("lattice-pages")}).then(function(c){return c.match("/__pv").then(function(r){return r?r.text():""})}).then(function(t){if(t===PV)return;return caches.delete("lattice-pages").then(function(){return caches.open("lattice-pages")}).then(function(c2){return c2.put("/__pv",new Response(PV))})}).then(function(){return self.clients.claim()}))});var TC="lattice-tiles",TAGE=2592e6,TF={},TCAP=2000,TCAT=0,TN=0,TW=[],TLIM=120;function tcap(){if(Date.now()-TCAT<36e5)return Promise.resolve(TCAP);TCAT=Date.now();var st=self.navigator&&navigator.storage;if(!st||!st.estimate)return Promise.resolve(TCAP);return st.estimate().then(function(e){var f=Math.floor(((e.quota||0)-(e.usage||0))/4/40960);TCAP=Math.max(100,Math.min(2000,f));return TCAP}).catch(function(){return TCAP})}function tevict(c){if(++TN%25)return;tcap().then(function(n){return c.keys().then(function(ks){var d=ks.length-n;return Promise.all(ks.slice(0,Math.max(0,d)).map(function(k){return c.delete(k)}))})}).catch(function(){})}function tstamp(r,at,use){return r.blob().then(function(b){return new Response(b,{status:200,headers:{"content-type":r.headers.get("content-type")||"image/png","cache-control":"private, max-age=2592000","x-lat-at":String(at),"x-lat-use":String(use)}})})}function tnet(c,q,k,fresh){if(TF[k]&&!fresh)return TF[k].then(function(r){return r.clone()});var now=Date.now();while(TW.length&&now-TW[0]>6e4)TW.shift();if(TW.length>=TLIM)return Promise.resolve(new Response("too many tiles this minute",{status:429}));TW.push(now);var p=fetch(q.url,{credentials:"same-origin",cache:fresh?"reload":"default"}).then(function(r){if(!r.ok)return r;var t=Date.now();return tstamp(r,t,t).then(function(s){return c.put(k,s.clone()).then(function(){tevict(c);return s},function(){return s})})});TF[k]=p;var done=function(){if(TF[k]===p)delete TF[k]};p.then(done,done);return p.then(function(r){return r.clone()})}function tile(e,q,u){var k=u.origin+u.pathname,fresh=u.searchParams.has("r");e.respondWith(caches.open(TC).then(function(c){return(fresh?Promise.resolve(null):c.match(k)).then(function(hit){var now=Date.now(),at=hit?+hit.headers.get("x-lat-at")||0:0;if(hit&&now-at<TAGE){var use=+hit.headers.get("x-lat-use")||0;if(now-use>864e5){var h2=hit.clone();e.waitUntil(c.delete(k).then(function(){return tstamp(h2,at,now)}).then(function(s){return c.put(k,s)}).catch(function(){}))}return hit}if(hit)e.waitUntil(c.delete(k));return tnet(c,q,k,fresh).catch(function(){return new Response("offline",{status:503})})})}).catch(function(){return fetch(q)}))}self.addEventListener("fetch",function(e){var q=e.request;var u=new URL(q.url);if(q.method!=="GET"||u.origin!==self.location.origin||u.pathname.indexOf("/apps/lattice")!==0){return}if(u.pathname.indexOf("/apps/lattice/tile/")===0){tile(e,q,u);return}if(LAZY.indexOf(u.pathname)>=0){e.respondWith(caches.open(V).then(function(c){return c.match(u.pathname).then(function(hit){return hit||fetch(q).then(function(r){if(r&&r.ok)c.put(u.pathname,r.clone());return r})})}).catch(function(){return fetch(q)}));return}if(SHELL.indexOf(u.pathname)>=0){var nf=(u.pathname==="/apps/lattice/app"||u.pathname==="/apps/lattice/app/app.js");e.respondWith(caches.open(V).then(function(c){if(nf){var js=(u.pathname==="/apps/lattice/app/app.js");var h=js&&e.clientId?HJ[e.clientId]:null;if(js&&e.clientId)delete HJ[e.clientId];var nu=js?(u.origin+u.pathname+(h?"?h="+h:"?v="+V+"-"+Date.now())):q;var net=function(){return fetch(nu).then(function(r){if(!js&&r&&r.ok&&e.resultingClientId){if(Object.keys(HJ).length>32)HJ={};HJ[e.resultingClientId]=r.headers.get("x-lattice-js")}if(!js&&r&&r.ok){var sv=r.headers.get("x-lattice-sw");if(sv&&sv!==V+" "+PV)up(e)}if(r&&r.ok){if(js){var rc=r.clone();c.delete(JH).then(function(){return c.put(u.pathname,rc)}).then(function(){if(h&&im(r))return c.put(JH,new Response(h))}).catch(function(){})}else c.put(u.pathname,r.clone());return r}if(r&&(r.status===401||r.status===403)){return caches.delete("lattice-pages").then(function(){return r})}return c.match(u.pathname).then(function(hit){return hit||r})}).catch(function(){return c.match(u.pathname).then(function(hit){return hit||new Response("offline",{status:503})})})};if(!js||!h)return net();return c.match(JH).then(function(t){return t?t.text():""}).then(function(t){if(t!==h)return net();return c.match(u.pathname).then(function(hit){return hit||net()})},net)}return c.match(u.pathname).then(function(hit){var rv=function(){return fetch(q).then(function(r){if(r&&r.ok){c.put(u.pathname,r.clone())}return r})};if(!hit){return rv().catch(function(){return new Response("offline",{status:503})})}return hit})}).catch(function(){return fetch(q)}));return}if(q.mode==="navigate"&&(q.cache==="default"||q.cache==="force-cache")&&!u.searchParams.has("u")&&u.pathname!=="/apps/lattice/clip"&&u.pathname!=="/apps/lattice/share"&&u.pathname!=="/apps/lattice/pub"){var ru=new URL(q.url),rs=ru.search.replace(/^[?]/,"").replace(/&$/,"");ru.search=(rs?rs+"&":"")+"u=sw"+Date.now();ru=ru.href;e.respondWith(caches.open("lattice-pages").then(function(c){return c.match(q.url)}).then(function(hit){return hit||Response.redirect(ru,303)}).catch(function(){return Response.redirect(ru,303)}));return}});self.addEventListener("message",function(e){if(e.data==="skipWaiting")self.skipWaiting()});'
   ==
 ++  icon-192-b64
   ^-  @t

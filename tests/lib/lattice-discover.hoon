@@ -56,7 +56,19 @@
     (expect-eq !>(&) !>((gte (lent cat-sw) 3)))
     (expect-eq !>(&) !>((gte (lent cat-ft) 3)))
     (expect-eq !>(&) !>((gte (lent both) 1)))
-    (expect-eq !>(&) !>((levy cat-sw |=([* f=featured-item] =(category.f 'software')))))
+    (expect-eq !>(&) !>((levy cat-sw |=([* f=featured-item] (cat-matches 'software' category.f media.f tags.f)))))
+  ==
+++  test-non-token-query-returns-empty
+  =/  punct-c  (search-creators curated-creators '!!! ???' '')
+  =/  punct-f  (search-featured curated-featured '!!! ???' '')
+  =/  media-f  (search-featured curated-featured '' 'media')
+  ;:  weld
+    (expect-eq !>(0) !>((lent punct-c)))
+    (expect-eq !>(0) !>((lent punct-f)))
+    (expect-eq !>(0) !>((lent media-f)))
+    (expect-eq !>(&) !>((cat-matches 'media' 'essays' 'audio' ~)))
+    (expect-eq !>(&) !>((cat-matches 'media' 'essays' 'video' ~)))
+    (expect-eq !>(|) !>((cat-matches 'media' 'essays' 'article' ~)))
   ==
 ++  test-search-empty-returns-all
   =/  all-c  (search-creators curated-creators '' 'all')

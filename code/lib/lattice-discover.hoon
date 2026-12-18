@@ -193,12 +193,28 @@
   %+  roll  tags
   |=  [tg=@t best=@ud]
   (max best (score-field term tg weight))
-::  +cat-matches: does an item with `cat` and `tags` satisfy filter `want`?
+::  +has-non-space: does `raw` contain any character above ASCII space?
+++  has-non-space
+  |=  raw=@t
+  ^-  ?
+  =/  s=tape  (trip (end [3 max-query-bytes] raw))
+  |-  ^-  ?
+  ?~  s  |
+  ?:  (gth i.s ' ')  &
+  $(s t.s)
+::  +cat-matches: does an item with `cat`, `media`, and `tags` satisfy filter `want`?
 ++  cat-matches
-  |=  [want=@t cat=@t tags=(list @t)]
+  |=  [want=@t cat=@t media=@t tags=(list @t)]
   ^-  ?
   =/  w=@t  (norm-cat want)
   ?:  =('' w)  &
+  ?:  =(w 'media')
+    =/  m=@t  (crip (cass (trip media)))
+    ?|  =(m 'audio')
+        =(m 'video')
+        =((crip (cass (trip cat))) 'media')
+        (lien tags |=(tg=@t =((crip (cass (trip tg))) 'media')))
+    ==
   ?:  =((crip (cass (trip cat))) w)  &
   %+  lien  tags
   |=(tg=@t =((crip (cass (trip tg))) w))
@@ -250,10 +266,11 @@
   |=  [cs=(list creator) q=@t cat=@t]
   ^-  (list [score=@ud item=creator])
   =/  terms=(list tape)  (tokenize q)
+  ?:  &((has-non-space q) =(~ terms))  ~
   =/  hits=(list [score=@ud item=creator])
     %+  murn  cs
     |=  c=creator
-    ?.  (cat-matches cat category.c tags.c)  ~
+    ?.  (cat-matches cat category.c '' tags.c)  ~
     =/  sc=@ud  (score-creator c terms)
     ?:  =(0 sc)  ~
     `[sc c]
@@ -267,10 +284,11 @@
   |=  [fs=(list featured-item) q=@t cat=@t]
   ^-  (list [score=@ud item=featured-item])
   =/  terms=(list tape)  (tokenize q)
+  ?:  &((has-non-space q) =(~ terms))  ~
   =/  hits=(list [score=@ud item=featured-item])
     %+  murn  fs
     |=  f=featured-item
-    ?.  (cat-matches cat category.f tags.f)  ~
+    ?.  (cat-matches cat category.f media.f tags.f)  ~
     =/  sc=@ud  (score-featured f terms)
     ?:  =(0 sc)  ~
     `[sc f]

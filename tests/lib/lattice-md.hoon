@@ -495,4 +495,20 @@
     (expect-eq !>(~) !>((take-ref:md "[a[b]" "lbl" refs)))
     (expect !>(?=(^ (take-ref:md "[k]rest" "lbl" refs))))
   ==
+::  audio and video embeds render native HTML5 players when outside is on,
+::  and degrade to links when outside is off
+++  test-media-embeds
+  =/  a=tape  (~(render-md md &) '![Ep 1](https://cdn.example.com/ep1.mp3?sig=1)')
+  =/  v=tape  (~(render-md md &) '![Clip](https://cdn.example.com/demo.mp4)')
+  =/  ah=tape  (~(render-md md &) '![Stream](https://s3.example.com/obj/123#audio)')
+  =/  vh=tape  (~(render-md md &) '![Reel](https://s3.example.com/obj/456#video)')
+  =/  peer=tape  (r '![Ep 1](https://cdn.example.com/ep1.mp3)')
+  ;:  weld
+    (yes (has "<audio controls preload=\"metadata\" src=\"https://cdn.example.com/ep1.mp3?sig=1\">" a))
+    (yes (has "<video controls playsinline preload=\"metadata\" src=\"https://cdn.example.com/demo.mp4\">" v))
+    (yes (has "<audio controls preload=\"metadata\" src=\"https://s3.example.com/obj/123#audio\">" ah))
+    (yes (has "<video controls playsinline preload=\"metadata\" src=\"https://s3.example.com/obj/456#video\">" vh))
+    (yes !(has "<audio" peer))
+    (yes (has "<a href=\"https://cdn.example.com/ep1.mp3\"" peer))
+  ==
 --

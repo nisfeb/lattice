@@ -29,21 +29,59 @@ export function escAttr(s) {
   return escHtml(s);
 }
 
-// Allow http(s)://, urb://, or safe local /apps/lattice/ paths.
-// Reject javascript:, vbscript:, data:, protocol-relative //, and control chars.
-export function isSafeUrl(raw) {
+export function encodePathSegments(path) {
+  return String(path || '')
+    .replace(/^\/+/, '')
+    .split('/')
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
+function hasPathTraversal(s) {
+  if (s.includes('\\') || s.includes('..')) return true;
+  if (/%2e/i.test(s) || /%2f/i.test(s) || /%5c/i.test(s)) return true;
+  return false;
+}
+
+// Allow http(s)://, urb://, or safe local asset paths (/apps/lattice/f/ and /apps/lattice/c/).
+// Reject javascript:, vbscript:, data:, protocol-relative //, control chars, traversal,
+// and same-origin action routes (such as /apps/lattice/clip or /apps/lattice/share).
+export function isSafeUrl(raw, opts = {}) {
   const s = String(raw || '').trim();
   if (!s || /[\u0000-\u001f\u007f]/.test(s)) return false;
-  if (s.startsWith('//')) return false;
+  if (s.startsWith('//') || s.includes('\\')) return false;
   if (/^https?:\/\//i.test(s)) return true;
-  if (/^urb:\/\/~[a-z][a-z0-9-]*/i.test(s)) return true;
-  if (s.startsWith('/apps/lattice/') && !s.includes('..')) return true;
-  if (/^[a-zA-Z0-9._-]+(\/[a-zA-Z0-9._-]+)*$/.test(s) && !s.includes('..')) return true;
+  if (/^urb:\/\/~[a-z][a-z0-9-]*/i.test(s)) return !hasPathTraversal(s);
+  if (s.startsWith('/apps/lattice/')) {
+    if (opts.own === false) return false;
+    if (hasPathTraversal(s)) return false;
+    if (s.includes('?')) return false;
+    return s.startsWith('/apps/lattice/f/') || s.startsWith('/apps/lattice/c/');
+  }
   return false;
+}
+
+// Embeds (img/audio/video) have an additional privacy gate for non-own pages:
+// external http(s):// media requires allowRemoteMedia=true so opening a stranger's
+// page never leaks the reader's IP without consent.
+export function isSafeEmbedUrl(raw, opts = {}) {
+  if (!isSafeUrl(raw, opts)) return false;
+  const s = String(raw || '').trim();
+  if (isUrbUrl(s)) return false;
+  return true;
 }
 
 export function isExternalHttpUrl(raw) {
   return /^https?:\/\//i.test(String(raw || '').trim());
+}
+
+export function hostOfUrl(raw) {
+  try {
+    return new URL(String(raw || '')).host;
+  } catch {
+    return 'external host';
+  }
 }
 
 export function isUrbUrl(raw) {
@@ -63,7 +101,15 @@ export function urlExt(raw) {
 }
 
 export function mediaKindOfUrl(raw) {
-  const ext = urlExt(raw);
+  const s = String(raw || '').trim();
+  const hashIdx = s.indexOf('#');
+  if (hashIdx >= 0) {
+    const hash = s.slice(hashIdx + 1).toLowerCase();
+    if (hash === 'audio') return 'audio';
+    if (hash === 'video') return 'video';
+    if (hash === 'image') return 'image';
+  }
+  const ext = urlExt(s);
   if (AUDIO_EXTS.has(ext)) return 'audio';
   if (VIDEO_EXTS.has(ext)) return 'video';
   if (IMAGE_EXTS.has(ext)) return 'image';
@@ -101,6 +147,11 @@ export function validatePostPath(path) {
   return { ok: true, path: segs.map((s) => s.toLowerCase()).join('/') };
 }
 
+export function isEditablePostKind(kind) {
+  const k = String(kind || '').toLowerCase();
+  return k === 'md' || k === 'gmi';
+}
+
 export function humanizePath(path) {
   const leaf = String(path || '').split('/').filter(Boolean).pop() || 'Untitled';
   return leaf
@@ -122,7 +173,6 @@ export function parsePostDoc(body, fallbackTitle, path) {
   let subtitle = '';
   let bodyStart = 0;
 
-  // Skip leading blank lines
   let i = 0;
   while (i < lines.length && !lines[i].trim()) i++;
 
@@ -144,7 +194,6 @@ export function parsePostDoc(body, fallbackTitle, path) {
   const contentBody = lines.slice(bodyStart).join('\n').trim();
   const resolvedTitle = title || String(fallbackTitle || '').trim() || humanizePath(path);
 
-  // Detect cover image and media kind from links/embeds
   let coverImage = '';
   let hasAudio = false;
   let hasVideo = false;
@@ -159,7 +208,6 @@ export function parsePostDoc(body, fallbackTitle, path) {
     if (mk === 'video') hasVideo = true;
   }
 
-  // Plain text excerpt
   const plain = (subtitle || contentBody || text)
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
@@ -199,21 +247,38 @@ export function composePostMarkdown({ title, subtitle, body }) {
   return parts.join('\n\n') + '\n';
 }
 
+// Append #audio or #video hint when URL lacks a recognized extension so both
+// /pub and server-side lattice-md render presigned/extensionless media cleanly.
 export function formatMediaSnippet(kind, url, caption) {
-  const u = String(url || '').trim();
+  let u = String(url || '').trim();
   const label = String(caption || '').trim();
-  if (!isSafeUrl(u)) return '';
+  if (!isSafeEmbedUrl(u)) return '';
+  if (kind === 'audio' && mediaKindOfUrl(u) !== 'audio' && !u.includes('#')) {
+    u += '#audio';
+  } else if (kind === 'video' && mediaKindOfUrl(u) !== 'video' && !u.includes('#')) {
+    u += '#video';
+  }
   if (kind === 'image') return `![${label || 'Image'}](${u})`;
   if (kind === 'audio') return `![${label || 'Audio'}](${u})`;
   if (kind === 'video') return `![${label || 'Video'}](${u})`;
   return `[${label || u}](${u})`;
 }
 
-export function renderMediaEmbed(url, label, forceKind) {
-  if (!isSafeUrl(url)) return escHtml(label || url);
+export function renderMediaEmbed(url, label, forceKind, opts = {}) {
+  const own = opts.own !== false;
+  const allowRemoteMedia = own || opts.allowRemoteMedia === true;
+  if (!isSafeEmbedUrl(url, { own })) return escHtml(label || url);
   const kind = forceKind || mediaKindOfUrl(url);
   const safeUrl = escAttr(url);
   const safeLabel = escHtml(label || '');
+
+  if (!allowRemoteMedia && isExternalHttpUrl(url)) {
+    const host = escHtml(hostOfUrl(url));
+    const kindWord = kind === 'audio' ? 'audio' : kind === 'video' ? 'video' : 'image';
+    const title = safeLabel || `${kindWord} from ${host}`;
+    return `<div class="pub-media pub-media-gated"><div class="pub-media-head"><span>${title}</span><span class="pub-muted">External ${kindWord} (${host})</span></div><div class="pub-row-gap"><button type="button" class="pub-btn sm" data-load-remote-media="1">Load external media</button><a class="pub-text-btn" href="${safeUrl}" target="_blank" rel="noopener noreferrer">Open source &#8599;</a></div></div>`;
+  }
+
   if (kind === 'audio') {
     const title = safeLabel || escHtml(humanizePath(url.split(/[?#]/)[0].replace(/\.[^.]+$/, '')));
     return `<div class="pub-media pub-audio"><div class="pub-media-head"><span class="pub-media-ico" aria-hidden="true">&#9835;</span><span class="pub-media-title">${title}</span></div><audio controls preload="metadata" src="${safeUrl}">Your browser does not support audio playback.</audio></div>`;
@@ -226,12 +291,13 @@ export function renderMediaEmbed(url, label, forceKind) {
     const cap = safeLabel ? `<figcaption>${safeLabel}</figcaption>` : '';
     return `<figure class="pub-media pub-image"><img src="${safeUrl}" alt="${escAttr(label || '')}" loading="lazy">${cap}</figure>`;
   }
-  return renderLinkHtml(url, label || url);
+  return renderLinkHtml(url, label || url, opts);
 }
 
-export function renderLinkHtml(url, text) {
-  const safeText = escHtml(text || url);
-  if (!isSafeUrl(url)) return safeText;
+export function renderLinkHtml(url, text, opts = {}) {
+  const own = opts.own !== false;
+  const safeText = opts.rawHtmlText ? text : escHtml(text || url);
+  if (!isSafeUrl(url, { own })) return safeText;
   const safeHref = escAttr(url);
   if (isUrbUrl(url)) {
     return `<a href="#read/${encodeURIComponent(url)}" class="pub-urb-link" data-urb="${safeHref}">${safeText}</a>`;
@@ -242,7 +308,9 @@ export function renderLinkHtml(url, text) {
   return `<a href="${safeHref}">${safeText}</a>`;
 }
 
-function renderInlineMarkdown(line) {
+function renderInlineMarkdown(line, opts = {}) {
+  const own = opts.own !== false;
+  const allowRemoteMedia = own || opts.allowRemoteMedia === true;
   const tokens = [];
   const hold = (html) => {
     const idx = tokens.length;
@@ -250,23 +318,26 @@ function renderInlineMarkdown(line) {
     return `\u0000T${idx}\u0000`;
   };
 
-  let s = String(line || '');
+  // Strip NUL bytes up front so user input cannot spoof placeholder tokens
+  let s = String(line || '').replace(/\u0000/g, '');
+
   // Inline code first so formatting inside backticks is untouched
   s = s.replace(/`([^`\n]+)`/g, (_, code) => hold(`<code>${escHtml(code)}</code>`));
 
   // Images / embedded audio / video: ![alt](url)
   s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, alt, url) => {
-    if (!isSafeUrl(url)) return escHtml(alt);
+    if (!isSafeEmbedUrl(url, { own })) return hold(escHtml(alt));
     const kind = mediaKindOfUrl(url);
-    if (kind === 'audio' || kind === 'video') {
-      return hold(renderMediaEmbed(url, alt, kind));
+    if (kind === 'audio' || kind === 'video' || (!allowRemoteMedia && isExternalHttpUrl(url))) {
+      return hold(renderMediaEmbed(url, alt, kind === 'link' ? 'image' : kind, opts));
     }
     return hold(`<img src="${escAttr(url)}" alt="${escAttr(alt)}" loading="lazy" class="pub-inline-img">`);
   });
 
-  // Links: [label](url)
+  // Links: [label](url). Label may contain held tokens (e.g. inline code or linked image).
   s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, label, url) => {
-    return hold(renderLinkHtml(url, label));
+    const labelHtml = escHtml(label);
+    return hold(renderLinkHtml(url, labelHtml, { ...opts, rawHtmlText: true }));
   });
 
   // Escape remaining raw HTML before formatting spans
@@ -279,11 +350,16 @@ function renderInlineMarkdown(line) {
   s = s.replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>');
   s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
 
-  // Restore held tokens
-  return s.replace(/\u0000T(\d+)\u0000/g, (_, i) => tokens[Number(i)] || '');
+  // Restore held tokens in a bounded loop to handle nested links/images/code
+  let guard = 0;
+  while (/\u0000T\d+\u0000/.test(s) && guard++ < 10) {
+    s = s.replace(/\u0000T(\d+)\u0000/g, (_, i) => tokens[Number(i)] || '');
+  }
+  return s;
 }
 
-export function renderMarkdown(source) {
+export function renderMarkdown(source, opts = {}) {
+  const own = opts.own !== false;
   const lines = String(source || '').replace(/\r\n?/g, '\n').split('\n');
   const out = [];
   let inCode = false;
@@ -298,34 +374,33 @@ export function renderMarkdown(source) {
     const raw = paraBuf.join(' ').trim();
     paraBuf = [];
     if (!raw) return;
-    // Standalone media embed on its own paragraph becomes a full media block
     const soloEmbed = /^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)$/.exec(raw);
-    if (soloEmbed && isSafeUrl(soloEmbed[2])) {
+    if (soloEmbed && isSafeEmbedUrl(soloEmbed[2], { own })) {
       const k = mediaKindOfUrl(soloEmbed[2]);
-      out.push(renderMediaEmbed(soloEmbed[2], soloEmbed[1], k === 'link' ? 'image' : k));
+      out.push(renderMediaEmbed(soloEmbed[2], soloEmbed[1], k === 'link' ? 'image' : k, opts));
       return;
     }
     const soloMediaLink = /^\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)$/.exec(raw);
-    if (soloMediaLink && isSafeUrl(soloMediaLink[2])) {
+    if (soloMediaLink && isSafeEmbedUrl(soloMediaLink[2], { own })) {
       const k = mediaKindOfUrl(soloMediaLink[2]);
       if (k === 'audio' || k === 'video') {
-        out.push(renderMediaEmbed(soloMediaLink[2], soloMediaLink[1], k));
+        out.push(renderMediaEmbed(soloMediaLink[2], soloMediaLink[1], k, opts));
         return;
       }
     }
-    if (isSafeUrl(raw) && (isExternalHttpUrl(raw) || raw.startsWith('/apps/lattice/'))) {
+    if (isSafeEmbedUrl(raw, { own })) {
       const k = mediaKindOfUrl(raw);
       if (k === 'audio' || k === 'video') {
-        out.push(renderMediaEmbed(raw, '', k));
+        out.push(renderMediaEmbed(raw, '', k, opts));
         return;
       }
     }
-    out.push(`<p>${renderInlineMarkdown(raw)}</p>`);
+    out.push(`<p>${renderInlineMarkdown(raw, opts)}</p>`);
   };
 
   const flushQuote = () => {
     if (!quoteBuf.length) return;
-    const html = quoteBuf.map((l) => renderInlineMarkdown(l)).join('<br>');
+    const html = quoteBuf.map((l) => renderInlineMarkdown(l, opts)).join('<br>');
     quoteBuf = [];
     out.push(`<blockquote><p>${html}</p></blockquote>`);
   };
@@ -382,7 +457,7 @@ export function renderMarkdown(source) {
       flushQuote();
       flushList();
       const lvl = heading[1].length;
-      out.push(`<h${lvl}>${renderInlineMarkdown(heading[2].trim())}</h${lvl}>`);
+      out.push(`<h${lvl}>${renderInlineMarkdown(heading[2].trim(), opts)}</h${lvl}>`);
       continue;
     }
 
@@ -394,7 +469,7 @@ export function renderMarkdown(source) {
       continue;
     }
 
-    const ul = /^[-*+]\s+(.*)$/.exec(line);
+    const ul = /^[ \t]*[-*+]\s+(.*)$/.exec(line);
     if (ul) {
       flushPara();
       flushQuote();
@@ -403,11 +478,11 @@ export function renderMarkdown(source) {
         listType = 'ul';
         out.push('<ul>');
       }
-      out.push(`<li>${renderInlineMarkdown(ul[1])}</li>`);
+      out.push(`<li>${renderInlineMarkdown(ul[1], opts)}</li>`);
       continue;
     }
 
-    const ol = /^\d+\.\s+(.*)$/.exec(line);
+    const ol = /^[ \t]*\d+\.\s+(.*)$/.exec(line);
     if (ol) {
       flushPara();
       flushQuote();
@@ -416,7 +491,7 @@ export function renderMarkdown(source) {
         listType = 'ol';
         out.push('<ol>');
       }
-      out.push(`<li>${renderInlineMarkdown(ol[1])}</li>`);
+      out.push(`<li>${renderInlineMarkdown(ol[1], opts)}</li>`);
       continue;
     }
 
@@ -434,7 +509,7 @@ export function renderMarkdown(source) {
   return out.join('\n');
 }
 
-export function renderGemtext(source) {
+export function renderGemtext(source, opts = {}) {
   const lines = String(source || '').replace(/\r\n?/g, '\n').split('\n');
   const out = [];
   let inPre = false;
@@ -485,9 +560,9 @@ export function renderGemtext(source) {
         const label = (m[2] || '').trim() || url;
         const kind = mediaKindOfUrl(url);
         if (kind === 'audio' || kind === 'video' || kind === 'image') {
-          out.push(renderMediaEmbed(url, label, kind));
+          out.push(renderMediaEmbed(url, label, kind, opts));
         } else {
-          out.push(`<p class="pub-gmi-link">${renderLinkHtml(url, label)}</p>`);
+          out.push(`<p class="pub-gmi-link">${renderLinkHtml(url, label, opts)}</p>`);
         }
       }
       continue;
@@ -515,11 +590,11 @@ export function renderGemtext(source) {
   return out.join('\n');
 }
 
-export function renderRichContent(body, mode) {
+export function renderRichContent(body, mode, opts = {}) {
   const m = String(mode || 'md').toLowerCase();
-  if (m === 'gmi') return renderGemtext(body);
+  if (m === 'gmi') return renderGemtext(body, opts);
   if (m === 'text') return `<pre class="pub-plain">${escHtml(body || '')}</pre>`;
-  return renderMarkdown(body);
+  return renderMarkdown(body, opts);
 }
 
 export function normalizeVisibility(share) {
@@ -535,30 +610,31 @@ export function normalizeVisibility(share) {
 
 export function buildShareLinks({ origin, ship, path, mode }) {
   const cleanPath = String(path || '').replace(/^\/+/, '');
+  const encodedPath = encodePathSegments(cleanPath);
   const cleanOrigin = String(origin || '').replace(/\/+$/, '');
   const vis = normalizeVisibility(mode);
   return {
-    webUrl: vis.mode === 'clearweb' ? `${cleanOrigin}/apps/lattice/c/${cleanPath}` : '',
-    urbUrl: vis.published && ship ? `urb://${ship}/${cleanPath}` : '',
+    webUrl: vis.mode === 'clearweb' && encodedPath ? `${cleanOrigin}/apps/lattice/c/${encodedPath}` : '',
+    urbUrl: vis.published && ship && encodedPath ? `urb://${ship}/${encodedPath}` : '',
     readerUrl: `#read/${encodeURIComponent('local:' + cleanPath)}`,
   };
 }
 
+// Consumer Studio focuses on authored md/gmi posts and excludes system folders.
 export function isUserPostNode(node, showAll = false) {
   if (!node || !node.page) return false;
   if (showAll) return true;
   const p = String(node.path || '');
   if (!p) return false;
   if (p.startsWith('conflicts/') || p.startsWith('clips/') || p.startsWith('journal/')) return false;
-  const kind = String(node.kind || '').toLowerCase();
-  return kind === 'md' || kind === 'gmi' || kind === 'text' || kind === 'html';
+  return isEditablePostKind(node.kind);
 }
 
 export function tokenizeQuery(raw) {
   return String(raw || '')
     .slice(0, 256)
     .toLowerCase()
-    .split(/[^a-z0-9~_-]+/)
+    .split(/[^\p{L}\p{N}~_-]+/u)
     .filter(Boolean)
     .slice(0, 12);
 }
@@ -579,7 +655,13 @@ function scoreAllTerms(terms, fields) {
     let best = 0;
     for (const [val, w] of fields) {
       if (Array.isArray(val)) {
-        for (const item of val) best += scoreField(term, item, w);
+        // Align with Hoon score-tags: best single tag score per term
+        let tagBest = 0;
+        for (const item of val) {
+          const s = scoreField(term, item, w);
+          if (s > tagBest) tagBest = s;
+        }
+        best += tagBest;
       } else {
         best += scoreField(term, val, w);
       }
@@ -623,8 +705,24 @@ export function searchCatalog({
   folderFollows = [],
   bookmarks = [],
 } = {}) {
-  const terms = tokenizeQuery(query);
-  const directTarget = detectDirectTarget(query);
+  const trimmed = String(query || '').trim();
+  const terms = tokenizeQuery(trimmed);
+  const directTarget = detectDirectTarget(trimmed);
+
+  // Non-empty query with zero searchable tokens (e.g. punctuation-only) returns no hits
+  if (trimmed && !terms.length) {
+    return {
+      query: String(query || ''),
+      category: String(category || 'all'),
+      directTarget,
+      creators: [],
+      featured: [],
+      local: [],
+      following: [],
+      bookmarks: [],
+      total: 0,
+    };
+  }
 
   const matchedCreators = [];
   for (const c of creators) {
@@ -661,7 +759,7 @@ export function searchCatalog({
   const matchedLocal = [];
   if (terms.length || category === 'media') {
     for (const p of localPages) {
-      if (!p || !p.page) continue;
+      if (!isUserPostNode(p, false)) continue;
       const meta = p._meta || parsePostDoc(p.body || '', p.dname, p.path);
       if (category === 'media' && meta.mediaType === 'article') continue;
       const score = scoreAllTerms(terms, [
@@ -734,29 +832,45 @@ export function searchCatalog({
 }
 
 // 1-click publish workflow: save page body, apply visibility share mode, and
-// update comment toggle. Automatically disambiguates slug collisions on new posts.
+// update comments only when creating a post or when the setting changed.
+// On partial failure after savePage succeeds, attaches savedPath and savedRev
+// to the thrown error so the caller updates composer state and avoids duplicates.
 export async function publishPostWorkflow(apiClient, opts) {
   const title = String(opts.title || '').trim();
   const body = String(opts.body || '').trim();
   if (!title) throw new Error('Add a title before publishing.');
   if (!body) throw new Error('Write something in your post before publishing.');
 
-  const rawPath = String(opts.path || '').trim() || defaultPostPath(title);
-  const v = validatePostPath(rawPath);
-  if (!v.ok) throw new Error(v.error);
+  let basePath = '';
+  if (opts.isNew) {
+    const rawPath = String(opts.path || '').trim() || defaultPostPath(title);
+    const v = validatePostPath(rawPath);
+    if (!v.ok) throw new Error(v.error);
+    basePath = v.path;
+  } else {
+    basePath = String(opts.path || '').trim().replace(/^\/+|\/+$/g, '');
+    if (!basePath || hasPathTraversal(basePath)) {
+      throw new Error('Post address is invalid.');
+    }
+  }
 
   const md = composePostMarkdown({ title, subtitle: opts.subtitle, body });
   const visibility = ['clearweb', 'shared', 'private'].includes(opts.visibility)
     ? opts.visibility
     : 'clearweb';
-
-  let finalPath = v.path;
-  let saveResult = null;
   const pageType = opts.type === 'gmi' ? 'gmi' : 'md';
+
+  let finalPath = basePath;
+  let saveResult = null;
   if (opts.isNew) {
-    // Try base slug, then -2..-10 if a post already exists at that path
-    for (let attempt = 1; attempt <= 10; attempt++) {
-      const candidate = attempt === 1 ? v.path : `${v.path}-${attempt}`;
+    // Try base slug, -2..-10, then a unique timestamp suffix so non-Latin titles never stall
+    const candidates = [basePath];
+    for (let i = 2; i <= 10; i++) candidates.push(`${basePath}-${i}`);
+    const fallbackSuffix = typeof opts.now === 'number' ? opts.now.toString(36) : Date.now().toString(36);
+    candidates.push(`${basePath}-${fallbackSuffix}`);
+
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const candidate = candidates[idx];
       const res = await apiClient.savePage({
         name: candidate,
         type: pageType,
@@ -769,7 +883,7 @@ export async function publishPostWorkflow(apiClient, opts) {
         saveResult = res;
         break;
       }
-      if (res.status === 409 && attempt < 10) continue;
+      if (res.status === 409 && idx < candidates.length - 1) continue;
       throw new Error(res.error || `Could not save post (${res.status})`);
     }
   } else {
@@ -785,13 +899,30 @@ export async function publishPostWorkflow(apiClient, opts) {
     saveResult = res;
   }
 
+  const savedRev = saveResult && typeof saveResult.rev === 'number' ? saveResult.rev : 0;
+
   const shareRes = await apiClient.setShare({ name: finalPath, mode: visibility });
   if (!shareRes.ok) {
-    throw new Error(shareRes.error || `Post saved, but visibility update failed (${shareRes.status})`);
+    const err = new Error(shareRes.error || `Post saved, but visibility update failed (${shareRes.status})`);
+    err.saved = true;
+    err.savedPath = finalPath;
+    err.savedRev = savedRev;
+    throw err;
   }
 
-  if (typeof opts.allowComments === 'boolean' && apiClient.setComments) {
-    await apiClient.setComments({ name: finalPath, on: opts.allowComments }).catch(() => {});
+  let commentsWarning = '';
+  const shouldSetComments =
+    typeof opts.allowComments === 'boolean' &&
+    apiClient.setComments &&
+    (opts.isNew || opts.allowComments !== opts.initialComments);
+  if (shouldSetComments) {
+    const cRes = await apiClient.setComments({ name: finalPath, on: opts.allowComments }).catch((e) => ({
+      ok: false,
+      error: String(e && e.message ? e.message : e),
+    }));
+    if (!cRes || !cRes.ok) {
+      commentsWarning = (cRes && cRes.error) || 'Could not update comments setting.';
+    }
   }
 
   return {
@@ -799,8 +930,9 @@ export async function publishPostWorkflow(apiClient, opts) {
     path: finalPath,
     title,
     visibility,
-    rev: saveResult && typeof saveResult.rev === 'number' ? saveResult.rev : 0,
+    rev: savedRev,
     markdown: md,
+    commentsWarning,
     links: buildShareLinks({
       origin: opts.origin || '',
       ship: opts.ship || '',

@@ -110,13 +110,52 @@
       |(outside !(remote-url u))
       |((remote-url u) !(route-url u))
   ==
+++  ends-with
+  |=  [suf=tape hay=tape]
+  ^-  ?
+  =/  sl=@ud  (lent suf)
+  =/  hl=@ud  (lent hay)
+  ?:  (gth sl hl)  |
+  =(suf (slag (sub hl sl) hay))
+::  +media-kind: classify an embed URL as %audio, %video, or %image by explicit
+::  #audio / #video hash hint or file extension before query/hash.
+++  media-kind
+  |=  url=tape
+  ^-  ?(%audio %video %image)
+  =/  lc=tape  (cass url)
+  ?:  (ends-with "#audio" lc)  %audio
+  ?:  (ends-with "#video" lc)  %video
+  =/  q=(unit @ud)  (find "?" lc)
+  =/  h=(unit @ud)  (find "#" lc)
+  =/  cut=@ud
+    ?~  q  ?~(h (lent lc) u.h)
+    ?~  h  u.q
+    (min u.q u.h)
+  =/  base=tape  (scag cut lc)
+  ?:  ?|  (ends-with ".mp3" base)  (ends-with ".m4a" base)
+          (ends-with ".wav" base)  (ends-with ".ogg" base)
+          (ends-with ".flac" base)  (ends-with ".opus" base)
+          (ends-with ".aac" base)
+      ==
+    %audio
+  ?:  ?|  (ends-with ".mp4" base)  (ends-with ".webm" base)
+          (ends-with ".mov" base)  (ends-with ".m4v" base)
+          (ends-with ".ogv" base)
+      ==
+    %video
+  %image
 ++  img-html
   |=  [alt=tape url=tape title=tape]
   ^-  tape
   ?:  &((safe-url url) !(safe-img url))
     (a-html (esc ?~(alt url alt)) url title)
   ?.  (safe-img url)  (esc alt)
+  =/  mk=?(%audio %video %image)  (media-kind url)
   =/  ti=tape  ?~(title "" :(weld " title=\"" (esc title) "\""))
+  ?:  ?=(%audio mk)
+    :(weld "<audio controls preload=\"metadata\" src=\"" (esc url) "\"" ti ">" (esc ?~(alt "Audio" alt)) "</audio>")
+  ?:  ?=(%video mk)
+    :(weld "<video controls playsinline preload=\"metadata\" src=\"" (esc url) "\"" ti ">" (esc ?~(alt "Video" alt)) "</video>")
   :(weld "<img src=\"" (esc url) "\" alt=\"" (esc alt) "\"" ti " loading=\"lazy\">")
 ::  +scan-cap: how far an INLINE scan looks for its closing delimiter before
 ::  giving up and treating the opener as literal text.
