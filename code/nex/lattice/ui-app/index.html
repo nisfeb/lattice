@@ -1078,21 +1078,22 @@ ul.qlist a:hover { background: var(--surface); }
 
 /* shared Grubbery top bar host (topbar.js): stays hidden in standalone/desktop
    mode or when Grubbery does not serve trinity-bar.js, adding zero height.
-   No transform/filter/contain on body or .gtb-host so fixed popovers anchor
-   cleanly to the viewport. */
-.gtb-host { flex: none; position: relative; z-index: 60; }
+   No transform/filter/contain or stacking-context z-index on body or .gtb-host
+   so fixed popovers anchor cleanly to the viewport and escape over app panes
+   while modal dialogs (.dlg) still cover the bar itself. */
+.gtb-host { flex: none; }
 body.has-gtb { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
 body.has-gtb > .ws { flex: 1 1 0; height: auto; min-height: 0; }
 @media (max-width: 820px) {
   body.has-gtb > .gtb-host { padding-top: env(safe-area-inset-top); background: var(--bg); }
   body.has-gtb > .ws { padding-top: 0; }
   body.has-gtb .ws .pane, body.has-gtb .ws.nt #lpane, body.has-gtb .ws.nc #rpane {
-    top: var(--gtb-top, 58px); }
-  body.has-gtb .ws #lpane { top: calc(var(--gtb-top, 58px) + var(--rib)); }
-  body.has-gtb .ribbon { top: var(--gtb-top, 58px); }
-  body.has-gtb .tgroup.gfocus > .fhead { top: var(--gtb-top, 58px); }
-  body.has-gtb .fhlist { top: calc(var(--gtb-top, 58px) + 41px); }
-  body.has-gtb .ws.ldraw #scrim, body.has-gtb .ws.rdraw #scrim { top: var(--gtb-top, 58px); }
+    top: var(--gtb-top, 0px); }
+  body.has-gtb .ws #lpane { top: calc(var(--gtb-top, 0px) + var(--rib)); }
+  body.has-gtb .ribbon { top: var(--gtb-top, 0px); }
+  body.has-gtb .tgroup.gfocus > .fhead { top: var(--gtb-top, 0px); }
+  body.has-gtb .fhlist { top: calc(var(--gtb-top, 0px) + 41px); }
+  body.has-gtb .ws.ldraw #scrim, body.has-gtb .ws.rdraw #scrim { top: var(--gtb-top, 0px); }
 }
 
 /* desktop pointer ergonomics: scale down chunky rectangular buttons on fine-

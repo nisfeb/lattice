@@ -1,17 +1,22 @@
 /* Shared Grubbery top bar integration for Lattice.
  *
- * Mounts Grubbery's shared <grubbery-topbar> web component
- * (/apps/grubbery/trinity-bar.js + optional /apps/grubbery/trinity-bar.css)
- * when Lattice is hosted under Grubbery in a top-level browser window.
+ * Two-stage detection and mounting of Grubbery's shared <grubbery-topbar>
+ * custom element (/apps/grubbery/trinity-bar.js + optional
+ * /apps/grubbery/trinity-bar.css):
+ *   1. Environment gate (isHosted): runs only in top-level HTTP(S) browser
+ *      windows under /apps/lattice*, skipping Tauri desktop (__TAURI__,
+ *      tauri.localhost), iframes (editor tool tabs), clearweb /c/, file://,
+ *      and explicit opt-outs (?standalone=1, ?topbar=0, data-no-grubbery-topbar).
+ *   2. Live component gate: loads /apps/grubbery/trinity-bar.js non-blockingly
+ *      while keeping #gtb-host hidden and body.has-gtb unset until
+ *      <grubbery-topbar> is actually defined and measured with a non-zero height.
  *
  * Graceful fallback:
- *   - Standalone / desktop mode (Tauri __TAURI__, tauri.localhost, non-HTTP
- *     origin, ?standalone=1, data-no-grubbery-topbar, or framed inside an
- *     editor tab) skips loading completely and keeps #gtb-host hidden.
- *   - Older Grubbery ships or offline loads where /apps/grubbery/trinity-bar.js
- *     returns 404/error or never defines <grubbery-topbar> leave #gtb-host
- *     hidden and body.has-gtb unset so Lattice falls back cleanly with zero
- *     dead space.
+ *   - On older Grubbery ships or offline loads where trinity-bar.js 404s or
+ *     errors, injected tags are removed and Lattice renders with zero dead space.
+ *   - If a slow ship exceeds the initial timeout, mount() resolves false in the
+ *     fallback state but leaves whenDefined attached so a late definition can
+ *     still upgrade cleanly (unless unmounted).
  */
 (function (root) {
   'use strict';
@@ -55,10 +60,27 @@
     win = win || root;
     doc = doc || (win && win.document);
     var html = doc && doc.documentElement;
+    // 1. Explicit color-scheme set by Lattice theme.js (forced light/dark or custom theme).
     if (html && html.style) {
       var cs = String(html.style.colorScheme || '').trim().toLowerCase();
       if (cs === 'dark' || cs === 'light') return cs;
     }
+    // 2. Explicit mode stored in Lattice preferences; 'system' or unset follows OS prefers-color-scheme.
+    var latMode = '';
+    try {
+      var raw = win.localStorage && win.localStorage.getItem('latTheme');
+      if (raw) {
+        var parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.mode === 'string') latMode = parsed.mode.trim().toLowerCase();
+      }
+    } catch (e) {}
+    if (latMode === 'dark' || latMode === 'light') return latMode;
+    // 3. System preference matches Lattice's default 'system' mode before any stale Grubbery key.
+    try {
+      if (win.matchMedia) {
+        return win.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      }
+    } catch (e) {}
     if (html && html.getAttribute) {
       var dt = String(html.getAttribute('data-theme') || '').trim().toLowerCase();
       if (dt === 'dark' || dt === 'light') return dt;
@@ -67,13 +89,10 @@
       var gt = win.localStorage && win.localStorage.getItem('grubbery-theme');
       if (gt === 'dark' || gt === 'light') return gt;
     } catch (e) {}
-    try {
-      if (win.matchMedia && win.matchMedia('(prefers-color-scheme: dark)').matches) return 'dark';
-    } catch (e) {}
     return 'light';
   }
 
-  function applyThemeFromTrinity(theme, win, doc) {
+  function applyThemeFromTrinity(theme, win, doc, tracker) {
     if (theme !== 'dark' && theme !== 'light') return;
     win = win || root;
     doc = doc || (win && win.document);
@@ -84,16 +103,18 @@
       if (win.localStorage) {
         var cur = {};
         try { cur = JSON.parse(win.localStorage.getItem('latTheme') || '{}') || {}; } catch (e) {}
-        cur.mode = theme;
-        win.localStorage.setItem('latTheme', JSON.stringify(cur));
+        if (cur.mode !== theme) {
+          cur.mode = theme;
+          win.localStorage.setItem('latTheme', JSON.stringify(cur));
+        }
       }
     } catch (e) {}
     if (doc && doc.documentElement && doc.documentElement.style) {
+      if (tracker && !tracker.touchedColorScheme) {
+        tracker.touchedColorScheme = true;
+        tracker.prevColorScheme = doc.documentElement.style.colorScheme || '';
+      }
       doc.documentElement.style.colorScheme = theme;
-      var bg = theme === 'dark' ? '#1a1a1a' : '#fafafa';
-      var text = theme === 'dark' ? '#e6e6e6' : '#1a1a1a';
-      doc.documentElement.style.setProperty('--bg', bg);
-      doc.documentElement.style.setProperty('--text', text);
     }
   }
 
@@ -104,36 +125,84 @@
     var timeoutMs = typeof opts.timeoutMs === 'number' ? opts.timeoutMs : DEFINE_TIMEOUT_MS;
     var state = {
       status: 'idle',
+      reason: '',
+      unmounted: false,
       bar: null,
       host: null,
       scriptEl: null,
       linkEl: null,
       ro: null,
       timer: null,
+      rafId: null,
+      lastHeight: 0,
+      syncingOffset: false,
+      syncingTheme: false,
+      touchedColorScheme: false,
+      prevColorScheme: '',
       cleanups: [],
     };
 
-    function syncOffset() {
-      if (!doc || !doc.documentElement || !state.host || state.host.hidden) return 0;
-      var h = 0;
+    function measureHeight() {
+      if (!state.host || state.host.hidden) return 0;
       try {
         var rect = state.host.getBoundingClientRect ? state.host.getBoundingClientRect() : null;
-        h = rect && rect.height ? Math.round(rect.height) : (state.host.offsetHeight || 0);
+        if (rect && rect.height > 0) return Math.round(rect.height);
+        if (state.host.offsetHeight > 0) return Math.round(state.host.offsetHeight);
       } catch (e) {}
-      if (!h) h = 58;
-      if (doc.documentElement.style && doc.documentElement.style.setProperty) {
-        doc.documentElement.style.setProperty('--gtb-top', h + 'px');
+      return 0;
+    }
+
+    function notifyResize() {
+      if (!win || typeof win.dispatchEvent !== 'function') return;
+      try {
+        var ev = typeof win.Event === 'function' ? new win.Event('resize') : { type: 'resize' };
+        win.dispatchEvent(ev);
+      } catch (e) {}
+    }
+
+    function syncOffset() {
+      if (state.syncingOffset || !doc || !doc.documentElement) return state.lastHeight;
+      state.syncingOffset = true;
+      try {
+        var h = measureHeight();
+        var prev = state.lastHeight;
+        state.lastHeight = h;
+        if (h > 0) {
+          if (doc.body && doc.body.classList) doc.body.classList.add('has-gtb');
+          if (doc.documentElement.style && doc.documentElement.style.setProperty) {
+            doc.documentElement.style.setProperty('--gtb-top', h + 'px');
+          }
+        } else {
+          if (doc.body && doc.body.classList) doc.body.classList.remove('has-gtb');
+          if (doc.documentElement.style && doc.documentElement.style.removeProperty) {
+            doc.documentElement.style.removeProperty('--gtb-top');
+          }
+        }
+        if (h !== prev) notifyResize();
+        return h;
+      } finally {
+        state.syncingOffset = false;
       }
-      return h;
     }
 
     function syncTheme() {
-      if (!state.bar) return;
-      state.bar.setAttribute('theme', resolveTheme(win, doc));
+      if (!state.bar || state.syncingTheme) return;
+      var next = resolveTheme(win, doc);
+      if (state.bar.getAttribute && state.bar.getAttribute('theme') === next) return;
+      state.syncingTheme = true;
+      try {
+        state.bar.setAttribute('theme', next);
+      } finally {
+        state.syncingTheme = false;
+      }
     }
 
     function cleanupListeners() {
       if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+      if (state.rafId && typeof win.cancelAnimationFrame === 'function') {
+        try { win.cancelAnimationFrame(state.rafId); } catch (e) {}
+      }
+      state.rafId = null;
       if (state.ro && state.ro.disconnect) {
         try { state.ro.disconnect(); } catch (e) {}
       }
@@ -144,29 +213,42 @@
       }
     }
 
-    function fallback(reason) {
-      cleanupListeners();
-      state.status = 'fallback';
-      state.reason = reason || 'unavailable';
-      if (state.bar && state.bar.remove) state.bar.remove();
-      state.bar = null;
+    function resetLayout() {
+      var hadHeight = state.lastHeight > 0;
+      state.lastHeight = 0;
       if (state.host) state.host.hidden = true;
       if (doc && doc.body && doc.body.classList) doc.body.classList.remove('has-gtb');
       if (doc && doc.documentElement && doc.documentElement.style && doc.documentElement.style.removeProperty) {
         doc.documentElement.style.removeProperty('--gtb-top');
       }
+      if (hadHeight) notifyResize();
+    }
+
+    function removeTags() {
       if (state.linkEl && state.linkEl.remove) state.linkEl.remove();
       if (state.scriptEl && state.scriptEl.remove) state.scriptEl.remove();
       state.linkEl = null;
       state.scriptEl = null;
+    }
+
+    function fallback(reason, keepPending) {
+      cleanupListeners();
+      state.status = 'fallback';
+      state.reason = reason || 'unavailable';
+      if (state.bar && state.bar.remove) state.bar.remove();
+      state.bar = null;
+      resetLayout();
+      if (!keepPending) removeTags();
       return false;
     }
 
     function attachBar() {
-      if (!doc || !doc.body) return fallback('no-body');
+      if (state.unmounted) return false;
+      if (state.status === 'mounted' && state.bar) return true;
+      if (!doc || !doc.body) return fallback('no-body', false);
       var ce = win.customElements;
       if (!ce || typeof ce.get !== 'function' || !ce.get('grubbery-topbar')) {
-        return fallback('not-defined');
+        return fallback('not-defined', false);
       }
       var host = doc.getElementById('gtb-host');
       if (!host) {
@@ -196,14 +278,27 @@
       syncTheme();
 
       host.hidden = false;
-      if (doc.body.classList) doc.body.classList.add('has-gtb');
-      syncOffset();
+      var h = syncOffset();
+      if (!h && typeof win.requestAnimationFrame === 'function') {
+        state.rafId = win.requestAnimationFrame(function () {
+          state.rafId = null;
+          if (!state.unmounted && state.status === 'mounted') syncOffset();
+        });
+      }
 
       var onTrinityTheme = function (ev) {
+        if (state.syncingTheme) return;
         var next = ev && ev.detail && ev.detail.theme;
-        if (next === 'dark' || next === 'light') {
-          applyThemeFromTrinity(next, win, doc);
-          if (state.bar) state.bar.setAttribute('theme', next);
+        if (next !== 'dark' && next !== 'light') return;
+        if (next === resolveTheme(win, doc)) return;
+        state.syncingTheme = true;
+        try {
+          applyThemeFromTrinity(next, win, doc, state);
+          if (state.bar && state.bar.getAttribute('theme') !== next) {
+            state.bar.setAttribute('theme', next);
+          }
+        } finally {
+          state.syncingTheme = false;
         }
       };
       bar.addEventListener('trinity-theme-change', onTrinityTheme);
@@ -249,6 +344,7 @@
     }
 
     function mount() {
+      state.unmounted = false;
       if (state.status === 'mounted' || state.status === 'loading') return Promise.resolve(state.status === 'mounted');
       if (!isHosted(win, doc)) {
         state.status = 'skipped';
@@ -257,7 +353,7 @@
       }
       var ce = win.customElements;
       if (!ce || typeof ce.get !== 'function') {
-        return Promise.resolve(fallback('no-custom-elements'));
+        return Promise.resolve(fallback('no-custom-elements', false));
       }
       if (ce.get('grubbery-topbar')) {
         return Promise.resolve(attachBar());
@@ -265,7 +361,7 @@
 
       state.status = 'loading';
       var head = doc.head || doc.documentElement;
-      if (!head) return Promise.resolve(fallback('no-head'));
+      if (!head) return Promise.resolve(fallback('no-head', false));
 
       var existingLink = doc.querySelector && doc.querySelector('link[data-lat-gtb]');
       if (!existingLink) {
@@ -283,15 +379,35 @@
 
       return new Promise(function (resolve) {
         var settled = false;
-        function done(ok, why) {
+        var hardFailed = false;
+
+        function settle(ok, why, keepPending) {
           if (settled) return;
           settled = true;
           if (state.timer) { clearTimeout(state.timer); state.timer = null; }
           if (ok) resolve(attachBar());
-          else resolve(fallback(why));
+          else resolve(fallback(why, !!keepPending));
         }
 
-        state.timer = setTimeout(function () { done(false, 'timeout'); }, timeoutMs);
+        function onLateDefined() {
+          if (state.unmounted || hardFailed) return;
+          if (settled) {
+            attachBar();
+          } else {
+            settle(true);
+          }
+        }
+
+        state.timer = setTimeout(function () {
+          settle(false, 'timeout', true);
+        }, timeoutMs);
+
+        if (typeof ce.whenDefined === 'function') {
+          ce.whenDefined('grubbery-topbar').then(onLateDefined, function () {
+            hardFailed = true;
+            settle(false, 'define-error', false);
+          });
+        }
 
         var script = doc.querySelector && doc.querySelector('script[data-lat-gtb]');
         if (!script) {
@@ -300,34 +416,40 @@
           script.async = true;
           script.setAttribute('data-lat-gtb', '1');
           script.onload = function () {
-            if (ce.get('grubbery-topbar')) { done(true); return; }
-            if (typeof ce.whenDefined === 'function') {
-              ce.whenDefined('grubbery-topbar').then(function () { done(true); }, function () { done(false, 'define-error'); });
-            } else {
-              done(false, 'not-defined');
+            if (ce.get('grubbery-topbar')) {
+              onLateDefined();
+            } else if (typeof ce.whenDefined !== 'function') {
+              hardFailed = true;
+              settle(false, 'not-defined', false);
             }
           };
-          script.onerror = function () { done(false, 'load-error'); };
+          script.onerror = function () {
+            hardFailed = true;
+            settle(false, 'load-error', false);
+          };
           head.appendChild(script);
           state.scriptEl = script;
-        } else if (typeof ce.whenDefined === 'function') {
-          ce.whenDefined('grubbery-topbar').then(function () { done(true); }, function () { done(false, 'define-error'); });
-        } else {
-          done(false, 'not-defined');
+        } else if (typeof ce.whenDefined !== 'function') {
+          hardFailed = true;
+          settle(false, 'not-defined', false);
         }
       });
     }
 
     function unmount() {
+      state.unmounted = true;
       cleanupListeners();
       if (state.bar && state.bar.remove) state.bar.remove();
       state.bar = null;
-      if (state.host) state.host.hidden = true;
-      if (doc && doc.body && doc.body.classList) doc.body.classList.remove('has-gtb');
-      if (doc && doc.documentElement && doc.documentElement.style && doc.documentElement.style.removeProperty) {
-        doc.documentElement.style.removeProperty('--gtb-top');
+      resetLayout();
+      removeTags();
+      if (state.touchedColorScheme && doc && doc.documentElement && doc.documentElement.style) {
+        doc.documentElement.style.colorScheme = state.prevColorScheme;
       }
+      state.touchedColorScheme = false;
+      state.prevColorScheme = '';
       state.status = 'idle';
+      state.reason = '';
     }
 
     return {

@@ -23160,7 +23160,7 @@
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">"
     pwa-head
     "<title>"  (esc title)  "</title><style>"  web-css
-    (trip 'html,body{height:100%}body.bp{display:flex;flex-direction:column;margin:0}.bp main{max-width:none;margin:0;padding:0;flex:1;display:flex}.bp .pf{flex:1;width:100%;border:0}.bar .eb,.bar .bm{display:flex;align-items:center;gap:.3em;padding:0 12px;border:1px solid #8886;border-radius:6px;text-decoration:none;color:inherit;white-space:nowrap;background:transparent;cursor:pointer;font-size:1rem}.bar .eb:hover,.bar .bm:hover{border-color:var(--accent,#1a6ed8)}@media(pointer:fine) and (min-width:821px){.bar .eb,.bar .bm{height:28px;padding:0 9px;font-size:.84rem;border-radius:5px}}')
+    (trip 'html,body{height:100%}body.bp{display:flex;flex-direction:column;margin:0}.bp main{max-width:none;margin:0;padding:0;flex:1;display:flex}.bp .pf{flex:1;width:100%;border:0}.bar .eb,.bar .bm{display:flex;align-items:center;gap:.3em;padding:0 12px;border:1px solid #8886;border-radius:6px;text-decoration:none;color:inherit;white-space:nowrap;background:transparent;cursor:pointer;font-size:1rem}.bar .eb:hover,.bar .bm:hover{border-color:var(--accent,#1a6ed8)}@media(pointer:fine) and (min-width:821px){.bar .eb,.bar .bm{display:inline-flex;align-items:center;justify-content:center;height:28px;padding:0 9px;font-size:.84rem;line-height:1;border-radius:5px}}')
     "</style></head><body class=\"bp\">"
     grubbery-topbar-slot
     "<form class=\"bar\" action=\"/apps/lattice\" method=\"get\">"

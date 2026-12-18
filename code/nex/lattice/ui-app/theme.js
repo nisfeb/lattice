@@ -495,6 +495,7 @@
 
   window.latSetThemeMode = (m) => {
     if (m !== 'light' && m !== 'dark' && m !== 'system') return;
+    if (st.mode === m) return;
     st.mode = m;
     commit();
   };
