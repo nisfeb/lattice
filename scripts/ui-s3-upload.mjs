@@ -29,7 +29,7 @@ return {
   s3Sha256, s3Hmac, s3Hex, s3UriEnc, s3EncPath,
   s3ParseCreds, s3ParseConfig, s3Ready, s3PrefixEndpoint,
   s3Ext, s3MediaKind, s3MimeOf, s3UploadKey, s3PublicUrl,
-  s3PresignPut, s3FormatBytes, s3RefMarkdown,
+  s3PresignPut, s3TimeoutMs, S3_MAX_BYTES, s3FormatBytes, s3RefMarkdown,
 };
 `)();
 
@@ -162,14 +162,18 @@ check.eq('unknown ext -> octet-stream', s3Mod.s3MimeOf('blob.xyz', ''), 'applica
 }
 {
   const md = s3Mod.s3RefMarkdown({
-    filename: 'Track [01]\n](javascript:alert(1)).mp3',
+    filename: 'Track [01] *live*\n](javascript:alert(1)).mp3',
     url: 'https://portal.infinitum.systems/s3/media/lattice/safe.mp3',
     contentType: 'audio/mpeg',
     size: 100,
     mediaKind: 'audio',
   });
-  check('hostile filename brackets neutralized in embed', md.includes('![Track (01) )(javascript:alert(1)).mp3](https://portal.infinitum.systems/s3/media/lattice/safe.mp3)'), md);
+  check('hostile filename brackets neutralized in embed', md.includes('![Track (01) *live* )(javascript:alert(1)).mp3](https://portal.infinitum.systems/s3/media/lattice/safe.mp3)'), md);
+  check('hostile filename brackets and emphasis escaped in heading', md.startsWith('# Track (01) \\*live\\* )(javascript:alert(1)).mp3\n'), md);
 }
+check.eq('timeout floor for small files is 120s', s3Mod.s3TimeoutMs(1024), 120000);
+check('timeout scales up for 200 MB file', s3Mod.s3TimeoutMs(200 * 1024 * 1024) > 120000);
+check.eq('timeout capped at 3500s', s3Mod.s3TimeoutMs(1024 * 1024 * 1024), 3500000);
 
 // ── 2. End-to-end uploadItems() integration harness ────────────────────────
 console.log('\nuploadItems() end-to-end routing (mocked ship + S3)');
@@ -187,8 +191,9 @@ function makeHarness(opts = {}) {
   const s3Puts = [];
   const scryCalls = [];
   const allowedOutside = [];
-  const nodes = [];
+  const nodes = (opts.nodes || []).map((n) => ({ ...n }));
   const pageCache = new Map();
+  const confirmCalls = [];
 
   const fetchMock = async (url, init = {}) => {
     const u = String(url);
@@ -240,14 +245,15 @@ function makeHarness(opts = {}) {
     const fetch = fetchMock;
     const setTimeout = (fn, ms) => (ms >= 100000 ? 0 : 0);
     const clearTimeout = () => {};
+    const confirm = opts.confirm ? (msg) => { confirmCalls.push(msg); return opts.confirm(msg); } : undefined;
     ${read('ui-src/lattice/69z-s3.js')}
     ${read('ui-src/lattice/70-upload.js')}
     return { uploadItems };
   `;
-  const { uploadItems } = new Function('els', 'opts', 'nodes', 'pageCache', 'allowedOutside', 'mutateMock', 'fetchMock', code)(
-    els, opts, nodes, pageCache, allowedOutside, mutateMock, fetchMock
+  const { uploadItems } = new Function('els', 'opts', 'nodes', 'pageCache', 'allowedOutside', 'mutateMock', 'fetchMock', 'confirmCalls', code)(
+    els, opts, nodes, pageCache, allowedOutside, mutateMock, fetchMock, confirmCalls
   );
-  return { uploadItems, els, batches, s3Puts, scryCalls, allowedOutside, nodes };
+  return { uploadItems, els, batches, s3Puts, scryCalls, allowedOutside, nodes, confirmCalls };
 }
 
 const INF_STORAGE = {
@@ -329,6 +335,7 @@ const mkFile = (name, bytes, type = '') => ({
     { file: mkFile('song.mp3', new Uint8Array(4)), rel: 'song.mp3' },
   ]);
   check.eq('no-storage mixed: text file still saved', h.batches[0].payload.length, 1);
+  check.eq('no-storage mixed: status reports skipped count', h.els.upmsg.textContent, 'uploaded 1 files (1 skipped)');
   check('no-storage mixed: uperr explains skipped binary file', /S3 storage is not configured/i.test(h.els.uperr.textContent), h.els.uperr.textContent);
 }
 
@@ -339,6 +346,62 @@ const mkFile = (name, bytes, type = '') => ({
   check.eq('s3-fail: zero page-save-batch calls', h.batches.length, 0);
   check.eq('s3-fail: reports 1 failure', h.els.upmsg.textContent, 'done with 1 failures');
   check('s3-fail: uperr mentions quota/size limit', /quota|size limit/i.test(h.els.uperr.textContent), h.els.uperr.textContent);
+}
+
+// Case 6: Existing page in nodes is NOT overwritten by an S3 media upload
+{
+  const h = makeHarness({
+    storage: INF_STORAGE,
+    nodes: [{ page: true, path: 'song', kind: 'md', body: '# Original notes\n' }],
+  });
+  await h.uploadItems([{ file: mkFile('song.mp3', new Uint8Array(8)), rel: 'song.mp3' }]);
+  check.eq('existing-page: S3 page disambiguated to song-mp3', h.batches[0].payload[0].name, 'song-mp3');
+  check('existing-page: original song page untouched', h.nodes.find((n) => n.path === 'song').body === '# Original notes\n');
+  check('existing-page: outsideAllow set only for new song-mp3, not song',
+    h.allowedOutside.length === 1 && h.allowedOutside[0] === 'song-mp3', JSON.stringify(h.allowedOutside));
+}
+
+// Case 7: Hidden text page still uploads while hidden binary dotfile is skipped and reported
+{
+  const h = makeHarness({ storage: INF_STORAGE });
+  await h.uploadItems([
+    { file: mkFile('.notes.md', '# Hidden note\n'), rel: '.notes.md' },
+    { file: mkFile('.DS_Store', new Uint8Array(4)), rel: '.DS_Store' },
+  ]);
+  check.eq('dotfiles: text .notes.md still saved as notes', h.batches[0].payload[0].name, 'notes');
+  check.eq('dotfiles: .DS_Store not uploaded to S3', h.s3Puts.length, 0);
+  check('dotfiles: .DS_Store reported in uperr', h.els.uperr.textContent.includes('.DS_Store'), h.els.uperr.textContent);
+}
+
+// Case 8: Per-file size cap rejects >500 MB file before calling S3 PUT
+{
+  const h = makeHarness({ storage: INF_STORAGE });
+  await h.uploadItems([{ file: { name: 'giant.mp4', type: 'video/mp4', size: s3Mod.S3_MAX_BYTES + 1 }, rel: 'giant.mp4' }]);
+  check.eq('size-cap: zero S3 PUTs', h.s3Puts.length, 0);
+  check.eq('size-cap: reports 1 failure', h.els.upmsg.textContent, 'done with 1 failures');
+  check('size-cap: uperr explains 500 MB limit', /500 MB/i.test(h.els.uperr.textContent), h.els.uperr.textContent);
+}
+
+// Case 9: Bulk S3 upload (>25 files) asks confirmation and respects cancellation
+{
+  const h = makeHarness({ storage: INF_STORAGE, confirm: () => false });
+  const many = Array.from({ length: 26 }, (_, i) => ({ file: mkFile(`t${i}.mp3`, new Uint8Array(4)), rel: `t${i}.mp3` }));
+  await h.uploadItems(many);
+  check.eq('bulk-cancel: confirm called once', h.confirmCalls.length, 1);
+  check.eq('bulk-cancel: zero S3 PUTs after cancel', h.s3Puts.length, 0);
+  check.eq('bulk-cancel: status says upload cancelled', h.els.upmsg.textContent, 'upload cancelled');
+}
+
+// Case 10: Network/CORS failure message mentions CORS; batch failure notes already-uploaded S3 object
+{
+  const h1 = makeHarness({ storage: INF_STORAGE, putFail: 'network' });
+  await h1.uploadItems([{ file: mkFile('net.mp3', new Uint8Array(4)), rel: 'net.mp3' }]);
+  check('network-err: mentions network or CORS', /network or CORS/i.test(h1.els.uperr.textContent), h1.els.uperr.textContent);
+
+  const h2 = makeHarness({ storage: INF_STORAGE, batchFail: true });
+  await h2.uploadItems([{ file: mkFile('orphan.mp3', new Uint8Array(4)), rel: 'orphan.mp3' }]);
+  check.eq('batch-fail: S3 PUT succeeded before batch failed', h2.s3Puts.length, 1);
+  check('batch-fail: uperr notes S3 object already uploaded', /S3 object\(s\) already uploaded/i.test(h2.els.uperr.textContent), h2.els.uperr.textContent);
 }
 
 check.done();

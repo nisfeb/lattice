@@ -191,9 +191,11 @@
     const ok = (x) => /^[a-z0-9]{1,8}$/.test(x) ? x : '';
     const sub = String(mime || '').split('/')[1] || '';
     const ext = ok(s3Ext(rel)) || ok(sub.split(';')[0].trim().toLowerCase());
+    if (typeof crypto === 'undefined' || !crypto.getRandomValues) {
+      throw new Error('secure random generator unavailable for S3 upload key');
+    }
     const rnd = new Uint8Array(16);
-    if (typeof crypto !== 'undefined' && crypto.getRandomValues) crypto.getRandomValues(rnd);
-    else for (let i = 0; i < 16; i++) rnd[i] = Math.floor(Math.random() * 256);
+    crypto.getRandomValues(rnd);
     const id = s3Hex(rnd);
     return 'lattice/' + (ext ? id + '.' + ext : id);
   }
@@ -258,12 +260,24 @@
     };
   }
 
+  //  Per-file upload cap (500 MiB) and adaptive timeout scaled by size
+  //  (floor 120 s, 100 KB/s budget, capped at 3500 s inside the 3600 s expiry).
+  const S3_MAX_BYTES = 500 * 1024 * 1024;
+  function s3TimeoutMs(size) {
+    const n = typeof size === 'number' && Number.isFinite(size) && size > 0 ? size : 0;
+    return Math.min(3500000, Math.max(120000, Math.ceil(n / 102400) * 1000));
+  }
+
   async function s3PutFile(file, rel, s3cfg) {
+    const size = file && typeof file.size === 'number' ? file.size : null;
+    if (size !== null && size > S3_MAX_BYTES) {
+      throw new Error('file exceeds 500 MB upload limit');
+    }
     const contentType = s3MimeOf(rel, file && file.type);
     const key = s3UploadKey(rel, contentType);
     const req = s3PresignPut({ creds: s3cfg.creds, cfg: s3cfg.cfg, key, contentType });
     const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = ctl ? setTimeout(() => ctl.abort(), 120000) : 0;
+    const timer = ctl ? setTimeout(() => ctl.abort(), s3TimeoutMs(size)) : 0;
     let r;
     try {
       r = await fetch(req.url, {
@@ -274,7 +288,7 @@
       });
     } catch (e) {
       if (e && e.name === 'AbortError') throw new Error('S3 upload timed out');
-      throw new Error('S3 upload failed (network)');
+      throw new Error('S3 upload failed (network or CORS)');
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -292,7 +306,7 @@
     return {
       url: req.publicUrl,
       contentType,
-      size: file && typeof file.size === 'number' ? file.size : null,
+      size,
       mediaKind: s3MediaKind(s3Ext(rel)),
     };
   }
@@ -312,11 +326,12 @@
   function s3RefMarkdown({ filename, url, contentType, size, mediaKind }) {
     const cleanName = String(filename || 'file').replace(/[\r\n]+/g, ' ').trim() || 'file';
     const safeLabel = cleanName.replace(/\[/g, '(').replace(/\]/g, ')').replace(/\\/g, '/');
+    const safeHeading = safeLabel.replace(/([*_`])/g, '\\$1');
     const safeUrl = String(url || '').trim().replace(/[()<>'"\s]/g, (ch) =>
       '%' + ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'));
     if (!/^https?:\/\//i.test(safeUrl)) throw new Error('invalid S3 public URL');
     const meta = [contentType, s3FormatBytes(size)].filter(Boolean).join(' \u00b7 ');
-    const lines = ['# ' + cleanName, ''];
+    const lines = ['# ' + safeHeading, ''];
     if (mediaKind === 'audio' || mediaKind === 'video' || mediaKind === 'image') {
       lines.push('![' + safeLabel + '](' + safeUrl + ')', '');
       lines.push('[Download ' + safeLabel + '](' + safeUrl + ')' + (meta ? ' \u00b7 ' + meta : ''));

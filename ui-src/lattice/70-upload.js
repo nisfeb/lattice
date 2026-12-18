@@ -1,7 +1,9 @@
   // ── upload (pickers + drag-and-drop, progress panel) ─────────────────────
-  //  which extensions arrive as which kind is EXT_KIND, in 30-tree.js. Each
-  //  path segment is slugged by slugSeg (10-shell.js), the same rule a typed
-  //  page name gets.
+  //  Known page extensions arrive as their EXT_KIND (30-tree.js); unknown
+  //  media and binary files (MP3, audio, video, images, archives) route to
+  //  the ship's configured %storage S3 bucket (69z-s3.js) and create Markdown
+  //  reference pages. Each path segment is slugged by slugSeg (10-shell.js),
+  //  the same rule a typed page name gets.
   const upPanel = $('uppanel'), upMsg = $('upmsg'), upFill = $('upfill'), upErr = $('uperr');
 
   const upShow = () => { upPanel.hidden = false; upErr.textContent = ''; upFill.style.width = '0%'; };
@@ -21,10 +23,11 @@
     //  names, not just a count: a batch of thirty dropped files that skips
     //  three leaves the user guessing which three without this
     const skippedNames = [];
+    //  S3 reference pages never silently overwrite an existing page in `nodes`
+    //  or another item in the same batch; text uploads still overwrite as before.
     const usedNames = new Set();
+    for (const n of nodes) if (n.page && n.path) usedNames.add(n.path);
     for (const { file, rel } of items) {
-      const segs = String(rel || '').split('/');
-      if (segs.some((s) => s.startsWith('.'))) continue;
       const slash = rel.lastIndexOf('/');
       const dot = rel.lastIndexOf('.');
       const hasExt = dot > slash + 1;
@@ -32,6 +35,12 @@
       //  a .csv comes in as a spreadsheet page (sheet.js reads it)
       const csv = hasExt && /^csv$/i.test(ext);
       const kind = csv ? 'fods' : hasExt ? extKind(ext) : null;
+      if (!kind) {
+        //  skip hidden binary/system dotfiles (e.g. .DS_Store, .git/*) for S3
+        //  uploads without changing how hidden text pages are handled
+        const segs = String(rel || '').split('/');
+        if (segs.some((s) => s.startsWith('.'))) { skippedNames.push(rel); continue; }
+      }
       const stem = hasExt ? rel.slice(0, dot) : rel;
       const parts = stem.split('/').map(slugSeg).filter(Boolean);
       if (folderCtx) parts.unshift(...folderCtx.split('/'));
@@ -60,6 +69,9 @@
     }
     if (!textList.length && !s3List.length) {
       upShow();
+      // EXT_KIND (30-tree.js) is the one table the picker filter and this
+      // message both have to agree with, so read it instead of hand-listing
+      // extensions that drift the moment a new kind is added.
       upMsg.textContent = 'no supported files (' + Object.keys(EXT_KIND).join(' ') + ')';
       return;
     }
@@ -68,14 +80,31 @@
       const shown = skippedNames.length > 6
         ? skippedNames.slice(0, 6).join(', ') + ', and ' + (skippedNames.length - 6) + ' more'
         : skippedNames.join(', ');
-      upErr.textContent = `skipped ${skippedNames.length} unsupported\n  ${shown}\n`;
+      upErr.textContent = `skipped ${skippedNames.length} hidden/unsupported\n  ${shown}\n`;
     }
 
     let fails = 0;
-    let s3Missing = false;
+    let s3Skipped = 0;
     const s3ReadyItems = [];
-    const totalFiles = textList.length + s3List.length;
-    if (s3List.length) {
+    let activeS3 = s3List;
+    if (activeS3.length) {
+      const s3BytesTotal = activeS3.reduce((acc, it) => acc + (it.file && typeof it.file.size === 'number' ? it.file.size : 0), 0);
+      const bulkWarn = activeS3.length > 25 || (activeS3.length > 1 && s3BytesTotal > 100 * 1024 * 1024);
+      if (bulkWarn && typeof confirm === 'function') {
+        const sizeNote = s3BytesTotal ? ' (' + s3FormatBytes(s3BytesTotal) + ')' : '';
+        if (!confirm(`Upload ${activeS3.length} media/binary files${sizeNote} to your S3 bucket?`)) {
+          if (!textList.length) {
+            upMsg.textContent = 'upload cancelled';
+            return;
+          }
+          s3Skipped = activeS3.length;
+          upErr.textContent += `cancelled ${activeS3.length} S3 upload(s)\n`;
+          activeS3 = [];
+        }
+      }
+    }
+    const totalFiles = textList.length + activeS3.length;
+    if (activeS3.length) {
       upProg(0, totalFiles, '', 'checking storage');
       const s3cfg = await s3LoadConfig();
       if (!s3cfg) {
@@ -85,15 +114,15 @@
             + Object.keys(EXT_KIND).join(' ') + ')';
           return;
         }
-        s3Missing = true;
-        const names = s3List.map((it) => it.rel);
+        s3Skipped += activeS3.length;
+        const names = activeS3.map((it) => it.rel);
         const shown = names.length > 6
           ? names.slice(0, 6).join(', ') + ', and ' + (names.length - 6) + ' more'
           : names.join(', ');
-        upErr.textContent += `skipped ${s3List.length} media/binary file(s) — S3 storage is not configured on this ship\n  ${shown}\n`;
+        upErr.textContent += `skipped ${activeS3.length} media/binary file(s) — S3 storage is not configured on this ship\n  ${shown}\n`;
       } else {
         let s3Done = 0;
-        for (const it of s3List) {
+        for (const it of activeS3) {
           upProg(s3Done, totalFiles, it.filename, 'uploading to S3');
           try {
             const put = await s3PutFile(it.file, it.rel, s3cfg);
@@ -166,7 +195,8 @@
         const held = names.length > 6
           ? names.slice(0, 6).join(', ') + ', and ' + (names.length - 6) + ' more'
           : names.join(', ');
-        upErr.textContent += `failed: ${lost} file(s) — ${msg}\n  ${held}\n`;
+        const s3Note = s3Names.size ? ' (S3 object(s) already uploaded to bucket)' : '';
+        upErr.textContent += `failed: ${lost} file(s) — ${msg}${s3Note}\n  ${held}\n`;
       } else {
         // an upload can OVERWRITE an existing page, and the batch's targets
         // live in the POST body where mutate() can't see them — so every
@@ -176,9 +206,10 @@
         for (const it of payload) {
           pageCache.delete(it.name);
           const nd = nodes.find((n) => n.page && n.path === it.name);
+          const existed = !!nd;
           if (nd) { nd.body = it.body; nd.kind = it.type; }
           else addTreeNode(it.name, it.type);
-          if (s3Names.has(it.name) && typeof outsideAllow === 'function') outsideAllow(it.name);
+          if (!existed && s3Names.has(it.name) && typeof outsideAllow === 'function') outsideAllow(it.name);
         }
         saved += payload.length;
         // and the SW pages cache, blind to POST bodies the same way
@@ -187,10 +218,14 @@
       done += part.length;
     }
     upProg(Math.max(list.length, 1), Math.max(list.length, 1), '');
-    upMsg.textContent = fails ? `done with ${fails} failures` : `uploaded ${saved} files`;
+    upMsg.textContent = fails
+      ? `done with ${fails} failures`
+      : s3Skipped
+        ? `uploaded ${saved} files (${s3Skipped} skipped)`
+        : `uploaded ${saved} files`;
     snapTree();
     renderTree();
-    if (!fails && !s3Missing) setTimeout(() => { upPanel.hidden = true; }, 2500);
+    if (!fails && !s3Skipped) setTimeout(() => { upPanel.hidden = true; }, 2500);
   }
 
   const fromFileList = (fl) =>

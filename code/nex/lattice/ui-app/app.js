@@ -10846,9 +10846,11 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const ok = (x) => /^[a-z0-9]{1,8}$/.test(x) ? x : '';
     const sub = String(mime || '').split('/')[1] || '';
     const ext = ok(s3Ext(rel)) || ok(sub.split(';')[0].trim().toLowerCase());
+    if (typeof crypto === 'undefined' || !crypto.getRandomValues) {
+      throw new Error('secure random generator unavailable for S3 upload key');
+    }
     const rnd = new Uint8Array(16);
-    if (typeof crypto !== 'undefined' && crypto.getRandomValues) crypto.getRandomValues(rnd);
-    else for (let i = 0; i < 16; i++) rnd[i] = Math.floor(Math.random() * 256);
+    crypto.getRandomValues(rnd);
     const id = s3Hex(rnd);
     return 'lattice/' + (ext ? id + '.' + ext : id);
   }
@@ -10910,12 +10912,22 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     };
   }
 
+  const S3_MAX_BYTES = 500 * 1024 * 1024;
+  function s3TimeoutMs(size) {
+    const n = typeof size === 'number' && Number.isFinite(size) && size > 0 ? size : 0;
+    return Math.min(3500000, Math.max(120000, Math.ceil(n / 102400) * 1000));
+  }
+
   async function s3PutFile(file, rel, s3cfg) {
+    const size = file && typeof file.size === 'number' ? file.size : null;
+    if (size !== null && size > S3_MAX_BYTES) {
+      throw new Error('file exceeds 500 MB upload limit');
+    }
     const contentType = s3MimeOf(rel, file && file.type);
     const key = s3UploadKey(rel, contentType);
     const req = s3PresignPut({ creds: s3cfg.creds, cfg: s3cfg.cfg, key, contentType });
     const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = ctl ? setTimeout(() => ctl.abort(), 120000) : 0;
+    const timer = ctl ? setTimeout(() => ctl.abort(), s3TimeoutMs(size)) : 0;
     let r;
     try {
       r = await fetch(req.url, {
@@ -10926,7 +10938,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       });
     } catch (e) {
       if (e && e.name === 'AbortError') throw new Error('S3 upload timed out');
-      throw new Error('S3 upload failed (network)');
+      throw new Error('S3 upload failed (network or CORS)');
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -10944,7 +10956,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     return {
       url: req.publicUrl,
       contentType,
-      size: file && typeof file.size === 'number' ? file.size : null,
+      size,
       mediaKind: s3MediaKind(s3Ext(rel)),
     };
   }
@@ -10960,11 +10972,12 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   function s3RefMarkdown({ filename, url, contentType, size, mediaKind }) {
     const cleanName = String(filename || 'file').replace(/[\r\n]+/g, ' ').trim() || 'file';
     const safeLabel = cleanName.replace(/\[/g, '(').replace(/\]/g, ')').replace(/\\/g, '/');
+    const safeHeading = safeLabel.replace(/([*_`])/g, '\\$1');
     const safeUrl = String(url || '').trim().replace(/[()<>'"\s]/g, (ch) =>
       '%' + ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'));
     if (!/^https?:\/\//i.test(safeUrl)) throw new Error('invalid S3 public URL');
     const meta = [contentType, s3FormatBytes(size)].filter(Boolean).join(' \u00b7 ');
-    const lines = ['# ' + cleanName, ''];
+    const lines = ['# ' + safeHeading, ''];
     if (mediaKind === 'audio' || mediaKind === 'video' || mediaKind === 'image') {
       lines.push('![' + safeLabel + '](' + safeUrl + ')', '');
       lines.push('[Download ' + safeLabel + '](' + safeUrl + ')' + (meta ? ' \u00b7 ' + meta : ''));
@@ -10994,15 +11007,18 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const s3Raw = [];
     const skippedNames = [];
     const usedNames = new Set();
+    for (const n of nodes) if (n.page && n.path) usedNames.add(n.path);
     for (const { file, rel } of items) {
-      const segs = String(rel || '').split('/');
-      if (segs.some((s) => s.startsWith('.'))) continue;
       const slash = rel.lastIndexOf('/');
       const dot = rel.lastIndexOf('.');
       const hasExt = dot > slash + 1;
       const ext = hasExt ? rel.slice(dot + 1) : '';
       const csv = hasExt && /^csv$/i.test(ext);
       const kind = csv ? 'fods' : hasExt ? extKind(ext) : null;
+      if (!kind) {
+        const segs = String(rel || '').split('/');
+        if (segs.some((s) => s.startsWith('.'))) { skippedNames.push(rel); continue; }
+      }
       const stem = hasExt ? rel.slice(0, dot) : rel;
       const parts = stem.split('/').map(slugSeg).filter(Boolean);
       if (folderCtx) parts.unshift(...folderCtx.split('/'));
@@ -11039,14 +11055,31 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       const shown = skippedNames.length > 6
         ? skippedNames.slice(0, 6).join(', ') + ', and ' + (skippedNames.length - 6) + ' more'
         : skippedNames.join(', ');
-      upErr.textContent = `skipped ${skippedNames.length} unsupported\n  ${shown}\n`;
+      upErr.textContent = `skipped ${skippedNames.length} hidden/unsupported\n  ${shown}\n`;
     }
 
     let fails = 0;
-    let s3Missing = false;
+    let s3Skipped = 0;
     const s3ReadyItems = [];
-    const totalFiles = textList.length + s3List.length;
-    if (s3List.length) {
+    let activeS3 = s3List;
+    if (activeS3.length) {
+      const s3BytesTotal = activeS3.reduce((acc, it) => acc + (it.file && typeof it.file.size === 'number' ? it.file.size : 0), 0);
+      const bulkWarn = activeS3.length > 25 || (activeS3.length > 1 && s3BytesTotal > 100 * 1024 * 1024);
+      if (bulkWarn && typeof confirm === 'function') {
+        const sizeNote = s3BytesTotal ? ' (' + s3FormatBytes(s3BytesTotal) + ')' : '';
+        if (!confirm(`Upload ${activeS3.length} media/binary files${sizeNote} to your S3 bucket?`)) {
+          if (!textList.length) {
+            upMsg.textContent = 'upload cancelled';
+            return;
+          }
+          s3Skipped = activeS3.length;
+          upErr.textContent += `cancelled ${activeS3.length} S3 upload(s)\n`;
+          activeS3 = [];
+        }
+      }
+    }
+    const totalFiles = textList.length + activeS3.length;
+    if (activeS3.length) {
       upProg(0, totalFiles, '', 'checking storage');
       const s3cfg = await s3LoadConfig();
       if (!s3cfg) {
@@ -11056,15 +11089,15 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
             + Object.keys(EXT_KIND).join(' ') + ')';
           return;
         }
-        s3Missing = true;
-        const names = s3List.map((it) => it.rel);
+        s3Skipped += activeS3.length;
+        const names = activeS3.map((it) => it.rel);
         const shown = names.length > 6
           ? names.slice(0, 6).join(', ') + ', and ' + (names.length - 6) + ' more'
           : names.join(', ');
-        upErr.textContent += `skipped ${s3List.length} media/binary file(s) — S3 storage is not configured on this ship\n  ${shown}\n`;
+        upErr.textContent += `skipped ${activeS3.length} media/binary file(s) — S3 storage is not configured on this ship\n  ${shown}\n`;
       } else {
         let s3Done = 0;
-        for (const it of s3List) {
+        for (const it of activeS3) {
           upProg(s3Done, totalFiles, it.filename, 'uploading to S3');
           try {
             const put = await s3PutFile(it.file, it.rel, s3cfg);
@@ -11121,14 +11154,16 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
         const held = names.length > 6
           ? names.slice(0, 6).join(', ') + ', and ' + (names.length - 6) + ' more'
           : names.join(', ');
-        upErr.textContent += `failed: ${lost} file(s) — ${msg}\n  ${held}\n`;
+        const s3Note = s3Names.size ? ' (S3 object(s) already uploaded to bucket)' : '';
+        upErr.textContent += `failed: ${lost} file(s) — ${msg}${s3Note}\n  ${held}\n`;
       } else {
         for (const it of payload) {
           pageCache.delete(it.name);
           const nd = nodes.find((n) => n.page && n.path === it.name);
+          const existed = !!nd;
           if (nd) { nd.body = it.body; nd.kind = it.type; }
           else addTreeNode(it.name, it.type);
-          if (s3Names.has(it.name) && typeof outsideAllow === 'function') outsideAllow(it.name);
+          if (!existed && s3Names.has(it.name) && typeof outsideAllow === 'function') outsideAllow(it.name);
         }
         saved += payload.length;
         bustAll();
@@ -11136,10 +11171,14 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       done += part.length;
     }
     upProg(Math.max(list.length, 1), Math.max(list.length, 1), '');
-    upMsg.textContent = fails ? `done with ${fails} failures` : `uploaded ${saved} files`;
+    upMsg.textContent = fails
+      ? `done with ${fails} failures`
+      : s3Skipped
+        ? `uploaded ${saved} files (${s3Skipped} skipped)`
+        : `uploaded ${saved} files`;
     snapTree();
     renderTree();
-    if (!fails && !s3Missing) setTimeout(() => { upPanel.hidden = true; }, 2500);
+    if (!fails && !s3Skipped) setTimeout(() => { upPanel.hidden = true; }, 2500);
   }
 
   const fromFileList = (fl) =>

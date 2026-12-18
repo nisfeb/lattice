@@ -137,6 +137,7 @@
     (cass (flop (sc u.d r)))
   ?:  =(+(u.d) (lent r))  ""
   (cass (flop (sc u.d r)))
+::  +media-kind: classify a url as %audio, %video, or %img by its path ext.
 ++  media-kind
   |=  u=tape
   ^-  ?(%audio %video %img)
