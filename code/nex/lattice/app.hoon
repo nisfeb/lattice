@@ -75,6 +75,8 @@
 /<  skj  ui-app/skills.js
 ::  the rewritten Rune Wasm32 web UI boot shell (default UI on ships)
 /<  rnh  ui-app/rune.html
+::  the shared Grubbery top bar loader (mounts <grubbery-topbar> when hosted under Grubbery)
+/<  tbj  ui-app/topbar.js
 /<  lc   /lib/lattice-comment.hoon
 /<  lb   /lib/lattice-bookmark.hoon
 /<  lh   /lib/lattice-history.hoon
@@ -200,6 +202,7 @@
             [%over %& [/app %'pdf.js'] [[/ %mime] pdj]]
             [%over %& [/app %'skills.js'] [[/ %mime] skj]]
             [%over %& [/app %'rune.html'] [[/ %mime] rnh]]
+            [%over %& [/app %'topbar.js'] [[/ %mime] tbj]]
             ::  carried.json: has the one-time carry from the app-tier
             ::  instance run? DECLARED, so it outlives a reload - an
             ::  undeclared grub does not, which is the lesson /mirror/tr
@@ -14785,6 +14788,7 @@
     ?:  =(%'settings.js' nam)  `'application/javascript'
     ?:  =(%'pdf.js' nam)      `'application/javascript'
     ?:  =(%'skills.js' nam)   `'application/javascript'
+    ?:  =(%'topbar.js' nam)   `'application/javascript'
     ~
   ?~  ct  (send-err eyre-id 404 'not found')
   ;<  pv=view:nexus  bind:m  (peek:fio (rf up /app nam) ~)
@@ -19550,7 +19554,7 @@
   ::  single-quote cords: braces in a double-quoted tape INTERPOLATE.
   ;:  weld
     %-  trip
-    '<style>.cbar{display:flex;gap:6px;align-items:center;padding:6px 8px;border-bottom:1px solid #8884}.cbar button,.cbar a.home{font:inherit;padding:4px 12px;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit;cursor:pointer;text-decoration:none}.cbar button[disabled]{opacity:.35;cursor:default}.cbar input{flex:1;font:inherit;padding:5px 8px;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit}.cbar .hamw{position:relative;margin-left:auto;display:flex}#hammenu{position:absolute;right:0;top:100%;z-index:60;background:#fff;border:1px solid #8886;border-radius:6px;min-width:160px;display:flex;flex-direction:column;padding:4px;box-shadow:0 4px 14px #0003}@media(prefers-color-scheme:dark){#hammenu{background:#1a1a1a}}#hammenu a{padding:7px 10px;text-decoration:none;color:inherit;border-radius:4px}#hammenu a:hover{background:#8882}#hammenu[hidden]{display:none}</style><form class="cbar" action="/apps/lattice" method="get">'
+    '<style>.cbar{display:flex;gap:6px;align-items:center;padding:6px 8px;border-bottom:1px solid #8884}.cbar button,.cbar a.home{font:inherit;padding:4px 12px;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit;cursor:pointer;text-decoration:none}.cbar button[disabled]{opacity:.35;cursor:default}.cbar input{flex:1;font:inherit;padding:5px 8px;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit}.cbar .hamw{position:relative;margin-left:auto;display:flex}#hammenu{position:absolute;right:0;top:100%;z-index:60;background:#fff;border:1px solid #8886;border-radius:6px;min-width:160px;display:flex;flex-direction:column;padding:4px;box-shadow:0 4px 14px #0003}@media(prefers-color-scheme:dark){#hammenu{background:#1a1a1a}}#hammenu a{padding:7px 10px;text-decoration:none;color:inherit;border-radius:4px}#hammenu a:hover{background:#8882}#hammenu[hidden]{display:none}@media(pointer:fine) and (min-width:821px){.cbar{gap:4px;padding:5px 8px}.cbar input{padding:3px 8px;font-size:.875rem;height:28px}.cbar button,.cbar a.home{height:28px;padding:0 9px;font-size:.84rem;border-radius:5px;display:inline-flex;align-items:center}}</style><form class="cbar" action="/apps/lattice" method="get">'
     nav-history
     ?.  authed  "</form>"
     ;:  weld
@@ -19804,7 +19808,7 @@
 ::  Single-quote cord: a double-quote tape would interpolate the css braces.
 ++  comments-css
   ^-  @t
-  '<style>.comments{margin-top:2rem;border-top:1px solid #8886;padding-top:1rem}.comment{margin:.7rem 0;padding:.5rem .8rem;background:#8881;border-radius:8px}.cmeta{margin:0;font-size:.85em;opacity:.7}.pending{opacity:.7}.cbody{margin:.2rem 0 0;white-space:pre-wrap;overflow-wrap:anywhere}.cbox{margin-top:1rem;max-width:46rem;display:flex;flex-direction:column;align-items:flex-start;gap:6px}.cbox textarea{width:100%;box-sizing:border-box;min-height:3rem;resize:vertical;font:inherit;padding:6px;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit}.cbox button{padding:.3rem .9rem;font:inherit;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit;cursor:pointer}</style>'
+  '<style>.comments{margin-top:2rem;border-top:1px solid #8886;padding-top:1rem}.comment{margin:.7rem 0;padding:.5rem .8rem;background:#8881;border-radius:8px}.cmeta{margin:0;font-size:.85em;opacity:.7}.pending{opacity:.7}.cbody{margin:.2rem 0 0;white-space:pre-wrap;overflow-wrap:anywhere}.cbox{margin-top:1rem;max-width:46rem;display:flex;flex-direction:column;align-items:flex-start;gap:6px}.cbox textarea{width:100%;box-sizing:border-box;min-height:3rem;resize:vertical;font:inherit;padding:6px;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit}.cbox button{padding:.3rem .9rem;font:inherit;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit;cursor:pointer}@media(pointer:fine) and (min-width:821px){.cbox button{padding:3px 10px;font-size:.84rem;border-radius:5px}}</style>'
 ::  +thread-page: how many of a thread's newest comments the reader shows
 ::  before "show older"
 ++  thread-page  ^-(@ud 50)
@@ -20073,6 +20077,7 @@
     "<style>"  bar-css  "</style>"
     theme-link
     "</head><body>"
+    ?:(authed grubbery-topbar-slot "")
     "<form class=\"bar\" action=\"/apps/lattice\" method=\"get\">"
     nav-history
     bar-tail
@@ -21878,7 +21883,7 @@
 ::  +shell-ver: the worker's cache key, V without its lattice- prefix
 ++  shell-ver
   ^-  @t
-  (scot %ux (mug [uih rnh uij vjs tjs ojs wjs shj mpj scj sjs skj icon pjs manifest-json icon-192-b64 icon-512-b64]))
+  (scot %ux (mug [uih rnh uij vjs tjs ojs wjs shj mpj scj sjs skj tbj icon pjs manifest-json icon-192-b64 icon-512-b64]))
 ::  PV versions the RENDERED reader documents (their inline css + scripts).
 ::  V only covers shell assets, so a deploy that restyled the reader left
 ::  every cached page serving the old markup indefinitely: content revs
@@ -21899,7 +21904,7 @@
   %-  scot  :-  %ux
   %-  mug
   :*  -:..shell-ver  -:gfm  -:lgmi  -:lkv  -:fre  -:lc  -:tpl  -:lo
-      web-css  pwa-head  orrery-slot  nav-script  busy-script  page-cache-script
+      web-css  pwa-head  orrery-slot  grubbery-topbar-slot  nav-script  busy-script  page-cache-script
       (sse-script "k" "r")
   ==
 ++  sw-js
@@ -21949,7 +21954,7 @@
       ver
       '";var PV="'
       pv
-      '";var HJ={};var JH="/__jh";var UP=0;function im(r){return /immutable/.test(r.headers.get("cache-control")||"")}function up(e){if(UP)return;UP=1;var p=new Promise(function(r){setTimeout(r,2500)}).then(function(){return fetch("/apps/lattice/sw.js",{cache:"reload"})}).then(function(){return self.registration.update()}).catch(function(){}).then(function(){UP=0});try{e.waitUntil(p)}catch(x){}}var SHELL=["/apps/lattice/app","/apps/lattice/app/app.js","/apps/lattice/app/vault.js","/apps/lattice/app/theme.js","/apps/lattice/app/orrery.js","/apps/lattice/prism.js","/apps/lattice/icon.svg","/apps/lattice/manifest.webmanifest","/apps/lattice/icon-192.png","/apps/lattice/icon-512.png"];var LAZY=["/apps/lattice/app/writer.js","/apps/lattice/app/sheet.js","/apps/lattice/app/map.js","/apps/lattice/app/scad.js","/apps/lattice/app/settings.js","/apps/lattice/app/skills.js"];self.addEventListener("install",function(e){var A="/apps/lattice/app",J="/apps/lattice/app/app.js";e.waitUntil(caches.open(V).then(function(c){return fetch(A).then(function(r){var h=r.ok?r.headers.get("x-lattice-js"):null;return Promise.all([r.ok?c.put(A,r):null,fetch(J+(h?"?h="+h:"?v="+V+"-"+Date.now())).then(function(j){if(j.ok)return c.delete(JH).then(function(){return c.put(J,j)}).then(function(){if(h&&im(j))return c.put(JH,new Response(h))})})])}).catch(function(){}).then(function(){return SHELL.filter(function(u){return u!==A&&u!==J}).reduce(function(p,u){return p.then(function(){return c.add(u).catch(function(){})})},Promise.resolve())})}).catch(function(){}));self.skipWaiting()});self.addEventListener("activate",function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k!==V&&k!=="lattice-pages"&&k!=="lattice-fonts"&&k!=="lattice-tiles"&&k!=="lattice-scad"&&k!=="lattice-rune"}).map(function(k){return caches.delete(k)}))}).then(function(){return caches.open("lattice-pages")}).then(function(c){return c.match("/__pv").then(function(r){return r?r.text():""})}).then(function(t){if(t===PV)return;return caches.delete("lattice-pages").then(function(){return caches.open("lattice-pages")}).then(function(c2){return c2.put("/__pv",new Response(PV))})}).then(function(){return self.clients.claim()}))});var TC="lattice-tiles",TAGE=2592e6,TF={},TCAP=2000,TCAT=0,TN=0,TW=[],TLIM=120;function tcap(){if(Date.now()-TCAT<36e5)return Promise.resolve(TCAP);TCAT=Date.now();var st=self.navigator&&navigator.storage;if(!st||!st.estimate)return Promise.resolve(TCAP);return st.estimate().then(function(e){var f=Math.floor(((e.quota||0)-(e.usage||0))/4/40960);TCAP=Math.max(100,Math.min(2000,f));return TCAP}).catch(function(){return TCAP})}function tevict(c){if(++TN%25)return;tcap().then(function(n){return c.keys().then(function(ks){var d=ks.length-n;return Promise.all(ks.slice(0,Math.max(0,d)).map(function(k){return c.delete(k)}))})}).catch(function(){})}function tstamp(r,at,use){return r.blob().then(function(b){return new Response(b,{status:200,headers:{"content-type":r.headers.get("content-type")||"image/png","cache-control":"private, max-age=2592000","x-lat-at":String(at),"x-lat-use":String(use)}})})}function tnet(c,q,k,fresh){if(TF[k]&&!fresh)return TF[k].then(function(r){return r.clone()});var now=Date.now();while(TW.length&&now-TW[0]>6e4)TW.shift();if(TW.length>=TLIM)return Promise.resolve(new Response("too many tiles this minute",{status:429}));TW.push(now);var p=fetch(q.url,{credentials:"same-origin",cache:fresh?"reload":"default"}).then(function(r){if(!r.ok)return r;var t=Date.now();return tstamp(r,t,t).then(function(s){return c.put(k,s.clone()).then(function(){tevict(c);return s},function(){return s})})});TF[k]=p;var done=function(){if(TF[k]===p)delete TF[k]};p.then(done,done);return p.then(function(r){return r.clone()})}function tile(e,q,u){var k=u.origin+u.pathname,fresh=u.searchParams.has("r");e.respondWith(caches.open(TC).then(function(c){return(fresh?Promise.resolve(null):c.match(k)).then(function(hit){var now=Date.now(),at=hit?+hit.headers.get("x-lat-at")||0:0;if(hit&&now-at<TAGE){var use=+hit.headers.get("x-lat-use")||0;if(now-use>864e5){var h2=hit.clone();e.waitUntil(c.delete(k).then(function(){return tstamp(h2,at,now)}).then(function(s){return c.put(k,s)}).catch(function(){}))}return hit}if(hit)e.waitUntil(c.delete(k));return tnet(c,q,k,fresh).catch(function(){return new Response("offline",{status:503})})})}).catch(function(){return fetch(q)}))}self.addEventListener("fetch",function(e){var q=e.request;var u=new URL(q.url);if(q.method!=="GET"||u.origin!==self.location.origin||u.pathname.indexOf("/apps/lattice")!==0){return}if(u.pathname.indexOf("/apps/lattice/tile/")===0){tile(e,q,u);return}if(LAZY.indexOf(u.pathname)>=0){e.respondWith(caches.open(V).then(function(c){return c.match(u.pathname).then(function(hit){return hit||fetch(q).then(function(r){if(r&&r.ok)c.put(u.pathname,r.clone());return r})})}).catch(function(){return fetch(q)}));return}if(SHELL.indexOf(u.pathname)>=0){var nf=(u.pathname==="/apps/lattice/app"||u.pathname==="/apps/lattice/app/app.js");e.respondWith(caches.open(V).then(function(c){if(nf){var js=(u.pathname==="/apps/lattice/app/app.js");var h=js&&e.clientId?HJ[e.clientId]:null;if(js&&e.clientId)delete HJ[e.clientId];var nu=js?(u.origin+u.pathname+(h?"?h="+h:"?v="+V+"-"+Date.now())):q;var net=function(){return fetch(nu).then(function(r){if(!js&&r&&r.ok&&e.resultingClientId){if(Object.keys(HJ).length>32)HJ={};HJ[e.resultingClientId]=r.headers.get("x-lattice-js")}if(!js&&r&&r.ok){var sv=r.headers.get("x-lattice-sw");if(sv&&sv!==V+" "+PV)up(e)}if(r&&r.ok){if(js){var rc=r.clone();c.delete(JH).then(function(){return c.put(u.pathname,rc)}).then(function(){if(h&&im(r))return c.put(JH,new Response(h))}).catch(function(){})}else c.put(u.pathname,r.clone());return r}if(r&&(r.status===401||r.status===403)){return caches.delete("lattice-pages").then(function(){return r})}return c.match(u.pathname).then(function(hit){return hit||r})}).catch(function(){return c.match(u.pathname).then(function(hit){return hit||new Response("offline",{status:503})})})};if(!js||!h)return net();return c.match(JH).then(function(t){return t?t.text():""}).then(function(t){if(t!==h)return net();return c.match(u.pathname).then(function(hit){return hit||net()})},net)}return c.match(u.pathname).then(function(hit){var rv=function(){return fetch(q).then(function(r){if(r&&r.ok){c.put(u.pathname,r.clone())}return r})};if(!hit){return rv().catch(function(){return new Response("offline",{status:503})})}return hit})}).catch(function(){return fetch(q)}));return}if(q.mode==="navigate"&&(q.cache==="default"||q.cache==="force-cache")&&!u.searchParams.has("u")&&u.pathname!=="/apps/lattice/clip"&&u.pathname!=="/apps/lattice/share"){var ru=new URL(q.url),rs=ru.search.replace(/^[?]/,"").replace(/&$/,"");ru.search=(rs?rs+"&":"")+"u=sw"+Date.now();ru=ru.href;e.respondWith(caches.open("lattice-pages").then(function(c){return c.match(q.url)}).then(function(hit){return hit||Response.redirect(ru,303)}).catch(function(){return Response.redirect(ru,303)}));return}});self.addEventListener("message",function(e){if(e.data==="skipWaiting")self.skipWaiting()});'
+      '";var HJ={};var JH="/__jh";var UP=0;function im(r){return /immutable/.test(r.headers.get("cache-control")||"")}function up(e){if(UP)return;UP=1;var p=new Promise(function(r){setTimeout(r,2500)}).then(function(){return fetch("/apps/lattice/sw.js",{cache:"reload"})}).then(function(){return self.registration.update()}).catch(function(){}).then(function(){UP=0});try{e.waitUntil(p)}catch(x){}}var SHELL=["/apps/lattice/app","/apps/lattice/app/app.js","/apps/lattice/app/vault.js","/apps/lattice/app/theme.js","/apps/lattice/app/orrery.js","/apps/lattice/prism.js","/apps/lattice/icon.svg","/apps/lattice/manifest.webmanifest","/apps/lattice/icon-192.png","/apps/lattice/icon-512.png"];var LAZY=["/apps/lattice/app/writer.js","/apps/lattice/app/sheet.js","/apps/lattice/app/map.js","/apps/lattice/app/scad.js","/apps/lattice/app/settings.js","/apps/lattice/app/skills.js","/apps/lattice/app/topbar.js"];self.addEventListener("install",function(e){var A="/apps/lattice/app",J="/apps/lattice/app/app.js";e.waitUntil(caches.open(V).then(function(c){return fetch(A).then(function(r){var h=r.ok?r.headers.get("x-lattice-js"):null;return Promise.all([r.ok?c.put(A,r):null,fetch(J+(h?"?h="+h:"?v="+V+"-"+Date.now())).then(function(j){if(j.ok)return c.delete(JH).then(function(){return c.put(J,j)}).then(function(){if(h&&im(j))return c.put(JH,new Response(h))})})])}).catch(function(){}).then(function(){return SHELL.filter(function(u){return u!==A&&u!==J}).reduce(function(p,u){return p.then(function(){return c.add(u).catch(function(){})})},Promise.resolve())})}).catch(function(){}));self.skipWaiting()});self.addEventListener("activate",function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k!==V&&k!=="lattice-pages"&&k!=="lattice-fonts"&&k!=="lattice-tiles"&&k!=="lattice-scad"&&k!=="lattice-rune"}).map(function(k){return caches.delete(k)}))}).then(function(){return caches.open("lattice-pages")}).then(function(c){return c.match("/__pv").then(function(r){return r?r.text():""})}).then(function(t){if(t===PV)return;return caches.delete("lattice-pages").then(function(){return caches.open("lattice-pages")}).then(function(c2){return c2.put("/__pv",new Response(PV))})}).then(function(){return self.clients.claim()}))});var TC="lattice-tiles",TAGE=2592e6,TF={},TCAP=2000,TCAT=0,TN=0,TW=[],TLIM=120;function tcap(){if(Date.now()-TCAT<36e5)return Promise.resolve(TCAP);TCAT=Date.now();var st=self.navigator&&navigator.storage;if(!st||!st.estimate)return Promise.resolve(TCAP);return st.estimate().then(function(e){var f=Math.floor(((e.quota||0)-(e.usage||0))/4/40960);TCAP=Math.max(100,Math.min(2000,f));return TCAP}).catch(function(){return TCAP})}function tevict(c){if(++TN%25)return;tcap().then(function(n){return c.keys().then(function(ks){var d=ks.length-n;return Promise.all(ks.slice(0,Math.max(0,d)).map(function(k){return c.delete(k)}))})}).catch(function(){})}function tstamp(r,at,use){return r.blob().then(function(b){return new Response(b,{status:200,headers:{"content-type":r.headers.get("content-type")||"image/png","cache-control":"private, max-age=2592000","x-lat-at":String(at),"x-lat-use":String(use)}})})}function tnet(c,q,k,fresh){if(TF[k]&&!fresh)return TF[k].then(function(r){return r.clone()});var now=Date.now();while(TW.length&&now-TW[0]>6e4)TW.shift();if(TW.length>=TLIM)return Promise.resolve(new Response("too many tiles this minute",{status:429}));TW.push(now);var p=fetch(q.url,{credentials:"same-origin",cache:fresh?"reload":"default"}).then(function(r){if(!r.ok)return r;var t=Date.now();return tstamp(r,t,t).then(function(s){return c.put(k,s.clone()).then(function(){tevict(c);return s},function(){return s})})});TF[k]=p;var done=function(){if(TF[k]===p)delete TF[k]};p.then(done,done);return p.then(function(r){return r.clone()})}function tile(e,q,u){var k=u.origin+u.pathname,fresh=u.searchParams.has("r");e.respondWith(caches.open(TC).then(function(c){return(fresh?Promise.resolve(null):c.match(k)).then(function(hit){var now=Date.now(),at=hit?+hit.headers.get("x-lat-at")||0:0;if(hit&&now-at<TAGE){var use=+hit.headers.get("x-lat-use")||0;if(now-use>864e5){var h2=hit.clone();e.waitUntil(c.delete(k).then(function(){return tstamp(h2,at,now)}).then(function(s){return c.put(k,s)}).catch(function(){}))}return hit}if(hit)e.waitUntil(c.delete(k));return tnet(c,q,k,fresh).catch(function(){return new Response("offline",{status:503})})})}).catch(function(){return fetch(q)}))}self.addEventListener("fetch",function(e){var q=e.request;var u=new URL(q.url);if(q.method!=="GET"||u.origin!==self.location.origin||u.pathname.indexOf("/apps/lattice")!==0){return}if(u.pathname.indexOf("/apps/lattice/tile/")===0){tile(e,q,u);return}if(LAZY.indexOf(u.pathname)>=0){e.respondWith(caches.open(V).then(function(c){return c.match(u.pathname).then(function(hit){return hit||fetch(q).then(function(r){if(r&&r.ok)c.put(u.pathname,r.clone());return r})})}).catch(function(){return fetch(q)}));return}if(SHELL.indexOf(u.pathname)>=0){var nf=(u.pathname==="/apps/lattice/app"||u.pathname==="/apps/lattice/app/app.js");e.respondWith(caches.open(V).then(function(c){if(nf){var js=(u.pathname==="/apps/lattice/app/app.js");var h=js&&e.clientId?HJ[e.clientId]:null;if(js&&e.clientId)delete HJ[e.clientId];var nu=js?(u.origin+u.pathname+(h?"?h="+h:"?v="+V+"-"+Date.now())):q;var net=function(){return fetch(nu).then(function(r){if(!js&&r&&r.ok&&e.resultingClientId){if(Object.keys(HJ).length>32)HJ={};HJ[e.resultingClientId]=r.headers.get("x-lattice-js")}if(!js&&r&&r.ok){var sv=r.headers.get("x-lattice-sw");if(sv&&sv!==V+" "+PV)up(e)}if(r&&r.ok){if(js){var rc=r.clone();c.delete(JH).then(function(){return c.put(u.pathname,rc)}).then(function(){if(h&&im(r))return c.put(JH,new Response(h))}).catch(function(){})}else c.put(u.pathname,r.clone());return r}if(r&&(r.status===401||r.status===403)){return caches.delete("lattice-pages").then(function(){return r})}return c.match(u.pathname).then(function(hit){return hit||r})}).catch(function(){return c.match(u.pathname).then(function(hit){return hit||new Response("offline",{status:503})})})};if(!js||!h)return net();return c.match(JH).then(function(t){return t?t.text():""}).then(function(t){if(t!==h)return net();return c.match(u.pathname).then(function(hit){return hit||net()})},net)}return c.match(u.pathname).then(function(hit){var rv=function(){return fetch(q).then(function(r){if(r&&r.ok){c.put(u.pathname,r.clone())}return r})};if(!hit){return rv().catch(function(){return new Response("offline",{status:503})})}return hit})}).catch(function(){return fetch(q)}));return}if(q.mode==="navigate"&&(q.cache==="default"||q.cache==="force-cache")&&!u.searchParams.has("u")&&u.pathname!=="/apps/lattice/clip"&&u.pathname!=="/apps/lattice/share"){var ru=new URL(q.url),rs=ru.search.replace(/^[?]/,"").replace(/&$/,"");ru.search=(rs?rs+"&":"")+"u=sw"+Date.now();ru=ru.href;e.respondWith(caches.open("lattice-pages").then(function(c){return c.match(q.url)}).then(function(hit){return hit||Response.redirect(ru,303)}).catch(function(){return Response.redirect(ru,303)}));return}});self.addEventListener("message",function(e){if(e.data==="skipWaiting")self.skipWaiting()});'
   ==
 ++  icon-192-b64
   ^-  @t
@@ -22465,7 +22470,7 @@
 ++  home-css
   ^-  tape
   %-  trip
-  '<style>*{scrollbar-width:thin;scrollbar-color:#8887 transparent}::-webkit-scrollbar{width:11px;height:11px}::-webkit-scrollbar-thumb{background:#8886;border-radius:6px;border:3px solid transparent;background-clip:content-box}::-webkit-scrollbar-track{background:transparent}.muted{color:var(--muted,#8a8a8a)}h1{margin:.2rem 0}.apps{display:grid;grid-template-columns:repeat(auto-fit,minmax(15rem,1fr));gap:14px;margin:1.2rem 0}.appcard{display:flex;flex-direction:column;gap:5px;padding:20px;border:1px solid #8886;border-radius:12px;text-decoration:none;color:inherit;background:var(--raised,#8881)}.appcard:hover{border-color:var(--accent,#1a6ed8)}.appcard .ico{font-size:1.7rem;line-height:1}.appcard strong{font-size:1.2rem}.appcard .d{color:var(--muted,#8a8a8a);font-size:.9rem}.quick{display:flex;flex-wrap:wrap;gap:8px;margin:.5rem 0 .3rem}.quick a{padding:6px 12px;border:1px solid #8886;border-radius:8px;text-decoration:none;color:inherit;background:var(--raised,#8881);font-size:.9rem}.quick a:hover{border-color:var(--accent,#1a6ed8)}ul.pglist{list-style:none;padding:0;margin:.4rem 0}ul.pglist li{padding:11px 2px;border-bottom:1px solid #8883;display:flex;justify-content:space-between;align-items:center;gap:12px}ul.pglist a{padding:4px 2px}h2{font-size:1rem;color:var(--muted,#8a8a8a);margin:1.4rem 0 .2rem;text-transform:uppercase;letter-spacing:.03em}.apps{align-items:start}.col{display:flex;flex-direction:column}.qh{font-size:.72rem;text-transform:uppercase;letter-spacing:.05em;color:var(--muted,#8a8a8a);margin:1.1rem 0 .2rem;font-weight:600}ul.qlist{list-style:none;padding:0;margin:0}ul.qlist li{border-bottom:1px solid #8883}ul.qlist a{display:block;padding:9px 6px;text-decoration:none;color:inherit;border-radius:6px}ul.qlist a:hover{background:#8881}.qname{display:block;font-weight:500;color:var(--accent,#1a6ed8)}.qprev{display:block;font-size:.84rem;color:var(--muted,#8a8a8a);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:.05rem}</style>'
+  '<style>*{scrollbar-width:thin;scrollbar-color:#8887 transparent}::-webkit-scrollbar{width:11px;height:11px}::-webkit-scrollbar-thumb{background:#8886;border-radius:6px;border:3px solid transparent;background-clip:content-box}::-webkit-scrollbar-track{background:transparent}.muted{color:var(--muted,#8a8a8a)}h1{margin:.2rem 0}.apps{display:grid;grid-template-columns:repeat(auto-fit,minmax(15rem,1fr));gap:14px;margin:1.2rem 0}.appcard{display:flex;flex-direction:column;gap:5px;padding:20px;border:1px solid #8886;border-radius:12px;text-decoration:none;color:inherit;background:var(--raised,#8881)}.appcard:hover{border-color:var(--accent,#1a6ed8)}.appcard .ico{font-size:1.7rem;line-height:1}.appcard strong{font-size:1.2rem}.appcard .d{color:var(--muted,#8a8a8a);font-size:.9rem}.quick{display:flex;flex-wrap:wrap;gap:8px;margin:.5rem 0 .3rem}.quick a{padding:6px 12px;border:1px solid #8886;border-radius:8px;text-decoration:none;color:inherit;background:var(--raised,#8881);font-size:.9rem}.quick a:hover{border-color:var(--accent,#1a6ed8)}ul.pglist{list-style:none;padding:0;margin:.4rem 0}ul.pglist li{padding:11px 2px;border-bottom:1px solid #8883;display:flex;justify-content:space-between;align-items:center;gap:12px}ul.pglist a{padding:4px 2px}h2{font-size:1rem;color:var(--muted,#8a8a8a);margin:1.4rem 0 .2rem;text-transform:uppercase;letter-spacing:.03em}.apps{align-items:start}.col{display:flex;flex-direction:column}.qh{font-size:.72rem;text-transform:uppercase;letter-spacing:.05em;color:var(--muted,#8a8a8a);margin:1.1rem 0 .2rem;font-weight:600}ul.qlist{list-style:none;padding:0;margin:0}ul.qlist li{border-bottom:1px solid #8883}ul.qlist a{display:block;padding:9px 6px;text-decoration:none;color:inherit;border-radius:6px}ul.qlist a:hover{background:#8881}.qname{display:block;font-weight:500;color:var(--accent,#1a6ed8)}.qprev{display:block;font-size:.84rem;color:var(--muted,#8a8a8a);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:.05rem}@media(pointer:fine) and (min-width:821px){.appcard{padding:14px 16px;border-radius:10px}.quick a{padding:3px 9px;font-size:.82rem;border-radius:6px}}</style>'
 ::  +search-results-html: the omnibar results page. A heading plus a #results
 ::  div filled by client JS that fans out ONE /content-search call per query
 ::  word (the index has no OR, so the client unions the per-term hits and ranks
@@ -22542,7 +22547,7 @@
     ::  light-on-dark: the app's rule is that no control ships with foreign
     ::  widget chrome. The native select arrow is kept (appearance:none with no
     ::  replacement chevron would leave no affordance at all).
-    '<style>.btn{padding:8px 16px;font:inherit;border:1px solid #8886;border-radius:8px;background:transparent;color:inherit;cursor:pointer}.btn:hover{border-color:var(--accent,#1a6ed8)}.btn:disabled{opacity:.5;cursor:default}select,option,input[type=range]{color-scheme:inherit}select{font:inherit;color:inherit;background:transparent;border:1px solid #8886;border-radius:6px;padding:5px 8px;cursor:pointer}select:hover,select:focus{border-color:var(--accent,#1a6ed8);outline:none}input[type=range]{vertical-align:middle;accent-color:var(--accent,#1a6ed8);cursor:pointer}label{color:var(--muted,#8a8a8a)}.bklist{list-style:none;padding:0;margin:.4rem 0}.bklist li{margin:.4rem 0;padding:.5rem .7rem;border:1px solid #8886;border-radius:8px}.bkrow{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin:.4rem 0}.err{color:var(--error,#c0392b)}</style>'
+    '<style>.btn{padding:8px 16px;font:inherit;border:1px solid #8886;border-radius:8px;background:transparent;color:inherit;cursor:pointer}.btn:hover{border-color:var(--accent,#1a6ed8)}.btn:disabled{opacity:.5;cursor:default}select,option,input[type=range]{color-scheme:inherit}select{font:inherit;color:inherit;background:transparent;border:1px solid #8886;border-radius:6px;padding:5px 8px;cursor:pointer}select:hover,select:focus{border-color:var(--accent,#1a6ed8);outline:none}input[type=range]{vertical-align:middle;accent-color:var(--accent,#1a6ed8);cursor:pointer}label{color:var(--muted,#8a8a8a)}.bklist{list-style:none;padding:0;margin:.4rem 0}.bklist li{margin:.4rem 0;padding:.5rem .7rem;border:1px solid #8886;border-radius:8px}.bkrow{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin:.4rem 0}.err{color:var(--error,#c0392b)}@media(pointer:fine) and (min-width:821px){.btn{padding:4px 10px;font-size:.85rem;line-height:1.3;border-radius:6px}select{padding:3px 7px;font-size:.85rem}}</style>'
     ::  the tabs and the shared look: ui-app/settings.js, which the desktop
     ::  manager page loads too (its own copy), so the two surfaces are one.
     ::  Parser-blocking, so its style is in before the body paints.
@@ -22952,7 +22957,7 @@
 ++  marks-css
   ^-  tape
   %-  trip
-  '#bmq{width:100%;padding:8px 10px;font:inherit;border:1px solid #8886;border-radius:8px;background:transparent;color:inherit;margin:.4rem 0 .8rem}.bmgrp li{display:flex;align-items:center;gap:8px}.bmgrp li a{flex:1;min-width:0}.bmops{display:flex;gap:4px;align-items:center}.bmops input{width:8.5em;padding:4px 6px;font:inherit;font-size:.82rem;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit}.bmops button{padding:4px 9px;font:inherit;font-size:.82rem;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit;cursor:pointer}.bmops button:hover{border-color:var(--accent,#1a6ed8)}@media(max-width:520px){.bmgrp li{flex-wrap:wrap}.bmops{margin-left:auto}}'
+  '#bmq{width:100%;padding:8px 10px;font:inherit;border:1px solid #8886;border-radius:8px;background:transparent;color:inherit;margin:.4rem 0 .8rem}.bmgrp li{display:flex;align-items:center;gap:8px}.bmgrp li a{flex:1;min-width:0}.bmops{display:flex;gap:4px;align-items:center}.bmops input{width:8.5em;padding:4px 6px;font:inherit;font-size:.82rem;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit}.bmops button{padding:4px 9px;font:inherit;font-size:.82rem;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit;cursor:pointer}.bmops button:hover{border-color:var(--accent,#1a6ed8)}@media(max-width:520px){.bmgrp li{flex-wrap:wrap}.bmops{margin-left:auto}}@media(pointer:fine) and (min-width:821px){.bmops button{padding:2px 7px;font-size:.78rem;border-radius:5px}.bmops input{padding:2px 6px;font-size:.78rem}}'
 ++  marks-script
   ^-  tape
   %-  trip
@@ -22974,7 +22979,7 @@
 ++  bar-css-bar
   ^-  tape
   %-  trip
-  '.bar{display:flex;gap:6px;padding:8px;border-bottom:1px solid #8884}.bar a.home{display:flex;align-items:center;padding:0 12px;font-size:1.2rem;border:1px solid #8886;border-radius:6px;text-decoration:none;color:inherit}.bar a.home:hover{border-color:var(--accent,#1a6ed8)}.bar a.nav{display:flex;align-items:center;padding:0 11px;font-size:1.05rem;border:1px solid #8886;border-radius:6px;text-decoration:none;color:inherit;white-space:nowrap}.bar a.nav:hover{border-color:var(--accent,#1a6ed8)}'
+  '.gtb-host{flex:none}.gtb-host[data-gtb-sticky="1"]{position:sticky;top:0;z-index:60}.bar{display:flex;gap:6px;padding:8px;border-bottom:1px solid #8884}.bar a.home{display:flex;align-items:center;padding:0 12px;font-size:1.2rem;border:1px solid #8886;border-radius:6px;text-decoration:none;color:inherit}.bar a.home:hover{border-color:var(--accent,#1a6ed8)}.bar a.nav{display:flex;align-items:center;padding:0 11px;font-size:1.05rem;border:1px solid #8886;border-radius:6px;text-decoration:none;color:inherit;white-space:nowrap}.bar a.nav:hover{border-color:var(--accent,#1a6ed8)}'
 ++  bar-css-io
   ^-  tape
   %-  trip
@@ -22987,11 +22992,16 @@
   ^-  tape
   %-  trip
   '.bar{flex-wrap:wrap}.bar input{flex:1 1 100%;order:3}'
+++  bar-css-desktop
+  ^-  tape
+  %-  trip
+  '.bar{gap:4px;padding:5px 8px;align-items:center}.bar input{padding:3px 8px;font-size:.875rem;line-height:1.35;height:28px}.bar button,.bar a.home,.bar a.nav,.bar .eb,.bar .bm{height:28px;padding:0 9px;font-size:.84rem;line-height:1;border-radius:5px;display:inline-flex;align-items:center;justify-content:center}.bar a.home{font-size:.95rem;padding:0 8px}.bar .navb{padding:0 8px;font-size:.9rem}.bar .hamw>button{padding:0 8px;font-size:.95rem}'
 ++  bar-css
   ^-  tape
   ;:  weld
     bar-css-nav  bar-css-bar  bar-css-io  bar-css-safe
     (trip '@media(max-width:520px){')  bar-css-narrow  (trip '}')
+    (trip '@media(pointer:fine) and (min-width:821px){')  bar-css-desktop  (trip '}')
   ==
 ::  +web-css: the reader chrome css. The bar/nav rules come from +bar-css's
 ::  fragments, welded back at their original spots so this is byte-for-byte
@@ -23022,6 +23032,11 @@
     bar-css-narrow
     %-  trip
     'main{padding-top:12px;padding-bottom:12px}'
+    (trip '}')
+    (trip '@media(pointer:fine) and (min-width:821px){')
+    bar-css-desktop
+    %-  trip
+    '.dfollow button{padding:2px 8px;font-size:.82rem;border-radius:5px}.quick a{padding:3px 9px;font-size:.82rem;border-radius:6px}'
     (trip '}')
   ==
 ::  +know-css: styles for the knowledge view (single-quote cord: braces literal).
@@ -23078,6 +23093,7 @@
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">"
     pwa-head
     "<title>"  (esc title)  "</title><style>"  web-css  "</style></head><body>"
+    grubbery-topbar-slot
     "<form class=\"bar\" action=\"/apps/lattice\" method=\"get\">"
     ::  contextual history: enabled only when this tab has somewhere to go
     ::  (+nav-script maintains the per-tab stack). Everything that used to be
@@ -23104,6 +23120,13 @@
   ^-  tape
   %-  trip
   '<span id="orw" hidden></span><script src="/apps/lattice/app/orrery.js" defer></script>'
+::  +grubbery-topbar-slot: host slot and deferred loader for the shared
+::  Grubbery top bar (/apps/grubbery/trinity-bar.js). Stays hidden in
+::  standalone/desktop mode, inside editor iframes, or on older ships.
+++  grubbery-topbar-slot
+  ^-  tape
+  %-  trip
+  '<div id="gtb-host" class="gtb-host" data-gtb-sticky="1" hidden></div><script src="/apps/lattice/app/topbar.js" defer></script>'
 ::  +bm-script: the address bar's bookmark star. It paints from a copy of
 ::  the bookmark urls kept in localStorage, so a page view does not wait on
 ::  a /bookmarks request queued behind the page's own assets on a pier that
@@ -23137,8 +23160,9 @@
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">"
     pwa-head
     "<title>"  (esc title)  "</title><style>"  web-css
-    (trip 'html,body{height:100%}body.bp{display:flex;flex-direction:column;margin:0}.bp main{max-width:none;margin:0;padding:0;flex:1;display:flex}.bp .pf{flex:1;width:100%;border:0}.bar .eb,.bar .bm{display:flex;align-items:center;gap:.3em;padding:0 12px;border:1px solid #8886;border-radius:6px;text-decoration:none;color:inherit;white-space:nowrap;background:transparent;cursor:pointer;font-size:1rem}.bar .eb:hover,.bar .bm:hover{border-color:var(--accent,#1a6ed8)}')
+    (trip 'html,body{height:100%}body.bp{display:flex;flex-direction:column;margin:0}.bp main{max-width:none;margin:0;padding:0;flex:1;display:flex}.bp .pf{flex:1;width:100%;border:0}.bar .eb,.bar .bm{display:flex;align-items:center;gap:.3em;padding:0 12px;border:1px solid #8886;border-radius:6px;text-decoration:none;color:inherit;white-space:nowrap;background:transparent;cursor:pointer;font-size:1rem}.bar .eb:hover,.bar .bm:hover{border-color:var(--accent,#1a6ed8)}@media(pointer:fine) and (min-width:821px){.bar .eb,.bar .bm{height:28px;padding:0 9px;font-size:.84rem;border-radius:5px}}')
     "</style></head><body class=\"bp\">"
+    grubbery-topbar-slot
     "<form class=\"bar\" action=\"/apps/lattice\" method=\"get\">"
     nav-history
     (nav-controls current)

@@ -1076,6 +1076,49 @@ ul.qlist a:hover { background: var(--surface); }
     the whole point is that it is not a claim. */
 .qbadge.unknown  { border-color: #c07000; color: #c07000; }
 
+/* shared Grubbery top bar host (topbar.js): stays hidden in standalone/desktop
+   mode or when Grubbery does not serve trinity-bar.js, adding zero height.
+   No transform/filter/contain on body or .gtb-host so fixed popovers anchor
+   cleanly to the viewport. */
+.gtb-host { flex: none; position: relative; z-index: 60; }
+body.has-gtb { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+body.has-gtb > .ws { flex: 1 1 0; height: auto; min-height: 0; }
+@media (max-width: 820px) {
+  body.has-gtb > .gtb-host { padding-top: env(safe-area-inset-top); background: var(--bg); }
+  body.has-gtb > .ws { padding-top: 0; }
+  body.has-gtb .ws .pane, body.has-gtb .ws.nt #lpane, body.has-gtb .ws.nc #rpane {
+    top: var(--gtb-top, 58px); }
+  body.has-gtb .ws #lpane { top: calc(var(--gtb-top, 58px) + var(--rib)); }
+  body.has-gtb .ribbon { top: var(--gtb-top, 58px); }
+  body.has-gtb .tgroup.gfocus > .fhead { top: var(--gtb-top, 58px); }
+  body.has-gtb .fhlist { top: calc(var(--gtb-top, 58px) + 41px); }
+  body.has-gtb .ws.ldraw #scrim, body.has-gtb .ws.rdraw #scrim { top: var(--gtb-top, 58px); }
+}
+
+/* desktop pointer ergonomics: scale down chunky rectangular buttons on fine-
+   pointer desktop screens while preserving tap-friendly targets on touch
+   devices and narrow mobile viewports. */
+@media (pointer: fine) and (min-width: 821px) {
+  .newcta { height: 28px; padding: 0 9px; gap: 5px; border-radius: 6px; font-size: .8rem; }
+  .newcta.upcta { padding: 0 8px; gap: 4px; }
+  .newcta .ic-plus { width: 14px; height: 14px; }
+  .newcta .ic-upload { width: 14px; height: 14px; }
+  .newcta .ic-down { width: 11px; height: 11px; }
+  .tread button { padding: 2px 8px; font-size: .78rem; }
+  .dtmenu button { padding: 4px 8px; font-size: .82rem; }
+  .lnkcf button { padding: 2px 8px; font-size: .82rem; border-radius: 5px; }
+  .rp button:where(:not(.sbtn)) { padding: 3px 8px; font-size: .82rem; border-radius: 5px; }
+  .rp input { padding: 4px 7px; font-size: .84rem; }
+  .grow-row button { padding: 2px 7px; font-size: .76rem; border-radius: 5px; }
+  .aclbody > .row button, .aclban button { padding: 4px 10px; font-size: .84rem; border-radius: 5px; }
+  .aclbody > .row input, .aclban input { padding: 4px 8px; font-size: .85rem; }
+  .aclcard button { padding: 3px 8px; font-size: .82rem; border-radius: 5px; }
+  .aclcard input { padding: 3px 7px; font-size: .84rem; }
+  .ibtabs button { padding: 2px 8px; font-size: .82rem; border-radius: 5px; }
+  .dlgopt { padding: 6px 10px; font-size: .86rem; border-radius: 5px; }
+  .dlgbtns button { padding: 4px 11px; font-size: .85rem; border-radius: 5px; }
+}
+
 </style>
 <!-- the same served icon the reader uses (and the service worker caches),
      so the tab icon has one source: +icon-svg in app.hoon -->
@@ -1089,6 +1132,7 @@ ul.qlist a:hover { background: var(--surface); }
 <link rel="apple-touch-icon" href="/apps/lattice/apple-touch-icon.png">
 </head>
 <body>
+<div id="gtb-host" class="gtb-host" hidden></div>
 <div class="ws" id="ws">
   <lat-ribbon></lat-ribbon>
   <lat-lpane></lat-lpane>

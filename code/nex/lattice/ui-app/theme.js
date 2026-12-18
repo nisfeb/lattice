@@ -493,6 +493,11 @@
     draw();
   }
 
+  window.latSetThemeMode = (m) => {
+    if (m !== 'light' && m !== 'dark' && m !== 'system') return;
+    st.mode = m;
+    commit();
+  };
   apply(resolve());
   mq.addEventListener('change', tell);
   // another tab (the settings page, usually) changed it

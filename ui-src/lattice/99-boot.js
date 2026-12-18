@@ -75,7 +75,7 @@
     if (window.__latSwReg) window.__latSwReg();
     const ready = { '/apps/lattice/app/vault.js': vaultHook, '/apps/lattice/app/orrery.js': orreryShow };
     for (const u of ['/apps/lattice/app/theme.js', '/apps/lattice/prism.js',
-      '/apps/lattice/app/vault.js', '/apps/lattice/app/orrery.js']) {
+      '/apps/lattice/app/vault.js', '/apps/lattice/app/orrery.js', '/apps/lattice/app/topbar.js']) {
       const s = document.createElement('script');
       s.src = u;
       s.async = false;

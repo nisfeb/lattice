@@ -125,6 +125,10 @@
   #skwrap .skgrid { grid-template-columns: 1fr; grid-auto-rows: max-content; overflow: auto; }
   #skwrap .skside { border-right: 0; border-bottom: 1px solid var(--border-soft); max-height: 40vh; }
   #skwrap input.skin { font-size: 16px; }
+}
+@media (pointer: fine) and (min-width: 821px) {
+  #skwrap .skb { padding: 3px 8px; font-size: .78rem; border-radius: 5px; }
+  #skwrap input.skin { padding: 4px 7px; font-size: .82rem; }
 }`;
 
   function build() {
