@@ -75,3 +75,38 @@ console.log(`built app.js from ${files.length} src files`);
 // carries a copy: this one, byte for byte. CI diffs it like app.js.
 copyFileSync(join(ui, 'settings.js'),
   join(dirname(fileURLToPath(import.meta.url)), '..', 'desktop', 'ui', 'settings.js'));
+
+// pub.js: the standalone consumer publishing and discovery front-end
+// (/apps/lattice/pub), built from ui-src/pub/{core,app}.mjs into one file.
+const pubSrcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'ui-src', 'pub');
+const pubCorePath = join(pubSrcDir, 'core.mjs');
+const pubAppPath = join(pubSrcDir, 'app.mjs');
+if (!existsSync(pubCorePath) || !existsSync(pubAppPath)) {
+  console.error('missing ui-src/pub/{core,app}.mjs');
+  process.exit(1);
+}
+const pubCore = dropComments(readFileSync(pubCorePath, 'utf8'))
+  .replace(/^export\s+(?=(?:async\s+)?(?:function|const|let|var)\b)/gm, '')
+  .trimEnd();
+const pubApp = dropComments(readFileSync(pubAppPath, 'utf8'))
+  .replace(/^import\s+\{[\s\S]*?\}\s+from\s+['"]\.\/core\.mjs['"];?\s*\n?/m, '')
+  .replace(/^export\s+(?=(?:async\s+)?(?:function|const|let|var)\b)/gm, '')
+  .trimEnd();
+writeFileSync(join(ui, 'pub.js'),
+  '/* BUILT FILE — do not edit. Source: ui-src/pub/, build: scripts/build-ui.mjs */\n'
+  + '(function () {\n\'use strict\';\n\n'
+  + '// ── pub/core.mjs ───────────────────────────────────────────────────────\n'
+  + pubCore + '\n\n'
+  + '// ── pub/app.mjs ────────────────────────────────────────────────────────\n'
+  + pubApp + '\n})();\n');
+const pubH = tag('pub.js');
+const pubHtmlPath = join(ui, 'pub.html');
+if (existsSync(pubHtmlPath)) {
+  const pubHtml = readFileSync(pubHtmlPath, 'utf8');
+  const nextHtml = pubHtml.replace(
+    /src="\/apps\/lattice\/pub\/pub\.js(?:\?h=[^"]*)?"/,
+    `src="/apps/lattice/pub/pub.js?h=${pubH}"`,
+  );
+  if (nextHtml !== pubHtml) writeFileSync(pubHtmlPath, nextHtml);
+}
+console.log(`built pub.js (${pubH}) from ui-src/pub/{core,app}.mjs`);
