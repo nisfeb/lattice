@@ -34,9 +34,7 @@
   };
   async function publishTemplateFolder(folder) {
     if (tmplPublishing) return;
-    const share = treeShare(folder);
-    const pub = share === 'shared' || share === 'clearweb';
-    if (!pub && !(await askPublish())) return;
+    if (treeShare(folder) !== 'clearweb' && !(await askPublish())) return;
     tmplPublishing = true;
     tmplPaint();
     stWork('publishing ' + folder + '\u2026');
@@ -44,9 +42,9 @@
     try {
       r = await mutate(api + '/page-share-dir?name=' + encodeURIComponent(folder) + '&mode=clearweb');
       if (!r || !r.ok) { st('publish failed' + await errText(r), false); return; }
-      const fn = nodes.find((n) => !n.page && n.path === folder);
-      if (fn) fn.dshare = 'clearweb';
       await loadTree();
+      const fn = nodes.find((n) => !n.page && n.path === folder);
+      if (fn && fn.dshare !== 'clearweb') fn.dshare = 'clearweb';
       if (curFolder === folder) showShare('clearweb');
       st('published ' + displayPath(folder) + ' at /c/' + folder + '/');
     } finally {
@@ -59,7 +57,7 @@
     const { folder, tmpl } = tmplBanner;
     const active = mode !== 'know' && !grubPath
       && (curFolder === folder || (current && (current === folder || current.startsWith(folder + '/'))));
-    if (!active) { tmplBanner = null; tmplBar.hidden = true; return; }
+    if (!active) { tmplBar.hidden = true; return; }
     const d = $('docarea');
     if (d && !tmplBar.isConnected) d.before(tmplBar);
     const pages = nodes.filter((n) => n.page && n.path.startsWith(folder + '/'));
@@ -94,13 +92,13 @@
     if (hasIndex && (!onIndex || !reading)) {
       tmplBar.append(tmplBtn('Preview site', async () => {
         if (current !== folder + '/index') await openIn('page', folder + '/index');
-        if (typeof setRead === 'function') setRead(true);
+        setRead(true);
       }));
     }
     if (hasWelcome && current !== folder + '/welcome') {
       tmplBar.append(tmplBtn('Edit welcome', async () => {
         await openIn('page', folder + '/welcome');
-        if (typeof setRead === 'function') setRead(false);
+        setRead(false);
       }));
     }
     if (share !== 'clearweb') {
@@ -112,7 +110,7 @@
       tmplBar.append(tmplBtn('Copy web link', () => copyLink(cwUrl(folder + '/'))));
     }
     tmplBar.append(tmplBtn('Folder sharing', async () => {
-      await pickFolder(folder);
+      await pickFolder(folder, { preview: true });
       paneTab('r', 'page');
       paneOpen('r', true);
     }));
@@ -164,13 +162,13 @@
         const isDir = !has(name) && nodes.some((n) => n.page && n.path.startsWith(name + '/'));
         if (has(name)) {
           await openIn('page', name);
-          if (typeof setRead === 'function') setRead(true);
+          setRead(true);
         } else if (has(name + '/index')) {
           await openIn('page', name + '/index');
-          if (typeof setRead === 'function') setRead(true);
+          setRead(true);
           tmplShow(name, tmpl);
         } else if (nodes.some((n) => !n.page && n.path === name)) {
-          await pickFolder(name);
+          await pickFolder(name, { preview: true });
           if (isDir) tmplShow(name, tmpl);
         }
         st('created ' + (rn.dname || name) + ' from ' + tmpl);

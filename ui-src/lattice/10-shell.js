@@ -200,12 +200,14 @@
   // where the segment was fine as typed (so "notes/My Page" -> "/My Page").
   // null when even the slug is empty: there is nothing to name it by.
   const slugSeg = (s) => s.toLowerCase().replace(/[^a-z0-9._~-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '');
+  // strip outer whitespace/slashes and collapse empty segments from stray slashes
+  const normPath = (s) => String(s || '').replace(/^[\s/]+|[\s/]+$/g, '')
+    .split('/').map((x) => x.trim()).filter(Boolean).join('/');
   const realName = (typed) => {
-    const t = String(typed || '').replace(/^[\s/]+|[\s/]+$/g, '');
+    const t = normPath(typed);
     if (!t) return null;
     if (validName(t)) return { name: t, dname: '', dnames: '' };
-    const segs = t.split('/').map((s) => s.trim()).filter(Boolean);
-    if (!segs.length) return null;
+    const segs = t.split('/');
     const slugs = segs.map((s) => (validName(s) ? s : slugSeg(s)));
     const name = slugs.join('/');
     if (!validName(name)) return null;

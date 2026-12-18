@@ -19613,9 +19613,12 @@
   =/  theme-tag=@t
     ?~  tcss  ''
     (crip :(weld "<style>" (style-text:pg u.tcss) "</style>"))
+  =/  link-bridge=@t
+    ?:  eg  ''
+    preview-link-bridge
   =/  body=@t
     ?.  &(preview ?=(%html vmode))  p.res
-    (rap 3 ~[p.res theme-tag preview-scrollbar-css])
+    (rap 3 ~[p.res theme-tag preview-scrollbar-css link-bridge])
   ?:  &(eg ?=(%html vmode))  (send-sandboxed eyre-id (mime-of vmode) body)
   ?:  eg  (send-typed eyre-id 'text/plain; charset=utf-8' 'no-cache' body)
   (send-typed eyre-id (mime-of vmode) 'no-cache' body)
@@ -19623,11 +19626,33 @@
   ^-  @t
   %+  rap  3
   :~  '<style>:root{color-scheme:light dark}html::-webkit-scrollbar{display:none}</style>'
-      ::  height reporter and preview link bridge: the editor sizes the preview
-      ::  frame to its content and scrolls the pane itself; clicks on local
-      ::  clearweb links (/apps/lattice/c/<path>) open that page in the editor
-      ::  so unpublished site previews navigate cleanly instead of 404ing.
-      '<script>(function(){function s(){var d=document.documentElement,b=document.body;parent.postMessage({latPrev:Math.max(d.scrollHeight,b?b.scrollHeight:0)},"*")}addEventListener("load",function(){s();if(document.body)new ResizeObserver(s).observe(document.body)});addEventListener("click",function(e){var a=e.target&&e.target.closest&&e.target.closest("a[href]");if(!a)return;var h=a.getAttribute("href")||"";if(h.indexOf("/apps/lattice/c/")!==0)return;e.preventDefault();var p=h.slice(16).split("?")[0].split("#")[0];while(p.length&&p[p.length-1]==="/")p=p.slice(0,-1);try{p=decodeURIComponent(p)}catch(x){}if(p)parent.postMessage({latOpenPage:p},"*")})})()</script>'
+      ::  height reporter: the editor sizes the preview frame to its content and
+      ::  scrolls the pane itself; the frame's own (light-on-WebKitGTK) bar is
+      ::  hidden above. Same text as previewFit in 60-preview.js, minus the seq.
+      '<script>(function(){function s(){var d=document.documentElement,b=document.body;parent.postMessage({latPrev:Math.max(d.scrollHeight,b?b.scrollHeight:0)},"*")}addEventListener("load",function(){s();if(document.body)new ResizeObserver(s).observe(document.body)})})()</script>'
+  ==
+::  +preview-link-bridge: intercepts unmodified primary clicks on local clearweb
+::  links (/c/<path>) inside an owner's ?preview=1 frame and asks the editor to
+::  open that page so unpublished site previews navigate cleanly instead of
+::  404ing. Uses "*" as targetOrigin because the sandboxed iframe has an opaque
+::  origin; the parent checks e.source === prev.contentWindow and restricts
+::  latOpenPage to folder-index previews. Never injected on peer-written pages.
+++  preview-link-bridge
+  ^-  @t
+  %+  rap  3
+  :~  '<script>(function(){'
+      'var i=location.pathname.indexOf("/f/");'
+      'var pre=(i>=0?location.pathname.slice(0,i):"/apps/lattice")+"/c/";'
+      'addEventListener("click",function(e){'
+      'if(e.defaultPrevented||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;'
+      'var a=e.target&&e.target.closest&&e.target.closest("a[href]");if(!a)return;'
+      'var h=a.getAttribute("href")||"";if(h.indexOf(pre)!==0)return;'
+      'e.preventDefault();'
+      'var p=h.slice(pre.length).split("?")[0].split("#")[0];'
+      'while(p.length&&p[p.length-1]==="/")p=p.slice(0,-1);'
+      'try{p=decodeURIComponent(p)}catch(x){}'
+      'if(p)parent.postMessage({latOpenPage:p},"*")'
+      '})})()</script>'
   ==
 ::  +find-theme: the nearest folder AT or ABOVE pax's parent holding a clearweb
 ::  css `theme` page, so a rendered clearweb page auto-inherits a site theme

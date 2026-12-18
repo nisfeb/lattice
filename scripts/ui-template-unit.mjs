@@ -214,7 +214,7 @@ function makeEl(tag) {
   };
 
   const revealSrc = cut('ui-src/lattice/30-tree.js', /function revealFolder\(path\) \{[\s\S]*?\n {2}\}/, 'revealFolder');
-  const pickSrc = cut('ui-src/lattice/30-tree.js', /async function pickFolder\(path\) \{[\s\S]*?\n {2}\}/, 'pickFolder');
+  const pickSrc = cut('ui-src/lattice/30-tree.js', /async function pickFolder\([\s\S]*?\n {2}\}/, 'pickFolder');
   const tmplSrc = cut('ui-src/lattice/45-templates.js', /let tmplBanner = null;[\s\S]*?^\s{2}\}\n {2}\$\('newtmpl'\)/m, 'tmplBar + newFromTemplate')
     .replace(/\n {2}\$\('newtmpl'\)$/, '');
 
@@ -229,7 +229,6 @@ function makeEl(tag) {
     let dirty = false, autoTimer = 0;
     let nodes = [], current = null, curFolder = null, folderCtx = '', mode = 'pages', grubPath = null, activeTab = { read: false };
     const syncIn = () => { ({ nodes, current, curFolder, folderCtx, mode, grubPath, activeTab } = getState()); };
-    const syncOut = () => { setState({ nodes, current, curFolder, folderCtx, mode, grubPath, activeTab }); };
     const _loadTree = async () => { await loadTree(); syncIn(); };
     const _openIn = async (k, p) => { await openIn(k, p); syncIn(); };
     const _selectFolder = (p) => { selectFolder(p); syncIn(); };
@@ -314,7 +313,7 @@ function makeEl(tag) {
     (t) => 'https://ship.example/apps/lattice/c/' + t,
     async (u) => { copied.push(u); return true; },
     (m) => events.push(['showShare', m]),
-    'that name has nothing to go by — use at least one letter or digit.',
+    'that name has nothing to go by: use at least one letter or digit.',
     () => ({ nodes, current, curFolder, folderCtx, mode, grubPath, activeTab }),
     (s) => { ({ nodes, current, curFolder, folderCtx, mode, grubPath, activeTab } = s); },
   );
@@ -370,29 +369,30 @@ function makeEl(tag) {
   check('Preview site returns to site index in Read mode',
     current === 'projects/my-site/index' && activeTab.read === true);
 
-  // Test 3d: Publish to web confirms, calls page-share-dir clearweb, updates banner with link
-  const pubNodes = () => {
+  // Test 3d: Publish to web confirms (even when widening from Urbit shared),
+  // calls page-share-dir clearweb, and updates banner with link
+  const setFolderShare = (m) => {
     const f = nodes.find((n) => !n.page && n.path === 'projects/my-site');
-    if (f) f.dshare = 'clearweb';
+    if (f) f.dshare = m;
   };
-  const origLoad = mutateHandler;
+  setFolderShare('shared');
+  env.sync();
   mutateHandler = async (url) => {
-    if (url.includes('/page-share-dir')) pubNodes();
+    if (url.includes('/page-share-dir')) setFolderShare('clearweb');
     return { ok: true, status: 200 };
   };
-  // Keep dshare across loadTree reload inside publishTemplateFolder
   const pubBtn = btnByLabel('Publish to web');
-  // Patch loadTree spy via publish click
   const callsBefore = mutateCalls.length;
+  const askBefore = events.filter((e) => e[0] === 'askPublish').length;
   await pubBtn.click();
   const shareCall = mutateCalls.slice(callsBefore).find((u) => u.includes('/page-share-dir'));
   check('Publish to web calls page-share-dir with mode=clearweb',
     !!shareCall && shareCall.includes('name=projects%2Fmy-site') && shareCall.includes('mode=clearweb'),
     String(shareCall));
-  check('Publish to web asks confirmation before going public',
-    events.some((e) => e[0] === 'askPublish'));
+  check('Publish to web asks confirmation when widening from shared to clearweb',
+    events.filter((e) => e[0] === 'askPublish').length === askBefore + 1);
   // Simulate server returning dshare=clearweb in tree after publish
-  pubNodes();
+  setFolderShare('clearweb');
   env.sync();
   check('after publishing, guide bar shows public link and Copy web link button',
     env.tmplBar.textContent.includes('/c/projects/my-site/') && !!btnByLabel('Copy web link'),
@@ -401,21 +401,29 @@ function makeEl(tag) {
   check('Copy web link copies the clearweb folder URL',
     copied[0] === 'https://ship.example/apps/lattice/c/projects/my-site/', JSON.stringify(copied));
 
-  // Test 3e: Folder sharing selects folder, opens right Page panel, and previews folder index
+  // Test 3e: Normal pickFolder preserves Edit mode; Folder sharing passes preview:true
+  activeTab = { read: false };
+  await env.pickFolder('projects/my-site');
+  check('plain pickFolder does not force Edit mode into Read mode', activeTab.read === false);
   await btnByLabel('Folder sharing').click();
-  check('Folder sharing selects the folder and opens the right Page panel',
-    curFolder === 'projects/my-site'
+  check('Folder sharing selects the folder, previews index, and opens the right Page panel',
+    curFolder === 'projects/my-site' && activeTab.read === true
       && events.some((e) => e[0] === 'paneTab' && e[1] === 'r' && e[2] === 'page')
       && events.some((e) => e[0] === 'paneOpen' && e[1] === 'r' && e[2] === true));
-  check('selecting a folder with an index previews the folder index',
-    previewUrls.includes('/apps/lattice/f/projects/my-site/index?preview=1'),
-    JSON.stringify(previewUrls));
 
-  // Test 3f: Navigating outside the folder hides and clears the guide bar
+  // Test 3f: Navigating away hides the bar without losing it on transient switches; Dismiss clears it
   curFolder = null;
   current = 'other/note';
   env.sync();
   check('navigating to another page hides the template guide bar', env.tmplBar.hidden === true);
+  current = 'projects/my-site/index';
+  env.sync();
+  check('returning to the created folder shows the guide bar again', env.tmplBar.hidden === false);
+  const dismissBtn = env.tmplBar.children.find((c) => c && c.tagName === 'BUTTON' && c.getAttribute('aria-label') === 'Dismiss');
+  dismissBtn.click();
+  check('clicking Dismiss permanently clears the guide bar', env.tmplBar.hidden === true);
+  env.sync();
+  check('re-syncing after Dismiss keeps the guide bar hidden', env.tmplBar.hidden === true);
 }
 
 // ── 4. Preview link bridge (60-preview.js) ───────────────────────────────────
@@ -424,15 +432,20 @@ console.log('# preview latOpenPage link bridge');
   const opened = [];
   const prevWin = {};
   let handler = null;
+  let state = { grubPath: null, mode: 'pages', current: 'my-site/index', curFolder: null, curKind: 'index', linked: false };
   const nodes = [
     { page: true, path: 'my-site/welcome' },
     { page: true, path: 'my-site/index' },
   ];
   const msgSrc = cut('ui-src/lattice/60-preview.js', /window\.addEventListener\('message', \(e\) => \{\n {4}if \(!prev \|\| e\.source !== prev\.contentWindow\)[\s\S]*?\n {2}\}\);/, 'preview message handler');
   new Function(
-    'window', 'prev', 'nodes', 'outShow', 'taskFlip', 'openIn',
+    'window', 'prev', 'nodes', 'outShow', 'taskFlip', 'openIn', 'linkOf', 'getState',
     `
     ${cut('ui-src/lattice/10-shell.js', /const validName = [\s\S]*?const wikiTarget = [\s\S]*?\n {2}\};\n/, 'name helpers')}
+    let grubPath, mode, current, curFolder, curKind;
+    const sync = () => { ({ grubPath, mode, current, curFolder, curKind } = getState()); };
+    const _add = window.addEventListener;
+    window.addEventListener = (ev, fn) => _add(ev, (e) => { sync(); fn(e); });
     ${msgSrc}
     `
   )(
@@ -442,16 +455,33 @@ console.log('# preview latOpenPage link bridge');
     () => {},
     () => {},
     (k, p) => opened.push([k, p]),
+    () => (state.linked ? { host: '~nec', path: '/x' } : null),
+    () => state,
   );
 
+  // Allowed on own folder-index preview
   handler({ source: prevWin, data: { latOpenPage: 'my-site/welcome' } });
   handler({ source: prevWin, data: { latOpenPage: 'my-site/' } });
+  // Ignored on unknown, invalid, or foreign source
   handler({ source: prevWin, data: { latOpenPage: 'does-not-exist' } });
   handler({ source: prevWin, data: { latOpenPage: '../etc/passwd' } });
   handler({ source: {}, data: { latOpenPage: 'my-site/welcome' } });
+  // Ignored on non-index HTML pages (prevents peer-written HTML from steering tabs)
+  state = { grubPath: null, mode: 'pages', current: 'shared-html', curFolder: null, curKind: 'html', linked: false };
+  handler({ source: prevWin, data: { latOpenPage: 'my-site/welcome' } });
+  // Ignored on linked foreign pages
+  state = { grubPath: null, mode: 'pages', current: 'my-site/index', curFolder: null, curKind: 'index', linked: true };
+  handler({ source: prevWin, data: { latOpenPage: 'my-site/welcome' } });
+  // Allowed on folder preview (curFolder with !current)
+  state = { grubPath: null, mode: 'pages', current: null, curFolder: 'my-site', curKind: null, linked: false };
+  handler({ source: prevWin, data: { latOpenPage: 'my-site/welcome' } });
 
-  check('latOpenPage opens existing page and folder index, ignores unknown/invalid/foreign messages',
-    JSON.stringify(opened) === JSON.stringify([['page', 'my-site/welcome'], ['page', 'my-site/index']]),
+  check('latOpenPage opens existing page and folder index only on own index/folder previews',
+    JSON.stringify(opened) === JSON.stringify([
+      ['page', 'my-site/welcome'],
+      ['page', 'my-site/index'],
+      ['page', 'my-site/welcome'],
+    ]),
     JSON.stringify(opened));
 }
 

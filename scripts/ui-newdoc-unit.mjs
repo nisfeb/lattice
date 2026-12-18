@@ -404,6 +404,7 @@ console.log('# inline document title renaming and friendly prompt wording');
     fitName: (el, s) => { el.dataset.full = s; el.textContent = s; },
     fitStop: (el) => { delete el.dataset.full; },
     nameable: () => !state.current && state.mode !== 'know' && !state.grubPath && !state.pname.readOnly,
+    normPath: (s) => String(s || '').replace(/^[\s/]+|[\s/]+$/g, '').split('/').map((x) => x.trim()).filter(Boolean).join('/'),
     realName,
     sameDnames: () => false,
     clearTimeout: () => {},

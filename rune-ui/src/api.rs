@@ -4491,11 +4491,16 @@ pub struct RealName {
     pub dnames: String,
 }
 
+/// Strips outer whitespace and slashes from a typed page or template path.
+pub fn trim_name_path(typed: &str) -> &str {
+    typed.trim_matches(|c: char| c.is_whitespace() || c == '/')
+}
+
 /// The web client's rule (`realName`): a valid path is used as it is and
 /// gets no display name. Anything else is made lowercase, with each run of
 /// other characters a hyphen, and the typed text is kept to show.
 pub fn real_name(typed: &str) -> Option<RealName> {
-    let t = typed.trim_matches(|c: char| c.is_whitespace() || c == '/');
+    let t = trim_name_path(typed);
     if t.is_empty() {
         return None;
     }
@@ -7022,7 +7027,7 @@ impl Conn {
     /// Makes a page, or a folder of pages, from a template. One save per
     /// page on the ship, so it is given time.
     pub fn template_new(&self, template: &str, rn: &RealName) -> Result<(), String> {
-        self.call_in(120, "POST", &format!("template-new?template={}&name={}{}", enc(template), enc(&rn.name), rn.query()), Some("")).map(drop).map_err(|e| if e.starts_with("409") { "a page by that name exists".into() } else { e })
+        self.call_in(120, "POST", &format!("template-new?template={}&name={}{}", enc(template), enc(&rn.name), rn.query()), Some("")).map(drop).map_err(|e| if e.starts_with("409") { "a page or folder by that name exists".into() } else { e })
     }
 
     /// Removes one comment.

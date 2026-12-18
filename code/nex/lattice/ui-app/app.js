@@ -956,12 +956,13 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   const validName = (n) => String(n || '').split('/').every(
     (s) => s.length && s !== '.' && s !== '..' && /^[a-z0-9._~-]+$/.test(s));
   const slugSeg = (s) => s.toLowerCase().replace(/[^a-z0-9._~-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '');
+  const normPath = (s) => String(s || '').replace(/^[\s/]+|[\s/]+$/g, '')
+    .split('/').map((x) => x.trim()).filter(Boolean).join('/');
   const realName = (typed) => {
-    const t = String(typed || '').replace(/^[\s/]+|[\s/]+$/g, '');
+    const t = normPath(typed);
     if (!t) return null;
     if (validName(t)) return { name: t, dname: '', dnames: '' };
-    const segs = t.split('/').map((s) => s.trim()).filter(Boolean);
-    if (!segs.length) return null;
+    const segs = t.split('/');
     const slugs = segs.map((s) => (validName(s) ? s : slugSeg(s)));
     const name = slugs.join('/');
     if (!validName(name)) return null;
@@ -1474,9 +1475,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       const picked = dlgKind.value;
       dlgKind.hidden = true;
       if (raw === null) return null;
-      const name = raw.replace(/^[\s/]+|[\s/]+$/g, '');
+      const name = normPath(raw);
       if (!name) return optional ? { name, kind: picked } : null;
-      if (realName(name)) return { name: name.split('/').map((s) => s.trim()).filter(Boolean).join('/'), kind: picked };
+      if (realName(name)) return { name, kind: picked };
       seed = name;
       note = NO_NAME + ' ';
     }
@@ -1487,9 +1488,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     for (;;) {
       const raw = await ask(note + msg, seed, okLabel, selectLeaf);
       if (raw === null) return null;
-      const name = raw.replace(/^[\s/]+|[\s/]+$/g, '');
+      const name = normPath(raw);
       if (!name) return null;
-      if (realName(name)) return name.split('/').map((s) => s.trim()).filter(Boolean).join('/');
+      if (realName(name)) return name;
       seed = name;
       note = NO_NAME + ' ';
     }
@@ -2900,7 +2901,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       done = true;
       const rawTrim = inp.value.trim();
       const rooted = rawTrim.startsWith('/');
-      const raw = rawTrim.replace(/^[\s/]+|[\s/]+$/g, '');
+      const raw = normPath(rawTrim);
       titleEditClose(false);
       if (!sameDoc()) return;
       if (!raw || (!rooted && raw === leaf)) {
@@ -2970,7 +2971,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (on && was) showPreview();
     scadFollow();
     if (window.latVimSetInd) window.latVimSetInd();
-    if (typeof tmplPaint === 'function') tmplPaint();
+    tmplPaint();
   }
   function setRead(on) {
     if (!activeTab || !docFront()) return;
@@ -6682,15 +6683,15 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (row && row.scrollIntoView) row.scrollIntoView({ block: 'nearest' });
   }
 
-  async function pickFolder(path) {
+  async function pickFolder(path, { preview = false } = {}) {
     if (!(await docTab()) || !(await guardDirty())) return;
     dirty = false;
     clearTimeout(autoTimer);
     selectFolder(path);
-    if (nodes.some((n) => n.page && n.path === path + '/index')) {
+    if (preview && nodes.some((n) => n.page && n.path === path + '/index')) {
       const was = !!(activeTab && activeTab.read);
-      if (typeof setRead === 'function') setRead(true);
-      if (was && typeof refreshPreview === 'function') refreshPreview();
+      setRead(true);
+      if (was) refreshPreview();
     }
   }
   function selectFolder(path) {
@@ -8568,9 +8569,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   };
   async function publishTemplateFolder(folder) {
     if (tmplPublishing) return;
-    const share = treeShare(folder);
-    const pub = share === 'shared' || share === 'clearweb';
-    if (!pub && !(await askPublish())) return;
+    if (treeShare(folder) !== 'clearweb' && !(await askPublish())) return;
     tmplPublishing = true;
     tmplPaint();
     stWork('publishing ' + folder + '\u2026');
@@ -8578,9 +8577,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     try {
       r = await mutate(api + '/page-share-dir?name=' + encodeURIComponent(folder) + '&mode=clearweb');
       if (!r || !r.ok) { st('publish failed' + await errText(r), false); return; }
-      const fn = nodes.find((n) => !n.page && n.path === folder);
-      if (fn) fn.dshare = 'clearweb';
       await loadTree();
+      const fn = nodes.find((n) => !n.page && n.path === folder);
+      if (fn && fn.dshare !== 'clearweb') fn.dshare = 'clearweb';
       if (curFolder === folder) showShare('clearweb');
       st('published ' + displayPath(folder) + ' at /c/' + folder + '/');
     } finally {
@@ -8593,7 +8592,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const { folder, tmpl } = tmplBanner;
     const active = mode !== 'know' && !grubPath
       && (curFolder === folder || (current && (current === folder || current.startsWith(folder + '/'))));
-    if (!active) { tmplBanner = null; tmplBar.hidden = true; return; }
+    if (!active) { tmplBar.hidden = true; return; }
     const d = $('docarea');
     if (d && !tmplBar.isConnected) d.before(tmplBar);
     const pages = nodes.filter((n) => n.page && n.path.startsWith(folder + '/'));
@@ -8628,13 +8627,13 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (hasIndex && (!onIndex || !reading)) {
       tmplBar.append(tmplBtn('Preview site', async () => {
         if (current !== folder + '/index') await openIn('page', folder + '/index');
-        if (typeof setRead === 'function') setRead(true);
+        setRead(true);
       }));
     }
     if (hasWelcome && current !== folder + '/welcome') {
       tmplBar.append(tmplBtn('Edit welcome', async () => {
         await openIn('page', folder + '/welcome');
-        if (typeof setRead === 'function') setRead(false);
+        setRead(false);
       }));
     }
     if (share !== 'clearweb') {
@@ -8646,7 +8645,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       tmplBar.append(tmplBtn('Copy web link', () => copyLink(cwUrl(folder + '/'))));
     }
     tmplBar.append(tmplBtn('Folder sharing', async () => {
-      await pickFolder(folder);
+      await pickFolder(folder, { preview: true });
       paneTab('r', 'page');
       paneOpen('r', true);
     }));
@@ -8690,13 +8689,13 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
         const isDir = !has(name) && nodes.some((n) => n.page && n.path.startsWith(name + '/'));
         if (has(name)) {
           await openIn('page', name);
-          if (typeof setRead === 'function') setRead(true);
+          setRead(true);
         } else if (has(name + '/index')) {
           await openIn('page', name + '/index');
-          if (typeof setRead === 'function') setRead(true);
+          setRead(true);
           tmplShow(name, tmpl);
         } else if (nodes.some((n) => !n.page && n.path === name)) {
-          await pickFolder(name);
+          await pickFolder(name, { preview: true });
           if (isDir) tmplShow(name, tmpl);
         }
         st('created ' + (rn.dname || name) + ' from ' + tmpl);
@@ -9455,8 +9454,10 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (m && m.latOutside) outShow(true);
     if (m && Number.isInteger(m.latTask) && m.latTask >= 0) taskFlip(m.latTask, !!m.on, m.h);
     if (m && typeof m.latHeadingY === 'number' && prev.parentNode) prev.parentNode.scrollTop = m.latHeadingY;
-    if (m && typeof m.latOpenPage === 'string') {
-      const p = m.latOpenPage.replace(/^[\s/]+|[\s/]+$/g, '');
+    if (m && typeof m.latOpenPage === 'string' && !grubPath && mode !== 'know'
+      && (!current || !linkOf(current))
+      && (curKind === 'index' || (curFolder && !current))) {
+      const p = normPath(m.latOpenPage);
       if (validName(p)) {
         if (nodes.some((n) => n.page && n.path === p)) openIn('page', p);
         else if (nodes.some((n) => n.page && n.path === p + '/index')) openIn('page', p + '/index');
@@ -9508,7 +9509,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     outShow(false);
     if (document.hidden) return;
     if (previewHidden()) return;
-    if (curFolder) {
+    if (curFolder && !current) {
       if (nodes.some((n) => n.page && n.path === curFolder + '/index')) {
         fitCur = null; prev.style.minHeight = '';
         prevUrl(api + '/f/' + curFolder + '/index?preview=1&t=' + Date.now());

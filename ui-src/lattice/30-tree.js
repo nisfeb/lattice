@@ -664,16 +664,17 @@
 
   // a folder picked by the user: it paints over the editor, so it gets a
   // document tab if a tool is in front, and what is unsaved there goes
-  // through guardDirty first, like any other way off a document
-  async function pickFolder(path) {
+  // through guardDirty first, like any other way off a document. `preview`
+  // switches to Read mode when the folder has an index page (template flow).
+  async function pickFolder(path, { preview = false } = {}) {
     if (!(await docTab()) || !(await guardDirty())) return;
     dirty = false;
     clearTimeout(autoTimer);
     selectFolder(path);
-    if (nodes.some((n) => n.page && n.path === path + '/index')) {
+    if (preview && nodes.some((n) => n.page && n.path === path + '/index')) {
       const was = !!(activeTab && activeTab.read);
-      if (typeof setRead === 'function') setRead(true);
-      if (was && typeof refreshPreview === 'function') refreshPreview();
+      setRead(true);
+      if (was) refreshPreview();
     }
   }
   function selectFolder(path) {

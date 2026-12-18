@@ -179,17 +179,18 @@
     (expect-eq !>(|) !>(?=(^ (find "<b id=v02>" out))))
     (expect-eq !>(&) !>(?=(^ (find "&lt;b id=v02&gt;" out))))
   ==
-::  +folder-index: skips /index and /theme while listing content pages
+::  +folder-index: skips top-level /index and /theme while listing content pages
 ++  test-folder-index-skips-index-and-theme
   =/  deps=(list [path *])
     :~  :-  /page/site
-        `(list entry:pg)`~[[/index %.y] [/theme %.y] [/about %.y] [/welcome %.y]]
+        `(list entry:pg)`~[[/index %.y] [/theme %.y] [/about %.y] [/welcome %.y] [/sub/guide %.y]]
     ==
   =/  r  (folder-index:pg deps /site)
   =/  out=tape  (trip ;;(@t (need dat.r)))
   ;:  weld
     (expect-eq !>(&) !>(?=(^ (find "/site/about\">about</a>" out))))
     (expect-eq !>(&) !>(?=(^ (find "/site/welcome\">welcome</a>" out))))
+    (expect-eq !>(&) !>(?=(^ (find "/site/sub/guide\">sub/guide</a>" out))))
     (expect-eq !>(|) !>(?=(^ (find "/site/index\"" out))))
     (expect-eq !>(|) !>(?=(^ (find "/site/theme\"" out))))
   ==

@@ -16748,7 +16748,7 @@ fn make_from_template(s: &mut App) {
         s.note = "there is no template to start from".into();
         return;
     }
-    let trimmed = name.text.trim_matches(|c: char| c.is_whitespace() || c == '/');
+    let trimmed = api::trim_name_path(&name.text);
     if trimmed.is_empty() {
         s.note = "enter a name".into();
         return;
@@ -16757,8 +16757,10 @@ fn make_from_template(s: &mut App) {
         s.note = "that name has nothing a path can keep".into();
         return;
     };
-    if s.names.contains(&rn.name) || !under(&s.names, &rn.name).is_empty() {
-        s.note = "a page by that name exists".into();
+    let clash = s.names.contains(&rn.name)
+        || (chosen == "site" && ["index", "welcome", "about", "theme"].iter().any(|p| s.names.contains(&format!("{}/{p}", rn.name))));
+    if clash {
+        s.note = "a page or folder by that name exists".into();
         return;
     }
     let chosen = chosen.clone();
@@ -16801,7 +16803,7 @@ fn template_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
     }
     let field = TextInput::new(name).label("Name").placeholder("folder/name").on_edit(|s: &mut App| &mut s.tmpl.as_mut().expect("the template dialog is open").1).on_submit(|s: &mut App, _| make_from_template(s)).build(k).w_full().key("tmpl-name");
     let busy = s.op_req.is_pending();
-    let empty_name = name.text.trim_matches(|c: char| c.is_whitespace() || c == '/').is_empty();
+    let empty_name = api::trim_name_path(&name.text).is_empty();
     let buttons = row()
         .w_full()
         .gap(8.0)
@@ -33716,7 +33718,7 @@ mod tests {
         assert_eq!(s.tmpl.as_ref().map(|t| (t.0.as_str(), t.1.text.as_str())), Some(("note", "notes/note")));
         s.tmpl.as_mut().unwrap().1 = TextEdit::new("budget");
         make_from_template(&mut s);
-        assert!(s.tmpl.is_some() && s.note == "a page by that name exists");
+        assert!(s.tmpl.is_some() && s.note == "a page or folder by that name exists");
         s.tmpl.as_mut().unwrap().1 = TextEdit::new("notes/From Template");
         make_from_template(&mut s);
         let made = api::real_name("notes/From Template").unwrap().name;
@@ -33730,9 +33732,11 @@ mod tests {
         s.tmpl.as_mut().unwrap().1 = TextEdit::new(" / / ");
         make_from_template(&mut s);
         assert!(s.tmpl.is_some() && s.note == "enter a name");
+        s.tmpl.as_mut().unwrap().0 = "site".into();
         s.tmpl.as_mut().unwrap().1 = TextEdit::new("site");
         make_from_template(&mut s);
-        assert!(s.tmpl.is_some() && s.note == "a page by that name exists", "existing folder name is refused");
+        assert!(s.tmpl.is_some() && s.note == "a page or folder by that name exists", "existing site folder target is refused");
+        s.tmpl.as_mut().unwrap().0 = "note".into();
         s.tmpl.as_mut().unwrap().1 = TextEdit::new("notes//My Site");
         make_from_template(&mut s);
         assert!(s.tmpl.is_none() && s.names.contains(&"notes/my-site".to_owned()));

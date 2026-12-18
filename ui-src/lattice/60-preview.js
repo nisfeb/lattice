@@ -372,8 +372,10 @@
     if (m && m.latOutside) outShow(true);
     if (m && Number.isInteger(m.latTask) && m.latTask >= 0) taskFlip(m.latTask, !!m.on, m.h);
     if (m && typeof m.latHeadingY === 'number' && prev.parentNode) prev.parentNode.scrollTop = m.latHeadingY;
-    if (m && typeof m.latOpenPage === 'string') {
-      const p = m.latOpenPage.replace(/^[\s/]+|[\s/]+$/g, '');
+    if (m && typeof m.latOpenPage === 'string' && !grubPath && mode !== 'know'
+      && (!current || !linkOf(current))
+      && (curKind === 'index' || (curFolder && !current))) {
+      const p = normPath(m.latOpenPage);
       if (validName(p)) {
         if (nodes.some((n) => n.page && n.path === p)) openIn('page', p);
         else if (nodes.some((n) => n.page && n.path === p + '/index')) openIn('page', p + '/index');
@@ -448,7 +450,7 @@
     // the code tab hides the preview entirely).
     if (document.hidden) return;
     if (previewHidden()) return;
-    if (curFolder) {
+    if (curFolder && !current) {
       if (nodes.some((n) => n.page && n.path === curFolder + '/index')) {
         fitCur = null; prev.style.minHeight = '';
         prevUrl(api + '/f/' + curFolder + '/index?preview=1&t=' + Date.now());
