@@ -5378,11 +5378,13 @@
     ?~  nm    (send-err eyre-id 400 'missing name')
     ?.  ((sane %tas) u.tmpl)  (send-err eyre-id 400 'bad template')
     ?.  (valid-name u.nm)     (send-err eyre-id 400 'bad name')
-    ;<  ex=?  bind:m
-      (peek-exists:fio (rf up (weld /page (pax-of u.nm)) %code))
-    ?:  ex  (send-err eyre-id 409 'a page by that name exists')
-    ;<  ~  bind:m  (instantiate-template `@tas`u.tmpl (pax-of u.nm))
-    ;<  ~  bind:m  (poke-dnames args (pax-of u.nm))
+    ;<  tdn=view:nexus  bind:m  (peek:fio (rv up (weld /template /[`@tas`u.tmpl])) ~)
+    ?.  ?=([%ball *] tdn)  (send-err eyre-id 404 'template not found')
+    =/  dst=path  (pax-of u.nm)
+    ;<  ex=?  bind:m  (template-collision up ball.tdn dst)
+    ?:  ex  (send-err eyre-id 409 'a page or folder by that name exists')
+    ;<  ~  bind:m  (instantiate-template `@tas`u.tmpl dst)
+    ;<  ~  bind:m  (poke-dnames args dst)
     (send-ok eyre-id)
       [%'POST' %save]
     =/  rel=(unit @t)  (~(get by args) 'path')
@@ -12464,6 +12466,23 @@
   ?.  |(there ?=(^ lk))  (pure:m ~)
   %-  pure:m
   `(crip "{(pax-str pax)} moved to {(pax-str end)}: save it there")
+::  +template-collision: %.y if `to` already holds a page or any target page
+::  of template ball `tb` already exists under /page/`to`.
+::
+++  template-collision
+  |=  [up=@ud tb=ball:tarball to=path]
+  =/  m  (fiber:fiber:nexus ,?)
+  ^-  form:m
+  ;<  ex=?  bind:m  (peek-exists:fio (rf up (weld /page to) %code))
+  ?:  ex  (pure:m %.y)
+  =/  rels=(list path)
+    %+  murn  (collect-tree tb ~)
+    |=([pax=path page=?] ?:(page `pax ~))
+  |-  ^-  form:m
+  ?~  rels  (pure:m %.n)
+  ;<  hit=?  bind:m  (peek-exists:fio (rf up (weld /page (weld to i.rels)) %code))
+  ?:  hit  (pure:m %.y)
+  $(rels t.rels)
 ::  +instantiate-template: create a live page-tree from a template. Runs in a
 ::  REQUEST fiber and pokes one %make PER page (a separate writer transaction
 ::  each), in sorted order, so every page commits before the next and its
@@ -19626,9 +19645,6 @@
   ;<  vmode=view-mode:pg  bind:m  (read-show-mode pdir)
   =/  res=(each @t tang)  (mule |.(;;(@t (sang-noun:tarball sang.dsn))))
   ?:  ?=(%| -.res)  (send-err eyre-id 415 'not servable')
-  =/  body=@t
-    ?.  &(preview ?=(%html vmode))  p.res
-    (cat 3 p.res preview-scrollbar-css)
   ::  an html asset of a page shared for edit gets an opaque origin, as in
   ::  +serve-clearweb. Its js is served as text/plain, which nosniff
   ::  (+send-typed) stops any page from running as a script: a CSP on the
@@ -19637,6 +19653,29 @@
   ;<  eg=?  bind:m
     ?.  ?=(?(%html %js) vmode)  (pure:(fiber:fiber:nexus ,?) |)
     (peer-written pax)
+  ::  in editor preview (?preview=1), inline the nearest theme stylesheet on
+  ::  our own html pages (such as a site folder's index) so the preview matches
+  ::  the published site before it is published. Only folder-index pages get
+  ::  +preview-link-bridge so custom html pages keep normal link navigation.
+  ;<  tcss=(unit @t)  bind:m
+    ?.  &(preview ?=(%html vmode) !eg)  (pure:(fiber:fiber:nexus ,(unit @t)) ~)
+    (find-theme-css pax)
+  ;<  is-idx=?  bind:m
+    ?.  &(preview ?=(%html vmode) !eg)  (pure:(fiber:fiber:nexus ,?) |)
+    ;<  csn=view:nexus  bind:m  (peek:fio (rf up pdir %code) ~)
+    ?.  ?=([%file *] csn)  (pure:(fiber:fiber:nexus ,?) |)
+    =/  cr=(each @t tang)  (mule |.(;;(@t (sang-noun:tarball sang.csn))))
+    ?:  ?=(%| -.cr)  (pure:(fiber:fiber:nexus ,?) |)
+    (pure:(fiber:fiber:nexus ,?) (folder-index-src p.cr pax))
+  =/  theme-tag=@t
+    ?~  tcss  ''
+    (crip :(weld "<style>" (style-text:pg u.tcss) "</style>"))
+  =/  link-bridge=@t
+    ?.  is-idx  ''
+    preview-link-bridge
+  =/  body=@t
+    ?.  &(preview ?=(%html vmode))  p.res
+    (rap 3 ~[p.res theme-tag preview-scrollbar-css link-bridge])
   ?:  &(eg ?=(%html vmode))  (send-sandboxed eyre-id (mime-of vmode) body)
   ?:  eg  (send-typed eyre-id 'text/plain; charset=utf-8' 'no-cache' body)
   (send-typed eyre-id (mime-of vmode) 'no-cache' body)
@@ -19648,6 +19687,29 @@
       ::  scrolls the pane itself; the frame's own (light-on-WebKitGTK) bar is
       ::  hidden above. Same text as previewFit in 60-preview.js, minus the seq.
       '<script>(function(){function s(){var d=document.documentElement,b=document.body;parent.postMessage({latPrev:Math.max(d.scrollHeight,b?b.scrollHeight:0)},"*")}addEventListener("load",function(){s();if(document.body)new ResizeObserver(s).observe(document.body)})})()</script>'
+  ==
+::  +preview-link-bridge: intercepts unmodified primary clicks on local clearweb
+::  links (/c/<path>) inside an owner's ?preview=1 frame and asks the editor to
+::  open that page so unpublished site previews navigate cleanly instead of
+::  404ing. Uses "*" as targetOrigin because the sandboxed iframe has an opaque
+::  origin; the parent checks e.source === prev.contentWindow and restricts
+::  latOpenPage to folder-index previews. Never injected on peer-written pages.
+++  preview-link-bridge
+  ^-  @t
+  %+  rap  3
+  :~  '<script>(function(){'
+      'var i=location.pathname.indexOf("/f/");'
+      'var pre=(i>=0?location.pathname.slice(0,i):"/apps/lattice")+"/c/";'
+      'addEventListener("click",function(e){'
+      'if(e.defaultPrevented||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;'
+      'var a=e.target&&e.target.closest&&e.target.closest("a[href]");if(!a)return;'
+      'var h=a.getAttribute("href")||"";if(h.indexOf(pre)!==0)return;'
+      'e.preventDefault();'
+      'var p=h.slice(pre.length).split("?")[0].split("#")[0];'
+      'while(p.length&&p[p.length-1]==="/")p=p.slice(0,-1);'
+      'try{p=decodeURIComponent(p)}catch(x){}'
+      'if(p)parent.postMessage({latOpenPage:p},"*")'
+      '})})()</script>'
   ==
 ::  +find-theme: the nearest folder AT or ABOVE pax's parent holding a clearweb
 ::  css `theme` page, so a rendered clearweb page auto-inherits a site theme
@@ -19906,6 +19968,10 @@
   =/  tdir=path  (weld /page (weld anc /theme))
   ;<  show=view-mode:pg  bind:m  (read-show-mode tdir)
   ?:  ?=(%css show)
+    ;<  teg=?  bind:m  (peer-written (weld anc /theme))
+    ?:  teg
+      ?~  anc  (pure:m ~)
+      $(anc (snip `path`anc))
     ;<  dsn=view:nexus  bind:m  (peek:fio (rf up tdir %data) ~)
     =/  css=(unit @t)
       ?.  ?=([%file *] dsn)  ~

@@ -372,6 +372,15 @@
     if (m && m.latOutside) outShow(true);
     if (m && Number.isInteger(m.latTask) && m.latTask >= 0) taskFlip(m.latTask, !!m.on, m.h);
     if (m && typeof m.latHeadingY === 'number' && prev.parentNode) prev.parentNode.scrollTop = m.latHeadingY;
+    if (m && typeof m.latOpenPage === 'string' && !grubPath && mode !== 'know'
+      && (!current || !linkOf(current))
+      && (curKind === 'index' || (curFolder && !current))) {
+      const p = normPath(m.latOpenPage);
+      if (validName(p)) {
+        if (nodes.some((n) => n.page && n.path === p)) openIn('page', p);
+        else if (nodes.some((n) => n.page && n.path === p + '/index')) openIn('page', p + '/index');
+      }
+    }
   });
   // the bare document a content kind's local render goes into. `fit` is
   // the height reporter, which only the live preview has.
@@ -441,7 +450,14 @@
     // the code tab hides the preview entirely).
     if (document.hidden) return;
     if (previewHidden()) return;
-    if (CONTENT()) {
+    if (curFolder && !current) {
+      if (nodes.some((n) => n.page && n.path === curFolder + '/index')) {
+        fitCur = null; prev.style.minHeight = '';
+        prevUrl(api + '/f/' + curFolder + '/index?preview=1&t=' + Date.now());
+      } else {
+        prevBlank();
+      }
+    } else if (CONTENT()) {
       // Paint locally FIRST, on every path into this function, not just while
       // typing. The local render used to hang off the input event alone, so
       // typing was instant and everything else — opening a page, switching to
@@ -481,7 +497,7 @@
     const n = prev.cloneNode(false);
     n.removeAttribute('srcdoc'); n.removeAttribute('src'); n.style.minHeight = '';
     prev.replaceWith(n); prev = n; fitCur = null;
-    if (CONTENT() || current || grubPath) refreshPreview(); else prevBlank();
+    if (CONTENT() || current || curFolder || grubPath) refreshPreview(); else prevBlank();
   }
   let localTimer = null;
   src.addEventListener('input', () => {

@@ -4518,11 +4518,16 @@ pub struct RealName {
     pub dnames: String,
 }
 
+/// Strips outer whitespace and slashes from a typed page or template path.
+pub fn trim_name_path(typed: &str) -> &str {
+    typed.trim_matches(|c: char| c.is_whitespace() || c == '/')
+}
+
 /// The web client's rule (`realName`): a valid path is used as it is and
 /// gets no display name. Anything else is made lowercase, with each run of
 /// other characters a hyphen, and the typed text is kept to show.
 pub fn real_name(typed: &str) -> Option<RealName> {
-    let t = typed.trim().trim_matches('/');
+    let t = trim_name_path(typed);
     if t.is_empty() {
         return None;
     }
@@ -4544,8 +4549,11 @@ pub fn real_name(typed: &str) -> Option<RealName> {
         }
         out.trim_matches(|c| c == '-' || c == '.').to_owned()
     };
-    let segs: Vec<&str> = t.split('/').map(str::trim).collect();
-    let slugs: Vec<String> = segs.iter().map(|s| slug(s)).collect();
+    let segs: Vec<&str> = t.split('/').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return None;
+    }
+    let slugs: Vec<String> = segs.iter().map(|s| if valid_name(s) { (*s).to_owned() } else { slug(s) }).collect();
     let name = slugs.join("/");
     if !valid_name(&name) {
         return None;
@@ -7061,7 +7069,7 @@ impl Conn {
     /// Makes a page, or a folder of pages, from a template. One save per
     /// page on the ship, so it is given time.
     pub fn template_new(&self, template: &str, rn: &RealName) -> Result<(), String> {
-        self.call_in(120, "POST", &format!("template-new?template={}&name={}{}", enc(template), enc(&rn.name), rn.query()), Some("")).map(drop).map_err(|e| if e.starts_with("409") { "a page by that name exists".into() } else { e })
+        self.call_in(120, "POST", &format!("template-new?template={}&name={}{}", enc(template), enc(&rn.name), rn.query()), Some("")).map(drop).map_err(|e| if e.starts_with("409") { "a page or folder by that name exists".into() } else { e })
     }
 
     /// Removes one comment.
@@ -8031,7 +8039,11 @@ mod tests {
         assert_eq!(rn("Folder/plain"), own("folder/plain", "", "Folder/"));
         assert_eq!(rn("A - B"), own("a---b", "A - B", "A - B"), "as the web client slugs it, hyphen for hyphen");
         assert_eq!(rn("..Hidden.."), own("hidden", "..Hidden..", "..Hidden.."));
-        assert_eq!((rn(""), rn("///"), rn("!!!"), rn("a//b"), rn("a/../b")), (None, None, None, None, None), "nothing a path can keep");
+        assert_eq!(rn("a//b"), own("a/b", "", ""), "stray slashes collapse cleanly");
+        assert_eq!(rn("a/ /My Site"), own("a/my-site", "My Site", "/My Site"));
+        assert_eq!(rn("/ /site/ /"), own("site", "", ""));
+        assert_eq!((rn(""), rn("///"), rn(" / / "), rn("!!!"), rn("a/../b")), (None, None, None, None, None), "nothing a path can keep");
+        assert!(wiki_target("a//b").is_none() && wiki_target("a/ /b").is_none(), "wikilinks still reject empty segments");
         assert!(valid_name("a.b_c~d-1/x") && !valid_name("A") && !valid_name("a/") && !valid_name("a b") && !valid_name("."));
         let r = real_name("Trips/2026/Barcelona & Back!").unwrap();
         assert_eq!(r.shown(), vec![("trips".to_owned(), "Trips".to_owned()), ("trips/2026/barcelona-back".to_owned(), "Barcelona & Back!".to_owned())]);

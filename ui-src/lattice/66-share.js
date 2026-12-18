@@ -227,6 +227,8 @@
     } else if (m === 'mixed') {
       cwurl.textContent = 'mixed: pages under this folder differ';
     }
+    // tmplPaint is absent when ui-know-share.mjs evaluates showShare in isolation
+    if (typeof tmplPaint === 'function') tmplPaint();
   }
   for (const b of document.querySelectorAll('.share button')) {
     b.onclick = async () => {
