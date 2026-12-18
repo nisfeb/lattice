@@ -2898,12 +2898,13 @@
   ::  compact gemtext->HTML (headings/links/quotes/lists/pre). The full reader's
   ::  link-resolution + bookmark sync can follow.
   ?~  suffix
-    =/  raw=(unit @t)  (~(get by args) 'url')
+    =/  raw=(unit @t)  (nav-url:lu (~(get by args) 'url'))
     ?~  raw
-      ::  authored home first: if the user published an /index page, serve it,
-      ::  else the generated listing. Both keep /pub/index so a publish/delete/
-      ::  edit auto-refreshes the open reader.
-      ;<  home=(unit @t)  bind:m  (read-page-body our our /index)
+      ::  authored home first: if the user published an /index page, serve it
+      ::  by its resolved view-mode, else the built-in default home view. The
+      ::  fallback view has an empty bar and is never a publishable page.
+      ;<  home=(unit [rev=@ud mode=view-mode:pg body=@t])  bind:m
+        (read-page-body-rev our our /index)
       ::  the home view lists recent memories too, so it follows both
       ;<  rv=tape  bind:m  (beacons ~[%rev %know])
       ;<  sb=path  bind:m  self-base
@@ -2912,15 +2913,33 @@
         ;<  bms=bookmarks:lb  bind:m  read-bookmarks
         ;<  kes=(map path know-entry:lk)  bind:m  read-know-map
         =/  khtml=(unit tape)  ?~(kes ~ `(know-quick-html:lkv kes 6))
-        (send-view-long eyre-id (render-page (weld "urb://" (scow %p our)) (keep-url sb "beacon/rev") rv (home-index-html our recent bms khtml)))
-      =/  ttl=tape  (trip (page-title-of u.home 'lattice'))
-      %+  send-view-long  eyre-id
-      (render-page-titled (weld "urb://" (scow %p our)) (keep-url sb "beacon/rev") rv ttl (render-gmi u.home))
+        %+  send-view-long  eyre-id
+        (render-page-bare (home-bar-addr:lu our |) (keep-url sb "beacon/rev") rv (home-index-html our recent bms khtml))
+      =/  canon=tape  (home-bar-addr:lu our &)
+      =/  rk=tape  (keep-url sb "beacon/rev")
+      =/  mode=view-mode:pg  mode.u.home
+      =/  body=@t  body.u.home
+      ;<  oft=(unit @t)  bind:m
+        ?.  &(?=(%html mode) (fodt-rendered body))
+          (pure:(fiber:fiber:nexus ,(unit @t)) ~)
+        (own-fodt-title /index)
+      =/  ttl=tape  (trip ?^(oft u.oft (page-title-of body 'lattice')))
+      ?:  ?=(%gmi mode)
+        ?:  (looks-html:lgmi body)
+          ;<  eg=?  bind:m  (peer-written /index)
+          ;<  vm=view-mode:pg  bind:m  (read-show-mode /page/index)
+          %+  send-view-long  eyre-id
+          (render-browser-page canon body ~ |(eg ?!(?=(%html vm))) rk rv ttl)
+        (send-view-long eyre-id (render-page-titled canon rk rv ttl (render-gmi body)))
+      ?:  ?=(%html mode)
+        ;<  eg=?  bind:m  (peer-written /index)
+        (send-view-long eyre-id (render-browser-page canon body ~ eg rk rv ttl))
+      (send-view-long eyre-id (render-page-titled canon rk rv ttl (preview-inner-in mode body |)))
     =/  ref=(unit referent:lu)  (de-urb:lu u.raw)
     ::  omnibar: input that isn't a urb:// address is a SEARCH query. Serve a
     ::  results page that queries the term index (client-side, via the
     ::  /content-search JSON api, which is built for exactly this fan-out).
-    ?~  ref  (send-view eyre-id (render-page-titled (trip u.raw) "" "" (trip u.raw) (search-results-html u.raw our)))
+    ?~  ref  (send-view eyre-id (render-page-titled-bare (trip u.raw) "" "" (trip u.raw) (search-results-html u.raw our)))
     ?-  -.u.ref
         %tree
       ::  redirect to the /x explorer projection, which renders the node and
@@ -2999,7 +3018,7 @@
           ?~(gix ~ (dir-rows:ls (titles-keys:ls u.gix) rel.u.ref by-date))
         ?^  grows
           (send-folder-index-titled eyre-id ship.u.ref rel.u.ref grows by-date (fall gix ~))
-        (send-view eyre-id (render-page canon "" "" "<p class=\"err\">not published here</p>"))
+        (send-view eyre-id (render-page-bare canon "" "" "<p class=\"err\">not published here</p>"))
       =/  body=@t  body.u.got
       ::  the page's resolved view-mode: the mark it published under (own page:
       ::  from +published-mode; peer: from the keened mark; slow-peek / legacy:
@@ -19009,7 +19028,7 @@
   ;<  sb=path  bind:m  self-base
   =/  pages=tape  :(weld "/apps/lattice/x/" (scow %p our) (spud sb) "/page/")
   =/  htm=@t
-    %:  render-page-titled  canon  ""  ""  "not readable"
+    %:  render-page-titled-bare  canon  ""  ""  "not readable"
       ;:  weld
         (explore-crumbs our pax)
         "<p class=\"err\">lattice is not allowed to read this on your ship. "
@@ -19535,7 +19554,7 @@
 ++  pdf-script
   ^-  tape
   %-  trip
-  '<script>addEventListener("DOMContentLoaded",function(){var a=document.getElementById("hampdf"),u=document.querySelector("form input[name=url]");if(!a||!u||u.value.indexOf("urb://")!==0)return;var f=document.querySelector("iframe.pf"),m=document.querySelector("main");if(!f&&!(m&&m.textContent.trim()))return;a.hidden=false;a.onclick=function(e){e.preventDefault();var go=function(){var o;if(f){o={doc:true,html:f.getAttribute("srcdoc")||""}}else{var c=m.cloneNode(true);c.querySelectorAll("form,button,input,textarea,select,script").forEach(function(x){x.remove()});o={html:c.innerHTML}}o.title=document.title||"page";window.LatPdf.save(o).catch(function(x){alert("PDF: "+x)})};if(window.LatPdf)return go();var s=document.createElement("script");s.src="/apps/lattice/app/pdf.js";s.onload=go;document.head.appendChild(s)}});</script>'
+  '<script>addEventListener("DOMContentLoaded",function(){var a=document.getElementById("hampdf"),u=document.querySelector("form input[name=url]");if(!a||!u||!document.querySelector(".bm")||u.value.indexOf("urb://")!==0)return;var f=document.querySelector("iframe.pf"),m=document.querySelector("main");if(!f&&!(m&&m.textContent.trim()))return;a.hidden=false;a.onclick=function(e){e.preventDefault();var go=function(){var o;if(f){o={doc:true,html:f.getAttribute("srcdoc")||""}}else{var c=m.cloneNode(true);c.querySelectorAll("form,button,input,textarea,select,script").forEach(function(x){x.remove()});o={html:c.innerHTML}}o.title=document.title||"page";window.LatPdf.save(o).catch(function(x){alert("PDF: "+x)})};if(window.LatPdf)return go();var s=document.createElement("script");s.src="/apps/lattice/app/pdf.js";s.onload=go;document.head.appendChild(s)}});</script>'
 ::  +clearweb-bar: the /c/ navigation affordance, in two tiers. EVERYONE
 ::  gets contextual back/forward — pure history traversal, no auth, so an
 ::  anonymous visitor is never stranded on a bare page. The authenticated
@@ -22956,7 +22975,7 @@
 ++  marks-script
   ^-  tape
   %-  trip
-  '<script>document.addEventListener("input",function(e){if(e.target.id!=="bmq")return;var q=e.target.value.toLowerCase();document.querySelectorAll(".bmgrp").forEach(function(g){var vis=0;g.querySelectorAll("li").forEach(function(li){var on=li.dataset.t.toLowerCase().indexOf(q)>=0;li.hidden=!on;if(on)vis++;});g.hidden=!vis;});});document.addEventListener("click",async function(e){var b=e.target.closest("button[data-act]");if(!b)return;e.preventDefault();var u=encodeURIComponent(b.dataset.url);if(b.dataset.act==="del"){if(!confirm("remove this bookmark?"))return;await fetch("/apps/lattice/unbookmark?url="+u,{method:"POST"});}else{var f=b.parentElement.querySelector("input").value.trim();await fetch("/apps/lattice/bookmark-move?url="+u+"&folder="+encodeURIComponent(f),{method:"POST"});}location.reload();});</script>'
+  '<script>document.addEventListener("input",function(e){if(e.target.id!=="bmq")return;var q=e.target.value.toLowerCase();document.querySelectorAll(".bmgrp").forEach(function(g){var vis=0;g.querySelectorAll("li").forEach(function(li){var on=li.dataset.t.toLowerCase().indexOf(q)>=0;li.hidden=!on;if(on)vis++;});g.hidden=!vis;});});document.addEventListener("click",async function(e){var b=e.target.closest("button[data-act]");if(!b)return;e.preventDefault();var raw=b.dataset.url;var u=encodeURIComponent(raw);if(b.dataset.act==="del"){if(!confirm("remove this bookmark?"))return;var r=await fetch("/apps/lattice/unbookmark?url="+u,{method:"POST"});if(r.ok){try{var d=JSON.parse(localStorage.latBm||"null");if(d&&Array.isArray(d.u)){d.u=d.u.filter(function(x){return x!==raw});localStorage.latBm=JSON.stringify(d)}}catch(x){}}}else{var f=b.parentElement.querySelector("input").value.trim();await fetch("/apps/lattice/bookmark-move?url="+u+"&folder="+encodeURIComponent(f),{method:"POST"});}location.reload();});</script>'
 ::  +web-css: minimal reader styling (single-quoted cord so braces are literal).
 ::
 ::  +bar-css: the reader bar's STRUCTURAL rules (.navb/.hamw/#hammenu
@@ -22978,7 +22997,7 @@
 ++  bar-css-io
   ^-  tape
   %-  trip
-  '.bar input{flex:1;padding:6px 8px;font:inherit;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit}.bar button{padding:0 14px;font:inherit;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit;cursor:pointer}.bar button:hover{border-color:var(--accent,#1a6ed8)}'
+  '.bar input{flex:1;padding:6px 8px;font:inherit;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit}.bar button{padding:0 14px;font:inherit;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit;cursor:pointer}.bar button:hover{border-color:var(--accent,#1a6ed8)}.bar button.bm.on{color:var(--accent,#1a6ed8);border-color:var(--accent,#1a6ed8)}.bar button.bm[disabled]{opacity:.35;cursor:default}'
 ++  bar-css-safe
   ^-  tape
   %-  trip
@@ -23041,7 +23060,11 @@
 ++  render-page
   |=  [current=tape keep=tape rev=tape inner=tape]
   ^-  @t
-  (render-page-titled current keep rev "lattice" inner)
+  (render-page-chrome & current keep rev "lattice" inner)
+++  render-page-bare
+  |=  [current=tape keep=tape rev=tape inner=tape]
+  ^-  @t
+  (render-page-chrome | current keep rev "lattice" inner)
 ::  +render-page-titled: +render-page with an explicit tab/history title
 ::  instead of the bare "lattice" fallback.
 ::
@@ -23057,20 +23080,31 @@
     '<style>.bar{position:relative}.omni{position:absolute;left:8px;right:8px;top:100%;z-index:40;background:var(--pop,var(--bg));border:1px solid #8886;border-radius:8px;overflow:hidden;box-shadow:0 6px 24px #0003;max-height:60vh;overflow-y:auto}.omnirow{display:flex;align-items:baseline;gap:.6em;padding:7px 10px;cursor:pointer;border-bottom:1px solid #8882}.omnirow:last-child{border-bottom:0}.omnirow:hover,.omnirow.on{background:var(--accent-tint,#1a6ed822)}.omnisrc{flex:none;font-size:.7rem;padding:1px 6px;border-radius:999px;border:1px solid #8886;opacity:.8}.omnisrc.bookmark{border-color:var(--accent,#1a6ed8);color:var(--accent,#1a6ed8)}.omnittl{flex:none;max-width:38%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.omniurl{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.6;font-size:.85rem}@media(max-width:520px){.omnittl{max-width:50%}.omniurl{display:none}}</style>'
     "<script>"
     %-  trip
-    '(function(){var bar=document.querySelector(".bar");var inp=bar?bar.querySelector("input[name=url]"):null;if(!inp)return;var box=document.createElement("div");box.className="omni";box.hidden=true;bar.appendChild(box);var items=[],sel=-1,timer=null,seq=0;function hide(){box.hidden=true;sel=-1;}function pick(i){if(i<0||i>=items.length)return;inp.value=items[i].url;hide();bar.submit();}function draw(){box.textContent="";if(!items.length){hide();return}items.forEach(function(it,i){var row=document.createElement("div");row.className="omnirow"+(i===sel?" on":"");var b=document.createElement("span");b.className="omnisrc "+it.source;b.textContent=it.source==="bookmark"?"saved":"visited";var t=document.createElement("span");t.className="omnittl";t.textContent=it.title||it.url;var u=document.createElement("span");u.className="omniurl";u.textContent=it.url;row.appendChild(b);row.appendChild(t);row.appendChild(u);row.addEventListener("mousedown",function(e){e.preventDefault();pick(i)});box.appendChild(row);});box.hidden=false;}function fetchSug(){var q=inp.value.trim();var my=++seq;fetch("/apps/lattice/omni-suggest?q="+encodeURIComponent(q)).then(function(r){return r.ok?r.json():{items:[]}}).then(function(j){if(my!==seq)return;items=(j.items||[]);sel=-1;draw();}).catch(function(){if(my===seq){items=[];hide()}});}inp.addEventListener("input",function(){clearTimeout(timer);timer=setTimeout(fetchSug,140)});inp.addEventListener("focus",function(){clearTimeout(timer);timer=setTimeout(fetchSug,140)});inp.addEventListener("blur",function(){setTimeout(hide,120)});inp.addEventListener("keydown",function(e){if(box.hidden)return;if(e.key==="ArrowDown"){e.preventDefault();sel=Math.min(sel+1,items.length-1);draw()}else if(e.key==="ArrowUp"){e.preventDefault();sel=Math.max(sel-1,-1);draw()}else if(e.key==="Enter"){if(sel>=0){e.preventDefault();pick(sel)}}else if(e.key==="Escape"){hide()}});})();'
+    '(function(){var bar=document.querySelector(".bar");var inp=bar?bar.querySelector("input[name=url]"):null;if(!inp)return;var box=document.createElement("div");box.className="omni";box.hidden=true;bar.appendChild(box);var items=[],sel=-1,timer=null,seq=0;function hide(){box.hidden=true;sel=-1;}function pick(i){if(i<0||i>=items.length)return;inp.value=items[i].url;hide();bar.submit();}function draw(){box.textContent="";if(!items.length){hide();return}items.forEach(function(it,i){var row=document.createElement("div");row.className="omnirow"+(i===sel?" on":"");var b=document.createElement("span");b.className="omnisrc "+it.source;b.textContent=it.source==="bookmark"?"saved":"visited";var t=document.createElement("span");t.className="omnittl";t.textContent=it.title||it.url;var u=document.createElement("span");u.className="omniurl";u.textContent=it.url;row.appendChild(b);row.appendChild(t);row.appendChild(u);row.addEventListener("mousedown",function(e){e.preventDefault();pick(i)});box.appendChild(row);});box.hidden=false;}function fetchSug(){var q=inp.value.trim();var my=++seq;fetch("/apps/lattice/omni-suggest?q="+encodeURIComponent(q)).then(function(r){return r.ok?r.json():{items:[]}}).then(function(j){if(my!==seq)return;items=(j.items||[]);sel=-1;draw();}).catch(function(){if(my===seq){items=[];hide()}});}bar.addEventListener("submit",function(e){var v=inp.value.trim();if(!v){e.preventDefault();hide();var qs=location.search||"";var atHome=(location.pathname==="/apps/lattice"||location.pathname==="/apps/lattice/")&&(!qs||(qs.indexOf("?u=")===0&&qs.indexOf("&")<0));if(!atHome)location.href="/apps/lattice";return}if(v!==inp.value)inp.value=v;});inp.addEventListener("input",function(){clearTimeout(timer);timer=setTimeout(fetchSug,140)});inp.addEventListener("focus",function(){clearTimeout(timer);timer=setTimeout(fetchSug,140)});inp.addEventListener("blur",function(){setTimeout(hide,120)});inp.addEventListener("keydown",function(e){if(box.hidden)return;if(e.key==="ArrowDown"){e.preventDefault();sel=Math.min(sel+1,items.length-1);draw()}else if(e.key==="ArrowUp"){e.preventDefault();sel=Math.max(sel-1,-1);draw()}else if(e.key==="Enter"){if(sel>=0){e.preventDefault();pick(sel)}}else if(e.key==="Escape"){hide()}});})();'
     "</script>"
   ==
 ++  render-page-titled
   |=  [current=tape keep=tape rev=tape title=tape inner=tape]
   ^-  @t
-  ::  the star shows whenever the address bar holds a real urb:// address.
-  ::  It was only on the framed browser view before, so most of the Browser
-  ::  (home, published pages, the /x explorer) had no way to bookmark at all.
+  (render-page-chrome & current keep rev title inner)
+++  render-page-titled-bare
+  |=  [current=tape keep=tape rev=tape title=tape inner=tape]
+  ^-  @t
+  (render-page-chrome | current keep rev title inner)
+++  render-page-chrome
+  |=  [real-page=? current=tape keep=tape rev=tape title=tape inner=tape]
+  ^-  @t
+  ::  the star shows only when a real urb:// page is open. Built-in fallback
+  ::  views, error pages, and search results pass real-page=%.n and omit it.
   ::  Hoisted =/ (not inline in the weld): see the fuse-loop trap.
   =/  bmbtn=tape
-    ?.  (has-prefix "urb://" current)  ""
+    ?.  (can-bookmark:lu real-page current)  ""
     %+  weld
-      "<button type=\"button\" class=\"bm\" title=\"Bookmark this page\">&#9734;</button>"
+      ;:  weld
+        "<button type=\"button\" class=\"bm\" data-url=\""
+        (esc current)
+        "\" title=\"Bookmark this page\" aria-label=\"Bookmark this page\" aria-pressed=\"false\">&#9734;</button>"
+      ==
     orrery-slot
   %-  crip
   ;:  weld
@@ -23081,8 +23115,8 @@
     "<form class=\"bar\" action=\"/apps/lattice\" method=\"get\">"
     ::  contextual history: enabled only when this tab has somewhere to go
     ::  (+nav-script maintains the per-tab stack). Everything that used to be
-    ::  a row of nav links lives in the hamburger now — including the editor,
-    ::  the knowledge store, bookmarks and settings — because an authored
+    ::  a row of nav links lives in the hamburger now, including the editor,
+    ::  the knowledge store, bookmarks and settings, because an authored
     ::  /index takes over the home view and the bar is what survives it.
     nav-history
     (nav-controls current)
@@ -23104,17 +23138,16 @@
   ^-  tape
   %-  trip
   '<span id="orw" hidden></span><script src="/apps/lattice/app/orrery.js" defer></script>'
-::  +bm-script: the address bar's bookmark star. It paints from a copy of
-::  the bookmark urls kept in localStorage, so a page view does not wait on
+::  +bm-script: the address bar's bookmark star toggle. It paints from a copy
+::  of the bookmark urls kept in localStorage, so a page view does not wait on
 ::  a /bookmarks request queued behind the page's own assets on a pier that
 ::  serves one request at a time. The copy is refetched after load once it
-::  is ten minutes old. ponytail: a bookmark removed elsewhere can show as
-::  starred for up to ten minutes; bake the state server-side if that
-::  matters.
+::  is ten minutes old. Clicking toggles between POST /bookmark and
+::  POST /unbookmark with icon, class, title, and aria-pressed feedback.
 ::
 ++  bm-script  ^-  tape
   %-  trip
-  '<script>(function(){var b=document.querySelector(".bm");if(!b)return;var K="latBm";function rd(){try{return JSON.parse(localStorage[K]||"null")}catch(x){return null}}function wr(v){try{localStorage[K]=JSON.stringify(v)}catch(x){}}function on(){b.innerHTML="&#9733;";b.title="Bookmarked"}var cu=document.querySelector(".bar input").value;function paint(d){if(d&&cu&&d.u.indexOf(cu)>=0)on()}var c=rd();paint(c);b.onclick=function(){var u=document.querySelector(".bar input").value;if(!u)return;fetch("/apps/lattice/bookmark?url="+encodeURIComponent(u)+"&title="+encodeURIComponent(u),{method:"POST"}).then(function(r){if(r.ok){on();var d=rd();if(d){d.u.push(u);wr(d)}}})};if(c&&Date.now()-c.t<600000)return;addEventListener("load",function(){fetch("/apps/lattice/bookmarks").then(function(r){return r.ok?r.json():null}).then(function(j){if(!j)return;var d={t:Date.now(),u:(j.items||[]).map(function(it){return it.url})};wr(d);paint(d)}).catch(function(x){})})})();</script>'
+  '<script>(function(){var b=document.querySelector(".bm");if(!b)return;var K="latBm";function rd(){try{return JSON.parse(localStorage[K]||"null")}catch(x){return null}}function wr(v){try{localStorage[K]=JSON.stringify(v)}catch(x){}}var cu=b.getAttribute("data-url")||(document.querySelector(".bar input")||{}).value||"";if(cu.indexOf("urb://")!==0){b.disabled=true;b.hidden=true;return}var on=false,busy=false,gen=0;function set(v){on=!!v;b.innerHTML=on?"&#9733;":"&#9734;";b.classList.toggle("on",on);b.setAttribute("aria-pressed",on?"true":"false");var t=on?"Remove bookmark":"Bookmark this page";b.title=t;b.setAttribute("aria-label",t)}function paint(d){if(d&&Array.isArray(d.u))set(d.u.indexOf(cu)>=0)}var c=rd();paint(c);addEventListener("storage",function(e){if(!e.key||e.key===K)paint(rd())});b.onclick=function(){if(busy)return;busy=true;gen++;var next=!on;var ttl=document.title&&document.title!=="lattice"?document.title:cu;var ep=next?"/apps/lattice/bookmark?url="+encodeURIComponent(cu)+"&title="+encodeURIComponent(ttl):"/apps/lattice/unbookmark?url="+encodeURIComponent(cu);b.setAttribute("aria-busy","true");fetch(ep,{method:"POST"}).then(function(r){if(r.ok){set(next);var d=rd();var had=!!(d&&Array.isArray(d.u)&&d.t);var u=d&&Array.isArray(d.u)?d.u.slice():[];if(next){if(u.indexOf(cu)<0)u.push(cu)}else{u=u.filter(function(x){return x!==cu})}wr({t:had?Date.now():0,u:u})}}).catch(function(){}).finally(function(){busy=false;b.removeAttribute("aria-busy")})};if(c&&c.t&&Date.now()-c.t<600000)return;addEventListener("load",function(){var g=gen;fetch("/apps/lattice/bookmarks").then(function(r){return r.ok?r.json():null}).then(function(j){if(!j||g!==gen)return;var d={t:Date.now(),u:(j.items||[]).map(function(it){return it.url})};wr(d);paint(d)}).catch(function(){})})})();</script>'
 ::  +render-browser-page: the browser's page view, the address bar (+ an Edit
 ::  button when `edit` names an editable own page) above the page rendered in a
 ::  viewport-filling iframe, so the page's theme owns its whole document (no
@@ -23131,26 +23164,34 @@
   =/  editbtn=tape
     ?~  edit  ""
     :(weld "<a class=\"eb\" href=\"/apps/lattice/app?name=" (trip u.edit) "\">&#9998; edit</a>")
+  =/  bmbtn=tape
+    ?.  (can-bookmark:lu & current)  ""
+    %+  weld
+      ;:  weld
+        "<button type=\"button\" class=\"bm\" data-url=\""
+        (esc current)
+        "\" title=\"Bookmark this page\" aria-label=\"Bookmark this page\" aria-pressed=\"false\">&#9734;</button>"
+      ==
+    orrery-slot
   %-  crip
   ;:  weld
     "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">"
     pwa-head
     "<title>"  (esc title)  "</title><style>"  web-css
-    (trip 'html,body{height:100%}body.bp{display:flex;flex-direction:column;margin:0}.bp main{max-width:none;margin:0;padding:0;flex:1;display:flex}.bp .pf{flex:1;width:100%;border:0}.bar .eb,.bar .bm{display:flex;align-items:center;gap:.3em;padding:0 12px;border:1px solid #8886;border-radius:6px;text-decoration:none;color:inherit;white-space:nowrap;background:transparent;cursor:pointer;font-size:1rem}.bar .eb:hover,.bar .bm:hover{border-color:var(--accent,#1a6ed8)}')
+    (trip 'html,body{height:100%}body.bp{display:flex;flex-direction:column;margin:0}.bp main{max-width:none;margin:0;padding:0;flex:1;display:flex}.bp .pf{flex:1;width:100%;border:0}.bar .eb,.bar .bm{display:flex;align-items:center;gap:.3em;padding:0 12px;border:1px solid #8886;border-radius:6px;text-decoration:none;color:inherit;white-space:nowrap;background:transparent;cursor:pointer;font-size:1rem}.bar .eb:hover,.bar .bm:hover{border-color:var(--accent,#1a6ed8)}.bar .bm.on{color:var(--accent,#1a6ed8);border-color:var(--accent,#1a6ed8)}.bar .bm[disabled]{opacity:.35;cursor:default}')
     "</style></head><body class=\"bp\">"
     "<form class=\"bar\" action=\"/apps/lattice\" method=\"get\">"
     nav-history
     (nav-controls current)
     editbtn
-    "<button type=\"button\" class=\"bm\" title=\"Bookmark this page\">&#9734;</button>"
-    orrery-slot
+    bmbtn
     nav-hamburger
     "</form>"
     "<main><iframe class=\"pf\""  ?:(sandbox " sandbox=\"\"" "")
     " srcdoc=\""  (esc (trip doc))  "\"></iframe></main>"
-    ::  bookmark button: POST the address-bar url to /bookmark (owner-gated, same
-    ::  origin). single-quote cord so the js braces stay literal.
+    ::  bookmark button: toggle POST /bookmark and /unbookmark (owner-gated,
+    ::  same origin). single-quote cord so the js braces stay literal.
     bm-script
     (sse-script keep rev)  nav-script  busy-script  page-cache-script  sw-register-script
     "</body></html>"

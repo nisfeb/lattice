@@ -367,4 +367,38 @@
     (expect-eq !>(|) !>((valid-utf8:lu `@t`0x80e2)))
     (expect-eq !>(|) !>((valid-utf8:lu `@t`0x98.9ff0)))
   ==
+::  +nav-url: blank/whitespace ?url= normalizes to ~ (stay on home view),
+::  while real queries/addresses have outer whitespace trimmed.
+++  test-nav-url
+  ;:  weld
+    (expect-eq !>(`(unit @t)`~) !>((nav-url:lu ~)))
+    (expect-eq !>(`(unit @t)`~) !>((nav-url:lu `'')))
+    (expect-eq !>(`(unit @t)`~) !>((nav-url:lu `'   \09\0a\0d  ')))
+    (expect-eq !>(`(unit @t)``'urb://~zod/notes') !>((nav-url:lu `'  urb://~zod/notes  ')))
+    (expect-eq !>(`(unit @t)``'hello world') !>((nav-url:lu `' hello world\0a')))
+  ==
+::  +home-bar-addr: the built-in fallback home view never claims urb://~our;
+::  only an authored, published /index page puts urb://~our in the bar.
+++  test-home-bar-addr
+  ;:  weld
+    (expect-eq !>("") !>((home-bar-addr:lu zod |)))
+    (expect-eq !>("urb://~zod") !>((home-bar-addr:lu zod &)))
+  ==
+::  +can-bookmark: only real pages with a valid urb:// address are
+::  bookmarkable. Default home, error pages, and search results are never
+::  bookmarkable even when the bar holds an urb:// string.
+++  test-can-bookmark
+  ;:  weld
+    (expect-eq !>(&) !>((can-bookmark:lu & "urb://~zod")))
+    (expect-eq !>(&) !>((can-bookmark:lu & "urb://~zod/notes/intro")))
+    (expect-eq !>(&) !>((can-bookmark:lu & "urb://~zod/notes/")))
+    (expect-eq !>(&) !>((can-bookmark:lu & "urb://~zod/p/page")))
+    (expect-eq !>(&) !>((can-bookmark:lu & "urb://~zod/t")))
+    (expect-eq !>(|) !>((can-bookmark:lu | "urb://~zod")))
+    (expect-eq !>(|) !>((can-bookmark:lu | "urb://~zod/missing")))
+    (expect-eq !>(|) !>((can-bookmark:lu & "")))
+    (expect-eq !>(|) !>((can-bookmark:lu & "know")))
+    (expect-eq !>(|) !>((can-bookmark:lu & "urb://notaship")))
+    (expect-eq !>(|) !>((can-bookmark:lu & "urb://~zod/x/invalid")))
+  ==
 --

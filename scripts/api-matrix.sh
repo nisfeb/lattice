@@ -494,9 +494,19 @@ has "marks page is searchable"    'id="bmq"'                  "$(G "$B/marks")"
 has "marks page row carries search text" "$P-title"           "$(G "$B/marks")"
 is "bookmarks gated"        403 "$(code "$B/bookmarks")"
 is "marks page gated"       403 "$(code "$B/marks")"
-# the home index has a urb:// address in its bar, so it must offer the star.
-# Settings has no address, so it must not
-has "reader offers the bookmark star" 'class="bm"' "$(G "$B")"
+# real urb:// pages (e.g. the explorer) offer the bookmark star.
+# Non-page views (settings, not-published errors, and the built-in default
+# home view when no /index is published) must not.
+has "reader offers the bookmark star on a real page" 'class="bm"' "$(G "$B/x")"
+HOME_HTML="$(G "$B")"
+if printf '%s' "$HOME_HTML" | grep -qF 'class="apps"'; then
+  hasnt "default home view omits the bookmark star" 'class="bm"' "$HOME_HTML"
+  has "default home view leaves the omnibar empty" 'name="url" value=""' "$HOME_HTML"
+fi
+hasnt "empty ?url= stays off not-published error" 'not published here' "$(G "$B?url=")"
+MISS_HTML="$(G "$B?url=urb%3A%2F%2F$(G "$URL/~/host")%2F$P-no-such-page")"
+has "missing page says not published here" 'not published here' "$MISS_HTML"
+hasnt "no star on not-published error" 'class="bm"' "$MISS_HTML"
 # the marks link must live in the BAR (not only the generated home), because
 # an authored /index replaces the home view entirely
 has "bar links to the bookmark list" 'href="/apps/lattice/marks"' "$(G "$B/settings")"
