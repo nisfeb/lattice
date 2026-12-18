@@ -4893,6 +4893,55 @@
             ['read' b+(is-read:ln sn id i)]
         ==
     ==
+      ::  owner: fast combined inbox payload (held, activity, edit asks) in one
+      ::  pier round-trip so opening Inbox does not serialize three separate
+      ::  reads behind comments-inbox.
+      [%'GET' %inbox]
+    ;<  held=(list [pax=path id=@ta c=comment:lc])  bind:m  notify-held
+    ;<  items=(list [id=@ta i=item:ln])  bind:m  notify-items
+    ;<  sn=seen:ln  bind:m  notify-seen
+    ;<  st=asks:ls  bind:m  (read-asks up)
+    ;<  se=sent:ls  bind:m  (read-sent up)
+    =/  ask-row
+      |=  [k=@t r=ask-req:ls]
+      %-  pairs:enjs:format
+      :~  [k s+(scot %p who.r)]
+          ['path' s+(spat pax.r)]
+          ['name' s+(share-name:ls pax.r)]
+          ['note' s+note.r]
+          ['when' (numb:enjs:format (rise-da-ms when.r))]
+      ==
+    %+  send-json  eyre-id
+    %-  pairs:enjs:format
+    :~  :-  'held'
+        :-  %a
+        %+  turn  held
+        |=  [pax=path id=@ta c=comment:lc]
+        %-  pairs:enjs:format
+        :~  ['page' s+(crip (pax-str pax))]  ['id' s+id]
+            ['author' s+(scot %p author.c)]
+            ['when' (numb:enjs:format (rise-da-ms when.c))]
+            ['body' s+body.c]
+        ==
+        ['unread' (numb:enjs:format (unread:ln sn items))]
+        :-  'items'
+        :-  %a
+        %+  turn  (newest-first:ln items)
+        |=  [id=@ta i=item:ln]
+        %-  pairs:enjs:format
+        :~  ['id' s+id]  ['kind' s+kind.i]
+            ['when' (numb:enjs:format (rise-da-ms when.i))]
+            ['who' s+(scot %p who.i)]  ['host' s+(scot %p host.i)]
+            ['where' s+where.i]  ['post' (numb:enjs:format post.i)]
+            ['title' s+title.i]  ['body' s+body.i]
+            ['read' b+(is-read:ln sn id i)]
+        ==
+        :-  'asks'
+        %-  pairs:enjs:format
+        :~  ['pending' a+(turn pend.st (cury ask-row 'ship'))]
+            ['sent' a+(turn out.se (cury ask-row 'host'))]
+        ==
+    ==
       ::  owner: mark one activity item read (id=), or all of them (all=1)
       [%'POST' %notify-read]
     =/  all=?  =('1' (~(gut by args) 'all' ''))
@@ -19520,7 +19569,7 @@
     "<a href=\"/apps/lattice/rune\">&#9998; editor</a>"
     "<a id=\"hamknow\" href=\"/apps/lattice/know\" hidden>&#9670; knowledge</a>"
     "<a href=\"/apps/lattice/marks\">&#9733; bookmarks</a>"
-    "<a href=\"/apps/lattice/forum\">&#9993; forum</a>"
+    "<a id=\"hamforum\" href=\"/apps/lattice/forum\" hidden>&#9993; forum</a>"
     "<a href=\"/apps/lattice/settings\">&#9881; settings</a>"
     "<a href=\"#\" id=\"hampdf\" hidden>&#8681; export pdf</a>"
     "</div></span>"
@@ -22028,7 +22077,7 @@
 ++  nav-script
   ^-  tape
   %-  trip
-  '<script>(function(){var b=document.getElementById("navb"),f=document.getElementById("navf");var h=document.getElementById("ham"),m=document.getElementById("hammenu");var hk=document.getElementById("hamknow");if(hk){var dh=document.querySelector("[data-has-know]");var dhk=!!(dh&&dh.getAttribute("data-has-know")==="1");if(dh){try{localStorage.latHasKnow=dhk?"1":"0";sessionStorage.latKnowChk="1"}catch(e){}}function sk(){var show=dhk||location.pathname.indexOf("/apps/lattice/know")===0;try{if(localStorage.latShowKnow==="1"||localStorage.latHasKnow==="1")show=true}catch(e){}hk.hidden=!show}sk();addEventListener("storage",function(ev){if(!ev.key||ev.key==="latShowKnow"||ev.key==="latHasKnow")sk()});var kc=null;try{kc=sessionStorage.latKnowChk}catch(e){}if(!dh&&kc!=="1"){addEventListener("load",function(){fetch("/apps/lattice/know-status").then(function(r){return r.ok?r.json():null}).then(function(d){if(!d||typeof d.has_know!=="boolean")return;try{localStorage.latHasKnow=d.has_know?"1":"0";sessionStorage.latKnowChk="1"}catch(e){}sk()}).catch(function(){})})}}if(h&&m){h.addEventListener("click",function(e){e.preventDefault();e.stopPropagation();m.hidden=!m.hidden});document.addEventListener("click",function(){m.hidden=true})}if(!b||!f)return;var ents=[],pos=-1;try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}var prev=+(sessionStorage.latNavPos||-1);var st=history.state&&typeof history.state.latI==="number"?history.state.latI:null;if(st!==null&&st<ents.length){pos=st}else if(prev>=0&&ents[prev]===location.href){pos=prev;history.replaceState({latI:pos},"")}else{ents=ents.slice(0,prev+1);ents.push(location.href);if(ents.length>400){ents=[location.href]}pos=ents.length-1;history.replaceState({latI:pos},"")}try{sessionStorage.latNav=JSON.stringify(ents);sessionStorage.latNavPos=String(pos)}catch(e){}function sync(){var si=history.state&&typeof history.state.latI==="number"?history.state.latI:pos;pos=si;try{sessionStorage.latNavPos=String(pos)}catch(e){}if(pos>0){b.removeAttribute("disabled")}else{b.setAttribute("disabled","")}if(pos<ents.length-1){f.removeAttribute("disabled")}else{f.setAttribute("disabled","")}}sync();window.addEventListener("pageshow",function(ev){if(ev.persisted){try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}sync()}});b.addEventListener("click",function(){history.back()});f.addEventListener("click",function(){history.forward()})})();</script>'
+  '<script>(function(){var b=document.getElementById("navb"),f=document.getElementById("navf");var h=document.getElementById("ham"),m=document.getElementById("hammenu");var hk=document.getElementById("hamknow");if(hk){var dh=document.querySelector("[data-has-know]");var dhk=!!(dh&&dh.getAttribute("data-has-know")==="1");if(dh){try{localStorage.latHasKnow=dhk?"1":"0";sessionStorage.latKnowChk="1"}catch(e){}}function sk(){var show=dhk||location.pathname.indexOf("/apps/lattice/know")===0;try{if(localStorage.latShowKnow==="1"||localStorage.latHasKnow==="1")show=true}catch(e){}hk.hidden=!show}sk();addEventListener("storage",function(ev){if(!ev.key||ev.key==="latShowKnow"||ev.key==="latHasKnow")sk()});var kc=null;try{kc=sessionStorage.latKnowChk}catch(e){}if(!dh&&kc!=="1"){addEventListener("load",function(){fetch("/apps/lattice/know-status").then(function(r){return r.ok?r.json():null}).then(function(d){if(!d||typeof d.has_know!=="boolean")return;try{localStorage.latHasKnow=d.has_know?"1":"0";sessionStorage.latKnowChk="1"}catch(e){}sk()}).catch(function(){})})}}var hf=document.getElementById("hamforum"),hof=document.getElementById("homeforum");if(hf||hof){function sf(){var show=location.pathname.indexOf("/apps/lattice/forum")===0;try{if(localStorage.latShowForum==="1")show=true}catch(e){}if(hf)hf.hidden=!show;if(hof)hof.hidden=!show}sf();addEventListener("storage",function(ev){if(!ev.key||ev.key==="latShowForum")sf()})}if(h&&m){h.addEventListener("click",function(e){e.preventDefault();e.stopPropagation();m.hidden=!m.hidden});document.addEventListener("click",function(){m.hidden=true})}if(!b||!f)return;var ents=[],pos=-1;try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}var prev=+(sessionStorage.latNavPos||-1);var st=history.state&&typeof history.state.latI==="number"?history.state.latI:null;if(st!==null&&st<ents.length){pos=st}else if(prev>=0&&ents[prev]===location.href){pos=prev;history.replaceState({latI:pos},"")}else{ents=ents.slice(0,prev+1);ents.push(location.href);if(ents.length>400){ents=[location.href]}pos=ents.length-1;history.replaceState({latI:pos},"")}try{sessionStorage.latNav=JSON.stringify(ents);sessionStorage.latNavPos=String(pos)}catch(e){}function sync(){var si=history.state&&typeof history.state.latI==="number"?history.state.latI:pos;pos=si;try{sessionStorage.latNavPos=String(pos)}catch(e){}if(pos>0){b.removeAttribute("disabled")}else{b.setAttribute("disabled","")}if(pos<ents.length-1){f.removeAttribute("disabled")}else{f.setAttribute("disabled","")}}sync();window.addEventListener("pageshow",function(ev){if(ev.persisted){try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}sync()}});b.addEventListener("click",function(){history.back()});f.addEventListener("click",function(){history.forward()})})();</script>'
 ::  +busy-script: the reader's loading line, and no second send of a form.
 ::  A link followed or a form sent draws a 2px accent streak along the top
 ::  of the page once the wait has run 180 ms (a quick answer never flashes
@@ -22597,9 +22646,11 @@
     "<p><label for=\"autosave\"><input type=\"checkbox\" id=\"autosave\"> Autosave pages</label> "
     "<span class=\"muted\">pages and memories save two seconds after you stop typing. Off: pages and memories save only when you save them (Ctrl+S, the phone save button, or :w in vim). Closing a tab or leaving the editor asks about unsaved text. App files always wait for Ctrl+S.</span></p>"
     "<p><label for=\"showknow\"><input type=\"checkbox\" id=\"showknow\"> Show Knowledge tab</label> "
-    "<span class=\"muted\">agent memory store and skills in the sidebar.</span></p></section>"
+    "<span class=\"muted\">agent memory store and skills in the sidebar.</span></p>"
+    "<p><label for=\"showforum\"><input type=\"checkbox\" id=\"showforum\"> Show Forum</label> "
+    "<span class=\"muted\">experimental discussion boards in the navigation bar.</span></p></section>"
     %-  trip
-    '<script>(function(){function bind(id,k,on){var e=document.getElementById(id);function rd(){var v=null;try{v=localStorage.getItem(k)}catch(x){}e.checked=on?v!=="0":v==="1"}rd();e.onchange=function(){try{localStorage.setItem(k,e.checked?"1":"0")}catch(x){}};addEventListener("storage",function(ev){if(!ev.key||ev.key===k)rd()})}bind("vimsel","edVim",false);bind("wrapdef","appWrap",true);bind("autosave","latAutosave",true);bind("showknow","latShowKnow",false)})();</script>'
+    '<script>(function(){function bind(id,k,on){var e=document.getElementById(id);function rd(){var v=null;try{v=localStorage.getItem(k)}catch(x){}e.checked=on?v!=="0":v==="1"}rd();e.onchange=function(){try{localStorage.setItem(k,e.checked?"1":"0")}catch(x){}};addEventListener("storage",function(ev){if(!ev.key||ev.key===k)rd()})}bind("vimsel","edVim",false);bind("wrapdef","appWrap",true);bind("autosave","latAutosave",true);bind("showknow","latShowKnow",false);bind("showforum","latShowForum",false)})();</script>'
     ::  publishing: the share dialog (15-dialog.js) skips its question once
     ::  "do not ask again" is ticked, and this is the way back. The button
     ::  shows only while that key is set.
@@ -22820,7 +22871,7 @@
     "<h1>Lattice</h1>"
     "<p class=\"muted\">Programmable pages &amp; published notes &middot; "  ship
     " &middot; <a href=\"/apps/lattice/settings\">settings</a>"
-    " &middot; <a href=\"/apps/lattice/forum\">forum</a></p>"
+    "<span id=\"homeforum\" hidden> &middot; <a href=\"/apps/lattice/forum\">forum</a></span></p>"
     ::  columns: Editor + Recent, Bookmarks, and Knowledge (only when populated).
     apps-open
     "<div class=\"col\">"

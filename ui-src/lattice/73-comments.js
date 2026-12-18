@@ -32,20 +32,29 @@
   });
 
   let inbox = [];
+  let cmGen = 0;
+  let cmLoaded = false;
+  let cmCommentsLoaded = false;
+  let cmCommentsFly = null;
   async function loadComments() {
+    if (cmCommentsFly) return cmCommentsFly;
     const host = $('cmlist');
     if (host && !host.childElementCount) {
       host.className = 'aclempty';
-      host.textContent = 'loading…';
+      host.textContent = 'loading\u2026';
     }
-    let d = null;
-    try {
-      const r = await busyFetch(api + '/comments-inbox');
-      if (!r.ok) { st('comments failed' + await errText(r), false); return; }
-      d = await r.json();
-    } catch { st('comments failed', false); return; }
-    inbox = d.items || [];
-    renderComments(d.total || inbox.length);
+    cmCommentsFly = (async () => {
+      let d = null;
+      try {
+        const r = await busyFetch(api + '/comments-inbox');
+        if (!r.ok) { st('comments failed' + await errText(r), false); return; }
+        d = await r.json();
+      } catch { st('comments failed', false); return; }
+      inbox = d.items || [];
+      cmCommentsLoaded = true;
+      renderComments(d.total || inbox.length);
+    })().finally(() => { cmCommentsFly = null; });
+    return cmCommentsFly;
   }
 
   // The inbox by default. The Comments tab (76-outline.js) passes one
@@ -131,6 +140,7 @@
   // the ship, so every tab and device agrees. Comments: every comment, with
   // remove, as before.
   let ibTab = null;
+  let ibUserPicked = false;
   let held = [];
   let acts = [];
   const ago = (ms) => new Date(ms).toLocaleString();
@@ -149,10 +159,13 @@
     else if (tab === 'act') {
       const n = acts.filter((a) => !a.read).length;
       sum.textContent = n ? n + ' unread' : '';
-    } else renderComments(inbox.length);
+    } else {
+      if (!cmCommentsLoaded && !cmCommentsFly) loadComments();
+      else renderComments(inbox.length);
+    }
   }
   for (const b of document.querySelectorAll('#cmwrap .ibtabs button')) {
-    b.onclick = () => ibShow(b.dataset.ib);
+    b.onclick = () => { ibUserPicked = true; ibShow(b.dataset.ib); };
   }
 
   function ibCard(author, label, onLabel, body, when) {
@@ -194,13 +207,9 @@
     host.textContent = text;
   }
 
-  async function loadHeld() {
-    try {
-      const r = await busyFetch(api + '/held-comments');
-      if (!r.ok) { st('held comments failed' + await errText(r), false); return; }
-      held = (await r.json()).items || [];
-    } catch { st('held comments failed', false); return; }
+  function renderHeld() {
     const host = $('ibheld');
+    if (!host) return;
     host.textContent = '';
     host.className = '';
     if (!held.length) {
@@ -226,6 +235,15 @@
       grid.appendChild(card);
     }
     host.appendChild(grid);
+  }
+
+  async function loadHeld() {
+    try {
+      const r = await busyFetch(api + '/held-comments');
+      if (!r.ok) { st('held comments failed' + await errText(r), false); return; }
+      held = (await r.json()).items || [];
+    } catch { st('held comments failed', false); return; }
+    renderHeld();
   }
 
   // where an activity item points: a page of ours, a thread on a board we
@@ -257,15 +275,9 @@
     return true;
   }
 
-  async function loadActivity() {
-    try {
-      // the asks waiting on us too, so an ask's card offers approve and
-      // deny only while it waits
-      const [r] = await Promise.all([busyFetch(api + '/notify'), loadAsks()]);
-      if (!r.ok) { st('activity failed' + await errText(r), false); return; }
-      acts = (await r.json()).items || [];
-    } catch { st('activity failed', false); return; }
+  function renderActivity() {
     const host = $('ibact');
+    if (!host) return;
     host.textContent = '';
     host.className = '';
     if (!acts.length) {
@@ -293,6 +305,17 @@
       grid.appendChild(card);
     }
     host.appendChild(grid);
+  }
+
+  async function loadActivity() {
+    try {
+      // the asks waiting on us too, so an ask's card offers approve and
+      // deny only while it waits (foreground fetch, never bgFetch)
+      const [r] = await Promise.all([busyFetch(api + '/notify'), loadAsks(false)]);
+      if (!r.ok) { st('activity failed' + await errText(r), false); return; }
+      acts = (await r.json()).items || [];
+    } catch { st('activity failed', false); return; }
+    renderActivity();
   }
   $('ibreadall').onclick = async () => {
     if (!(await markRead('all=1'))) return;
@@ -339,12 +362,47 @@
   // when a read finds more new pages, and marks it read when they are all
   // opened (69x-follow.js), stamping /beacon/notify both times.
 
-  // the inbox's tab came forward (24-tools.js): load all three tabs, and
-  // show Held when something waits there, else Activity
-  const cmLoad = () => {
-    Promise.all([loadHeld(), loadActivity(), loadComments()]).then(() => {
-      ibShow(ibTab || (held.length ? 'held' : 'act'));
-      refreshInboxBadge(true);
-    });
-  };
-  $('cmreload').onclick = cmLoad;
+  // the inbox's tab came forward (24-tools.js): show the active tab at once
+  // (never blank behind slow fetches), load held + activity + asks in one
+  // fast /inbox round-trip (falling back to the split routes on older ships),
+  // update the badge from that answer, and fetch /comments-inbox afterward
+  // so it never blocks Activity or Held on the single-threaded pier.
+  async function cmLoad() {
+    const gen = ++cmGen;
+    if (!cmLoaded) {
+      for (const id of ['ibheld', 'ibact']) {
+        const el = $(id);
+        if (el && !el.childElementCount) ibEmpty(el, 'loading\u2026');
+      }
+    }
+    ibShow(ibUserPicked && ibTab ? ibTab : (held.length ? 'held' : 'act'));
+    let combined = false;
+    try {
+      const r = await busyFetch(api + '/inbox');
+      if (r && r.ok) {
+        const d = await r.json();
+        if (gen !== cmGen) return;
+        held = d.held || [];
+        acts = d.items || [];
+        if (d.asks) {
+          askPend = d.asks.pending || [];
+          askSent = d.asks.sent || [];
+        }
+        renderHeld();
+        renderActivity();
+        renderAsks();
+        combined = true;
+      }
+    } catch {}
+    if (!combined) {
+      await Promise.all([loadHeld(), loadActivity()]);
+      if (gen !== cmGen) return;
+    }
+    cmLoaded = true;
+    ibShow(ibUserPicked && ibTab ? ibTab : (held.length ? 'held' : 'act'));
+    paintUnread(held.length + acts.filter((a) => !a.read).length);
+    badgeAt = Date.now();
+    // fetch all-page comments after the fast primary views have painted
+    loadComments();
+  }
+  $('cmreload').onclick = () => { cmCommentsLoaded = false; cmLoad(); };

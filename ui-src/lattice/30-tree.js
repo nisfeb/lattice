@@ -87,6 +87,9 @@
   // a megabyte, page it or go back to page-tree plus a lazy body cache.
   // the beacon rev the last applied dump was fetched at (see revFresh)
   let treeAt = '';
+  // true once at least one dump has landed from the ship (so an empty tree
+  // is known to be empty rather than not loaded yet)
+  let treeLoaded = false;
   // whether `nodes` carries each page's share mode: a dump with a `since`
   // token does (a share-less node is private). A tree an older ship sent,
   // or one restored from before it did, does not, and absent there means
@@ -147,6 +150,7 @@
     if (typeof d.has_know === 'boolean' && typeof setKnowPopulated === 'function') setKnowPopulated(d.has_know);
     const first = !nodes.length;
     nodes = d.nodes;
+    treeLoaded = true;
     // a page deleted and made again elsewhere comes back at an old rev
     if (scadG) scadG.forget();
     treeShares = typeof d.since === 'string';

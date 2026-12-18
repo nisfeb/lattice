@@ -11,9 +11,9 @@
   const SHARE_KINDS = new Set(['share', 'reshare', 'unshare', 'asked']);
   let askPend = [];
   let askSent = [];
-  async function loadAsks() {
+  async function loadAsks(bg = false) {
     try {
-      const r = await bgFetch(api + '/access-requests');
+      const r = await (bg ? bgFetch : fetch)(api + '/access-requests');
       if (!r.ok) return false;
       const d = await r.json();
       askPend = d.pending || [];
@@ -118,6 +118,8 @@
     host.textContent = '';
     const sum = $('aclreqn');
     if (sum) sum.textContent = askPend.length ? String(askPend.length) : '';
+    const box = $('aclreq');
+    if (box) box.hidden = !askPend.length;
     if (!askPend.length) {
       const p = document.createElement('p');
       p.className = 'aclnote';

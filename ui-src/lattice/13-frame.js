@@ -133,6 +133,22 @@
     knowForced = true;
     syncKnowTab();
   }
+  // Forum stays hidden from the default ribbon until opted in via Settings
+  // (localStorage.latShowForum === '1') or opened directly.
+  let forumForced = false;
+  function forumShown() {
+    if (forumForced) return true;
+    try { if (localStorage.latShowForum === '1') return true; } catch {}
+    return false;
+  }
+  function syncForumBtn() {
+    const b = $('rb-forum');
+    if (b) b.hidden = !forumShown();
+  }
+  function revealForum() {
+    forumForced = true;
+    syncForumBtn();
+  }
   const TABKEY = { l: 'appLTab', r: 'appRTab' };
   const TABDEF = { l: 'files', r: 'page' };
   function paneTab(side, id) {
@@ -211,6 +227,7 @@
       try { knowPopulated = localStorage.latHasKnow === '1'; } catch {}
     }
     if (!e.key || e.key === 'latShowKnow' || e.key === 'latHasKnow') syncKnowTab();
+    if (!e.key || e.key === 'latShowForum') syncForumBtn();
   });
   $('treet').onclick = () => paneOpen('l');
   $('ctlt').onclick = () => paneOpen('r');
@@ -239,14 +256,14 @@
   // Items are registered here by the feature that owns them, never written
   // into the markup, so each one has exactly one home. bottom puts it in the
   // lower group (settings). Each one is also a palette action.
-  function ribbonAdd({ id, icon, name, keys, run, bottom }) {
+  function ribbonAdd({ id, icon, name, keys, run, bottom, when }) {
     const b = tip(document.createElement('button'), name, keys);
     b.type = 'button';
     b.className = 'sbtn';
     b.id = 'rb-' + id;
     b.dataset.rb = id;
     b.dataset.action = id;
-    action({ id, name, home: 'Ribbon', keys, run });
+    action({ id, name, home: 'Ribbon', keys, run, when });
     b.innerHTML = ico(icon);
     b.onclick = (ev) => run(ev);
     document.querySelector('#ribbon ' + (bottom ? '.rbot' : '.rtop')).append(b);
@@ -326,4 +343,8 @@
   }
 
   // for the browser suites, which cannot reach this scope
-  window.latShell = { paneTab, paneOpen, ribbonAdd, drawer, knowShown, syncKnowTab, setKnowPopulated, revealKnow };
+  window.latShell = {
+    paneTab, paneOpen, ribbonAdd, drawer,
+    knowShown, syncKnowTab, setKnowPopulated, revealKnow,
+    forumShown, syncForumBtn, revealForum,
+  };

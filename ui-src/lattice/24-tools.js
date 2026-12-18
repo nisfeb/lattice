@@ -689,18 +689,31 @@
     const d = new Date();
     let key = briefKey(d);
     let found = hasPage(key);
-    // an empty tree has not loaded yet, so the ship says which form exists.
-    // Opening a missing page would leave the tab blank and locked.
-    if (!nodes.length) {
+    // only probe the ship before the first tree dump lands; a new user whose
+    // loaded tree is empty should not pay three sequential 404 round-trips
+    if (!nodes.length && !treeLoaded) {
       for (const k of briefForms(d)) {
         const r = await fetch(api + '/page-source?name=' + encodeURIComponent(k)).catch(() => null);
         if (r && r.ok) { key = k; found = true; break; }
       }
     }
     if (found) return openIn('page', key, { ev });
+    // if an unsaved tab for today's page is already open, focus it
+    const existing = allTabs().find((t) => t.kind === 'page' && !t.key && t.start === key);
+    if (existing) {
+      await tabTo(existing);
+      if (src && src.focus) src.focus();
+      return;
+    }
     await openIn('page', '', { ev });
-    if (activeTab && activeTab.kind === 'page' && !activeTab.key && current === null)
+    if (activeTab && activeTab.kind === 'page' && !activeTab.key && current === null) {
+      activeTab.start = key;
       startNamed(key);
+      history.replaceState(null, '', '/apps/lattice/app?name=' + encodeURIComponent(key));
+      tabsChanged();
+      st("Today's note: " + key + (autosaveOn() ? ' (saves as you write)' : ' (Ctrl+S to save)'));
+      if (src && src.focus) src.focus();
+    }
   }
 
   // ── leaving the editor ───────────────────────────────────────────────────
@@ -821,7 +834,8 @@
 
   // top to bottom, with Settings in the lower group
   ribbonAdd({ id: 'brief', icon: 'cal', name: "Today's page", run: (ev) => openBrief(ev) });
-  ribbonAdd({ id: 'forum', icon: 'forum', name: 'Forum', run: () => toolOpen('forum') });
+  ribbonAdd({ id: 'forum', icon: 'forum', name: 'Forum', run: () => toolOpen('forum'), when: forumShown });
+  syncForumBtn();
   // the unread badge (73-comments.js) and the conflict count
   // (80-conflicts.js) are painted onto these two
   ribbonAdd({ id: 'inbox', icon: 'inbox', name: 'Inbox', run: () => toolOpen('inbox') });

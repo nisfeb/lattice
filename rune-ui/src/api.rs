@@ -464,6 +464,20 @@ impl Group {
         self.peek.iter().map(String::as_str).filter(|p| !p.ends_with("/dir-index")).collect()
     }
 
+    /// Deduplicated path grants (`(path, can_edit)`), merging `visible_peek` and `make`
+    /// so each granted page or folder appears once with its effective level.
+    pub fn merged_grants(&self) -> Vec<(&str, bool)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for p in self.visible_peek().into_iter().chain(self.make.iter().map(String::as_str)) {
+            if seen.insert(p) {
+                let edit = self.make.iter().any(|m| m == p);
+                out.push((p, edit));
+            }
+        }
+        out
+    }
+
     /// Adds a raw ball path grant (`peek`, and `make` when `edit` is true), matching `72-acl.js`.
     pub fn with_path_grant(&self, path: &str, edit: bool) -> Group {
         let p = path.trim();
@@ -923,6 +937,17 @@ impl Notice {
 struct Notices {
     #[serde(default)]
     items: Vec<Notice>,
+}
+
+/// Combined fast inbox response from `GET /apps/lattice/inbox`.
+#[derive(Debug, Default, Deserialize)]
+pub struct InboxFast {
+    #[serde(default)]
+    pub held: Vec<Comment>,
+    #[serde(default)]
+    pub items: Vec<Notice>,
+    #[serde(default)]
+    pub asks: Asks,
 }
 
 /// The inbox's counts: held comet comments and unread notices.
@@ -4306,6 +4331,9 @@ pub struct Prefs {
     /// Whether the Knowledge (agent memory) tab is shown in the sidebar even when empty.
     #[serde(default)]
     pub show_know: bool,
+    /// Whether the experimental Forum button is shown in the ribbon.
+    #[serde(default)]
+    pub show_forum: bool,
     /// Whether Orrery integration is shown when `/apps/orrery` is installed but not yet used.
     #[serde(default)]
     pub show_orrery: bool,
@@ -4356,6 +4384,7 @@ impl Default for Prefs {
             legacy_done: false,
             know_tags_open: true,
             show_know: false,
+            show_forum: false,
             show_orrery: false,
             tile_proxy: String::new(),
             of: String::new(),
@@ -6925,6 +6954,21 @@ impl Conn {
 
     pub fn set_comets(&self, name: &str, mode: &str) -> Result<(), String> {
         self.call("POST", &format!("page-comets?name={}&mode={}", enc(name), enc(mode)), Some("")).map(drop)
+    }
+
+    /// Fast combined inbox payload: held comments, activity notices, and edit
+    /// access requests in a single round-trip (`/inbox`), falling back to the
+    /// split routes on older ships.
+    pub fn inbox_fast(&self) -> Result<InboxFast, String> {
+        if let Ok(raw) = self.call_in(60, "GET", "inbox", None)
+            && let Ok(v) = serde_json::from_str::<InboxFast>(&raw)
+        {
+            return Ok(v);
+        }
+        let held = self.held()?;
+        let items = self.notices()?;
+        let asks = self.asks().unwrap_or_default();
+        Ok(InboxFast { held, items, asks })
     }
 
     /// The activity notices, newest first, each with whether it is read.

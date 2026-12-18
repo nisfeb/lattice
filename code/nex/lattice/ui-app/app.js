@@ -1259,6 +1259,20 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     knowForced = true;
     syncKnowTab();
   }
+  let forumForced = false;
+  function forumShown() {
+    if (forumForced) return true;
+    try { if (localStorage.latShowForum === '1') return true; } catch {}
+    return false;
+  }
+  function syncForumBtn() {
+    const b = $('rb-forum');
+    if (b) b.hidden = !forumShown();
+  }
+  function revealForum() {
+    forumForced = true;
+    syncForumBtn();
+  }
   const TABKEY = { l: 'appLTab', r: 'appRTab' };
   const TABDEF = { l: 'files', r: 'page' };
   function paneTab(side, id) {
@@ -1320,6 +1334,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       try { knowPopulated = localStorage.latHasKnow === '1'; } catch {}
     }
     if (!e.key || e.key === 'latShowKnow' || e.key === 'latHasKnow') syncKnowTab();
+    if (!e.key || e.key === 'latShowForum') syncForumBtn();
   });
   $('treet').onclick = () => paneOpen('l');
   $('ctlt').onclick = () => paneOpen('r');
@@ -1340,14 +1355,14 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     }
   }
 
-  function ribbonAdd({ id, icon, name, keys, run, bottom }) {
+  function ribbonAdd({ id, icon, name, keys, run, bottom, when }) {
     const b = tip(document.createElement('button'), name, keys);
     b.type = 'button';
     b.className = 'sbtn';
     b.id = 'rb-' + id;
     b.dataset.rb = id;
     b.dataset.action = id;
-    action({ id, name, home: 'Ribbon', keys, run });
+    action({ id, name, home: 'Ribbon', keys, run, when });
     b.innerHTML = ico(icon);
     b.onclick = (ev) => run(ev);
     document.querySelector('#ribbon ' + (bottom ? '.rbot' : '.rtop')).append(b);
@@ -1416,7 +1431,11 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       addEventListener(ev, tipHide, true);
   }
 
-  window.latShell = { paneTab, paneOpen, ribbonAdd, drawer, knowShown, syncKnowTab, setKnowPopulated, revealKnow };
+  window.latShell = {
+    paneTab, paneOpen, ribbonAdd, drawer,
+    knowShown, syncKnowTab, setKnowPopulated, revealKnow,
+    forumShown, syncForumBtn, revealForum,
+  };
 
 // ── src/15-dialog.js ──────────────────────────────────────────────────────
   let dlg, dlgMsg, dlgIn, dlgSel, dlgOpts, dlgKind;
@@ -3727,16 +3746,28 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const d = new Date();
     let key = briefKey(d);
     let found = hasPage(key);
-    if (!nodes.length) {
+    if (!nodes.length && !treeLoaded) {
       for (const k of briefForms(d)) {
         const r = await fetch(api + '/page-source?name=' + encodeURIComponent(k)).catch(() => null);
         if (r && r.ok) { key = k; found = true; break; }
       }
     }
     if (found) return openIn('page', key, { ev });
+    const existing = allTabs().find((t) => t.kind === 'page' && !t.key && t.start === key);
+    if (existing) {
+      await tabTo(existing);
+      if (src && src.focus) src.focus();
+      return;
+    }
     await openIn('page', '', { ev });
-    if (activeTab && activeTab.kind === 'page' && !activeTab.key && current === null)
+    if (activeTab && activeTab.kind === 'page' && !activeTab.key && current === null) {
+      activeTab.start = key;
       startNamed(key);
+      history.replaceState(null, '', '/apps/lattice/app?name=' + encodeURIComponent(key));
+      tabsChanged();
+      st("Today's note: " + key + (autosaveOn() ? ' (saves as you write)' : ' (Ctrl+S to save)'));
+      if (src && src.focus) src.focus();
+    }
   }
 
   const leaveThen = (go) => tabSerial(async () => {
@@ -3818,7 +3849,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   let paletteOpen = () => {};
 
   ribbonAdd({ id: 'brief', icon: 'cal', name: "Today's page", run: (ev) => openBrief(ev) });
-  ribbonAdd({ id: 'forum', icon: 'forum', name: 'Forum', run: () => toolOpen('forum') });
+  ribbonAdd({ id: 'forum', icon: 'forum', name: 'Forum', run: () => toolOpen('forum'), when: forumShown });
+  syncForumBtn();
   ribbonAdd({ id: 'inbox', icon: 'inbox', name: 'Inbox', run: () => toolOpen('inbox') });
   ribbonAdd({ id: 'access', icon: 'key', name: 'Access & groups', run: () => toolOpen('access') });
   ribbonAdd({ id: 'conflicts', icon: 'conflict', name: 'Sync conflicts', run: () => toolOpen('conflicts') })
@@ -6253,6 +6285,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     }
   });
   let treeAt = '';
+  let treeLoaded = false;
   let treeShares = false;
   let treeSince = '';
   async function loadTree() {
@@ -6282,6 +6315,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (typeof d.has_know === 'boolean' && typeof setKnowPopulated === 'function') setKnowPopulated(d.has_know);
     const first = !nodes.length;
     nodes = d.nodes;
+    treeLoaded = true;
     if (scadG) scadG.forget();
     treeShares = typeof d.since === 'string';
     treeSince = treeShares ? d.since : '';
@@ -11045,51 +11079,53 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       this.innerHTML = `
 <div class="aclwrap" id="aclwrap" hidden role="region" aria-label="access control">
   <div class="aclbar">
-    <h2>Access control</h2>
+    <h2>Access &amp; sharing</h2>
     <span class="muted" id="aclsum"></span>
     <span class="grow"></span>
     <button id="aclreload" class="ico" title="reload from ship">&#8635;</button>
   </div>
-  <div class="aclbody">
-    <section class="aclreq" id="aclreq" data-action="requests" aria-labelledby="aclreqh">
-      <h4 id="aclreqh">requests <span id="aclreqn" class="muted"></span></h4>
-      <p class="aclnote">Ships that read a page or folder of yours and ask to edit it.
-      Approve shares it with that ship for edit. Its other grants stay as they are.</p>
-      <div id="reqlist" class="aclgrid"></div>
+  <div class="aclbody acl-page">
+    <section class="aclreq aclsec" id="aclreq" hidden data-action="requests" aria-labelledby="aclreqh">
+      <div class="aclsec-h">
+        <h3 id="aclreqh">Edit requests <span id="aclreqn" class="aclbadge"></span></h3>
+        <p class="aclnote">Ships asking to edit a page or folder you shared read-only.</p>
+      </div>
+      <div id="reqlist" class="aclstack"></div>
     </section>
-    <div class="row">
-      <input id="aclnew" placeholder="new group name (e.g. friends)" autocomplete="off">
-      <button id="aclnewbtn">create group</button>
-    </div>
-    <div id="aclgrid" class="aclgrid"></div>
-    <section class="aclold" id="aclold" hidden aria-labelledby="acloldh">
-      <h4 id="acloldh">old sharing groups</h4>
-      <p class="aclnote">These groups were made before lattice kept its own, and
-      your ship now keeps them in its own settings, which lattice cannot change.
-      They still let their ships read what is listed, even after you unshare it
-      here. Your shares themselves are already carried into the groups above.
-      Remove each one on the Peers page once you no longer need it.</p>
+    <section class="aclsec" aria-labelledby="aclgrph">
+      <div class="aclsec-h">
+        <h3 id="aclgrph">Sharing groups</h3>
+        <p class="aclnote">Group ships together to share pages and folders with read or edit access.</p>
+      </div>
+      <div class="row aclcreate">
+        <input id="aclnew" placeholder="New group name (e.g. family, team)" autocomplete="off">
+        <button id="aclnewbtn">Create group</button>
+      </div>
+      <div id="aclgrid" class="aclstack"></div>
+    </section>
+    <section class="aclold aclsec" id="aclold" hidden aria-labelledby="acloldh">
+      <div class="aclsec-h">
+        <h3 id="acloldh">Legacy sharing groups</h3>
+        <p class="aclnote">Older ship-level groups that lattice cannot edit. Your shares are already in the groups above; remove these on the Peers page when no longer needed.</p>
+      </div>
       <div id="acloldlist"></div>
     </section>
-    <section class="aclpub" id="aclpub" data-action="published" aria-labelledby="aclpubh">
-      <h4 id="aclpubh">published pages</h4>
-      <p class="aclnote">Pages anyone can read without a grant. Any ship can read
-      a shared page over Urbit at its urb:// address. Anyone can read a clearweb
-      page in a browser at its https link.</p>
+    <section class="aclpub aclsec" id="aclpub" data-action="published" aria-labelledby="aclpubh">
+      <div class="aclsec-h">
+        <h3 id="aclpubh">Published pages</h3>
+        <p class="aclnote">Pages readable without a private grant (over Urbit or on the web).</p>
+      </div>
       <div id="publist"></div>
     </section>
-    <div class="aclban">
-      <h4>banned ships</h4>
-      <p class="aclnote">A banned ship cannot share anything with you and
-      cannot be granted access — banning revokes what it already had. It does
-      NOT hide pages you have published: those are readable by anyone, so
-      unpublish to stop a read.</p>
+    <details class="aclban aclsec" id="aclbans">
+      <summary class="aclban-sum">Banned ships <span id="aclbann" class="aclbadge" hidden></span></summary>
+      <p class="aclnote">Banning a ship revokes all private group access and blocks future shares. Published pages remain public until unpublished.</p>
       <div class="row">
-        <input id="banship" placeholder="~ship" autocomplete="off" spellcheck="false">
-        <button id="banadd">ban</button>
+        <input id="banship" placeholder="~ship or comets" autocomplete="off" spellcheck="false">
+        <button id="banadd">Ban ship</button>
       </div>
       <div id="banlist" class="chips"></div>
-    </div>
+    </details>
   </div>
   <datalist id="aclpaths"></datalist>
 </div>`;
@@ -11101,7 +11137,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (!permsLoaded) loadPerms(); else renderAcl();
     loadBans();
     renderPublished();
-    loadAsks().then(renderAsks);
+    loadAsks(false).then(renderAsks);
   };
 
   function renderPublished() {
@@ -11131,16 +11167,19 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
         row.className = 'pubrow';
         row.dataset.share = mode;
         row.dataset.page = n.path;
+        const tag = document.createElement('span');
+        tag.className = 'acl-pill ' + (mode === 'clearweb' ? 'acl-pill-web' : 'acl-pill-urb');
+        tag.textContent = mode === 'clearweb' ? 'Web' : 'Urbit';
         const b = tip(document.createElement('button'), 'Copy address');
         b.type = 'button';
         b.className = 'sbtn';
         b.innerHTML = ico('copy');
         if (!u) {
           const m = document.createElement('span');
-          m.className = 'aclnote';
+          m.className = 'aclnote pubmeta';
           m.textContent = n.path + ': ' + urbMissing();
           b.disabled = true;
-          row.append(m, b);
+          row.append(tag, m, b);
           host.appendChild(row);
           continue;
         }
@@ -11155,8 +11194,14 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
             browseIn(api + '?url=' + encodeURIComponent(u));
           };
         }
+        const info = document.createElement('div');
+        info.className = 'pubmeta';
+        const nm = document.createElement('div');
+        nm.className = 'pubname';
+        nm.textContent = n.path;
+        info.append(nm, a);
         b.onclick = () => copyLink(u);
-        row.append(a, b);
+        row.append(tag, info, b);
         host.appendChild(row);
       }
     }
@@ -11169,14 +11214,31 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const dl = $('aclpaths');
     if (!dl) return;
     dl.textContent = '';
-    const base = selfBase;
-    const seen = new Set([base + '/pub', base + '/page']);
-    for (const n of nodes) seen.add(base + '/page/' + n.path);
-    for (const p of seen) {
+    const seen = new Set();
+    for (const n of nodes) seen.add(n.path);
+    for (const p of [...seen].sort()) {
       const o = document.createElement('option');
       o.value = p;
       dl.appendChild(o);
     }
+  }
+  function aclResolvePath(raw) {
+    const v = String(raw || '').trim();
+    if (!v) return '';
+    if (v.startsWith('/') || !selfBase) return v;
+    return selfBase + '/page/' + v.replace(/^\/+/, '');
+  }
+  function aclMergedGrants(g) {
+    const peeks = (g.peek || []).filter((x) => !x.endsWith('/dir-index'));
+    const makes = new Set(g.make || []);
+    const seen = new Set();
+    const out = [];
+    for (const p of [...peeks, ...(g.make || [])]) {
+      if (seen.has(p)) continue;
+      seen.add(p);
+      out.push({ path: p, edit: makes.has(p) });
+    }
+    return out;
   }
 
   function aclChips(host, items, onDel, label) {
@@ -11185,12 +11247,12 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (!items.length) {
       const e = document.createElement('span');
       e.className = 'aclnote';
-      e.textContent = 'none';
+      e.textContent = 'No members yet';
       row.appendChild(e);
     }
     for (const it of items) {
       const a = document.createElement('a');
-      a.textContent = (label ? label(it) : it) + ' ×';
+      a.textContent = (label ? label(it) : it) + ' \u00d7';
       a.title = 'remove ' + it;
       a.onclick = () => onDel(it);
       row.appendChild(a);
@@ -11198,19 +11260,20 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     host.appendChild(row);
   }
 
-  function aclSection(card, label, items, onDel, disp) {
-    const h = document.createElement('h4');
-    h.textContent = label;
-    card.appendChild(h);
-    aclChips(card, items, onDel, disp);
-  }
-
-  function aclHead(g) {
+  function aclHead(g, grants) {
     const head = document.createElement('header');
+    const title = document.createElement('div');
+    title.className = 'aclhead-t';
     const b = document.createElement('b');
     b.textContent = g.name;
+    const meta = document.createElement('span');
+    meta.className = 'aclnote';
+    const sm = g.ships.length ? g.ships.length + ' ship' + (g.ships.length === 1 ? '' : 's') : 'no ships';
+    const gm = grants.length ? grants.length + ' shared item' + (grants.length === 1 ? '' : 's') : 'no pages shared';
+    meta.textContent = sm + ' \u00b7 ' + gm;
+    title.append(b, meta);
     const del = document.createElement('button');
-    del.textContent = 'delete';
+    del.textContent = 'Delete';
     del.className = 'acl-del';
     del.onclick = async () => {
       if (!(await askDanger('delete group ' + g.name + ' and every grant it carries?', 'delete'))) return;
@@ -11219,12 +11282,17 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       if (!r || !r.ok) st('could not delete ' + g.name + await errText(r), false);
       loadPerms();
     };
-    head.appendChild(b); head.appendChild(del);
+    head.append(title, del);
     return head;
   }
 
   function aclShips(card, g) {
-    aclSection(card, 'ships', g.ships, (v) => {
+    const sec = document.createElement('div');
+    sec.className = 'acl-block';
+    const h = document.createElement('h4');
+    h.textContent = 'Members';
+    sec.appendChild(h);
+    aclChips(sec, g.ships, (v) => {
       g.ships = g.ships.filter((x) => x !== v); permSave(g);
     });
     const srow = document.createElement('div');
@@ -11242,24 +11310,77 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     };
     sadd.onclick = addShip;
     sin.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); addShip(); } };
-    srow.appendChild(sin); srow.appendChild(sadd);
-    card.appendChild(srow);
+    srow.append(sin, sadd);
+    sec.appendChild(srow);
+    card.appendChild(sec);
   }
 
-  function aclPathRow(card, g) {
+  function aclGrants(card, g, grants, disp) {
+    const sec = document.createElement('div');
+    sec.className = 'acl-block';
+    const h = document.createElement('h4');
+    h.textContent = 'Shared access';
+    sec.appendChild(h);
+    const list = document.createElement('div');
+    list.className = 'chips acl-grants';
+    if (!grants.length) {
+      const e = document.createElement('span');
+      e.className = 'aclnote';
+      e.textContent = 'Nothing shared with this group yet. Share a page from its Page tab, or grant one below.';
+      list.appendChild(e);
+    }
+    for (const gr of grants) {
+      const pill = document.createElement('span');
+      pill.className = 'acl-grant-chip';
+      const perm = document.createElement('button');
+      perm.type = 'button';
+      perm.className = 'acl-perm ' + (gr.edit ? 'is-edit' : 'is-read');
+      perm.textContent = gr.edit ? 'Edit' : 'Read';
+      perm.title = gr.edit ? 'Switch to read-only' : 'Allow editing';
+      perm.onclick = () => {
+        if (gr.edit) {
+          g.make = g.make.filter((x) => x !== gr.path);
+        } else {
+          if (!g.peek.includes(gr.path)) g.peek.push(gr.path);
+          if (!g.make.includes(gr.path)) g.make.push(gr.path);
+        }
+        permSave(g);
+      };
+      const a = document.createElement('a');
+      a.textContent = disp(gr.path) + ' \u00d7';
+      a.title = 'remove ' + gr.path;
+      a.onclick = () => {
+        g.peek = g.peek.filter((x) => x !== gr.path && x !== gr.path + '/dir-index');
+        g.make = g.make.filter((x) => x !== gr.path);
+        permSave(g);
+      };
+      pill.append(perm, a);
+      list.appendChild(pill);
+    }
+    sec.appendChild(list);
+    aclPathRow(sec, g);
+    card.appendChild(sec);
+  }
+
+  function aclPathRow(host, g) {
+    const det = document.createElement('details');
+    det.className = 'acl-add';
+    const sum = document.createElement('summary');
+    sum.textContent = '+ Grant a page or folder';
+    det.appendChild(sum);
     const prow = document.createElement('div');
     prow.className = 'row';
     const pin = document.createElement('input');
-    pin.placeholder = selfBase + '/pub';
+    pin.placeholder = 'Page or folder name (e.g. notes/todo)';
     pin.setAttribute('list', 'aclpaths');
     pin.autocomplete = 'off';
     const radd = document.createElement('button');
-    radd.textContent = '+read';
+    radd.textContent = 'Add read';
     const eadd = document.createElement('button');
-    eadd.textContent = '+edit';
+    eadd.textContent = 'Add edit';
     const addPath = (edit) => {
-      const v = pin.value.trim();
-      if (!v) { st('enter a path to grant', false); return; }
+      const v = aclResolvePath(pin.value);
+      if (!v) { st('enter a page or folder to grant', false); return; }
       if (!g.peek.includes(v)) g.peek.push(v);           // edit implies read
       if (edit && !g.make.includes(v)) g.make.push(v);
       permSave(g);
@@ -11267,46 +11388,43 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     };
     radd.onclick = () => addPath(false);
     eadd.onclick = () => addPath(true);
-    prow.appendChild(pin); prow.appendChild(radd); prow.appendChild(eadd);
-    card.appendChild(prow);
+    pin.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); addPath(false); } };
+    prow.append(pin, radd, eadd);
+    det.appendChild(prow);
+    host.appendChild(det);
   }
 
   function aclReadOnlyNote(card, g) {
     if (!(g.poke && g.poke.length) && !g.opaque) return;
-    const h = document.createElement('h4');
-    h.textContent = 'not editable here';
-    card.appendChild(h);
-    const m = document.createElement('div');
-    m.className = 'aclnote';
     const parts = [];
     if (g.poke && g.poke.length) parts.push(g.poke.length + ' poke grant(s)');
     if (g.opaque) parts.push(g.opaque + ' advanced rule(s)');
-    m.textContent = parts.join(' + ') +
-      ' — preserved exactly as they are on every save. Poke grants eval' +
-      ' power, so they stay a dojo-level act.';
-    card.appendChild(m);
+    const det = document.createElement('details');
+    det.className = 'acl-ro';
+    const sum = document.createElement('summary');
+    sum.className = 'aclnote';
+    sum.textContent = 'Advanced ship rules: ' + parts.join(' + ') + ' (preserved automatically)';
+    det.appendChild(sum);
+    const m = document.createElement('div');
+    m.className = 'aclnote';
+    m.textContent = 'Preserved verbatim on every save. Poke grants eval power, so they stay a dojo-level act.';
+    det.appendChild(m);
     if (g.poke && g.poke.length) {
       const l = document.createElement('div');
       l.className = 'aclnote';
       l.textContent = g.poke.join(', ');
-      card.appendChild(l);
+      det.appendChild(l);
     }
+    card.appendChild(det);
   }
 
   function aclCard(g, disp) {
     const card = document.createElement('div');
     card.className = 'aclcard';
-    card.appendChild(aclHead(g));
+    const grants = aclMergedGrants(g);
+    card.appendChild(aclHead(g, grants));
     aclShips(card, g);
-    aclSection(card, 'read', g.peek.filter((x) => !x.endsWith('/dir-index')), (v) => {
-      g.peek = g.peek.filter((x) => x !== v && x !== v + '/dir-index');
-      g.make = g.make.filter((x) => x !== v);
-      permSave(g);
-    }, disp);
-    aclSection(card, 'edit', g.make, (v) => {
-      g.make = g.make.filter((x) => x !== v); permSave(g);
-    }, disp);
-    aclPathRow(card, g);
+    aclGrants(card, g, grants, disp);
     aclReadOnlyNote(card, g);
     return card;
   }
@@ -11365,10 +11483,14 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const host = $('banlist');
     if (!host) return;
     host.textContent = '';
+    const bn = $('aclbann');
+    if (bn) { bn.textContent = String(banned.length); bn.hidden = !banned.length; }
+    const det = $('aclbans');
+    if (det && banned.length) det.open = true;
     if (!banned.length) {
       const e = document.createElement('span');
       e.className = 'aclnote';
-      e.textContent = 'nobody is banned.';
+      e.textContent = 'No ships are banned.';
       host.appendChild(e);
       return;
     }
@@ -11442,20 +11564,29 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   });
 
   let inbox = [];
+  let cmGen = 0;
+  let cmLoaded = false;
+  let cmCommentsLoaded = false;
+  let cmCommentsFly = null;
   async function loadComments() {
+    if (cmCommentsFly) return cmCommentsFly;
     const host = $('cmlist');
     if (host && !host.childElementCount) {
       host.className = 'aclempty';
-      host.textContent = 'loading…';
+      host.textContent = 'loading\u2026';
     }
-    let d = null;
-    try {
-      const r = await busyFetch(api + '/comments-inbox');
-      if (!r.ok) { st('comments failed' + await errText(r), false); return; }
-      d = await r.json();
-    } catch { st('comments failed', false); return; }
-    inbox = d.items || [];
-    renderComments(d.total || inbox.length);
+    cmCommentsFly = (async () => {
+      let d = null;
+      try {
+        const r = await busyFetch(api + '/comments-inbox');
+        if (!r.ok) { st('comments failed' + await errText(r), false); return; }
+        d = await r.json();
+      } catch { st('comments failed', false); return; }
+      inbox = d.items || [];
+      cmCommentsLoaded = true;
+      renderComments(d.total || inbox.length);
+    })().finally(() => { cmCommentsFly = null; });
+    return cmCommentsFly;
   }
 
   function renderComments(total, {
@@ -11525,6 +11656,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
 
   let ibTab = null;
+  let ibUserPicked = false;
   let held = [];
   let acts = [];
   const ago = (ms) => new Date(ms).toLocaleString();
@@ -11543,10 +11675,13 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     else if (tab === 'act') {
       const n = acts.filter((a) => !a.read).length;
       sum.textContent = n ? n + ' unread' : '';
-    } else renderComments(inbox.length);
+    } else {
+      if (!cmCommentsLoaded && !cmCommentsFly) loadComments();
+      else renderComments(inbox.length);
+    }
   }
   for (const b of document.querySelectorAll('#cmwrap .ibtabs button')) {
-    b.onclick = () => ibShow(b.dataset.ib);
+    b.onclick = () => { ibUserPicked = true; ibShow(b.dataset.ib); };
   }
 
   function ibCard(author, label, onLabel, body, when) {
@@ -11588,13 +11723,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     host.textContent = text;
   }
 
-  async function loadHeld() {
-    try {
-      const r = await busyFetch(api + '/held-comments');
-      if (!r.ok) { st('held comments failed' + await errText(r), false); return; }
-      held = (await r.json()).items || [];
-    } catch { st('held comments failed', false); return; }
+  function renderHeld() {
     const host = $('ibheld');
+    if (!host) return;
     host.textContent = '';
     host.className = '';
     if (!held.length) {
@@ -11622,6 +11753,15 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     host.appendChild(grid);
   }
 
+  async function loadHeld() {
+    try {
+      const r = await busyFetch(api + '/held-comments');
+      if (!r.ok) { st('held comments failed' + await errText(r), false); return; }
+      held = (await r.json()).items || [];
+    } catch { st('held comments failed', false); return; }
+    renderHeld();
+  }
+
   const actLabel = (a) => {
     if (a.kind === 'comment') return 'comment on ' + a.where;
     if (SHARE_KINDS.has(a.kind) || a.kind === 'ask') return shareLabel(a);
@@ -11646,13 +11786,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     return true;
   }
 
-  async function loadActivity() {
-    try {
-      const [r] = await Promise.all([busyFetch(api + '/notify'), loadAsks()]);
-      if (!r.ok) { st('activity failed' + await errText(r), false); return; }
-      acts = (await r.json()).items || [];
-    } catch { st('activity failed', false); return; }
+  function renderActivity() {
     const host = $('ibact');
+    if (!host) return;
     host.textContent = '';
     host.className = '';
     if (!acts.length) {
@@ -11680,6 +11816,15 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       grid.appendChild(card);
     }
     host.appendChild(grid);
+  }
+
+  async function loadActivity() {
+    try {
+      const [r] = await Promise.all([busyFetch(api + '/notify'), loadAsks(false)]);
+      if (!r.ok) { st('activity failed' + await errText(r), false); return; }
+      acts = (await r.json()).items || [];
+    } catch { st('activity failed', false); return; }
+    renderActivity();
   }
   $('ibreadall').onclick = async () => {
     if (!(await markRead('all=1'))) return;
@@ -11712,22 +11857,53 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
   const refreshCommentBadge = () => refreshInboxBadge(false);
 
-  const cmLoad = () => {
-    Promise.all([loadHeld(), loadActivity(), loadComments()]).then(() => {
-      ibShow(ibTab || (held.length ? 'held' : 'act'));
-      refreshInboxBadge(true);
-    });
-  };
-  $('cmreload').onclick = cmLoad;
+  async function cmLoad() {
+    const gen = ++cmGen;
+    if (!cmLoaded) {
+      for (const id of ['ibheld', 'ibact']) {
+        const el = $(id);
+        if (el && !el.childElementCount) ibEmpty(el, 'loading\u2026');
+      }
+    }
+    ibShow(ibUserPicked && ibTab ? ibTab : (held.length ? 'held' : 'act'));
+    let combined = false;
+    try {
+      const r = await busyFetch(api + '/inbox');
+      if (r && r.ok) {
+        const d = await r.json();
+        if (gen !== cmGen) return;
+        held = d.held || [];
+        acts = d.items || [];
+        if (d.asks) {
+          askPend = d.asks.pending || [];
+          askSent = d.asks.sent || [];
+        }
+        renderHeld();
+        renderActivity();
+        renderAsks();
+        combined = true;
+      }
+    } catch {}
+    if (!combined) {
+      await Promise.all([loadHeld(), loadActivity()]);
+      if (gen !== cmGen) return;
+    }
+    cmLoaded = true;
+    ibShow(ibUserPicked && ibTab ? ibTab : (held.length ? 'held' : 'act'));
+    paintUnread(held.length + acts.filter((a) => !a.read).length);
+    badgeAt = Date.now();
+    loadComments();
+  }
+  $('cmreload').onclick = () => { cmCommentsLoaded = false; cmLoad(); };
 
 // ── src/73r-access.js ─────────────────────────────────────────────────────
   const ASK_MAX = 280;                 // bytes of a note a host keeps
   const SHARE_KINDS = new Set(['share', 'reshare', 'unshare', 'asked']);
   let askPend = [];
   let askSent = [];
-  async function loadAsks() {
+  async function loadAsks(bg = false) {
     try {
-      const r = await bgFetch(api + '/access-requests');
+      const r = await (bg ? bgFetch : fetch)(api + '/access-requests');
       if (!r.ok) return false;
       const d = await r.json();
       askPend = d.pending || [];
@@ -11813,6 +11989,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     host.textContent = '';
     const sum = $('aclreqn');
     if (sum) sum.textContent = askPend.length ? String(askPend.length) : '';
+    const box = $('aclreq');
+    if (box) box.hidden = !askPend.length;
     if (!askPend.length) {
       const p = document.createElement('p');
       p.className = 'aclnote';
