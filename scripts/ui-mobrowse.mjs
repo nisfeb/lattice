@@ -142,15 +142,20 @@ try {
       return s && s.style.visibility !== 'hidden' ? Math.round(s.getBoundingClientRect().left) : null;
     });
     const sx = [await starX()];
+    const states = [await m.evaluate(() => document.querySelector('#groot .tgroup.gfocus > .fhead [data-fh=bm]').classList.contains('on'))];
     for (let i = 0; i < 2; i++) {
-      const was = await m.evaluate(() => document.querySelector('#groot .tgroup.gfocus > .fhead [data-fh=bm]').classList.contains('on'));
+      const was = states[states.length - 1];
       await m.tap('#groot .tgroup.gfocus > .fhead [data-fh=bm]');
-      await m.waitForFunction((w) => document.querySelector('#groot .tgroup.gfocus > .fhead [data-fh=bm]').classList.contains('on') !== w,
-        { timeout: 8000 }, was).catch(() => {});
+      const flipped = await m.waitForFunction((w) => document.querySelector('#groot .tgroup.gfocus > .fhead [data-fh=bm]').classList.contains('on') !== w,
+        { timeout: 8000 }, was).then(() => true, () => false);
+      states.push(await m.evaluate(() => document.querySelector('#groot .tgroup.gfocus > .fhead [data-fh=bm]').classList.contains('on')));
       sx.push(await starX());
+      if (!flipped) break;
     }
-    check('phone: the bookmark star shows and never moves when toggled',
-      sx[0] !== null && sx.every((x) => x === sx[0]), JSON.stringify(sx));
+    check('phone: the bookmark star toggles on and off and never moves',
+      sx[0] !== null && sx.every((x) => x === sx[0])
+      && states.length === 3 && states[1] !== states[0] && states[2] === states[0],
+      JSON.stringify({ sx, states }));
 
     await typeGo(m, U2);
     check('phone: Return navigates', await frameReady(m, null, atUrl(U2)));
