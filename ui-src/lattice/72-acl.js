@@ -18,51 +18,53 @@
       this.innerHTML = `
 <div class="aclwrap" id="aclwrap" hidden role="region" aria-label="access control">
   <div class="aclbar">
-    <h2>Access control</h2>
+    <h2>Access &amp; sharing</h2>
     <span class="muted" id="aclsum"></span>
     <span class="grow"></span>
     <button id="aclreload" class="ico" title="reload from ship">&#8635;</button>
   </div>
-  <div class="aclbody">
-    <section class="aclreq" id="aclreq" data-action="requests" aria-labelledby="aclreqh">
-      <h4 id="aclreqh">requests <span id="aclreqn" class="muted"></span></h4>
-      <p class="aclnote">Ships that read a page or folder of yours and ask to edit it.
-      Approve shares it with that ship for edit. Its other grants stay as they are.</p>
-      <div id="reqlist" class="aclgrid"></div>
+  <div class="aclbody acl-page">
+    <section class="aclreq aclsec" id="aclreq" hidden data-action="requests" aria-labelledby="aclreqh">
+      <div class="aclsec-h">
+        <h3 id="aclreqh">Edit requests <span id="aclreqn" class="aclbadge"></span></h3>
+        <p class="aclnote">Ships asking to edit a page or folder you shared read-only.</p>
+      </div>
+      <div id="reqlist" class="aclstack"></div>
     </section>
-    <div class="row">
-      <input id="aclnew" placeholder="new group name (e.g. friends)" autocomplete="off">
-      <button id="aclnewbtn">create group</button>
-    </div>
-    <div id="aclgrid" class="aclgrid"></div>
-    <section class="aclold" id="aclold" hidden aria-labelledby="acloldh">
-      <h4 id="acloldh">old sharing groups</h4>
-      <p class="aclnote">These groups were made before lattice kept its own, and
-      your ship now keeps them in its own settings, which lattice cannot change.
-      They still let their ships read what is listed, even after you unshare it
-      here. Your shares themselves are already carried into the groups above.
-      Remove each one on the Peers page once you no longer need it.</p>
+    <section class="aclsec" aria-labelledby="aclgrph">
+      <div class="aclsec-h">
+        <h3 id="aclgrph">Sharing groups</h3>
+        <p class="aclnote">Group ships together to share pages and folders with read or edit access.</p>
+      </div>
+      <div class="row aclcreate">
+        <input id="aclnew" placeholder="New group name (e.g. family, team)" autocomplete="off">
+        <button id="aclnewbtn">Create group</button>
+      </div>
+      <div id="aclgrid" class="aclstack"></div>
+    </section>
+    <section class="aclold aclsec" id="aclold" hidden aria-labelledby="acloldh">
+      <div class="aclsec-h">
+        <h3 id="acloldh">Legacy sharing groups</h3>
+        <p class="aclnote">Older ship-level groups that lattice cannot edit. Your shares are already in the groups above. Remove these on the Peers page when no longer needed.</p>
+      </div>
       <div id="acloldlist"></div>
     </section>
-    <section class="aclpub" id="aclpub" data-action="published" aria-labelledby="aclpubh">
-      <h4 id="aclpubh">published pages</h4>
-      <p class="aclnote">Pages anyone can read without a grant. Any ship can read
-      a shared page over Urbit at its urb:// address. Anyone can read a clearweb
-      page in a browser at its https link.</p>
+    <section class="aclpub aclsec" id="aclpub" data-action="published" aria-labelledby="aclpubh">
+      <div class="aclsec-h">
+        <h3 id="aclpubh">Published pages</h3>
+        <p class="aclnote">Pages readable without a private grant (over Urbit or on the web).</p>
+      </div>
       <div id="publist"></div>
     </section>
-    <div class="aclban">
-      <h4>banned ships</h4>
-      <p class="aclnote">A banned ship cannot share anything with you and
-      cannot be granted access — banning revokes what it already had. It does
-      NOT hide pages you have published: those are readable by anyone, so
-      unpublish to stop a read.</p>
+    <details class="aclban aclsec" id="aclbans">
+      <summary class="aclban-sum">Banned ships <span id="aclbann" class="aclbadge" hidden></span></summary>
+      <p class="aclnote">Banning a ship revokes all private group access and blocks future shares. Published pages remain public until unpublished.</p>
       <div class="row">
-        <input id="banship" placeholder="~ship" autocomplete="off" spellcheck="false">
-        <button id="banadd">ban</button>
+        <input id="banship" placeholder="~ship or comets" autocomplete="off" spellcheck="false">
+        <button id="banadd">Ban ship</button>
       </div>
       <div id="banlist" class="chips"></div>
-    </div>
+    </details>
   </div>
   <datalist id="aclpaths"></datalist>
 </div>`;
@@ -118,6 +120,9 @@
         row.className = 'pubrow';
         row.dataset.share = mode;
         row.dataset.page = n.path;
+        const tag = document.createElement('span');
+        tag.className = 'acl-pill ' + (mode === 'clearweb' ? 'acl-pill-web' : 'acl-pill-urb');
+        tag.textContent = mode === 'clearweb' ? 'Web' : 'Urbit';
         const b = tip(document.createElement('button'), 'Copy address');
         b.type = 'button';
         b.className = 'sbtn';
@@ -125,10 +130,10 @@
         // no ship name yet (or none to be had): no address, and nothing to copy
         if (!u) {
           const m = document.createElement('span');
-          m.className = 'aclnote';
+          m.className = 'aclnote pubmeta';
           m.textContent = n.path + ': ' + urbMissing();
           b.disabled = true;
-          row.append(m, b);
+          row.append(tag, m, b);
           host.appendChild(row);
           continue;
         }
@@ -147,8 +152,14 @@
             browseIn(api + '?url=' + encodeURIComponent(u));
           };
         }
+        const info = document.createElement('div');
+        info.className = 'pubmeta';
+        const nm = document.createElement('div');
+        nm.className = 'pubname';
+        nm.textContent = n.path;
+        info.append(nm, a);
         b.onclick = () => copyLink(u);
-        row.append(a, b);
+        row.append(tag, info, b);
         host.appendChild(row);
       }
     }
@@ -157,20 +168,39 @@
   action({ id: 'published', name: 'Published pages', home: 'Ribbon › Access & groups',
     run: async () => { await aclOpen(); $('aclpub').scrollIntoView({ block: 'start' }); } });
 
-  // suggest the grantable paths this client already knows about, so a grant is
-  // a pick rather than a hand-typed ball path. Built from the tree we have.
+  // suggest friendly page and folder names this client knows about, rather
+  // than raw ball paths. aclResolvePath turns a relative name into a ball path.
   function aclPathOptions() {
     const dl = $('aclpaths');
     if (!dl) return;
     dl.textContent = '';
-    const base = selfBase;
-    const seen = new Set([base + '/pub', base + '/page']);
-    for (const n of nodes) seen.add(base + '/page/' + n.path);
-    for (const p of seen) {
+    const seen = new Set();
+    for (const n of nodes) seen.add(n.path);
+    for (const p of [...seen].sort()) {
       const o = document.createElement('option');
       o.value = p;
       dl.appendChild(o);
     }
+  }
+  function aclResolvePath(raw) {
+    const v = String(raw || '').trim();
+    if (!v) return '';
+    if (v.startsWith('/') || !selfBase) return v;
+    return selfBase + '/page/' + v.replace(/^\/+/, '');
+  }
+  // merge peek (minus bookkeeping /dir-index) and make into one entry per
+  // granted path, with edit=true when it is in make.
+  function aclMergedGrants(g) {
+    const peeks = (g.peek || []).filter((x) => !x.endsWith('/dir-index'));
+    const makes = new Set(g.make || []);
+    const seen = new Set();
+    const out = [];
+    for (const p of [...peeks, ...(g.make || [])]) {
+      if (seen.has(p)) continue;
+      seen.add(p);
+      out.push({ path: p, edit: makes.has(p) });
+    }
+    return out;
   }
 
   function aclChips(host, items, onDel, label) {
@@ -179,12 +209,12 @@
     if (!items.length) {
       const e = document.createElement('span');
       e.className = 'aclnote';
-      e.textContent = 'none';
+      e.textContent = 'No members yet';
       row.appendChild(e);
     }
     for (const it of items) {
       const a = document.createElement('a');
-      a.textContent = (label ? label(it) : it) + ' ×';
+      a.textContent = (label ? label(it) : it) + ' \u00d7';
       a.title = 'remove ' + it;
       a.onclick = () => onDel(it);
       row.appendChild(a);
@@ -192,20 +222,21 @@
     host.appendChild(row);
   }
 
-  function aclSection(card, label, items, onDel, disp) {
-    const h = document.createElement('h4');
-    h.textContent = label;
-    card.appendChild(h);
-    aclChips(card, items, onDel, disp);
-  }
-
-  // the card's title bar: the group's name, and the button that removes it
-  function aclHead(g) {
+  // the card's title bar: group name, member/grant summary, and delete button
+  function aclHead(g, grants) {
     const head = document.createElement('header');
+    const title = document.createElement('div');
+    title.className = 'aclhead-t';
     const b = document.createElement('b');
     b.textContent = g.name;
+    const meta = document.createElement('span');
+    meta.className = 'aclnote';
+    const sm = g.ships.length ? g.ships.length + ' ship' + (g.ships.length === 1 ? '' : 's') : 'no ships';
+    const gm = grants.length ? grants.length + ' shared item' + (grants.length === 1 ? '' : 's') : 'no pages shared';
+    meta.textContent = sm + ' \u00b7 ' + gm;
+    title.append(b, meta);
     const del = document.createElement('button');
-    del.textContent = 'delete';
+    del.textContent = 'Delete';
     del.className = 'acl-del';
     del.onclick = async () => {
       if (!(await askDanger('delete group ' + g.name + ' and every grant it carries?', 'delete'))) return;
@@ -217,13 +248,18 @@
       if (!r || !r.ok) st('could not delete ' + g.name + await errText(r), false);
       loadPerms();
     };
-    head.appendChild(b); head.appendChild(del);
+    head.append(title, del);
     return head;
   }
 
-  // who is in the group: the chips, and the row that adds one more
+  // who is in the group: member chips and inline add input
   function aclShips(card, g) {
-    aclSection(card, 'ships', g.ships, (v) => {
+    const sec = document.createElement('div');
+    sec.className = 'acl-block';
+    const h = document.createElement('h4');
+    h.textContent = 'Members';
+    sec.appendChild(h);
+    aclChips(sec, g.ships, (v) => {
       g.ships = g.ships.filter((x) => x !== v); permSave(g);
     });
     const srow = document.createElement('div');
@@ -241,25 +277,86 @@
     };
     sadd.onclick = addShip;
     sin.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); addShip(); } };
-    srow.appendChild(sin); srow.appendChild(sadd);
-    card.appendChild(srow);
+    srow.append(sin, sadd);
+    sec.appendChild(srow);
+    card.appendChild(sec);
   }
 
-  // granting a path: one input, and the two buttons that say how far it goes
-  function aclPathRow(card, g) {
+  // unified read/edit grants list: one row per item with a clickable
+  // Read/Edit toggle and a remove link, plus a collapsible grant form
+  function aclGrants(card, g, grants, disp) {
+    const sec = document.createElement('div');
+    sec.className = 'acl-block';
+    const h = document.createElement('h4');
+    h.textContent = 'Shared access';
+    sec.appendChild(h);
+    const list = document.createElement('div');
+    list.className = 'chips acl-grants';
+    if (!grants.length) {
+      const e = document.createElement('span');
+      e.className = 'aclnote';
+      e.textContent = 'Nothing shared with this group yet. Share a page from its Page tab, or grant one below.';
+      list.appendChild(e);
+    }
+    for (const gr of grants) {
+      const pill = document.createElement('span');
+      pill.className = 'acl-grant-chip';
+      const perm = document.createElement('button');
+      perm.type = 'button';
+      perm.className = 'acl-perm ' + (gr.edit ? 'is-edit' : 'is-read');
+      perm.textContent = gr.edit ? 'Edit' : 'Read';
+      const labelName = disp(gr.path);
+      perm.title = gr.edit ? 'Switch to read-only' : 'Allow editing';
+      perm.setAttribute('aria-label', (gr.edit ? 'Edit access to ' : 'Read access to ') + labelName);
+      perm.setAttribute('aria-pressed', String(gr.edit));
+      perm.onclick = () => {
+        if (gr.edit) {
+          // Ensure peek holds the path so downgrading a make-only rule keeps read access.
+          if (!g.peek.includes(gr.path)) g.peek.push(gr.path);
+          g.make = g.make.filter((x) => x !== gr.path);
+        } else {
+          if (!g.peek.includes(gr.path)) g.peek.push(gr.path);
+          if (!g.make.includes(gr.path)) g.make.push(gr.path);
+        }
+        permSave(g);
+      };
+      const a = document.createElement('a');
+      a.textContent = disp(gr.path) + ' \u00d7';
+      a.title = 'remove ' + gr.path;
+      a.onclick = () => {
+        // dropping read drops edit and any folder /dir-index bookkeeping line
+        g.peek = g.peek.filter((x) => x !== gr.path && x !== gr.path + '/dir-index');
+        g.make = g.make.filter((x) => x !== gr.path);
+        permSave(g);
+      };
+      pill.append(perm, a);
+      list.appendChild(pill);
+    }
+    sec.appendChild(list);
+    aclPathRow(sec, g);
+    card.appendChild(sec);
+  }
+
+  // granting a path: tucked in a clean disclosure so cards stay uncluttered
+  function aclPathRow(host, g) {
+    const det = document.createElement('details');
+    det.className = 'acl-add';
+    const sum = document.createElement('summary');
+    sum.textContent = '+ Grant a page or folder';
+    det.appendChild(sum);
     const prow = document.createElement('div');
     prow.className = 'row';
     const pin = document.createElement('input');
-    pin.placeholder = selfBase + '/pub';
+    pin.placeholder = 'Page or folder name (e.g. notes/todo)';
     pin.setAttribute('list', 'aclpaths');
     pin.autocomplete = 'off';
     const radd = document.createElement('button');
-    radd.textContent = '+read';
+    radd.textContent = 'Add read';
     const eadd = document.createElement('button');
-    eadd.textContent = '+edit';
+    eadd.textContent = 'Add edit';
     const addPath = (edit) => {
-      const v = pin.value.trim();
-      if (!v) { st('enter a path to grant', false); return; }
+      const v = aclResolvePath(pin.value);
+      if (!v) { st('enter a page or folder to grant', false); return; }
       if (!g.peek.includes(v)) g.peek.push(v);           // edit implies read
       if (edit && !g.make.includes(v)) g.make.push(v);
       permSave(g);
@@ -267,54 +364,45 @@
     };
     radd.onclick = () => addPath(false);
     eadd.onclick = () => addPath(true);
-    prow.appendChild(pin); prow.appendChild(radd); prow.appendChild(eadd);
-    card.appendChild(prow);
+    pin.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); addPath(false); } };
+    prow.append(pin, radd, eadd);
+    det.appendChild(prow);
+    host.appendChild(det);
   }
 
   // the grants this pane carries but will not let you edit
   function aclReadOnlyNote(card, g) {
     if (!(g.poke && g.poke.length) && !g.opaque) return;
-    const h = document.createElement('h4');
-    h.textContent = 'not editable here';
-    card.appendChild(h);
-    const m = document.createElement('div');
-    m.className = 'aclnote';
     const parts = [];
     if (g.poke && g.poke.length) parts.push(g.poke.length + ' poke grant(s)');
     if (g.opaque) parts.push(g.opaque + ' advanced rule(s)');
-    m.textContent = parts.join(' + ') +
-      ' — preserved exactly as they are on every save. Poke grants eval' +
-      ' power, so they stay a dojo-level act.';
-    card.appendChild(m);
+    const det = document.createElement('details');
+    det.className = 'acl-ro';
+    const sum = document.createElement('summary');
+    sum.className = 'aclnote';
+    sum.textContent = 'Advanced ship rules: ' + parts.join(' + ') + ' (preserved automatically)';
+    det.appendChild(sum);
+    const m = document.createElement('div');
+    m.className = 'aclnote';
+    m.textContent = 'Preserved verbatim on every save. Poke grants eval power, so they stay a dojo-level act.';
+    det.appendChild(m);
     if (g.poke && g.poke.length) {
       const l = document.createElement('div');
       l.className = 'aclnote';
       l.textContent = g.poke.join(', ');
-      card.appendChild(l);
+      det.appendChild(l);
     }
+    card.appendChild(det);
   }
 
   // one card, one group. `disp` shortens a path against the whole pane.
   function aclCard(g, disp) {
     const card = document.createElement('div');
     card.className = 'aclcard';
-    card.appendChild(aclHead(g));
+    const grants = aclMergedGrants(g);
+    card.appendChild(aclHead(g, grants));
     aclShips(card, g);
-    //  a folder's `<folder>/dir-index` line is the ship's own bookkeeping of
-    //  the folder line beside it: kept in g.peek and sent back, not shown
-    aclSection(card, 'read', g.peek.filter((x) => !x.endsWith('/dir-index')), (v) => {
-      // dropping read must drop edit too. Edit without read is a grant that
-      // cannot be exercised, and it would silently reappear as "read" on the
-      // next save because addPath re-adds it.
-      //  a folder's index line goes with its folder line
-      g.peek = g.peek.filter((x) => x !== v && x !== v + '/dir-index');
-      g.make = g.make.filter((x) => x !== v);
-      permSave(g);
-    }, disp);
-    aclSection(card, 'edit', g.make, (v) => {
-      g.make = g.make.filter((x) => x !== v); permSave(g);
-    }, disp);
-    aclPathRow(card, g);
+    aclGrants(card, g, grants, disp);
     aclReadOnlyNote(card, g);
     return card;
   }
@@ -369,6 +457,7 @@
   // revokes group membership server-side. The response says how many groups
   // changed, because "banned" with grants still live would be a lie.
   let banned = [];
+  let bansAutoOpened = false;
   async function loadBans() {
     try {
       const r = await fetch(api + '/banlist');
@@ -381,10 +470,14 @@
     const host = $('banlist');
     if (!host) return;
     host.textContent = '';
+    const bn = $('aclbann');
+    if (bn) { bn.textContent = String(banned.length); bn.hidden = !banned.length; }
+    const det = $('aclbans');
+    if (det && banned.length && !bansAutoOpened) { det.open = true; bansAutoOpened = true; }
     if (!banned.length) {
       const e = document.createElement('span');
       e.className = 'aclnote';
-      e.textContent = 'nobody is banned.';
+      e.textContent = 'No ships are banned.';
       host.appendChild(e);
       return;
     }

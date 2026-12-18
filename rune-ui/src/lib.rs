@@ -1403,6 +1403,7 @@ struct ShipSession {
     asks_req: Latest<Result<Asks, String>>,
     notices: Vec<Notice>,
     notices_req: Latest<Result<Vec<Notice>, String>>,
+    inbox_fast_req: Latest<Result<Option<api::InboxFast>, String>>,
     waiting: Waiting,
     waiting_req: Latest<Result<Waiting, String>>,
     held: Vec<Comment>,
@@ -1486,6 +1487,8 @@ struct ShipSession {
     group_edit: Option<(String, TextEdit)>,
     /// Per-group path grant input in the Access screen (`group_name -> TextEdit`).
     group_path_edit: HashMap<String, TextEdit>,
+    /// Groups whose "+ Grant a page or folder" disclosure is expanded in the Access screen.
+    group_grant_open: std::collections::HashSet<String>,
     /// True while an optimistic `save_group` mutation is in flight, so a failed
     /// op reloads the ship's true groups instead of leaving stale grants on screen.
     group_dirty: bool,
@@ -1962,6 +1965,7 @@ impl Default for ShipSession {
             asks_req: Latest::default(),
             notices: Vec::new(),
             notices_req: Latest::default(),
+            inbox_fast_req: Latest::default(),
             waiting: Waiting::default(),
             waiting_req: Latest::default(),
             held: Vec::new(),
@@ -2024,6 +2028,7 @@ impl Default for ShipSession {
             ban_who: TextEdit::new(""),
             group_edit: None,
             group_path_edit: HashMap::new(),
+            group_grant_open: std::collections::HashSet::new(),
             group_dirty: false,
             vias: HashMap::new(),
             memory: false,
@@ -2295,6 +2300,7 @@ impl ShipSession {
         self.switch_req.cancel();
         self.asks_req.cancel();
         self.notices_req.cancel();
+        self.inbox_fast_req.cancel();
         self.waiting_req.cancel();
         self.held_req.cancel();
         self.comets_req.cancel();
@@ -4895,6 +4901,7 @@ fn setup_session(s: &mut App, waker: Waker) {
     s.comments_on_req.set_waker(waker.clone());
     s.held_req.set_waker(waker.clone());
     s.notices_req.set_waker(waker.clone());
+    s.inbox_fast_req.set_waker(waker.clone());
     s.tile_status_req.set_waker(waker.clone());
     s.kept_req.set_waker(waker.clone());
     s.templates_req.set_waker(waker.clone());
@@ -13183,20 +13190,31 @@ fn start_named_as(s: &mut App, rn: api::RealName) {
 /// Today's journal page: the one there is, under any of its names, or a
 /// new one started at the name the ship's journal pass uses.
 fn open_today(s: &mut App) {
-    if no_node(s) || !leave_edit(s) {
+    if no_node(s) {
+        return;
+    }
+    let forms = api::journal_forms(&api::today());
+    // Keep today's unsaved page open on repeat clicks instead of cancelling it.
+    if !s.memory && s.capture && s.open.as_ref().is_some_and(|p| p.name == forms[0]) {
+        return;
+    }
+    if !leave_edit(s) {
         return;
     }
     if s.memory {
         flip(s);
     }
-    let forms = api::journal_forms(&api::today());
     match forms.iter().find(|f| s.names.contains(f)) {
         Some(name) => {
             let name = name.clone();
             s.files.select(&name);
             open_page(s, &name);
         }
-        None => start_named(s, forms[0].clone()),
+        None => {
+            let name = forms[0].clone();
+            start_named(s, name.clone());
+            s.note = format!("Today's note ({name}). Start writing, and it is kept when you save.");
+        }
     }
 }
 
@@ -14783,6 +14801,43 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         match r {
             Ok(a) => s.asks = a,
             Err(e) => s.note = format!("requests: {e}"),
+        }
+    }
+    if let Some(r) = s.inbox_fast_req.take() {
+        changed = true;
+        match r {
+            Ok(Some(fast)) => {
+                s.waiting.held = fast.held.len() as u32;
+                s.waiting.unread = fast.items.iter().filter(|n| !n.read).count() as u32;
+                s.held = fast.held;
+                s.notices = fast.items;
+                s.asks = fast.asks;
+                // Fetch all-page comments after the fast inbox view has populated.
+                if s.inbox
+                    && let Some(c) = s.conn.clone()
+                {
+                    s.comments_req.request(c, |c| c.comments());
+                }
+            }
+            Ok(None) => {
+                // Older ship without /inbox: fall back to independent split requests.
+                if s.inbox
+                    && let Some(c) = s.conn.clone()
+                {
+                    s.held_req.request(c.clone(), |c| c.held());
+                    s.notices_req.request(c.clone(), |c| c.notices());
+                    s.asks_req.request(c.clone(), |c| c.asks());
+                    s.comments_req.request(c, |c| c.comments());
+                }
+            }
+            Err(e) => {
+                s.note = format!("inbox: {e}");
+                if s.inbox
+                    && let Some(c) = s.conn.clone()
+                {
+                    s.comments_req.request(c, |c| c.comments());
+                }
+            }
         }
     }
     if let Some(r) = s.notices_req.take() {
@@ -20742,6 +20797,11 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
             save_prefs(s);
         }).build(k).key("show-know"))
         .child(text("Show the agent memory store and skills tab in the sidebar.").font(k.ty.small).color(c.text_muted).wrap())
+        .child(Switch::new(s.prefs.show_forum).label("Show Forum").on_toggle(|s: &mut App| {
+            s.prefs.show_forum = !s.prefs.show_forum;
+            save_prefs(s);
+        }).build(k).key("show-forum"))
+        .child(text("Show experimental discussion boards in the navigation ribbon.").font(k.ty.small).color(c.text_muted).wrap())
         .child(Switch::new(s.prefs.show_orrery).label("Show Orrery integration").on_toggle(|s: &mut App| {
             s.prefs.show_orrery = !s.prefs.show_orrery;
             save_prefs(s);
@@ -21115,7 +21175,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("new-sheet", "New spreadsheet"),
     ("new-scad", "New 3D part"),
     ("capture", "Capture a page to the inbox"),
-    ("today", "Today's journal page"),
+    ("today", "Today's page"),
     ("open", "Open a page"),
     ("search", "Search your pages and notes"),
     ("tab", "New tab"),
@@ -23024,13 +23084,15 @@ fn forget_visit(s: &mut App, url: Option<String>) {
 fn load_comments(s: &mut App) {
     let Some(c) = s.conn.clone() else { return };
     if s.inbox {
-        s.comments_req.request(c.clone(), |c| c.comments());
-        s.held_req.request(c.clone(), |c| c.held());
-        s.notices_req.request(c.clone(), |c| c.notices());
+        // Load held, activity, and asks in one fast round-trip first.
+        // Comments start after that lands so they never block Activity on the pier.
+        s.inbox_fast_req.request(c.clone(), |c| c.inbox_fast());
     }
     let Some(p) = &s.open else { return };
     if s.inspector.is_open() && s.pane == rpane::Tab::Comments && !s.memory && s.remote.is_none() {
-        s.comments_req.request(c.clone(), |c| c.comments());
+        if !s.inbox {
+            s.comments_req.request(c.clone(), |c| c.comments());
+        }
         s.comments_on_req.request((c.clone(), p.name.clone()), |(c, n)| c.comments_on(&n).map(|on| (n, on)));
         s.comets_req.request((c, p.name.clone()), |(c, n)| c.comets(&n).map(|m| (n, m)));
     }
@@ -23323,7 +23385,7 @@ fn activity_view(s: &App, k: &Kit) -> El {
         list = list.child(card);
     }
     if s.notices.is_empty() {
-        list = list.child(text(if s.notices_req.is_pending() { "Reading the activity" } else { "No activity yet. Comments from other ships, forum replies, shares and asks to edit show here." }).font(k.ty.small).color(c.text_muted).wrap());
+        list = list.child(text(if s.notices_req.is_pending() || s.inbox_fast_req.is_pending() { "Loading activity\u{2026}" } else { "No activity yet. Comments from other ships, forum replies, shares and asks to edit show here." }).font(k.ty.small).color(c.text_muted).wrap());
     }
     list
 }
@@ -23338,7 +23400,7 @@ fn inbox_view(s: &App, k: &Kit) -> El {
         list = list.child(comment_card(m, k, true, false, busy));
     }
     if s.comments.is_empty() {
-        list = list.child(text(if s.comments_req.is_pending() { "Reading the comments" } else { "No comments. They are off until switched on for a page, in its Comments pane." }).font(k.ty.small).color(c.text_muted).wrap());
+        list = list.child(text(if s.comments_req.is_pending() || s.inbox_fast_req.is_pending() { "Loading comments\u{2026}" } else { "No comments. They are off until switched on for a page, in its Comments pane." }).font(k.ty.small).color(c.text_muted).wrap());
     }
     // what waits for an answer comes first, and only when something does
     let mut waiting = col().key("held-list").w_full().gap(8.0);
@@ -23676,37 +23738,48 @@ fn acl_resolve_path(base: &str, typed: &str) -> String {
     format!("{base}/page/{}", t.trim_start_matches('/'))
 }
 
-/// The access screen: every group, its ships, path-level read/edit ACL grants,
-/// read-only poke/opaque weir rules, and a form for a new group.
+/// The access screen: clean, readable sharing groups, members, unified
+/// read/edit grants, pending edit requests, published pages, and banned ships.
 fn access_view(s: &App, k: &Kit) -> El {
     let c = &k.c;
-    let mut list = col().key("groups").w_full().gap(6.0);
-    for g in s.groups.iter().filter(|g| g.name != "public") {
+    let visible_groups: Vec<&Group> = s.groups.iter().filter(|g| g.name != "public").collect();
+    let mut list = col().key("groups").w_full().gap(10.0);
+    for g in &visible_groups {
         let name = g.name.clone();
-        let ships = if g.ships.is_empty() { "no ships".to_owned() } else { g.ships.join(" ") };
+        let grants = g.merged_grants();
         // the group whose ships are being changed shows a field in place of them
         if let Some((_, typed)) = s.group_edit.as_ref().filter(|(n, _)| *n == g.name) {
             list = list.child(
                 col()
                     .key(format!("group-{}", g.name))
                     .w_full()
-                    .px(12.0)
-                    .py(8.0)
+                    .px(14.0)
+                    .py(12.0)
                     .gap(8.0)
                     .radius(k.radius.md)
                     .border(1.0, c.text_accent)
                     .child(text(g.name.clone()).font(k.ty.ui_medium).color(c.text_base))
-                    .child(TextInput::new(typed).label("Ships").placeholder("~sampel-palnet ~zod").on_edit(|s: &mut App| &mut s.group_edit.as_mut().expect("a group is being changed").1).on_submit(|s: &mut App, _| save_ships(s)).build(k).w_full().key("group-edit-ships"))
+                    .child(TextInput::new(typed).label("Members (Urbit ships)").placeholder("~sampel-palnet ~zod").on_edit(|s: &mut App| &mut s.group_edit.as_mut().expect("a group is being changed").1).on_submit(|s: &mut App, _| save_ships(s)).build(k).w_full().key("group-edit-ships"))
                     .child(
                         row()
                             .gap(8.0)
-                            .child(Button::new("Save ships").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(save_ships).build(k).key("group-edit-save"))
+                            .child(Button::new("Save members").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(save_ships).build(k).key("group-edit-save"))
                             .child(Button::new("Cancel").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| s.group_edit = None).build(k).key("group-edit-cancel")),
                     ),
             );
             continue;
         }
         let (edit_name, edit_ships) = (g.name.clone(), g.ships.join(" "));
+        let ship_summary = match g.ships.len() {
+            0 => "no ships".to_owned(),
+            1 => "1 ship".to_owned(),
+            n => format!("{n} ships"),
+        };
+        let grant_summary = match grants.len() {
+            0 => "no pages shared".to_owned(),
+            1 => "1 shared item".to_owned(),
+            n => format!("{n} shared items"),
+        };
         let head = row()
             .w_full()
             .gap(10.0)
@@ -23717,15 +23790,14 @@ fn access_view(s: &App, k: &Kit) -> El {
                     .grow(1.0)
                     .min_w(0.0)
                     .child(text(g.name.clone()).font(k.ty.ui_medium).color(c.text_base))
-                    .child(text(ships).font(k.ty.mono).color(c.text_muted).truncate())
-                    .child(text(format!("reads {} paths, edits {}", api::Group::shown(&g.peek), api::Group::shown(&g.make))).font(k.ty.small).color(c.text_faint)),
+                    .child(text(format!("{ship_summary} \u{b7} {grant_summary}")).font(k.ty.small).color(c.text_muted)),
             )
-            .child(Button::new("Ships").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
+            .child(Button::new("Members").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
                 let mut t = TextEdit::new(edit_ships.clone());
                 t.focused = true;
                 s.group_edit = Some((edit_name.clone(), t));
             }).build(k).key(format!("group-ships-{}", g.name)))
-            .child(Button::new("Delete").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
+            .child(Button::new("Delete").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).on_press(move |s: &mut App| {
                 if s.conn.is_some() {
                     s.prompt = Some(Prompt::GroupDelete(name.clone()));
                 }
@@ -23734,101 +23806,134 @@ fn access_view(s: &App, k: &Kit) -> El {
         let mut card = col()
             .key(format!("group-{}", g.name))
             .w_full()
-            .px(12.0)
-            .py(8.0)
-            .gap(6.0)
+            .px(14.0)
+            .py(12.0)
+            .gap(10.0)
             .radius(k.radius.md)
             .border(1.0, c.border_weak)
             .child(head);
 
-        // Path-level read ACL chips
-        let visible_peek = g.visible_peek();
-        let mut read_chips = row().w_full().gap(4.0).flex_wrap().center_y().child(text("Read:").font(k.ty.small_medium).color(c.text_muted));
-        if visible_peek.is_empty() {
-            read_chips = read_chips.child(text("none").font(k.ty.small).color(c.text_faint));
+        // Members section
+        let members = if g.ships.is_empty() {
+            text("No members yet. Press Members to add ships.").font(k.ty.small).color(c.text_faint)
         } else {
-            for (pi, p) in visible_peek.iter().enumerate() {
-                let (gname, full, short) = (g.name.clone(), (*p).to_owned(), acl_short_path(&s.base, p));
-                read_chips = read_chips.child(
-                    Button::new(format!("{short} \u{d7}"))
-                        .control_size(ControlSize::Small)
-                        .variant(ButtonVariant::GhostMuted)
-                        .help(format!("Remove read grant for {full}"))
-                        .on_press(move |s: &mut App| {
-                            if let Some(cur) = s.groups.iter().find(|x| x.name == gname).cloned() {
-                                let next = cur.without_read_path(&full);
-                                save_group(s, next, format!("removed read grant {full} from {gname}"));
-                            }
-                        })
-                        .build(k)
-                        .key(format!("acl-peek-{}-{pi}", g.name)),
-                );
-            }
-        }
-        card = card.child(read_chips);
-
-        // Path-level edit ACL chips
-        let mut edit_chips = row().w_full().gap(4.0).flex_wrap().center_y().child(text("Edit:").font(k.ty.small_medium).color(c.text_muted));
-        if g.make.is_empty() {
-            edit_chips = edit_chips.child(text("none").font(k.ty.small).color(c.text_faint));
-        } else {
-            for (mi, p) in g.make.iter().enumerate() {
-                let (gname, full, short) = (g.name.clone(), p.clone(), acl_short_path(&s.base, p));
-                edit_chips = edit_chips.child(
-                    Button::new(format!("{short} \u{d7}"))
-                        .control_size(ControlSize::Small)
-                        .variant(ButtonVariant::GhostMuted)
-                        .help(format!("Remove edit grant for {full}"))
-                        .on_press(move |s: &mut App| {
-                            if let Some(cur) = s.groups.iter().find(|x| x.name == gname).cloned() {
-                                let next = cur.without_edit_path(&full);
-                                save_group(s, next, format!("removed edit grant {full} from {gname}"));
-                            }
-                        })
-                        .build(k)
-                        .key(format!("acl-make-{}-{mi}", g.name)),
-                );
-            }
-        }
-        card = card.child(edit_chips);
-
-        // Add path grant row (+ Read / + Edit)
-        let empty_ed = TextEdit::new("");
-        let path_ed = s.group_path_edit.get(&g.name).unwrap_or(&empty_ed);
-        let placeholder = if s.base.is_empty() { "/page/path or page-name".to_owned() } else { format!("{}/page/path or page-name", s.base) };
-        let (gn_ed, gn_r, gn_e) = (g.name.clone(), g.name.clone(), g.name.clone());
-        let grant_path = |s: &mut App, gname: &str, edit: bool| {
-            let typed = s.group_path_edit.get(gname).map(|e| e.text.clone()).unwrap_or_default();
-            let resolved = acl_resolve_path(&s.base, &typed);
-            if resolved.is_empty() {
-                s.note = "enter a path to grant".into();
-                return;
-            }
-            if let Some(cur) = s.groups.iter().find(|x| x.name == gname).cloned() {
-                let next = cur.with_path_grant(&resolved, edit);
-                s.group_path_edit.remove(gname);
-                save_group(s, next, format!("granted {} {} on {resolved}", gname, if edit { "edit" } else { "read" }));
-            }
+            text(g.ships.join("  ")).font(k.ty.mono).color(c.text_base).wrap().selectable(true)
         };
-        let gn_sub = g.name.clone();
         card = card.child(
-            row()
+            col()
                 .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    TextInput::new(path_ed)
-                        .placeholder(placeholder)
-                        .on_edit(move |s: &mut App| s.group_path_edit.entry(gn_ed.clone()).or_insert_with(|| TextEdit::new("")))
-                        .on_submit(move |s: &mut App, _| grant_path(s, &gn_sub, false))
-                        .build(k)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .key(format!("acl-path-in-{}", g.name)),
-                )
-                .child(Button::new("+ Read").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| grant_path(s, &gn_r, false)).build(k).key(format!("acl-add-read-{}", g.name)))
-                .child(Button::new("+ Edit").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| grant_path(s, &gn_e, true)).build(k).key(format!("acl-add-edit-{}", g.name))),
+                .gap(4.0)
+                .child(text("Members").font(k.ty.small_medium).color(c.text_muted))
+                .child(members),
         );
+
+        // Unified Shared access section: each page appears once with a Read/Edit toggle and remove button
+        let mut shared_sec = col().w_full().gap(6.0).child(text("Shared access").font(k.ty.small_medium).color(c.text_muted));
+        if grants.is_empty() {
+            shared_sec = shared_sec.child(text("Nothing shared with this group yet. Share any page from its Share dialog, or grant one below.").font(k.ty.small).color(c.text_faint).wrap());
+        } else {
+            let mut grant_rows = row().w_full().gap(6.0).flex_wrap().center_y();
+            for (gi, (path, can_edit)) in grants.iter().enumerate() {
+                let (gname_p, gname_r) = (g.name.clone(), g.name.clone());
+                let (full_p, full_r) = ((*path).to_owned(), (*path).to_owned());
+                let short = acl_short_path(&s.base, path);
+                let is_edit = *can_edit;
+                let perm_btn = Button::new(if is_edit { "Edit" } else { "Read" })
+                    .control_size(ControlSize::Small)
+                    .variant(if is_edit { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                    .help(if is_edit { format!("Switch {short} to read-only") } else { format!("Allow editing on {short}") })
+                    .on_press(move |s: &mut App| {
+                        if let Some(cur) = s.groups.iter().find(|x| x.name == gname_p).cloned() {
+                            let next = if is_edit { cur.downgrade_to_read(&full_p) } else { cur.with_path_grant(&full_p, true) };
+                            let verb = if is_edit { "switched to read-only" } else { "granted edit" };
+                            save_group(s, next, format!("{verb} on {full_p} for {gname_p}"));
+                        }
+                    })
+                    .build(k)
+                    .key(format!("acl-perm-{}-{gi}", g.name))
+                    .label(format!("{} access to {short}", if is_edit { "Edit" } else { "Read" }));
+                let rm_btn = Button::new(format!("{short} \u{d7}"))
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::GhostMuted)
+                    .help(format!("Remove access to {full_r}"))
+                    .on_press(move |s: &mut App| {
+                        if let Some(cur) = s.groups.iter().find(|x| x.name == gname_r).cloned() {
+                            let next = cur.without_read_path(&full_r);
+                            save_group(s, next, format!("removed access to {full_r} from {gname_r}"));
+                        }
+                    })
+                    .build(k)
+                    .key(format!("acl-grant-{}-{gi}", g.name));
+                grant_rows = grant_rows.child(
+                    row()
+                        .gap(2.0)
+                        .center_y()
+                        .px(4.0)
+                        .py(2.0)
+                        .radius(k.radius.sm)
+                        .fill(c.layer_01)
+                        .child(perm_btn)
+                        .child(rm_btn),
+                );
+            }
+            shared_sec = shared_sec.child(grant_rows);
+        }
+
+        // Collapsible "+ Grant a page or folder" row so cards stay uncluttered
+        let grant_open = s.group_grant_open.contains(&g.name);
+        let toggle_name = g.name.clone();
+        shared_sec = shared_sec.child(
+            row().child(
+                Button::new(if grant_open { "Hide grant form" } else { "+ Grant a page or folder" })
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(move |s: &mut App| {
+                        if !s.group_grant_open.remove(&toggle_name) {
+                            s.group_grant_open.insert(toggle_name.clone());
+                        }
+                    })
+                    .build(k)
+                    .key(format!("acl-grant-toggle-{}", g.name)),
+            ),
+        );
+        if grant_open {
+            let empty_ed = TextEdit::new("");
+            let path_ed = s.group_path_edit.get(&g.name).unwrap_or(&empty_ed);
+            let (gn_ed, gn_r, gn_e) = (g.name.clone(), g.name.clone(), g.name.clone());
+            let grant_path = |s: &mut App, gname: &str, edit: bool| {
+                let typed = s.group_path_edit.get(gname).map(|e| e.text.clone()).unwrap_or_default();
+                let resolved = acl_resolve_path(&s.base, &typed);
+                if resolved.is_empty() {
+                    s.note = "enter a page or folder to grant".into();
+                    return;
+                }
+                if let Some(cur) = s.groups.iter().find(|x| x.name == gname).cloned() {
+                    let next = cur.with_path_grant(&resolved, edit);
+                    s.group_path_edit.remove(gname);
+                    save_group(s, next, format!("granted {} {} on {resolved}", gname, if edit { "edit" } else { "read" }));
+                }
+            };
+            let gn_sub = g.name.clone();
+            shared_sec = shared_sec.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        TextInput::new(path_ed)
+                            .placeholder("Page or folder name (e.g. notes/todo)")
+                            .on_edit(move |s: &mut App| s.group_path_edit.entry(gn_ed.clone()).or_insert_with(|| TextEdit::new("")))
+                            .on_submit(move |s: &mut App, _| grant_path(s, &gn_sub, false))
+                            .build(k)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .key(format!("acl-path-in-{}", g.name)),
+                    )
+                    .child(Button::new("Add read").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| grant_path(s, &gn_r, false)).build(k).key(format!("acl-add-read-{}", g.name)))
+                    .child(Button::new("Add edit").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| grant_path(s, &gn_e, true)).build(k).key(format!("acl-add-edit-{}", g.name))),
+            );
+        }
+        card = card.child(shared_sec);
 
         // Read-only poke and opaque weir rules (preserved verbatim by the ship on save)
         if !g.poke.is_empty() || g.opaque > 0 {
@@ -23837,9 +23942,9 @@ fn access_view(s: &App, k: &Kit) -> El {
                 parts.push(format!("{} poke grant(s)", g.poke.len()));
             }
             if g.opaque > 0 {
-                parts.push(format!("{} advanced weir rule(s)", g.opaque));
+                parts.push(format!("{} advanced rule(s)", g.opaque));
             }
-            let summary = format!("Not editable here: {}. Preserved verbatim on save. Poke grants eval power and stays a dojo-level act.", parts.join(" + "));
+            let summary = format!("Advanced ship rules: {} (preserved automatically on save).", parts.join(" + "));
             let mut ro = col()
                 .key(format!("acl-weir-ro-{}", g.name))
                 .w_full()
@@ -23857,8 +23962,8 @@ fn access_view(s: &App, k: &Kit) -> El {
 
         list = list.child(card);
     }
-    if s.groups.iter().all(|g| g.name == "public") {
-        list = list.child(text(if s.conn.is_some() { "No groups yet." } else { "Sample pages have no groups." }).font(k.ty.small).color(c.text_muted));
+    if visible_groups.is_empty() {
+        list = list.child(text(if s.conn.is_some() { "No groups yet. Create one below to share pages with specific ships." } else { "Sample pages have no groups." }).font(k.ty.small).color(c.text_muted).wrap());
     }
     // the groups from before lattice kept its own: listed so the owner can remove them where the ship keeps them
     if !s.old_groups.is_empty() {
@@ -24020,14 +24125,14 @@ fn access_view(s: &App, k: &Kit) -> El {
     }
     let head = col()
         .gap(4.0)
-        .child(text("Access").font(k.ty.body_medium).color(c.text_base))
-        .child(text("Groups of ships. Give a group a page from the page's Share dialog.").font(k.ty.small).color(c.text_muted).wrap());
+        .child(text("Access & sharing").font(k.ty.body_medium).color(c.text_base))
+        .child(text("Manage sharing groups, published pages, edit requests, and banned ships.").font(k.ty.small).color(c.text_muted).wrap());
     col()
         .key("access")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(col().w_full().items_center().child(col().w_full().max_w(760.0).padding(28.0).gap(16.0).child(head).child(asks).child(list).child(Divider::horizontal().build(k)).child(form).child(Divider::horizontal().build(k)).child(banned).child(Divider::horizontal().build(k)).child(published)))
+        .child(col().w_full().items_center().child(col().w_full().max_w(760.0).padding(28.0).gap(16.0).child(head).child(asks).child(list).child(Divider::horizontal().build(k)).child(form).child(Divider::horizontal().build(k)).child(published).child(Divider::horizontal().build(k)).child(banned)))
         .scroll(ScrollSpec { stick_bottom: false })
 }
 
@@ -25363,6 +25468,7 @@ fn ribbon_go(s: &mut App, go: ribbon::Go, tx: &mut Tx) {
 /// over its leading corner (a Mac's traffic lights).
 fn ribbon_view(s: &App, k: &Kit, top: f32) -> El {
     let items = ribbon::items(ribbon::Showing {
+        show_forum: s.prefs.show_forum,
         forum: s.forum.is_some(),
         inbox: s.inbox,
         conflicts: s.conflicts_open,
@@ -37470,24 +37576,53 @@ mod tests {
         assert_eq!(acl_resolve_path("/apps/lattice", "notes/plan"), "/apps/lattice/page/notes/plan");
         assert_eq!(acl_resolve_path("/apps/lattice", "/apps/lattice/page/notes"), "/apps/lattice/page/notes");
 
-        let mut s = sample("welcome");
-        s.conn = Some(api::Conn { url: "https://ship.example".into(), cookie: "urbauth-~zod=abc".into() });
-        s.base = "/apps/lattice".into();
-        s.access = true;
-        s.groups = vec![Group {
-            name: "friends".into(),
-            ships: vec!["~nec".into()],
-            peek: vec!["/apps/lattice/page/notes/code".into()],
-            make: vec!["/apps/lattice/page/notes/code".into()],
-            poke: vec!["/apps/lattice/comment".into()],
-            opaque: 3,
-            ..Group::default()
-        }];
-        let acc_keys = keys_drawn(s, |s, _| access_view(s, &Kit::neutral(true)));
-        assert!(acc_keys.iter().any(|k| k == "acl-peek-friends-0"), "path-level read ACL chip missing: {acc_keys:?}");
-        assert!(acc_keys.iter().any(|k| k == "acl-make-friends-0"), "path-level edit ACL chip missing: {acc_keys:?}");
-        assert!(acc_keys.iter().any(|k| k == "acl-path-in-friends"), "path-level ACL add input missing: {acc_keys:?}");
-        assert!(acc_keys.iter().any(|k| k == "acl-weir-ro-friends"), "poke/opaque weir rules section missing: {acc_keys:?}");
+        let mk_access_app = |expanded: bool| {
+            let mut s = sample("welcome");
+            s.conn = Some(api::Conn { url: "https://ship.example".into(), cookie: "urbauth-~zod=abc".into() });
+            s.base = "/apps/lattice".into();
+            s.access = true;
+            s.groups = vec![Group {
+                name: "friends".into(),
+                ships: vec!["~nec".into()],
+                peek: vec!["/apps/lattice/page/notes/code".into()],
+                make: vec!["/apps/lattice/page/notes/code".into()],
+                poke: vec!["/apps/lattice/comment".into()],
+                opaque: 3,
+                ..Group::default()
+            }];
+            if expanded {
+                s.group_grant_open.insert("friends".into());
+            }
+            s
+        };
+        // Unified grant chip merges read+edit onto one row and collapses the raw path input by default.
+        let s = mk_access_app(false);
+        assert_eq!(s.groups[0].merged_grants(), vec![("/apps/lattice/page/notes/code", true)]);
+        // Downgrading a make-only grant adds it to peek so read access is preserved on v2 save.
+        let make_only = Group { name: "g".into(), make: vec!["/apps/lattice/page/a".into()], ..Group::default() };
+        let downgraded = make_only.downgrade_to_read("/apps/lattice/page/a");
+        assert!(downgraded.make.is_empty() && downgraded.peek == vec!["/apps/lattice/page/a"]);
+        let collapsed_keys = keys_drawn(s, |s, _| access_view(s, &Kit::neutral(true)));
+        assert!(collapsed_keys.iter().any(|k| k == "acl-perm-friends-0"), "unified perm toggle missing: {collapsed_keys:?}");
+        assert!(collapsed_keys.iter().any(|k| k == "acl-grant-friends-0"), "unified grant remove button missing: {collapsed_keys:?}");
+        assert!(collapsed_keys.iter().any(|k| k == "acl-grant-toggle-friends"), "grant toggle missing: {collapsed_keys:?}");
+        assert!(!collapsed_keys.iter().any(|k| k == "acl-path-in-friends"), "raw path input should stay collapsed by default: {collapsed_keys:?}");
+        assert!(collapsed_keys.iter().any(|k| k == "acl-weir-ro-friends"), "poke/opaque weir rules section missing: {collapsed_keys:?}");
+        // Expanding the grant form reveals the friendly page/folder input.
+        let expanded_keys = keys_drawn(mk_access_app(true), |s, _| access_view(s, &Kit::neutral(true)));
+        assert!(expanded_keys.iter().any(|k| k == "acl-path-in-friends"), "expanded path input missing: {expanded_keys:?}");
+
+        // open_today starts today's note cleanly for users without Orrery and is idempotent on repeat press.
+        let mut st = sample("welcome");
+        st.names.retain(|n| !n.starts_with("journal/"));
+        open_today(&mut st);
+        let today_name = api::journal_forms(&api::today())[0].clone();
+        assert_eq!(st.open.as_ref().map(|p| p.name.as_str()), Some(today_name.as_str()));
+        assert!(st.capture && st.editing);
+        assert!(st.note.contains("Today's note"), "unexpected today note: {}", st.note);
+        open_today(&mut st);
+        assert_eq!(st.open.as_ref().map(|p| p.name.as_str()), Some(today_name.as_str()));
+        assert!(st.capture && st.editing);
 
         // A.3 & A.5: Private page still gets Copy urb://, clearweb shows BOTH urb:// and HTTPS,
         // and folder-inherited page shows Shared via folder banner + Use folder setting when overridden.

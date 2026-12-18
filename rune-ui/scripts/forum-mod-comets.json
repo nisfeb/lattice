@@ -1,8 +1,44 @@
-{"events": [
-  {"t": 2.0, "type": "tap", "key": "forum-open"},
-  {"t": 5.0, "type": "tap", "key": "board-modt"},
-  {"t": 8.0, "type": "tap", "key": "board-mod"},
-  {"t": 11.0, "type": "tap", "key": "comets-flip"},
-  {"t": 15.0, "type": "tap", "key": "prune-on"},
-  {"t": 16.0, "type": "tap", "key": "prune-save"}
-]}
+{
+  "events": [
+    {
+      "t": 0.8,
+      "type": "tap",
+      "key": "settings-open"
+    },
+    {
+      "t": 1.4,
+      "type": "tap",
+      "key": "show-forum"
+    },
+    {
+      "t": 2.0,
+      "type": "tap",
+      "key": "forum-open"
+    },
+    {
+      "t": 5.0,
+      "type": "tap",
+      "key": "board-modt"
+    },
+    {
+      "t": 8.0,
+      "type": "tap",
+      "key": "board-mod"
+    },
+    {
+      "t": 11.0,
+      "type": "tap",
+      "key": "comets-flip"
+    },
+    {
+      "t": 15.0,
+      "type": "tap",
+      "key": "prune-on"
+    },
+    {
+      "t": 16.0,
+      "type": "tap",
+      "key": "prune-save"
+    }
+  ]
+}

@@ -453,15 +453,23 @@ impl Group {
         if self.holds_folder(base, name) { Group::code_road(base, name) } else { Group::road(base, name) }
     }
 
-    /// The paths a group holds that are its own to show: the ship's index lines (`<folder>/dir-index`)
-    /// are sent back as they came and not counted.
-    pub fn shown(paths: &[String]) -> usize {
-        paths.iter().filter(|p| !p.ends_with("/dir-index")).count()
-    }
-
     /// Visible read paths (`peek` without the ship's `/dir-index` bookkeeping entries).
     pub fn visible_peek(&self) -> Vec<&str> {
         self.peek.iter().map(String::as_str).filter(|p| !p.ends_with("/dir-index")).collect()
+    }
+
+    /// Deduplicated path grants (`(path, can_edit)`), merging `visible_peek` and `make`
+    /// so each granted page or folder appears once with its effective level.
+    pub fn merged_grants(&self) -> Vec<(&str, bool)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for p in self.visible_peek().into_iter().chain(self.make.iter().map(String::as_str)) {
+            if seen.insert(p) {
+                let edit = self.make.iter().any(|m| m == p);
+                out.push((p, edit));
+            }
+        }
+        out
     }
 
     /// Adds a raw ball path grant (`peek`, and `make` when `edit` is true), matching `72-acl.js`.
@@ -489,9 +497,13 @@ impl Group {
         g
     }
 
-    /// Removes edit access (`make`) for `path`, keeping read access (`peek`).
-    pub fn without_edit_path(&self, path: &str) -> Group {
+    /// Downgrades a grant from edit to read-only, adding `path` to `peek` if
+    /// it was stored in `make` alone so saving never revokes read access.
+    pub fn downgrade_to_read(&self, path: &str) -> Group {
         let mut g = self.clone();
+        if !g.peek.iter().any(|x| x == path) {
+            g.peek.push(path.to_owned());
+        }
         g.make.retain(|x| x != path);
         g
     }
@@ -923,6 +935,17 @@ impl Notice {
 struct Notices {
     #[serde(default)]
     items: Vec<Notice>,
+}
+
+/// Combined fast inbox response from `GET /apps/lattice/inbox`.
+#[derive(Debug, Default, Deserialize)]
+pub struct InboxFast {
+    #[serde(default)]
+    pub held: Vec<Comment>,
+    #[serde(default)]
+    pub items: Vec<Notice>,
+    #[serde(default)]
+    pub asks: Asks,
 }
 
 /// The inbox's counts: held comet comments and unread notices.
@@ -4306,6 +4329,9 @@ pub struct Prefs {
     /// Whether the Knowledge (agent memory) tab is shown in the sidebar even when empty.
     #[serde(default)]
     pub show_know: bool,
+    /// Whether the experimental Forum button is shown in the ribbon.
+    #[serde(default)]
+    pub show_forum: bool,
     /// Whether Orrery integration is shown when `/apps/orrery` is installed but not yet used.
     #[serde(default)]
     pub show_orrery: bool,
@@ -4356,6 +4382,7 @@ impl Default for Prefs {
             legacy_done: false,
             know_tags_open: true,
             show_know: false,
+            show_forum: false,
             show_orrery: false,
             tile_proxy: String::new(),
             of: String::new(),
@@ -6927,6 +6954,21 @@ impl Conn {
         self.call("POST", &format!("page-comets?name={}&mode={}", enc(name), enc(mode)), Some("")).map(drop)
     }
 
+    /// Fast combined inbox payload: held comments, activity notices, and edit
+    /// access requests in a single round-trip (`/inbox`). Returns `Ok(None)`
+    /// when an older ship answers 404 or a non-matching body so the caller can
+    /// fall back to the independent split endpoints without retrying timeouts.
+    pub fn inbox_fast(&self) -> Result<Option<InboxFast>, String> {
+        match self.call_in(60, "GET", "inbox", None) {
+            Ok(raw) => match serde_json::from_str::<InboxFast>(&raw) {
+                Ok(v) => Ok(Some(v)),
+                Err(_) => Ok(None),
+            },
+            Err(e) if e.starts_with("404") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The activity notices, newest first, each with whether it is read.
     pub fn notices(&self) -> Result<Vec<Notice>, String> {
         let n: Notices = serde_json::from_str(&self.call_in(60, "GET", "notify", None)?).map_err(|e| e.to_string())?;
@@ -7923,7 +7965,7 @@ mod tests {
         let other = Group { name: "bud".into(), ships: vec![], peek: vec![], make: vec![], ..Group::default() };
         assert_eq!(other.with_level(base, "trip", Level::Read).peek, vec![folder.clone()]);
         // index lines are not counted as paths the group reads
-        assert_eq!(Group::shown(&g.peek), 1);
+        assert_eq!(g.visible_peek().len(), 1);
     }
 
     #[test]
@@ -10109,7 +10151,7 @@ mod tests {
         let added = g.with_path_grant("/x/page/plan/code", true);
         assert!(added.peek.contains(&"/x/page/plan/code".to_owned()));
         assert!(added.make.contains(&"/x/page/plan/code".to_owned()));
-        let no_edit = added.without_edit_path("/x/page/plan/code");
+        let no_edit = added.downgrade_to_read("/x/page/plan/code");
         assert!(no_edit.peek.contains(&"/x/page/plan/code".to_owned()));
         assert!(!no_edit.make.contains(&"/x/page/plan/code".to_owned()));
         let no_read = no_edit.without_read_path("/x/page/plan/code");

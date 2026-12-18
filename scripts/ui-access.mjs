@@ -53,7 +53,7 @@ const json = (status, body) => ({ ok: status >= 200 && status < 300, status, jso
 
 function boot(o = {}) {
   const els = { reqlist: new El('div'), aclreqn: new El('span') };
-  const calls = { mutate: [], st: [], open: [], invoke: [], notes: [], tool: [], badge: 0 };
+  const calls = { mutate: [], st: [], open: [], invoke: [], notes: [], tool: [], badge: 0, fetch: [], bgFetch: [] };
   const store = new Map(Object.entries(o.store || {}));
   const ctx = {
     api: '/apps/lattice',
@@ -68,7 +68,8 @@ function boot(o = {}) {
     st: (m, good = true) => calls.st.push([m, good]),
     ask: async () => (o.answer === undefined ? 'a note' : o.answer),
     mutate: async (url, opts) => { calls.mutate.push([url, opts]); return (o.reply || (() => json(200, { ok: true })))(url); },
-    bgFetch: async () => json(200, o.asks || { pending: [], sent: [] }),
+    fetch: async (url) => { calls.fetch.push(url); return json(200, o.asks || { pending: [], sent: [] }); },
+    bgFetch: async (url) => { calls.bgFetch.push(url); return json(200, o.asks || { pending: [], sent: [] }); },
     errText: async (r) => (r ? ' ' + r.status : ''),
     refreshInboxBadge: () => { calls.badge++; },
     openIn: (kind, p, x) => calls.open.push(['open', kind, p, x && x.ship]),
@@ -159,6 +160,8 @@ check('a long note is clipped to whole characters within 280 bytes', (() => {
     { ship: '~wes', path: F, name: 'docs/', note: '', when: 2 }], sent: [] };
   const { T, els, calls } = boot({ asks });
   await T.loadAsks();
+  check('foreground loadAsks uses fetch, not bgFetch', calls.fetch.length === 1 && calls.bgFetch.length === 0,
+    JSON.stringify({ fetch: calls.fetch.length, bgFetch: calls.bgFetch.length }));
   T.renderAsks();
   const cards = els.reqlist.kids;
   check('one card per request', cards.length === 2, cards.length);

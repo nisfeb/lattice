@@ -60,6 +60,7 @@ function bootFrame({ storage = {}, search = '' } = {}) {
     status: mkEl('status'),
     spin: mkEl('spin'),
     offbadge: mkEl('offbadge'),
+    'rb-forum': mkEl('rb-forum'),
   };
   for (const [side, names] of [['l', ['files', 'know', 'search', 'marks']], ['r', ['page', 'out', 'back', 'outline', 'comments', 'hist']]]) {
     for (const id of names) {
@@ -135,7 +136,7 @@ function bootFrame({ storage = {}, search = '' } = {}) {
     offbadge: null,
   };
   vm.runInNewContext(frameSrc, ctx);
-  return { shell: window.latShell, buttons, sections, storage, window, rtop, rbot };
+  return { shell: window.latShell, buttons, sections, storage, window, rtop, rbot, ids };
 }
 
 // 1. Knowledge tab visibility for new users vs opted-in users
@@ -205,6 +206,25 @@ function bootFrame({ storage = {}, search = '' } = {}) {
   check('after revealKnow, Knowledge tab is visible', f.buttons.get('l:know').hidden === false);
 }
 
+{
+  // Forum button stays hidden by default until enabled in Settings (latShowForum='1')
+  const f = bootFrame();
+  f.shell.syncForumBtn();
+  check('Forum ribbon button is hidden by default for new users',
+    f.shell.forumShown() === false && f.ids['rb-forum'].hidden === true);
+  f.storage.latShowForum = '1';
+  f.window.dispatchStorage('latShowForum');
+  check('Setting latShowForum=1 reveals Forum button live via storage event',
+    f.shell.forumShown() === true && f.ids['rb-forum'].hidden === false);
+  f.storage.latShowForum = '0';
+  f.window.dispatchStorage('latShowForum');
+  check('Clearing latShowForum hides Forum button again',
+    f.shell.forumShown() === false && f.ids['rb-forum'].hidden === true);
+  f.shell.revealForum();
+  check('revealForum unhides Forum button on demand',
+    f.shell.forumShown() === true && f.ids['rb-forum'].hidden === false);
+}
+
 // 2. Knowledge toolbar actions and store-population wiring
 check('Knowledge toolbar palette actions gate on knowShown',
   knowSrc.includes("clickAction('knew', 'New memory', 'Knowledge toolbar', undefined, knowShown)")
@@ -217,6 +237,9 @@ check('loadTree, loadKnow, and knowBumped wire server memory presence into setKn
   && syncSrc.includes("'/know-status'") && syncSrc.includes('setKnowPopulated(d.has_know)'));
 
 // 3. Dead Browser button is removed from ribbon and home page; Today's page replaces Today's brief
+check('Ribbon Forum button is gated on forumShown and synced on boot',
+  toolsSrc.includes("ribbonAdd({ id: 'forum', icon: 'forum', name: 'Forum', run: () => toolOpen('forum'), when: forumShown })")
+  && toolsSrc.includes('syncForumBtn()'));
 check('Browser button is removed from the web ribbon while browseIn stays for bookmarks/links',
   !/ribbonAdd\(\{\s*id:\s*'browser'/.test(toolsSrc) && /const browseIn\s*=/.test(toolsSrc));
 check('Ribbon and mobile bar use Today\'s page instead of Today\'s brief',
@@ -228,6 +251,10 @@ check('app.hoon home-index-html removes the dead self-linking Browser card',
   !appHoon.includes('<strong>Browser</strong>'));
 check('app.hoon home-index-html accepts optional know=(unit tape) and omits Knowledge when empty',
   appHoon.includes('know=(unit tape)') && appHoon.includes('?~  know  ""'));
+check('app.hoon nav-hamburger hides #hamforum and home-index-html hides #homeforum by default',
+  appHoon.includes('<a id=\\"hamforum\\" href=\\"/apps/lattice/forum\\" hidden>')
+  && appHoon.includes('<span id=\\"homeforum\\" hidden>')
+  && appHoon.includes('localStorage.latShowForum==="1"'));
 check('app.hoon nav-hamburger hides #hamknow by default and nav-script syncs it with latShowKnow and latHasKnow',
   appHoon.includes('<a id=\\"hamknow\\" href=\\"/apps/lattice/know\\" hidden>')
   && appHoon.includes('localStorage.latShowKnow==="1"||localStorage.latHasKnow==="1"')
@@ -243,12 +270,14 @@ check('app.hoon nav-hamburger hides #hamknow by default and nav-script syncs it 
     const navJs = m[1];
     async function runNav({ storage = {}, session = {}, pathname = '/apps/lattice', dataHasKnow = null, knowStatus = null } = {}) {
       const hamknow = { hidden: true };
+      const hamforum = { hidden: true };
+      const homeforum = { hidden: true };
       const listeners = new Map();
       const fetches = [];
       const dhEl = dataHasKnow === null ? null : { getAttribute: (k) => (k === 'data-has-know' ? dataHasKnow : null) };
       const ctx = {
         document: {
-          getElementById: (id) => (id === 'hamknow' ? hamknow : null),
+          getElementById: (id) => (id === 'hamknow' ? hamknow : id === 'hamforum' ? hamforum : id === 'homeforum' ? homeforum : null),
           querySelector: (sel) => (sel === '[data-has-know]' ? dhEl : null),
           addEventListener() {},
         },
@@ -276,12 +305,21 @@ check('app.hoon nav-hamburger hides #hamknow by default and nav-script syncs it 
       const dispatchStorage = (key) => {
         for (const fn of listeners.get('storage') || []) fn({ key });
       };
-      return { hamknow, storage, session, fetches, dispatchStorage };
+      return { hamknow, hamforum, homeforum, storage, session, fetches, dispatchStorage };
     }
 
     const homeEmpty = await runNav({ dataHasKnow: '0' });
     check('nav-script keeps #hamknow hidden on empty home page without extra fetch',
       homeEmpty.hamknow.hidden === true && homeEmpty.storage.latHasKnow === '0' && homeEmpty.fetches.length === 0);
+    check('nav-script keeps #hamforum and #homeforum hidden by default',
+      homeEmpty.hamforum.hidden === true && homeEmpty.homeforum.hidden === true);
+    homeEmpty.storage.latShowForum = '1';
+    homeEmpty.dispatchStorage('latShowForum');
+    check('nav-script reveals #hamforum and #homeforum live when latShowForum is toggled on',
+      homeEmpty.hamforum.hidden === false && homeEmpty.homeforum.hidden === false);
+    const onForum = await runNav({ pathname: '/apps/lattice/forum' });
+    check('nav-script shows #hamforum when already visiting /apps/lattice/forum',
+      onForum.hamforum.hidden === false);
 
     const homeFull = await runNav({ dataHasKnow: '1' });
     check('nav-script reveals #hamknow on populated home page with latShowKnow unset',
@@ -301,8 +339,9 @@ check('app.hoon nav-hamburger hides #hamknow by default and nav-script syncs it 
       emptyReader.hamknow.hidden === false);
   }
 }
-check('app.hoon settings-html provides #showknow toggle and hides #orrset by default',
+check('app.hoon settings-html provides #showknow and #showforum toggles and hides #orrset by default',
   appHoon.includes('id=\\"showknow\\"') && appHoon.includes('bind("showknow","latShowKnow",false)')
+  && appHoon.includes('id=\\"showforum\\"') && appHoon.includes('bind("showforum","latShowForum",false)')
   && appHoon.includes('id=\\"orrset\\" hidden') && appHoon.includes('/apps/lattice/orrery-status'));
 check('app.hoon Map tiles static description does not unconditionally mention orrery',
   !appHoon.includes('With no token here, the one set in orrery is used.'));
