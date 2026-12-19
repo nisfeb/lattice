@@ -363,14 +363,24 @@ function makeEnv(opts = {}) {
 
   // Echo trinity-theme-change matching current theme does not call latSetThemeMode (preserves system mode / no loop)
   let setModeCalls = [];
-  e.win.latSetThemeMode = (m) => { setModeCalls.push(m); };
+  e.win.latSetThemeMode = (m) => { setModeCalls.push(m); e.html.style.colorScheme = m; };
   bar.dispatchEvent({ type: 'trinity-theme-change', detail: { theme: 'light' } });
   check('echo trinity-theme-change with current theme is a no-op', setModeCalls.length === 0);
 
-  // Real theme toggle calls latSetThemeMode once
+  // Real theme toggle calls latSetThemeMode once and syncs to resolved theme
   bar.dispatchEvent({ type: 'trinity-theme-change', detail: { theme: 'dark' } });
   check('trinity-theme-change calls window.latSetThemeMode once',
     setModeCalls.length === 1 && setModeCalls[0] === 'dark' && bar.getAttribute('theme') === 'dark');
+
+  // Under an active custom light Talon theme, latSetThemeMode ignores light/dark mode:
+  // onTrinityTheme must re-sync the bar back to resolved "light" instead of forcing "dark".
+  e.html.style.colorScheme = 'light';
+  e.win.dispatchEvent({ type: 'lattheme' });
+  const attrsBeforeCustomToggle = bar._setAttrCount;
+  e.win.latSetThemeMode = (m) => { setModeCalls.push(m); /* custom theme keeps colorScheme light */ };
+  bar.dispatchEvent({ type: 'trinity-theme-change', detail: { theme: 'dark' } });
+  check('trinity-theme-change re-syncs bar to actual resolved theme when custom theme ignores mode toggle',
+    bar.getAttribute('theme') === 'light' && bar._setAttrCount === attrsBeforeCustomToggle + 1);
 
   // Fallback theme persistence without theme.js does NOT clobber custom --bg/--text vars
   delete e.win.latSetThemeMode;
@@ -596,9 +606,11 @@ function makeEnv(opts = {}) {
   check('skills.js tightens .skb buttons on desktop fine pointer',
     /@media\s*\(pointer:\s*fine\)\s*and\s*\(min-width:\s*821px\)[\s\S]*?#skwrap \.skb\s*\{[^}]*padding:\s*3px 8px/.test(skillsJs));
 
-  check('rune.html mounts #gtb-host, loads topbar.js, offsets canvas and a11y mirror with 0px fallback, and tightens desktop status buttons',
+  check('rune.html mounts #gtb-host, declares Lattice green/theme root tokens, pads safe-area-inset-top, offsets canvas and a11y mirror, and tightens desktop status buttons',
     runeHtml.includes('<div id="gtb-host" class="gtb-host" hidden></div>')
       && runeHtml.includes('<script src="/apps/lattice/app/topbar.js" defer></script>')
+      && /:root\{[^}]*--green:var\(--accent,#4a7c59\)/.test(runeHtml)
+      && /\.gtb-host\{[^}]*padding-top:env\(safe-area-inset-top\);background:var\(--bg\)/.test(runeHtml)
       && /body\.has-gtb canvas\{top:var\(--gtb-top,0px\)!important;height:calc\(100% - var\(--gtb-top,0px\)\)!important\}/.test(runeHtml)
       && /body\.has-gtb \[data-rune-a11y\]\{top:var\(--gtb-top,0px\)!important\}/.test(runeHtml)
       && /@media\(pointer:fine\)\s*and\s*\(min-width:821px\)\{#status button,#status a\{padding:4px 10px/.test(runeHtml));
@@ -621,6 +633,10 @@ function makeEnv(opts = {}) {
   const renderPageTitled = hoonArm(appHoon, 'render-page-titled');
   const renderPageChrome = hoonArm(appHoon, 'render-page-chrome');
   const renderBrowserPage = hoonArm(appHoon, 'render-browser-page');
+
+  const barCssBar = hoonArm(appHoon, 'bar-css-bar');
+  check('app.hoon sticky .gtb-host pads safe-area-inset-top with var(--bg)',
+    barCssBar.includes('.gtb-host[data-gtb-sticky="1"]{position:sticky;top:0;z-index:60;padding-top:env(safe-area-inset-top);background:var(--bg)}'));
 
   check('app.hoon imports, lays, serves, versions, and SW-caches ui-app/topbar.js',
     /\/<\s+tbj\s+ui-app\/topbar\.js/.test(appHoon)

@@ -323,8 +323,9 @@
         state.syncingTheme = true;
         try {
           applyThemeFromTrinity(next, win, doc, state);
-          if (state.bar && state.bar.getAttribute('theme') !== next) {
-            state.bar.setAttribute('theme', next);
+          var actual = resolveTheme(win, doc);
+          if (state.bar && (actual !== next || state.bar.getAttribute('theme') !== actual)) {
+            state.bar.setAttribute('theme', actual);
           }
         } finally {
           state.syncingTheme = false;

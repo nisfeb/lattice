@@ -13,15 +13,16 @@
 <title>lattice</title>
 <script>try{var v=JSON.parse(localStorage.latThemeVars||"{}"),s=document.documentElement.style;for(var k in v)s.setProperty(k,v[k])}catch(e){}</script>
 <style>
-html,body{margin:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;touch-action:none;background:var(--bg,#fafafa);color:var(--text,#1a1a1a);font:15px/1.5 var(--font,system-ui,sans-serif)}
-@media(prefers-color-scheme:dark){html,body{background:var(--bg,#1a1a1a);color:var(--text,#e6e6e6)}}
+:root{color-scheme:light dark;--green:var(--accent,#4a7c59);--green-deep:var(--accent-deep,#3a6347);--bg:#fafafa;--text:#1a1a1a;--muted:#8a8a8a;--border:#8886;--border-soft:#8883}
+@media(prefers-color-scheme:dark){:root{--bg:#1a1a1a;--text:#e6e6e6}}
+html,body{margin:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;touch-action:none;background:var(--bg);color:var(--text);font:15px/1.5 var(--font,system-ui,sans-serif)}
 #status{max-width:440px;margin:14vh auto 0;padding:24px;line-height:1.55}
 #status h1{margin:0 0 8px;font-size:1.15rem;font-weight:600}
 #status p{margin:0 0 12px;color:var(--muted,#666)}
 #status .actions{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
 #status button,#status a{font:inherit;color:inherit;text-decoration:none;padding:7px 13px;border:1px solid #8886;border-radius:6px;background:transparent;cursor:pointer}
 #status button:hover,#status a:hover{border-color:var(--accent,#4a7c59)}
-.gtb-host{position:fixed;top:0;left:0;right:0;z-index:60;touch-action:auto}
+.gtb-host{position:fixed;top:0;left:0;right:0;z-index:60;touch-action:auto;padding-top:env(safe-area-inset-top);background:var(--bg)}
 body.has-gtb canvas{top:var(--gtb-top,0px)!important;height:calc(100% - var(--gtb-top,0px))!important}
 body.has-gtb [data-rune-a11y]{top:var(--gtb-top,0px)!important}
 body.has-gtb #status{margin-top:max(14vh,calc(var(--gtb-top,0px) + 24px))}
