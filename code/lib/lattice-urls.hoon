@@ -355,4 +355,41 @@
     ?.  &((gte b1 0x80) (lte b1 0xbf))  |
     $(i (add i 4))
   |
+::  +drop-ws: strip leading ASCII whitespace from a tape.
+::
+++  drop-ws
+  |=  t=tape
+  ^-  tape
+  ?~  t  ~
+  ?.  |(=(' ' i.t) =('\09' i.t) =('\0d' i.t) =('\0a' i.t))  t
+  $(t t.t)
+::  +nav-url: normalize the reader's ?url= query parameter. Blank or
+::  whitespace-only values become ~ so hitting Go on an empty bar stays on
+::  the home view instead of running an empty search or missing /index.
+::
+++  nav-url
+  |=  raw=(unit @t)
+  ^-  (unit @t)
+  ?~  raw  ~
+  =/  t=tape  (flop (drop-ws (flop (drop-ws (trip u.raw)))))
+  ?:  =("" t)  ~
+  `(crip t)
+::  +home-bar-addr: the address bar value for /apps/lattice. Empty for the
+::  built-in fallback home view (never a publishable page), and the ship's
+::  canonical urb:// address only when a published /index page exists.
+::
+++  home-bar-addr
+  |=  [our=@p has-index=?]
+  ^-  tape
+  ?.  has-index  ""
+  (weld "urb://" (scow %p our))
+::  +can-bookmark: whether a reader view represents a real, bookmarkable
+::  urb:// page. Built-in fallback views, error pages, and search results
+::  pass real-page=%.n and never show the bookmark star.
+::
+++  can-bookmark
+  |=  [real-page=? current=tape]
+  ^-  ?
+  ?.  real-page  |
+  ?=(^ (de-urb (crip current)))
 --

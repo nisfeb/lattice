@@ -185,8 +185,8 @@
   outBar.id = 'outbar';
   outBar.className = 'lnkcf';
   outBar.hidden = true;
-  outBar.innerHTML = '<span>This page has images from other sites. They were not loaded, '
-    + 'because loading them would show those sites your IP address.</span> '
+  outBar.innerHTML = '<span>This page has media from other sites. It was not loaded, '
+    + 'because loading it would show those sites your IP address.</span> '
     + '<button type="button" id="outload">Load outside content for this page</button>';
   const outShow = (on) => {
     const w = document.querySelector('.prevwrap');
@@ -372,6 +372,15 @@
     if (m && m.latOutside) outShow(true);
     if (m && Number.isInteger(m.latTask) && m.latTask >= 0) taskFlip(m.latTask, !!m.on, m.h);
     if (m && typeof m.latHeadingY === 'number' && prev.parentNode) prev.parentNode.scrollTop = m.latHeadingY;
+    if (m && typeof m.latOpenPage === 'string' && !grubPath && mode !== 'know'
+      && (!current || !linkOf(current))
+      && (curKind === 'index' || (curFolder && !current))) {
+      const p = normPath(m.latOpenPage);
+      if (validName(p)) {
+        if (nodes.some((n) => n.page && n.path === p)) openIn('page', p);
+        else if (nodes.some((n) => n.page && n.path === p + '/index')) openIn('page', p + '/index');
+      }
+    }
   });
   // the bare document a content kind's local render goes into. `fit` is
   // the height reporter, which only the live preview has.
@@ -384,7 +393,7 @@
         // previewFit appends. Inner scroll boxes (a wide <pre>) keep flat bars.
         + 'pre::-webkit-scrollbar{width:10px;height:10px}'
         + 'pre::-webkit-scrollbar-thumb{background:#8886;border-radius:5px;border:2px solid transparent;background-clip:padding-box}'
-        + 'img{max-width:100%}pre{overflow-x:auto}'
+        + 'img{max-width:100%}audio{width:100%;max-width:100%}video{max-width:100%;height:auto;border-radius:6px}pre{overflow-x:auto}'
         + 'table{border-collapse:collapse}td,th{border:1px solid #8886;padding:.3em .5em}'
         + GHOST_CSS
         + '</style>' + fit;
@@ -441,7 +450,15 @@
     // the code tab hides the preview entirely).
     if (document.hidden) return;
     if (previewHidden()) return;
-    if (CONTENT()) {
+    if (curFolder && !current) {
+      const idxNode = nodes.find((n) => n.page && n.path === curFolder + '/index');
+      if (idxNode && (idxNode.kind === 'index' || idxNode.kind === 'html')) {
+        fitCur = null; prev.style.minHeight = '';
+        prevUrl(api + '/f/' + curFolder + '/index?preview=1&t=' + Date.now());
+      } else {
+        prevBlank();
+      }
+    } else if (CONTENT()) {
       // Paint locally FIRST, on every path into this function, not just while
       // typing. The local render used to hang off the input event alone, so
       // typing was instant and everything else — opening a page, switching to
@@ -481,7 +498,7 @@
     const n = prev.cloneNode(false);
     n.removeAttribute('srcdoc'); n.removeAttribute('src'); n.style.minHeight = '';
     prev.replaceWith(n); prev = n; fitCur = null;
-    if (CONTENT() || current || grubPath) refreshPreview(); else prevBlank();
+    if (CONTENT() || current || curFolder || grubPath) refreshPreview(); else prevBlank();
   }
   let localTimer = null;
   src.addEventListener('input', () => {

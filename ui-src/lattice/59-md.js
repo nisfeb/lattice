@@ -130,6 +130,31 @@
   const NW = '[^\\w\\u0080-\\uffff]';
   const UBOLD_RE = new RegExp('(^|' + NW + ')__((?:[^_]|_(?!_))+)__(?=' + NW + '|$)', 'g');
   const UEM_RE = new RegExp('(^|' + NW + ')_([^_]+)_(?=' + NW + '|$)', 'g');
+  const MD_AUDIO_EXT = new Set(['mp3', 'wav', 'ogg', 'oga', 'opus', 'flac', 'm4a', 'aac', 'weba']);
+  const MD_VIDEO_EXT = new Set(['mp4', 'm4v', 'webm', 'ogv', 'mov']);
+  const mdUrlExt = (u) => {
+    let s = mdUnesc(u).trim();
+    const h = s.indexOf('#'); if (h >= 0) s = s.slice(0, h);
+    const q = s.indexOf('?'); if (q >= 0) s = s.slice(0, q);
+    const sc = s.indexOf('://');
+    if (sc >= 0) {
+      const p = s.indexOf('/', sc + 3);
+      if (p < 0) return '';
+      s = s.slice(p + 1);
+    }
+    const leaf = s.slice(s.lastIndexOf('/') + 1);
+    const d = leaf.lastIndexOf('.');
+    return d > 0 && d < leaf.length - 1 ? leaf.slice(d + 1).toLowerCase() : '';
+  };
+  const mdMediaKind = (u) => {
+    const lc = mdUnesc(u).trim().toLowerCase();
+    if (lc.endsWith('#audio')) return 'audio';
+    if (lc.endsWith('#video')) return 'video';
+    const e = mdUrlExt(u);
+    if (MD_AUDIO_EXT.has(e)) return 'audio';
+    if (MD_VIDEO_EXT.has(e)) return 'video';
+    return 'img';
+  };
   const mdInline = (t) => {
     let s = mdEsc(t);
     // code first: its (already-escaped) contents must not be re-processed for
@@ -147,13 +172,18 @@
     const tags = [];
     const tag = (html) => { tags.push(html); return '&TG' + (tags.length - 1) + ';'; };
     s = s.replace(IMG_RE, (m, alt, u) => {
+      const mk = mdMediaKind(u);
       if (remoteUrl(u) && !mdOutside) {
         mdBlocked = true;
-        return tag('<span class="ximg">[image from another site' + (alt ? ': ' + alt : '') + ']</span>');
+        const what = mk === 'audio' ? 'audio' : mk === 'video' ? 'video' : 'image';
+        return tag('<span class="ximg">[' + what + ' from another site' + (alt ? ': ' + alt : '') + ']</span>');
       }
       const h = mdHref(u);
       if (h && sameOrigin(u) && routeUrl(u)) return tag('<a href="' + h + '">') + (alt || h) + '</a>';
-      return h ? tag('<img alt="' + alt + '" src="' + h + '">') : m;
+      if (!h) return m;
+      if (mk === 'audio') return tag('<audio controls preload="metadata" src="' + h + '"></audio>');
+      if (mk === 'video') return tag('<video controls playsinline preload="metadata" src="' + h + '"></video>');
+      return tag('<img alt="' + alt + '" src="' + h + '">');
     });
     s = s.replace(LINK_RE, (m, txt, u) => {
       const h = mdHref(u);

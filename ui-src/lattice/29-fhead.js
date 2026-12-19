@@ -474,12 +474,14 @@
     const star = h.querySelector('[data-fh=bm]');
     x.textContent = '';
     const bm = bar && bar.isConnected ? bar.querySelector('.bm') : null;
-    const live = bm && !bm.closest('[hidden]');
-    const on = !!live && /★/.test(bm.textContent);
+    const live = !!(bm && !bm.closest('[hidden]') && !bm.hidden && !bm.disabled);
+    const on = live && (bm.getAttribute('aria-pressed') === 'true' || /★/.test(bm.textContent));
     star.disabled = !live;
     star.classList.toggle('on', on);
+    star.setAttribute('aria-pressed', on ? 'true' : 'false');
     star.style.visibility = live ? '' : 'hidden';
-    tip(star, on ? 'Bookmarked' : 'Bookmark this page');
+    tip(star, on ? 'Remove bookmark' : 'Bookmark this page');
+    star.setAttribute('aria-label', 'Bookmark this page');
     star.onclick = live ? () => bm.click() : null;
     if (!bar || !bar.isConnected) return;
     for (const el of bar.querySelectorAll('#orw button, #orw a, a[href*="forum-notes"]')) {

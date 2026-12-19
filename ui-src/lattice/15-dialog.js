@@ -76,7 +76,7 @@
       const picked = dlgKind.value;
       dlgKind.hidden = true;
       if (raw === null) return null;
-      const name = raw.trim().replace(/^\/+|\/+$/g, '');
+      const name = normPath(raw);
       if (!name) return optional ? { name, kind: picked } : null;
       if (realName(name)) return { name, kind: picked };
       seed = name;
@@ -96,7 +96,7 @@
     for (;;) {
       const raw = await ask(note + msg, seed, okLabel, selectLeaf);
       if (raw === null) return null;
-      const name = raw.trim().replace(/^\/+|\/+$/g, '');
+      const name = normPath(raw);
       if (!name) return null;
       if (realName(name)) return name;
       seed = name;

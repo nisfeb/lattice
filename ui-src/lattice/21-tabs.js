@@ -539,10 +539,10 @@
         const t = mkTab(kind, key, ship);
         if (rn) t.startRn = rn;
         tabs.splice(activeTab ? tabs.indexOf(activeTab) + 1 : tabs.length, 0, t);
-        if ((await tabTo(t)) === false) { tabs.splice(tabs.indexOf(t), 1); tabsChanged(); }
+        if ((await tabTo(t)) === false) { tabs.splice(tabs.indexOf(t), 1); tabsChanged(); return false; }
         return;
       }
-      if (!(await guardDirty())) return;
+      if (!(await guardDirty())) return false;
       // flushed, or the user said discard: either way nothing here is owed
       dirty = false;
       const t = activeTab;
@@ -556,7 +556,7 @@
   }
   const switchTab = (id) => tabSerial(async () => {
     const t = allTabs().find((x) => x.id === id);
-    if (t) await tabTo(t);
+    return t ? tabTo(t) : false;
   });
   // closeTab: false when the user kept it. A tab in another group brings
   // its group to the front first. guardDirty runs on the tab being

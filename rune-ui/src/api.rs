@@ -453,15 +453,23 @@ impl Group {
         if self.holds_folder(base, name) { Group::code_road(base, name) } else { Group::road(base, name) }
     }
 
-    /// The paths a group holds that are its own to show: the ship's index lines (`<folder>/dir-index`)
-    /// are sent back as they came and not counted.
-    pub fn shown(paths: &[String]) -> usize {
-        paths.iter().filter(|p| !p.ends_with("/dir-index")).count()
-    }
-
     /// Visible read paths (`peek` without the ship's `/dir-index` bookkeeping entries).
     pub fn visible_peek(&self) -> Vec<&str> {
         self.peek.iter().map(String::as_str).filter(|p| !p.ends_with("/dir-index")).collect()
+    }
+
+    /// Deduplicated path grants (`(path, can_edit)`), merging `visible_peek` and `make`
+    /// so each granted page or folder appears once with its effective level.
+    pub fn merged_grants(&self) -> Vec<(&str, bool)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for p in self.visible_peek().into_iter().chain(self.make.iter().map(String::as_str)) {
+            if seen.insert(p) {
+                let edit = self.make.iter().any(|m| m == p);
+                out.push((p, edit));
+            }
+        }
+        out
     }
 
     /// Adds a raw ball path grant (`peek`, and `make` when `edit` is true), matching `72-acl.js`.
@@ -489,9 +497,13 @@ impl Group {
         g
     }
 
-    /// Removes edit access (`make`) for `path`, keeping read access (`peek`).
-    pub fn without_edit_path(&self, path: &str) -> Group {
+    /// Downgrades a grant from edit to read-only, adding `path` to `peek` if
+    /// it was stored in `make` alone so saving never revokes read access.
+    pub fn downgrade_to_read(&self, path: &str) -> Group {
         let mut g = self.clone();
+        if !g.peek.iter().any(|x| x == path) {
+            g.peek.push(path.to_owned());
+        }
         g.make.retain(|x| x != path);
         g
     }
@@ -923,6 +935,17 @@ impl Notice {
 struct Notices {
     #[serde(default)]
     items: Vec<Notice>,
+}
+
+/// Combined fast inbox response from `GET /apps/lattice/inbox`.
+#[derive(Debug, Default, Deserialize)]
+pub struct InboxFast {
+    #[serde(default)]
+    pub held: Vec<Comment>,
+    #[serde(default)]
+    pub items: Vec<Notice>,
+    #[serde(default)]
+    pub asks: Asks,
 }
 
 /// The inbox's counts: held comet comments and unread notices.
@@ -4306,6 +4329,9 @@ pub struct Prefs {
     /// Whether the Knowledge (agent memory) tab is shown in the sidebar even when empty.
     #[serde(default)]
     pub show_know: bool,
+    /// Whether the experimental Forum button is shown in the ribbon.
+    #[serde(default)]
+    pub show_forum: bool,
     /// Whether Orrery integration is shown when `/apps/orrery` is installed but not yet used.
     #[serde(default)]
     pub show_orrery: bool,
@@ -4356,6 +4382,7 @@ impl Default for Prefs {
             legacy_done: false,
             know_tags_open: true,
             show_know: false,
+            show_forum: false,
             show_orrery: false,
             tile_proxy: String::new(),
             of: String::new(),
@@ -4491,11 +4518,16 @@ pub struct RealName {
     pub dnames: String,
 }
 
+/// Strips outer whitespace and slashes from a typed page or template path.
+pub fn trim_name_path(typed: &str) -> &str {
+    typed.trim_matches(|c: char| c.is_whitespace() || c == '/')
+}
+
 /// The web client's rule (`realName`): a valid path is used as it is and
 /// gets no display name. Anything else is made lowercase, with each run of
 /// other characters a hyphen, and the typed text is kept to show.
 pub fn real_name(typed: &str) -> Option<RealName> {
-    let t = typed.trim().trim_matches('/');
+    let t = trim_name_path(typed);
     if t.is_empty() {
         return None;
     }
@@ -4517,8 +4549,11 @@ pub fn real_name(typed: &str) -> Option<RealName> {
         }
         out.trim_matches(|c| c == '-' || c == '.').to_owned()
     };
-    let segs: Vec<&str> = t.split('/').map(str::trim).collect();
-    let slugs: Vec<String> = segs.iter().map(|s| slug(s)).collect();
+    let segs: Vec<&str> = t.split('/').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return None;
+    }
+    let slugs: Vec<String> = segs.iter().map(|s| if valid_name(s) { (*s).to_owned() } else { slug(s) }).collect();
     let name = slugs.join("/");
     if !valid_name(&name) {
         return None;
@@ -6927,6 +6962,21 @@ impl Conn {
         self.call("POST", &format!("page-comets?name={}&mode={}", enc(name), enc(mode)), Some("")).map(drop)
     }
 
+    /// Fast combined inbox payload: held comments, activity notices, and edit
+    /// access requests in a single round-trip (`/inbox`). Returns `Ok(None)`
+    /// when an older ship answers 404 or a non-matching body so the caller can
+    /// fall back to the independent split endpoints without retrying timeouts.
+    pub fn inbox_fast(&self) -> Result<Option<InboxFast>, String> {
+        match self.call_in(60, "GET", "inbox", None) {
+            Ok(raw) => match serde_json::from_str::<InboxFast>(&raw) {
+                Ok(v) => Ok(Some(v)),
+                Err(_) => Ok(None),
+            },
+            Err(e) if e.starts_with("404") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The activity notices, newest first, each with whether it is read.
     pub fn notices(&self) -> Result<Vec<Notice>, String> {
         let n: Notices = serde_json::from_str(&self.call_in(60, "GET", "notify", None)?).map_err(|e| e.to_string())?;
@@ -7019,7 +7069,7 @@ impl Conn {
     /// Makes a page, or a folder of pages, from a template. One save per
     /// page on the ship, so it is given time.
     pub fn template_new(&self, template: &str, rn: &RealName) -> Result<(), String> {
-        self.call_in(120, "POST", &format!("template-new?template={}&name={}{}", enc(template), enc(&rn.name), rn.query()), Some("")).map(drop).map_err(|e| if e.starts_with("409") { "a page by that name exists".into() } else { e })
+        self.call_in(120, "POST", &format!("template-new?template={}&name={}{}", enc(template), enc(&rn.name), rn.query()), Some("")).map(drop).map_err(|e| if e.starts_with("409") { "a page or folder by that name exists".into() } else { e })
     }
 
     /// Removes one comment.
@@ -7923,7 +7973,7 @@ mod tests {
         let other = Group { name: "bud".into(), ships: vec![], peek: vec![], make: vec![], ..Group::default() };
         assert_eq!(other.with_level(base, "trip", Level::Read).peek, vec![folder.clone()]);
         // index lines are not counted as paths the group reads
-        assert_eq!(Group::shown(&g.peek), 1);
+        assert_eq!(g.visible_peek().len(), 1);
     }
 
     #[test]
@@ -7989,7 +8039,11 @@ mod tests {
         assert_eq!(rn("Folder/plain"), own("folder/plain", "", "Folder/"));
         assert_eq!(rn("A - B"), own("a---b", "A - B", "A - B"), "as the web client slugs it, hyphen for hyphen");
         assert_eq!(rn("..Hidden.."), own("hidden", "..Hidden..", "..Hidden.."));
-        assert_eq!((rn(""), rn("///"), rn("!!!"), rn("a//b"), rn("a/../b")), (None, None, None, None, None), "nothing a path can keep");
+        assert_eq!(rn("a//b"), own("a/b", "", ""), "stray slashes collapse cleanly");
+        assert_eq!(rn("a/ /My Site"), own("a/my-site", "My Site", "/My Site"));
+        assert_eq!(rn("/ /site/ /"), own("site", "", ""));
+        assert_eq!((rn(""), rn("///"), rn(" / / "), rn("!!!"), rn("a/../b")), (None, None, None, None, None), "nothing a path can keep");
+        assert!(wiki_target("a//b").is_none() && wiki_target("a/ /b").is_none(), "wikilinks still reject empty segments");
         assert!(valid_name("a.b_c~d-1/x") && !valid_name("A") && !valid_name("a/") && !valid_name("a b") && !valid_name("."));
         let r = real_name("Trips/2026/Barcelona & Back!").unwrap();
         assert_eq!(r.shown(), vec![("trips".to_owned(), "Trips".to_owned()), ("trips/2026/barcelona-back".to_owned(), "Barcelona & Back!".to_owned())]);
@@ -10109,7 +10163,7 @@ mod tests {
         let added = g.with_path_grant("/x/page/plan/code", true);
         assert!(added.peek.contains(&"/x/page/plan/code".to_owned()));
         assert!(added.make.contains(&"/x/page/plan/code".to_owned()));
-        let no_edit = added.without_edit_path("/x/page/plan/code");
+        let no_edit = added.downgrade_to_read("/x/page/plan/code");
         assert!(no_edit.peek.contains(&"/x/page/plan/code".to_owned()));
         assert!(!no_edit.make.contains(&"/x/page/plan/code".to_owned()));
         let no_read = no_edit.without_read_path("/x/page/plan/code");

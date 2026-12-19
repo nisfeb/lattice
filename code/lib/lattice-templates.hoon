@@ -22,9 +22,11 @@
 
       This is your new site, made from a template.
 
-      Edit this page, add more markdown pages in this folder, and drop a `theme`
-      css page in to restyle everything. When you are ready, **publish** the
-      whole folder to the clear web in one action.
+      Edit this page, add more markdown pages in this folder, and edit
+      `theme.css` to restyle everything. When you are ready to go live, select
+      this folder in **Files** and choose **clearweb** (public web) or
+      **shared** (Urbit) in the **Page** panel to publish the whole site in one
+      action.
       '''
       :-  /about
       :-  %md

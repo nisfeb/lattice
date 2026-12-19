@@ -12,6 +12,119 @@
     else save();
   };
   $('save').onclick = saveFront;
+  // ── post-creation guide bar for folder templates (such as `site`) ────────
+  // Shown right above #docarea while viewing the created folder or any page
+  // inside it, so the user sees the folder contents, can switch between the
+  // rendered site preview and editing, and can publish the whole folder in
+  // one action (or open the folder's full Sharing panel).
+  let tmplBanner = null;
+  let tmplPublishing = false;
+  const tmplBar = document.createElement('div');
+  tmplBar.id = 'tmplbar';
+  tmplBar.className = 'lnkcf tmplbar';
+  tmplBar.hidden = true;
+  tmplBar.setAttribute('role', 'status');
+  const tmplBtn = (label, fn, cls) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    if (cls) b.className = cls;
+    b.textContent = label;
+    b.onclick = fn;
+    return b;
+  };
+  async function publishTemplateFolder(folder) {
+    if (tmplPublishing) return;
+    if (treeShare(folder) !== 'clearweb' && !(await askPublish())) return;
+    tmplPublishing = true;
+    tmplPaint();
+    stWork('publishing ' + folder + '\u2026');
+    let r = null;
+    try {
+      r = await mutate(api + '/page-share-dir?name=' + encodeURIComponent(folder) + '&mode=clearweb');
+      if (!r || !r.ok) { st('publish failed' + await errText(r), false); return; }
+      await loadTree();
+      const fn = nodes.find((n) => !n.page && n.path === folder);
+      if (fn && fn.dshare !== 'clearweb') fn.dshare = 'clearweb';
+      if (curFolder === folder) showShare('clearweb');
+      st('published ' + displayPath(folder) + ' at /c/' + folder + '/');
+    } finally {
+      tmplPublishing = false;
+      tmplPaint();
+    }
+  }
+  function tmplPaint() {
+    if (!tmplBanner) { tmplBar.hidden = true; return; }
+    const { folder, tmpl } = tmplBanner;
+    const exists = nodes.some((n) => n.path === folder || n.path.startsWith(folder + '/'));
+    if (!exists) { tmplBanner = null; tmplBar.hidden = true; return; }
+    const active = mode !== 'know' && !grubPath
+      && (curFolder === folder || (current && (current === folder || current.startsWith(folder + '/'))));
+    if (!active) { tmplBar.hidden = true; return; }
+    const d = $('docarea');
+    if (d && !tmplBar.isConnected) d.before(tmplBar);
+    const pages = nodes.filter((n) => n.page && n.path.startsWith(folder + '/'));
+    const leaves = pages.map((p) => p.dname || p.path.slice(folder.length + 1)).sort();
+    const shown = displayPath(folder);
+    const share = treeShare(folder);
+    const hasIndex = nodes.some((n) => n.page && n.path === folder + '/index');
+    const hasWelcome = nodes.some((n) => n.page && n.path === folder + '/welcome');
+    const onIndex = curFolder === folder || current === folder + '/index';
+    const reading = !!(activeTab && activeTab.read);
+    tmplBar.textContent = '';
+    const msg = document.createElement('span');
+    if (share === 'clearweb') {
+      msg.append('Published "', shown, '/" to the web at ');
+      const a = document.createElement('a');
+      a.href = cwUrl(folder + '/');
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.textContent = '/c/' + folder + '/';
+      msg.append(a, '.');
+    } else if (share === 'shared') {
+      msg.textContent = 'Shared "' + shown + '/" over Urbit. Choose clearweb in Folder sharing to also put it on the web.';
+    } else {
+      const list = leaves.length
+        ? ' (' + pages.length + ' page' + (pages.length === 1 ? '' : 's') + ': '
+          + leaves.slice(0, 5).join(', ') + (leaves.length > 5 ? ', \u2026' : '') + ')'
+        : '';
+      msg.textContent = 'Created ' + tmpl + ' folder "' + shown + '/"' + list
+        + '. Preview the site below, edit pages in Files, or publish the whole folder when ready.';
+    }
+    tmplBar.append(msg);
+    if (hasIndex && (!onIndex || !reading)) {
+      tmplBar.append(tmplBtn('Preview site', async () => {
+        if (current !== folder + '/index') await openIn('page', folder + '/index');
+        setRead(true);
+      }));
+    }
+    if (hasWelcome && current !== folder + '/welcome') {
+      tmplBar.append(tmplBtn('Edit welcome', async () => {
+        await openIn('page', folder + '/welcome');
+        setRead(false);
+      }));
+    }
+    if (share !== 'clearweb') {
+      const pb = tmplBtn(tmplPublishing ? 'Publishing\u2026' : 'Publish to web',
+        () => publishTemplateFolder(folder), 'primary');
+      pb.disabled = tmplPublishing;
+      tmplBar.append(pb);
+    } else {
+      tmplBar.append(tmplBtn('Copy web link', () => copyLink(cwUrl(folder + '/'))));
+    }
+    tmplBar.append(tmplBtn('Folder sharing', async () => {
+      await pickFolder(folder, { preview: true });
+      paneTab('r', 'page');
+      paneOpen('r', true);
+    }));
+    const close = tmplBtn('\u00d7', () => { tmplBanner = null; tmplBar.hidden = true; });
+    close.setAttribute('aria-label', 'Dismiss');
+    close.title = 'Dismiss';
+    tmplBar.append(close);
+    tmplBar.hidden = false;
+  }
+  const tmplShow = (folder, tmpl) => { tmplBanner = { folder, tmpl }; tmplPaint(); };
+  if (pname) pname.addEventListener('input', tmplPaint);
+
   // ── new page-tree from a template ────────────────────────────────────────
   // Templates stamp out a whole tree (the `site` template is four pages), and
   // each page is its own writer round-trip, so this is deliberately slow and
@@ -26,11 +139,14 @@
     if (!names.length) { st('no templates available', false); return; }
     const tmpl = await askChoice('start from which template?', names, 'next');
     if (!tmpl) return;
-    let seed = folderCtx ? folderCtx + '/' + tmpl : tmpl;
+    const baseDir = folderCtx && folderCtx !== 'inbox' ? folderCtx : '';
+    let seed = baseDir ? baseDir + '/' + tmpl : tmpl;
+    let err = '';
     for (;;) {
-      const typed = await askName('name for the new ' + tmpl, seed, 'create');
+      const typed = await askName(err + 'name for the new ' + tmpl, seed, 'create', true);
       if (!typed) return;
       const rn = realName(typed);
+      if (!rn) { err = NO_NAME + ' '; seed = typed; continue; }
       const name = rn.name;
       stWork('creating ' + name + ' from ' + tmpl + '\u2026 (one save per page)');
       let r = null;
@@ -40,20 +156,35 @@
       } catch {}
       if (r && (r.ok || r.offline)) {
         await loadTree();
-        // a multi-page template lands as a folder. Open its index if it made
-        // one, else the page itself, else just select the new folder.
+        revealFolder(name);
+        // a multi-page template lands as a folder. Open its index in Read mode
+        // so the rendered site appears immediately, else the page itself, else
+        // select the new folder.
         const has = (p) => nodes.some((n) => n.page && n.path === p);
-        if (has(name)) await openIn('page', name);
-        else if (has(name + '/index')) await openIn('page', name + '/index');
-        else if (nodes.some((n) => !n.page && n.path === name)) await pickFolder(name);
-        st('created ' + name + ' from ' + tmpl);
+        const isDir = !has(name) && nodes.some((n) => n.page && n.path.startsWith(name + '/'));
+        if (has(name)) {
+          await openIn('page', name);
+          const nd = nodes.find((n) => n.page && n.path === name);
+          if (nd && nd.kind === 'hoon') setRead(true);
+        } else if (has(name + '/index')) {
+          await openIn('page', name + '/index');
+          setRead(true);
+          tmplShow(name, tmpl);
+        } else if (nodes.some((n) => !n.page && n.path === name)) {
+          await pickFolder(name, { preview: true });
+          if (isDir) tmplShow(name, tmpl);
+        }
+        st('created ' + (rn.dname || name) + ' from ' + tmpl);
         return;
       }
-      // the server refused this name \u2014 loop back into askName seeded with
-      // it (keeping the template pick), so the retry is an edit not a redo
-      if (r && r.status === 409) st('a page by that name exists', false);
-      else st('template failed' + await errText(r), false);
-      seed = name;
+      // the server refused this name: loop back into askName seeded with what
+      // the user typed (keeping the template pick), showing the reason in the
+      // dialog so the retry is an edit not a redo
+      const why = r && r.status === 409 ? 'a page or folder by that name exists'
+        : 'template failed' + await errText(r);
+      st(why, false);
+      err = why + '. ';
+      seed = typed;
     }
   }
   $('newtmpl').onclick = newFromTemplate;

@@ -36,4 +36,10 @@
   !>(`(list tape)`(skip names |=(n=tape (has n css))))
 ++  test-every-var-has-fallback
   (expect-eq !>(0) !>((bare css)))
+++  test-desktop-button-sizing-media-query
+  %+  expect-eq  !>(&)
+  !>  ?&  (has "@media (pointer: fine) and (min-width: 821px)" css)
+          (has "padding: 5px 14px;" css)
+          (has "padding: 8px 24px;" css)
+      ==
 --

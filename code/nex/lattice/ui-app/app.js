@@ -12,7 +12,7 @@ const SCAD_H = '0v4.50udo.0qbj6.9njfd.j9can.rl7ma';
 // and pdf.js's (78-pdf.js)
 const PDF_H = '0vsfmrl.oc0ab.tuss5.vl8kv.smcmm';
 // and skills.js's (95s-skills.js)
-const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
+const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
 
 // ── src/00-framed.js ──────────────────────────────────────────────────────
   if (window.top !== window) {
@@ -956,12 +956,14 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   const validName = (n) => String(n || '').split('/').every(
     (s) => s.length && s !== '.' && s !== '..' && /^[a-z0-9._~-]+$/.test(s));
   const slugSeg = (s) => s.toLowerCase().replace(/[^a-z0-9._~-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '');
+  const normPath = (s) => String(s || '').replace(/^[\s/]+|[\s/]+$/g, '')
+    .split('/').map((x) => x.trim()).filter(Boolean).join('/');
   const realName = (typed) => {
-    const t = String(typed || '').trim().replace(/^\/+|\/+$/g, '');
+    const t = normPath(typed);
     if (!t) return null;
     if (validName(t)) return { name: t, dname: '', dnames: '' };
-    const segs = t.split('/').map((s) => s.trim());
-    const slugs = segs.map(slugSeg);
+    const segs = t.split('/');
+    const slugs = segs.map((s) => (validName(s) ? s : slugSeg(s)));
     const name = slugs.join('/');
     if (!validName(name)) return null;
     const per = segs.map((s, i) => (s === slugs[i] ? '' : s));
@@ -1259,6 +1261,20 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     knowForced = true;
     syncKnowTab();
   }
+  let forumForced = false;
+  function forumShown() {
+    if (forumForced) return true;
+    try { if (localStorage.latShowForum === '1') return true; } catch {}
+    return false;
+  }
+  function syncForumBtn() {
+    const b = $('rb-forum');
+    if (b) b.hidden = !forumShown();
+  }
+  function revealForum() {
+    forumForced = true;
+    syncForumBtn();
+  }
   const TABKEY = { l: 'appLTab', r: 'appRTab' };
   const TABDEF = { l: 'files', r: 'page' };
   function paneTab(side, id) {
@@ -1320,6 +1336,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       try { knowPopulated = localStorage.latHasKnow === '1'; } catch {}
     }
     if (!e.key || e.key === 'latShowKnow' || e.key === 'latHasKnow') syncKnowTab();
+    if (!e.key || e.key === 'latShowForum') syncForumBtn();
   });
   $('treet').onclick = () => paneOpen('l');
   $('ctlt').onclick = () => paneOpen('r');
@@ -1340,14 +1357,14 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     }
   }
 
-  function ribbonAdd({ id, icon, name, keys, run, bottom }) {
+  function ribbonAdd({ id, icon, name, keys, run, bottom, when }) {
     const b = tip(document.createElement('button'), name, keys);
     b.type = 'button';
     b.className = 'sbtn';
     b.id = 'rb-' + id;
     b.dataset.rb = id;
     b.dataset.action = id;
-    action({ id, name, home: 'Ribbon', keys, run });
+    action({ id, name, home: 'Ribbon', keys, run, when });
     b.innerHTML = ico(icon);
     b.onclick = (ev) => run(ev);
     document.querySelector('#ribbon ' + (bottom ? '.rbot' : '.rtop')).append(b);
@@ -1416,7 +1433,11 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       addEventListener(ev, tipHide, true);
   }
 
-  window.latShell = { paneTab, paneOpen, ribbonAdd, drawer, knowShown, syncKnowTab, setKnowPopulated, revealKnow };
+  window.latShell = {
+    paneTab, paneOpen, ribbonAdd, drawer,
+    knowShown, syncKnowTab, setKnowPopulated, revealKnow,
+    forumShown, syncForumBtn, revealForum,
+  };
 
 // ── src/15-dialog.js ──────────────────────────────────────────────────────
   let dlg, dlgMsg, dlgIn, dlgSel, dlgOpts, dlgKind;
@@ -1473,7 +1494,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       const picked = dlgKind.value;
       dlgKind.hidden = true;
       if (raw === null) return null;
-      const name = raw.trim().replace(/^\/+|\/+$/g, '');
+      const name = normPath(raw);
       if (!name) return optional ? { name, kind: picked } : null;
       if (realName(name)) return { name, kind: picked };
       seed = name;
@@ -1486,7 +1507,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     for (;;) {
       const raw = await ask(note + msg, seed, okLabel, selectLeaf);
       if (raw === null) return null;
-      const name = raw.trim().replace(/^\/+|\/+$/g, '');
+      const name = normPath(raw);
       if (!name) return null;
       if (realName(name)) return name;
       seed = name;
@@ -2263,10 +2284,10 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
         const t = mkTab(kind, key, ship);
         if (rn) t.startRn = rn;
         tabs.splice(activeTab ? tabs.indexOf(activeTab) + 1 : tabs.length, 0, t);
-        if ((await tabTo(t)) === false) { tabs.splice(tabs.indexOf(t), 1); tabsChanged(); }
+        if ((await tabTo(t)) === false) { tabs.splice(tabs.indexOf(t), 1); tabsChanged(); return false; }
         return;
       }
-      if (!(await guardDirty())) return;
+      if (!(await guardDirty())) return false;
       dirty = false;
       const t = activeTab;
       if (tabKey(t)) { t.back.push(tabEnc(t)); t.fwd = []; }
@@ -2279,7 +2300,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
   const switchTab = (id) => tabSerial(async () => {
     const t = allTabs().find((x) => x.id === id);
-    if (t) await tabTo(t);
+    return t ? tabTo(t) : false;
   });
   const closeTab = (id) => tabSerial(async () => {
     const t = allTabs().find((x) => x.id === id);
@@ -2899,7 +2920,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       done = true;
       const rawTrim = inp.value.trim();
       const rooted = rawTrim.startsWith('/');
-      const raw = rawTrim.replace(/^\/+|\/+$/g, '');
+      const raw = normPath(rawTrim);
       titleEditClose(false);
       if (!sameDoc()) return;
       if (!raw || (!rooted && raw === leaf)) {
@@ -2969,6 +2990,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (on && was) showPreview();
     scadFollow();
     if (window.latVimSetInd) window.latVimSetInd();
+    tmplPaint();
   }
   function setRead(on) {
     if (!activeTab || !docFront()) return;
@@ -3320,6 +3342,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     toolShown = t ? t.key : null;
     $('docarea').hidden = !!t;
     const open = allTabs();
+    if (open.some((x) => x.kind === 'tool' && x.key === FRAME_KEYS.forum)) revealForum();
     for (const f of allFrames())
       if (!open.some((x) => x.kind === 'tool' && x.key === f.dataset.tool)) {
         delete frameTitles[f.dataset.tool];
@@ -3434,7 +3457,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     new MutationObserver(() => frameTheme(f))
       .observe(d.documentElement, { attributes: true, attributeFilter: ['style'] });
     const s = d.createElement('style');
-    s.textContent = 'form.bar,form.cbar{display:none}';
+    s.textContent = 'form.bar,form.cbar,.gtb-host,grubbery-topbar{display:none}';
     d.head.append(s);
     if (browsing(key)) {
       const title = () => {
@@ -3727,16 +3750,29 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const d = new Date();
     let key = briefKey(d);
     let found = hasPage(key);
-    if (!nodes.length) {
+    if (!nodes.length && !treeLoaded) {
       for (const k of briefForms(d)) {
         const r = await fetch(api + '/page-source?name=' + encodeURIComponent(k)).catch(() => null);
         if (r && r.ok) { key = k; found = true; break; }
       }
     }
     if (found) return openIn('page', key, { ev });
-    await openIn('page', '', { ev });
-    if (activeTab && activeTab.kind === 'page' && !activeTab.key && current === null)
+    const existing = allTabs().find((t) => t.kind === 'page' && !t.key && t.start === key);
+    if (existing) {
+      const ok = await switchTab(existing.id);
+      if (ok !== false && src && src.focus) src.focus();
+      return;
+    }
+    const ok = await openIn('page', '', { ev });
+    if (ok === false) return;
+    if (activeTab && activeTab.kind === 'page' && !activeTab.key && current === null) {
+      activeTab.start = key;
       startNamed(key);
+      history.replaceState(null, '', '/apps/lattice/app?name=' + encodeURIComponent(key));
+      tabsChanged();
+      st("Today's note: " + key + (autosaveOn() ? ' (saves as you write)' : ' (Ctrl+S to save)'));
+      if (src && src.focus) src.focus();
+    }
   }
 
   const leaveThen = (go) => tabSerial(async () => {
@@ -3818,7 +3854,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   let paletteOpen = () => {};
 
   ribbonAdd({ id: 'brief', icon: 'cal', name: "Today's page", run: (ev) => openBrief(ev) });
-  ribbonAdd({ id: 'forum', icon: 'forum', name: 'Forum', run: () => toolOpen('forum') });
+  ribbonAdd({ id: 'forum', icon: 'forum', name: 'Forum', run: () => toolOpen('forum'), when: forumShown });
+  syncForumBtn();
   ribbonAdd({ id: 'inbox', icon: 'inbox', name: 'Inbox', run: () => toolOpen('inbox') });
   ribbonAdd({ id: 'access', icon: 'key', name: 'Access & groups', run: () => toolOpen('access') });
   ribbonAdd({ id: 'conflicts', icon: 'conflict', name: 'Sync conflicts', run: () => toolOpen('conflicts') })
@@ -6150,12 +6187,14 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const star = h.querySelector('[data-fh=bm]');
     x.textContent = '';
     const bm = bar && bar.isConnected ? bar.querySelector('.bm') : null;
-    const live = bm && !bm.closest('[hidden]');
-    const on = !!live && /★/.test(bm.textContent);
+    const live = !!(bm && !bm.closest('[hidden]') && !bm.hidden && !bm.disabled);
+    const on = live && (bm.getAttribute('aria-pressed') === 'true' || /★/.test(bm.textContent));
     star.disabled = !live;
     star.classList.toggle('on', on);
+    star.setAttribute('aria-pressed', on ? 'true' : 'false');
     star.style.visibility = live ? '' : 'hidden';
-    tip(star, on ? 'Bookmarked' : 'Bookmark this page');
+    tip(star, on ? 'Remove bookmark' : 'Bookmark this page');
+    star.setAttribute('aria-label', 'Bookmark this page');
     star.onclick = live ? () => bm.click() : null;
     if (!bar || !bar.isConnected) return;
     for (const el of bar.querySelectorAll('#orw button, #orw a, a[href*="forum-notes"]')) {
@@ -6253,6 +6292,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     }
   });
   let treeAt = '';
+  let treeLoaded = false;
   let treeShares = false;
   let treeSince = '';
   async function loadTree() {
@@ -6282,6 +6322,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (typeof d.has_know === 'boolean' && typeof setKnowPopulated === 'function') setKnowPopulated(d.has_know);
     const first = !nodes.length;
     nodes = d.nodes;
+    treeLoaded = true;
     if (scadG) scadG.forget();
     treeShares = typeof d.since === 'string';
     treeSince = treeShares ? d.since : '';
@@ -6667,11 +6708,30 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     $('mv').textContent = t === 'page' ? 'rename' : 'rename ' + t;
   };
 
-  async function pickFolder(path) {
+  function revealFolder(path) {
+    const segs = String(path || '').split('/').filter(Boolean);
+    if (!segs.length) return;
+    const open = new Set();
+    for (let i = 1; i <= segs.length; i++) open.add(segs.slice(0, i).join('/'));
+    const cur = paneColl.get();
+    if (cur.some((c) => open.has(c))) paneColl.set(cur.filter((c) => !open.has(c)));
+    if (!isMobile()) { paneTab('l', 'files'); paneOpen('l', true); }
+    renderTree();
+    const row = rowByPath.get(path);
+    if (row && row.scrollIntoView) row.scrollIntoView({ block: 'nearest' });
+  }
+
+  async function pickFolder(path, { preview = false } = {}) {
     if (!(await docTab()) || !(await guardDirty())) return;
     dirty = false;
     clearTimeout(autoTimer);
     selectFolder(path);
+    const idxNode = nodes.find((n) => n.page && n.path === path + '/index');
+    if (preview && idxNode && (idxNode.kind === 'index' || idxNode.kind === 'html')) {
+      const was = !!(activeTab && activeTab.read);
+      setRead(true);
+      if (was) refreshPreview();
+    }
   }
   function selectFolder(path) {
     if (mode === 'know') setMode('pages');
@@ -6723,6 +6783,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       return;
     }
     marks = d;
+    try { localStorage.latBm = JSON.stringify({ t: Date.now(), u: d.map((b) => b.url) }); } catch {}
     renderMarks();
   }
   const marksNote = (t) => {
@@ -7191,7 +7252,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     showShare(d.share || 'private');
     cmtShow(name, d.comments);
     cerr.textContent = '\u00a0'; cerr.className = 'ok';
-    if (typeof d.html === 'string' && d.kind !== 'tex' && !(taskLive() && hasTask(d.body))) shipPaint(d);
+    if (typeof d.html === 'string' && d.kind !== 'tex' && !(taskLive() && hasTask(d.body)) && !(d.kind === 'md' && outsideOn(name))) shipPaint(d);
     else if (!quiet) refreshPreview();
     else paintLocal();
     if (!CONTENT() && !quiet) checkErrors();
@@ -8531,6 +8592,114 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     else save();
   };
   $('save').onclick = saveFront;
+  let tmplBanner = null;
+  let tmplPublishing = false;
+  const tmplBar = document.createElement('div');
+  tmplBar.id = 'tmplbar';
+  tmplBar.className = 'lnkcf tmplbar';
+  tmplBar.hidden = true;
+  tmplBar.setAttribute('role', 'status');
+  const tmplBtn = (label, fn, cls) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    if (cls) b.className = cls;
+    b.textContent = label;
+    b.onclick = fn;
+    return b;
+  };
+  async function publishTemplateFolder(folder) {
+    if (tmplPublishing) return;
+    if (treeShare(folder) !== 'clearweb' && !(await askPublish())) return;
+    tmplPublishing = true;
+    tmplPaint();
+    stWork('publishing ' + folder + '\u2026');
+    let r = null;
+    try {
+      r = await mutate(api + '/page-share-dir?name=' + encodeURIComponent(folder) + '&mode=clearweb');
+      if (!r || !r.ok) { st('publish failed' + await errText(r), false); return; }
+      await loadTree();
+      const fn = nodes.find((n) => !n.page && n.path === folder);
+      if (fn && fn.dshare !== 'clearweb') fn.dshare = 'clearweb';
+      if (curFolder === folder) showShare('clearweb');
+      st('published ' + displayPath(folder) + ' at /c/' + folder + '/');
+    } finally {
+      tmplPublishing = false;
+      tmplPaint();
+    }
+  }
+  function tmplPaint() {
+    if (!tmplBanner) { tmplBar.hidden = true; return; }
+    const { folder, tmpl } = tmplBanner;
+    const exists = nodes.some((n) => n.path === folder || n.path.startsWith(folder + '/'));
+    if (!exists) { tmplBanner = null; tmplBar.hidden = true; return; }
+    const active = mode !== 'know' && !grubPath
+      && (curFolder === folder || (current && (current === folder || current.startsWith(folder + '/'))));
+    if (!active) { tmplBar.hidden = true; return; }
+    const d = $('docarea');
+    if (d && !tmplBar.isConnected) d.before(tmplBar);
+    const pages = nodes.filter((n) => n.page && n.path.startsWith(folder + '/'));
+    const leaves = pages.map((p) => p.dname || p.path.slice(folder.length + 1)).sort();
+    const shown = displayPath(folder);
+    const share = treeShare(folder);
+    const hasIndex = nodes.some((n) => n.page && n.path === folder + '/index');
+    const hasWelcome = nodes.some((n) => n.page && n.path === folder + '/welcome');
+    const onIndex = curFolder === folder || current === folder + '/index';
+    const reading = !!(activeTab && activeTab.read);
+    tmplBar.textContent = '';
+    const msg = document.createElement('span');
+    if (share === 'clearweb') {
+      msg.append('Published "', shown, '/" to the web at ');
+      const a = document.createElement('a');
+      a.href = cwUrl(folder + '/');
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.textContent = '/c/' + folder + '/';
+      msg.append(a, '.');
+    } else if (share === 'shared') {
+      msg.textContent = 'Shared "' + shown + '/" over Urbit. Choose clearweb in Folder sharing to also put it on the web.';
+    } else {
+      const list = leaves.length
+        ? ' (' + pages.length + ' page' + (pages.length === 1 ? '' : 's') + ': '
+          + leaves.slice(0, 5).join(', ') + (leaves.length > 5 ? ', \u2026' : '') + ')'
+        : '';
+      msg.textContent = 'Created ' + tmpl + ' folder "' + shown + '/"' + list
+        + '. Preview the site below, edit pages in Files, or publish the whole folder when ready.';
+    }
+    tmplBar.append(msg);
+    if (hasIndex && (!onIndex || !reading)) {
+      tmplBar.append(tmplBtn('Preview site', async () => {
+        if (current !== folder + '/index') await openIn('page', folder + '/index');
+        setRead(true);
+      }));
+    }
+    if (hasWelcome && current !== folder + '/welcome') {
+      tmplBar.append(tmplBtn('Edit welcome', async () => {
+        await openIn('page', folder + '/welcome');
+        setRead(false);
+      }));
+    }
+    if (share !== 'clearweb') {
+      const pb = tmplBtn(tmplPublishing ? 'Publishing\u2026' : 'Publish to web',
+        () => publishTemplateFolder(folder), 'primary');
+      pb.disabled = tmplPublishing;
+      tmplBar.append(pb);
+    } else {
+      tmplBar.append(tmplBtn('Copy web link', () => copyLink(cwUrl(folder + '/'))));
+    }
+    tmplBar.append(tmplBtn('Folder sharing', async () => {
+      await pickFolder(folder, { preview: true });
+      paneTab('r', 'page');
+      paneOpen('r', true);
+    }));
+    const close = tmplBtn('\u00d7', () => { tmplBanner = null; tmplBar.hidden = true; });
+    close.setAttribute('aria-label', 'Dismiss');
+    close.title = 'Dismiss';
+    tmplBar.append(close);
+    tmplBar.hidden = false;
+  }
+  const tmplShow = (folder, tmpl) => { tmplBanner = { folder, tmpl }; tmplPaint(); };
+  if (pname) pname.addEventListener('input', tmplPaint);
+
   async function newFromTemplate() {
     let names = [];
     try {
@@ -8540,11 +8709,14 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (!names.length) { st('no templates available', false); return; }
     const tmpl = await askChoice('start from which template?', names, 'next');
     if (!tmpl) return;
-    let seed = folderCtx ? folderCtx + '/' + tmpl : tmpl;
+    const baseDir = folderCtx && folderCtx !== 'inbox' ? folderCtx : '';
+    let seed = baseDir ? baseDir + '/' + tmpl : tmpl;
+    let err = '';
     for (;;) {
-      const typed = await askName('name for the new ' + tmpl, seed, 'create');
+      const typed = await askName(err + 'name for the new ' + tmpl, seed, 'create', true);
       if (!typed) return;
       const rn = realName(typed);
+      if (!rn) { err = NO_NAME + ' '; seed = typed; continue; }
       const name = rn.name;
       stWork('creating ' + name + ' from ' + tmpl + '\u2026 (one save per page)');
       let r = null;
@@ -8554,16 +8726,29 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       } catch {}
       if (r && (r.ok || r.offline)) {
         await loadTree();
+        revealFolder(name);
         const has = (p) => nodes.some((n) => n.page && n.path === p);
-        if (has(name)) await openIn('page', name);
-        else if (has(name + '/index')) await openIn('page', name + '/index');
-        else if (nodes.some((n) => !n.page && n.path === name)) await pickFolder(name);
-        st('created ' + name + ' from ' + tmpl);
+        const isDir = !has(name) && nodes.some((n) => n.page && n.path.startsWith(name + '/'));
+        if (has(name)) {
+          await openIn('page', name);
+          const nd = nodes.find((n) => n.page && n.path === name);
+          if (nd && nd.kind === 'hoon') setRead(true);
+        } else if (has(name + '/index')) {
+          await openIn('page', name + '/index');
+          setRead(true);
+          tmplShow(name, tmpl);
+        } else if (nodes.some((n) => !n.page && n.path === name)) {
+          await pickFolder(name, { preview: true });
+          if (isDir) tmplShow(name, tmpl);
+        }
+        st('created ' + (rn.dname || name) + ' from ' + tmpl);
         return;
       }
-      if (r && r.status === 409) st('a page by that name exists', false);
-      else st('template failed' + await errText(r), false);
-      seed = name;
+      const why = r && r.status === 409 ? 'a page or folder by that name exists'
+        : 'template failed' + await errText(r);
+      st(why, false);
+      err = why + '. ';
+      seed = typed;
     }
   }
   $('newtmpl').onclick = newFromTemplate;
@@ -8872,6 +9057,31 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   const NW = '[^\\w\\u0080-\\uffff]';
   const UBOLD_RE = new RegExp('(^|' + NW + ')__((?:[^_]|_(?!_))+)__(?=' + NW + '|$)', 'g');
   const UEM_RE = new RegExp('(^|' + NW + ')_([^_]+)_(?=' + NW + '|$)', 'g');
+  const MD_AUDIO_EXT = new Set(['mp3', 'wav', 'ogg', 'oga', 'opus', 'flac', 'm4a', 'aac', 'weba']);
+  const MD_VIDEO_EXT = new Set(['mp4', 'm4v', 'webm', 'ogv', 'mov']);
+  const mdUrlExt = (u) => {
+    let s = mdUnesc(u).trim();
+    const h = s.indexOf('#'); if (h >= 0) s = s.slice(0, h);
+    const q = s.indexOf('?'); if (q >= 0) s = s.slice(0, q);
+    const sc = s.indexOf('://');
+    if (sc >= 0) {
+      const p = s.indexOf('/', sc + 3);
+      if (p < 0) return '';
+      s = s.slice(p + 1);
+    }
+    const leaf = s.slice(s.lastIndexOf('/') + 1);
+    const d = leaf.lastIndexOf('.');
+    return d > 0 && d < leaf.length - 1 ? leaf.slice(d + 1).toLowerCase() : '';
+  };
+  const mdMediaKind = (u) => {
+    const lc = mdUnesc(u).trim().toLowerCase();
+    if (lc.endsWith('#audio')) return 'audio';
+    if (lc.endsWith('#video')) return 'video';
+    const e = mdUrlExt(u);
+    if (MD_AUDIO_EXT.has(e)) return 'audio';
+    if (MD_VIDEO_EXT.has(e)) return 'video';
+    return 'img';
+  };
   const mdInline = (t) => {
     let s = mdEsc(t);
     const code = [];
@@ -8882,13 +9092,18 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const tags = [];
     const tag = (html) => { tags.push(html); return '&TG' + (tags.length - 1) + ';'; };
     s = s.replace(IMG_RE, (m, alt, u) => {
+      const mk = mdMediaKind(u);
       if (remoteUrl(u) && !mdOutside) {
         mdBlocked = true;
-        return tag('<span class="ximg">[image from another site' + (alt ? ': ' + alt : '') + ']</span>');
+        const what = mk === 'audio' ? 'audio' : mk === 'video' ? 'video' : 'image';
+        return tag('<span class="ximg">[' + what + ' from another site' + (alt ? ': ' + alt : '') + ']</span>');
       }
       const h = mdHref(u);
       if (h && sameOrigin(u) && routeUrl(u)) return tag('<a href="' + h + '">') + (alt || h) + '</a>';
-      return h ? tag('<img alt="' + alt + '" src="' + h + '">') : m;
+      if (!h) return m;
+      if (mk === 'audio') return tag('<audio controls preload="metadata" src="' + h + '"></audio>');
+      if (mk === 'video') return tag('<video controls playsinline preload="metadata" src="' + h + '"></video>');
+      return tag('<img alt="' + alt + '" src="' + h + '">');
     });
     s = s.replace(LINK_RE, (m, txt, u) => {
       const h = mdHref(u);
@@ -9174,8 +9389,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   outBar.id = 'outbar';
   outBar.className = 'lnkcf';
   outBar.hidden = true;
-  outBar.innerHTML = '<span>This page has images from other sites. They were not loaded, '
-    + 'because loading them would show those sites your IP address.</span> '
+  outBar.innerHTML = '<span>This page has media from other sites. It was not loaded, '
+    + 'because loading it would show those sites your IP address.</span> '
     + '<button type="button" id="outload">Load outside content for this page</button>';
   const outShow = (on) => {
     const w = document.querySelector('.prevwrap');
@@ -9312,6 +9527,15 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (m && m.latOutside) outShow(true);
     if (m && Number.isInteger(m.latTask) && m.latTask >= 0) taskFlip(m.latTask, !!m.on, m.h);
     if (m && typeof m.latHeadingY === 'number' && prev.parentNode) prev.parentNode.scrollTop = m.latHeadingY;
+    if (m && typeof m.latOpenPage === 'string' && !grubPath && mode !== 'know'
+      && (!current || !linkOf(current))
+      && (curKind === 'index' || (curFolder && !current))) {
+      const p = normPath(m.latOpenPage);
+      if (validName(p)) {
+        if (nodes.some((n) => n.page && n.path === p)) openIn('page', p);
+        else if (nodes.some((n) => n.page && n.path === p + '/index')) openIn('page', p + '/index');
+      }
+    }
   });
   const localShell = (fit) => '<!doctype html><meta charset="utf-8"><base target="_top">'
         + '<style>:root{color-scheme:light dark}'
@@ -9319,7 +9543,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
         + '@media(prefers-color-scheme:dark){body{background:var(--bg,#1a1a1a)}}' + themeRoot()
         + 'pre::-webkit-scrollbar{width:10px;height:10px}'
         + 'pre::-webkit-scrollbar-thumb{background:#8886;border-radius:5px;border:2px solid transparent;background-clip:padding-box}'
-        + 'img{max-width:100%}pre{overflow-x:auto}'
+        + 'img{max-width:100%}audio{width:100%;max-width:100%}video{max-width:100%;height:auto;border-radius:6px}pre{overflow-x:auto}'
         + 'table{border-collapse:collapse}td,th{border:1px solid #8886;padding:.3em .5em}'
         + GHOST_CSS
         + '</style>' + fit;
@@ -9358,7 +9582,15 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     outShow(false);
     if (document.hidden) return;
     if (previewHidden()) return;
-    if (CONTENT()) {
+    if (curFolder && !current) {
+      const idxNode = nodes.find((n) => n.page && n.path === curFolder + '/index');
+      if (idxNode && (idxNode.kind === 'index' || idxNode.kind === 'html')) {
+        fitCur = null; prev.style.minHeight = '';
+        prevUrl(api + '/f/' + curFolder + '/index?preview=1&t=' + Date.now());
+      } else {
+        prevBlank();
+      }
+    } else if (CONTENT()) {
       paintLocal();
     } else if (grubPath) {
       prevNone();
@@ -9371,7 +9603,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const n = prev.cloneNode(false);
     n.removeAttribute('srcdoc'); n.removeAttribute('src'); n.style.minHeight = '';
     prev.replaceWith(n); prev = n; fitCur = null;
-    if (CONTENT() || current || grubPath) refreshPreview(); else prevBlank();
+    if (CONTENT() || current || curFolder || grubPath) refreshPreview(); else prevBlank();
   }
   let localTimer = null;
   src.addEventListener('input', () => {
@@ -9820,6 +10052,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     } else if (m === 'mixed') {
       cwurl.textContent = 'mixed: pages under this folder differ';
     }
+    if (typeof tmplPaint === 'function') tmplPaint();
   }
   for (const b of document.querySelectorAll('.share button')) {
     b.onclick = async () => {
@@ -10637,6 +10870,330 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     return b;
   }
 
+// ── src/69z-s3.js ─────────────────────────────────────────────────────────
+
+  const S3_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+  const S3_ENC = new TextEncoder();
+  const s3Bytes = (v) => (v instanceof Uint8Array ? v : S3_ENC.encode(String(v)));
+  const s3Hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+
+  function s3Sha256(input) {
+    const msg = s3Bytes(input);
+    const len = msg.length;
+    const blocks = Math.ceil((len + 9) / 64);
+    const buf = new Uint8Array(blocks * 64);
+    buf.set(msg);
+    buf[len] = 0x80;
+    const dv = new DataView(buf.buffer);
+    const hi = Math.floor(len / 0x20000000);
+    const lo = (len << 3) >>> 0;
+    dv.setUint32(buf.length - 8, hi, false);
+    dv.setUint32(buf.length - 4, lo, false);
+    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+    let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+    const w = new Uint32Array(64);
+    for (let off = 0; off < buf.length; off += 64) {
+      for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+      for (let i = 16; i < 64; i++) {
+        const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+        const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      }
+      let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        const ch = (e & f) ^ (~e & g);
+        const t1 = (h + S1 + ch + S3_K[i] + w[i]) >>> 0;
+        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) >>> 0;
+        h = g; g = f; f = e; e = (d + t1) >>> 0;
+        d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+      h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+    }
+    const out = new Uint8Array(32);
+    const odv = new DataView(out.buffer);
+    odv.setUint32(0, h0, false); odv.setUint32(4, h1, false);
+    odv.setUint32(8, h2, false); odv.setUint32(12, h3, false);
+    odv.setUint32(16, h4, false); odv.setUint32(20, h5, false);
+    odv.setUint32(24, h6, false); odv.setUint32(28, h7, false);
+    return out;
+  }
+
+  function s3Hmac(key, data) {
+    let k = s3Bytes(key);
+    if (k.length > 64) k = s3Sha256(k);
+    const pad = new Uint8Array(64);
+    pad.set(k);
+    const ipad = new Uint8Array(64), opad = new Uint8Array(64);
+    for (let i = 0; i < 64; i++) { ipad[i] = pad[i] ^ 0x36; opad[i] = pad[i] ^ 0x5c; }
+    const d = s3Bytes(data);
+    const inner = new Uint8Array(64 + d.length);
+    inner.set(ipad); inner.set(d, 64);
+    const ih = s3Sha256(inner);
+    const outer = new Uint8Array(96);
+    outer.set(opad); outer.set(ih, 64);
+    return s3Sha256(outer);
+  }
+
+  const s3UriEnc = (s) => {
+    const bytes = S3_ENC.encode(String(s));
+    let out = '';
+    for (const c of bytes) {
+      if ((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39)
+        || c === 0x2d || c === 0x5f || c === 0x2e || c === 0x7e) {
+        out += String.fromCharCode(c);
+      } else {
+        out += '%' + c.toString(16).toUpperCase().padStart(2, '0');
+      }
+    }
+    return out;
+  };
+  const s3EncPath = (k) => String(k).split('/').map(s3UriEnc).join('/');
+
+  const s3Str = (v) => (typeof v === 'string' ? v.trim() : '');
+
+  function s3ParseCreds(body) {
+    if (!body || typeof body !== 'object') return null;
+    const inner = (body['storage-update'] && body['storage-update'].credentials)
+      || body.credentials || body;
+    if (!inner || typeof inner !== 'object') return null;
+    return {
+      endpoint: s3Str(inner.endpoint),
+      accessKeyId: s3Str(inner['access-key-id'] || inner.accessKeyId),
+      secretAccessKey: s3Str(inner['secret-access-key'] || inner.secretAccessKey),
+    };
+  }
+
+  function s3ParseConfig(body) {
+    if (!body || typeof body !== 'object') return null;
+    const inner = (body['storage-update'] && body['storage-update'].configuration)
+      || body.configuration || body;
+    if (!inner || typeof inner !== 'object') return null;
+    return {
+      bucket: s3Str(inner['current-bucket'] || inner.currentBucket),
+      region: s3Str(inner.region) || 'us-east-1',
+      publicUrlBase: s3Str(inner['public-url-base'] || inner.publicUrlBase),
+      service: s3Str(inner.service),
+    };
+  }
+
+  const s3Ready = (creds, cfg) => !!(creds && cfg
+    && creds.endpoint && creds.accessKeyId && creds.secretAccessKey && cfg.bucket);
+
+  const s3PrefixEndpoint = (ep) => {
+    const t = s3Str(ep).replace(/\/+$/, '');
+    return /^https?:\/\//i.test(t) ? t : 'https://' + t;
+  };
+
+  async function s3LoadConfig() {
+    try {
+      const [cr, cf] = await Promise.all([
+        fetch('/~/scry/storage/credentials.json'),
+        fetch('/~/scry/storage/configuration.json'),
+      ]);
+      if (!cr.ok || !cf.ok) return null;
+      const creds = s3ParseCreds(await cr.json());
+      const cfg = s3ParseConfig(await cf.json());
+      return s3Ready(creds, cfg) ? { creds, cfg } : null;
+    } catch { return null; }
+  }
+
+  const S3_MIME = {
+    mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', oga: 'audio/ogg',
+    opus: 'audio/opus', flac: 'audio/flac', m4a: 'audio/mp4', aac: 'audio/aac',
+    weba: 'audio/webm',
+    mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', ogv: 'video/ogg',
+    mov: 'video/quicktime', mkv: 'video/x-matroska',
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+    webp: 'image/webp', avif: 'image/avif', bmp: 'image/bmp', ico: 'image/x-icon',
+    svg: 'image/svg+xml',
+    pdf: 'application/pdf', zip: 'application/zip', gz: 'application/gzip',
+    tar: 'application/x-tar', json: 'application/json', xml: 'application/xml',
+  };
+  const S3_AUDIO_EXT = new Set(['mp3', 'wav', 'ogg', 'oga', 'opus', 'flac', 'm4a', 'aac', 'weba']);
+  const S3_VIDEO_EXT = new Set(['mp4', 'm4v', 'webm', 'ogv', 'mov']);
+  const S3_IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'ico', 'svg']);
+
+  function s3Ext(rel) {
+    const s = String(rel || '');
+    const leaf = s.slice(s.lastIndexOf('/') + 1);
+    const dot = leaf.lastIndexOf('.');
+    return dot > 0 ? leaf.slice(dot + 1).toLowerCase() : '';
+  }
+
+  function s3MediaKind(ext) {
+    const e = String(ext || '').toLowerCase();
+    if (S3_AUDIO_EXT.has(e)) return 'audio';
+    if (S3_VIDEO_EXT.has(e)) return 'video';
+    if (S3_IMAGE_EXT.has(e)) return 'image';
+    return 'file';
+  }
+
+  function s3MimeOf(rel, fileType) {
+    let t = String(fileType || '').split(';')[0].trim().toLowerCase();
+    if (t === 'audio/mp3') t = 'audio/mpeg';
+    if (t && t !== 'application/octet-stream') return t;
+    return S3_MIME[s3Ext(rel)] || 'application/octet-stream';
+  }
+
+  function s3UploadKey(rel, mime) {
+    const ok = (x) => /^[a-z0-9]{1,8}$/.test(x) ? x : '';
+    const sub = String(mime || '').split('/')[1] || '';
+    const ext = ok(s3Ext(rel)) || ok(sub.split(';')[0].trim().toLowerCase());
+    if (typeof crypto === 'undefined' || !crypto.getRandomValues) {
+      throw new Error('secure random generator unavailable for S3 upload key');
+    }
+    const rnd = new Uint8Array(16);
+    crypto.getRandomValues(rnd);
+    const id = s3Hex(rnd);
+    return 'lattice/' + (ext ? id + '.' + ext : id);
+  }
+
+  function s3PublicUrl(cfg, endpoint, key) {
+    const enc = s3EncPath(key);
+    const base = s3Str(cfg.publicUrlBase).replace(/\/+$/, '');
+    return base ? base + '/' + enc : endpoint + '/' + s3UriEnc(cfg.bucket) + '/' + enc;
+  }
+
+  function s3PresignPut({ creds, cfg, key, contentType, now }) {
+    const endpoint = s3PrefixEndpoint(creds.endpoint);
+    const baseUrl = endpoint + '/' + s3UriEnc(cfg.bucket) + '/' + s3EncPath(key);
+    const parsed = new URL(baseUrl);
+    const host = parsed.host;
+    const canonicalUri = parsed.pathname;
+    const d = now || new Date();
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const dateStamp = '' + d.getUTCFullYear() + pad2(d.getUTCMonth() + 1) + pad2(d.getUTCDate());
+    const amzDate = dateStamp + 'T' + pad2(d.getUTCHours()) + pad2(d.getUTCMinutes()) + pad2(d.getUTCSeconds()) + 'Z';
+    const region = cfg.region || 'us-east-1';
+    const isDO = host.toLowerCase().includes('digitaloceanspaces.com');
+    const extra = isDO ? {
+      'cache-control': 'public, max-age=3600',
+      'content-type': contentType,
+      'x-amz-acl': 'public-read',
+    } : {};
+    const signedNames = ['host', ...Object.keys(extra)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const signedHeaders = signedNames.join(';');
+    const scope = dateStamp + '/' + region + '/s3/aws4_request';
+    const credential = creds.accessKeyId + '/' + scope;
+    const qEntries = [
+      ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
+      ['X-Amz-Credential', credential],
+      ['X-Amz-Date', amzDate],
+      ['X-Amz-Expires', '3600'],
+      ['X-Amz-SignedHeaders', signedHeaders],
+    ].map(([k, v]) => [s3UriEnc(k), s3UriEnc(v)])
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    const canonicalQuery = qEntries.map(([k, v]) => k + '=' + v).join('&');
+    const canonicalHeaders = signedNames.map((n) => n + ':' + (n === 'host' ? host : extra[n]).trim() + '\n').join('');
+    const canonicalRequest = 'PUT\n' + canonicalUri + '\n' + canonicalQuery + '\n'
+      + canonicalHeaders + '\n' + signedHeaders + '\nUNSIGNED-PAYLOAD';
+    const stringToSign = 'AWS4-HMAC-SHA256\n' + amzDate + '\n' + scope + '\n' + s3Hex(s3Sha256(canonicalRequest));
+    const kDate = s3Hmac('AWS4' + creds.secretAccessKey, dateStamp);
+    const kRegion = s3Hmac(kDate, region);
+    const kService = s3Hmac(kRegion, 's3');
+    const kSigning = s3Hmac(kService, 'aws4_request');
+    const sig = s3Hex(s3Hmac(kSigning, stringToSign));
+    const headers = { 'Content-Type': contentType };
+    if (isDO) {
+      headers['Cache-Control'] = extra['cache-control'];
+      headers['x-amz-acl'] = extra['x-amz-acl'];
+    }
+    return {
+      url: baseUrl + '?' + canonicalQuery + '&X-Amz-Signature=' + sig,
+      headers,
+      publicUrl: s3PublicUrl(cfg, endpoint, key),
+    };
+  }
+
+  const S3_MAX_BYTES = 500 * 1024 * 1024;
+  function s3TimeoutMs(size) {
+    const n = typeof size === 'number' && Number.isFinite(size) && size > 0 ? size : 0;
+    return Math.min(3500000, Math.max(120000, Math.ceil(n / 102400) * 1000));
+  }
+
+  async function s3PutFile(file, rel, s3cfg) {
+    const size = file && typeof file.size === 'number' ? file.size : null;
+    if (size !== null && size > S3_MAX_BYTES) {
+      throw new Error('file exceeds 500 MB upload limit');
+    }
+    const contentType = s3MimeOf(rel, file && file.type);
+    const key = s3UploadKey(rel, contentType);
+    const req = s3PresignPut({ creds: s3cfg.creds, cfg: s3cfg.cfg, key, contentType });
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctl ? setTimeout(() => ctl.abort(), s3TimeoutMs(size)) : 0;
+    let r;
+    try {
+      r = await fetch(req.url, {
+        method: 'PUT',
+        headers: req.headers,
+        body: file,
+        signal: ctl ? ctl.signal : undefined,
+      });
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw new Error('S3 upload timed out');
+      throw new Error('S3 upload failed (network or CORS)');
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (!r.ok) {
+      let detail = '';
+      try { detail = (await r.text()).trim().slice(0, 160); } catch {}
+      if (r.status === 413 || /quota|limit|too large/i.test(detail)) {
+        throw new Error('S3 storage quota or size limit exceeded (HTTP ' + r.status + ')');
+      }
+      if (r.status === 401 || r.status === 403) {
+        throw new Error('S3 storage rejected the upload (HTTP ' + r.status + ')');
+      }
+      throw new Error('S3 upload failed (HTTP ' + r.status + ')');
+    }
+    return {
+      url: req.publicUrl,
+      contentType,
+      size,
+      mediaKind: s3MediaKind(s3Ext(rel)),
+    };
+  }
+
+  function s3FormatBytes(n) {
+    if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return '';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1).replace(/\.0$/, '') + ' KB';
+    if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1).replace(/\.0$/, '') + ' MB';
+    return (n / (1024 * 1024 * 1024)).toFixed(2).replace(/\.?0+$/, '') + ' GB';
+  }
+
+  function s3RefMarkdown({ filename, url, contentType, size, mediaKind }) {
+    const cleanName = String(filename || 'file').replace(/[\r\n]+/g, ' ').trim() || 'file';
+    const safeLabel = cleanName.replace(/\[/g, '(').replace(/\]/g, ')').replace(/\\/g, '/');
+    const safeHeading = safeLabel.replace(/([*_`])/g, '\\$1');
+    const safeUrl = String(url || '').trim().replace(/[()<>'"\s]/g, (ch) =>
+      '%' + ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'));
+    if (!/^https?:\/\//i.test(safeUrl)) throw new Error('invalid S3 public URL');
+    const meta = [contentType, s3FormatBytes(size)].filter(Boolean).join(' \u00b7 ');
+    const lines = ['# ' + safeHeading, ''];
+    if (mediaKind === 'audio' || mediaKind === 'video' || mediaKind === 'image') {
+      lines.push('![' + safeLabel + '](' + safeUrl + ')', '');
+      lines.push('[Download ' + safeLabel + '](' + safeUrl + ')' + (meta ? ' \u00b7 ' + meta : ''));
+    } else {
+      lines.push('[Download ' + safeLabel + '](' + safeUrl + ')');
+      if (meta) lines.push('', '*' + meta + '*');
+    }
+    return lines.join('\n') + '\n';
+  }
+
 // ── src/70-upload.js ──────────────────────────────────────────────────────
   const upPanel = $('uppanel'), upMsg = $('upmsg'), upFill = $('upfill'), upErr = $('uperr');
 
@@ -10646,55 +11203,155 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     upFill.style.width = Math.round(done * 100 / Math.max(total, 1)) + '%';
   };
 
-  async function uploadItems(items) {
+  async function uploadItems(items, opts = {}) {
     if (degraded || offCount) {
       upShow();
       upMsg.textContent = 'offline — uploads need the ship (queued edits will sync first)';
       return;
     }
-    const list = [];
+    const textList = [];
+    const s3Raw = [];
     const skippedNames = [];
+    const usedNames = new Set();
+    for (const n of nodes) if (n.page && n.path) usedNames.add(n.path);
     for (const { file, rel } of items) {
+      const slash = rel.lastIndexOf('/');
       const dot = rel.lastIndexOf('.');
-      const csv = dot > 0 && /^csv$/i.test(rel.slice(dot + 1));
-      const kind = csv ? 'fods' : dot > 0 ? extKind(rel.slice(dot + 1)) : null;
-      if (!kind) { skippedNames.push(rel); continue; }
-      const stem = rel.slice(0, dot);
+      const hasExt = dot > slash + 1;
+      const ext = hasExt ? rel.slice(dot + 1) : '';
+      const csv = hasExt && /^csv$/i.test(ext);
+      const kind = csv ? 'fods' : hasExt ? extKind(ext) : null;
+      if (!kind) {
+        const segs = String(rel || '').split('/');
+        if (segs.some((s) => s.startsWith('.'))) { skippedNames.push(rel); continue; }
+      }
+      const stem = hasExt ? rel.slice(0, dot) : rel;
       const parts = stem.split('/').map(slugSeg).filter(Boolean);
       if (folderCtx) parts.unshift(...folderCtx.split('/'));
-      const name = parts.join('/');
-      if (!name) { skippedNames.push(rel); continue; }
-      list.push({ file, name, kind, odt: /\.(odt|ods)$/i.test(rel), csv });
+      const baseName = parts.join('/');
+      if (!baseName) { skippedNames.push(rel); continue; }
+      if (kind) {
+        usedNames.add(baseName);
+        textList.push({ file, name: baseName, kind, odt: /\.(odt|ods)$/i.test(rel), csv });
+      } else {
+        const filename = rel.slice(slash + 1);
+        s3Raw.push({ file, rel, filename, baseName, ext: ext.toLowerCase() });
+      }
     }
-    if (!list.length) {
+    const s3List = [];
+    for (const it of s3Raw) {
+      let name = it.baseName;
+      if (usedNames.has(name)) {
+        const suf = slugSeg(it.ext) || 'file';
+        let cand = name + '-' + suf;
+        let n = 2;
+        while (usedNames.has(cand)) cand = name + '-' + suf + '-' + (n++);
+        name = cand;
+      }
+      usedNames.add(name);
+      s3List.push({ file: it.file, rel: it.rel, filename: it.filename, name, kind: 'md', s3: true });
+    }
+    if (!textList.length && !s3List.length) {
       upShow();
       upMsg.textContent = 'no supported files (' + Object.keys(EXT_KIND).join(' ') + ')';
       return;
     }
     upShow();
-    upProg(0, list.length, '');
     if (skippedNames.length) {
       const shown = skippedNames.length > 6
         ? skippedNames.slice(0, 6).join(', ') + ', and ' + (skippedNames.length - 6) + ' more'
         : skippedNames.join(', ');
-      upErr.textContent = `skipped ${skippedNames.length} unsupported\n  ${shown}\n`;
+      upErr.textContent = `skipped ${skippedNames.length} hidden/unsupported\n  ${shown}\n`;
     }
+
+    let fails = 0;
+    let s3Skipped = 0;
+    const s3ReadyItems = [];
+    let activeS3 = s3List;
+    if (activeS3.length) {
+      const s3BytesTotal = activeS3.reduce((acc, it) => acc + (it.file && typeof it.file.size === 'number' ? it.file.size : 0), 0);
+      const bulkWarn = activeS3.length > 25 || (activeS3.length > 1 && s3BytesTotal > 100 * 1024 * 1024);
+      const fromFolder = !!opts.fromFolder || activeS3.some((it) => String(it.rel || '').includes('/'));
+      const hasNonMedia = activeS3.some((it) => s3MediaKind(s3Ext(it.filename)) === 'file');
+      if ((bulkWarn || fromFolder || hasNonMedia) && typeof confirm === 'function') {
+        const sizeNote = s3BytesTotal ? ' (' + s3FormatBytes(s3BytesTotal) + ')' : '';
+        const names = activeS3.slice(0, 4).map((it) => it.filename).join(', ')
+          + (activeS3.length > 4 ? `, and ${activeS3.length - 4} more` : '');
+        const what = activeS3.length === 1
+          ? `Upload "${activeS3[0].filename}"${sizeNote}`
+          : `Upload ${activeS3.length} non-page files${sizeNote} (${names})`;
+        if (!confirm(`${what} to your S3 bucket? Files uploaded to S3 may be readable by anyone with the link.`)) {
+          if (!textList.length) {
+            upMsg.textContent = 'upload cancelled';
+            return;
+          }
+          s3Skipped = activeS3.length;
+          upErr.textContent += `cancelled ${activeS3.length} S3 upload(s)\n`;
+          activeS3 = [];
+        }
+      }
+    }
+    const totalFiles = textList.length + activeS3.length;
+    if (activeS3.length) {
+      upProg(0, totalFiles, '', 'checking storage');
+      const s3cfg = await s3LoadConfig();
+      if (!s3cfg) {
+        if (!textList.length) {
+          upMsg.textContent = 'S3 storage is not configured on this ship';
+          upErr.textContent = 'configure %storage to upload media/binary files, or upload page files ('
+            + Object.keys(EXT_KIND).join(' ') + ')';
+          return;
+        }
+        s3Skipped += activeS3.length;
+        const names = activeS3.map((it) => it.rel);
+        const shown = names.length > 6
+          ? names.slice(0, 6).join(', ') + ', and ' + (names.length - 6) + ' more'
+          : names.join(', ');
+        upErr.textContent += `skipped ${activeS3.length} media/binary file(s) — S3 storage is not configured on this ship\n  ${shown}\n`;
+      } else {
+        let s3Done = 0;
+        for (const it of activeS3) {
+          upProg(s3Done, totalFiles, it.filename, 'uploading to S3');
+          try {
+            const put = await s3PutFile(it.file, it.rel, s3cfg);
+            const body = s3RefMarkdown({
+              filename: it.filename,
+              url: put.url,
+              contentType: put.contentType,
+              size: put.size,
+              mediaKind: put.mediaKind,
+            });
+            s3ReadyItems.push({ name: it.name, kind: 'md', body, s3: true });
+          } catch (e) {
+            fails++;
+            upErr.textContent += it.filename + ': ' + (e && e.message ? e.message : 'S3 upload failed') + '\n';
+          }
+          s3Done++;
+        }
+      }
+    }
+
+    const list = [...textList, ...s3ReadyItems];
     const CHUNK = 50;
-    let fails = 0, done = 0;
+    let done = 0, saved = 0;
+    if (list.length) upProg(0, list.length, '');
     for (let i = 0; i < list.length; i += CHUNK) {
       const part = list.slice(i, i + CHUNK);
       let r = null;
       const payload = [];
+      const s3Names = new Set();
       let readFails = 0;
       try {
         for (const it of part) {
           let c;
-          if (it.odt) { const L = await writerReady(it.kind); c = await (L.importOds || L.importOdt)(await it.file.arrayBuffer()); }
+          if (it.s3) c = { text: it.body };
+          else if (it.odt) { const L = await writerReady(it.kind); c = await (L.importOds || L.importOdt)(await it.file.arrayBuffer()); }
           else if (it.csv) c = (await writerReady('fods')).importCsv(await it.file.text());
           else c = { text: await it.file.text() };
           if (c.error || c.note) upErr.textContent += it.name + ': ' + (c.error || c.note) + '\n';
           if (c.error) { fails++; readFails++; continue; }
           payload.push({ name: it.name, type: it.kind, body: c.text || '\n' });
+          if (it.s3) s3Names.add(it.name);
           upProg(done + payload.length, list.length, it.name, 'reading');
         }
         if (!payload.length) { done += part.length; continue; }
@@ -10710,23 +11367,31 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
         const held = names.length > 6
           ? names.slice(0, 6).join(', ') + ', and ' + (names.length - 6) + ' more'
           : names.join(', ');
-        upErr.textContent += `failed: ${lost} file(s) — ${msg}\n  ${held}\n`;
+        const s3Note = s3Names.size ? ' (S3 object(s) already uploaded to bucket)' : '';
+        upErr.textContent += `failed: ${lost} file(s) — ${msg}${s3Note}\n  ${held}\n`;
       } else {
         for (const it of payload) {
           pageCache.delete(it.name);
           const nd = nodes.find((n) => n.page && n.path === it.name);
+          const existed = !!nd;
           if (nd) { nd.body = it.body; nd.kind = it.type; }
           else addTreeNode(it.name, it.type);
+          if (!existed && s3Names.has(it.name) && typeof outsideAllow === 'function') outsideAllow(it.name);
         }
+        saved += payload.length;
         bustAll();
       }
       done += part.length;
     }
-    upProg(list.length, list.length, '');
-    upMsg.textContent = fails ? `done with ${fails} failures` : `uploaded ${list.length} files`;
+    upProg(Math.max(list.length, 1), Math.max(list.length, 1), '');
+    upMsg.textContent = fails
+      ? `done with ${fails} failures`
+      : s3Skipped
+        ? `uploaded ${saved} files (${s3Skipped} skipped)`
+        : `uploaded ${saved} files`;
     snapTree();
     renderTree();
-    if (!fails) setTimeout(() => { upPanel.hidden = true; }, 2500);
+    if (!fails && !s3Skipped) setTimeout(() => { upPanel.hidden = true; }, 2500);
   }
 
   const fromFileList = (fl) =>
@@ -10737,15 +11402,21 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       const picked = await window.__TAURI__.core.invoke('pick_upload',
         { dir, exts: Object.keys(EXT_KIND) });
       if (picked.length)
-        uploadItems(picked.map((p) => ({ file: { text: async () => p.text }, rel: p.rel })));
+        uploadItems(picked.map((p) => ({ file: { text: async () => p.text }, rel: p.rel })), { fromFolder: !!dir });
     } catch (e) {
       upShow(); upMsg.textContent = ''; upErr.textContent = 'native picker failed: ' + e;
     }
   });
   $('upfiles').onclick = deskPick ? () => deskPick(false) : () => $('fpick').click();
   $('updir').onclick = deskPick ? () => deskPick(true) : () => $('dpick').click();
-  $('fpick').onchange = () => { if ($('fpick').files.length) uploadItems(fromFileList($('fpick').files)); };
-  $('dpick').onchange = () => { if ($('dpick').files.length) uploadItems(fromFileList($('dpick').files)); };
+  $('fpick').onchange = () => {
+    const f = $('fpick');
+    if (f.files.length) { const items = fromFileList(f.files); f.value = ''; uploadItems(items); }
+  };
+  $('dpick').onchange = () => {
+    const f = $('dpick');
+    if (f.files.length) { const items = fromFileList(f.files); f.value = ''; uploadItems(items, { fromFolder: true }); }
+  };
 
   let upMenuEl = null;
   let upMenuAnchor = null;
@@ -10859,11 +11530,15 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (!its || !its.length) return;
     const out = [];
     const ps = [];
+    let droppedDir = false;
     for (const it of its) {
       const en = it.webkitGetAsEntry && it.webkitGetAsEntry();
-      if (en) ps.push(walkEntry(en, '', out));
+      if (en) {
+        if (en.isDirectory) droppedDir = true;
+        ps.push(walkEntry(en, '', out));
+      }
     }
-    Promise.all(ps).then(() => { if (out.length) uploadItems(out); });
+    Promise.all(ps).then(() => { if (out.length) uploadItems(out, { fromFolder: droppedDir }); });
   });
 
 // ── src/71-latex.js ───────────────────────────────────────────────────────
@@ -11045,51 +11720,53 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       this.innerHTML = `
 <div class="aclwrap" id="aclwrap" hidden role="region" aria-label="access control">
   <div class="aclbar">
-    <h2>Access control</h2>
+    <h2>Access &amp; sharing</h2>
     <span class="muted" id="aclsum"></span>
     <span class="grow"></span>
     <button id="aclreload" class="ico" title="reload from ship">&#8635;</button>
   </div>
-  <div class="aclbody">
-    <section class="aclreq" id="aclreq" data-action="requests" aria-labelledby="aclreqh">
-      <h4 id="aclreqh">requests <span id="aclreqn" class="muted"></span></h4>
-      <p class="aclnote">Ships that read a page or folder of yours and ask to edit it.
-      Approve shares it with that ship for edit. Its other grants stay as they are.</p>
-      <div id="reqlist" class="aclgrid"></div>
+  <div class="aclbody acl-page">
+    <section class="aclreq aclsec" id="aclreq" hidden data-action="requests" aria-labelledby="aclreqh">
+      <div class="aclsec-h">
+        <h3 id="aclreqh">Edit requests <span id="aclreqn" class="aclbadge"></span></h3>
+        <p class="aclnote">Ships asking to edit a page or folder you shared read-only.</p>
+      </div>
+      <div id="reqlist" class="aclstack"></div>
     </section>
-    <div class="row">
-      <input id="aclnew" placeholder="new group name (e.g. friends)" autocomplete="off">
-      <button id="aclnewbtn">create group</button>
-    </div>
-    <div id="aclgrid" class="aclgrid"></div>
-    <section class="aclold" id="aclold" hidden aria-labelledby="acloldh">
-      <h4 id="acloldh">old sharing groups</h4>
-      <p class="aclnote">These groups were made before lattice kept its own, and
-      your ship now keeps them in its own settings, which lattice cannot change.
-      They still let their ships read what is listed, even after you unshare it
-      here. Your shares themselves are already carried into the groups above.
-      Remove each one on the Peers page once you no longer need it.</p>
+    <section class="aclsec" aria-labelledby="aclgrph">
+      <div class="aclsec-h">
+        <h3 id="aclgrph">Sharing groups</h3>
+        <p class="aclnote">Group ships together to share pages and folders with read or edit access.</p>
+      </div>
+      <div class="row aclcreate">
+        <input id="aclnew" placeholder="New group name (e.g. family, team)" autocomplete="off">
+        <button id="aclnewbtn">Create group</button>
+      </div>
+      <div id="aclgrid" class="aclstack"></div>
+    </section>
+    <section class="aclold aclsec" id="aclold" hidden aria-labelledby="acloldh">
+      <div class="aclsec-h">
+        <h3 id="acloldh">Legacy sharing groups</h3>
+        <p class="aclnote">Older ship-level groups that lattice cannot edit. Your shares are already in the groups above. Remove these on the Peers page when no longer needed.</p>
+      </div>
       <div id="acloldlist"></div>
     </section>
-    <section class="aclpub" id="aclpub" data-action="published" aria-labelledby="aclpubh">
-      <h4 id="aclpubh">published pages</h4>
-      <p class="aclnote">Pages anyone can read without a grant. Any ship can read
-      a shared page over Urbit at its urb:// address. Anyone can read a clearweb
-      page in a browser at its https link.</p>
+    <section class="aclpub aclsec" id="aclpub" data-action="published" aria-labelledby="aclpubh">
+      <div class="aclsec-h">
+        <h3 id="aclpubh">Published pages</h3>
+        <p class="aclnote">Pages readable without a private grant (over Urbit or on the web).</p>
+      </div>
       <div id="publist"></div>
     </section>
-    <div class="aclban">
-      <h4>banned ships</h4>
-      <p class="aclnote">A banned ship cannot share anything with you and
-      cannot be granted access — banning revokes what it already had. It does
-      NOT hide pages you have published: those are readable by anyone, so
-      unpublish to stop a read.</p>
+    <details class="aclban aclsec" id="aclbans">
+      <summary class="aclban-sum">Banned ships <span id="aclbann" class="aclbadge" hidden></span></summary>
+      <p class="aclnote">Banning a ship revokes all private group access and blocks future shares. Published pages remain public until unpublished.</p>
       <div class="row">
-        <input id="banship" placeholder="~ship" autocomplete="off" spellcheck="false">
-        <button id="banadd">ban</button>
+        <input id="banship" placeholder="~ship or comets" autocomplete="off" spellcheck="false">
+        <button id="banadd">Ban ship</button>
       </div>
       <div id="banlist" class="chips"></div>
-    </div>
+    </details>
   </div>
   <datalist id="aclpaths"></datalist>
 </div>`;
@@ -11131,16 +11808,19 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
         row.className = 'pubrow';
         row.dataset.share = mode;
         row.dataset.page = n.path;
+        const tag = document.createElement('span');
+        tag.className = 'acl-pill ' + (mode === 'clearweb' ? 'acl-pill-web' : 'acl-pill-urb');
+        tag.textContent = mode === 'clearweb' ? 'Web' : 'Urbit';
         const b = tip(document.createElement('button'), 'Copy address');
         b.type = 'button';
         b.className = 'sbtn';
         b.innerHTML = ico('copy');
         if (!u) {
           const m = document.createElement('span');
-          m.className = 'aclnote';
+          m.className = 'aclnote pubmeta';
           m.textContent = n.path + ': ' + urbMissing();
           b.disabled = true;
-          row.append(m, b);
+          row.append(tag, m, b);
           host.appendChild(row);
           continue;
         }
@@ -11155,8 +11835,14 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
             browseIn(api + '?url=' + encodeURIComponent(u));
           };
         }
+        const info = document.createElement('div');
+        info.className = 'pubmeta';
+        const nm = document.createElement('div');
+        nm.className = 'pubname';
+        nm.textContent = n.path;
+        info.append(nm, a);
         b.onclick = () => copyLink(u);
-        row.append(a, b);
+        row.append(tag, info, b);
         host.appendChild(row);
       }
     }
@@ -11169,14 +11855,31 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const dl = $('aclpaths');
     if (!dl) return;
     dl.textContent = '';
-    const base = selfBase;
-    const seen = new Set([base + '/pub', base + '/page']);
-    for (const n of nodes) seen.add(base + '/page/' + n.path);
-    for (const p of seen) {
+    const seen = new Set();
+    for (const n of nodes) seen.add(n.path);
+    for (const p of [...seen].sort()) {
       const o = document.createElement('option');
       o.value = p;
       dl.appendChild(o);
     }
+  }
+  function aclResolvePath(raw) {
+    const v = String(raw || '').trim();
+    if (!v) return '';
+    if (v.startsWith('/') || !selfBase) return v;
+    return selfBase + '/page/' + v.replace(/^\/+/, '');
+  }
+  function aclMergedGrants(g) {
+    const peeks = (g.peek || []).filter((x) => !x.endsWith('/dir-index'));
+    const makes = new Set(g.make || []);
+    const seen = new Set();
+    const out = [];
+    for (const p of [...peeks, ...(g.make || [])]) {
+      if (seen.has(p)) continue;
+      seen.add(p);
+      out.push({ path: p, edit: makes.has(p) });
+    }
+    return out;
   }
 
   function aclChips(host, items, onDel, label) {
@@ -11185,12 +11888,12 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (!items.length) {
       const e = document.createElement('span');
       e.className = 'aclnote';
-      e.textContent = 'none';
+      e.textContent = 'No members yet';
       row.appendChild(e);
     }
     for (const it of items) {
       const a = document.createElement('a');
-      a.textContent = (label ? label(it) : it) + ' ×';
+      a.textContent = (label ? label(it) : it) + ' \u00d7';
       a.title = 'remove ' + it;
       a.onclick = () => onDel(it);
       row.appendChild(a);
@@ -11198,19 +11901,20 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     host.appendChild(row);
   }
 
-  function aclSection(card, label, items, onDel, disp) {
-    const h = document.createElement('h4');
-    h.textContent = label;
-    card.appendChild(h);
-    aclChips(card, items, onDel, disp);
-  }
-
-  function aclHead(g) {
+  function aclHead(g, grants) {
     const head = document.createElement('header');
+    const title = document.createElement('div');
+    title.className = 'aclhead-t';
     const b = document.createElement('b');
     b.textContent = g.name;
+    const meta = document.createElement('span');
+    meta.className = 'aclnote';
+    const sm = g.ships.length ? g.ships.length + ' ship' + (g.ships.length === 1 ? '' : 's') : 'no ships';
+    const gm = grants.length ? grants.length + ' shared item' + (grants.length === 1 ? '' : 's') : 'no pages shared';
+    meta.textContent = sm + ' \u00b7 ' + gm;
+    title.append(b, meta);
     const del = document.createElement('button');
-    del.textContent = 'delete';
+    del.textContent = 'Delete';
     del.className = 'acl-del';
     del.onclick = async () => {
       if (!(await askDanger('delete group ' + g.name + ' and every grant it carries?', 'delete'))) return;
@@ -11219,12 +11923,17 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       if (!r || !r.ok) st('could not delete ' + g.name + await errText(r), false);
       loadPerms();
     };
-    head.appendChild(b); head.appendChild(del);
+    head.append(title, del);
     return head;
   }
 
   function aclShips(card, g) {
-    aclSection(card, 'ships', g.ships, (v) => {
+    const sec = document.createElement('div');
+    sec.className = 'acl-block';
+    const h = document.createElement('h4');
+    h.textContent = 'Members';
+    sec.appendChild(h);
+    aclChips(sec, g.ships, (v) => {
       g.ships = g.ships.filter((x) => x !== v); permSave(g);
     });
     const srow = document.createElement('div');
@@ -11242,24 +11951,81 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     };
     sadd.onclick = addShip;
     sin.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); addShip(); } };
-    srow.appendChild(sin); srow.appendChild(sadd);
-    card.appendChild(srow);
+    srow.append(sin, sadd);
+    sec.appendChild(srow);
+    card.appendChild(sec);
   }
 
-  function aclPathRow(card, g) {
+  function aclGrants(card, g, grants, disp) {
+    const sec = document.createElement('div');
+    sec.className = 'acl-block';
+    const h = document.createElement('h4');
+    h.textContent = 'Shared access';
+    sec.appendChild(h);
+    const list = document.createElement('div');
+    list.className = 'chips acl-grants';
+    if (!grants.length) {
+      const e = document.createElement('span');
+      e.className = 'aclnote';
+      e.textContent = 'Nothing shared with this group yet. Share a page from its Page tab, or grant one below.';
+      list.appendChild(e);
+    }
+    for (const gr of grants) {
+      const pill = document.createElement('span');
+      pill.className = 'acl-grant-chip';
+      const perm = document.createElement('button');
+      perm.type = 'button';
+      perm.className = 'acl-perm ' + (gr.edit ? 'is-edit' : 'is-read');
+      perm.textContent = gr.edit ? 'Edit' : 'Read';
+      const labelName = disp(gr.path);
+      perm.title = gr.edit ? 'Switch to read-only' : 'Allow editing';
+      perm.setAttribute('aria-label', (gr.edit ? 'Edit access to ' : 'Read access to ') + labelName);
+      perm.setAttribute('aria-pressed', String(gr.edit));
+      perm.onclick = () => {
+        if (gr.edit) {
+          if (!g.peek.includes(gr.path)) g.peek.push(gr.path);
+          g.make = g.make.filter((x) => x !== gr.path);
+        } else {
+          if (!g.peek.includes(gr.path)) g.peek.push(gr.path);
+          if (!g.make.includes(gr.path)) g.make.push(gr.path);
+        }
+        permSave(g);
+      };
+      const a = document.createElement('a');
+      a.textContent = disp(gr.path) + ' \u00d7';
+      a.title = 'remove ' + gr.path;
+      a.onclick = () => {
+        g.peek = g.peek.filter((x) => x !== gr.path && x !== gr.path + '/dir-index');
+        g.make = g.make.filter((x) => x !== gr.path);
+        permSave(g);
+      };
+      pill.append(perm, a);
+      list.appendChild(pill);
+    }
+    sec.appendChild(list);
+    aclPathRow(sec, g);
+    card.appendChild(sec);
+  }
+
+  function aclPathRow(host, g) {
+    const det = document.createElement('details');
+    det.className = 'acl-add';
+    const sum = document.createElement('summary');
+    sum.textContent = '+ Grant a page or folder';
+    det.appendChild(sum);
     const prow = document.createElement('div');
     prow.className = 'row';
     const pin = document.createElement('input');
-    pin.placeholder = selfBase + '/pub';
+    pin.placeholder = 'Page or folder name (e.g. notes/todo)';
     pin.setAttribute('list', 'aclpaths');
     pin.autocomplete = 'off';
     const radd = document.createElement('button');
-    radd.textContent = '+read';
+    radd.textContent = 'Add read';
     const eadd = document.createElement('button');
-    eadd.textContent = '+edit';
+    eadd.textContent = 'Add edit';
     const addPath = (edit) => {
-      const v = pin.value.trim();
-      if (!v) { st('enter a path to grant', false); return; }
+      const v = aclResolvePath(pin.value);
+      if (!v) { st('enter a page or folder to grant', false); return; }
       if (!g.peek.includes(v)) g.peek.push(v);           // edit implies read
       if (edit && !g.make.includes(v)) g.make.push(v);
       permSave(g);
@@ -11267,46 +12033,43 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     };
     radd.onclick = () => addPath(false);
     eadd.onclick = () => addPath(true);
-    prow.appendChild(pin); prow.appendChild(radd); prow.appendChild(eadd);
-    card.appendChild(prow);
+    pin.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); addPath(false); } };
+    prow.append(pin, radd, eadd);
+    det.appendChild(prow);
+    host.appendChild(det);
   }
 
   function aclReadOnlyNote(card, g) {
     if (!(g.poke && g.poke.length) && !g.opaque) return;
-    const h = document.createElement('h4');
-    h.textContent = 'not editable here';
-    card.appendChild(h);
-    const m = document.createElement('div');
-    m.className = 'aclnote';
     const parts = [];
     if (g.poke && g.poke.length) parts.push(g.poke.length + ' poke grant(s)');
     if (g.opaque) parts.push(g.opaque + ' advanced rule(s)');
-    m.textContent = parts.join(' + ') +
-      ' — preserved exactly as they are on every save. Poke grants eval' +
-      ' power, so they stay a dojo-level act.';
-    card.appendChild(m);
+    const det = document.createElement('details');
+    det.className = 'acl-ro';
+    const sum = document.createElement('summary');
+    sum.className = 'aclnote';
+    sum.textContent = 'Advanced ship rules: ' + parts.join(' + ') + ' (preserved automatically)';
+    det.appendChild(sum);
+    const m = document.createElement('div');
+    m.className = 'aclnote';
+    m.textContent = 'Preserved verbatim on every save. Poke grants eval power, so they stay a dojo-level act.';
+    det.appendChild(m);
     if (g.poke && g.poke.length) {
       const l = document.createElement('div');
       l.className = 'aclnote';
       l.textContent = g.poke.join(', ');
-      card.appendChild(l);
+      det.appendChild(l);
     }
+    card.appendChild(det);
   }
 
   function aclCard(g, disp) {
     const card = document.createElement('div');
     card.className = 'aclcard';
-    card.appendChild(aclHead(g));
+    const grants = aclMergedGrants(g);
+    card.appendChild(aclHead(g, grants));
     aclShips(card, g);
-    aclSection(card, 'read', g.peek.filter((x) => !x.endsWith('/dir-index')), (v) => {
-      g.peek = g.peek.filter((x) => x !== v && x !== v + '/dir-index');
-      g.make = g.make.filter((x) => x !== v);
-      permSave(g);
-    }, disp);
-    aclSection(card, 'edit', g.make, (v) => {
-      g.make = g.make.filter((x) => x !== v); permSave(g);
-    }, disp);
-    aclPathRow(card, g);
+    aclGrants(card, g, grants, disp);
     aclReadOnlyNote(card, g);
     return card;
   }
@@ -11353,6 +12116,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
 
   let banned = [];
+  let bansAutoOpened = false;
   async function loadBans() {
     try {
       const r = await fetch(api + '/banlist');
@@ -11365,10 +12129,14 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     const host = $('banlist');
     if (!host) return;
     host.textContent = '';
+    const bn = $('aclbann');
+    if (bn) { bn.textContent = String(banned.length); bn.hidden = !banned.length; }
+    const det = $('aclbans');
+    if (det && banned.length && !bansAutoOpened) { det.open = true; bansAutoOpened = true; }
     if (!banned.length) {
       const e = document.createElement('span');
       e.className = 'aclnote';
-      e.textContent = 'nobody is banned.';
+      e.textContent = 'No ships are banned.';
       host.appendChild(e);
       return;
     }
@@ -11442,24 +12210,38 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   });
 
   let inbox = [];
-  async function loadComments() {
+  let cmGen = 0;
+  let cmLoaded = false;
+  let cmCommentsLoaded = false;
+  let cmCommentsGen = 0;
+  let cmCommentsFly = null;
+  async function loadComments(force = false) {
+    if (!force && cmCommentsFly) return cmCommentsFly;
+    const gen = ++cmCommentsGen;
     const host = $('cmlist');
     if (host && !host.childElementCount) {
       host.className = 'aclempty';
-      host.textContent = 'loading…';
+      host.textContent = 'loading\u2026';
     }
-    let d = null;
-    try {
-      const r = await busyFetch(api + '/comments-inbox');
-      if (!r.ok) { st('comments failed' + await errText(r), false); return; }
-      d = await r.json();
-    } catch { st('comments failed', false); return; }
-    inbox = d.items || [];
-    renderComments(d.total || inbox.length);
+    const p = (async () => {
+      let d = null;
+      try {
+        const r = await busyFetch(api + '/comments-inbox');
+        if (gen !== cmCommentsGen) return;
+        if (!r.ok) { st('comments failed' + await errText(r), false); return; }
+        d = await r.json();
+      } catch { if (gen === cmCommentsGen) st('comments failed', false); return; }
+      if (gen !== cmCommentsGen) return;
+      inbox = d.items || [];
+      cmCommentsLoaded = true;
+      renderComments(d.total || inbox.length);
+    })().finally(() => { if (cmCommentsFly === p) cmCommentsFly = null; });
+    cmCommentsFly = p;
+    return p;
   }
 
   function renderComments(total, {
-    host = $('cmlist'), items = inbox, sum = $('cmsum'), reload = loadComments,
+    host = $('cmlist'), items = inbox, sum = $('cmsum'), reload = () => loadComments(true),
     empty = 'No comments. They are opt-in per page: switch them on in a '
       + 'page\'s Page tab.',
     pageLink = true,
@@ -11525,11 +12307,12 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
 
   let ibTab = null;
+  let ibPickGen = 0;
   let held = [];
   let acts = [];
   const ago = (ms) => new Date(ms).toLocaleString();
 
-  function ibShow(tab) {
+  function ibShow(tab, { fetchCm = true } = {}) {
     ibTab = tab;
     for (const b of document.querySelectorAll('#cmwrap .ibtabs button')) {
       b.setAttribute('aria-selected', String(b.dataset.ib === tab));
@@ -11543,10 +12326,15 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     else if (tab === 'act') {
       const n = acts.filter((a) => !a.read).length;
       sum.textContent = n ? n + ' unread' : '';
+    } else if (!cmCommentsLoaded) {
+      const host = $('cmlist');
+      if (host && !host.childElementCount) ibEmpty(host, 'loading\u2026');
+      sum.textContent = '';
+      if (fetchCm && !cmCommentsFly) loadComments();
     } else renderComments(inbox.length);
   }
   for (const b of document.querySelectorAll('#cmwrap .ibtabs button')) {
-    b.onclick = () => ibShow(b.dataset.ib);
+    b.onclick = () => { ibPickGen++; ibShow(b.dataset.ib); };
   }
 
   function ibCard(author, label, onLabel, body, when) {
@@ -11588,13 +12376,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     host.textContent = text;
   }
 
-  async function loadHeld() {
-    try {
-      const r = await busyFetch(api + '/held-comments');
-      if (!r.ok) { st('held comments failed' + await errText(r), false); return; }
-      held = (await r.json()).items || [];
-    } catch { st('held comments failed', false); return; }
+  function renderHeld() {
     const host = $('ibheld');
+    if (!host) return;
     host.textContent = '';
     host.className = '';
     if (!held.length) {
@@ -11622,6 +12406,16 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     host.appendChild(grid);
   }
 
+  async function loadHeld() {
+    try {
+      const r = await busyFetch(api + '/held-comments');
+      if (!r.ok) { st('held comments failed' + await errText(r), false); return false; }
+      held = (await r.json()).items || [];
+    } catch { st('held comments failed', false); return false; }
+    renderHeld();
+    return true;
+  }
+
   const actLabel = (a) => {
     if (a.kind === 'comment') return 'comment on ' + a.where;
     if (SHARE_KINDS.has(a.kind) || a.kind === 'ask') return shareLabel(a);
@@ -11646,13 +12440,9 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     return true;
   }
 
-  async function loadActivity() {
-    try {
-      const [r] = await Promise.all([busyFetch(api + '/notify'), loadAsks()]);
-      if (!r.ok) { st('activity failed' + await errText(r), false); return; }
-      acts = (await r.json()).items || [];
-    } catch { st('activity failed', false); return; }
+  function renderActivity() {
     const host = $('ibact');
+    if (!host) return;
     host.textContent = '';
     host.className = '';
     if (!acts.length) {
@@ -11680,6 +12470,16 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
       grid.appendChild(card);
     }
     host.appendChild(grid);
+  }
+
+  async function loadActivity() {
+    try {
+      const [r] = await Promise.all([busyFetch(api + '/notify'), loadAsks()]);
+      if (!r.ok) { st('activity failed' + await errText(r), false); return false; }
+      acts = (await r.json()).items || [];
+    } catch { st('activity failed', false); return false; }
+    renderActivity();
+    return true;
   }
   $('ibreadall').onclick = async () => {
     if (!(await markRead('all=1'))) return;
@@ -11712,13 +12512,70 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   }
   const refreshCommentBadge = () => refreshInboxBadge(false);
 
-  const cmLoad = () => {
-    Promise.all([loadHeld(), loadActivity(), loadComments()]).then(() => {
-      ibShow(ibTab || (held.length ? 'held' : 'act'));
-      refreshInboxBadge(true);
-    });
-  };
-  $('cmreload').onclick = cmLoad;
+  async function cmLoad() {
+    const gen = ++cmGen;
+    const prevTab = ibTab;
+    const pickAt = ibPickGen;
+    if (!cmLoaded) {
+      for (const id of ['ibheld', 'ibact']) {
+        const el = $(id);
+        if (el && !el.childElementCount) ibEmpty(el, 'loading\u2026');
+      }
+    }
+    ibShow(prevTab || (held.length ? 'held' : 'act'), { fetchCm: false });
+    let ok = false;
+    let fallback = false;
+    let inboxErr = null;
+    try {
+      const r = await busyFetch(api + '/inbox');
+      if (r && r.ok) {
+        let d = null;
+        try { d = await r.json(); } catch {}
+        if (gen !== cmGen) return;
+        if (d && Array.isArray(d.held) && Array.isArray(d.items)) {
+          held = d.held;
+          acts = d.items;
+          if (d.asks) {
+            askPend = d.asks.pending || [];
+            askSent = d.asks.sent || [];
+          }
+          renderHeld();
+          renderActivity();
+          renderAsks();
+          ok = true;
+        } else {
+          fallback = true;
+        }
+      } else if (r && r.status === 404) {
+        fallback = true;
+      } else {
+        inboxErr = r;
+      }
+    } catch { inboxErr = null; }
+    if (fallback) {
+      const [heldOk, actOk] = await Promise.all([loadHeld(), loadActivity()]);
+      if (gen !== cmGen) return;
+      ok = heldOk && actOk;
+    } else if (!ok) {
+      if (gen !== cmGen) return;
+      st('inbox failed' + await errText(inboxErr), false);
+      if (!cmLoaded) {
+        for (const id of ['ibheld', 'ibact']) {
+          const el = $(id);
+          if (el && !el.childElementCount) ibEmpty(el, 'Could not load inbox.');
+        }
+      }
+    }
+    if (ok) {
+      cmLoaded = true;
+      paintUnread(held.length + acts.filter((a) => !a.read).length);
+      badgeAt = Date.now();
+    }
+    const targetTab = ibPickGen !== pickAt ? ibTab : (prevTab || (held.length ? 'held' : 'act'));
+    ibShow(targetTab, { fetchCm: false });
+    if (!cmCommentsFly) loadComments(true);
+  }
+  $('cmreload').onclick = () => { cmCommentsLoaded = false; cmLoad(); };
 
 // ── src/73r-access.js ─────────────────────────────────────────────────────
   const ASK_MAX = 280;                 // bytes of a note a host keeps
@@ -11727,7 +12584,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
   let askSent = [];
   async function loadAsks() {
     try {
-      const r = await bgFetch(api + '/access-requests');
+      const r = await fetch(api + '/access-requests');
       if (!r.ok) return false;
       const d = await r.json();
       askPend = d.pending || [];
@@ -11813,6 +12670,8 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     host.textContent = '';
     const sum = $('aclreqn');
     if (sum) sum.textContent = askPend.length ? String(askPend.length) : '';
+    const box = $('aclreq');
+    if (box) box.hidden = !askPend.length;
     if (!askPend.length) {
       const p = document.createElement('p');
       p.className = 'aclnote';
@@ -13969,7 +14828,7 @@ const SKILLS_H = '0v5.8vf2r.878ci.lbe6l.d1949.cp3qp';
     if (window.__latSwReg) window.__latSwReg();
     const ready = { '/apps/lattice/app/vault.js': vaultHook, '/apps/lattice/app/orrery.js': orreryShow };
     for (const u of ['/apps/lattice/app/theme.js', '/apps/lattice/prism.js',
-      '/apps/lattice/app/vault.js', '/apps/lattice/app/orrery.js']) {
+      '/apps/lattice/app/vault.js', '/apps/lattice/app/orrery.js', '/apps/lattice/app/topbar.js']) {
       const s = document.createElement('script');
       s.src = u;
       s.async = false;

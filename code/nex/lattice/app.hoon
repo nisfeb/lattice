@@ -52,6 +52,7 @@
 /<  lo   /lib/lattice-orrery.hoon
 /<  lfl  /lib/lattice-floor.hoon
 /<  lrn  /lib/lattice-rune.hoon
+/<  ld   /lib/lattice-discover.hoon
 ::  imports resolve relative to THIS file's dir (/nex/lattice), not /nex.
 ::  guestbook writes `guestbook/icon.svg` only because its source sits AT /nex.
 /<  icon  icon.svg
@@ -75,6 +76,11 @@
 /<  skj  ui-app/skills.js
 ::  the rewritten Rune Wasm32 web UI boot shell (default UI on ships)
 /<  rnh  ui-app/rune.html
+::  the shared Grubbery top bar loader (mounts <grubbery-topbar> when hosted under Grubbery)
+/<  tbj  ui-app/topbar.js
+::  the consumer-friendly publishing and discovery front-end (/apps/lattice/pub)
+/<  pbh  ui-app/pub.html
+/<  pbj  ui-app/pub.js
 /<  lc   /lib/lattice-comment.hoon
 /<  lb   /lib/lattice-bookmark.hoon
 /<  lh   /lib/lattice-history.hoon
@@ -200,6 +206,9 @@
             [%over %& [/app %'pdf.js'] [[/ %mime] pdj]]
             [%over %& [/app %'skills.js'] [[/ %mime] skj]]
             [%over %& [/app %'rune.html'] [[/ %mime] rnh]]
+            [%over %& [/app %'topbar.js'] [[/ %mime] tbj]]
+            [%over %& [/app %'pub.html'] [[/ %mime] pbh]]
+            [%over %& [/app %'pub.js'] [[/ %mime] pbj]]
             ::  carried.json: has the one-time carry from the app-tier
             ::  instance run? DECLARED, so it outlives a reload - an
             ::  undeclared grub does not, which is the lesson /mirror/tr
@@ -2887,6 +2896,9 @@
     ?~  t.suffix  (serve-rune-shell eyre-id)
     ?:  ?=([@ ~] t.suffix)  (serve-rune eyre-id i.t.suffix args)
     (send-err eyre-id 404 'not found')
+  ::  /pub[/asset]: consumer-friendly publishing and discovery front-end.
+  ?:  &(?=([%pub *] suffix) =(%'GET' method.request.req))
+    (serve-pub eyre-id t.suffix args)
   ::  /classic[/asset]: explicit alias for the classic JS web UI (ui-app/).
   ?:  &(?=([%classic *] suffix) =(%'GET' method.request.req))
     (serve-ui eyre-id t.suffix args)
@@ -2898,12 +2910,13 @@
   ::  compact gemtext->HTML (headings/links/quotes/lists/pre). The full reader's
   ::  link-resolution + bookmark sync can follow.
   ?~  suffix
-    =/  raw=(unit @t)  (~(get by args) 'url')
+    =/  raw=(unit @t)  (nav-url:lu (~(get by args) 'url'))
     ?~  raw
-      ::  authored home first: if the user published an /index page, serve it,
-      ::  else the generated listing. Both keep /pub/index so a publish/delete/
-      ::  edit auto-refreshes the open reader.
-      ;<  home=(unit @t)  bind:m  (read-page-body our our /index)
+      ::  authored home first: if the user published an /index page, serve it
+      ::  by its resolved view-mode, else the built-in default home view. The
+      ::  fallback view has an empty bar and is never a publishable page.
+      ;<  home=(unit [rev=@ud mode=view-mode:pg body=@t])  bind:m
+        (read-page-body-rev our our /index)
       ::  the home view lists recent memories too, so it follows both
       ;<  rv=tape  bind:m  (beacons ~[%rev %know])
       ;<  sb=path  bind:m  self-base
@@ -2912,15 +2925,33 @@
         ;<  bms=bookmarks:lb  bind:m  read-bookmarks
         ;<  kes=(map path know-entry:lk)  bind:m  read-know-map
         =/  khtml=(unit tape)  ?~(kes ~ `(know-quick-html:lkv kes 6))
-        (send-view-long eyre-id (render-page (weld "urb://" (scow %p our)) (keep-url sb "beacon/rev") rv (home-index-html our recent bms khtml)))
-      =/  ttl=tape  (trip (page-title-of u.home 'lattice'))
-      %+  send-view-long  eyre-id
-      (render-page-titled (weld "urb://" (scow %p our)) (keep-url sb "beacon/rev") rv ttl (render-gmi u.home))
+        %+  send-view-long  eyre-id
+        (render-page-bare (home-bar-addr:lu our |) (keep-url sb "beacon/rev") rv (home-index-html our recent bms khtml))
+      =/  canon=tape  (home-bar-addr:lu our &)
+      =/  rk=tape  (keep-url sb "beacon/rev")
+      =/  mode=view-mode:pg  mode.u.home
+      =/  body=@t  body.u.home
+      ;<  oft=(unit @t)  bind:m
+        ?.  &(?=(%html mode) (fodt-rendered body))
+          (pure:(fiber:fiber:nexus ,(unit @t)) ~)
+        (own-fodt-title /index)
+      =/  ttl=tape  (trip ?^(oft u.oft (page-title-of body 'lattice')))
+      ?:  ?=(%gmi mode)
+        ?:  (looks-html:lgmi body)
+          ;<  eg=?  bind:m  (peer-written /index)
+          ;<  vm=view-mode:pg  bind:m  (read-show-mode /page/index)
+          %+  send-view-long  eyre-id
+          (render-browser-page canon body ~ |(eg ?!(?=(%html vm))) rk rv ttl)
+        (send-view-long eyre-id (render-page-titled canon rk rv ttl (render-gmi body)))
+      ?:  ?=(%html mode)
+        ;<  eg=?  bind:m  (peer-written /index)
+        (send-view-long eyre-id (render-browser-page canon body ~ eg rk rv ttl))
+      (send-view-long eyre-id (render-page-titled canon rk rv ttl (preview-inner-in mode body |)))
     =/  ref=(unit referent:lu)  (de-urb:lu u.raw)
     ::  omnibar: input that isn't a urb:// address is a SEARCH query. Serve a
     ::  results page that queries the term index (client-side, via the
     ::  /content-search JSON api, which is built for exactly this fan-out).
-    ?~  ref  (send-view eyre-id (render-page-titled (trip u.raw) "" "" (trip u.raw) (search-results-html u.raw our)))
+    ?~  ref  (send-view eyre-id (render-page-titled-bare (trip u.raw) "" "" (trip u.raw) (search-results-html u.raw our)))
     ?-  -.u.ref
         %tree
       ::  redirect to the /x explorer projection, which renders the node and
@@ -2999,7 +3030,7 @@
           ?~(gix ~ (dir-rows:ls (titles-keys:ls u.gix) rel.u.ref by-date))
         ?^  grows
           (send-folder-index-titled eyre-id ship.u.ref rel.u.ref grows by-date (fall gix ~))
-        (send-view eyre-id (render-page canon "" "" "<p class=\"err\">not published here</p>"))
+        (send-view eyre-id (render-page-bare canon "" "" "<p class=\"err\">not published here</p>"))
       =/  body=@t  body.u.got
       ::  the page's resolved view-mode: the mark it published under (own page:
       ::  from +published-mode; peer: from the keened mark; slow-peek / legacy:
@@ -4009,20 +4040,7 @@
       [%'GET' %access-requests]
     ;<  st=asks:ls  bind:m  (read-asks up)
     ;<  se=sent:ls  bind:m  (read-sent up)
-    =/  row
-      |=  [k=@t r=ask-req:ls]
-      %-  pairs:enjs:format
-      :~  [k s+(scot %p who.r)]
-          ['path' s+(spat pax.r)]
-          ['name' s+(share-name:ls pax.r)]
-          ['note' s+note.r]
-          ['when' (numb:enjs:format (rise-da-ms when.r))]
-      ==
-    %+  send-json  eyre-id
-    %-  pairs:enjs:format
-    :~  ['pending' a+(turn pend.st (cury row 'ship'))]
-        ['sent' a+(turn out.se (cury row 'host'))]
-    ==
+    (send-json eyre-id (asks-json st se))
   ::  ask a host for edit on a page or folder it shares with us read-only.
   ::  The note is the body. The poke must be acked, and the host must
   ::  say it takes asks (/pub/access): an older lattice acks and drops
@@ -4415,6 +4433,65 @@
             ['snippet' s+(snippet:lk body.p q)]
         ==
     ==
+  ::  discover: curated featured creators/pages plus owner follows for /pub.
+      [%'GET' %discover]
+    ?^  key  (send-err eyre-id 403 'outside this key\'s scope')
+    ;<  fl=follows:lp  bind:m  read-follows
+    ;<  ff=(list fold:ls)  bind:m  read-folds
+    %+  send-json  eyre-id
+    %:  discover-json:ld
+      our
+      (sort ~(tap in fl) lth)
+      (turn ff fold-json)
+    ==
+  ::  discover-search: fast ranked search over curated creators/pages, own
+  ::  pages, and saved bookmarks without a distributed crawler.
+      [%'GET' %discover-search]
+    ?^  key  (send-err eyre-id 403 'outside this key\'s scope')
+    =/  qt=@t    (end [3 max-query-bytes:ld] (~(gut by args) 'q' ''))
+    =/  cat=@t   (~(gut by args) 'category' '')
+    =/  qts=(list tape)  (tokenize:ld qt)
+    ?:  =(~ qts)
+      (send-json eyre-id (search-curated-json:ld qt cat ~ ~))
+    ;<  sn=view:nexus  bind:m  (peek:fio (rv up /page) ~)
+    ;<  pages=(list [rel=path body=@t shr=share-mode:le])  bind:m
+      ?.  ?=([%ball *] sn)
+        (pure:(fiber:fiber:nexus ,(list [rel=path body=@t shr=share-mode:le])) ~)
+      (search-walk ball.sn)
+    ;<  all=bookmarks:lb  bind:m  read-bookmarks
+    =/  loc=(list json)
+      =/  by-rel=(map path [body=@t shr=share-mode:le])
+        (malt (turn pages |=([r=path b=@t s=share-mode:le] [r b s])))
+      =/  hs=(list hit:lk)
+        %+  rank:lk
+          %+  turn  pages
+          |=  [r=path b=@t *]
+          =|  e=know-entry:lk
+          (to-doc:lk r e(body b))
+        qt
+      %+  turn  (scag 20 hs)
+      |=  h=hit:lk
+      =/  p  (~(got by by-rel) key.h)
+      %-  pairs:enjs:format
+      :~  ['name' s+(crip (pax-str key.h))]
+          ['scope' s+(scope-of shr.p)]
+          ['score' (numb:enjs:format score.h)]
+          ['snippet' s+(snippet:lk body.p qt)]
+      ==
+    =/  bms=(list json)
+      =/  hits=(list bookmark:lb)
+        %+  skim  all
+        |=  b=bookmark:lb
+        %+  levy  qts
+        |=  t=tape
+        ?|  ?=(^ (find t (cass (trip title.b))))
+            ?=(^ (find t (cass (trip url.b))))
+            ?=(^ (find t (cass (trip folder.b))))
+        ==
+      %+  turn  (scag 20 hits)
+      |=  b=bookmark:lb
+      (pairs:enjs:format ~[['url' s+url.b] ['title' s+title.b] ['folder' s+folder.b]])
+    (send-json eyre-id (search-curated-json:ld qt cat loc bms))
   ::  agent keys (/lib/lattice-keys, docs/agent-knowledge.md): the owner's
   ::  alone, whatever a key's scope. The secret is answered once and kept
   ::  only as a salted hash; every change goes through the writer.
@@ -4811,6 +4888,28 @@
     ;<  ~  bind:m  (poke-eval [%pub-thread (pax-of u.pg)])
     (send-ok eyre-id)
   ::
+      [%'GET' %page-comments]
+    ?^  key  (send-err eyre-id 403 'outside this key\'s scope')
+    =/  name=(unit @t)  (~(get by args) 'name')
+    ?~  name  (send-err eyre-id 400 'missing name')
+    ?.  (valid-name u.name)  (send-err eyre-id 400 'bad name')
+    =/  pax=path  (pax-of u.name)
+    ;<  con=?  bind:m  (comments-on pax)
+    ;<  thr=(list [id=@ta c=comment:lc])  bind:m  (page-thread our our pax |)
+    %+  send-json  eyre-id
+    %-  pairs:enjs:format
+    :~  ['open' b+con]
+        :-  'comments'
+        :-  %a
+        %+  turn  thr
+        |=  [id=@ta c=comment:lc]
+        %-  pairs:enjs:format
+        :~  ['id' s+id]
+            ['author' s+(scot %p author.c)]
+            ['when' (numb:enjs:format (rise-da-ms when.c))]
+            ['body' s+body.c]
+        ==
+    ==
       [%'POST' %page-comments]
     =/  name=(unit @t)  (~(get by args) 'name')
     ?~  name  (send-err eyre-id 400 'missing name')
@@ -4861,18 +4960,7 @@
       [%'GET' %held-comments]
     ;<  held=(list [pax=path id=@ta c=comment:lc])  bind:m  notify-held
     %+  send-json  eyre-id
-    %-  pairs:enjs:format
-    :~  :-  'items'
-        :-  %a
-        %+  turn  held
-        |=  [pax=path id=@ta c=comment:lc]
-        %-  pairs:enjs:format
-        :~  ['page' s+(crip (pax-str pax))]  ['id' s+id]
-            ['author' s+(scot %p author.c)]
-            ['when' (numb:enjs:format (rise-da-ms when.c))]
-            ['body' s+body.c]
-        ==
-    ==
+    (pairs:enjs:format ~[['items' (held-json held)]])
       ::  owner: the activity items, newest first, each with its read state
       [%'GET' %notify]
     ;<  items=(list [id=@ta i=item:ln])  bind:m  notify-items
@@ -4880,18 +4968,23 @@
     %+  send-json  eyre-id
     %-  pairs:enjs:format
     :~  ['unread' (numb:enjs:format (unread:ln sn items))]
-        :-  'items'
-        :-  %a
-        %+  turn  (newest-first:ln items)
-        |=  [id=@ta i=item:ln]
-        %-  pairs:enjs:format
-        :~  ['id' s+id]  ['kind' s+kind.i]
-            ['when' (numb:enjs:format (rise-da-ms when.i))]
-            ['who' s+(scot %p who.i)]  ['host' s+(scot %p host.i)]
-            ['where' s+where.i]  ['post' (numb:enjs:format post.i)]
-            ['title' s+title.i]  ['body' s+body.i]
-            ['read' b+(is-read:ln sn id i)]
-        ==
+        ['items' (notify-items-json sn items)]
+    ==
+      ::  owner: fast combined inbox payload (held, activity, edit asks) in one
+      ::  pier round-trip so opening Inbox does not serialize three separate
+      ::  reads behind comments-inbox.
+      [%'GET' %inbox]
+    ;<  held=(list [pax=path id=@ta c=comment:lc])  bind:m  notify-held
+    ;<  items=(list [id=@ta i=item:ln])  bind:m  notify-items
+    ;<  sn=seen:ln  bind:m  notify-seen
+    ;<  st=asks:ls  bind:m  (read-asks up)
+    ;<  se=sent:ls  bind:m  (read-sent up)
+    %+  send-json  eyre-id
+    %-  pairs:enjs:format
+    :~  ['held' (held-json held)]
+        ['unread' (numb:enjs:format (unread:ln sn items))]
+        ['items' (notify-items-json sn items)]
+        ['asks' (asks-json st se)]
     ==
       ::  owner: mark one activity item read (id=), or all of them (all=1)
       [%'POST' %notify-read]
@@ -5010,6 +5103,9 @@
     ::  reader with {"ok":true,"sent":told}.
     ::  `sent` carries the body back, so the reader shows it as pending
     ::  until the page's public thread has it (+thread-html)
+    ?:  =([~ '1'] (~(get by args) 'json'))
+      %+  send-json  eyre-id
+      (pairs:enjs:format ~[['ok' b+&] ['told' b+told]])
     %+  send-see-other  eyre-id
     ;:  weld
       "/apps/lattice?url="
@@ -5375,11 +5471,13 @@
     ?~  nm    (send-err eyre-id 400 'missing name')
     ?.  ((sane %tas) u.tmpl)  (send-err eyre-id 400 'bad template')
     ?.  (valid-name u.nm)     (send-err eyre-id 400 'bad name')
-    ;<  ex=?  bind:m
-      (peek-exists:fio (rf up (weld /page (pax-of u.nm)) %code))
-    ?:  ex  (send-err eyre-id 409 'a page by that name exists')
-    ;<  ~  bind:m  (instantiate-template `@tas`u.tmpl (pax-of u.nm))
-    ;<  ~  bind:m  (poke-dnames args (pax-of u.nm))
+    ;<  tdn=view:nexus  bind:m  (peek:fio (rv up (weld /template /[`@tas`u.tmpl])) ~)
+    ?.  ?=([%ball *] tdn)  (send-err eyre-id 404 'template not found')
+    =/  dst=path  (pax-of u.nm)
+    ;<  ex=?  bind:m  (template-collision up ball.tdn dst)
+    ?:  ex  (send-err eyre-id 409 'a page or folder by that name exists')
+    ;<  ~  bind:m  (instantiate-template `@tas`u.tmpl dst)
+    ;<  ~  bind:m  (poke-dnames args dst)
     (send-ok eyre-id)
       [%'POST' %save]
     =/  rel=(unit @t)  (~(get by args) 'path')
@@ -7437,10 +7535,10 @@
 ::  /rune/source.json is configured, or receive pre-populated /rune/* grubs.
 ::  scripts/build-rune-web.mjs --check-pin keeps these constants in step with
 ::  scripts/lib/rune-web-pin.mjs.
-::  Pinned to the standalone rune-web-runtime-1.0.64 branch at a fixed commit
+::  Pinned to the standalone rune-web-runtime-1.0.65 branch at a fixed commit
 ::  on raw.githubusercontent.com (plain address, no signed release redirect).
-++  rune-url  ^-(@t 'https://raw.githubusercontent.com/nisfeb/lattice/df0730df1aaa8621ea6c09c8b0dfae0b2646b48b/')
-++  rune-ver  ^-(@t '1.0.64')
+++  rune-url  ^-(@t 'https://raw.githubusercontent.com/nisfeb/lattice/ee9d69ecbda73516f52f8d854fcb2a0486806f09/')
+++  rune-ver  ^-(@t '1.0.65')
 ++  rune-files
   ^-  (list rune-file:lrn)
   :~  :*  %'s-rune-bridge.js'  %'s-rune-bridge.js'
@@ -7480,12 +7578,12 @@
           866  'application/javascript'  ~
       ==
       :*  %'app.js'  %'app.js'
-          '5c313a0352a9cca802acc57413c13db2b43164575336fa75c15f13d951c53e80'
+          '68a261269bccb901ba867f17cfd28994ea785f2659fc797bc0ac08b1bfd51e25'
           157.592  'application/javascript'  ~
       ==
       :*  %'app_bg.wasm'  %'app_bg.wasm.gz'
-          'e3bcb7d75315751e82fd82e941dd01f08365799d0a23e4164f18b48b3d150fb5'
-          5.914.022  'application/wasm'  `'gzip'
+          '177ad8224ee2c60ade78fe1dbd5da5c84bc86a23c7bc295ae0f34b35d76747da'
+          5.918.584  'application/wasm'  `'gzip'
       ==
       :*  %'Inter-Medium.ttf'  %'Inter-Medium.ttf.gz'
           '78c514ebf366d3789811ebe754bd4737e2cb8a70006baf5bad9919dbe45d8b81'
@@ -10669,6 +10767,51 @@
   ;<  cv=view:nexus  bind:m  (peek:fio (rv up /comments-held) ~)
   ?.  ?=([%ball *] cv)  (pure:m ~)
   (pure:m (held-sorted:ln (comment-walk ball.cv ~)))
+::  +held-json: encode held comet comments for /held-comments and /inbox
+++  held-json
+  |=  held=(list [pax=path id=@ta c=comment:lc])
+  ^-  json
+  :-  %a
+  %+  turn  held
+  |=  [pax=path id=@ta c=comment:lc]
+  %-  pairs:enjs:format
+  :~  ['page' s+(crip (pax-str pax))]  ['id' s+id]
+      ['author' s+(scot %p author.c)]
+      ['when' (numb:enjs:format (rise-da-ms when.c))]
+      ['body' s+body.c]
+  ==
+::  +notify-items-json: encode activity items newest-first for /notify and /inbox
+++  notify-items-json
+  |=  [sn=seen:ln items=(list [id=@ta i=item:ln])]
+  ^-  json
+  :-  %a
+  %+  turn  (newest-first:ln items)
+  |=  [id=@ta i=item:ln]
+  %-  pairs:enjs:format
+  :~  ['id' s+id]  ['kind' s+kind.i]
+      ['when' (numb:enjs:format (rise-da-ms when.i))]
+      ['who' s+(scot %p who.i)]  ['host' s+(scot %p host.i)]
+      ['where' s+where.i]  ['post' (numb:enjs:format post.i)]
+      ['title' s+title.i]  ['body' s+body.i]
+      ['read' b+(is-read:ln sn id i)]
+  ==
+::  +asks-json: encode pending and sent edit access requests for /access-requests and /inbox
+++  asks-json
+  |=  [st=asks:ls se=sent:ls]
+  ^-  json
+  =/  row
+    |=  [k=@t r=ask-req:ls]
+    %-  pairs:enjs:format
+    :~  [k s+(scot %p who.r)]
+        ['path' s+(spat pax.r)]
+        ['name' s+(share-name:ls pax.r)]
+        ['note' s+note.r]
+        ['when' (numb:enjs:format (rise-da-ms when.r))]
+    ==
+  %-  pairs:enjs:format
+  :~  ['pending' a+(turn pend.st (cury row 'ship'))]
+      ['sent' a+(turn out.se (cury row 'host'))]
+  ==
 ::  +forum-reply-tell: a comment by `src` landed on `post` of a board we
 ::  host. Each author it replies to hears of it (+reply-targets:ln): we
 ::  file an activity item, and a planet or moon is poked a reply note on
@@ -12416,6 +12559,23 @@
   ?.  |(there ?=(^ lk))  (pure:m ~)
   %-  pure:m
   `(crip "{(pax-str pax)} moved to {(pax-str end)}: save it there")
+::  +template-collision: %.y if `to` already holds a page or any target page
+::  of template ball `tb` already exists under /page/`to`.
+::
+++  template-collision
+  |=  [up=@ud tb=ball:tarball to=path]
+  =/  m  (fiber:fiber:nexus ,?)
+  ^-  form:m
+  ;<  ex=?  bind:m  (peek-exists:fio (rf up (weld /page to) %code))
+  ?:  ex  (pure:m %.y)
+  =/  rels=(list path)
+    %+  murn  (collect-tree tb ~)
+    |=([pax=path page=?] ?:(page `pax ~))
+  |-  ^-  form:m
+  ?~  rels  (pure:m %.n)
+  ;<  hit=?  bind:m  (peek-exists:fio (rf up (weld /page (weld to i.rels)) %code))
+  ?:  hit  (pure:m %.y)
+  $(rels t.rels)
 ::  +instantiate-template: create a live page-tree from a template. Runs in a
 ::  REQUEST fiber and pokes one %make PER page (a separate writer transaction
 ::  each), in sorted order, so every page commits before the next and its
@@ -14774,7 +14934,9 @@
   =/  ct=(unit @t)
     ?:  =(%'index.html' nam)  `'text/html'
     ?:  =(%'rune.html' nam)   `'text/html'
+    ?:  =(%'pub.html' nam)    `'text/html'
     ?:  =(%'app.js' nam)      `'application/javascript'
+    ?:  =(%'pub.js' nam)      `'application/javascript'
     ?:  =(%'vault.js' nam)    `'application/javascript'
     ?:  =(%'theme.js' nam)    `'application/javascript'
     ?:  =(%'orrery.js' nam)   `'application/javascript'
@@ -14785,6 +14947,7 @@
     ?:  =(%'settings.js' nam)  `'application/javascript'
     ?:  =(%'pdf.js' nam)      `'application/javascript'
     ?:  =(%'skills.js' nam)   `'application/javascript'
+    ?:  =(%'topbar.js' nam)   `'application/javascript'
     ~
   ?~  ct  (send-err eyre-id 404 'not found')
   ;<  pv=view:nexus  bind:m  (peek:fio (rf up /app nam) ~)
@@ -14794,7 +14957,7 @@
   ::  writer.js?h=H, sheet.js?h=H, map.js?h=H and pdf.js?h=H too: app.js
   ::  names the H it was built with
   =/  cc=@t
-    ?.  ?&  ?|  =(%'app.js' nam)  =(%'writer.js' nam)  =(%'sheet.js' nam)
+    ?.  ?&  ?|  =(%'app.js' nam)  =(%'pub.js' nam)  =(%'writer.js' nam)  =(%'sheet.js' nam)
                 =(%'map.js' nam)  =(%'pdf.js' nam)  =(%'skills.js' nam)  =(%'scad.js' nam)
             ==
             =(`(js-tag q.p.res) (~(get by args) 'h'))
@@ -14816,6 +14979,13 @@
   %+  send-simple:srv  eyre-id
   :-  [200 heds]
   `q.p.res
+++  serve-pub
+  |=  [eyre-id=@ta rest=path args=(map @t @t)]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ?~  rest  (serve-ui eyre-id ~[%'pub.html'] args)
+  ?:  ?=([%'pub.js' ~] rest)  (serve-ui eyre-id rest args)
+  (send-err eyre-id 404 'not found')
 ::  +serve-know: the private knowledge view (builders in /lib/lattice-know-view).
 ::  The keep on /beacon/rev live-reloads an open view whenever the writer
 ::  mutates the store, so a memory saved by a session appears without a refresh.
@@ -19009,7 +19179,7 @@
   ;<  sb=path  bind:m  self-base
   =/  pages=tape  :(weld "/apps/lattice/x/" (scow %p our) (spud sb) "/page/")
   =/  htm=@t
-    %:  render-page-titled  canon  ""  ""  "not readable"
+    %:  render-page-titled-bare  canon  ""  ""  "not readable"
       ;:  weld
         (explore-crumbs our pax)
         "<p class=\"err\">lattice is not allowed to read this on your ship. "
@@ -19520,7 +19690,7 @@
     "<a href=\"/apps/lattice/rune\">&#9998; editor</a>"
     "<a id=\"hamknow\" href=\"/apps/lattice/know\" hidden>&#9670; knowledge</a>"
     "<a href=\"/apps/lattice/marks\">&#9733; bookmarks</a>"
-    "<a href=\"/apps/lattice/forum\">&#9993; forum</a>"
+    "<a id=\"hamforum\" href=\"/apps/lattice/forum\" hidden>&#9993; forum</a>"
     "<a href=\"/apps/lattice/settings\">&#9881; settings</a>"
     "<a href=\"#\" id=\"hampdf\" hidden>&#8681; export pdf</a>"
     "</div></span>"
@@ -19535,7 +19705,7 @@
 ++  pdf-script
   ^-  tape
   %-  trip
-  '<script>addEventListener("DOMContentLoaded",function(){var a=document.getElementById("hampdf"),u=document.querySelector("form input[name=url]");if(!a||!u||u.value.indexOf("urb://")!==0)return;var f=document.querySelector("iframe.pf"),m=document.querySelector("main");if(!f&&!(m&&m.textContent.trim()))return;a.hidden=false;a.onclick=function(e){e.preventDefault();var go=function(){var o;if(f){o={doc:true,html:f.getAttribute("srcdoc")||""}}else{var c=m.cloneNode(true);c.querySelectorAll("form,button,input,textarea,select,script").forEach(function(x){x.remove()});o={html:c.innerHTML}}o.title=document.title||"page";window.LatPdf.save(o).catch(function(x){alert("PDF: "+x)})};if(window.LatPdf)return go();var s=document.createElement("script");s.src="/apps/lattice/app/pdf.js";s.onload=go;document.head.appendChild(s)}});</script>'
+  '<script>addEventListener("DOMContentLoaded",function(){var a=document.getElementById("hampdf"),u=document.querySelector("form input[name=url]");if(!a||!u||!document.querySelector(".bm")||u.value.indexOf("urb://")!==0)return;var f=document.querySelector("iframe.pf"),m=document.querySelector("main");if(!f&&!(m&&m.textContent.trim()))return;a.hidden=false;a.onclick=function(e){e.preventDefault();var go=function(){var o;if(f){o={doc:true,html:f.getAttribute("srcdoc")||""}}else{var c=m.cloneNode(true);c.querySelectorAll("form,button,input,textarea,select,script").forEach(function(x){x.remove()});o={html:c.innerHTML}}o.title=document.title||"page";window.LatPdf.save(o).catch(function(x){alert("PDF: "+x)})};if(window.LatPdf)return go();var s=document.createElement("script");s.src="/apps/lattice/app/pdf.js";s.onload=go;document.head.appendChild(s)}});</script>'
 ::  +clearweb-bar: the /c/ navigation affordance, in two tiers. EVERYONE
 ::  gets contextual back/forward — pure history traversal, no auth, so an
 ::  anonymous visitor is never stranded on a bare page. The authenticated
@@ -19550,7 +19720,7 @@
   ::  single-quote cords: braces in a double-quoted tape INTERPOLATE.
   ;:  weld
     %-  trip
-    '<style>.cbar{display:flex;gap:6px;align-items:center;padding:6px 8px;border-bottom:1px solid #8884}.cbar button,.cbar a.home{font:inherit;padding:4px 12px;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit;cursor:pointer;text-decoration:none}.cbar button[disabled]{opacity:.35;cursor:default}.cbar input{flex:1;font:inherit;padding:5px 8px;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit}.cbar .hamw{position:relative;margin-left:auto;display:flex}#hammenu{position:absolute;right:0;top:100%;z-index:60;background:#fff;border:1px solid #8886;border-radius:6px;min-width:160px;display:flex;flex-direction:column;padding:4px;box-shadow:0 4px 14px #0003}@media(prefers-color-scheme:dark){#hammenu{background:#1a1a1a}}#hammenu a{padding:7px 10px;text-decoration:none;color:inherit;border-radius:4px}#hammenu a:hover{background:#8882}#hammenu[hidden]{display:none}</style><form class="cbar" action="/apps/lattice" method="get">'
+    '<style>.cbar{display:flex;gap:6px;align-items:center;padding:6px 8px;border-bottom:1px solid #8884}.cbar button,.cbar a.home{font:inherit;padding:4px 12px;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit;cursor:pointer;text-decoration:none}.cbar button[disabled]{opacity:.35;cursor:default}.cbar input{flex:1;font:inherit;padding:5px 8px;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit}.cbar .hamw{position:relative;margin-left:auto;display:flex}#hammenu{position:absolute;right:0;top:100%;z-index:60;background:#fff;border:1px solid #8886;border-radius:6px;min-width:160px;display:flex;flex-direction:column;padding:4px;box-shadow:0 4px 14px #0003}@media(prefers-color-scheme:dark){#hammenu{background:#1a1a1a}}#hammenu a{padding:7px 10px;text-decoration:none;color:inherit;border-radius:4px}#hammenu a:hover{background:#8882}#hammenu[hidden]{display:none}@media(pointer:fine) and (min-width:821px){.cbar{gap:4px;padding:5px 8px}.cbar input{box-sizing:border-box;padding:3px 8px;font-size:.875rem;height:28px}.cbar button,.cbar a.home{box-sizing:border-box;height:28px;padding:0 9px;font-size:.84rem;border-radius:5px;display:inline-flex;align-items:center}}</style><form class="cbar" action="/apps/lattice" method="get">'
     nav-history
     ?.  authed  "</form>"
     ;:  weld
@@ -19577,9 +19747,6 @@
   ;<  vmode=view-mode:pg  bind:m  (read-show-mode pdir)
   =/  res=(each @t tang)  (mule |.(;;(@t (sang-noun:tarball sang.dsn))))
   ?:  ?=(%| -.res)  (send-err eyre-id 415 'not servable')
-  =/  body=@t
-    ?.  &(preview ?=(%html vmode))  p.res
-    (cat 3 p.res preview-scrollbar-css)
   ::  an html asset of a page shared for edit gets an opaque origin, as in
   ::  +serve-clearweb. Its js is served as text/plain, which nosniff
   ::  (+send-typed) stops any page from running as a script: a CSP on the
@@ -19588,9 +19755,58 @@
   ;<  eg=?  bind:m
     ?.  ?=(?(%html %js) vmode)  (pure:(fiber:fiber:nexus ,?) |)
     (peer-written pax)
+  ::  in editor preview (?preview=1), inline the nearest theme stylesheet on
+  ::  our own html pages (such as a site folder's index) so the preview matches
+  ::  the published site before it is published. Only folder-index pages get
+  ::  +preview-link-bridge so custom html pages keep normal link navigation.
+  ;<  tcss=(unit @t)  bind:m
+    ?.  &(preview ?=(%html vmode) !eg)  (pure:(fiber:fiber:nexus ,(unit @t)) ~)
+    (find-theme-css pax)
+  ;<  is-idx=?  bind:m
+    =/  mb  (fiber:fiber:nexus ,?)
+    ?.  &(preview ?=(%html vmode) !eg)  (pure:mb |)
+    ;<  csn=view:nexus  bind:mb  (peek:fio (rf up pdir %code) ~)
+    ?.  ?=([%file *] csn)  (pure:mb |)
+    =/  cr=(each @t tang)  (mule |.(;;(@t (sang-noun:tarball sang.csn))))
+    ?:  ?=(%| -.cr)  (pure:mb |)
+    (pure:mb (folder-index-src p.cr pax))
+  =/  theme-tag=@t
+    ?~  tcss  ''
+    (crip :(weld "<style>" (style-text:pg u.tcss) "</style>"))
+  =/  link-bridge=@t
+    ?.  is-idx  ''
+    preview-link-bridge
+  =/  body=@t
+    ?.  &(preview ?=(%html vmode))  p.res
+    =/  themed=@t  (insert-after-head p.res theme-tag)
+    (rap 3 ~[themed preview-scrollbar-css link-bridge])
   ?:  &(eg ?=(%html vmode))  (send-sandboxed eyre-id (mime-of vmode) body)
   ?:  eg  (send-typed eyre-id 'text/plain; charset=utf-8' 'no-cache' body)
   (send-typed eyre-id (mime-of vmode) 'no-cache' body)
+::  +insert-after-head: place a theme <style> tag right after the opening
+::  <head> tag so it cascades before the page's own styles, matching
+::  +render-clearweb. Falls back to appending when no <head> tag exists.
+++  insert-after-head
+  |=  [doc=@t tag=@t]
+  ^-  @t
+  ?:  =('' tag)  doc
+  =/  raw=tape  (trip doc)
+  =/  low=tape  (cass raw)
+  =/  idx=(unit @ud)  (find "<head" low)
+  ?~  idx  (rap 3 ~[doc tag])
+  =/  after=tape  (slag (add u.idx 5) low)
+  ?~  after  (rap 3 ~[doc tag])
+  ?.  ?|  =(i.after '>')
+          =(i.after ' ')
+          =(i.after '\09')
+          =(i.after '\0a')
+          =(i.after '\0d')
+      ==
+    (rap 3 ~[doc tag])
+  =/  end-rel=(unit @ud)  (find ">" after)
+  ?~  end-rel  (rap 3 ~[doc tag])
+  =/  pos=@ud  (add (add u.idx 6) u.end-rel)
+  (crip :(weld (scag pos raw) (trip tag) (slag pos raw)))
 ++  preview-scrollbar-css
   ^-  @t
   %+  rap  3
@@ -19599,6 +19815,29 @@
       ::  scrolls the pane itself; the frame's own (light-on-WebKitGTK) bar is
       ::  hidden above. Same text as previewFit in 60-preview.js, minus the seq.
       '<script>(function(){function s(){var d=document.documentElement,b=document.body;parent.postMessage({latPrev:Math.max(d.scrollHeight,b?b.scrollHeight:0)},"*")}addEventListener("load",function(){s();if(document.body)new ResizeObserver(s).observe(document.body)})})()</script>'
+  ==
+::  +preview-link-bridge: intercepts unmodified primary clicks on local clearweb
+::  links (/c/<path>) inside an owner's ?preview=1 frame and asks the editor to
+::  open that page so unpublished site previews navigate cleanly instead of
+::  404ing. Uses "*" as targetOrigin because the sandboxed iframe has an opaque
+::  origin; the parent checks e.source === prev.contentWindow and restricts
+::  latOpenPage to folder-index previews. Never injected on peer-written pages.
+++  preview-link-bridge
+  ^-  @t
+  %+  rap  3
+  :~  '<script>(function(){'
+      'var i=location.pathname.indexOf("/f/");'
+      'var pre=(i>=0?location.pathname.slice(0,i):"/apps/lattice")+"/c/";'
+      'addEventListener("click",function(e){'
+      'if(e.defaultPrevented||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;'
+      'var a=e.target&&e.target.closest&&e.target.closest("a[href]");if(!a)return;'
+      'var h=a.getAttribute("href")||"";if(h.indexOf(pre)!==0)return;'
+      'e.preventDefault();'
+      'var p=h.slice(pre.length).split("?")[0].split("#")[0];'
+      'while(p.length&&p[p.length-1]==="/")p=p.slice(0,-1);'
+      'try{p=decodeURIComponent(p)}catch(x){}'
+      'if(p)parent.postMessage({latOpenPage:p},"*")'
+      '})})()</script>'
   ==
 ::  +find-theme: the nearest folder AT or ABOVE pax's parent holding a clearweb
 ::  css `theme` page, so a rendered clearweb page auto-inherits a site theme
@@ -19804,7 +20043,7 @@
 ::  Single-quote cord: a double-quote tape would interpolate the css braces.
 ++  comments-css
   ^-  @t
-  '<style>.comments{margin-top:2rem;border-top:1px solid #8886;padding-top:1rem}.comment{margin:.7rem 0;padding:.5rem .8rem;background:#8881;border-radius:8px}.cmeta{margin:0;font-size:.85em;opacity:.7}.pending{opacity:.7}.cbody{margin:.2rem 0 0;white-space:pre-wrap;overflow-wrap:anywhere}.cbox{margin-top:1rem;max-width:46rem;display:flex;flex-direction:column;align-items:flex-start;gap:6px}.cbox textarea{width:100%;box-sizing:border-box;min-height:3rem;resize:vertical;font:inherit;padding:6px;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit}.cbox button{padding:.3rem .9rem;font:inherit;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit;cursor:pointer}</style>'
+  '<style>.comments{margin-top:2rem;border-top:1px solid #8886;padding-top:1rem}.comment{margin:.7rem 0;padding:.5rem .8rem;background:#8881;border-radius:8px}.cmeta{margin:0;font-size:.85em;opacity:.7}.pending{opacity:.7}.cbody{margin:.2rem 0 0;white-space:pre-wrap;overflow-wrap:anywhere}.cbox{margin-top:1rem;max-width:46rem;display:flex;flex-direction:column;align-items:flex-start;gap:6px}.cbox textarea{width:100%;box-sizing:border-box;min-height:3rem;resize:vertical;font:inherit;padding:6px;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit}.cbox button{padding:.3rem .9rem;font:inherit;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit;cursor:pointer}@media(pointer:fine) and (min-width:821px){.cbox button{padding:3px 10px;font-size:.84rem;border-radius:5px}}</style>'
 ::  +thread-page: how many of a thread's newest comments the reader shows
 ::  before "show older"
 ++  thread-page  ^-(@ud 50)
@@ -19857,6 +20096,10 @@
   =/  tdir=path  (weld /page (weld anc /theme))
   ;<  show=view-mode:pg  bind:m  (read-show-mode tdir)
   ?:  ?=(%css show)
+    ;<  teg=?  bind:m  (peer-written (weld anc /theme))
+    ?:  teg
+      ?~  anc  (pure:m ~)
+      $(anc (snip `path`anc))
     ;<  dsn=view:nexus  bind:m  (peek:fio (rf up tdir %data) ~)
     =/  css=(unit @t)
       ?.  ?=([%file *] dsn)  ~
@@ -20073,6 +20316,7 @@
     "<style>"  bar-css  "</style>"
     theme-link
     "</head><body>"
+    ?:(authed grubbery-topbar-slot "")
     "<form class=\"bar\" action=\"/apps/lattice\" method=\"get\">"
     nav-history
     bar-tail
@@ -21878,7 +22122,7 @@
 ::  +shell-ver: the worker's cache key, V without its lattice- prefix
 ++  shell-ver
   ^-  @t
-  (scot %ux (mug [uih rnh uij vjs tjs ojs wjs shj mpj scj sjs skj icon pjs manifest-json icon-192-b64 icon-512-b64]))
+  (scot %ux (mug [uih rnh uij vjs tjs ojs wjs shj mpj scj sjs skj tbj icon pjs manifest-json icon-192-b64 icon-512-b64]))
 ::  PV versions the RENDERED reader documents (their inline css + scripts).
 ::  V only covers shell assets, so a deploy that restyled the reader left
 ::  every cached page serving the old markup indefinitely: content revs
@@ -21899,7 +22143,7 @@
   %-  scot  :-  %ux
   %-  mug
   :*  -:..shell-ver  -:gfm  -:lgmi  -:lkv  -:fre  -:lc  -:tpl  -:lo
-      web-css  pwa-head  orrery-slot  nav-script  busy-script  page-cache-script
+      web-css  pwa-head  orrery-slot  grubbery-topbar-slot  nav-script  busy-script  page-cache-script
       (sse-script "k" "r")
   ==
 ++  sw-js
@@ -21949,7 +22193,7 @@
       ver
       '";var PV="'
       pv
-      '";var HJ={};var JH="/__jh";var UP=0;function im(r){return /immutable/.test(r.headers.get("cache-control")||"")}function up(e){if(UP)return;UP=1;var p=new Promise(function(r){setTimeout(r,2500)}).then(function(){return fetch("/apps/lattice/sw.js",{cache:"reload"})}).then(function(){return self.registration.update()}).catch(function(){}).then(function(){UP=0});try{e.waitUntil(p)}catch(x){}}var SHELL=["/apps/lattice/app","/apps/lattice/app/app.js","/apps/lattice/app/vault.js","/apps/lattice/app/theme.js","/apps/lattice/app/orrery.js","/apps/lattice/prism.js","/apps/lattice/icon.svg","/apps/lattice/manifest.webmanifest","/apps/lattice/icon-192.png","/apps/lattice/icon-512.png"];var LAZY=["/apps/lattice/app/writer.js","/apps/lattice/app/sheet.js","/apps/lattice/app/map.js","/apps/lattice/app/scad.js","/apps/lattice/app/settings.js","/apps/lattice/app/skills.js"];self.addEventListener("install",function(e){var A="/apps/lattice/app",J="/apps/lattice/app/app.js";e.waitUntil(caches.open(V).then(function(c){return fetch(A).then(function(r){var h=r.ok?r.headers.get("x-lattice-js"):null;return Promise.all([r.ok?c.put(A,r):null,fetch(J+(h?"?h="+h:"?v="+V+"-"+Date.now())).then(function(j){if(j.ok)return c.delete(JH).then(function(){return c.put(J,j)}).then(function(){if(h&&im(j))return c.put(JH,new Response(h))})})])}).catch(function(){}).then(function(){return SHELL.filter(function(u){return u!==A&&u!==J}).reduce(function(p,u){return p.then(function(){return c.add(u).catch(function(){})})},Promise.resolve())})}).catch(function(){}));self.skipWaiting()});self.addEventListener("activate",function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k!==V&&k!=="lattice-pages"&&k!=="lattice-fonts"&&k!=="lattice-tiles"&&k!=="lattice-scad"&&k!=="lattice-rune"}).map(function(k){return caches.delete(k)}))}).then(function(){return caches.open("lattice-pages")}).then(function(c){return c.match("/__pv").then(function(r){return r?r.text():""})}).then(function(t){if(t===PV)return;return caches.delete("lattice-pages").then(function(){return caches.open("lattice-pages")}).then(function(c2){return c2.put("/__pv",new Response(PV))})}).then(function(){return self.clients.claim()}))});var TC="lattice-tiles",TAGE=2592e6,TF={},TCAP=2000,TCAT=0,TN=0,TW=[],TLIM=120;function tcap(){if(Date.now()-TCAT<36e5)return Promise.resolve(TCAP);TCAT=Date.now();var st=self.navigator&&navigator.storage;if(!st||!st.estimate)return Promise.resolve(TCAP);return st.estimate().then(function(e){var f=Math.floor(((e.quota||0)-(e.usage||0))/4/40960);TCAP=Math.max(100,Math.min(2000,f));return TCAP}).catch(function(){return TCAP})}function tevict(c){if(++TN%25)return;tcap().then(function(n){return c.keys().then(function(ks){var d=ks.length-n;return Promise.all(ks.slice(0,Math.max(0,d)).map(function(k){return c.delete(k)}))})}).catch(function(){})}function tstamp(r,at,use){return r.blob().then(function(b){return new Response(b,{status:200,headers:{"content-type":r.headers.get("content-type")||"image/png","cache-control":"private, max-age=2592000","x-lat-at":String(at),"x-lat-use":String(use)}})})}function tnet(c,q,k,fresh){if(TF[k]&&!fresh)return TF[k].then(function(r){return r.clone()});var now=Date.now();while(TW.length&&now-TW[0]>6e4)TW.shift();if(TW.length>=TLIM)return Promise.resolve(new Response("too many tiles this minute",{status:429}));TW.push(now);var p=fetch(q.url,{credentials:"same-origin",cache:fresh?"reload":"default"}).then(function(r){if(!r.ok)return r;var t=Date.now();return tstamp(r,t,t).then(function(s){return c.put(k,s.clone()).then(function(){tevict(c);return s},function(){return s})})});TF[k]=p;var done=function(){if(TF[k]===p)delete TF[k]};p.then(done,done);return p.then(function(r){return r.clone()})}function tile(e,q,u){var k=u.origin+u.pathname,fresh=u.searchParams.has("r");e.respondWith(caches.open(TC).then(function(c){return(fresh?Promise.resolve(null):c.match(k)).then(function(hit){var now=Date.now(),at=hit?+hit.headers.get("x-lat-at")||0:0;if(hit&&now-at<TAGE){var use=+hit.headers.get("x-lat-use")||0;if(now-use>864e5){var h2=hit.clone();e.waitUntil(c.delete(k).then(function(){return tstamp(h2,at,now)}).then(function(s){return c.put(k,s)}).catch(function(){}))}return hit}if(hit)e.waitUntil(c.delete(k));return tnet(c,q,k,fresh).catch(function(){return new Response("offline",{status:503})})})}).catch(function(){return fetch(q)}))}self.addEventListener("fetch",function(e){var q=e.request;var u=new URL(q.url);if(q.method!=="GET"||u.origin!==self.location.origin||u.pathname.indexOf("/apps/lattice")!==0){return}if(u.pathname.indexOf("/apps/lattice/tile/")===0){tile(e,q,u);return}if(LAZY.indexOf(u.pathname)>=0){e.respondWith(caches.open(V).then(function(c){return c.match(u.pathname).then(function(hit){return hit||fetch(q).then(function(r){if(r&&r.ok)c.put(u.pathname,r.clone());return r})})}).catch(function(){return fetch(q)}));return}if(SHELL.indexOf(u.pathname)>=0){var nf=(u.pathname==="/apps/lattice/app"||u.pathname==="/apps/lattice/app/app.js");e.respondWith(caches.open(V).then(function(c){if(nf){var js=(u.pathname==="/apps/lattice/app/app.js");var h=js&&e.clientId?HJ[e.clientId]:null;if(js&&e.clientId)delete HJ[e.clientId];var nu=js?(u.origin+u.pathname+(h?"?h="+h:"?v="+V+"-"+Date.now())):q;var net=function(){return fetch(nu).then(function(r){if(!js&&r&&r.ok&&e.resultingClientId){if(Object.keys(HJ).length>32)HJ={};HJ[e.resultingClientId]=r.headers.get("x-lattice-js")}if(!js&&r&&r.ok){var sv=r.headers.get("x-lattice-sw");if(sv&&sv!==V+" "+PV)up(e)}if(r&&r.ok){if(js){var rc=r.clone();c.delete(JH).then(function(){return c.put(u.pathname,rc)}).then(function(){if(h&&im(r))return c.put(JH,new Response(h))}).catch(function(){})}else c.put(u.pathname,r.clone());return r}if(r&&(r.status===401||r.status===403)){return caches.delete("lattice-pages").then(function(){return r})}return c.match(u.pathname).then(function(hit){return hit||r})}).catch(function(){return c.match(u.pathname).then(function(hit){return hit||new Response("offline",{status:503})})})};if(!js||!h)return net();return c.match(JH).then(function(t){return t?t.text():""}).then(function(t){if(t!==h)return net();return c.match(u.pathname).then(function(hit){return hit||net()})},net)}return c.match(u.pathname).then(function(hit){var rv=function(){return fetch(q).then(function(r){if(r&&r.ok){c.put(u.pathname,r.clone())}return r})};if(!hit){return rv().catch(function(){return new Response("offline",{status:503})})}return hit})}).catch(function(){return fetch(q)}));return}if(q.mode==="navigate"&&(q.cache==="default"||q.cache==="force-cache")&&!u.searchParams.has("u")&&u.pathname!=="/apps/lattice/clip"&&u.pathname!=="/apps/lattice/share"){var ru=new URL(q.url),rs=ru.search.replace(/^[?]/,"").replace(/&$/,"");ru.search=(rs?rs+"&":"")+"u=sw"+Date.now();ru=ru.href;e.respondWith(caches.open("lattice-pages").then(function(c){return c.match(q.url)}).then(function(hit){return hit||Response.redirect(ru,303)}).catch(function(){return Response.redirect(ru,303)}));return}});self.addEventListener("message",function(e){if(e.data==="skipWaiting")self.skipWaiting()});'
+      '";var HJ={};var JH="/__jh";var UP=0;function im(r){return /immutable/.test(r.headers.get("cache-control")||"")}function up(e){if(UP)return;UP=1;var p=new Promise(function(r){setTimeout(r,2500)}).then(function(){return fetch("/apps/lattice/sw.js",{cache:"reload"})}).then(function(){return self.registration.update()}).catch(function(){}).then(function(){UP=0});try{e.waitUntil(p)}catch(x){}}var SHELL=["/apps/lattice/app","/apps/lattice/app/app.js","/apps/lattice/app/vault.js","/apps/lattice/app/theme.js","/apps/lattice/app/orrery.js","/apps/lattice/prism.js","/apps/lattice/icon.svg","/apps/lattice/manifest.webmanifest","/apps/lattice/icon-192.png","/apps/lattice/icon-512.png"];var LAZY=["/apps/lattice/app/writer.js","/apps/lattice/app/sheet.js","/apps/lattice/app/map.js","/apps/lattice/app/scad.js","/apps/lattice/app/settings.js","/apps/lattice/app/skills.js","/apps/lattice/app/topbar.js"];self.addEventListener("install",function(e){var A="/apps/lattice/app",J="/apps/lattice/app/app.js";e.waitUntil(caches.open(V).then(function(c){return fetch(A).then(function(r){var h=r.ok?r.headers.get("x-lattice-js"):null;return Promise.all([r.ok?c.put(A,r):null,fetch(J+(h?"?h="+h:"?v="+V+"-"+Date.now())).then(function(j){if(j.ok)return c.delete(JH).then(function(){return c.put(J,j)}).then(function(){if(h&&im(j))return c.put(JH,new Response(h))})})])}).catch(function(){}).then(function(){return SHELL.filter(function(u){return u!==A&&u!==J}).reduce(function(p,u){return p.then(function(){return c.add(u).catch(function(){})})},Promise.resolve())})}).catch(function(){}));self.skipWaiting()});self.addEventListener("activate",function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k!==V&&k!=="lattice-pages"&&k!=="lattice-fonts"&&k!=="lattice-tiles"&&k!=="lattice-scad"&&k!=="lattice-rune"}).map(function(k){return caches.delete(k)}))}).then(function(){return caches.open("lattice-pages")}).then(function(c){return c.match("/__pv").then(function(r){return r?r.text():""})}).then(function(t){if(t===PV)return;return caches.delete("lattice-pages").then(function(){return caches.open("lattice-pages")}).then(function(c2){return c2.put("/__pv",new Response(PV))})}).then(function(){return self.clients.claim()}))});var TC="lattice-tiles",TAGE=2592e6,TF={},TCAP=2000,TCAT=0,TN=0,TW=[],TLIM=120;function tcap(){if(Date.now()-TCAT<36e5)return Promise.resolve(TCAP);TCAT=Date.now();var st=self.navigator&&navigator.storage;if(!st||!st.estimate)return Promise.resolve(TCAP);return st.estimate().then(function(e){var f=Math.floor(((e.quota||0)-(e.usage||0))/4/40960);TCAP=Math.max(100,Math.min(2000,f));return TCAP}).catch(function(){return TCAP})}function tevict(c){if(++TN%25)return;tcap().then(function(n){return c.keys().then(function(ks){var d=ks.length-n;return Promise.all(ks.slice(0,Math.max(0,d)).map(function(k){return c.delete(k)}))})}).catch(function(){})}function tstamp(r,at,use){return r.blob().then(function(b){return new Response(b,{status:200,headers:{"content-type":r.headers.get("content-type")||"image/png","cache-control":"private, max-age=2592000","x-lat-at":String(at),"x-lat-use":String(use)}})})}function tnet(c,q,k,fresh){if(TF[k]&&!fresh)return TF[k].then(function(r){return r.clone()});var now=Date.now();while(TW.length&&now-TW[0]>6e4)TW.shift();if(TW.length>=TLIM)return Promise.resolve(new Response("too many tiles this minute",{status:429}));TW.push(now);var p=fetch(q.url,{credentials:"same-origin",cache:fresh?"reload":"default"}).then(function(r){if(!r.ok)return r;var t=Date.now();return tstamp(r,t,t).then(function(s){return c.put(k,s.clone()).then(function(){tevict(c);return s},function(){return s})})});TF[k]=p;var done=function(){if(TF[k]===p)delete TF[k]};p.then(done,done);return p.then(function(r){return r.clone()})}function tile(e,q,u){var k=u.origin+u.pathname,fresh=u.searchParams.has("r");e.respondWith(caches.open(TC).then(function(c){return(fresh?Promise.resolve(null):c.match(k)).then(function(hit){var now=Date.now(),at=hit?+hit.headers.get("x-lat-at")||0:0;if(hit&&now-at<TAGE){var use=+hit.headers.get("x-lat-use")||0;if(now-use>864e5){var h2=hit.clone();e.waitUntil(c.delete(k).then(function(){return tstamp(h2,at,now)}).then(function(s){return c.put(k,s)}).catch(function(){}))}return hit}if(hit)e.waitUntil(c.delete(k));return tnet(c,q,k,fresh).catch(function(){return new Response("offline",{status:503})})})}).catch(function(){return fetch(q)}))}self.addEventListener("fetch",function(e){var q=e.request;var u=new URL(q.url);if(q.method!=="GET"||u.origin!==self.location.origin||u.pathname.indexOf("/apps/lattice")!==0){return}if(u.pathname.indexOf("/apps/lattice/tile/")===0){tile(e,q,u);return}if(LAZY.indexOf(u.pathname)>=0){e.respondWith(caches.open(V).then(function(c){return c.match(u.pathname).then(function(hit){return hit||fetch(q).then(function(r){if(r&&r.ok)c.put(u.pathname,r.clone());return r})})}).catch(function(){return fetch(q)}));return}if(SHELL.indexOf(u.pathname)>=0){var nf=(u.pathname==="/apps/lattice/app"||u.pathname==="/apps/lattice/app/app.js");e.respondWith(caches.open(V).then(function(c){if(nf){var js=(u.pathname==="/apps/lattice/app/app.js");var h=js&&e.clientId?HJ[e.clientId]:null;if(js&&e.clientId)delete HJ[e.clientId];var nu=js?(u.origin+u.pathname+(h?"?h="+h:"?v="+V+"-"+Date.now())):q;var net=function(){return fetch(nu).then(function(r){if(!js&&r&&r.ok&&e.resultingClientId){if(Object.keys(HJ).length>32)HJ={};HJ[e.resultingClientId]=r.headers.get("x-lattice-js")}if(!js&&r&&r.ok){var sv=r.headers.get("x-lattice-sw");if(sv&&sv!==V+" "+PV)up(e)}if(r&&r.ok){if(js){var rc=r.clone();c.delete(JH).then(function(){return c.put(u.pathname,rc)}).then(function(){if(h&&im(r))return c.put(JH,new Response(h))}).catch(function(){})}else c.put(u.pathname,r.clone());return r}if(r&&(r.status===401||r.status===403)){return caches.delete("lattice-pages").then(function(){return r})}return c.match(u.pathname).then(function(hit){return hit||r})}).catch(function(){return c.match(u.pathname).then(function(hit){return hit||new Response("offline",{status:503})})})};if(!js||!h)return net();return c.match(JH).then(function(t){return t?t.text():""}).then(function(t){if(t!==h)return net();return c.match(u.pathname).then(function(hit){return hit||net()})},net)}return c.match(u.pathname).then(function(hit){var rv=function(){return fetch(q).then(function(r){if(r&&r.ok){c.put(u.pathname,r.clone())}return r})};if(!hit){return rv().catch(function(){return new Response("offline",{status:503})})}return hit})}).catch(function(){return fetch(q)}));return}if(q.mode==="navigate"&&(q.cache==="default"||q.cache==="force-cache")&&!u.searchParams.has("u")&&u.pathname!=="/apps/lattice/clip"&&u.pathname!=="/apps/lattice/share"&&u.pathname!=="/apps/lattice/pub"){var ru=new URL(q.url),rs=ru.search.replace(/^[?]/,"").replace(/&$/,"");ru.search=(rs?rs+"&":"")+"u=sw"+Date.now();ru=ru.href;e.respondWith(caches.open("lattice-pages").then(function(c){return c.match(q.url)}).then(function(hit){return hit||Response.redirect(ru,303)}).catch(function(){return Response.redirect(ru,303)}));return}});self.addEventListener("message",function(e){if(e.data==="skipWaiting")self.skipWaiting()});'
   ==
 ++  icon-192-b64
   ^-  @t
@@ -22028,7 +22272,7 @@
 ++  nav-script
   ^-  tape
   %-  trip
-  '<script>(function(){var b=document.getElementById("navb"),f=document.getElementById("navf");var h=document.getElementById("ham"),m=document.getElementById("hammenu");var hk=document.getElementById("hamknow");if(hk){var dh=document.querySelector("[data-has-know]");var dhk=!!(dh&&dh.getAttribute("data-has-know")==="1");if(dh){try{localStorage.latHasKnow=dhk?"1":"0";sessionStorage.latKnowChk="1"}catch(e){}}function sk(){var show=dhk||location.pathname.indexOf("/apps/lattice/know")===0;try{if(localStorage.latShowKnow==="1"||localStorage.latHasKnow==="1")show=true}catch(e){}hk.hidden=!show}sk();addEventListener("storage",function(ev){if(!ev.key||ev.key==="latShowKnow"||ev.key==="latHasKnow")sk()});var kc=null;try{kc=sessionStorage.latKnowChk}catch(e){}if(!dh&&kc!=="1"){addEventListener("load",function(){fetch("/apps/lattice/know-status").then(function(r){return r.ok?r.json():null}).then(function(d){if(!d||typeof d.has_know!=="boolean")return;try{localStorage.latHasKnow=d.has_know?"1":"0";sessionStorage.latKnowChk="1"}catch(e){}sk()}).catch(function(){})})}}if(h&&m){h.addEventListener("click",function(e){e.preventDefault();e.stopPropagation();m.hidden=!m.hidden});document.addEventListener("click",function(){m.hidden=true})}if(!b||!f)return;var ents=[],pos=-1;try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}var prev=+(sessionStorage.latNavPos||-1);var st=history.state&&typeof history.state.latI==="number"?history.state.latI:null;if(st!==null&&st<ents.length){pos=st}else if(prev>=0&&ents[prev]===location.href){pos=prev;history.replaceState({latI:pos},"")}else{ents=ents.slice(0,prev+1);ents.push(location.href);if(ents.length>400){ents=[location.href]}pos=ents.length-1;history.replaceState({latI:pos},"")}try{sessionStorage.latNav=JSON.stringify(ents);sessionStorage.latNavPos=String(pos)}catch(e){}function sync(){var si=history.state&&typeof history.state.latI==="number"?history.state.latI:pos;pos=si;try{sessionStorage.latNavPos=String(pos)}catch(e){}if(pos>0){b.removeAttribute("disabled")}else{b.setAttribute("disabled","")}if(pos<ents.length-1){f.removeAttribute("disabled")}else{f.setAttribute("disabled","")}}sync();window.addEventListener("pageshow",function(ev){if(ev.persisted){try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}sync()}});b.addEventListener("click",function(){history.back()});f.addEventListener("click",function(){history.forward()})})();</script>'
+  '<script>(function(){var b=document.getElementById("navb"),f=document.getElementById("navf");var h=document.getElementById("ham"),m=document.getElementById("hammenu");var hk=document.getElementById("hamknow");if(hk){var dh=document.querySelector("[data-has-know]");var dhk=!!(dh&&dh.getAttribute("data-has-know")==="1");if(dh){try{localStorage.latHasKnow=dhk?"1":"0";sessionStorage.latKnowChk="1"}catch(e){}}function sk(){var show=dhk||location.pathname.indexOf("/apps/lattice/know")===0;try{if(localStorage.latShowKnow==="1"||localStorage.latHasKnow==="1")show=true}catch(e){}hk.hidden=!show}sk();addEventListener("storage",function(ev){if(!ev.key||ev.key==="latShowKnow"||ev.key==="latHasKnow")sk()});var kc=null;try{kc=sessionStorage.latKnowChk}catch(e){}if(!dh&&kc!=="1"){addEventListener("load",function(){fetch("/apps/lattice/know-status").then(function(r){return r.ok?r.json():null}).then(function(d){if(!d||typeof d.has_know!=="boolean")return;try{localStorage.latHasKnow=d.has_know?"1":"0";sessionStorage.latKnowChk="1"}catch(e){}sk()}).catch(function(){})})}}var hf=document.getElementById("hamforum"),hof=document.getElementById("homeforum");if(hf||hof){function sf(){var show=location.pathname.indexOf("/apps/lattice/forum")===0;try{if(localStorage.latShowForum==="1")show=true}catch(e){}if(hf)hf.hidden=!show;if(hof)hof.hidden=!show}sf();addEventListener("storage",function(ev){if(!ev.key||ev.key==="latShowForum")sf()})}if(h&&m){h.addEventListener("click",function(e){e.preventDefault();e.stopPropagation();m.hidden=!m.hidden});document.addEventListener("click",function(){m.hidden=true})}if(!b||!f)return;var ents=[],pos=-1;try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}var prev=+(sessionStorage.latNavPos||-1);var st=history.state&&typeof history.state.latI==="number"?history.state.latI:null;if(st!==null&&st<ents.length){pos=st}else if(prev>=0&&ents[prev]===location.href){pos=prev;history.replaceState({latI:pos},"")}else{ents=ents.slice(0,prev+1);ents.push(location.href);if(ents.length>400){ents=[location.href]}pos=ents.length-1;history.replaceState({latI:pos},"")}try{sessionStorage.latNav=JSON.stringify(ents);sessionStorage.latNavPos=String(pos)}catch(e){}function sync(){var si=history.state&&typeof history.state.latI==="number"?history.state.latI:pos;pos=si;try{sessionStorage.latNavPos=String(pos)}catch(e){}if(pos>0){b.removeAttribute("disabled")}else{b.setAttribute("disabled","")}if(pos<ents.length-1){f.removeAttribute("disabled")}else{f.setAttribute("disabled","")}}sync();window.addEventListener("pageshow",function(ev){if(ev.persisted){try{ents=JSON.parse(sessionStorage.latNav||"[]")}catch(e){}sync()}});b.addEventListener("click",function(){history.back()});f.addEventListener("click",function(){history.forward()})})();</script>'
 ::  +busy-script: the reader's loading line, and no second send of a form.
 ::  A link followed or a form sent draws a 2px accent streak along the top
 ::  of the page once the wait has run 180 ms (a quick answer never flashes
@@ -22465,7 +22709,7 @@
 ++  home-css
   ^-  tape
   %-  trip
-  '<style>*{scrollbar-width:thin;scrollbar-color:#8887 transparent}::-webkit-scrollbar{width:11px;height:11px}::-webkit-scrollbar-thumb{background:#8886;border-radius:6px;border:3px solid transparent;background-clip:content-box}::-webkit-scrollbar-track{background:transparent}.muted{color:var(--muted,#8a8a8a)}h1{margin:.2rem 0}.apps{display:grid;grid-template-columns:repeat(auto-fit,minmax(15rem,1fr));gap:14px;margin:1.2rem 0}.appcard{display:flex;flex-direction:column;gap:5px;padding:20px;border:1px solid #8886;border-radius:12px;text-decoration:none;color:inherit;background:var(--raised,#8881)}.appcard:hover{border-color:var(--accent,#1a6ed8)}.appcard .ico{font-size:1.7rem;line-height:1}.appcard strong{font-size:1.2rem}.appcard .d{color:var(--muted,#8a8a8a);font-size:.9rem}.quick{display:flex;flex-wrap:wrap;gap:8px;margin:.5rem 0 .3rem}.quick a{padding:6px 12px;border:1px solid #8886;border-radius:8px;text-decoration:none;color:inherit;background:var(--raised,#8881);font-size:.9rem}.quick a:hover{border-color:var(--accent,#1a6ed8)}ul.pglist{list-style:none;padding:0;margin:.4rem 0}ul.pglist li{padding:11px 2px;border-bottom:1px solid #8883;display:flex;justify-content:space-between;align-items:center;gap:12px}ul.pglist a{padding:4px 2px}h2{font-size:1rem;color:var(--muted,#8a8a8a);margin:1.4rem 0 .2rem;text-transform:uppercase;letter-spacing:.03em}.apps{align-items:start}.col{display:flex;flex-direction:column}.qh{font-size:.72rem;text-transform:uppercase;letter-spacing:.05em;color:var(--muted,#8a8a8a);margin:1.1rem 0 .2rem;font-weight:600}ul.qlist{list-style:none;padding:0;margin:0}ul.qlist li{border-bottom:1px solid #8883}ul.qlist a{display:block;padding:9px 6px;text-decoration:none;color:inherit;border-radius:6px}ul.qlist a:hover{background:#8881}.qname{display:block;font-weight:500;color:var(--accent,#1a6ed8)}.qprev{display:block;font-size:.84rem;color:var(--muted,#8a8a8a);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:.05rem}</style>'
+  '<style>*{scrollbar-width:thin;scrollbar-color:#8887 transparent}::-webkit-scrollbar{width:11px;height:11px}::-webkit-scrollbar-thumb{background:#8886;border-radius:6px;border:3px solid transparent;background-clip:content-box}::-webkit-scrollbar-track{background:transparent}.muted{color:var(--muted,#8a8a8a)}h1{margin:.2rem 0}.apps{display:grid;grid-template-columns:repeat(auto-fit,minmax(15rem,1fr));gap:14px;margin:1.2rem 0}.appcard{display:flex;flex-direction:column;gap:5px;padding:20px;border:1px solid #8886;border-radius:12px;text-decoration:none;color:inherit;background:var(--raised,#8881)}.appcard:hover{border-color:var(--accent,#1a6ed8)}.appcard .ico{font-size:1.7rem;line-height:1}.appcard strong{font-size:1.2rem}.appcard .d{color:var(--muted,#8a8a8a);font-size:.9rem}.quick{display:flex;flex-wrap:wrap;gap:8px;margin:.5rem 0 .3rem}.quick a{padding:6px 12px;border:1px solid #8886;border-radius:8px;text-decoration:none;color:inherit;background:var(--raised,#8881);font-size:.9rem}.quick a:hover{border-color:var(--accent,#1a6ed8)}ul.pglist{list-style:none;padding:0;margin:.4rem 0}ul.pglist li{padding:11px 2px;border-bottom:1px solid #8883;display:flex;justify-content:space-between;align-items:center;gap:12px}ul.pglist a{padding:4px 2px}h2{font-size:1rem;color:var(--muted,#8a8a8a);margin:1.4rem 0 .2rem;text-transform:uppercase;letter-spacing:.03em}.apps{align-items:start}.col{display:flex;flex-direction:column}.qh{font-size:.72rem;text-transform:uppercase;letter-spacing:.05em;color:var(--muted,#8a8a8a);margin:1.1rem 0 .2rem;font-weight:600}ul.qlist{list-style:none;padding:0;margin:0}ul.qlist li{border-bottom:1px solid #8883}ul.qlist a{display:block;padding:9px 6px;text-decoration:none;color:inherit;border-radius:6px}ul.qlist a:hover{background:#8881}.qname{display:block;font-weight:500;color:var(--accent,#1a6ed8)}.qprev{display:block;font-size:.84rem;color:var(--muted,#8a8a8a);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:.05rem}@media(pointer:fine) and (min-width:821px){.appcard{padding:14px 16px;border-radius:10px}.quick a{padding:3px 9px;font-size:.82rem;border-radius:6px}}</style>'
 ::  +search-results-html: the omnibar results page. A heading plus a #results
 ::  div filled by client JS that fans out ONE /content-search call per query
 ::  word (the index has no OR, so the client unions the per-term hits and ranks
@@ -22542,7 +22786,7 @@
     ::  light-on-dark: the app's rule is that no control ships with foreign
     ::  widget chrome. The native select arrow is kept (appearance:none with no
     ::  replacement chevron would leave no affordance at all).
-    '<style>.btn{padding:8px 16px;font:inherit;border:1px solid #8886;border-radius:8px;background:transparent;color:inherit;cursor:pointer}.btn:hover{border-color:var(--accent,#1a6ed8)}.btn:disabled{opacity:.5;cursor:default}select,option,input[type=range]{color-scheme:inherit}select{font:inherit;color:inherit;background:transparent;border:1px solid #8886;border-radius:6px;padding:5px 8px;cursor:pointer}select:hover,select:focus{border-color:var(--accent,#1a6ed8);outline:none}input[type=range]{vertical-align:middle;accent-color:var(--accent,#1a6ed8);cursor:pointer}label{color:var(--muted,#8a8a8a)}.bklist{list-style:none;padding:0;margin:.4rem 0}.bklist li{margin:.4rem 0;padding:.5rem .7rem;border:1px solid #8886;border-radius:8px}.bkrow{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin:.4rem 0}.err{color:var(--error,#c0392b)}</style>'
+    '<style>.btn{padding:8px 16px;font:inherit;border:1px solid #8886;border-radius:8px;background:transparent;color:inherit;cursor:pointer}.btn:hover{border-color:var(--accent,#1a6ed8)}.btn:disabled{opacity:.5;cursor:default}select,option,input[type=range]{color-scheme:inherit}select{font:inherit;color:inherit;background:transparent;border:1px solid #8886;border-radius:6px;padding:5px 8px;cursor:pointer}select:hover,select:focus{border-color:var(--accent,#1a6ed8);outline:none}input[type=range]{vertical-align:middle;accent-color:var(--accent,#1a6ed8);cursor:pointer}label{color:var(--muted,#8a8a8a)}.bklist{list-style:none;padding:0;margin:.4rem 0}.bklist li{margin:.4rem 0;padding:.5rem .7rem;border:1px solid #8886;border-radius:8px}.bkrow{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin:.4rem 0}.err{color:var(--error,#c0392b)}@media(pointer:fine) and (min-width:821px){.btn{padding:4px 10px;font-size:.85rem;line-height:1.3;border-radius:6px}select{padding:3px 7px;font-size:.85rem}}</style>'
     ::  the tabs and the shared look: ui-app/settings.js, which the desktop
     ::  manager page loads too (its own copy), so the two surfaces are one.
     ::  Parser-blocking, so its style is in before the body paints.
@@ -22597,9 +22841,11 @@
     "<p><label for=\"autosave\"><input type=\"checkbox\" id=\"autosave\"> Autosave pages</label> "
     "<span class=\"muted\">pages and memories save two seconds after you stop typing. Off: pages and memories save only when you save them (Ctrl+S, the phone save button, or :w in vim). Closing a tab or leaving the editor asks about unsaved text. App files always wait for Ctrl+S.</span></p>"
     "<p><label for=\"showknow\"><input type=\"checkbox\" id=\"showknow\"> Show Knowledge tab</label> "
-    "<span class=\"muted\">agent memory store and skills in the sidebar.</span></p></section>"
+    "<span class=\"muted\">agent memory store and skills in the sidebar.</span></p>"
+    "<p><label for=\"showforum\"><input type=\"checkbox\" id=\"showforum\"> Show Forum</label> "
+    "<span class=\"muted\">experimental discussion boards in the navigation bar.</span></p></section>"
     %-  trip
-    '<script>(function(){function bind(id,k,on){var e=document.getElementById(id);function rd(){var v=null;try{v=localStorage.getItem(k)}catch(x){}e.checked=on?v!=="0":v==="1"}rd();e.onchange=function(){try{localStorage.setItem(k,e.checked?"1":"0")}catch(x){}};addEventListener("storage",function(ev){if(!ev.key||ev.key===k)rd()})}bind("vimsel","edVim",false);bind("wrapdef","appWrap",true);bind("autosave","latAutosave",true);bind("showknow","latShowKnow",false)})();</script>'
+    '<script>(function(){function bind(id,k,on){var e=document.getElementById(id);function rd(){var v=null;try{v=localStorage.getItem(k)}catch(x){}e.checked=on?v!=="0":v==="1"}rd();e.onchange=function(){try{localStorage.setItem(k,e.checked?"1":"0")}catch(x){}};addEventListener("storage",function(ev){if(!ev.key||ev.key===k)rd()})}bind("vimsel","edVim",false);bind("wrapdef","appWrap",true);bind("autosave","latAutosave",true);bind("showknow","latShowKnow",false);bind("showforum","latShowForum",false)})();</script>'
     ::  publishing: the share dialog (15-dialog.js) skips its question once
     ::  "do not ask again" is ticked, and this is the way back. The button
     ::  shows only while that key is set.
@@ -22671,7 +22917,7 @@
     "<h2 id=\"webui\">Lattice web UI</h2>"
     "<p class=\"muted\">Provisioned ships open the rewritten Rune web UI by default (real-time multi-cursor presence and live streaming). Browsers without WebGPU or WebAssembly JSPI fall back automatically to the classic web UI.</p>"
     "<p><span id=\"rnst\" class=\"muted\">checking&hellip;</span></p>"
-    "<p><a class=\"btn\" href=\"/apps/lattice/rune?ui=rune\">Open Lattice UI</a> <a class=\"btn\" href=\"/apps/lattice/rune?ui=classic\">Open classic web UI</a> <button type=\"button\" id=\"rninst\" class=\"btn\" hidden>Install</button> <button type=\"button\" id=\"rndrop\" class=\"btn\" hidden>Uninstall</button></p>"
+    "<p><a class=\"btn\" href=\"/apps/lattice/rune?ui=rune\">Open Lattice UI</a> <a class=\"btn\" href=\"/apps/lattice/rune?ui=classic\">Open classic web UI</a> <a class=\"btn\" href=\"/apps/lattice/pub\">Open Publish &amp; Discover</a> <button type=\"button\" id=\"rninst\" class=\"btn\" hidden>Install</button> <button type=\"button\" id=\"rndrop\" class=\"btn\" hidden>Uninstall</button></p>"
     %-  trip
     '<script>(function(){var st=document.getElementById("rnst"),bi=document.getElementById("rninst"),bd=document.getElementById("rndrop"),T=0;function show(d){var on=!!d.have,upd=on&&!d.override&&d.pin&&d.have!==d.pin;bi.hidden=d.busy||!d.source||(on&&!d.override&&d.pin&&d.have===d.pin);bd.hidden=!on||d.busy;bi.textContent=!on?"Install runtime":d.override?"Reinstall from source":"Update to "+d.pin;st.textContent=d.busy?"installing Rune UI runtime...":on?("Rune UI "+d.have+" is installed and active as the default web UI."+(upd?" Version "+d.pin+" is available.":"")+(d.error?" Last update error: "+d.error:"")):d.off?"Rune UI runtime was uninstalled (using classic fallback).":!d.source?"Rune UI runtime is not installed (using classic fallback).":(d.error?"Not installed: "+d.error:"Not installed yet.");clearTimeout(T);if(d.busy)T=setTimeout(load,2000)}function load(){fetch("/apps/lattice/rune-status").then(function(r){return r.json()}).then(show).catch(function(){st.textContent="status unavailable"})}function post(u){bi.disabled=bd.disabled=true;fetch(u,{method:"POST"}).then(function(r){return r.json()}).then(function(j){bi.disabled=false;bd.disabled=false;if(j.error)st.textContent=j.error;setTimeout(load,300)}).catch(function(){bi.disabled=false;bd.disabled=false;st.textContent="request failed, retry."})}bi.onclick=function(){post("/apps/lattice/rune-install")};bd.onclick=function(){try{caches.delete("lattice-rune")}catch(x){}post("/apps/lattice/rune-uninstall")};load()})();</script>'
     ::  OpenSCAD pages: the optional runtime (+scad-install-run). Status
@@ -22820,10 +23066,11 @@
     "<h1>Lattice</h1>"
     "<p class=\"muted\">Programmable pages &amp; published notes &middot; "  ship
     " &middot; <a href=\"/apps/lattice/settings\">settings</a>"
-    " &middot; <a href=\"/apps/lattice/forum\">forum</a></p>"
+    "<span id=\"homeforum\" hidden> &middot; <a href=\"/apps/lattice/forum\">forum</a></span></p>"
     ::  columns: Editor + Recent, Bookmarks, and Knowledge (only when populated).
     apps-open
     "<div class=\"col\">"
+    "<a class=\"appcard\" href=\"/apps/lattice/pub\"><span class=\"ico\">&#9733;</span><strong>Publish &amp; Discover</strong><span class=\"d\">Write posts, publish in one click, and browse featured creators.</span></a>"
     "<a class=\"appcard\" href=\"/apps/lattice/rune\"><span class=\"ico\">&#9998;</span><strong>Editor</strong><span class=\"d\">Create, organize, and edit your pages, notes, and files in a tree.</span></a>"
     "<h3 class=\"qh\">Recent</h3>"
     recent-list
@@ -22952,11 +23199,11 @@
 ++  marks-css
   ^-  tape
   %-  trip
-  '#bmq{width:100%;padding:8px 10px;font:inherit;border:1px solid #8886;border-radius:8px;background:transparent;color:inherit;margin:.4rem 0 .8rem}.bmgrp li{display:flex;align-items:center;gap:8px}.bmgrp li a{flex:1;min-width:0}.bmops{display:flex;gap:4px;align-items:center}.bmops input{width:8.5em;padding:4px 6px;font:inherit;font-size:.82rem;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit}.bmops button{padding:4px 9px;font:inherit;font-size:.82rem;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit;cursor:pointer}.bmops button:hover{border-color:var(--accent,#1a6ed8)}@media(max-width:520px){.bmgrp li{flex-wrap:wrap}.bmops{margin-left:auto}}'
+  '#bmq{width:100%;padding:8px 10px;font:inherit;border:1px solid #8886;border-radius:8px;background:transparent;color:inherit;margin:.4rem 0 .8rem}.bmgrp li{display:flex;align-items:center;gap:8px}.bmgrp li a{flex:1;min-width:0}.bmops{display:flex;gap:4px;align-items:center}.bmops input{width:8.5em;padding:4px 6px;font:inherit;font-size:.82rem;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit}.bmops button{padding:4px 9px;font:inherit;font-size:.82rem;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit;cursor:pointer}.bmops button:hover{border-color:var(--accent,#1a6ed8)}@media(max-width:520px){.bmgrp li{flex-wrap:wrap}.bmops{margin-left:auto}}@media(pointer:fine) and (min-width:821px){.bmops button{min-height:24px;padding:2px 7px;font-size:.78rem;border-radius:5px}.bmops input{padding:2px 6px;font-size:.78rem}}'
 ++  marks-script
   ^-  tape
   %-  trip
-  '<script>document.addEventListener("input",function(e){if(e.target.id!=="bmq")return;var q=e.target.value.toLowerCase();document.querySelectorAll(".bmgrp").forEach(function(g){var vis=0;g.querySelectorAll("li").forEach(function(li){var on=li.dataset.t.toLowerCase().indexOf(q)>=0;li.hidden=!on;if(on)vis++;});g.hidden=!vis;});});document.addEventListener("click",async function(e){var b=e.target.closest("button[data-act]");if(!b)return;e.preventDefault();var u=encodeURIComponent(b.dataset.url);if(b.dataset.act==="del"){if(!confirm("remove this bookmark?"))return;await fetch("/apps/lattice/unbookmark?url="+u,{method:"POST"});}else{var f=b.parentElement.querySelector("input").value.trim();await fetch("/apps/lattice/bookmark-move?url="+u+"&folder="+encodeURIComponent(f),{method:"POST"});}location.reload();});</script>'
+  '<script>document.addEventListener("input",function(e){if(e.target.id!=="bmq")return;var q=e.target.value.toLowerCase();document.querySelectorAll(".bmgrp").forEach(function(g){var vis=0;g.querySelectorAll("li").forEach(function(li){var on=li.dataset.t.toLowerCase().indexOf(q)>=0;li.hidden=!on;if(on)vis++;});g.hidden=!vis;});});document.addEventListener("click",async function(e){var b=e.target.closest("button[data-act]");if(!b)return;e.preventDefault();var raw=b.dataset.url;var u=encodeURIComponent(raw);if(b.dataset.act==="del"){if(!confirm("remove this bookmark?"))return;var r=await fetch("/apps/lattice/unbookmark?url="+u,{method:"POST"});if(r.ok){try{var d=JSON.parse(localStorage.latBm||"null");if(d&&Array.isArray(d.u)){d.u=d.u.filter(function(x){return x!==raw});localStorage.latBm=JSON.stringify(d)}}catch(x){}}}else{var f=b.parentElement.querySelector("input").value.trim();await fetch("/apps/lattice/bookmark-move?url="+u+"&folder="+encodeURIComponent(f),{method:"POST"});}location.reload();});</script>'
 ::  +web-css: minimal reader styling (single-quoted cord so braces are literal).
 ::
 ::  +bar-css: the reader bar's STRUCTURAL rules (.navb/.hamw/#hammenu
@@ -22974,11 +23221,11 @@
 ++  bar-css-bar
   ^-  tape
   %-  trip
-  '.bar{display:flex;gap:6px;padding:8px;border-bottom:1px solid #8884}.bar a.home{display:flex;align-items:center;padding:0 12px;font-size:1.2rem;border:1px solid #8886;border-radius:6px;text-decoration:none;color:inherit}.bar a.home:hover{border-color:var(--accent,#1a6ed8)}.bar a.nav{display:flex;align-items:center;padding:0 11px;font-size:1.05rem;border:1px solid #8886;border-radius:6px;text-decoration:none;color:inherit;white-space:nowrap}.bar a.nav:hover{border-color:var(--accent,#1a6ed8)}'
+  '.gtb-host{flex:none}.gtb-host[data-gtb-sticky="1"]{position:sticky;top:0;z-index:60}.bar{display:flex;gap:6px;padding:8px;border-bottom:1px solid #8884}.bar a.home{display:flex;align-items:center;padding:0 12px;font-size:1.2rem;border:1px solid #8886;border-radius:6px;text-decoration:none;color:inherit}.bar a.home:hover{border-color:var(--accent,#1a6ed8)}.bar a.nav{display:flex;align-items:center;padding:0 11px;font-size:1.05rem;border:1px solid #8886;border-radius:6px;text-decoration:none;color:inherit;white-space:nowrap}.bar a.nav:hover{border-color:var(--accent,#1a6ed8)}'
 ++  bar-css-io
   ^-  tape
   %-  trip
-  '.bar input{flex:1;padding:6px 8px;font:inherit;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit}.bar button{padding:0 14px;font:inherit;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit;cursor:pointer}.bar button:hover{border-color:var(--accent,#1a6ed8)}'
+  '.bar input{flex:1;padding:6px 8px;font:inherit;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit}.bar button{padding:0 14px;font:inherit;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit;cursor:pointer}.bar button:hover{border-color:var(--accent,#1a6ed8)}.bar button.bm.on{color:var(--accent,#1a6ed8);border-color:var(--accent,#1a6ed8)}.bar button.bm[disabled]{opacity:.35;cursor:default}'
 ++  bar-css-safe
   ^-  tape
   %-  trip
@@ -22987,11 +23234,16 @@
   ^-  tape
   %-  trip
   '.bar{flex-wrap:wrap}.bar input{flex:1 1 100%;order:3}'
+++  bar-css-desktop
+  ^-  tape
+  %-  trip
+  '.bar{gap:4px;padding:5px 8px;align-items:center}.bar input{box-sizing:border-box;padding:3px 8px;font-size:.875rem;line-height:1.35;height:28px}.bar button,.bar a.home,.bar a.nav,.bar .eb,.bar .bm{box-sizing:border-box;height:28px;padding:0 9px;font-size:.84rem;line-height:1;border-radius:5px;display:inline-flex;align-items:center;justify-content:center}.bar a.home{font-size:.95rem;padding:0 8px}.bar .navb{padding:0 8px;font-size:.9rem}.bar .hamw>button{padding:0 8px;font-size:.95rem}'
 ++  bar-css
   ^-  tape
   ;:  weld
     bar-css-nav  bar-css-bar  bar-css-io  bar-css-safe
     (trip '@media(max-width:520px){')  bar-css-narrow  (trip '}')
+    (trip '@media(pointer:fine) and (min-width:821px){')  bar-css-desktop  (trip '}')
   ==
 ::  +web-css: the reader chrome css. The bar/nav rules come from +bar-css's
 ::  fragments, welded back at their original spots so this is byte-for-byte
@@ -23014,7 +23266,7 @@
     '.rawf{width:100%;height:70vh;border:1px solid #8886;border-radius:6px;background:#fff}.muted{color:var(--muted,#8a8a8a);font-size:.9em}'
     bar-css-io
     %-  trip
-    'main{max-width:46rem;margin:0 auto;padding:16px;overflow-wrap:anywhere}a{color:var(--link,var(--accent,#1a6ed8))}.err{color:var(--error,#c0392b)}:root[style*="--selection"] ::selection{background:var(--selection)}blockquote{margin:.6rem 0;padding-left:1rem;border-left:3px solid #8886;color:var(--muted,#8a8a8a)}pre{background:var(--raised,#8881);padding:10px;overflow-x:auto;border-radius:6px;white-space:pre}code{background:var(--raised,#8881);padding:.1em .3em;border-radius:4px;font-size:.9em}pre code{background:0;padding:0}table{border-collapse:collapse;margin:.7rem 0;display:block;overflow-x:auto;max-width:100%}th,td{border:1px solid #8887;padding:6px 11px}th{background:var(--raised,#8881);font-weight:600;text-align:left}img{max-width:100%;height:auto}del{opacity:.7}ul,ol{padding-left:1.5rem}li{margin:.15rem 0}sup.fnref{font-size:.72em}sup.fnref a{text-decoration:none}hr.fn-sep{margin-top:2rem}.footnotes{font-size:.88em;color:var(--muted,#8a8a8a)}.footnotes li{margin:.25rem 0}'
+    'main{max-width:46rem;margin:0 auto;padding:16px;overflow-wrap:anywhere}a{color:var(--link,var(--accent,#1a6ed8))}.err{color:var(--error,#c0392b)}:root[style*="--selection"] ::selection{background:var(--selection)}blockquote{margin:.6rem 0;padding-left:1rem;border-left:3px solid #8886;color:var(--muted,#8a8a8a)}pre{background:var(--raised,#8881);padding:10px;overflow-x:auto;border-radius:6px;white-space:pre}code{background:var(--raised,#8881);padding:.1em .3em;border-radius:4px;font-size:.9em}pre code{background:0;padding:0}table{border-collapse:collapse;margin:.7rem 0;display:block;overflow-x:auto;max-width:100%}th,td{border:1px solid #8887;padding:6px 11px}th{background:var(--raised,#8881);font-weight:600;text-align:left}img{max-width:100%;height:auto}audio{width:100%;max-width:100%}video{max-width:100%;height:auto;border-radius:6px}del{opacity:.7}ul,ol{padding-left:1.5rem}li{margin:.15rem 0}sup.fnref{font-size:.72em}sup.fnref a{text-decoration:none}hr.fn-sep{margin-top:2rem}.footnotes{font-size:.88em;color:var(--muted,#8a8a8a)}.footnotes li{margin:.25rem 0}'
     bar-css-safe
     %-  trip
     'main{padding-left:max(16px,env(safe-area-inset-left));padding-right:max(16px,env(safe-area-inset-right))}'
@@ -23022,6 +23274,11 @@
     bar-css-narrow
     %-  trip
     'main{padding-top:12px;padding-bottom:12px}'
+    (trip '}')
+    (trip '@media(pointer:fine) and (min-width:821px){')
+    bar-css-desktop
+    %-  trip
+    '.dfollow button{padding:2px 8px;font-size:.82rem;border-radius:5px}.quick a{padding:3px 9px;font-size:.82rem;border-radius:6px}'
     (trip '}')
   ==
 ::  +know-css: styles for the knowledge view (single-quote cord: braces literal).
@@ -23041,7 +23298,11 @@
 ++  render-page
   |=  [current=tape keep=tape rev=tape inner=tape]
   ^-  @t
-  (render-page-titled current keep rev "lattice" inner)
+  (render-page-chrome & current keep rev "lattice" inner)
+++  render-page-bare
+  |=  [current=tape keep=tape rev=tape inner=tape]
+  ^-  @t
+  (render-page-chrome | current keep rev "lattice" inner)
 ::  +render-page-titled: +render-page with an explicit tab/history title
 ::  instead of the bare "lattice" fallback.
 ::
@@ -23057,20 +23318,31 @@
     '<style>.bar{position:relative}.omni{position:absolute;left:8px;right:8px;top:100%;z-index:40;background:var(--pop,var(--bg));border:1px solid #8886;border-radius:8px;overflow:hidden;box-shadow:0 6px 24px #0003;max-height:60vh;overflow-y:auto}.omnirow{display:flex;align-items:baseline;gap:.6em;padding:7px 10px;cursor:pointer;border-bottom:1px solid #8882}.omnirow:last-child{border-bottom:0}.omnirow:hover,.omnirow.on{background:var(--accent-tint,#1a6ed822)}.omnisrc{flex:none;font-size:.7rem;padding:1px 6px;border-radius:999px;border:1px solid #8886;opacity:.8}.omnisrc.bookmark{border-color:var(--accent,#1a6ed8);color:var(--accent,#1a6ed8)}.omnittl{flex:none;max-width:38%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.omniurl{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.6;font-size:.85rem}@media(max-width:520px){.omnittl{max-width:50%}.omniurl{display:none}}</style>'
     "<script>"
     %-  trip
-    '(function(){var bar=document.querySelector(".bar");var inp=bar?bar.querySelector("input[name=url]"):null;if(!inp)return;var box=document.createElement("div");box.className="omni";box.hidden=true;bar.appendChild(box);var items=[],sel=-1,timer=null,seq=0;function hide(){box.hidden=true;sel=-1;}function pick(i){if(i<0||i>=items.length)return;inp.value=items[i].url;hide();bar.submit();}function draw(){box.textContent="";if(!items.length){hide();return}items.forEach(function(it,i){var row=document.createElement("div");row.className="omnirow"+(i===sel?" on":"");var b=document.createElement("span");b.className="omnisrc "+it.source;b.textContent=it.source==="bookmark"?"saved":"visited";var t=document.createElement("span");t.className="omnittl";t.textContent=it.title||it.url;var u=document.createElement("span");u.className="omniurl";u.textContent=it.url;row.appendChild(b);row.appendChild(t);row.appendChild(u);row.addEventListener("mousedown",function(e){e.preventDefault();pick(i)});box.appendChild(row);});box.hidden=false;}function fetchSug(){var q=inp.value.trim();var my=++seq;fetch("/apps/lattice/omni-suggest?q="+encodeURIComponent(q)).then(function(r){return r.ok?r.json():{items:[]}}).then(function(j){if(my!==seq)return;items=(j.items||[]);sel=-1;draw();}).catch(function(){if(my===seq){items=[];hide()}});}inp.addEventListener("input",function(){clearTimeout(timer);timer=setTimeout(fetchSug,140)});inp.addEventListener("focus",function(){clearTimeout(timer);timer=setTimeout(fetchSug,140)});inp.addEventListener("blur",function(){setTimeout(hide,120)});inp.addEventListener("keydown",function(e){if(box.hidden)return;if(e.key==="ArrowDown"){e.preventDefault();sel=Math.min(sel+1,items.length-1);draw()}else if(e.key==="ArrowUp"){e.preventDefault();sel=Math.max(sel-1,-1);draw()}else if(e.key==="Enter"){if(sel>=0){e.preventDefault();pick(sel)}}else if(e.key==="Escape"){hide()}});})();'
+    '(function(){var bar=document.querySelector(".bar");var inp=bar?bar.querySelector("input[name=url]"):null;if(!inp)return;var box=document.createElement("div");box.className="omni";box.hidden=true;bar.appendChild(box);var items=[],sel=-1,timer=null,seq=0;function hide(){box.hidden=true;sel=-1;}function pick(i){if(i<0||i>=items.length)return;inp.value=items[i].url;hide();bar.submit();}function draw(){box.textContent="";if(!items.length){hide();return}items.forEach(function(it,i){var row=document.createElement("div");row.className="omnirow"+(i===sel?" on":"");var b=document.createElement("span");b.className="omnisrc "+it.source;b.textContent=it.source==="bookmark"?"saved":"visited";var t=document.createElement("span");t.className="omnittl";t.textContent=it.title||it.url;var u=document.createElement("span");u.className="omniurl";u.textContent=it.url;row.appendChild(b);row.appendChild(t);row.appendChild(u);row.addEventListener("mousedown",function(e){e.preventDefault();pick(i)});box.appendChild(row);});box.hidden=false;}function fetchSug(){var q=inp.value.trim();var my=++seq;fetch("/apps/lattice/omni-suggest?q="+encodeURIComponent(q)).then(function(r){return r.ok?r.json():{items:[]}}).then(function(j){if(my!==seq)return;items=(j.items||[]);sel=-1;draw();}).catch(function(){if(my===seq){items=[];hide()}});}bar.addEventListener("submit",function(e){var v=inp.value.trim();if(!v){e.preventDefault();hide();var qs=location.search||"";var atHome=(location.pathname==="/apps/lattice"||location.pathname==="/apps/lattice/")&&(!qs||(qs.indexOf("?u=")===0&&qs.indexOf("&")<0));if(!atHome)location.href="/apps/lattice";return}if(v!==inp.value)inp.value=v;});inp.addEventListener("input",function(){clearTimeout(timer);timer=setTimeout(fetchSug,140)});inp.addEventListener("focus",function(){clearTimeout(timer);timer=setTimeout(fetchSug,140)});inp.addEventListener("blur",function(){setTimeout(hide,120)});inp.addEventListener("keydown",function(e){if(box.hidden)return;if(e.key==="ArrowDown"){e.preventDefault();sel=Math.min(sel+1,items.length-1);draw()}else if(e.key==="ArrowUp"){e.preventDefault();sel=Math.max(sel-1,-1);draw()}else if(e.key==="Enter"){if(sel>=0){e.preventDefault();pick(sel)}}else if(e.key==="Escape"){hide()}});})();'
     "</script>"
   ==
 ++  render-page-titled
   |=  [current=tape keep=tape rev=tape title=tape inner=tape]
   ^-  @t
-  ::  the star shows whenever the address bar holds a real urb:// address.
-  ::  It was only on the framed browser view before, so most of the Browser
-  ::  (home, published pages, the /x explorer) had no way to bookmark at all.
+  (render-page-chrome & current keep rev title inner)
+++  render-page-titled-bare
+  |=  [current=tape keep=tape rev=tape title=tape inner=tape]
+  ^-  @t
+  (render-page-chrome | current keep rev title inner)
+++  render-page-chrome
+  |=  [real-page=? current=tape keep=tape rev=tape title=tape inner=tape]
+  ^-  @t
+  ::  the star shows only when a real urb:// page is open. Built-in fallback
+  ::  views, error pages, and search results pass real-page=%.n and omit it.
   ::  Hoisted =/ (not inline in the weld): see the fuse-loop trap.
   =/  bmbtn=tape
-    ?.  (has-prefix "urb://" current)  ""
+    ?.  (can-bookmark:lu real-page current)  ""
     %+  weld
-      "<button type=\"button\" class=\"bm\" title=\"Bookmark this page\">&#9734;</button>"
+      ;:  weld
+        "<button type=\"button\" class=\"bm\" data-url=\""
+        (esc current)
+        "\" title=\"Bookmark this page\" aria-label=\"Bookmark this page\" aria-pressed=\"false\">&#9734;</button>"
+      ==
     orrery-slot
   %-  crip
   ;:  weld
@@ -23078,11 +23350,12 @@
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">"
     pwa-head
     "<title>"  (esc title)  "</title><style>"  web-css  "</style></head><body>"
+    grubbery-topbar-slot
     "<form class=\"bar\" action=\"/apps/lattice\" method=\"get\">"
     ::  contextual history: enabled only when this tab has somewhere to go
     ::  (+nav-script maintains the per-tab stack). Everything that used to be
-    ::  a row of nav links lives in the hamburger now — including the editor,
-    ::  the knowledge store, bookmarks and settings — because an authored
+    ::  a row of nav links lives in the hamburger now, including the editor,
+    ::  the knowledge store, bookmarks and settings, because an authored
     ::  /index takes over the home view and the bar is what survives it.
     nav-history
     (nav-controls current)
@@ -23104,17 +23377,25 @@
   ^-  tape
   %-  trip
   '<span id="orw" hidden></span><script src="/apps/lattice/app/orrery.js" defer></script>'
-::  +bm-script: the address bar's bookmark star. It paints from a copy of
-::  the bookmark urls kept in localStorage, so a page view does not wait on
+::  +grubbery-topbar-slot: host slot and deferred loader for the shared
+::  Grubbery top bar (/apps/grubbery/trinity-bar.js). Stays hidden in
+::  standalone/desktop mode, inside editor iframes, or on older ships.
+++  grubbery-topbar-slot
+  ^-  tape
+  %-  trip
+  '<div id="gtb-host" class="gtb-host" data-gtb-sticky="1" hidden></div><script src="/apps/lattice/app/topbar.js" defer></script>'
+::  +bm-script: the address bar's bookmark star toggle. It paints from a copy
+::  of the bookmark urls kept in localStorage, so a page view does not wait on
 ::  a /bookmarks request queued behind the page's own assets on a pier that
 ::  serves one request at a time. The copy is refetched after load once it
-::  is ten minutes old. ponytail: a bookmark removed elsewhere can show as
-::  starred for up to ten minutes; bake the state server-side if that
-::  matters.
+::  is ten minutes old; a click while cold or stale awaits that refresh first
+::  so toggles never act on outdated state. Clicking toggles between POST
+::  /bookmark and POST /unbookmark with icon, class, title, and aria-pressed
+::  feedback.
 ::
 ++  bm-script  ^-  tape
   %-  trip
-  '<script>(function(){var b=document.querySelector(".bm");if(!b)return;var K="latBm";function rd(){try{return JSON.parse(localStorage[K]||"null")}catch(x){return null}}function wr(v){try{localStorage[K]=JSON.stringify(v)}catch(x){}}function on(){b.innerHTML="&#9733;";b.title="Bookmarked"}var cu=document.querySelector(".bar input").value;function paint(d){if(d&&cu&&d.u.indexOf(cu)>=0)on()}var c=rd();paint(c);b.onclick=function(){var u=document.querySelector(".bar input").value;if(!u)return;fetch("/apps/lattice/bookmark?url="+encodeURIComponent(u)+"&title="+encodeURIComponent(u),{method:"POST"}).then(function(r){if(r.ok){on();var d=rd();if(d){d.u.push(u);wr(d)}}})};if(c&&Date.now()-c.t<600000)return;addEventListener("load",function(){fetch("/apps/lattice/bookmarks").then(function(r){return r.ok?r.json():null}).then(function(j){if(!j)return;var d={t:Date.now(),u:(j.items||[]).map(function(it){return it.url})};wr(d);paint(d)}).catch(function(x){})})})();</script>'
+  '<script>(function(){var b=document.querySelector(".bm");if(!b)return;var K="latBm";function rd(){try{return JSON.parse(localStorage[K]||"null")}catch(x){return null}}function wr(v){try{localStorage[K]=JSON.stringify(v)}catch(x){}}var cu=b.getAttribute("data-url")||(document.querySelector(".bar input")||{}).value||"";if(cu.indexOf("urb://")!==0){b.disabled=true;b.hidden=true;return}var on=false,busy=false,gen=0,ready=false,inflight=null;function set(v){on=!!v;b.innerHTML=on?"&#9733;":"&#9734;";b.classList.toggle("on",on);b.setAttribute("aria-pressed",on?"true":"false");b.title=on?"Remove bookmark":"Bookmark this page";b.setAttribute("aria-label","Bookmark this page")}function paint(d){if(d&&Array.isArray(d.u))set(d.u.indexOf(cu)>=0)}var c=rd();paint(c);var fresh=!!(c&&Array.isArray(c.u)&&typeof c.t==="number"&&c.t>0&&Date.now()-c.t<600000);if(fresh)ready=true;addEventListener("storage",function(e){if(!e.key||e.key===K){var d=rd();paint(d);if(d&&Array.isArray(d.u)&&typeof d.t==="number"&&d.t>0&&Date.now()-d.t<600000)ready=true}});function sync(){if(inflight)return inflight;var g=gen;inflight=fetch("/apps/lattice/bookmarks").then(function(r){return r.ok?r.json():null}).then(function(j){inflight=null;if(!j)return false;if(g!==gen)return true;var d={t:Date.now(),u:(j.items||[]).map(function(it){return it.url})};wr(d);paint(d);ready=true;return true}).catch(function(){inflight=null;return false});return inflight}function run(){gen++;var next=!on;var rawT=(document.title||"").trim();var ttl=rawT&&rawT!=="lattice"?rawT.slice(0,200):cu;var ep=next?"/apps/lattice/bookmark?url="+encodeURIComponent(cu)+"&title="+encodeURIComponent(ttl):"/apps/lattice/unbookmark?url="+encodeURIComponent(cu);return fetch(ep,{method:"POST"}).then(function(r){if(r.ok){set(next);var d=rd();var had=!!(d&&Array.isArray(d.u)&&typeof d.t==="number"&&d.t>0);var u=d&&Array.isArray(d.u)?d.u.slice():[];if(next){if(u.indexOf(cu)<0)u.push(cu)}else{u=u.filter(function(x){return x!==cu})}wr({t:had?d.t:0,u:u})}})}b.onclick=function(){if(busy)return;busy=true;b.setAttribute("aria-busy","true");var p=ready?run():sync().then(function(ok){if(ok)return run()});p.catch(function(){}).finally(function(){busy=false;b.removeAttribute("aria-busy")})};if(fresh)return;addEventListener("load",function(){sync()})})();</script>'
 ::  +render-browser-page: the browser's page view, the address bar (+ an Edit
 ::  button when `edit` names an editable own page) above the page rendered in a
 ::  viewport-filling iframe, so the page's theme owns its whole document (no
@@ -23131,26 +23412,35 @@
   =/  editbtn=tape
     ?~  edit  ""
     :(weld "<a class=\"eb\" href=\"/apps/lattice/app?name=" (trip u.edit) "\">&#9998; edit</a>")
+  =/  bmbtn=tape
+    ?.  (can-bookmark:lu & current)  ""
+    %+  weld
+      ;:  weld
+        "<button type=\"button\" class=\"bm\" data-url=\""
+        (esc current)
+        "\" title=\"Bookmark this page\" aria-label=\"Bookmark this page\" aria-pressed=\"false\">&#9734;</button>"
+      ==
+    orrery-slot
   %-  crip
   ;:  weld
     "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">"
     pwa-head
     "<title>"  (esc title)  "</title><style>"  web-css
-    (trip 'html,body{height:100%}body.bp{display:flex;flex-direction:column;margin:0}.bp main{max-width:none;margin:0;padding:0;flex:1;display:flex}.bp .pf{flex:1;width:100%;border:0}.bar .eb,.bar .bm{display:flex;align-items:center;gap:.3em;padding:0 12px;border:1px solid #8886;border-radius:6px;text-decoration:none;color:inherit;white-space:nowrap;background:transparent;cursor:pointer;font-size:1rem}.bar .eb:hover,.bar .bm:hover{border-color:var(--accent,#1a6ed8)}')
+    (trip 'html,body{height:100%}body.bp{display:flex;flex-direction:column;margin:0}.bp main{max-width:none;margin:0;padding:0;flex:1;display:flex}.bp .pf{flex:1;width:100%;border:0}.bar .eb,.bar .bm{display:flex;align-items:center;gap:.3em;padding:0 12px;border:1px solid #8886;border-radius:6px;text-decoration:none;color:inherit;white-space:nowrap;background:transparent;cursor:pointer;font-size:1rem}.bar .eb:hover,.bar .bm:hover{border-color:var(--accent,#1a6ed8)}.bar .bm.on{color:var(--accent,#1a6ed8);border-color:var(--accent,#1a6ed8)}.bar .bm[disabled]{opacity:.35;cursor:default}@media(pointer:fine) and (min-width:821px){.bar .eb,.bar .bm{display:inline-flex;align-items:center;justify-content:center;height:28px;padding:0 9px;font-size:.84rem;line-height:1;border-radius:5px}}')
     "</style></head><body class=\"bp\">"
+    grubbery-topbar-slot
     "<form class=\"bar\" action=\"/apps/lattice\" method=\"get\">"
     nav-history
     (nav-controls current)
     editbtn
-    "<button type=\"button\" class=\"bm\" title=\"Bookmark this page\">&#9734;</button>"
-    orrery-slot
+    bmbtn
     nav-hamburger
     "</form>"
     "<main><iframe class=\"pf\""  ?:(sandbox " sandbox=\"\"" "")
     " srcdoc=\""  (esc (trip doc))  "\"></iframe></main>"
-    ::  bookmark button: POST the address-bar url to /bookmark (owner-gated, same
-    ::  origin). single-quote cord so the js braces stay literal.
+    ::  bookmark button: toggle POST /bookmark and /unbookmark (owner-gated,
+    ::  same origin). single-quote cord so the js braces stay literal.
     bm-script
     (sse-script keep rev)  nav-script  busy-script  page-cache-script  sw-register-script
     "</body></html>"

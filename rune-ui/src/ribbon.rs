@@ -108,6 +108,7 @@ impl Item {
 /// What the ribbon needs to know of the window.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Showing {
+    pub show_forum: bool,
     pub forum: bool,
     pub inbox: bool,
     pub access: bool,
@@ -122,12 +123,12 @@ pub struct Showing {
 /// The ribbon's items, top to bottom, with settings in the lower group.
 pub fn items(w: Showing) -> Vec<Item> {
     let it = |go, key, name, icon| Item { go, key, name, keys: None, icon, on: false, count: 0, foot: false };
-    let mut out = vec![
-        it(Go::Today, "today", "Today's page", &CAL),
-        Item { on: w.forum, ..it(Go::Forum, "forum-open", "Forum", &FORUM) },
-        Item { on: w.inbox, count: w.waiting, ..it(Go::Inbox, "inbox-open", "Inbox", &INBOX) },
-        Item { on: w.access, ..it(Go::Access, "access-open", "Access & groups", &KEY) },
-    ];
+    let mut out = vec![it(Go::Today, "today", "Today's page", &CAL)];
+    if w.show_forum || w.forum {
+        out.push(Item { on: w.forum, ..it(Go::Forum, "forum-open", "Forum", &FORUM) });
+    }
+    out.push(Item { on: w.inbox, count: w.waiting, ..it(Go::Inbox, "inbox-open", "Inbox", &INBOX) });
+    out.push(Item { on: w.access, ..it(Go::Access, "access-open", "Access & groups", &KEY) });
     if w.conflict_count > 0 || w.conflicts {
         out.push(Item { on: w.conflicts, count: w.conflict_count, ..it(Go::Conflicts, "conflicts-open", "Sync conflicts", &CONFLICT) });
     }
@@ -144,10 +145,14 @@ mod tests {
     fn the_items_in_the_web_clients_order_with_settings_at_the_foot() {
         let it = items(Showing::default());
         let keys: Vec<_> = it.iter().map(|i| i.key).collect();
-        assert_eq!(keys, ["today", "forum-open", "inbox-open", "access-open", "palette-open", "settings-open"]);
+        assert_eq!(keys, ["today", "inbox-open", "access-open", "palette-open", "settings-open"]);
         let foot: Vec<_> = it.iter().filter(|i| i.foot).map(|i| i.go).collect();
         assert_eq!(foot, [Go::Settings]);
         assert!(it.iter().all(|i| !i.on && i.count == 0 && !i.name.is_empty()));
+
+        let with_forum = items(Showing { show_forum: true, ..Default::default() });
+        let fkeys: Vec<_> = with_forum.iter().map(|i| i.key).collect();
+        assert_eq!(fkeys, ["today", "forum-open", "inbox-open", "access-open", "palette-open", "settings-open"]);
     }
 
     #[test]
@@ -161,7 +166,7 @@ mod tests {
 
     #[test]
     fn counts_are_painted_and_said() {
-        let it = items(Showing { waiting: 120, conflict_count: 3, ..Default::default() });
+        let it = items(Showing { show_forum: true, waiting: 120, conflict_count: 3, ..Default::default() });
         let by = |g| it.iter().find(|i| i.go == g).unwrap();
         assert_eq!(by(Go::Inbox).badge().as_deref(), Some("99+"));
         assert_eq!(by(Go::Inbox).said(), "Inbox, 120 waiting");

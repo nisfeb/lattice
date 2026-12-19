@@ -1,6 +1,34 @@
-{"events": [
-  {"t": 2.0, "type": "tap", "key": "forum-open"},
-  {"t": 4.5, "type": "tap", "key": "board-workshop"},
-  {"t": 6.5, "type": "tap", "key": "board-delete"},
-  {"t": 7.5, "type": "tap", "key": "prompt-ok"}
-]}
+{
+  "events": [
+    {
+      "t": 0.8,
+      "type": "tap",
+      "key": "settings-open"
+    },
+    {
+      "t": 1.4,
+      "type": "tap",
+      "key": "show-forum"
+    },
+    {
+      "t": 2.0,
+      "type": "tap",
+      "key": "forum-open"
+    },
+    {
+      "t": 4.5,
+      "type": "tap",
+      "key": "board-workshop"
+    },
+    {
+      "t": 6.5,
+      "type": "tap",
+      "key": "board-delete"
+    },
+    {
+      "t": 7.5,
+      "type": "tap",
+      "key": "prompt-ok"
+    }
+  ]
+}

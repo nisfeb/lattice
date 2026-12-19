@@ -34,6 +34,7 @@
       return;
     }
     marks = d;
+    try { localStorage.latBm = JSON.stringify({ t: Date.now(), u: d.map((b) => b.url) }); } catch {}
     renderMarks();
   }
   const marksNote = (t) => {

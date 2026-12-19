@@ -448,7 +448,9 @@
     (expect-eq !>(|) !>((has "https:" shut)))
     (expect-eq !>(|) !>((has "*" shut)))
     (expect-eq !>(&) !>((has "connect-src 'self';" shut)))
+    (expect-eq !>(&) !>((has "media-src 'self' data:;" shut)))
     (expect-eq !>(&) !>((has "img-src 'self' data: https:;" open)))
+    (expect-eq !>(&) !>((has "media-src 'self' data: https:;" open)))
     (expect-eq !>(&) !>((has "font-src 'self' data:;" open)))
   ==
 ::  the policy goes first in the head and the foot before </body>; a
