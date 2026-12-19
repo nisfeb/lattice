@@ -483,6 +483,39 @@ function makeEnv(opts = {}) {
       && !predef.head.querySelector('script[data-lat-gtb]')
       && host.querySelector('grubbery-topbar').getAttribute('theme') === 'dark');
 }
+{
+  const htmlFallback = makeEnv();
+  htmlFallback.win.fetch = async () => ({
+    ok: true,
+    headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'text/html' : null) },
+  });
+  const ctrl = htmlFallback.api.createController({ window: htmlFallback.win, document: htmlFallback.doc, timeoutMs: 200 });
+  const ok = await ctrl.mount();
+  check('HTTP 200 text/html fallback on trinity-bar.js skips script injection without SyntaxError',
+    ok === false
+      && ctrl.state().status === 'fallback'
+      && ctrl.state().reason === 'not-javascript'
+      && !htmlFallback.head.querySelector('script[data-lat-gtb]')
+      && !htmlFallback.head.querySelector('link[data-lat-gtb]')
+      && htmlFallback.doc.getElementById('gtb-host').hidden === true);
+}
+{
+  const jsOk = makeEnv();
+  jsOk.win.fetch = async () => ({
+    ok: true,
+    headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/javascript; charset=utf-8' : null) },
+  });
+  const ctrl = jsOk.api.createController({ window: jsOk.win, document: jsOk.doc, timeoutMs: 200 });
+  const mountP = ctrl.mount();
+  await new Promise((r) => setTimeout(r, 15));
+  jsOk.win.customElements.define('grubbery-topbar', class {});
+  const ok = await mountP;
+  check('HTTP 200 application/javascript probe proceeds to inject tags and mount topbar',
+    ok === true
+      && ctrl.state().status === 'mounted'
+      && !!jsOk.head.querySelector('script[data-lat-gtb]')
+      && jsOk.doc.getElementById('gtb-host').hidden === false);
+}
 
 // ── 6. theme.js latSetThemeMode hook ────────────────────────────────────────
 {

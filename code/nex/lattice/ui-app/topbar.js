@@ -364,19 +364,8 @@
       var head = doc.head || doc.documentElement;
       if (!head) return Promise.resolve(fallback('no-head', false));
 
-      var existingLink = doc.querySelector && doc.querySelector('link[data-lat-gtb]');
-      if (!existingLink) {
-        var link = doc.createElement('link');
-        link.rel = 'stylesheet';
-        link.href = opts.cssUrl || CSS_URL;
-        link.setAttribute('data-lat-gtb', '1');
-        link.onerror = function () {
-          if (link.remove) link.remove();
-          if (state.linkEl === link) state.linkEl = null;
-        };
-        head.appendChild(link);
-        state.linkEl = link;
-      }
+      var scriptUrl = opts.scriptUrl || SCRIPT_URL;
+      var cssUrl = opts.cssUrl || CSS_URL;
 
       return new Promise(function (resolve) {
         var settled = false;
@@ -399,6 +388,48 @@
           }
         }
 
+        function injectTags() {
+          if (state.unmounted || hardFailed) return;
+          var existingLink = doc.querySelector && doc.querySelector('link[data-lat-gtb]');
+          if (!existingLink) {
+            var link = doc.createElement('link');
+            link.rel = 'stylesheet';
+            link.href = cssUrl;
+            link.setAttribute('data-lat-gtb', '1');
+            link.onerror = function () {
+              if (link.remove) link.remove();
+              if (state.linkEl === link) state.linkEl = null;
+            };
+            head.appendChild(link);
+            state.linkEl = link;
+          }
+
+          var script = doc.querySelector && doc.querySelector('script[data-lat-gtb]');
+          if (!script) {
+            script = doc.createElement('script');
+            script.src = scriptUrl;
+            script.async = true;
+            script.setAttribute('data-lat-gtb', '1');
+            script.onload = function () {
+              if (ce.get('grubbery-topbar')) {
+                onLateDefined();
+              } else if (typeof ce.whenDefined !== 'function') {
+                hardFailed = true;
+                settle(false, 'not-defined', false);
+              }
+            };
+            script.onerror = function () {
+              hardFailed = true;
+              settle(false, 'load-error', false);
+            };
+            head.appendChild(script);
+            state.scriptEl = script;
+          } else if (typeof ce.whenDefined !== 'function') {
+            hardFailed = true;
+            settle(false, 'not-defined', false);
+          }
+        }
+
         state.timer = setTimeout(function () {
           settle(false, 'timeout', true);
         }, timeoutMs);
@@ -410,29 +441,40 @@
           });
         }
 
-        var script = doc.querySelector && doc.querySelector('script[data-lat-gtb]');
-        if (!script) {
-          script = doc.createElement('script');
-          script.src = opts.scriptUrl || SCRIPT_URL;
-          script.async = true;
-          script.setAttribute('data-lat-gtb', '1');
-          script.onload = function () {
-            if (ce.get('grubbery-topbar')) {
-              onLateDefined();
-            } else if (typeof ce.whenDefined !== 'function') {
+        var existingScript = doc.querySelector && doc.querySelector('script[data-lat-gtb]');
+        if (!existingScript && typeof win.fetch === 'function') {
+          win.fetch(scriptUrl, { credentials: 'same-origin' }).then(function (res) {
+            if (state.unmounted || hardFailed) return;
+            var ct = res && res.headers && typeof res.headers.get === 'function'
+              ? (res.headers.get('content-type') || '')
+              : '';
+            if (!res || !res.ok) {
+              if (res && res.body && typeof res.body.cancel === 'function') {
+                try { res.body.cancel().catch(function () {}); } catch (e) {}
+              }
               hardFailed = true;
-              settle(false, 'not-defined', false);
+              settle(false, 'load-error', false);
+              return;
             }
-          };
-          script.onerror = function () {
+            if (!/\b(?:java|ecma)script\b/i.test(ct)) {
+              if (res.body && typeof res.body.cancel === 'function') {
+                try { res.body.cancel().catch(function () {}); } catch (e) {}
+              }
+              hardFailed = true;
+              settle(false, 'not-javascript', false);
+              return;
+            }
+            if (res.body && typeof res.body.cancel === 'function') {
+              try { res.body.cancel().catch(function () {}); } catch (e) {}
+            }
+            injectTags();
+          }, function () {
+            if (state.unmounted || hardFailed) return;
             hardFailed = true;
             settle(false, 'load-error', false);
-          };
-          head.appendChild(script);
-          state.scriptEl = script;
-        } else if (typeof ce.whenDefined !== 'function') {
-          hardFailed = true;
-          settle(false, 'not-defined', false);
+          });
+        } else {
+          injectTags();
         }
       });
     }
