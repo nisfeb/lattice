@@ -492,7 +492,7 @@
               try { res.body.cancel().catch(function () {}); } catch (e) {}
             }
             if (!res || !res.ok) {
-              writeProbeFail(win, 'load-error');
+              if (res && res.status === 404) writeProbeFail(win, 'load-error');
               hardFailed = true;
               settle(false, 'load-error', false);
               return;
@@ -510,7 +510,6 @@
             return handleProbe(res, 'HEAD');
           }, function () {
             if (state.unmounted || hardFailed) return;
-            writeProbeFail(win, 'load-error');
             hardFailed = true;
             settle(false, 'load-error', false);
           });

@@ -411,6 +411,11 @@ const mkFile = (name, bytes, type = '') => ({
   await hNonMedia.uploadItems([{ file: mkFile('id_rsa', new Uint8Array(8)), rel: 'id_rsa' }]);
   check.eq('nonmedia-consent: confirm called once for single non-media binary', hNonMedia.confirmCalls.length, 1);
   check.eq('nonmedia-consent: zero S3 PUTs when cancelled', hNonMedia.s3Puts.length, 0);
+
+  const hPhoto = makeHarness({ storage: INF_STORAGE, confirm: () => { throw new Error('unexpected confirm'); } });
+  await hPhoto.uploadItems([{ file: mkFile('photo.jpg', new Uint8Array(8)), rel: 'photo.jpg' }]);
+  check.eq('single-media: photo.jpg uploads without confirm dialog', hPhoto.confirmCalls.length, 0);
+  check.eq('single-media: photo.jpg performs 1 S3 PUT', hPhoto.s3Puts.length, 1);
 }
 
 // Case 10: Network/CORS failure message mentions CORS; batch failure notes already-uploaded S3 object

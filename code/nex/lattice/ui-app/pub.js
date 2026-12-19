@@ -1461,6 +1461,10 @@ async function openEditComposer(path) {
   renderMain();
 }
 
+function composerIncludeHeading(c) {
+  return Boolean(c.isNew || c.hasHeading !== false || String(c.title || '').trim() !== String(c.origTitle || '').trim());
+}
+
 async function runPublish(overrideVisibility) {
   const c = state.composer;
   if (c.saving || c.loading) return;
@@ -1469,7 +1473,7 @@ async function runPublish(overrideVisibility) {
   c.error = '';
   c.publishedResult = null;
   renderMain();
-  const includeHeading = c.isNew || c.hasHeading !== false || String(c.title || '').trim() !== String(c.origTitle || '').trim();
+  const includeHeading = composerIncludeHeading(c);
   try {
     const result = await publishPostWorkflow(apiClient, {
       path: c.customPath ? c.path : defaultPostPath(c.title),
@@ -1909,7 +1913,7 @@ function wrapSelection(prefix, suffix, placeholder) {
 function updateComposerFooter() {
   const el = $('#comp-stats', mainEl);
   if (!el) return;
-  const md = composePostMarkdown(state.composer);
+  const md = composePostMarkdown({ ...state.composer, includeHeading: composerIncludeHeading(state.composer) });
   const meta = parsePostDoc(md, state.composer.title, state.composer.path);
   const slug = state.composer.customPath
     ? state.composer.path
@@ -1920,7 +1924,7 @@ function updateComposerFooter() {
 function updateComposerPreview() {
   const el = $('#comp-preview', mainEl);
   if (!el) return;
-  const md = composePostMarkdown(state.composer);
+  const md = composePostMarkdown({ ...state.composer, includeHeading: composerIncludeHeading(state.composer) });
   el.innerHTML = renderRichContent(md, state.composer.type || 'md', { own: true });
 }
 
@@ -2499,7 +2503,15 @@ function formatCommentWhen(when) {
   if (typeof when === 'number' && Number.isFinite(when) && when > 0) {
     try { return new Date(when).toLocaleString(); } catch { return ''; }
   }
-  return String(when || '');
+  const s = String(when || '').trim();
+  const m = s.match(/^~(\d{4})\.(\d{1,2})\.(\d{1,2})\.\.(\d{2})\.(\d{2})\.(\d{2})(?:\.\.[0-9a-f.]+)?$/i);
+  if (m) {
+    const ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+    if (Number.isFinite(ms)) {
+      try { return new Date(ms).toLocaleString(); } catch { return s; }
+    }
+  }
+  return s;
 }
 
 function stripLeadingTitle(body, title, subtitle) {
@@ -2613,7 +2625,7 @@ function renderComposerView() {
   }
 
   const slugPreview = c.customPath ? c.path : defaultPostPath(c.title || 'untitled');
-  const md = composePostMarkdown(c);
+  const md = composePostMarkdown({ ...c, includeHeading: composerIncludeHeading(c) });
   const meta = parsePostDoc(md, c.title, slugPreview);
   const res = c.publishedResult;
   const currentlyLive = !c.isNew && normalizeVisibility(c.visibility).published;

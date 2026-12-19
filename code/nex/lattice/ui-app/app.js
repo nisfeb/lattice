@@ -11272,7 +11272,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
       const s3BytesTotal = activeS3.reduce((acc, it) => acc + (it.file && typeof it.file.size === 'number' ? it.file.size : 0), 0);
       const bulkWarn = activeS3.length > 25 || (activeS3.length > 1 && s3BytesTotal > 100 * 1024 * 1024);
       const fromFolder = !!opts.fromFolder || activeS3.some((it) => String(it.rel || '').includes('/'));
-      const hasNonMedia = activeS3.some((it) => s3MediaKind(it.filename) === 'file');
+      const hasNonMedia = activeS3.some((it) => s3MediaKind(s3Ext(it.filename)) === 'file');
       if ((bulkWarn || fromFolder || hasNonMedia) && typeof confirm === 'function') {
         const sizeNote = s3BytesTotal ? ' (' + s3FormatBytes(s3BytesTotal) + ')' : '';
         const names = activeS3.slice(0, 4).map((it) => it.filename).join(', ')

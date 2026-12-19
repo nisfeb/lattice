@@ -517,6 +517,25 @@ function makeEnv(opts = {}) {
     ok2 === false && probeMethods.length === 1 && ctrl2.state().reason === 'not-javascript');
 }
 {
+  const blip = makeEnv();
+  const sess = new Map();
+  let calls = 0;
+  blip.win.sessionStorage = {
+    getItem: (k) => (sess.has(k) ? sess.get(k) : null),
+    setItem: (k, v) => sess.set(k, String(v)),
+    removeItem: (k) => sess.delete(k),
+  };
+  blip.win.fetch = async () => {
+    calls++;
+    return { ok: false, status: 503, headers: { get: () => '' } };
+  };
+  const c1 = blip.api.createController({ window: blip.win, document: blip.doc, timeoutMs: 200 });
+  await c1.mount();
+  const c2 = blip.api.createController({ window: blip.win, document: blip.doc, timeoutMs: 200 });
+  await c2.mount();
+  check('transient 503 probe failure is not cached in sessionStorage', calls === 2 && sess.size === 0);
+}
+{
   const jsOk = makeEnv();
   let calls = 0;
   jsOk.win.fetch = async (url, init) => {
