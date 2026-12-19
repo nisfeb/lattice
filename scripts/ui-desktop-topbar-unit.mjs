@@ -94,6 +94,10 @@ function makeEnv(opts = {}) {
         setAttrCount++;
         attrs[k] = String(v);
         if (k === 'id') el.id = String(v);
+        // Simulate <grubbery-topbar> attributeChangedCallback('theme') syncing data-gtb-theme.
+        if (el.tagName === 'GRUBBERY-TOPBAR' && k === 'theme' && (v === 'light' || v === 'dark')) {
+          attrs['data-gtb-theme'] = String(v);
+        }
       },
       getAttribute(k) { return k in attrs ? attrs[k] : null; },
       hasAttribute(k) { return k in attrs; },
@@ -372,15 +376,61 @@ function makeEnv(opts = {}) {
   check('trinity-theme-change calls window.latSetThemeMode once',
     setModeCalls.length === 1 && setModeCalls[0] === 'dark' && bar.getAttribute('theme') === 'dark');
 
-  // Under an active custom light Talon theme, latSetThemeMode ignores light/dark mode:
-  // onTrinityTheme must re-sync the bar back to resolved "light" instead of forcing "dark".
+  // Under an active custom light Talon theme, trinity's setTheme sets data-gtb-theme='dark'
+  // before emitting trinity-theme-change. onTrinityTheme must skip latSetThemeMode and snap
+  // data-gtb-theme back to 'light'.
+  e.storageMap.set('latTheme', JSON.stringify({
+    mode: 'system',
+    useTalon: true,
+    talon: { activeId: 'sun', themes: [{ id: 'sun', name: 'Sun', dark: false }] },
+  }));
   e.html.style.colorScheme = 'light';
   e.win.dispatchEvent({ type: 'lattheme' });
-  const attrsBeforeCustomToggle = bar._setAttrCount;
-  e.win.latSetThemeMode = (m) => { setModeCalls.push(m); /* custom theme keeps colorScheme light */ };
+  const callsBeforeCustom = setModeCalls.length;
+  bar.setAttribute('data-gtb-theme', 'dark');
   bar.dispatchEvent({ type: 'trinity-theme-change', detail: { theme: 'dark' } });
-  check('trinity-theme-change re-syncs bar to actual resolved theme when custom theme ignores mode toggle',
-    bar.getAttribute('theme') === 'light' && bar._setAttrCount === attrsBeforeCustomToggle + 1);
+  check('custom light theme: Dark click reverts data-gtb-theme to light without mutating latSetThemeMode',
+    bar.getAttribute('theme') === 'light'
+      && bar.getAttribute('data-gtb-theme') === 'light'
+      && setModeCalls.length === callsBeforeCustom);
+
+  // Symmetric case: custom dark Talon theme + Light click reverts data-gtb-theme to dark.
+  e.storageMap.set('latTheme', JSON.stringify({
+    mode: 'system',
+    useTalon: true,
+    talon: { activeId: 'nord', themes: [{ id: 'nord', name: 'Nord', dark: true }] },
+  }));
+  e.html.style.colorScheme = 'dark';
+  e.win.dispatchEvent({ type: 'lattheme' });
+  bar.setAttribute('data-gtb-theme', 'light');
+  bar.dispatchEvent({ type: 'trinity-theme-change', detail: { theme: 'light' } });
+  check('custom dark theme: Light click reverts data-gtb-theme to dark without mutating latSetThemeMode',
+    bar.getAttribute('theme') === 'dark'
+      && bar.getAttribute('data-gtb-theme') === 'dark'
+      && setModeCalls.length === callsBeforeCustom);
+
+  // Clear active custom theme before testing fallback persistence without theme.js
+  e.storageMap.delete('latTheme');
+
+  // Rune surface (/apps/lattice/rune) has no theme.js and canvas owns its own theme:
+  // toggling light/dark in the bar must not write colorScheme or desync from the page.
+  const runeEnv = makeEnv({
+    pathname: '/apps/lattice/rune',
+    prefersDark: false,
+    colorScheme: 'light',
+    defined: ['grubbery-topbar'],
+  });
+  const runeCtrl = runeEnv.api.createController({ window: runeEnv.win, document: runeEnv.doc, timeoutMs: 200 });
+  await runeCtrl.mount();
+  const runeBar = runeEnv.doc.getElementById('gtb-host').querySelector('grubbery-topbar');
+  runeBar.setAttribute('data-gtb-theme', 'dark');
+  runeBar.dispatchEvent({ type: 'trinity-theme-change', detail: { theme: 'dark' } });
+  check('Rune surface without theme.js reverts bar theme instead of mutating colorScheme',
+    runeBar.getAttribute('theme') === 'light'
+      && runeBar.getAttribute('data-gtb-theme') === 'light'
+      && runeEnv.html.style.colorScheme === 'light'
+      && !runeEnv.storageMap.has('latTheme'));
+  runeCtrl.unmount();
 
   // Fallback theme persistence without theme.js does NOT clobber custom --bg/--text vars
   delete e.win.latSetThemeMode;
@@ -606,10 +656,11 @@ function makeEnv(opts = {}) {
   check('skills.js tightens .skb buttons on desktop fine pointer',
     /@media\s*\(pointer:\s*fine\)\s*and\s*\(min-width:\s*821px\)[\s\S]*?#skwrap \.skb\s*\{[^}]*padding:\s*3px 8px/.test(skillsJs));
 
-  check('rune.html mounts #gtb-host, declares Lattice green/theme root tokens, pads safe-area-inset-top, offsets canvas and a11y mirror, and tightens desktop status buttons',
+  check('rune.html mounts #gtb-host, declares Lattice green/theme root tokens with AA muted contrast, pads safe-area-inset-top, offsets canvas and a11y mirror, and tightens desktop status buttons',
     runeHtml.includes('<div id="gtb-host" class="gtb-host" hidden></div>')
       && runeHtml.includes('<script src="/apps/lattice/app/topbar.js" defer></script>')
-      && /:root\{[^}]*--green:var\(--accent,#4a7c59\)/.test(runeHtml)
+      && /:root\{[^}]*--green:var\(--accent,#4a7c59\)[^}]*--muted:#666/.test(runeHtml)
+      && /@media\(prefers-color-scheme:dark\)\{:root\{--bg:#1a1a1a;--text:#e6e6e6;--muted:#8a8a8a\}\}/.test(runeHtml)
       && /\.gtb-host\{[^}]*padding-top:env\(safe-area-inset-top\);background:var\(--bg\)/.test(runeHtml)
       && /body\.has-gtb canvas\{top:var\(--gtb-top,0px\)!important;height:calc\(100% - var\(--gtb-top,0px\)\)!important\}/.test(runeHtml)
       && /body\.has-gtb \[data-rune-a11y\]\{top:var\(--gtb-top,0px\)!important\}/.test(runeHtml)
@@ -635,8 +686,8 @@ function makeEnv(opts = {}) {
   const renderBrowserPage = hoonArm(appHoon, 'render-browser-page');
 
   const barCssBar = hoonArm(appHoon, 'bar-css-bar');
-  check('app.hoon sticky .gtb-host pads safe-area-inset-top with var(--bg)',
-    barCssBar.includes('.gtb-host[data-gtb-sticky="1"]{position:sticky;top:0;z-index:60;padding-top:env(safe-area-inset-top);background:var(--bg)}'));
+  check('app.hoon sticky .gtb-host pads safe-area-inset-top with var(--bg,#fafafa) fallback for forum pages',
+    barCssBar.includes('.gtb-host[data-gtb-sticky="1"]{position:sticky;top:0;z-index:60;padding-top:env(safe-area-inset-top);background:var(--bg,#fafafa)}'));
 
   check('app.hoon imports, lays, serves, versions, and SW-caches ui-app/topbar.js',
     /\/<\s+tbj\s+ui-app\/topbar\.js/.test(appHoon)

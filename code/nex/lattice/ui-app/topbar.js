@@ -121,6 +121,27 @@
     return 'light';
   }
 
+  function isRuneSurface(win) {
+    var path = String((win && win.location && win.location.pathname) || '');
+    return path === '/apps/lattice/rune' || path.indexOf('/apps/lattice/rune/') === 0;
+  }
+
+  function hasActiveCustomTheme(win) {
+    try {
+      var raw = win && win.localStorage && win.localStorage.getItem('latTheme');
+      if (!raw) return false;
+      var st = JSON.parse(raw);
+      if (!st || typeof st !== 'object') return false;
+      var ts = st.useTalon === false ? st.mine : st.talon;
+      if (!ts || !ts.activeId || !Array.isArray(ts.themes)) return false;
+      for (var i = 0; i < ts.themes.length; i++) {
+        var t = ts.themes[i];
+        if (t && t.id === ts.activeId && String(t.name || '').trim() !== '') return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
   function applyThemeFromTrinity(theme, win, doc, tracker) {
     if (theme !== 'dark' && theme !== 'light') return;
     win = win || root;
@@ -322,9 +343,13 @@
         if (next === resolveTheme(win, doc)) return;
         state.syncingTheme = true;
         try {
-          applyThemeFromTrinity(next, win, doc, state);
+          var locked = hasActiveCustomTheme(win)
+            || (isRuneSurface(win) && typeof win.latSetThemeMode !== 'function');
+          if (!locked) {
+            applyThemeFromTrinity(next, win, doc, state);
+          }
           var actual = resolveTheme(win, doc);
-          if (state.bar && (actual !== next || state.bar.getAttribute('theme') !== actual)) {
+          if (state.bar) {
             state.bar.setAttribute('theme', actual);
           }
         } finally {
@@ -364,7 +389,7 @@
       if (typeof win.ResizeObserver === 'function') {
         try {
           state.ro = new win.ResizeObserver(function () { syncOffset(); });
-          state.ro.observe(host);
+          try { state.ro.observe(host, { box: 'border-box' }); } catch (e) { state.ro.observe(host); }
         } catch (e) {}
       }
 
