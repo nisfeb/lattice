@@ -1184,7 +1184,7 @@ try {
     const fIn = await until(() => {
       const f = document.querySelector('#toolhost iframe[data-tool="frame:/apps/lattice/forum"]');
       return f?.contentDocument?.readyState === 'complete' && !!f.contentDocument.body
-        && [...f.contentDocument.querySelectorAll('style')].some((x) => x.textContent === 'form.bar,form.cbar{display:none}');
+        && [...f.contentDocument.querySelectorAll('style')].some((x) => x.textContent === 'form.bar,form.cbar,.gtb-host,grubbery-topbar{display:none}');
     });
     //  the reader's page cache may swap the document once more after load
     await sleep(2000);
