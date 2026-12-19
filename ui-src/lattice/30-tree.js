@@ -675,7 +675,8 @@
     dirty = false;
     clearTimeout(autoTimer);
     selectFolder(path);
-    if (preview && nodes.some((n) => n.page && n.path === path + '/index')) {
+    const idxNode = nodes.find((n) => n.page && n.path === path + '/index');
+    if (preview && idxNode && (idxNode.kind === 'index' || idxNode.kind === 'html')) {
       const was = !!(activeTab && activeTab.read);
       setRead(true);
       if (was) refreshPreview();

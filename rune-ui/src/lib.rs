@@ -14813,7 +14813,8 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 s.notices = fast.items;
                 s.asks = fast.asks;
                 // Fetch all-page comments after the fast inbox view has populated.
-                if s.inbox
+                let need_comments = s.inbox || (s.inspector.is_open() && s.pane == rpane::Tab::Comments);
+                if need_comments
                     && let Some(c) = s.conn.clone()
                 {
                     s.comments_req.request(c, |c| c.comments());
@@ -14821,13 +14822,15 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             }
             Ok(None) => {
                 // Older ship without /inbox: fall back to independent split requests.
-                if s.inbox
-                    && let Some(c) = s.conn.clone()
-                {
-                    s.held_req.request(c.clone(), |c| c.held());
-                    s.notices_req.request(c.clone(), |c| c.notices());
-                    s.asks_req.request(c.clone(), |c| c.asks());
-                    s.comments_req.request(c, |c| c.comments());
+                if let Some(c) = s.conn.clone() {
+                    if s.inbox {
+                        s.held_req.request(c.clone(), |c| c.held());
+                        s.notices_req.request(c.clone(), |c| c.notices());
+                        s.asks_req.request(c.clone(), |c| c.asks());
+                    }
+                    if s.inbox || (s.inspector.is_open() && s.pane == rpane::Tab::Comments) {
+                        s.comments_req.request(c, |c| c.comments());
+                    }
                 }
             }
             Err(e) => {

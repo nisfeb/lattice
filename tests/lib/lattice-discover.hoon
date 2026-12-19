@@ -107,4 +107,10 @@
     (expect-eq !>(&) !>(ok-q))
     (expect-eq !>(&) !>(ok-cat))
   ==
+++  test-non-ascii-tokenize
+  =/  toks=(list tape)  (tokenize 'café résumé')
+  ;:  weld
+    (expect-eq !>(2) !>((lent toks)))
+    (expect-eq !>(~["café" "résumé"]) !>(toks))
+  ==
 --

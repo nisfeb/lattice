@@ -4,7 +4,7 @@
 
 // ── pub/core.mjs ───────────────────────────────────────────────────────
 
-const AUDIO_EXTS = new Set(['mp3', 'm4a', 'wav', 'ogg', 'flac', 'opus', 'aac']);
+const AUDIO_EXTS = new Set(['mp3', 'm4a', 'wav', 'ogg', 'oga', 'flac', 'opus', 'aac', 'weba']);
 const VIDEO_EXTS = new Set(['mp4', 'webm', 'mov', 'm4v', 'ogv']);
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'avif', 'bmp']);
 
@@ -177,8 +177,9 @@ function parsePostDoc(body, fallbackTitle, path) {
     i++;
     while (i < lines.length && !lines[i].trim()) i++;
     if (i < lines.length && /^>\s+/.test(lines[i])) {
+      const nextLine = i + 1 < lines.length ? lines[i + 1] : '';
       const subCand = lines[i].replace(/^>\s+/, '').trim();
-      if (subCand.length > 0 && subCand.length <= 220) {
+      if (!nextLine.trim() && subCand.length > 0 && subCand.length <= 220) {
         subtitle = subCand;
         i++;
         while (i < lines.length && !lines[i].trim()) i++;
@@ -233,12 +234,12 @@ function parsePostDoc(body, fallbackTitle, path) {
   };
 }
 
-function composePostMarkdown({ title, subtitle, body }) {
+function composePostMarkdown({ title, subtitle, body, includeHeading = true }) {
   const parts = [];
   const t = String(title || '').trim();
   const s = String(subtitle || '').trim();
   const b = String(body || '').replace(/\r\n?/g, '\n').trim();
-  if (t) parts.push('# ' + t);
+  if (includeHeading && t) parts.push('# ' + t);
   if (s) parts.push('> ' + s.replace(/\n+/g, ' '));
   if (b) parts.push(b);
   return parts.join('\n\n') + '\n';
@@ -835,10 +836,15 @@ async function publishPostWorkflow(apiClient, opts) {
     }
   }
 
-  const md = composePostMarkdown({ title, subtitle: opts.subtitle, body });
+  const md = composePostMarkdown({
+    title,
+    subtitle: opts.subtitle,
+    body,
+    includeHeading: opts.includeHeading !== false,
+  });
   const visibility = ['clearweb', 'shared', 'private'].includes(opts.visibility)
     ? opts.visibility
-    : 'clearweb';
+    : 'private';
   const pageType = opts.type === 'gmi' ? 'gmi' : 'md';
 
   let finalPath = basePath;
@@ -863,7 +869,8 @@ async function publishPostWorkflow(apiClient, opts) {
         saveResult = res;
         break;
       }
-      if (res.status === 409 && idx < candidates.length - 1) continue;
+      const isCollision = res.status === 409 && /\bexists\b/i.test(String(res.error || ''));
+      if (isCollision && idx < candidates.length - 1) continue;
       throw new Error(res.error || `Could not save post (${res.status})`);
     }
   } else {
@@ -1268,6 +1275,15 @@ async function toggleBookmark(url, title) {
       renderMain();
       return;
     }
+    try {
+      const raw = localStorage.latBm;
+      const d = raw ? JSON.parse(raw) : null;
+      const had = Boolean(d && Array.isArray(d.u) && typeof d.t === 'number' && d.t > 0);
+      let list = d && Array.isArray(d.u) ? d.u.slice() : [];
+      if (was) list = list.filter((x) => x !== u);
+      else if (!list.includes(u)) list.push(u);
+      localStorage.latBm = JSON.stringify({ t: had ? d.t : 0, u: list });
+    } catch { /* ignore storage errors */ }
     showToast(was ? 'Removed from Saved' : 'Saved to your reading list', 'ok');
   } finally {
     inFlightBookmarks.delete(u);
@@ -1350,6 +1366,8 @@ function openNewComposer() {
       customPath: false,
       type: 'md',
       title: '',
+      origTitle: '',
+      hasHeading: true,
       subtitle: '',
       body: '',
       visibility: 'clearweb',
@@ -1424,6 +1442,8 @@ async function openEditComposer(path) {
     customPath: true,
     type: r.data.kind === 'gmi' ? 'gmi' : 'md',
     title: parsed.title,
+    origTitle: parsed.title,
+    hasHeading: parsed.hasHeading,
     subtitle: parsed.subtitle,
     body: parsed.hasHeading ? parsed.bodyWithoutHeader : (r.data.body || ''),
     visibility: vis.mode,
@@ -1449,6 +1469,7 @@ async function runPublish(overrideVisibility) {
   c.error = '';
   c.publishedResult = null;
   renderMain();
+  const includeHeading = c.isNew || c.hasHeading !== false || String(c.title || '').trim() !== String(c.origTitle || '').trim();
   try {
     const result = await publishPostWorkflow(apiClient, {
       path: c.customPath ? c.path : defaultPostPath(c.title),
@@ -1456,6 +1477,7 @@ async function runPublish(overrideVisibility) {
       title: c.title,
       subtitle: c.subtitle,
       body: c.body,
+      includeHeading,
       visibility: vis,
       allowComments: c.allowComments,
       initialComments: c.initialComments,
@@ -1465,6 +1487,8 @@ async function runPublish(overrideVisibility) {
       ship: state.our,
     });
     c.isNew = false;
+    c.hasHeading = includeHeading;
+    c.origTitle = c.title;
     c.path = result.path;
     c.customPath = true;
     c.visibility = result.visibility;
@@ -1636,7 +1660,7 @@ async function openReader(target) {
     body,
     mode: d.mode || 'md',
     share: d.own ? 'shared' : 'remote',
-    commentsOpen: d['comments-open'] !== false,
+    commentsOpen: d['comments-open'] === true,
     comments: Array.isArray(d.comments) ? d.comments : [],
     clearweb: (featured && featured.clearweb) || '',
     summary: parsed.excerpt,
@@ -1683,11 +1707,12 @@ async function submitReaderComment() {
   renderMain();
   try {
     const body = new URLSearchParams({ body: text }).toString();
+    const isRemote = !doc.isLocal;
     let url = '';
     if (doc.isLocal && doc.path) {
       url = `${API}/comment?page=${encodeURIComponent(doc.path)}`;
     } else if (doc.ship && doc.path) {
-      url = `${API}/comment-remote?ship=${encodeURIComponent(doc.ship)}&page=${encodeURIComponent(doc.path)}`;
+      url = `${API}/comment-remote?ship=${encodeURIComponent(doc.ship)}&page=${encodeURIComponent(doc.path)}&json=1`;
     } else {
       showToast('Comments are not available on this page.', 'error');
       return;
@@ -1699,13 +1724,28 @@ async function submitReaderComment() {
       headers: { 'content-type': 'application/x-www-form-urlencoded;charset=UTF-8' },
       body,
     });
-    if (resp.ok || resp.status === 303 || resp.type === 'opaqueredirect') {
+    if (isRemote) {
+      let data = null;
+      try { data = await resp.json(); } catch { data = null; }
+      if (resp.ok && data && data.told === true) {
+        doc.comments = [
+          ...(doc.comments || []),
+          { author: state.our || 'you', when: 'just now', body: text, pending: true },
+        ];
+        state.readerCommentText = '';
+        showToast('Comment sent to creator', 'ok');
+      } else if (resp.ok && data && data.told === false) {
+        showToast('Could not reach creator right now. Try again later.', 'error');
+      } else {
+        showToast(`Comment failed (${resp.status})`, 'error');
+      }
+    } else if (resp.ok || resp.status === 303 || resp.type === 'opaqueredirect') {
       doc.comments = [
         ...(doc.comments || []),
-        { author: state.our || 'you', when: 'just now', body: text, pending: !doc.isLocal },
+        { author: state.our || 'you', when: 'just now', body: text, pending: false },
       ];
       state.readerCommentText = '';
-      showToast(doc.isLocal ? 'Comment posted' : 'Comment sent to creator', 'ok');
+      showToast('Comment posted', 'ok');
     } else {
       showToast(`Comment failed (${resp.status})`, 'error');
     }
@@ -1739,7 +1779,7 @@ async function runServerSearch(query, category) {
   } finally {
     if (seq === searchSeq) {
       state.serverSearchBusy = false;
-      renderMain();
+      if (state.view === 'search') renderMain();
     }
   }
 }
@@ -2090,7 +2130,14 @@ function renderSearchView() {
     bookmarks: state.bookmarks,
   });
   const srv = state.serverSearch;
-  if (srv && String(srv.query || '').trim() === state.searchQuery.trim()) {
+  const maxQueryStr = (() => {
+    const raw = state.searchQuery.trim();
+    if (typeof TextEncoder !== 'function') return raw.slice(0, 256);
+    const bytes = new TextEncoder().encode(raw);
+    if (bytes.length <= 256) return raw;
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes.slice(0, 256)).replace(/\uFFFD+$/, '').trim();
+  })();
+  if (srv && String(srv.query || '').trim() === maxQueryStr) {
     const qTerms = tokenizeQuery(state.searchQuery);
     const matchesAllTerms = (haystack) => {
       if (!qTerms.length) return false;
@@ -2435,7 +2482,7 @@ function renderReaderView() {
                 <div class="pub-comment-item">
                   <div class="pub-comment-head">
                     <strong>${escHtml(cm.author || 'Reader')}</strong>
-                    <span class="pub-muted">${escHtml(cm.pending ? 'sent' : (cm.when || ''))}</span>
+                    <span class="pub-muted">${escHtml(cm.pending ? 'sent' : formatCommentWhen(cm.when))}</span>
                   </div>
                   <p>${escHtml(cm.body || '')}</p>
                 </div>
@@ -2446,6 +2493,13 @@ function renderReaderView() {
       ` : ''}
     </article>
   `;
+}
+
+function formatCommentWhen(when) {
+  if (typeof when === 'number' && Number.isFinite(when) && when > 0) {
+    try { return new Date(when).toLocaleString(); } catch { return ''; }
+  }
+  return String(when || '');
 }
 
 function stripLeadingTitle(body, title, subtitle) {
@@ -2886,7 +2940,15 @@ function renderModalHost() {
   }
   const confirmBtn = $('#modal-confirm-btn', modalHostEl);
   if (confirmBtn && state.modal && typeof state.modal.onConfirm === 'function') {
-    confirmBtn.addEventListener('click', () => state.modal.onConfirm());
+    confirmBtn.addEventListener('click', async () => {
+      if (confirmBtn.disabled) return;
+      confirmBtn.disabled = true;
+      try {
+        await state.modal.onConfirm();
+      } finally {
+        if (confirmBtn.isConnected) confirmBtn.disabled = false;
+      }
+    });
   }
 }
 

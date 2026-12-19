@@ -141,7 +141,7 @@
   =/  c=@t  (crip (cass (trip (end [3 32] cat))))
   ?:  |(=(c '') =(c 'all'))  ''
   c
-::  +is-word-char: letters, digits, tilde, hyphen, underscore.
+::  +is-word-char: letters, digits, tilde, hyphen, underscore, or UTF-8 non-ASCII byte.
 ++  is-word-char
   |=  c=@tD
   ^-  ?
@@ -150,6 +150,7 @@
       =(c '~')
       =(c '-')
       =(c '_')
+      (gte c 0x80)
   ==
 ::  +tokenize: lowercase query into bounded list of non-empty terms.
 ++  tokenize

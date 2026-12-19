@@ -88,6 +88,8 @@ const FIXED_NOW = new Date('2026-12-18T22:15:30Z');
   const cfg = { bucket: 'media', region: 'auto', publicUrlBase: '' };
   const got = s3Mod.s3PresignPut({ creds, cfg, key: 'lattice/deadbeef.mp3', contentType: 'audio/mpeg', now: FIXED_NOW });
   const want = refSigV4({ ...creds, ...cfg, key: 'lattice/deadbeef.mp3', contentType: 'audio/mpeg', now: FIXED_NOW });
+  const LITERAL_INF_URL = 'https://portal.infinitum.systems/s3/media/lattice/deadbeef.mp3?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAINF%2F20261218%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=20261218T221530Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature=db32d1268eed08fc5bece5d90cc00bb9b6db93e13e07aa6f5ff9708fd4a3d8c0';
+  check.eq('Infinitum /s3 path-prefix presigned URL matches independent literal vector', got.url, LITERAL_INF_URL);
   check.eq('Infinitum /s3 path-prefix presigned URL matches', got.url, want);
   check.eq('Infinitum public URL keeps /s3/media prefix', got.publicUrl, 'https://portal.infinitum.systems/s3/media/lattice/deadbeef.mp3');
   check.eq('non-DO headers carry only Content-Type', Object.keys(got.headers).sort().join(','), 'Content-Type');
@@ -390,6 +392,25 @@ const mkFile = (name, bytes, type = '') => ({
   check.eq('bulk-cancel: confirm called once', h.confirmCalls.length, 1);
   check.eq('bulk-cancel: zero S3 PUTs after cancel', h.s3Puts.length, 0);
   check.eq('bulk-cancel: status says upload cancelled', h.els.upmsg.textContent, 'upload cancelled');
+}
+
+// Case 9b: Folder upload or non-media binary file asks public-link consent
+{
+  const hFolder = makeHarness({ storage: INF_STORAGE, confirm: () => false });
+  await hFolder.uploadItems([
+    { file: mkFile('note.md', '# Note\n'), rel: 'notes/note.md' },
+    { file: mkFile('taxes.pdf', new Uint8Array(8)), rel: 'notes/taxes.pdf' },
+  ], { fromFolder: true });
+  check.eq('folder-consent: confirm called once', hFolder.confirmCalls.length, 1);
+  check('folder-consent: warns files may be readable by anyone with the link',
+    /readable by anyone with the link/i.test(hFolder.confirmCalls[0]), hFolder.confirmCalls[0]);
+  check.eq('folder-consent: S3 upload cancelled while text page still saves', hFolder.s3Puts.length, 0);
+  check.eq('folder-consent: note.md saved', hFolder.batches[0].payload[0].name, 'notes/note');
+
+  const hNonMedia = makeHarness({ storage: INF_STORAGE, confirm: () => false });
+  await hNonMedia.uploadItems([{ file: mkFile('id_rsa', new Uint8Array(8)), rel: 'id_rsa' }]);
+  check.eq('nonmedia-consent: confirm called once for single non-media binary', hNonMedia.confirmCalls.length, 1);
+  check.eq('nonmedia-consent: zero S3 PUTs when cancelled', hNonMedia.s3Puts.length, 0);
 }
 
 // Case 10: Network/CORS failure message mentions CORS; batch failure notes already-uploaded S3 object

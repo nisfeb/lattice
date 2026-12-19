@@ -24,6 +24,34 @@
   var SCRIPT_URL = '/apps/grubbery/trinity-bar.js';
   var CSS_URL = '/apps/grubbery/trinity-bar.css';
   var DEFINE_TIMEOUT_MS = 8000;
+  var PROBE_FAIL_KEY = 'latGtbProbeFail';
+  var PROBE_FAIL_TTL_MS = 300000;
+
+  function readProbeFail(win) {
+    try {
+      var raw = win && win.sessionStorage && win.sessionStorage.getItem(PROBE_FAIL_KEY);
+      if (!raw) return null;
+      var parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.t === 'number' && Date.now() - parsed.t < PROBE_FAIL_TTL_MS) {
+        return parsed.reason || 'not-javascript';
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function writeProbeFail(win, reason) {
+    try {
+      if (win && win.sessionStorage) {
+        win.sessionStorage.setItem(PROBE_FAIL_KEY, JSON.stringify({ t: Date.now(), reason: reason || 'not-javascript' }));
+      }
+    } catch (e) {}
+  }
+
+  function clearProbeFail(win) {
+    try {
+      if (win && win.sessionStorage) win.sessionStorage.removeItem(PROBE_FAIL_KEY);
+    } catch (e) {}
+  }
 
   function isHosted(win, doc) {
     win = win || root;
@@ -443,33 +471,46 @@
 
         var existingScript = doc.querySelector && doc.querySelector('script[data-lat-gtb]');
         if (!existingScript && typeof win.fetch === 'function') {
-          win.fetch(scriptUrl, { credentials: 'same-origin' }).then(function (res) {
+          var cachedFail = readProbeFail(win);
+          if (cachedFail) {
+            hardFailed = true;
+            settle(false, cachedFail, false);
+            return;
+          }
+          var probe = function (method) {
+            return win.fetch(scriptUrl, { method: method, credentials: 'same-origin' });
+          };
+          var handleProbe = function (res, method) {
             if (state.unmounted || hardFailed) return;
+            if (method === 'HEAD' && res && res.status === 405) {
+              return probe('GET').then(function (r2) { return handleProbe(r2, 'GET'); });
+            }
             var ct = res && res.headers && typeof res.headers.get === 'function'
               ? (res.headers.get('content-type') || '')
               : '';
+            if (res && res.body && typeof res.body.cancel === 'function') {
+              try { res.body.cancel().catch(function () {}); } catch (e) {}
+            }
             if (!res || !res.ok) {
-              if (res && res.body && typeof res.body.cancel === 'function') {
-                try { res.body.cancel().catch(function () {}); } catch (e) {}
-              }
+              writeProbeFail(win, 'load-error');
               hardFailed = true;
               settle(false, 'load-error', false);
               return;
             }
             if (!/\b(?:java|ecma)script\b/i.test(ct)) {
-              if (res.body && typeof res.body.cancel === 'function') {
-                try { res.body.cancel().catch(function () {}); } catch (e) {}
-              }
+              writeProbeFail(win, 'not-javascript');
               hardFailed = true;
               settle(false, 'not-javascript', false);
               return;
             }
-            if (res.body && typeof res.body.cancel === 'function') {
-              try { res.body.cancel().catch(function () {}); } catch (e) {}
-            }
+            clearProbeFail(win);
             injectTags();
+          };
+          probe('HEAD').then(function (res) {
+            return handleProbe(res, 'HEAD');
           }, function () {
             if (state.unmounted || hardFailed) return;
+            writeProbeFail(win, 'load-error');
             hardFailed = true;
             settle(false, 'load-error', false);
           });

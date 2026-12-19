@@ -6726,7 +6726,8 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     dirty = false;
     clearTimeout(autoTimer);
     selectFolder(path);
-    if (preview && nodes.some((n) => n.page && n.path === path + '/index')) {
+    const idxNode = nodes.find((n) => n.page && n.path === path + '/index');
+    if (preview && idxNode && (idxNode.kind === 'index' || idxNode.kind === 'html')) {
       const was = !!(activeTab && activeTab.read);
       setRead(true);
       if (was) refreshPreview();
@@ -9073,6 +9074,9 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     return d > 0 && d < leaf.length - 1 ? leaf.slice(d + 1).toLowerCase() : '';
   };
   const mdMediaKind = (u) => {
+    const lc = mdUnesc(u).trim().toLowerCase();
+    if (lc.endsWith('#audio')) return 'audio';
+    if (lc.endsWith('#video')) return 'video';
     const e = mdUrlExt(u);
     if (MD_AUDIO_EXT.has(e)) return 'audio';
     if (MD_VIDEO_EXT.has(e)) return 'video';
@@ -9098,7 +9102,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
       if (h && sameOrigin(u) && routeUrl(u)) return tag('<a href="' + h + '">') + (alt || h) + '</a>';
       if (!h) return m;
       if (mk === 'audio') return tag('<audio controls preload="metadata" src="' + h + '"></audio>');
-      if (mk === 'video') return tag('<video controls preload="metadata" src="' + h + '"></video>');
+      if (mk === 'video') return tag('<video controls playsinline preload="metadata" src="' + h + '"></video>');
       return tag('<img alt="' + alt + '" src="' + h + '">');
     });
     s = s.replace(LINK_RE, (m, txt, u) => {
@@ -9579,7 +9583,8 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     if (document.hidden) return;
     if (previewHidden()) return;
     if (curFolder && !current) {
-      if (nodes.some((n) => n.page && n.path === curFolder + '/index')) {
+      const idxNode = nodes.find((n) => n.page && n.path === curFolder + '/index');
+      if (idxNode && (idxNode.kind === 'index' || idxNode.kind === 'html')) {
         fitCur = null; prev.style.minHeight = '';
         prevUrl(api + '/f/' + curFolder + '/index?preview=1&t=' + Date.now());
       } else {
@@ -11198,7 +11203,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     upFill.style.width = Math.round(done * 100 / Math.max(total, 1)) + '%';
   };
 
-  async function uploadItems(items) {
+  async function uploadItems(items, opts = {}) {
     if (degraded || offCount) {
       upShow();
       upMsg.textContent = 'offline — uploads need the ship (queued edits will sync first)';
@@ -11266,9 +11271,16 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     if (activeS3.length) {
       const s3BytesTotal = activeS3.reduce((acc, it) => acc + (it.file && typeof it.file.size === 'number' ? it.file.size : 0), 0);
       const bulkWarn = activeS3.length > 25 || (activeS3.length > 1 && s3BytesTotal > 100 * 1024 * 1024);
-      if (bulkWarn && typeof confirm === 'function') {
+      const fromFolder = !!opts.fromFolder || activeS3.some((it) => String(it.rel || '').includes('/'));
+      const hasNonMedia = activeS3.some((it) => s3MediaKind(it.filename) === 'file');
+      if ((bulkWarn || fromFolder || hasNonMedia) && typeof confirm === 'function') {
         const sizeNote = s3BytesTotal ? ' (' + s3FormatBytes(s3BytesTotal) + ')' : '';
-        if (!confirm(`Upload ${activeS3.length} media/binary files${sizeNote} to your S3 bucket?`)) {
+        const names = activeS3.slice(0, 4).map((it) => it.filename).join(', ')
+          + (activeS3.length > 4 ? `, and ${activeS3.length - 4} more` : '');
+        const what = activeS3.length === 1
+          ? `Upload "${activeS3[0].filename}"${sizeNote}`
+          : `Upload ${activeS3.length} non-page files${sizeNote} (${names})`;
+        if (!confirm(`${what} to your S3 bucket? Files uploaded to S3 may be readable by anyone with the link.`)) {
           if (!textList.length) {
             upMsg.textContent = 'upload cancelled';
             return;
@@ -11390,7 +11402,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
       const picked = await window.__TAURI__.core.invoke('pick_upload',
         { dir, exts: Object.keys(EXT_KIND) });
       if (picked.length)
-        uploadItems(picked.map((p) => ({ file: { text: async () => p.text }, rel: p.rel })));
+        uploadItems(picked.map((p) => ({ file: { text: async () => p.text }, rel: p.rel })), { fromFolder: !!dir });
     } catch (e) {
       upShow(); upMsg.textContent = ''; upErr.textContent = 'native picker failed: ' + e;
     }
@@ -11403,7 +11415,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   };
   $('dpick').onchange = () => {
     const f = $('dpick');
-    if (f.files.length) { const items = fromFileList(f.files); f.value = ''; uploadItems(items); }
+    if (f.files.length) { const items = fromFileList(f.files); f.value = ''; uploadItems(items, { fromFolder: true }); }
   };
 
   let upMenuEl = null;
@@ -11518,11 +11530,15 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     if (!its || !its.length) return;
     const out = [];
     const ps = [];
+    let droppedDir = false;
     for (const it of its) {
       const en = it.webkitGetAsEntry && it.webkitGetAsEntry();
-      if (en) ps.push(walkEntry(en, '', out));
+      if (en) {
+        if (en.isDirectory) droppedDir = true;
+        ps.push(walkEntry(en, '', out));
+      }
     }
-    Promise.all(ps).then(() => { if (out.length) uploadItems(out); });
+    Promise.all(ps).then(() => { if (out.length) uploadItems(out, { fromFolder: droppedDir }); });
   });
 
 // ── src/71-latex.js ───────────────────────────────────────────────────────

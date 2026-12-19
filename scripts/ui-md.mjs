@@ -406,9 +406,11 @@ eqj('a line past the end', taskToggle('- [ ] a', 3, true), null);
 console.log('audio and video embeds');
 setOutside(false);
 has('same-origin mp3 embeds audio controls', '![song.mp3](/files/song.mp3)', '<audio controls preload="metadata" src="/files/song.mp3"></audio>');
-has('same-origin mp4 embeds video controls', '![clip.mp4](/files/clip.mp4)', '<video controls preload="metadata" src="/files/clip.mp4"></video>');
+has('same-origin mp4 embeds video controls', '![clip.mp4](/files/clip.mp4)', '<video controls playsinline preload="metadata" src="/files/clip.mp4"></video>');
 has('uppercase extension with ?data embeds audio', '![s](/files/SONG.MP3?data)', '<audio controls preload="metadata" src="/files/SONG.MP3?data"></audio>');
 has('fragment on audio url still embeds audio', '![s](/files/s.ogg#t=10)', '<audio controls preload="metadata" src="/files/s.ogg#t=10"></audio>');
+has('same-origin #audio hint embeds audio', '![ep](/files/signed#audio)', '<audio controls preload="metadata" src="/files/signed#audio"></audio>');
+has('same-origin #video hint embeds video', '![vid](/files/signed#video)', '<video controls playsinline preload="metadata" src="/files/signed#video"></video>');
 hasnt('remote audio is blocked by default', '![song](https://cdn.example/s.mp3)', '<audio');
 hasnt('protocol-relative //evil/s.mp3 is blocked by default', '![x](//evil.example/s.mp3)', '<audio');
 has('remote audio shows audio placeholder by default', '![song](https://cdn.example/s.mp3)', '[audio from another site: song]');
@@ -418,7 +420,11 @@ setOutside(true);
 has('remote audio embeds when outside content is allowed', '![song](https://cdn.example/lattice/abc.mp3)',
   '<audio controls preload="metadata" src="https://cdn.example/lattice/abc.mp3"></audio>');
 has('remote video with query embeds when outside content is allowed', '![clip](https://cdn.example/lattice/abc.webm?v=1)',
-  '<video controls preload="metadata" src="https://cdn.example/lattice/abc.webm?v=1"></video>');
+  '<video controls playsinline preload="metadata" src="https://cdn.example/lattice/abc.webm?v=1"></video>');
+has('remote #audio hint embeds audio when outside is allowed', '![ep](https://s3.example/obj/abc?sig=1#audio)',
+  '<audio controls preload="metadata" src="https://s3.example/obj/abc?sig=1#audio"></audio>');
+has('remote #video hint embeds video when outside is allowed', '![reel](https://s3.example/obj/xyz?sig=1#video)',
+  '<video controls playsinline preload="metadata" src="https://s3.example/obj/xyz?sig=1#video"></video>');
 has('bare host ending in .mp3 stays img', '![h](https://example.mp3)', '<img alt="h" src="https://example.mp3">');
 has('folder with .mp3 in path stays img', '![f](https://example.com/a.mp3/file)', '<img alt="f" src="https://example.com/a.mp3/file">');
 has('dotfile /.mp3 stays img', '![d](/.mp3)', '<img alt="d" src="/.mp3">');

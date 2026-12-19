@@ -485,33 +485,57 @@ function makeEnv(opts = {}) {
 }
 {
   const htmlFallback = makeEnv();
-  htmlFallback.win.fetch = async () => ({
-    ok: true,
-    headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'text/html' : null) },
-  });
+  let probeMethods = [];
+  const sess = new Map();
+  htmlFallback.win.sessionStorage = {
+    getItem: (k) => (sess.has(k) ? sess.get(k) : null),
+    setItem: (k, v) => sess.set(k, String(v)),
+    removeItem: (k) => sess.delete(k),
+  };
+  htmlFallback.win.fetch = async (url, init) => {
+    probeMethods.push(init && init.method);
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'text/html' : null) },
+    };
+  };
   const ctrl = htmlFallback.api.createController({ window: htmlFallback.win, document: htmlFallback.doc, timeoutMs: 200 });
   const ok = await ctrl.mount();
   check('HTTP 200 text/html fallback on trinity-bar.js skips script injection without SyntaxError',
     ok === false
+      && probeMethods[0] === 'HEAD'
       && ctrl.state().status === 'fallback'
       && ctrl.state().reason === 'not-javascript'
       && !htmlFallback.head.querySelector('script[data-lat-gtb]')
       && !htmlFallback.head.querySelector('link[data-lat-gtb]')
       && htmlFallback.doc.getElementById('gtb-host').hidden === true);
+  // Second mount in same session hits sessionStorage negative cache without another fetch
+  const ctrl2 = htmlFallback.api.createController({ window: htmlFallback.win, document: htmlFallback.doc, timeoutMs: 200 });
+  const ok2 = await ctrl2.mount();
+  check('cached probe failure skips redundant fetch on subsequent navigation',
+    ok2 === false && probeMethods.length === 1 && ctrl2.state().reason === 'not-javascript');
 }
 {
   const jsOk = makeEnv();
-  jsOk.win.fetch = async () => ({
-    ok: true,
-    headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/javascript; charset=utf-8' : null) },
-  });
+  let calls = 0;
+  jsOk.win.fetch = async (url, init) => {
+    calls++;
+    if (init && init.method === 'HEAD') return { ok: false, status: 405, headers: { get: () => null } };
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/javascript; charset=utf-8' : null) },
+    };
+  };
   const ctrl = jsOk.api.createController({ window: jsOk.win, document: jsOk.doc, timeoutMs: 200 });
   const mountP = ctrl.mount();
   await new Promise((r) => setTimeout(r, 15));
   jsOk.win.customElements.define('grubbery-topbar', class {});
   const ok = await mountP;
-  check('HTTP 200 application/javascript probe proceeds to inject tags and mount topbar',
+  check('HEAD 405 falls back to GET and HTTP 200 application/javascript mounts topbar',
     ok === true
+      && calls === 2
       && ctrl.state().status === 'mounted'
       && !!jsOk.head.querySelector('script[data-lat-gtb]')
       && jsOk.doc.getElementById('gtb-host').hidden === false);
@@ -553,10 +577,11 @@ function makeEnv(opts = {}) {
   check('skills.js tightens .skb buttons on desktop fine pointer',
     /@media\s*\(pointer:\s*fine\)\s*and\s*\(min-width:\s*821px\)[\s\S]*?#skwrap \.skb\s*\{[^}]*padding:\s*3px 8px/.test(skillsJs));
 
-  check('rune.html mounts #gtb-host, loads topbar.js, offsets canvas with 0px fallback, and tightens desktop status buttons',
+  check('rune.html mounts #gtb-host, loads topbar.js, offsets canvas and a11y mirror with 0px fallback, and tightens desktop status buttons',
     runeHtml.includes('<div id="gtb-host" class="gtb-host" hidden></div>')
       && runeHtml.includes('<script src="/apps/lattice/app/topbar.js" defer></script>')
       && /body\.has-gtb canvas\{top:var\(--gtb-top,0px\)!important;height:calc\(100% - var\(--gtb-top,0px\)\)!important\}/.test(runeHtml)
+      && /body\.has-gtb \[data-rune-a11y\]\{top:var\(--gtb-top,0px\)!important\}/.test(runeHtml)
       && /@media\(pointer:fine\)\s*and\s*\(min-width:821px\)\{#status button,#status a\{padding:4px 10px/.test(runeHtml));
 
   check('forum-css tightens .btn on desktop fine pointer while preserving touch padding',

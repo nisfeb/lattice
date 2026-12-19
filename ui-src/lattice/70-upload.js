@@ -12,7 +12,7 @@
     upFill.style.width = Math.round(done * 100 / Math.max(total, 1)) + '%';
   };
 
-  async function uploadItems(items) {
+  async function uploadItems(items, opts = {}) {
     if (degraded || offCount) {
       upShow();
       upMsg.textContent = 'offline — uploads need the ship (queued edits will sync first)';
@@ -90,9 +90,16 @@
     if (activeS3.length) {
       const s3BytesTotal = activeS3.reduce((acc, it) => acc + (it.file && typeof it.file.size === 'number' ? it.file.size : 0), 0);
       const bulkWarn = activeS3.length > 25 || (activeS3.length > 1 && s3BytesTotal > 100 * 1024 * 1024);
-      if (bulkWarn && typeof confirm === 'function') {
+      const fromFolder = !!opts.fromFolder || activeS3.some((it) => String(it.rel || '').includes('/'));
+      const hasNonMedia = activeS3.some((it) => s3MediaKind(it.filename) === 'file');
+      if ((bulkWarn || fromFolder || hasNonMedia) && typeof confirm === 'function') {
         const sizeNote = s3BytesTotal ? ' (' + s3FormatBytes(s3BytesTotal) + ')' : '';
-        if (!confirm(`Upload ${activeS3.length} media/binary files${sizeNote} to your S3 bucket?`)) {
+        const names = activeS3.slice(0, 4).map((it) => it.filename).join(', ')
+          + (activeS3.length > 4 ? `, and ${activeS3.length - 4} more` : '');
+        const what = activeS3.length === 1
+          ? `Upload "${activeS3[0].filename}"${sizeNote}`
+          : `Upload ${activeS3.length} non-page files${sizeNote} (${names})`;
+        if (!confirm(`${what} to your S3 bucket? Files uploaded to S3 may be readable by anyone with the link.`)) {
           if (!textList.length) {
             upMsg.textContent = 'upload cancelled';
             return;
@@ -239,7 +246,7 @@
       const picked = await window.__TAURI__.core.invoke('pick_upload',
         { dir, exts: Object.keys(EXT_KIND) });
       if (picked.length)
-        uploadItems(picked.map((p) => ({ file: { text: async () => p.text }, rel: p.rel })));
+        uploadItems(picked.map((p) => ({ file: { text: async () => p.text }, rel: p.rel })), { fromFolder: !!dir });
     } catch (e) {
       upShow(); upMsg.textContent = ''; upErr.textContent = 'native picker failed: ' + e;
     }
@@ -252,7 +259,7 @@
   };
   $('dpick').onchange = () => {
     const f = $('dpick');
-    if (f.files.length) { const items = fromFileList(f.files); f.value = ''; uploadItems(items); }
+    if (f.files.length) { const items = fromFileList(f.files); f.value = ''; uploadItems(items, { fromFolder: true }); }
   };
 
   // single Upload button popover: chooses files or a whole folder
@@ -376,9 +383,13 @@
     if (!its || !its.length) return;
     const out = [];
     const ps = [];
+    let droppedDir = false;
     for (const it of its) {
       const en = it.webkitGetAsEntry && it.webkitGetAsEntry();
-      if (en) ps.push(walkEntry(en, '', out));
+      if (en) {
+        if (en.isDirectory) droppedDir = true;
+        ps.push(walkEntry(en, '', out));
+      }
     }
-    Promise.all(ps).then(() => { if (out.length) uploadItems(out); });
+    Promise.all(ps).then(() => { if (out.length) uploadItems(out, { fromFolder: droppedDir }); });
   });

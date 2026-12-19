@@ -451,7 +451,8 @@
     if (document.hidden) return;
     if (previewHidden()) return;
     if (curFolder && !current) {
-      if (nodes.some((n) => n.page && n.path === curFolder + '/index')) {
+      const idxNode = nodes.find((n) => n.page && n.path === curFolder + '/index');
+      if (idxNode && (idxNode.kind === 'index' || idxNode.kind === 'html')) {
         fitCur = null; prev.style.minHeight = '';
         prevUrl(api + '/f/' + curFolder + '/index?preview=1&t=' + Date.now());
       } else {

@@ -4906,7 +4906,7 @@
         %-  pairs:enjs:format
         :~  ['id' s+id]
             ['author' s+(scot %p author.c)]
-            ['when' s+(scot %da when.c)]
+            ['when' (numb:enjs:format (rise-da-ms when.c))]
             ['body' s+body.c]
         ==
     ==
@@ -5103,6 +5103,9 @@
     ::  reader with {"ok":true,"sent":told}.
     ::  `sent` carries the body back, so the reader shows it as pending
     ::  until the page's public thread has it (+thread-html)
+    ?:  =([~ '1'] (~(get by args) 'json'))
+      %+  send-json  eyre-id
+      (pairs:enjs:format ~[['ok' b+&] ['told' b+told]])
     %+  send-see-other  eyre-id
     ;:  weld
       "/apps/lattice?url="
@@ -19775,10 +19778,35 @@
     preview-link-bridge
   =/  body=@t
     ?.  &(preview ?=(%html vmode))  p.res
-    (rap 3 ~[p.res theme-tag preview-scrollbar-css link-bridge])
+    =/  themed=@t  (insert-after-head p.res theme-tag)
+    (rap 3 ~[themed preview-scrollbar-css link-bridge])
   ?:  &(eg ?=(%html vmode))  (send-sandboxed eyre-id (mime-of vmode) body)
   ?:  eg  (send-typed eyre-id 'text/plain; charset=utf-8' 'no-cache' body)
   (send-typed eyre-id (mime-of vmode) 'no-cache' body)
+::  +insert-after-head: place a theme <style> tag right after the opening
+::  <head> tag so it cascades before the page's own styles, matching
+::  +render-clearweb. Falls back to appending when no <head> tag exists.
+++  insert-after-head
+  |=  [doc=@t tag=@t]
+  ^-  @t
+  ?:  =('' tag)  doc
+  =/  raw=tape  (trip doc)
+  =/  low=tape  (cass raw)
+  =/  idx=(unit @ud)  (find "<head" low)
+  ?~  idx  (rap 3 ~[doc tag])
+  =/  after=tape  (slag (add u.idx 5) low)
+  ?~  after  (rap 3 ~[doc tag])
+  ?.  ?|  =(i.after '>')
+          =(i.after ' ')
+          =(i.after '\09')
+          =(i.after '\0a')
+          =(i.after '\0d')
+      ==
+    (rap 3 ~[doc tag])
+  =/  end-rel=(unit @ud)  (find ">" after)
+  ?~  end-rel  (rap 3 ~[doc tag])
+  =/  pos=@ud  (add (add u.idx 6) u.end-rel)
+  (crip :(weld (scag pos raw) (trip tag) (slag pos raw)))
 ++  preview-scrollbar-css
   ^-  @t
   %+  rap  3

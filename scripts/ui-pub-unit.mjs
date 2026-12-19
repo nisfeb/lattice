@@ -107,6 +107,8 @@ await test('mediaKindOfUrl classifies audio, video, image, and #audio/#video has
   assert.equal(mediaKindOfUrl('https://cdn.example.com/ep1.mp3?sig=abc'), 'audio');
   assert.equal(mediaKindOfUrl('https://cdn.example.com/voice.m4a#t=10'), 'audio');
   assert.equal(mediaKindOfUrl('https://cdn.example.com/track.ogg'), 'audio');
+  assert.equal(mediaKindOfUrl('https://cdn.example.com/voice.oga'), 'audio');
+  assert.equal(mediaKindOfUrl('https://cdn.example.com/clip.weba'), 'audio');
   assert.equal(mediaKindOfUrl('https://s3.example.com/signed-object#audio'), 'audio');
   assert.equal(mediaKindOfUrl('https://cdn.example.com/demo.mp4?dl=1'), 'video');
   assert.equal(mediaKindOfUrl('https://cdn.example.com/clip.webm'), 'video');
@@ -427,6 +429,42 @@ await test('built pub.js boots deterministically in a minimal DOM and renders cu
   assert.match(mainHtml, /Featured Creators/, 'renders Featured Creators section');
   assert.match(mainHtml, /Welcome to Lattice/, 'renders featured story card');
   assert.match(mainHtml, /\+ Start a post/, 'renders 1-click write CTA');
+});
+
+await test('review fixes: multi-line blockquote preserved, heading optional, invalid visibility defaults private, non-collision 409 does not retry', async () => {
+  const multiBq = parsePostDoc('# Title\n\n> Line one\n> Line two\n\nBody text.', '', 'posts/bq');
+  assert.equal(multiBq.subtitle, '', 'multi-line blockquote is not split into subtitle');
+  assert.match(multiBq.bodyWithoutHeader, /^> Line one\n> Line two/, 'multi-line blockquote remains in body');
+
+  const noH1 = composePostMarkdown({ title: 'Untitled', subtitle: '', body: 'Plain paragraph.', includeHeading: false });
+  assert.equal(noH1, 'Plain paragraph.\n', 'includeHeading=false does not prepend # heading');
+
+  let shareSeen = '';
+  const mockPriv = {
+    async savePage() { return { ok: true, status: 200, rev: 1 }; },
+    async setShare(arg) { shareSeen = arg.mode; return { ok: true, status: 200 }; },
+    async setComments() { return { ok: true, status: 200 }; },
+  };
+  await publishPostWorkflow(mockPriv, {
+    path: 'posts/priv-test',
+    title: 'Priv',
+    body: 'Body',
+    visibility: 'bogus-mode',
+    isNew: true,
+  });
+  assert.equal(shareSeen, 'private', 'invalid visibility falls back to private, not clearweb');
+
+  let saveCalls = 0;
+  const mock409 = {
+    async savePage() { saveCalls++; return { ok: false, status: 409, error: 'stale revision conflict' }; },
+    async setShare() { return { ok: true, status: 200 }; },
+    async setComments() { return { ok: true, status: 200 }; },
+  };
+  await assert.rejects(
+    () => publishPostWorkflow(mock409, { path: 'posts/conflict', title: 'Conflict', body: 'Body', visibility: 'private', isNew: true }),
+    /stale revision conflict/
+  );
+  assert.equal(saveCalls, 1, 'non-collision 409 does not retry slugs');
 });
 
 console.log(`ui-pub-unit: ${passed} passed, 0 failed`);

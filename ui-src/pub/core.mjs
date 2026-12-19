@@ -2,7 +2,7 @@
 // Lattice publishing and discovery front-end (/apps/lattice/pub).
 // Imported directly by fast Node unit tests and bundled into ui-app/pub.js.
 
-export const AUDIO_EXTS = new Set(['mp3', 'm4a', 'wav', 'ogg', 'flac', 'opus', 'aac']);
+export const AUDIO_EXTS = new Set(['mp3', 'm4a', 'wav', 'ogg', 'oga', 'flac', 'opus', 'aac', 'weba']);
 export const VIDEO_EXTS = new Set(['mp4', 'webm', 'mov', 'm4v', 'ogv']);
 export const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'avif', 'bmp']);
 
@@ -181,8 +181,11 @@ export function parsePostDoc(body, fallbackTitle, path) {
     i++;
     while (i < lines.length && !lines[i].trim()) i++;
     if (i < lines.length && /^>\s+/.test(lines[i])) {
+      // Only treat a single-line blockquote (followed by blank line or EOF) as a subtitle,
+      // so multi-line blockquotes stay intact inside the body.
+      const nextLine = i + 1 < lines.length ? lines[i + 1] : '';
       const subCand = lines[i].replace(/^>\s+/, '').trim();
-      if (subCand.length > 0 && subCand.length <= 220) {
+      if (!nextLine.trim() && subCand.length > 0 && subCand.length <= 220) {
         subtitle = subCand;
         i++;
         while (i < lines.length && !lines[i].trim()) i++;
@@ -237,12 +240,12 @@ export function parsePostDoc(body, fallbackTitle, path) {
   };
 }
 
-export function composePostMarkdown({ title, subtitle, body }) {
+export function composePostMarkdown({ title, subtitle, body, includeHeading = true }) {
   const parts = [];
   const t = String(title || '').trim();
   const s = String(subtitle || '').trim();
   const b = String(body || '').replace(/\r\n?/g, '\n').trim();
-  if (t) parts.push('# ' + t);
+  if (includeHeading && t) parts.push('# ' + t);
   if (s) parts.push('> ' + s.replace(/\n+/g, ' '));
   if (b) parts.push(b);
   return parts.join('\n\n') + '\n';
@@ -855,10 +858,15 @@ export async function publishPostWorkflow(apiClient, opts) {
     }
   }
 
-  const md = composePostMarkdown({ title, subtitle: opts.subtitle, body });
+  const md = composePostMarkdown({
+    title,
+    subtitle: opts.subtitle,
+    body,
+    includeHeading: opts.includeHeading !== false,
+  });
   const visibility = ['clearweb', 'shared', 'private'].includes(opts.visibility)
     ? opts.visibility
-    : 'clearweb';
+    : 'private';
   const pageType = opts.type === 'gmi' ? 'gmi' : 'md';
 
   let finalPath = basePath;
@@ -884,7 +892,8 @@ export async function publishPostWorkflow(apiClient, opts) {
         saveResult = res;
         break;
       }
-      if (res.status === 409 && idx < candidates.length - 1) continue;
+      const isCollision = res.status === 409 && /\bexists\b/i.test(String(res.error || ''));
+      if (isCollision && idx < candidates.length - 1) continue;
       throw new Error(res.error || `Could not save post (${res.status})`);
     }
   } else {

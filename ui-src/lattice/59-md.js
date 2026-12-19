@@ -147,6 +147,9 @@
     return d > 0 && d < leaf.length - 1 ? leaf.slice(d + 1).toLowerCase() : '';
   };
   const mdMediaKind = (u) => {
+    const lc = mdUnesc(u).trim().toLowerCase();
+    if (lc.endsWith('#audio')) return 'audio';
+    if (lc.endsWith('#video')) return 'video';
     const e = mdUrlExt(u);
     if (MD_AUDIO_EXT.has(e)) return 'audio';
     if (MD_VIDEO_EXT.has(e)) return 'video';
@@ -179,7 +182,7 @@
       if (h && sameOrigin(u) && routeUrl(u)) return tag('<a href="' + h + '">') + (alt || h) + '</a>';
       if (!h) return m;
       if (mk === 'audio') return tag('<audio controls preload="metadata" src="' + h + '"></audio>');
-      if (mk === 'video') return tag('<video controls preload="metadata" src="' + h + '"></video>');
+      if (mk === 'video') return tag('<video controls playsinline preload="metadata" src="' + h + '"></video>');
       return tag('<img alt="' + alt + '" src="' + h + '">');
     });
     s = s.replace(LINK_RE, (m, txt, u) => {
