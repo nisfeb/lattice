@@ -32,10 +32,26 @@ printf 'urbauth-~zod=test' > "$T/home/.config/lattice-fs/desktop/cookie-http_3a_
 printf '{"url":"http://127.0.0.1:%s","mounts":[],"ship":"","queue_key":"","backups":[]}' "$PORT" \
   > "$T/home/.config/org.lattice.desktop/config.json"
 
+cat > "$T/probe.js" <<'JS'
+(function () {
+  var go = function () {
+    if (location.pathname.indexOf('manager.html') < 0 || location.hash !== '#connection') return;
+    if (window.__bridgeCheckClosed) return;
+    window.__bridgeCheckClosed = true;
+    setTimeout(function () {
+      var b = document.getElementById('close');
+      if (b) b.click();
+    }, 500);
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', go);
+  else go();
+})();
+JS
+
 echo "==> lattice desktop against a stub ship on 127.0.0.1:$PORT"
 # the XDG dirs too: CI runners set XDG_CONFIG_HOME, which outranks HOME
 ( export HOME="$T/home" XDG_CONFIG_HOME="$T/home/.config" XDG_DATA_HOME="$T/home/.local/share" \
-    XDG_CACHE_HOME="$T/home/.cache" LATTICE_LOG=1
+    XDG_CACHE_HOME="$T/home/.cache" LATTICE_LOG=1 LATTICE_PROBE_JS="$T/probe.js"
   # no session bus: the app is single-instance over the D-Bus
   # session bus, so on a machine running the real app this launch would hand
   # its arguments to that one and exit. With no bus it launches normally.
@@ -67,6 +83,7 @@ is "the SSE stream carries the session" yes "$(session sse)"
 is "an image (through the service worker) carries the session" yes "$(session sw-img)"
 is "a fetch made by the service worker carries the session" yes "$(session sw-page)"
 is "a map tile through the worker, relayed with no Mapbox token here, carries the session" yes "$(session sw-tile)"
+is "returning from manager.html via Close carries the session" yes "$(session sw-after-close)"
 is "a sandboxed frame's image does not" no "$(session sandboxed-img)"
 is "another local process does not" no "$(session other-local-process)"
 finish

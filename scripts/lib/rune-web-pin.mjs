@@ -3,8 +3,8 @@
 // rune-ui/Cargo.toml, code/tile.json, and this file stay in sync and that a real
 // hosted bundle URL and file hashes are configured.
 export const PIN = {
-  version: '1.0.65',
-  url: 'https://raw.githubusercontent.com/nisfeb/lattice/ee9d69ecbda73516f52f8d854fcb2a0486806f09/',
+  version: '1.0.66',
+  url: 'https://raw.githubusercontent.com/nisfeb/lattice/cc0434aba955104bead63b7ebf47db16dc06334a/',
   files: [
     {
       name: 's-rune-bridge.js',
