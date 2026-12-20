@@ -677,12 +677,29 @@ fn handle(ctx: &Ctx, req: &Req) -> Resp {
             if !ok {
                 return plain(403);
             }
-            let mut r = redirect(302, req.arg("to").unwrap_or("/"));
-            r.headers.push((
-                "Set-Cookie",
-                format!("{TOKEN_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax", token()),
-            ));
-            r
+            // Hand over the token on a 200 HTML page rather than a 302 so
+            // WKWebView commits Set-Cookie on the reader origin before
+            // navigating to `to` (same pattern as proxy.rs).
+            let to = req.arg("to").unwrap_or("/");
+            let to_js = serde_json::to_string(to)
+                .unwrap_or_else(|_| "\"/\"".into())
+                .replace('<', "\\u003c")
+                .replace('>', "\\u003e")
+                .replace('\u{2028}', "\\u2028")
+                .replace('\u{2029}', "\\u2029");
+            let body = format!(
+                "<!doctype html><meta charset=\"utf-8\"><script>location.replace({to_js});</script>"
+            );
+            Resp {
+                status: 200,
+                headers: vec![
+                    ("Content-Type", "text/html; charset=utf-8".into()),
+                    ("Set-Cookie", format!("{TOKEN_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax", token())),
+                    ("Referrer-Policy", "no-referrer".into()),
+                    ("Cache-Control", "no-store".into()),
+                ],
+                body: body.into_bytes(),
+            }
         }
         ("/raw", true) => {
             let framed = on_reader(req.referer.as_deref(), port)
@@ -2612,9 +2629,15 @@ mod tests {
     fn the_boot_hands_over_the_token_and_only_to_a_reader_path() {
         let (c, _) = ctx("boot", pages);
         let (st, out) = ask(&c, &get(&boot_url("", "/read?url=urb%3A%2F%2F~zod%2Fhello"), ""));
-        assert_eq!(st, 302);
-        assert!(out.contains("Location: /read?url=urb%3A%2F%2F~zod%2Fhello\r\n"), "{out}");
+        assert_eq!(st, 200);
+        assert!(out.contains("location.replace(\"/read?url=urb%3A%2F%2F~zod%2Fhello\")"), "{out}");
+        assert!(out.contains("Referrer-Policy: no-referrer\r\n"), "{out}");
         assert!(out.contains(&format!("Set-Cookie: {TOKEN_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax", token())));
+        // script-closing sequences in `to` must be escaped before splicing into HTML/JS
+        let (st, out) = ask(&c, &get(&boot_url("", "/read?</script><img src=x>"), ""));
+        assert_eq!(st, 200);
+        assert!(!out.contains("</script><img"), "{out}");
+        assert!(out.contains("\\u003c/script\\u003e"), "{out}");
         for to in ["//evil.example/", "http://evil.example/", "/a\r\nSet-Cookie: x", "\\evil"] {
             let (st, out) = ask(&c, &get(&format!("/boot?k={}&to={}", token(), render::enc(to)), ""));
             assert_eq!(st, 403, "{to}: {out}");

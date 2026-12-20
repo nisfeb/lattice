@@ -22,6 +22,12 @@ if (navigator.serviceWorker) {
         // a map tile, as the client's worker fetches one: with no Mapbox
         // token on this computer the bridge relays it to the ship
         var t=document.createElement('img'); t.src='/apps/lattice/tile/streets/0/0/0?via=sw-tile'; document.body.appendChild(t);
+        if (localStorage.afterClose) {
+          fetch('/apps/lattice/owner?via=after-close');
+        } else if (window.__TAURI__ && window.__TAURI__.core) {
+          localStorage.afterClose = '1';
+          setTimeout(function(){ window.__TAURI__.core.invoke('open_manager', {section: 'connection'}); }, 2000);
+        }
       }
       else if (!sessionStorage.reloaded) { sessionStorage.reloaded = 1; location.reload(); }
     }, function(e){ fetch('/apps/lattice/owner?via=sw-register-failed'); });
