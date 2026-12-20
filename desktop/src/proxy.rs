@@ -26,7 +26,10 @@
 //! - Origin is absent or the bridge's own origin. A cross-site fetch or
 //!   form POST carries the attacker's origin.
 //! - Sec-Fetch-Site is not `cross-site`. That catches the cross-site GETs
-//!   (img, script, top-level navigation) that carry no Origin.
+//!   (img, script, top-level navigation) that carry no Origin. The bootstrap
+//!   route (`/.lattice-bridge/start`) is exempt because navigations from
+//!   `manager.html` are cross-site to loopback; it still requires the bridge
+//!   Host, no Origin, and the 256-bit launch token `k`.
 //!
 //! One exception. The app renders untrusted pages in sandboxed frames, and
 //! those have an opaque origin. Their requests say `cross-site`, and some
@@ -76,6 +79,13 @@ impl Drop for BridgeSlot<'_> {
 
 /// the ship base the bridge currently relays to, and the port it listens on
 pub struct Bridge(pub Mutex<Option<(Arc<Mutex<String>>, u16)>>);
+
+impl Bridge {
+    /// The loopback port the bridge is listening on, if started.
+    pub fn port(&self) -> Option<u16> {
+        self.0.lock().unwrap().as_ref().map(|(_, p)| *p)
+    }
+}
 
 /// The webview's origin includes this port, and ALL web storage (the service
 /// worker cache, localStorage) is keyed by origin. Binding port 0 gave every
@@ -316,8 +326,9 @@ pub fn token() -> &'static str {
     })
 }
 
-/// The url the workspace opens first: the bridge sets the token cookie and
-/// redirects to `to`, a path on the bridge. Only open_workspace calls it.
+/// The url the workspace opens first: the bridge sets the token cookie on a
+/// 200 HTML page and moves same-origin to `to`, a path on the bridge. Called
+/// by open_workspace and backup_dest_url.
 pub fn bootstrap_url(local: &str, to: &str) -> String {
     format!("{local}{BOOT_PATH}?k={}&to={to}", token())
 }
@@ -640,23 +651,24 @@ fn serve(client: TcpStream, ship: &str, port: u16) -> std::io::Result<()> {
         Request::Bootstrap(to) => {
             crate::commands::dlog("bridge: workspace token handed over");
             let mut c = client;
-            // Hand over the token on a 200 HTML page with SameSite=Lax, then
-            // move to `to` from the bridge origin itself. Navigating here from
+            // Hand over the token on a 200 HTML page, then move same-origin to
+            // `to` from the bridge origin itself. Navigating here from
             // manager.html (tauri://localhost) is cross-site to 127.0.0.1, so
-            // WKWebView withholds a SameSite=Strict cookie across a 302
-            // redirect chain and can drop Set-Cookie on a 302 hop. That made
-            // /apps/lattice/app relay anonymously and return {"error":"forbidden"}.
-            // plain_path guarantees `to` has no HTML or JS metacharacters.
-            // Referrer-Policy: no-referrer keeps the k= token out of Referer.
+            // WKWebView withheld the SameSite=Strict cookie across a 302
+            // redirect chain and made /apps/lattice/app relay anonymously and
+            // answer {"error":"forbidden"}. Once the 200 document commits on
+            // the bridge origin, location.replace is same-origin and carries
+            // the SameSite=Strict cookie. plain_path guarantees `to` has no
+            // HTML or JS metacharacters. Referrer-Policy: no-referrer keeps
+            // the k= token out of Referer.
             let body = format!(
                 "<!doctype html><meta charset=\"utf-8\">\
-                 <meta http-equiv=\"refresh\" content=\"0;url={to}\">\
                  <script>location.replace(\"{to}\");</script>"
             );
             return write!(
                 c,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
-                 Set-Cookie: {TOKEN_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax\r\n\
+                 Set-Cookie: {TOKEN_COOKIE}={}; Path=/; HttpOnly; SameSite=Strict\r\n\
                  Referrer-Policy: no-referrer\r\n\
                  Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 token(),
@@ -1111,7 +1123,7 @@ mod tests {
         let tab = get(&format!("{BOOT_PATH}?k={}&to=/apps/lattice/app?settings=keys", token()));
         assert!(tab.contains("location.replace(\"/apps/lattice/app?settings=keys\")"), "{tab}");
         assert!(
-            ok.contains(&format!("Set-Cookie: {TOKEN_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax", token())),
+            ok.contains(&format!("Set-Cookie: {TOKEN_COOKIE}={}; Path=/; HttpOnly; SameSite=Strict", token())),
             "{ok}"
         );
         // navigating from manager.html (tauri://localhost) can carry Sec-Fetch-Site: cross-site
@@ -1136,6 +1148,16 @@ mod tests {
         ))
         .into_owned();
         assert!(bad_origin.starts_with("HTTP/1.1 403 Forbidden"), "{bad_origin}");
+        let bad_host = String::from_utf8_lossy(&through_bridge(
+            format!(
+                "GET {BOOT_PATH}?k={}&to=/apps/lattice/app HTTP/1.1\r\nHost: evil.example:{PORT_BASE}\r\n\r\n",
+                token()
+            )
+            .as_bytes(),
+            &ship.base,
+        ))
+        .into_owned();
+        assert!(bad_host.starts_with("HTTP/1.1 403 Forbidden"), "{bad_host}");
         // a wrong token, or a redirect off the bridge, gets nothing
         for bad in [
             BOOT_PATH.to_string(),
@@ -1176,6 +1198,22 @@ mod tests {
             sent.headers.iter().all(|(k, _)| !k.eq_ignore_ascii_case("referer")),
             "bootstrap Referer leaked to ship: {:?}",
             sent.headers
+        );
+        // an ordinary same-origin Referer is still relayed
+        let ship2 = Stub::new(|_| (200, "ok".to_string()));
+        let normal = format!("http://{host}/apps/lattice/app");
+        let req2 = format!(
+            "GET /apps/lattice/page-tree HTTP/1.1\r\nHost: {host}\r\n\
+             Cookie: {TOKEN_COOKIE}={}\r\nReferer: {normal}\r\n\r\n",
+            token()
+        );
+        let back2 = String::from_utf8_lossy(&through_bridge(req2.as_bytes(), &ship2.base)).into_owned();
+        assert!(back2.starts_with("HTTP/1.1 200 OK"), "{back2}");
+        let sent2 = ship2.only();
+        assert!(
+            sent2.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("referer") && v == &normal),
+            "ordinary Referer should reach the ship: {:?}",
+            sent2.headers
         );
     }
 
@@ -1265,6 +1303,14 @@ mod tests {
                 "POST /x HTTP/1.1\r\nhost: 127.0.0.1:{PORT_BASE}\r\ncontent-length: {len}\r\n\r\nhi"
             );
             poke_bridge(req.as_bytes());
+        }
+
+        // plain_path values are spliced into HTML/JS on the bootstrap page
+        #[test]
+        fn plain_path_forbids_html_and_js_metachars(s in any::<String>()) {
+            if plain_path(&s) {
+                prop_assert!(!s.contains(['"', '<', '>', '\\', '\'', ';', ' ', '\t', '\r', '\n']));
+            }
         }
 
     }

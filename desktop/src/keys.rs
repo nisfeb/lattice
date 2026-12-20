@@ -80,20 +80,24 @@ pub fn run(app: &AppHandle, id: &str) {
     }
     if id == "open-manager" {
         if let Some(w) = app.get_webview_window("workspace") {
-            let bridge = app
-                .state::<crate::proxy::Bridge>()
-                .inner()
-                .0
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|(_, p)| *p);
+            let bridge = app.state::<crate::proxy::Bridge>().inner().port();
             if w.url().is_ok_and(|u| is_bridge_editor(&u, bridge)) {
                 // Open Settings as a tab inside the workspace when the ship UI
                 // is running. If the page is blank, broken, or missing Lattice
-                // (issue #494), fall back to the local manager page.
-                let js = "(function(){if(typeof window.latOpenManager==='function'){window.latOpenManager('connection');}else if(typeof window.latOpenSettings==='function'){window.latOpenSettings('connection');}else if(window.__TAURI__&&window.__TAURI__.core){window.__TAURI__.core.invoke('open_manager',{section:'connection'});}})()";
-                if w.eval(js).is_ok() {
+                // (issue #494), the callback sees a non-"ok" result and falls
+                // back to the local manager page without depending on page IPC.
+                let js = "(function(){try{if(typeof window.latOpenManager==='function'){window.latOpenManager('connection');return 'ok';}}catch(e){}return '';})()";
+                let h = app.clone();
+                if w.eval_with_callback(js, move |r| {
+                    if r != "\"ok\"" {
+                        let h2 = h.clone();
+                        let _ = h.run_on_main_thread(move || {
+                            let _ = commands::show_manager(&h2, Some("connection"));
+                        });
+                    }
+                })
+                .is_ok()
+                {
                     return;
                 }
             }

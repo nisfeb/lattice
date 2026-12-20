@@ -630,8 +630,8 @@ pub fn open_workspace(app: &AppHandle, fresh: bool, settings: Option<&str>) -> R
         dlog(&format!("clear browsing data: {:?}", w.clear_all_browsing_data()));
     }
     // through the bridge's bootstrap first: it hands this window the
-    // launch's token as an HttpOnly cookie, without which the bridge relays
-    // nothing with the ship session, then redirects to the editor
+    // launch's token as an HttpOnly cookie on a 200 page, without which the
+    // bridge relays nothing with the ship session, then moves to the editor
     dlog(&format!("navigate: {home}"));
     // a Settings tab rides along as the one query the bootstrap passes on
     let to = match settings {
@@ -1125,16 +1125,7 @@ fn new_workspace(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
                     .ok();
                 });
             };
-            let bridge = || {
-                handle
-                    .state::<crate::proxy::Bridge>()
-                    .inner()
-                    .0
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|(_, p)| *p)
-            };
+            let bridge = || handle.state::<crate::proxy::Bridge>().inner().port();
             let reader = |start: bool| reader_base(&handle, start);
             match nav_decision(u, bridge, reader, || config::load(&handle).url) {
                 Nav::Allow => true,
