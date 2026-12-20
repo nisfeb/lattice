@@ -7535,10 +7535,10 @@
 ::  /rune/source.json is configured, or receive pre-populated /rune/* grubs.
 ::  scripts/build-rune-web.mjs --check-pin keeps these constants in step with
 ::  scripts/lib/rune-web-pin.mjs.
-::  Pinned to the standalone rune-web-runtime-1.0.65 branch at a fixed commit
+::  Pinned to the standalone rune-web-runtime-1.0.66 branch at a fixed commit
 ::  on raw.githubusercontent.com (plain address, no signed release redirect).
-++  rune-url  ^-(@t 'https://raw.githubusercontent.com/nisfeb/lattice/ee9d69ecbda73516f52f8d854fcb2a0486806f09/')
-++  rune-ver  ^-(@t '1.0.65')
+++  rune-url  ^-(@t 'https://raw.githubusercontent.com/nisfeb/lattice/cc0434aba955104bead63b7ebf47db16dc06334a/')
+++  rune-ver  ^-(@t '1.0.66')
 ++  rune-files
   ^-  (list rune-file:lrn)
   :~  :*  %'s-rune-bridge.js'  %'s-rune-bridge.js'
