@@ -63,6 +63,15 @@ pub fn zoom_step(now: f64, id: &str) -> f64 {
 /// The window's zoom, which WebKit does not report back.
 static ZOOM: std::sync::Mutex<f64> = std::sync::Mutex::new(1.0);
 
+/// Is `url` the workspace editor served over the live bridge?
+pub fn is_bridge_editor(url: &tauri::Url, bridge_port: Option<u16>) -> bool {
+    let Some(port) = bridge_port else { return false };
+    url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+        && url.port() == Some(port)
+        && matches!(url.path(), "/apps/lattice/app" | "/apps/lattice/app/")
+}
+
 /// Run one shortcut. Unknown ids do nothing.
 pub fn run(app: &AppHandle, id: &str) {
     if id == "quit" {
@@ -70,6 +79,25 @@ pub fn run(app: &AppHandle, id: &str) {
         return;
     }
     if id == "open-manager" {
+        if let Some(w) = app.get_webview_window("workspace") {
+            let bridge = app
+                .state::<crate::proxy::Bridge>()
+                .inner()
+                .0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(_, p)| *p);
+            if w.url().is_ok_and(|u| is_bridge_editor(&u, bridge)) {
+                // Open Settings as a tab inside the workspace when the ship UI
+                // is running. If the page is blank, broken, or missing Lattice
+                // (issue #494), fall back to the local manager page.
+                let js = "(function(){if(typeof window.latOpenManager==='function'){window.latOpenManager('connection');}else if(typeof window.latOpenSettings==='function'){window.latOpenSettings('connection');}else if(window.__TAURI__&&window.__TAURI__.core){window.__TAURI__.core.invoke('open_manager',{section:'connection'});}})()";
+                if w.eval(js).is_ok() {
+                    return;
+                }
+            }
+        }
         let _ = commands::show_manager(app, Some("connection"));
         return;
     }
@@ -153,7 +181,7 @@ pub fn attach(_w: &tauri::WebviewWindow) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{chord, zoom_step};
+    use super::{chord, is_bridge_editor, zoom_step};
 
     #[test]
     fn chords_name_their_commands() {
@@ -192,5 +220,19 @@ mod tests {
         assert_eq!(zoom_step(2.0, "zoom-reset"), 1.0);
         assert_eq!(zoom_step(3.0, "zoom-in"), 3.0);
         assert_eq!(zoom_step(0.3, "zoom-out"), 0.3);
+    }
+
+    #[test]
+    fn detects_bridge_editor_urls() {
+        let ok = |s: &str, p: Option<u16>| is_bridge_editor(&tauri::Url::parse(s).unwrap(), p);
+        assert!(ok("http://127.0.0.1:26500/apps/lattice/app", Some(26500)));
+        assert!(ok("http://127.0.0.1:26500/apps/lattice/app/", Some(26500)));
+        assert!(ok("http://127.0.0.1:26500/apps/lattice/app?settings=keys", Some(26500)));
+        assert!(!ok("http://127.0.0.1:26500/apps/lattice?url=urb://~zod/hi", Some(26500)));
+        assert!(!ok("http://127.0.0.1:26500/~/login", Some(26500)));
+        assert!(!ok("http://127.0.0.1:26520/apps/lattice/app", Some(26500)));
+        assert!(!ok("tauri://localhost/manager.html#connection", Some(26500)));
+        assert!(!ok("http://tauri.localhost/manager.html", Some(26500)));
+        assert!(!ok("http://127.0.0.1:26500/apps/lattice/app", None));
     }
 }

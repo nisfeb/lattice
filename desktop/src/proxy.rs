@@ -535,6 +535,21 @@ fn read_request(reader: &mut impl BufRead, port: u16) -> std::io::Result<Request
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     };
+    if target == BOOT_PATH || target.starts_with(&format!("{BOOT_PATH}?")) {
+        if !host.as_deref().is_some_and(|h| is_bridge(h, port)) || header("origin").is_some() {
+            return Ok(Request::Refuse("403 Forbidden"));
+        }
+        let q = target.strip_prefix(BOOT_PATH).and_then(|r| r.strip_prefix('?')).unwrap_or("");
+        let arg = |name: &str| {
+            q.split('&').find_map(|kv| kv.strip_prefix(name).and_then(|v| v.strip_prefix('=')))
+        };
+        return Ok(match (arg("k"), arg("to")) {
+            (Some(k), Some(to)) if method == "GET"
+                && same_secret(k.as_bytes(), token().as_bytes())
+                && plain_path(to) => Request::Bootstrap(to.to_string()),
+            _ => Request::Refuse("403 Forbidden"),
+        });
+    }
     let trust = from_webview(
         host.as_deref(),
         header("origin"),
@@ -553,17 +568,6 @@ fn read_request(reader: &mut impl BufRead, port: u16) -> std::io::Result<Request
     let own = header("origin").is_none_or(|o| o.strip_prefix("http://").is_some_and(|a| is_bridge(a, port)))
         && header("sec-fetch-site")
             .is_none_or(|s| s.eq_ignore_ascii_case("same-origin") || s.eq_ignore_ascii_case("none"));
-    if let Some(q) = target.strip_prefix(BOOT_PATH).and_then(|r| r.strip_prefix('?')) {
-        let arg = |name: &str| {
-            q.split('&').find_map(|kv| kv.strip_prefix(name).and_then(|v| v.strip_prefix('=')))
-        };
-        return Ok(match (arg("k"), arg("to")) {
-            (Some(k), Some(to)) if method == "GET"
-                && same_secret(k.as_bytes(), token().as_bytes())
-                && plain_path(to) => Request::Bootstrap(to.to_string()),
-            _ => Request::Refuse("403 Forbidden"),
-        });
-    }
     if content_len > MAX_BODY {
         return Ok(Request::Refuse("413 Payload Too Large"));
     }
@@ -636,12 +640,27 @@ fn serve(client: TcpStream, ship: &str, port: u16) -> std::io::Result<()> {
         Request::Bootstrap(to) => {
             crate::commands::dlog("bridge: workspace token handed over");
             let mut c = client;
+            // Hand over the token on a 200 HTML page with SameSite=Lax, then
+            // move to `to` from the bridge origin itself. Navigating here from
+            // manager.html (tauri://localhost) is cross-site to 127.0.0.1, so
+            // WKWebView withholds a SameSite=Strict cookie across a 302
+            // redirect chain and can drop Set-Cookie on a 302 hop. That made
+            // /apps/lattice/app relay anonymously and return {"error":"forbidden"}.
+            // plain_path guarantees `to` has no HTML or JS metacharacters.
+            // Referrer-Policy: no-referrer keeps the k= token out of Referer.
+            let body = format!(
+                "<!doctype html><meta charset=\"utf-8\">\
+                 <meta http-equiv=\"refresh\" content=\"0;url={to}\">\
+                 <script>location.replace(\"{to}\");</script>"
+            );
             return write!(
                 c,
-                "HTTP/1.1 302 Found\r\nLocation: {to}\r\n\
-                 Set-Cookie: {TOKEN_COOKIE}={}; Path=/; HttpOnly; SameSite=Strict\r\n\
-                 Cache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                token()
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+                 Set-Cookie: {TOKEN_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax\r\n\
+                 Referrer-Policy: no-referrer\r\n\
+                 Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                token(),
+                body.len()
             );
         }
     };
@@ -659,6 +678,10 @@ fn serve(client: TcpStream, ship: &str, port: u16) -> std::io::Result<()> {
 
     let mut out = agent().request(&req.method, &format!("{ship}{}", req.target));
     for (k, v) in &req.headers {
+        // Never leak the bootstrap URL's k= token to the ship in Referer.
+        if k.eq_ignore_ascii_case("referer") && v.contains(BOOT_PATH) {
+            continue;
+        }
         out = out.set(k, v);
     }
     let out = if req.session { with_cookie(out) } else { out };
@@ -1081,17 +1104,41 @@ mod tests {
             .into_owned()
         };
         let ok = get(&format!("{BOOT_PATH}?k={}&to=/apps/lattice/app", token()));
-        assert!(ok.starts_with("HTTP/1.1 302 Found"), "{ok}");
-        assert!(ok.contains("\r\nLocation: /apps/lattice/app\r\n"), "{ok}");
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+        assert!(ok.contains("location.replace(\"/apps/lattice/app\")"), "{ok}");
+        assert!(ok.contains("\r\nReferrer-Policy: no-referrer\r\n"), "{ok}");
         // the manager's way back to a Settings tab, and only that query
         let tab = get(&format!("{BOOT_PATH}?k={}&to=/apps/lattice/app?settings=keys", token()));
-        assert!(tab.contains("\r\nLocation: /apps/lattice/app?settings=keys\r\n"), "{tab}");
+        assert!(tab.contains("location.replace(\"/apps/lattice/app?settings=keys\")"), "{tab}");
         assert!(
-            ok.contains(&format!("Set-Cookie: {TOKEN_COOKIE}={}; Path=/; HttpOnly; SameSite=Strict", token())),
+            ok.contains(&format!("Set-Cookie: {TOKEN_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax", token())),
             "{ok}"
         );
+        // navigating from manager.html (tauri://localhost) can carry Sec-Fetch-Site: cross-site
+        let from_mgr = String::from_utf8_lossy(&through_bridge(
+            format!(
+                "GET {BOOT_PATH}?k={}&to=/apps/lattice/app HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+                token()
+            )
+            .as_bytes(),
+            &ship.base,
+        ))
+        .into_owned();
+        assert!(from_mgr.starts_with("HTTP/1.1 200 OK"), "{from_mgr}");
+        // a cross-site Origin or foreign Host is still refused even with the right token
+        let bad_origin = String::from_utf8_lossy(&through_bridge(
+            format!(
+                "GET {BOOT_PATH}?k={}&to=/apps/lattice/app HTTP/1.1\r\nHost: {host}\r\nOrigin: https://evil.example\r\n\r\n",
+                token()
+            )
+            .as_bytes(),
+            &ship.base,
+        ))
+        .into_owned();
+        assert!(bad_origin.starts_with("HTTP/1.1 403 Forbidden"), "{bad_origin}");
         // a wrong token, or a redirect off the bridge, gets nothing
         for bad in [
+            BOOT_PATH.to_string(),
             format!("{BOOT_PATH}?k=00&to=/apps/lattice/app"),
             format!("{BOOT_PATH}?to=/apps/lattice/app"),
             format!("{BOOT_PATH}?k={}&to=//evil.example/", token()),
@@ -1109,6 +1156,27 @@ mod tests {
         }
         // and the ship never saw any of it
         assert_eq!(ship.requests().len(), 0);
+    }
+
+    #[test]
+    fn bootstrap_referer_is_not_relayed_to_ship() {
+        let ship = Stub::new(|_| (200, "ok".to_string()));
+        let host = format!("127.0.0.1:{PORT_BASE}");
+        let req = format!(
+            "GET /apps/lattice/app HTTP/1.1\r\nHost: {host}\r\n\
+             Cookie: {TOKEN_COOKIE}={}\r\n\
+             Referer: http://{host}{BOOT_PATH}?k={}&to=/apps/lattice/app\r\n\r\n",
+            token(),
+            token()
+        );
+        let back = String::from_utf8_lossy(&through_bridge(req.as_bytes(), &ship.base)).into_owned();
+        assert!(back.starts_with("HTTP/1.1 200 OK"), "{back}");
+        let sent = ship.only();
+        assert!(
+            sent.headers.iter().all(|(k, _)| !k.eq_ignore_ascii_case("referer")),
+            "bootstrap Referer leaked to ship: {:?}",
+            sent.headers
+        );
     }
 
     #[test]
