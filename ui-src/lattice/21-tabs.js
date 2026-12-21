@@ -367,6 +367,9 @@
   };
   function tabStart(name, rn) {
     if (!tabPend(name, rn)) return false;
+    // Starting a page that does not exist yet (e.g. a ghost link clicked from
+    // Read) opens ready to edit so the user can immediately write into it.
+    activeTab.read = false;
     startNamed(name, activeTab.startRn);
     history.replaceState(null, '', '/apps/lattice/app?name=' + encodeURIComponent(name));
     tabsChanged();
@@ -536,7 +539,11 @@
       const fresh = newTab || (ev && (ev.ctrlKey || ev.metaKey || ev.button === 1))
         || !activeTab || activeTab.pinned;
       if (fresh) {
-        const t = mkTab(kind, key, ship);
+        // Carry Read mode forward when following a link to an existing
+        // document from a Read tab; a blank new page/memory always opens in Edit.
+        const carryRead = !!(key && TAB_KINDS[kind] && TAB_KINDS[kind].live
+          && activeTab && activeTab.read);
+        const t = mkTab(kind, key, ship, { read: carryRead });
         if (rn) t.startRn = rn;
         tabs.splice(activeTab ? tabs.indexOf(activeTab) + 1 : tabs.length, 0, t);
         if ((await tabTo(t)) === false) { tabs.splice(tabs.indexOf(t), 1); tabsChanged(); return false; }
@@ -829,14 +836,21 @@
       : qs.get('view') === 'know' ? { kind: 'know', key: (qs.get('key') || qs.get('name') || '').replace(/^\/+/, ''), ship: null }
       : qName ? { kind: 'page', key: qName, ship: null } : null;
     if (want) {
-      const hit = activeTab && sameDoc(activeTab, want) ? activeTab
+      const prevActive = activeTab;
+      // Clicking a link inside Read mode's sandboxed preview iframe performs a
+      // top-level navigation to ?name=... / ?view=know&key=... Carry Read mode
+      // from the previously active tab into the destination so chained links
+      // stay clickable in Read mode (while preserving Edit when coming from Edit).
+      const fromRead = !!(prevActive && prevActive.read);
+      const hit = prevActive && sameDoc(prevActive, want) ? prevActive
         : allTabs().find((t) => sameDoc(t, want));
       if (hit) {
         focusG = groupOf(hit);
         tabs = focusG.tabs;
         activeTab = hit;
+        if (fromRead && hit !== prevActive) activeTab.read = true;
       } else {
-        const t = mkTab(want.kind, want.key, want.ship);
+        const t = mkTab(want.kind, want.key, want.ship, { read: fromRead });
         tabs.splice(activeTab ? tabs.indexOf(activeTab) + 1 : 0, 0, t);
         activeTab = t;
       }
@@ -999,8 +1013,8 @@
     openIn, switchTab, closeTab, tabBack, tabFwd,
     list: () => tabs.map(({ id, kind, key, ship, pinned }) => ({ id, kind, key, ship, pinned })),
     state: () => ({
-      tabs: tabs.map(({ id, kind, key, ship, pinned, snap }) =>
-        ({ id, kind, key, ship, pinned, dirty: !!(snap && snap.dirty) })),
+      tabs: tabs.map(({ id, kind, key, ship, pinned, read, snap }) =>
+        ({ id, kind, key, ship, pinned, read: !!read, dirty: !!(snap && snap.dirty) })),
       active: tabs.indexOf(activeTab),
       shows: !!activeTab && TAB_KINDS[activeTab.kind].shows(activeTab),
     }),

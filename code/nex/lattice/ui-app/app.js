@@ -2145,6 +2145,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   };
   function tabStart(name, rn) {
     if (!tabPend(name, rn)) return false;
+    activeTab.read = false;
     startNamed(name, activeTab.startRn);
     history.replaceState(null, '', '/apps/lattice/app?name=' + encodeURIComponent(name));
     tabsChanged();
@@ -2281,7 +2282,9 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
       const fresh = newTab || (ev && (ev.ctrlKey || ev.metaKey || ev.button === 1))
         || !activeTab || activeTab.pinned;
       if (fresh) {
-        const t = mkTab(kind, key, ship);
+        const carryRead = !!(key && TAB_KINDS[kind] && TAB_KINDS[kind].live
+          && activeTab && activeTab.read);
+        const t = mkTab(kind, key, ship, { read: carryRead });
         if (rn) t.startRn = rn;
         tabs.splice(activeTab ? tabs.indexOf(activeTab) + 1 : tabs.length, 0, t);
         if ((await tabTo(t)) === false) { tabs.splice(tabs.indexOf(t), 1); tabsChanged(); return false; }
@@ -2509,14 +2512,17 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
       : qs.get('view') === 'know' ? { kind: 'know', key: (qs.get('key') || qs.get('name') || '').replace(/^\/+/, ''), ship: null }
       : qName ? { kind: 'page', key: qName, ship: null } : null;
     if (want) {
-      const hit = activeTab && sameDoc(activeTab, want) ? activeTab
+      const prevActive = activeTab;
+      const fromRead = !!(prevActive && prevActive.read);
+      const hit = prevActive && sameDoc(prevActive, want) ? prevActive
         : allTabs().find((t) => sameDoc(t, want));
       if (hit) {
         focusG = groupOf(hit);
         tabs = focusG.tabs;
         activeTab = hit;
+        if (fromRead && hit !== prevActive) activeTab.read = true;
       } else {
-        const t = mkTab(want.kind, want.key, want.ship);
+        const t = mkTab(want.kind, want.key, want.ship, { read: fromRead });
         tabs.splice(activeTab ? tabs.indexOf(activeTab) + 1 : 0, 0, t);
         activeTab = t;
       }
@@ -2654,8 +2660,8 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     openIn, switchTab, closeTab, tabBack, tabFwd,
     list: () => tabs.map(({ id, kind, key, ship, pinned }) => ({ id, kind, key, ship, pinned })),
     state: () => ({
-      tabs: tabs.map(({ id, kind, key, ship, pinned, snap }) =>
-        ({ id, kind, key, ship, pinned, dirty: !!(snap && snap.dirty) })),
+      tabs: tabs.map(({ id, kind, key, ship, pinned, read, snap }) =>
+        ({ id, kind, key, ship, pinned, read: !!read, dirty: !!(snap && snap.dirty) })),
       active: tabs.indexOf(activeTab),
       shows: !!activeTab && TAB_KINDS[activeTab.kind].shows(activeTab),
     }),
@@ -5673,7 +5679,8 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
       if (kept && kept.psrc && !kept.prev) {
         if (g.gprev.getAttribute('src') !== kept.psrc) navUrl(g.gprev, kept.psrc);
       } else {
-        const d = (kept && kept.prev) || ghostDoc(kind, ta.value) || '';
+        const isKnow = t.kind === 'know' || (t.kind === 'grub' && typeof knowOf === 'function' && !!knowOf(t.key));
+        const d = (kept && kept.prev) || ghostDoc(kind, ta.value, isKnow) || '';
         if (g.gprev.getAttribute('srcdoc') !== d) { g.gprev.removeAttribute('src'); navDoc(g.gprev, d); }
       }
     }
@@ -8448,6 +8455,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   const exitGrub = () => {
     grubPath = null; grubShip = null; grubRev = null; grubUnsure = null;
     if (grubPrevKind !== null) { pkind.value = grubPrevKind; grubPrevKind = null; }
+    if (typeof renderKnowDetails === 'function') renderKnowDetails();
   };
   async function openGrub(p, ship) {
     const my = openNext();
@@ -8477,6 +8485,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     curKind = mk;
     render();
     refreshPreview();
+    if (typeof renderKnowDetails === 'function') renderKnowDetails();
     st(!d.editable ? (grubShip ? 'on ' + grubShip + ': read-only' : 'read-only — ' + blot + ' has no text form')
        : grubShip ? 'on ' + grubShip + ': saves need its permission'
        : 'grub ' + blot + ', no autosave here: Ctrl+S to save');
@@ -9259,6 +9268,36 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     return out.join('\n');
   }
 
+  function knowFront(input) {
+    const raw = String(input == null ? '' : input);
+    const lines = raw.split('\n');
+    if (lines.length < 3 || lines[0].replace(/[ \t\r]+$/, '') !== '---')
+      return { meta: [], rest: raw, lines: 0 };
+    let close = -1;
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i].replace(/[ \t\r]+$/, '') === '---') {
+        if (i === 1) continue;
+        close = i;
+        break;
+      }
+    }
+    if (close < 0) return { meta: [], rest: raw, lines: 0 };
+    const meta = [];
+    for (let i = 1; i < close; i++) {
+      const bare = lines[i].replace(/[ \t\r]+$/, '');
+      const col = bare.indexOf(':');
+      if (col < 0) continue;
+      let k = bare.slice(0, col).trim();
+      if (k.length >= 2 && ((k[0] === '"' && k[k.length - 1] === '"')
+        || (k[0] === "'" && k[k.length - 1] === "'"))) k = k.slice(1, -1);
+      k = k.toLowerCase();
+      if (!k || /[ \t]/.test(k)) continue;
+      meta.push([k, bare.slice(col + 1).trim()]);
+    }
+    if (!meta.length) return { meta: [], rest: raw, lines: 0 };
+    return { meta, rest: lines.slice(close + 1).join('\n'), lines: close + 1 };
+  }
+
   const lineHash = (ln) => {
     let t = String(ln).replace(/\r$/, '');
     while (/^\s*>\s?/.test(t)) t = t.replace(/^\s*>\s?/, '');
@@ -9437,13 +9476,21 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
       outShow(mdBlocked);
     } catch {}
   };
+  const isKnowView = () => (mode === 'know' && !knowFolder)
+    || !!(grubPath && typeof knowOf === 'function' && knowOf(grubPath));
   const localBody = (tasks) => {
     mdBlocked = false;
     mdOutside = outsideOn(current);
     mdGhosts = ghostTest();
     mdKnow = knowTest();
     mdDname = dnameLookup();
-    try { return localHtml(kindNow(), src.value, tasks); } finally { mdGhosts = null; mdKnow = null; mdDname = null; mdOutside = false; }
+    try {
+      if (kindNow() === 'md' && isKnowView()) {
+        const fm = knowFront(src.value);
+        if (fm.lines) return mdToHtml(fm.rest, tasks, fm.lines);
+      }
+      return localHtml(kindNow(), src.value, tasks);
+    } finally { mdGhosts = null; mdKnow = null; mdDname = null; mdOutside = false; }
   };
   let gtKey = [], gtFn = null, knFn = null, dnFn = null;
   const ghostTest = () => {
@@ -9559,11 +9606,16 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     try { h = localBody(taskLive()); } catch { return; }
     if (h !== prevShown) paintLocal();
   };
-  const ghostDoc = (kind, body) => {
+  const ghostDoc = (kind, body, isKnow = false) => {
     if (isRich(kind)) return richLib(kind) ? previewScrollbars() + richLib(kind).show(body) : null;
     if (!['md', 'gmi', 'html', 'text', 'scad'].includes(kind)) return null;
     try {
-      return kind === 'html' ? previewScrollbars() + body : localShell('') + localHtml(kind, body);
+      let text = body;
+      if (kind === 'md' && isKnow) {
+        const fm = knowFront(body);
+        if (fm.lines) text = fm.rest;
+      }
+      return kind === 'html' ? previewScrollbars() + text : localShell('') + localHtml(kind, text);
     } catch { return null; }
   };
 
@@ -9875,6 +9927,11 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   customElements.define('lat-share', class extends HTMLElement {
     connectedCallback() {
       this.innerHTML = `
+<style>
+.grow-row { flex-wrap: wrap; }
+.eff-access { flex: 1 0 100%; font-size: .76rem; color: var(--muted); line-height: 1.3; padding: 1px 0 2px; }
+.eff-access.eff-up { color: var(--green); }
+</style>
 <div id="sharesec">
 <div id="sharetop">
 <h3>sharing</h3>
@@ -10157,6 +10214,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
       if (r.ok && gen === sensGen) sensKnown.set(target, on);
       if ((curFolder || current) !== target) return;
       cb.checked = on;
+      if (on) renderGroupAccess();
     } catch { if ((curFolder || current) === target) cb.checked = false; }
   };
   $('shsens').onchange = async () => {
@@ -10183,6 +10241,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     try { shared = (await r.json()).shared === true; } catch {}
     if (!here) return;
     cb.checked = want;
+    renderGroupAccess();
     $('shsensres').textContent = !want
       ? target + ' is no longer sensitive'
       : shared
@@ -10191,6 +10250,92 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   };
 
   const pagePath = (name) => selfBase + '/page/' + name;
+  const MODE_RANK = { none: 0, read: 1, edit: 2 };
+  const ancestorFolders = (p) => {
+    const clean = String(p || '').replace(/^\/+|\/+$/g, '');
+    const segs = clean.split('/').filter(Boolean);
+    const out = [];
+    for (let i = 1; i < segs.length; i++) out.push(segs.slice(0, i).join('/'));
+    return out;
+  };
+  const formatAccessSource = (s) => {
+    const verb = s.mode === 'edit' ? 'Can edit' : 'Can read';
+    if (s.via === 'folder') return verb + ' through folder ' + s.folder;
+    if (s.via === 'group-folder') return verb + ' through group ' + s.group + ' (folder ' + s.folder + ')';
+    if (s.via === 'group') return verb + ' through group ' + s.group;
+    return verb;
+  };
+  const effectiveSummary = (directMode, sources) => {
+    if (!sources || !sources.length) return null;
+    const sorted = [...sources].sort((a, b) =>
+      (MODE_RANK[b.mode] || 0) - (MODE_RANK[a.mode] || 0)
+      || (b.folder || '').length - (a.folder || '').length);
+    const top = sorted[0];
+    const dirRank = MODE_RANK[directMode || 'none'] || 0;
+    const topRank = MODE_RANK[top.mode] || 0;
+    const labels = [];
+    for (const s of sorted) {
+      const lbl = formatAccessSource(s);
+      if (!labels.includes(lbl)) labels.push(lbl);
+    }
+    return {
+      mode: topRank >= dirRank ? top.mode : (directMode || 'none'),
+      higher: topRank > dirRank,
+      text: labels.join(' \u00b7 '),
+      sources: sorted,
+    };
+  };
+  function pageFolderMode(g, anc) {
+    const ap = pagePath(anc);
+    const peek = g.peek || [], make = g.make || [];
+    const hasDir = peek.includes(ap + '/dir-index')
+      || (peek.includes(ap) && !(typeof nodes !== 'undefined' && Array.isArray(nodes)
+        && nodes.some((x) => x.page && x.path === anc)));
+    if (!hasDir) return 'none';
+    return make.includes(ap) ? 'edit' : 'read';
+  }
+  function pageDirectMode(g, target, isFolder) {
+    const path = pagePath(target);
+    const peek = g.peek || [], make = g.make || [];
+    const sole = !isFolder && (peek.includes(path + '/dir-index')
+      || (typeof nodes !== 'undefined' && Array.isArray(nodes)
+        && nodes.some((x) => !x.page && x.path === target)));
+    const grant = sole ? path + '/code' : path;
+    const names = isFolder ? (x) => x === path : (x) => x === grant || x === path + '/code';
+    if (make.some(names)) return 'edit';
+    if (peek.some(names)) return 'read';
+    return 'none';
+  }
+  function pageEffectiveSources(g, target, isFolder) {
+    const sources = [];
+    const isSens = !isFolder && typeof sensKnown !== 'undefined' && sensKnown && sensKnown.get(target) === true;
+    const ancs = isSens ? [] : ancestorFolders(target);
+    for (const anc of ancs) {
+      const fm = pageFolderMode(g, anc);
+      if (fm !== 'none') sources.push({ mode: fm, via: 'folder', folder: anc });
+    }
+    if (g.ship) {
+      for (const og of permGroups) {
+        if (og === g || !Array.isArray(og.ships) || !og.ships.includes(g.ship)) continue;
+        const dm = pageDirectMode(og, target, isFolder);
+        if (dm !== 'none') sources.push({ mode: dm, via: 'group', group: og.name });
+        for (const anc of ancs) {
+          const fm = pageFolderMode(og, anc);
+          if (fm !== 'none') sources.push({ mode: fm, via: 'group-folder', group: og.name, folder: anc });
+        }
+      }
+    }
+    return sources;
+  }
+  function appendEffectiveNote(row, eff) {
+    if (!eff) return;
+    const note = document.createElement('div');
+    note.className = 'eff-access' + (eff.higher ? ' eff-up' : '');
+    note.dataset.effective = eff.mode;
+    note.textContent = eff.text;
+    note.title = 'Effective access: ' + eff.mode;
+    row.appendChild(note);
+  }
   function permsFailed(host) {
     host.className = 'muted';
     host.textContent = 'could not load groups (' + permsErr + '). ';
@@ -10249,6 +10394,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
       const names = curFolder ? (x) => x === path : (x) => x === grant || x === path + '/code';
       const canRead = g.peek.some(names);
       const canEdit = g.make.some(names);
+      const directMode = canEdit ? 'edit' : canRead ? 'read' : 'none';
       mk('read', canRead, () => {
         if (canRead) {
           g.peek = g.peek.filter((x) => !names(x) && !(curFolder && x === path + '/dir-index'));
@@ -10264,6 +10410,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
         }
         permSave(g);
       });
+      appendEffectiveNote(row, effectiveSummary(directMode, pageEffectiveSources(g, target, !!curFolder)));
       host.appendChild(row);
     }
   }
@@ -10281,7 +10428,8 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     const h = $('knowhold');
     if (h) h.hidden = !on;
   }
-  let knowHold = null;     // {t, ships, groups, sensitive, ready, err} for the open target
+  let knowHold = null;     // {t, ships, groups, ancestors, sensitive, ready, err} for the open target
+  const cleanFolder = (f) => String(f || '').replace(/^\/+|\/+$/g, '');
   function knowLoad(h) {
     h.err = false;
     h.ready = fetch(api + '/know-shares?key=' + encodeURIComponent(h.t.key) + '&dir=' + h.t.dir)
@@ -10291,10 +10439,68 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
         h.ships = j.ships || [];
         h.groups = j.groups || [];
         h.sensitive = j.sensitive | 0;
+        if (j.inherited && typeof j.inherited === 'object') {
+          const byFolder = new Map();
+          const take = (f) => {
+            const k = cleanFolder(f);
+            if (!byFolder.has(k)) byFolder.set(k, { folder: k, ships: [], groups: [] });
+            return byFolder.get(k);
+          };
+          for (const s of j.inherited.ships || [])
+            if (s && s.ship && s.mode && s.from) take(s.from).ships.push({ ship: s.ship, mode: s.mode });
+          for (const g of j.inherited.groups || [])
+            if (g && g.name && g.mode && g.from) take(g.from).groups.push({ name: g.name, mode: g.mode });
+          h.ancestors = [...byFolder.values()];
+        } else {
+          const ancs = ancestorFolders(h.t.key);
+          h.ancestors = [];
+          if (ancs.length) {
+            const got = await Promise.all(ancs.map(async (anc) => {
+              try {
+                const ar = await fetch(api + '/know-shares?key=' + encodeURIComponent('/' + anc) + '&dir=1');
+                if (!ar || !ar.ok) return null;
+                const aj = await ar.json();
+                return { folder: anc, ships: aj.ships || [], groups: aj.groups || [] };
+              } catch { return null; }
+            }));
+            h.ancestors = got.filter(Boolean);
+          }
+        }
       })
       .catch(() => { h.err = true; })
       .then(() => { if (knowHold === h) { knowHoldRows(); renderGroupAccess(); } });
     return h.ready;
+  }
+  function knowEffectiveSources(h, kind, name) {
+    const sources = [];
+    const ancs = h.ancestors || [];
+    if (kind === 'ship') {
+      for (const a of ancs) {
+        const hit = (a.ships || []).find((s) => s.ship === name);
+        if (hit && hit.mode && hit.mode !== 'none')
+          sources.push({ mode: hit.mode, via: 'folder', folder: a.folder });
+      }
+      if (permsLoaded) {
+        for (const og of permGroups) {
+          if (og.ship || og.name.includes('/') || !Array.isArray(og.ships) || !og.ships.includes(name)) continue;
+          const dh = (h.groups || []).find((g) => g.name === og.name);
+          if (dh && dh.mode && dh.mode !== 'none')
+            sources.push({ mode: dh.mode, via: 'group', group: og.name });
+          for (const a of ancs) {
+            const ah = (a.groups || []).find((g) => g.name === og.name);
+            if (ah && ah.mode && ah.mode !== 'none')
+              sources.push({ mode: ah.mode, via: 'group-folder', group: og.name, folder: a.folder });
+          }
+        }
+      }
+    } else if (kind === 'group') {
+      for (const a of ancs) {
+        const hit = (a.groups || []).find((g) => g.name === name);
+        if (hit && hit.mode && hit.mode !== 'none')
+          sources.push({ mode: hit.mode, via: 'folder', folder: a.folder });
+      }
+    }
+    return sources;
   }
   function knowShareShow() {
     knowChrome(true);
@@ -10302,12 +10508,12 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     if (shres.classList) shres.classList.remove('busy');
     shres.textContent = '';
     const t = knowTarget();
-    knowHold = t ? { t, ships: [], groups: [], sensitive: 0, ready: null, err: false } : null;
+    knowHold = t ? { t, ships: [], groups: [], ancestors: [], sensitive: 0, ready: null, err: false } : null;
     knowHoldRows();
     renderGroupAccess();
     return knowHold ? knowLoad(knowHold) : undefined;
   }
-  function knowRow(host, kind, name, held) {
+  function knowRow(host, kind, name, held, eff) {
     const row = document.createElement('div');
     row.className = 'grow-row';
     const nm = document.createElement('span');
@@ -10322,6 +10528,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
       b.onclick = () => knowPick(kind, name, md);
       row.appendChild(b);
     }
+    appendEffectiveNote(row, eff);
     host.appendChild(row);
   }
   function knowHoldRows() {
@@ -10332,7 +10539,15 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     if (!h) { host.className = 'muted'; host.textContent = 'open a memory to grant access.'; return; }
     if (h.err) { host.className = 'muted'; host.textContent = 'could not read who this is shared with.'; return; }
     host.className = '';
-    for (const s of h.ships) knowRow(host, 'ship', s.ship, s.mode);
+    const shipNames = [...new Set([
+      ...(h.ships || []).map((s) => s.ship),
+      ...(h.ancestors || []).flatMap((a) => (a.ships || []).map((s) => s.ship)),
+    ])];
+    for (const ship of shipNames) {
+      const direct = ((h.ships || []).find((s) => s.ship === ship) || {}).mode || 'none';
+      const eff = effectiveSummary(direct, knowEffectiveSources(h, 'ship', ship));
+      knowRow(host, 'ship', ship, direct, eff);
+    }
   }
   function knowGroupRows(host) {
     const h = knowHold;
@@ -10341,13 +10556,18 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     const failed = !permsLoaded && permsErr;
     const own = permGroups.filter((g) => !g.ship && !g.name.includes('/'));
     const names = [...new Set([...(permsLoaded ? own.map((g) => g.name) : []),
-      ...h.groups.map((g) => g.name)])];
+      ...h.groups.map((g) => g.name),
+      ...(h.ancestors || []).flatMap((a) => (a.groups || []).map((g) => g.name))])];
     if (!names.length && !failed) {
       host.textContent = permsLoaded ? 'no groups yet — use manage → to make one.' : 'loading groups…';
       return;
     }
     host.className = '';
-    for (const n of names) knowRow(host, 'group', n, (h.groups.find((g) => g.name === n) || {}).mode);
+    for (const n of names) {
+      const direct = (h.groups.find((g) => g.name === n) || {}).mode || 'none';
+      const eff = effectiveSummary(direct, knowEffectiveSources(h, 'group', n));
+      knowRow(host, 'group', n, direct, eff);
+    }
     if (failed) permsFailed(host.appendChild(document.createElement('div')));
   }
   async function knowGrant(h, who, md) {
@@ -10451,6 +10671,15 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   customElements.define('lat-knowtags', class extends HTMLElement {
     connectedCallback() {
       this.innerHTML = `
+<style>
+.kdetails { margin: 0 0 8px; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 10px; font-size: .82rem; }
+.kdetails dt { color: var(--muted); white-space: nowrap; }
+.kdetails dd { margin: 0; overflow-wrap: anywhere; }
+</style>
+<div id="kdetsec" hidden>
+  <h3>details</h3>
+  <dl id="kdetails" class="kdetails"></dl>
+</div>
 <div id="knowmeta" hidden>
   <h3>tags</h3>
   <div id="ktags" class="chips"></div>
@@ -12940,6 +13169,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     }
     $('cmtrow').hidden = !(d && d.kind === 'page' && d.key && !linkOf(d.key));
     if (rpApplies('comments', d)) paintCmBox();
+    if (typeof renderKnowDetails === 'function') renderKnowDetails();
   }
   function rpSoon(ms = 30) {
     clearTimeout(rpTimer);
@@ -12957,7 +13187,8 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   function paintOut() {
     const host = $('outlist');
     host.textContent = '';
-    const links = outLinks(src.value, rpText());
+    const body = isKnowView() ? knowFront(src.value).rest : src.value;
+    const links = outLinks(body, rpText());
     if (!links.length) {
       host.innerHTML = '<div class="muted">no outgoing links</div>';
       return;
@@ -12997,7 +13228,8 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   function paintOutline() {
     const host = $('ollist');
     host.textContent = '';
-    const hs = outline(src.value, rpText());
+    const fm = isKnowView() ? knowFront(src.value) : { rest: src.value, lines: 0 };
+    const hs = outline(fm.rest, rpText()).map((h) => ({ ...h, line: h.line + fm.lines }));
     if (!hs.length) {
       host.innerHTML = '<div class="muted">no headings</div>';
       return;
@@ -13076,6 +13308,12 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   customElements.define('lat-history', class extends HTMLElement {
     connectedCallback() {
       this.innerHTML = `
+<style>
+#histlist.chips { flex-direction: column; flex-wrap: nowrap; }
+#histlist a { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 6px; border-radius: 7px; padding: 5px 9px; }
+#histlist .hist-when { font-weight: 500; }
+#histlist .hist-meta { font-size: .74rem; color: var(--muted); overflow-wrap: anywhere; }
+</style>
 <div id="histsec" hidden>
   <h3 id="histh">history</h3>
   <div id="histview" class="row" hidden>
@@ -13162,6 +13400,39 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     src.readOnly = false;
     histView.hidden = true;
   };
+  const HIST_OP_LABELS = {
+    create: 'created',
+    save: 'saved',
+    'conflict-save': 'conflict save',
+    'remote-save': 'remote edit',
+    move: 'moved',
+    'link-rewrite': 'links updated',
+    verify: 'verified',
+    supersede: 'superseded',
+    tag: 'tagged',
+    untag: 'untagged',
+    restore: 'restored',
+    keep: 'kept',
+    import: 'imported',
+  };
+  function formatHistAttribution(v) {
+    const parts = [];
+    const writer = v && typeof v.writer === 'string' ? v.writer.trim() : '';
+    const wkind = v && typeof v.writer_kind === 'string' ? v.writer_kind.trim() : '';
+    const op = v && typeof v.op === 'string' ? v.op.trim() : '';
+    if (writer) {
+      if (wkind === 'owner' || (!wkind && writer === 'owner')) parts.push('you');
+      else if (wkind === 'agent') parts.push(writer + ' (agent)');
+      else parts.push(writer);
+    }
+    if (op) parts.push(HIST_OP_LABELS[op] || op);
+    return {
+      text: parts.join(' \u00b7 '),
+      writer,
+      writerKind: wkind,
+      op,
+    };
+  }
   async function loadHistory() {
     histList.textContent = '';
     if (!current) return;
@@ -13189,10 +13460,26 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
       const when = m && new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]));
       const label = when && when.toLocaleString(undefined,
         { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
-      a.textContent = label || ('rev ' + v.rev);
+      const whenText = label || ('rev ' + v.rev);
+      const attr = formatHistAttribution(v);
+      const wh = document.createElement('span');
+      wh.className = 'hist-when';
+      wh.textContent = whenText;
+      a.appendChild(wh);
+      if (attr.text) {
+        const meta = document.createElement('span');
+        meta.className = 'hist-meta';
+        meta.textContent = attr.text;
+        a.appendChild(meta);
+        if (attr.writer) a.dataset.writer = attr.writer;
+        if (attr.writerKind) a.dataset.writerKind = attr.writerKind;
+        if (attr.op) a.dataset.op = attr.op;
+      }
+      const fullLbl = attr.text ? whenText + ' \u00b7 ' + attr.text : whenText;
+      a.title = 'rev ' + v.rev + ' \u00b7 ' + fullLbl;
       a.dataset.rev = v.rev;
       a.className = v.rev === viewingRev ? 'on' : '';
-      a.onclick = () => openRev(v.rev, label);
+      a.onclick = () => openRev(v.rev, fullLbl);
       histList.appendChild(a);
     }
   }
@@ -14135,6 +14422,40 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   let knowTag = '';         // active tag filter ('' = all)
   let knowHave = false;     // a know-list has landed this session
   const chipsEl = $('chips'), knowMeta = $('knowmeta'), ktagsEl = $('ktags');
+  const kdetSec = $('kdetsec'), kdetEl = $('kdetails');
+  const KNOW_META_ORDER = ['author', 'source', 'created', 'verified', 'verified-by', 'superseded-by', 'sensitive', 'kept'];
+  const KNOW_META_LABELS = {
+    author: 'Author',
+    source: 'Source',
+    created: 'Created',
+    verified: 'Verified',
+    'verified-by': 'Verified by',
+    'superseded-by': 'Superseded by',
+    sensitive: 'Sensitive',
+    kept: 'Kept',
+  };
+  const knowMetaLabel = (k) => KNOW_META_LABELS[k]
+    || k.replace(/[-_]+/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
+  function renderKnowDetails() {
+    if (!kdetSec || !kdetEl) return;
+    kdetEl.textContent = '';
+    if (!isKnowView()) { kdetSec.hidden = true; return; }
+    const fm = knowFront(src.value);
+    const entries = fm.meta.filter(([, v]) => v !== '');
+    if (!entries.length) { kdetSec.hidden = true; return; }
+    const rank = (k) => { const i = KNOW_META_ORDER.indexOf(k); return i < 0 ? KNOW_META_ORDER.length : i; };
+    const ordered = entries.map((e, i) => [e[0], e[1], i])
+      .sort((a, b) => rank(a[0]) - rank(b[0]) || a[2] - b[2]);
+    for (const [k, v] of ordered) {
+      const dt = document.createElement('dt');
+      dt.textContent = knowMetaLabel(k);
+      const dd = document.createElement('dd');
+      dd.textContent = v;
+      kdetEl.append(dt, dd);
+    }
+    kdetSec.hidden = false;
+  }
+  src.addEventListener('input', () => { if (isKnowView()) renderKnowDetails(); });
   const knowList = $('knowlist');
   treeKeys(knowList, 'Memories');
   knowList.addEventListener('contextmenu', treeContext);     // 34-treemenu.js
@@ -14303,6 +14624,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     markCurrent();
     renderKnowTags([]);
     $('kupd').textContent = '';
+    if (typeof renderKnowDetails === 'function') renderKnowDetails();
     st('memory folder \u00b7 ' + path);
   }
   function applyKnow(key, d) {
@@ -14315,6 +14637,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     markCurrent();
     renderKnowTags(d.tags || []);
     $('kupd').textContent = 'updated ' + (d.updated || '');
+    if (typeof renderKnowDetails === 'function') renderKnowDetails();
     exitRev();
     resetPanels();
     st('memory · ' + (d.tags || []).map((t) => '#' + t).join(' '));
@@ -14439,6 +14762,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     src.value = '';
     render();
     prevBlank();
+    if (typeof renderKnowDetails === 'function') renderKnowDetails();
     markCurrent();
     if (m === 'know') { if (!knowFresh(knowAt)) loadKnow(); }
     else if (!revFresh(treeAt)) loadTree();

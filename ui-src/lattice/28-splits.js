@@ -537,7 +537,8 @@
       if (kept && kept.psrc && !kept.prev) {
         if (g.gprev.getAttribute('src') !== kept.psrc) navUrl(g.gprev, kept.psrc);
       } else {
-        const d = (kept && kept.prev) || ghostDoc(kind, ta.value) || '';
+        const isKnow = t.kind === 'know' || (t.kind === 'grub' && typeof knowOf === 'function' && !!knowOf(t.key));
+        const d = (kept && kept.prev) || ghostDoc(kind, ta.value, isKnow) || '';
         if (g.gprev.getAttribute('srcdoc') !== d) { g.gprev.removeAttribute('src'); navDoc(g.gprev, d); }
       }
     }
