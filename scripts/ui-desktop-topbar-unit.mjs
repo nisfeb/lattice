@@ -754,7 +754,7 @@ function makeEnv(opts = {}) {
       && commentsSrc.includes('page\\\'s Sharing tab.')
       && commentsSrc.includes('held in its Sharing tab.')
       && outlineSrc.includes('Switch them on in the Sharing tab.')
-      && !/['"][^'"\n]*(?:Page tab|› Page)[^'"\n]*['"]/.test(appJs));
+      && !/(['"])(?:\\.|(?!\1)[^\\\n])*(?:\bPage tab\b|› Page)(?:\\.|(?!\1)[^\\\n])*\1/.test(appJs));
 
   check('app.hoon imports, lays, serves, versions, and SW-caches ui-app/topbar.js',
     /\/<\s+tbj\s+ui-app\/topbar\.js/.test(appHoon)

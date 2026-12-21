@@ -127,8 +127,8 @@
   }
 
   function logoHref(win) {
+    if (isRuneSurface(win)) return '/apps/lattice/rune';
     var path = String((win && win.location && win.location.pathname) || '');
-    if (path === '/apps/lattice/rune' || path.indexOf('/apps/lattice/rune/') === 0) return '/apps/lattice/rune';
     if (path === '/apps/lattice/app' || path.indexOf('/apps/lattice/app/') === 0) return '/apps/lattice/app';
     return '/apps/lattice';
   }
@@ -309,7 +309,7 @@
         + '.gtb-lat-logo{position:relative;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:6px;flex:none;text-decoration:none}'
         + '.gtb-lat-logo:focus-visible{outline:2px solid var(--gtb-accent,var(--accent,#4a7c59));outline-offset:2px}'
         + '.gtb-lat-logo img{width:100%;height:100%;display:block;object-fit:cover;border-radius:6px}'
-        + '@media(pointer:coarse){.gtb-lat-back::after,.gtb-lat-logo::after{content:"";position:absolute;inset:-6px}}';
+        + '@media(pointer:coarse){.gtb-lat-back::after,.gtb-lat-logo::after{content:"";position:absolute;inset:-6px -3px}}';
       head.appendChild(st);
       state.styleEl = st;
     }
