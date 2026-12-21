@@ -53,7 +53,7 @@
 ::  Sender identity always comes from the poke transport, never from payload.
 ::
 +$  page-edit
-  $%  [%0 pax=path body=@t base=@ud rid=@ta]
+  $%  [%0 pax=path body=@t base=@ud rid=@ta rbase=path]
       [%res rid=@ta code=@ud rev=@ud msg=@t]
   ==
 --

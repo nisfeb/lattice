@@ -1328,13 +1328,25 @@
   ?~  rew  val
   =/  out=tape  ?:(had-lead ['/' u.rew] u.rew)
   (encode-url-slashes out sty)
+::  +qry-has-know: true if `qry` contains a `view=know` query segment.
+++  qry-has-know
+  |=  qry=tape
+  ^-  ?
+  =/  cur=tape  qry
+  |-  ^-  ?
+  =/  ai=(unit @ud)  (find "&" cur)
+  =/  seg=tape  ?~(ai cur (sc u.ai cur))
+  ?:  =("view=know" seg)  &
+  ?~  ai  |
+  $(cur (sl +(u.ai) cur))
 ::  +rewrite-app-url: rewrite the `name=` query param inside the query+fragment
-::  portion following `/apps/lattice/app?`.
+::  portion following `/apps/lattice/app?`, leaving `view=know` URLs untouched.
 ++  rewrite-app-url
   |=  [url=tape from=tape to=tape]
   ^-  tape
   =/  hi=(unit @ud)  (find "#" url)
   =/  qry=tape   ?~(hi url (sc u.hi url))
+  ?:  (qry-has-know qry)  url
   =/  frag=tape  ?~(hi ~ (sl u.hi url))
   =|  parts=(list tape)
   =/  cur=tape  qry
@@ -1350,12 +1362,13 @@
   =/  nxt=(list tape)  ["&" nseg parts]
   $(cur (sl +(u.ai) cur), parts nxt)
 ::  +extract-app-url-target: extract normalized page target from the
-::  query+fragment portion after `/apps/lattice/app?`.
+::  query+fragment portion after `/apps/lattice/app?` (skipping `view=know`).
 ++  extract-app-url-target
   |=  url=tape
   ^-  (unit @t)
   =/  hi=(unit @ud)  (find "#" url)
   =/  qry=tape  ?~(hi url (sc u.hi url))
+  ?:  (qry-has-know qry)  ~
   =/  cur=tape  qry
   |-  ^-  (unit @t)
   =/  ai=(unit @ud)  (find "&" cur)
@@ -1366,11 +1379,12 @@
     ?~(norm ~ `(crip norm))
   ?~  ai  ~
   $(cur (sl +(u.ai) cur))
-::  +rewrite-links-opt: single-pass O(N) link rewriter skipping fenced code
-::  blocks (``` and ~~~) and inline code spans (`...`, ``...``). When `do-md`
-::  is true, also rewrites `/apps/lattice/app?name=...` internal links.
-++  rewrite-links-opt
-  |=  [hay=tape from=tape to=tape do-md=?]
+::  +rewrite-links-guarded: single-pass O(N) link rewriter skipping fenced
+::  code blocks (``` and ~~~), inline code spans (`...`, ``...``), and any
+::  wikilink whose normalized target is in `skip` (e.g. existing memory keys).
+::  When `do-md` is true, also rewrites `/apps/lattice/app?name=...` URLs.
+++  rewrite-links-guarded
+  |=  [hay=tape from=tape to=tape skip=(set @t) do-md=?]
   ^-  tape
   ?~  from  hay
   =/  fl=@ud  (lent from)
@@ -1400,6 +1414,16 @@
     =/  aft=tape  (sl 2 t)
     =/  lead=tape  ?~(aft "" ?:(=('/' i.aft) "/" ""))
     =/  aft1=tape  ?~(aft ~ ?:(=('/' i.aft) t.aft aft))
+    =/  cn=@ud  (wiki-cand-len aft1)
+    =/  tail=tape  (sl cn aft1)
+    =/  closed=?  &((gth cn 0) |(=("]]" (sc 2 tail)) =("|" (sc 1 tail))))
+    =/  skip-hit=?
+      ?.  &(closed !=(~ skip))  |
+      =/  sl0=(unit tape)  (slug-wiki (sc cn aft1))
+      ?~  sl0  |
+      (~(has in skip) (crip (strip-wiki-slashes u.sl0)))
+    ?:  skip-hit
+      $(t aft, chunks ["[[" chunks], sol |)
     ?:  =(from (sc fl aft1))
       =/  rest=tape  (sl fl aft1)
       =/  nx=tape  (sc 1 rest)
@@ -1407,9 +1431,7 @@
         =/  nc=(list tape)  [to lead "[[" chunks]
         $(t rest, chunks nc, sol |)
       $(t aft, chunks ["[[" chunks], sol |)
-    =/  cn=@ud  (wiki-cand-len aft1)
-    =/  tail=tape  (sl cn aft1)
-    ?:  &((gth cn 0) |(=("]]" (sc 2 tail)) =("|" (sc 1 tail))))
+    ?:  closed
       =/  slw=(unit tape)  (slug-wiki (sc cn aft1))
       ?^  slw
         =/  norm=tape  (strip-wiki-slashes u.slw)
@@ -1444,6 +1466,11 @@
       [(flop run) cur]
     $(cur t.cur, run [i.cur run])
   $(t nxt, chunks [seg chunks], sol |)
+::  +rewrite-links-opt: unguarded wrapper over +rewrite-links-guarded.
+++  rewrite-links-opt
+  |=  [hay=tape from=tape to=tape do-md=?]
+  ^-  tape
+  (rewrite-links-guarded hay from to ~ do-md)
 ::  +rewrite-wikilinks: rewrite [[from]] and [[from/...]] references in code
 ::  text to the new name, including leading-slash and display-name wikilinks
 ::  whose slug matches `from` or `from/...`. Skips fenced code blocks and

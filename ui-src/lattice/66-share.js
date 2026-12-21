@@ -438,8 +438,9 @@
   };
   const formatAccessSource = (s) => {
     const verb = s.mode === 'edit' ? 'Can edit' : 'Can read';
-    if (s.via === 'folder') return verb + ' through folder ' + s.folder;
-    if (s.via === 'group-folder') return verb + ' through group ' + s.group + ' (folder ' + s.folder + ')';
+    const fld = s.folder ? 'folder ' + s.folder : 'root folder';
+    if (s.via === 'folder') return verb + ' through ' + fld;
+    if (s.via === 'group-folder') return verb + ' through group ' + s.group + ' (' + fld + ')';
     if (s.via === 'group') return verb + ' through group ' + s.group;
     return verb;
   };

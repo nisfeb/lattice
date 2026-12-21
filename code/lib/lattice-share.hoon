@@ -483,8 +483,6 @@
   =/  l  (road-lane r)
   ?~  l  |
   ?:  ?=(%& -.u.l)  =(p.u.l cfile)
-  =/  kr  (kind-rel sb p.u.l)
-  ?.  ?=([~ %page *] kr)  |
   &((lte (lent p.u.l) (lent pdir)) =(p.u.l (scag (lent p.u.l) pdir)))
 ::  +road-text: an absolute road as an app's groups.json names it,
 ::  relative to `sb`, the app's root: a directory ends in /, a file does

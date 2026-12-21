@@ -167,7 +167,7 @@ const json = (status, body) => ({
       r2.tab.key === 'notes/third' && r2.tab.read === true
         && env2.ws.classList.contains('vp'));
 
-    // 1c. Following a link from Read to an already-open tab in Edit switches it to Read
+    // 1c. Navigating to a URL matching an already-open Edit tab preserves its saved Edit mode
     const envHit = makeTabEnv({
       mobile,
       query: 'name=notes/other',
@@ -183,8 +183,21 @@ const json = (status, body) => ({
       },
     });
     const rHit = envHit.t.tabsBoot();
-    check(label + ': following link from Read to already-open Edit tab enters Read mode',
-      rHit.tab.key === 'notes/other' && rHit.tab.read === true);
+    check(label + ': navigating to an already-open Edit tab preserves its saved Edit mode',
+      rHit.tab.key === 'notes/other' && rHit.tab.read === false);
+
+    // 1c-2. Bare ?view=know while a Read tab is active opens blank memory in Edit, not Read
+    const envBareKnow = makeTabEnv({
+      mobile,
+      query: 'view=know',
+      savedTabs: {
+        v: 2, focus: 0, tree: 0,
+        groups: [{ tabs: [{ kind: 'page', key: 'notes/start', ship: null, pinned: false, read: true }], active: 0 }],
+      },
+    });
+    const rBareKnow = envBareKnow.t.tabsBoot();
+    check(label + ': bare ?view=know while Read tab is active opens in Edit mode',
+      rBareKnow.tab.kind === 'know' && rBareKnow.tab.key === '' && rBareKnow.tab.read === false);
 
     // 1d. Following a link from Edit mode keeps normal Edit behavior
     const envEdit = makeTabEnv({
@@ -559,6 +572,28 @@ const json = (status, body) => ({
     const necRow = env.els.knowhold.kids.find((r) => r.kids[0].textContent === '~nec');
     const necNote = necRow && necRow.kids.find((k) => k.className.includes('eff-access'));
     check('legacy fallback shows no false inherited folder access on sensitive memory', !necNote);
+  }
+
+  // 3f. Root folder ("/") inherited grant renders "through root folder", never trailing space
+  {
+    const env = makeShareEnv({
+      mode: 'know',
+      current: 'notes/fact',
+      knowFolder: null,
+      permGroups: [],
+      fetch: async () => json(200, {
+        ships: [{ ship: '~nec', mode: 'read' }],
+        groups: [],
+        sensitive: 0,
+        inherited: { ships: [{ ship: '~nec', mode: 'edit', from: '/' }], groups: [] },
+      }),
+    });
+    await env.s.knowShareShow();
+    const necRow = env.els.knowhold.kids.find((r) => r.kids[0].textContent === '~nec');
+    const necNote = necRow && necRow.kids.find((k) => k.className.includes('eff-access'));
+    check('root folder inherited source renders cleanly',
+      !!necNote && necNote.textContent === 'Can edit through root folder',
+      necNote && necNote.textContent);
   }
 }
 

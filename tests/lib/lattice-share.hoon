@@ -1636,6 +1636,8 @@
   =/  pdroad=*  [%& %| /apps/l/page/notes/a]
   =/  foldroad=*  [%& %| /apps/l/page/notes]
   =/  rootroad=*  [%& %| /apps/l/page]
+  =/  approad=*   [%& %| /apps/l]
+  =/  shiproad=*  [%& %| /]
   =/  otherroad=*  [%& %| /apps/l/page/other]
   =/  knowroad=*  [%& %| /apps/l/know/vault/notes]
   ;:  weld
@@ -1647,6 +1649,9 @@
     (expect-eq !>(&) !>((page-edit-ok:ls sb bus /notes/a ~[[(sy ~[bus]) (sy ~[foldroad])]])))
     ::  root /page dir make grant
     (expect-eq !>(&) !>((page-edit-ok:ls sb bus /notes/a ~[[(sy ~[bus]) (sy ~[rootroad])]])))
+    ::  app root and whole-ship dir make grants honored by kernel
+    (expect-eq !>(&) !>((page-edit-ok:ls sb bus /notes/a ~[[(sy ~[bus]) (sy ~[approad])]])))
+    (expect-eq !>(&) !>((page-edit-ok:ls sb bus /notes/a ~[[(sy ~[bus]) (sy ~[shiproad])]])))
     ::  sibling folder make grant does NOT authorize /notes/a
     (expect-eq !>(|) !>((page-edit-ok:ls sb bus /notes/a ~[[(sy ~[bus]) (sy ~[otherroad])]])))
     ::  knowledge folder make grant does NOT authorize a page

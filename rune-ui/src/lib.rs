@@ -738,6 +738,8 @@ enum Prompt {
     CloseGuard(String),
     /// Pasting a `urb://` address into the inline Page title editor offers opening it in Browser instead of renaming.
     TitleUrb(String),
+    /// Approving an edit ask for a sensitive memory or page requires explicit confirmation.
+    AskApproveSens(api::Ask, u32),
 }
 
 /// Friendly error banner shown near the document when a save fails (keeping raw details behind "Details").
@@ -852,12 +854,18 @@ fn is_memory_doc(s: &App) -> bool {
     s.open.is_some() && (s.memory || s.remote.as_ref().is_some_and(Shared::know))
 }
 
-/// Extracts optional HTTP status code (`502: ...`) and optional JSON `{error, outcome}` from a ship error string.
+/// Extracts optional HTTP status code (`502: ...` or `502 ...`) and optional JSON `{error, outcome}` from a ship error string.
 fn parse_ship_error(raw: &str) -> (Option<u16>, Option<String>, Option<String>) {
     let trimmed = raw.trim();
-    let (code, body) = match trimmed.split_once(": ") {
-        Some((prefix, rest)) if prefix.len() == 3 && prefix.bytes().all(|b| b.is_ascii_digit()) => (prefix.parse::<u16>().ok(), rest.trim()),
-        _ => (None, trimmed),
+    let (code, body) = if let Some(prefix) = trimmed.get(..3).filter(|p| p.bytes().all(|b| b.is_ascii_digit())) {
+        let rest = trimmed.get(3..).unwrap_or("");
+        if let Some(after) = rest.strip_prefix(": ").or_else(|| rest.strip_prefix(':')).or_else(|| rest.strip_prefix(' ')) {
+            (prefix.parse::<u16>().ok(), after.trim())
+        } else {
+            (None, trimmed)
+        }
+    } else {
+        (None, trimmed)
     };
     let parsed: Option<serde_json::Value> = serde_json::from_str(body).ok();
     let outcome = parsed.as_ref().and_then(|v| v.get("outcome")).and_then(serde_json::Value::as_str).map(str::to_owned);
@@ -1032,6 +1040,7 @@ fn friendly_save_error(raw: &str, remote: Option<&Shared>, shared: &[Shared]) ->
         let host = &sh.host;
         let is_conflict = code == Some(409) || outcome.as_deref() == Some("conflict") || lower.contains("conflict") || lower.contains("stale");
         let is_unverified = code == Some(202) || outcome.as_deref() == Some("unverified");
+        let is_too_large = code == Some(413) || lower.contains("too large");
         let is_unreachable = code == Some(504) || outcome.as_deref() == Some("unreachable");
         let is_refused = code == Some(502) || code == Some(403) || outcome.as_deref() == Some("refused");
         if is_conflict {
@@ -1040,6 +1049,14 @@ fn friendly_save_error(raw: &str, remote: Option<&Shared>, shared: &[Shared]) ->
                 details: raw.to_owned(),
                 show_details: false,
                 status: format!("not saved: changed on {host}"),
+            };
+        }
+        if is_too_large {
+            return SaveErrorBanner {
+                message: format!("Could not save to {host} because the document is too large. Copy your unsaved changes before cancelling — Cancel discards this draft."),
+                details: raw.to_owned(),
+                show_details: false,
+                status: format!("not saved: body too large on {host}"),
             };
         }
         if is_unverified {
@@ -1389,6 +1406,8 @@ enum Op {
     Templated(String),
     /// An ask was sent or answered: what to say.
     Asked(String),
+    /// Approving an ask requires confirming sensitive content (`ask, count`).
+    AskConfirmSens(api::Ask, u32),
     /// Something about comments changed on the ship: what to say.
     Commented(String),
     /// The owner's own comment landed on a page of theirs: what to say, the page, and the text, which is let go only now.
@@ -3913,6 +3932,21 @@ fn confirm(s: &mut App) {
         open_browser_tab(s, Some(url.clone()));
         return;
     }
+    if let Prompt::AskApproveSens(a, sens) = &p {
+        let (a, sens) = (a.clone(), *sens);
+        let say = format!("{} may now edit {}", a.ship, a.name);
+        match s.conn.clone() {
+            Some(c) => s.op_req.request((c, a), move |(c, a)| match c.ask_answer(&a.ship, &a.path, true, sens)? {
+                api::KnowGrant::Done => Ok(Op::Asked(say)),
+                api::KnowGrant::Sens(n) => Ok(Op::AskConfirmSens(a, n)),
+            }),
+            None => {
+                s.asks.pending.retain(|x| *x != a);
+                s.note = say;
+            }
+        }
+        return;
+    }
     if let Prompt::Ask(sh, _) = &p {
         // Never ask for edit access when already editable, and for Knowledge only allow a single `/entry` (never a folder).
         if sh.editable() || (sh.know() && (sh.dir || !sh.path.ends_with("/entry"))) {
@@ -4579,7 +4613,7 @@ fn confirm(s: &mut App) {
                     Op::Deleted(n) => c.delete_tree(n)?,
                     Op::Shared(n, mode) => c.share(n, mode)?,
                     Op::ShareCleared(n) => c.share_clear(n)?,
-                    Op::KnowVerified(..) | Op::KnowSuperseded(..) | Op::KnowPruned(..) | Op::MoveTimedOut(..) | Op::Cored(..) | Op::Restored(..) | Op::Tagged(..) | Op::Granted(..) | Op::Ungranted(..) | Op::Grouped(..) | Op::SharedDir(..) | Op::Sensed(..) | Op::Commented(..) | Op::Posted(..) | Op::SentRemote(..) | Op::Asked(..) | Op::Templated(..) | Op::Uploaded { .. } | Op::Said(..) | Op::Wrote(..) | Op::SavedView(..) | Op::Tokened(..) | Op::MapIn { .. } | Op::Marks(..) | Op::Linked(..) | Op::Unlinked(..) | Op::Forgot(..) | Op::Know(..) => {}
+                    Op::KnowVerified(..) | Op::KnowSuperseded(..) | Op::KnowPruned(..) | Op::MoveTimedOut(..) | Op::Cored(..) | Op::Restored(..) | Op::Tagged(..) | Op::Granted(..) | Op::Ungranted(..) | Op::Grouped(..) | Op::SharedDir(..) | Op::Sensed(..) | Op::Commented(..) | Op::Posted(..) | Op::SentRemote(..) | Op::Asked(..) | Op::AskConfirmSens(..) | Op::Templated(..) | Op::Uploaded { .. } | Op::Said(..) | Op::Wrote(..) | Op::SavedView(..) | Op::Tokened(..) | Op::MapIn { .. } | Op::Marks(..) | Op::Linked(..) | Op::Unlinked(..) | Op::Forgot(..) | Op::Know(..) => {}
                 }
                 Ok(op)
             });
@@ -5009,6 +5043,10 @@ fn applied(s: &mut App, op: Op) {
             if s.access {
                 load_groups(s);
             }
+            return;
+        }
+        Op::AskConfirmSens(a, n) => {
+            s.prompt = Some(Prompt::AskApproveSens(a, n));
             return;
         }
         Op::Commented(say) => {
@@ -13365,6 +13403,15 @@ fn start_edit(s: &mut App) {
     s.scad_edit_at = 0.0;
     s.editing = true;
     edit_lock_acquire(s);
+    // If a live-upgraded remote doc still has `rev == 0`, refresh its revision
+    // from the host so saving sends the real base revision instead of 0.
+    if p.rev == 0
+        && !s.remote_req.is_pending()
+        && let (Some(c), Some(sh)) = (s.conn.clone(), s.remote.clone())
+    {
+        s.remote_from = Some(front(s));
+        s.remote_req.request((c, sh), |(c, sh)| c.browse(&sh));
+    }
     if p.kind == "scad" && !s.memory && s.scad_preview {
         sync_scad(s);
     }
@@ -15176,7 +15223,17 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     s.global.recovery_drafts.insert(0, pending);
                 }
             }
-            Ok(_) => {
+            Ok((sh, p)) => {
+                // If editing started while a `rev == 0` refresh was in flight, adopt the host's
+                // revision only when the host body still matches the draft's base body.
+                if s.remote.as_ref().is_some_and(|r| r.host == sh.host && r.path == sh.path)
+                    && let Some(open) = s.open.as_mut()
+                    && open.rev == 0
+                    && p.rev > 0
+                    && open.body == p.body
+                {
+                    open.rev = p.rev;
+                }
                 if let Some(pending) = s.global.pending_recovery.take() {
                     s.global.recovery_drafts.insert(0, pending);
                 }
@@ -22340,7 +22397,7 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         inp
             .on_edit(|s: &mut App| match s.prompt.as_mut().expect("a prompt is open") {
                 Prompt::ShipLabel(_, t) | Prompt::Kind(t) | Prompt::New(t) | Prompt::NewWriter(t) | Prompt::NewSheet(t) | Prompt::NewScad(t) | Prompt::NewKind(_, t) | Prompt::RenameSheet(_, t) | Prompt::WriterLink(t, _) | Prompt::Rename(_, t) | Prompt::Link(t) | Prompt::Ask(_, t) | Prompt::Duplicate(_, t) | Prompt::SendShip { name: t, .. } | Prompt::Token(t) | Prompt::Param(_, _, t) | Prompt::Tag(t) | Prompt::ForumTags(t) | Prompt::MarkMove(_, t) | Prompt::LinkIn(_, t) | Prompt::NewFolder(t) | Prompt::OpenGrub(t) | Prompt::SkillNew(t) | Prompt::SkillNewFile(_, t) | Prompt::KnowSupersede(_, t) | Prompt::KnowPrune(_, t) => t,
-                Prompt::Delete(_) | Prompt::ForumDelete(_) | Prompt::ForumRowDelete(..) | Prompt::CommentRemove(..) | Prompt::GroupDelete(_) | Prompt::BanShip(_) | Prompt::BoardDelete(_) | Prompt::KeyRevoke(..) | Prompt::MarkDrop(..) | Prompt::Forget(_) | Prompt::Publish(..) | Prompt::Restore(_) | Prompt::Feature(..) | Prompt::ShipOut(_) | Prompt::GrubDiscard | Prompt::SkillDelete(_) | Prompt::SkillDeleteFile(..) | Prompt::SkillRestoreRev(..) | Prompt::SkillDiscard | Prompt::LegacyImport | Prompt::CloseGuard(_) | Prompt::TitleUrb(_) => unreachable!("it has no field of this kind"),
+                Prompt::Delete(_) | Prompt::ForumDelete(_) | Prompt::ForumRowDelete(..) | Prompt::CommentRemove(..) | Prompt::GroupDelete(_) | Prompt::BanShip(_) | Prompt::BoardDelete(_) | Prompt::KeyRevoke(..) | Prompt::MarkDrop(..) | Prompt::Forget(_) | Prompt::Publish(..) | Prompt::Restore(_) | Prompt::Feature(..) | Prompt::ShipOut(_) | Prompt::GrubDiscard | Prompt::SkillDelete(_) | Prompt::SkillDeleteFile(..) | Prompt::SkillRestoreRev(..) | Prompt::SkillDiscard | Prompt::LegacyImport | Prompt::CloseGuard(_) | Prompt::TitleUrb(_) | Prompt::AskApproveSens(..) => unreachable!("it has no field of this kind"),
                 #[cfg(unix)]
                 Prompt::IdOut(..) | Prompt::IdIn(..) | Prompt::IdUse(..) => unreachable!("it has fields of its own"),
             })
@@ -22631,6 +22688,20 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
             "Open in Browser",
             ButtonVariant::Contrast,
         ),
+        Prompt::AskApproveSens(a, n) => {
+            let what = if a.kind == "know" { "memory" } else { "page" };
+            let msg = if *n == 1 {
+                format!("{} is marked sensitive. Approving gives {} edit access to this {what} anyway.", a.name, a.ship)
+            } else {
+                format!("{} includes {n} sensitive items. Approving gives {} edit access anyway.", a.name, a.ship)
+            };
+            (
+                "Share sensitive content?",
+                text(msg).key("ask-sens-confirm").font(k.ty.ui).color(k.c.text_muted).wrap_anywhere(),
+                "Approve anyway",
+                ButtonVariant::Danger,
+            )
+        }
     };
     let extra = (matches!(p, Prompt::New(_)) && !s.memory).then(|| {
         row()
@@ -24696,9 +24767,9 @@ fn access_view(s: &App, k: &Kit) -> El {
                 let a = ask.clone();
                 let say = if approve { format!("{} may now edit {}", a.ship, a.name) } else { format!("declined {}'s request for {}", a.ship, a.name) };
                 match s.conn.clone() {
-                    Some(c) => s.op_req.request((c, a), move |(c, a)| {
-                        c.ask_answer(&a.ship, &a.path, approve)?;
-                        Ok(Op::Asked(say))
+                    Some(c) => s.op_req.request((c, a), move |(c, a)| match c.ask_answer(&a.ship, &a.path, approve, 0)? {
+                        api::KnowGrant::Done => Ok(Op::Asked(say)),
+                        api::KnowGrant::Sens(n) => Ok(Op::AskConfirmSens(a, n)),
                     }),
                     None => {
                         s.asks.pending.retain(|x| *x != a);
@@ -25528,8 +25599,8 @@ fn commit_title_edit(s: &mut App) {
     let typed = te.input.text.trim();
     // Guard against pasting a `urb://` address into the Page title editor:
     // intercept it and offer "Open in Browser" or "Cancel" instead of renaming to `urb/~ship/...`.
-    if typed.len() >= 6 && typed[..6].eq_ignore_ascii_case("urb://") {
-        let url = api::urb_address(typed).unwrap_or_else(|| format!("urb://{}", &typed[6..]));
+    if let Some(rest) = typed.get(..6).filter(|p| p.eq_ignore_ascii_case("urb://")).and_then(|_| typed.get(6..)) {
+        let url = api::urb_address(typed).unwrap_or_else(|| format!("urb://{rest}"));
         s.prompt = Some(Prompt::TitleUrb(url));
         return;
     }
@@ -40980,12 +41051,82 @@ mod tests {
         assert!(rt.state.names.contains(&"notes/today".to_owned()), "local page must not be renamed");
         assert!(rt.state.tabs.iter().any(|t| t.trail.iter().any(|n| n == "notes/today")), "local page stays intact in its tab");
 
-        // Ordinary local rename still works normally.
+        // Ordinary local rename still works normally, including non-ASCII titles where byte 6 splits UTF-8.
         let mut sr = sample("notes/today");
         start_title_edit(&mut sr);
         sr.title_edit.as_mut().unwrap().input = TextEdit::new("tomorrow");
         commit_title_edit(&mut sr);
         assert_eq!(sr.open.as_ref().map(|p| p.name.as_str()), Some("notes/tomorrow"));
+
+        for non_ascii in ["Resumé", "über日記"] {
+            let mut su = sample("notes/today");
+            start_title_edit(&mut su);
+            su.title_edit.as_mut().unwrap().input = TextEdit::new(non_ascii);
+            commit_title_edit(&mut su);
+            assert!(su.prompt.is_none());
+        }
+    }
+
+    #[test]
+    fn review_fixes_friendly_save_outcomes_sensitive_ask_and_rev0_refresh() {
+        let sh = Shared { host: "~nec".into(), path: "/apps/lattice/page/a/code".into(), mode: "edit".into(), ..Shared::default() };
+        let b202 = friendly_save_error("202 unverified", Some(&sh), std::slice::from_ref(&sh));
+        assert!(b202.message.contains("not confirmed"));
+        let b409 = friendly_save_error("409 {\"error\":\"conflict\"}", Some(&sh), std::slice::from_ref(&sh));
+        assert!(b409.message.contains("changed on ~nec"));
+        let b413 = friendly_save_error("413 {\"error\":\"body too large\"}", Some(&sh), std::slice::from_ref(&sh));
+        assert!(b413.message.contains("too large"));
+
+        // Sensitive ask confirmation prompt renders and approves on confirm.
+        let mut s = sample("welcome");
+        let ask = api::Ask {
+            ship: "~nec".into(),
+            path: "/apps/lattice/know/vault/sec/entry".into(),
+            name: "sec".into(),
+            note: "fix".into(),
+            when: "~2026.11.17..17.28.00".into(),
+            kind: "know".into(),
+        };
+        s.asks.pending.push(ask.clone());
+        applied(&mut s, Op::AskConfirmSens(ask.clone(), 1));
+        assert!(matches!(&s.prompt, Some(Prompt::AskApproveSens(a, 1)) if a.path == ask.path));
+        let mut rt = rune::Runtime::new(s, view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("ask-sens-confirm")));
+        confirm(&mut rt.state);
+        assert!(!rt.state.asks.pending.iter().any(|x| x.path == ask.path));
+
+        // In-flight remote refresh during editing adopts `rev > 0` iff base body still matches.
+        let mut se = sample("welcome");
+        show_remote(&mut se, sh.clone(), Page { name: "~nec/a".into(), kind: "md".into(), body: "hello".into(), rev: 0 });
+        start_edit(&mut se);
+        assert!(se.editing);
+        let mut tx = Tx::default();
+        let p_same = Page { name: "~nec/a".into(), kind: "md".into(), body: "hello".into(), rev: 5 };
+        se.remote_req.request((sh.clone(), p_same), Ok);
+        for _ in 0..200 {
+            poll(&mut se, 1.0, &mut tx);
+            if se.open.as_ref().map(|p| p.rev) == Some(5) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(se.open.as_ref().map(|p| p.rev), Some(5));
+
+        // If host body changed, do NOT silently adopt the newer rev.
+        let mut se2 = sample("welcome");
+        show_remote(&mut se2, sh.clone(), Page { name: "~nec/a".into(), kind: "md".into(), body: "hello".into(), rev: 0 });
+        start_edit(&mut se2);
+        let p_diff = Page { name: "~nec/a".into(), kind: "md".into(), body: "changed on host".into(), rev: 6 };
+        se2.remote_req.request((sh, p_diff), Ok);
+        for _ in 0..200 {
+            if !se2.remote_req.is_pending() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        poll(&mut se2, 1.0, &mut tx);
+        assert_eq!(se2.open.as_ref().map(|p| p.rev), Some(0));
     }
 
     #[test]

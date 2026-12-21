@@ -590,4 +590,17 @@
     (expect-eq !>(|) !>((backlink-hit:md "fenced-tilde" doc)))
     (expect-eq !>(&) !>((backlink-hit:md "alpha" doc)))
   ==
+::  Review finding #1: +rewrite-links-guarded skips wikilinks naming existing
+::  memory keys while still rewriting page wikilinks and unambiguous
+::  `/apps/lattice/app?name=` page URLs (and leaving `view=know` URLs alone).
+++  test-rewrite-links-guarded-memory-keys
+  =/  skip=(set @t)  (sy ~['project/x/y'])
+  =/  doc=tape
+    "mem [[project/x/y]] alias [[/project/x/y|Note]] page [[project/x/doc]] url [P](/apps/lattice/app?name=project/x/y) know [K](/apps/lattice/app?view=know&name=project/x/y)"
+  =/  want=tape
+    "mem [[project/x/y]] alias [[/project/x/y|Note]] page [[archive/x/doc]] url [P](/apps/lattice/app?name=archive/x/y) know [K](/apps/lattice/app?view=know&name=project/x/y)"
+  ;:  weld
+    (expect-eq !>(want) !>((rewrite-links-guarded:md doc "project/x" "archive/x" skip &)))
+    (expect-eq !>(`(list @t)`~['project/x/y']) !>((internal-link-targets:md "[P](/apps/lattice/app?name=project/x/y) [K](/apps/lattice/app?view=know&name=project/x/y)")))
+  ==
 --

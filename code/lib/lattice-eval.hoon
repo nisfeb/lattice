@@ -41,7 +41,7 @@
       ::  who comes from the transport; the writer checks edit permission
       ::  and base rev atomically before writing, records attribution, and
       ::  answers the receiver's /page-edit.sig with %res for `rid`.
-      [%peer-page-save pax=path src=@t base=@ud who=@p rid=@ta]
+      [%peer-page-save pax=path src=@t base=@ud who=@p rid=@ta rbase=path]
       ::  atomically rewrite incoming wikilinks and internal /apps/lattice/app
       ::  links across prose pages and live memories after a page/folder move,
       ::  storing [pages=@ud memories=@ud] at /move-rewrite/<rid>.

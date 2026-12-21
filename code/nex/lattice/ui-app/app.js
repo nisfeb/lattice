@@ -2514,14 +2514,13 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
       : qName ? { kind: 'page', key: qName, ship: null } : null;
     if (want) {
       const prevActive = activeTab;
-      const fromRead = !!(prevActive && prevActive.read);
+      const fromRead = !!(prevActive && prevActive.read && want.key);
       const hit = prevActive && sameDoc(prevActive, want) ? prevActive
         : allTabs().find((t) => sameDoc(t, want));
       if (hit) {
         focusG = groupOf(hit);
         tabs = focusG.tabs;
         activeTab = hit;
-        if (fromRead && hit !== prevActive) activeTab.read = true;
       } else {
         const t = mkTab(want.kind, want.key, want.ship, { read: fromRead });
         tabs.splice(activeTab ? tabs.indexOf(activeTab) + 1 : 0, 0, t);
@@ -5680,7 +5679,8 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
       if (kept && kept.psrc && !kept.prev) {
         if (g.gprev.getAttribute('src') !== kept.psrc) navUrl(g.gprev, kept.psrc);
       } else {
-        const isKnow = t.kind === 'know' || (t.kind === 'grub' && typeof knowOf === 'function' && !!knowOf(t.key));
+        const kn = t.kind === 'grub' && typeof knowOf === 'function' ? knowOf(t.key) : null;
+        const isKnow = t.kind === 'know' || !!(kn && !kn.dir);
         const d = (kept && kept.prev) || ghostDoc(kind, ta.value, isKnow) || '';
         if (g.gprev.getAttribute('srcdoc') !== d) { g.gprev.removeAttribute('src'); navDoc(g.gprev, d); }
       }
@@ -9477,8 +9477,11 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
       outShow(mdBlocked);
     } catch {}
   };
-  const isKnowView = () => (mode === 'know' && !knowFolder)
-    || !!(grubPath && typeof knowOf === 'function' && knowOf(grubPath));
+  const isKnowView = () => {
+    if (mode === 'know' && !knowFolder) return true;
+    const k = grubPath && typeof knowOf === 'function' ? knowOf(grubPath) : null;
+    return !!(k && !k.dir);
+  };
   const localBody = (tasks) => {
     mdBlocked = false;
     mdOutside = outsideOn(current);
@@ -10261,8 +10264,9 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   };
   const formatAccessSource = (s) => {
     const verb = s.mode === 'edit' ? 'Can edit' : 'Can read';
-    if (s.via === 'folder') return verb + ' through folder ' + s.folder;
-    if (s.via === 'group-folder') return verb + ' through group ' + s.group + ' (folder ' + s.folder + ')';
+    const fld = s.folder ? 'folder ' + s.folder : 'root folder';
+    if (s.via === 'folder') return verb + ' through ' + fld;
+    if (s.via === 'group-folder') return verb + ' through group ' + s.group + ' (' + fld + ')';
     if (s.via === 'group') return verb + ' through group ' + s.group;
     return verb;
   };
@@ -12879,9 +12883,27 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   }
 
   async function answerAsk(a, ok) {
-    const r = await mutate(api + '/access-answer?ship=' + encodeURIComponent(a.ship)
-      + '&path=' + encodeURIComponent(a.path) + '&do=' + (ok ? 'approve' : 'deny'));
-    if (!r || !r.ok) { st((ok ? 'approve' : 'deny') + ' failed' + await errText(r), false); return false; }
+    let sens = 0;
+    for (let again = false; ; again = true) {
+      const r = await mutate(api + '/access-answer?ship=' + encodeURIComponent(a.ship)
+        + '&path=' + encodeURIComponent(a.path) + '&do=' + (ok ? 'approve' : 'deny')
+        + (sens > 0 ? '&sens=' + sens : ''));
+      if (ok && r && r.status === 409 && !again) {
+        let j = null;
+        try { j = await r.clone().json(); } catch {}
+        if (j && j.sensitive > 0) {
+          const what = a.kind === 'know' ? 'memory' : 'page';
+          const msg = j.sensitive === 1
+            ? a.name + ' is marked sensitive. Approve edit access for ' + a.ship + ' on this ' + what + ' anyway?'
+            : a.name + ' includes ' + j.sensitive + ' sensitive items. Approve edit access for ' + a.ship + ' anyway?';
+          if (!(await askConfirm(msg, 'approve'))) return false;
+          sens = j.sensitive;
+          continue;
+        }
+      }
+      if (!r || !r.ok) { st((ok ? 'approve' : 'deny') + ' failed' + await errText(r), false); return false; }
+      break;
+    }
     askPend = askPend.filter((x) => !(x.ship === a.ship && x.path === a.path));
     st(ok ? a.ship + ' may now edit ' + a.name : 'declined ' + a.ship + "'s request for " + a.name);
     renderAsks();

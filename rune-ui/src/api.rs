@@ -691,15 +691,16 @@ impl AccessEntry {
     /// Human-readable description of effective access and its direct/inherited sources.
     pub fn summary(&self) -> String {
         let best_inh = self.inherited.first();
+        let via = |dir: &str| if dir.is_empty() || dir == "/" { "all pages".to_owned() } else { format!("folder {dir}") };
         match (self.direct, best_inh) {
             (Level::Edit, None) => "Can edit".to_owned(),
             (Level::Read, None) => "Can read".to_owned(),
-            (Level::None, Some((Level::Edit, dir))) => format!("Can edit through folder {dir}"),
-            (Level::None, Some((Level::Read, dir))) => format!("Can read through folder {dir}"),
-            (Level::Read, Some((Level::Edit, dir))) => format!("Can edit through folder {dir} (direct: read)"),
-            (Level::Edit, Some((Level::Edit, dir))) => format!("Can edit (direct and through folder {dir})"),
-            (Level::Edit, Some((Level::Read, dir))) => format!("Can edit (direct; also read through folder {dir})"),
-            (Level::Read, Some((Level::Read, dir))) => format!("Can read (direct and through folder {dir})"),
+            (Level::None, Some((Level::Edit, dir))) => format!("Can edit through {}", via(dir)),
+            (Level::None, Some((Level::Read, dir))) => format!("Can read through {}", via(dir)),
+            (Level::Read, Some((Level::Edit, dir))) => format!("Can edit through {} (direct: read)", via(dir)),
+            (Level::Edit, Some((Level::Edit, dir))) => format!("Can edit (direct and through {})", via(dir)),
+            (Level::Edit, Some((Level::Read, dir))) => format!("Can edit (direct; also read through {})", via(dir)),
+            (Level::Read, Some((Level::Read, dir))) => format!("Can read (direct and through {})", via(dir)),
             _ => "Can read".to_owned(),
         }
     }
@@ -709,6 +710,13 @@ impl AccessEntry {
 /// When `sensitive` is true (a page marked sensitive), inherited folder grants do not apply.
 pub fn effective_readers(groups: &[Group], name: &str, folder: bool, sensitive: bool) -> Vec<AccessEntry> {
     let classify = |path: &str| -> Option<Option<String>> {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.ends_with("/page") && !trimmed.contains("/page/") {
+            if sensitive && !folder {
+                return None;
+            }
+            return Some(Some(String::new()));
+        }
         let rel = path.split_once("/page/")?.1.trim_end_matches('/');
         if rel.is_empty() || rel.ends_with("/dir-index") {
             return None;
@@ -7231,8 +7239,24 @@ impl Conn {
     }
 
     /// Approves an ask (that ship may then edit) or denies it.
-    pub fn ask_answer(&self, ship: &str, path: &str, approve: bool) -> Result<(), String> {
-        self.call("POST", &format!("access-answer?ship={}&path={}&do={}", enc(ship), enc(path), if approve { "approve" } else { "deny" }), Some("")).map(drop)
+    /// `sens` is the count of sensitive items confirmed by the owner; if the ship
+    /// responds 409 with a sensitive count, returns `Ok(KnowGrant::Sens(n))`.
+    pub fn ask_answer(&self, ship: &str, path: &str, approve: bool, sens: u32) -> Result<KnowGrant, String> {
+        let q = format!(
+            "access-answer?ship={}&path={}&do={}{}",
+            enc(ship),
+            enc(path),
+            if approve { "approve" } else { "deny" },
+            if sens > 0 { format!("&sens={sens}") } else { String::new() }
+        );
+        match self.call("POST", &q, Some("")) {
+            Ok(_) => Ok(KnowGrant::Done),
+            Err(e) if e.starts_with("409") => match e.split_once(' ').and_then(|(_, b)| serde_json::from_str::<Conflict>(b).ok()).and_then(|c| c.sensitive) {
+                Some(n) => Ok(KnowGrant::Sens(n)),
+                None => Err(e),
+            },
+            Err(e) => Err(e),
+        }
     }
 
     /// Asks a host for edit on what it shares read-only, with a note.
@@ -9668,7 +9692,7 @@ mod tests {
         assert!(!back.pages.contains(&"rune-probe".to_owned()));
         // asks: none wait on a lone ship, an answer to no ask is refused, and so is asking oneself
         assert_eq!(c.asks().unwrap(), Asks::default());
-        assert!(c.ask_answer("~bus", "/a/page/rune-probe/code", true).unwrap_err().starts_with("404"));
+        assert!(c.ask_answer("~bus", "/a/page/rune-probe/code", true, 0).unwrap_err().starts_with("404"));
         assert!(c.ask_edit(c.ship(), "/a/page/rune-probe/code", "please").unwrap_err().starts_with("400"));
         // the inbox's notices and counts answer, and marking all read leaves none unread
         let before = c.notices().unwrap();
@@ -10670,6 +10694,27 @@ mod tests {
         assert_eq!(eff_sens[0].effective, Level::Read);
         assert!(eff_sens[0].inherited.is_empty());
         assert_eq!(eff_sens[0].summary(), "Can read");
+
+        // Whole-tree root page grant (`/base/page`) shows as inherited across all pages,
+        // and folder inheritance works for subfolders too.
+        let root_g = Group {
+            name: "admins".into(),
+            ships: vec!["~bus".into()],
+            peek: vec!["/base/page".into()],
+            make: vec!["/base/page".into()],
+            poke: Vec::new(),
+            opaque: 0,
+            ship: None,
+            v: 2,
+        };
+        let eff_root = effective_readers(std::slice::from_ref(&root_g), "notes/doc", false, false);
+        assert_eq!(eff_root.len(), 1);
+        assert_eq!(eff_root[0].effective, Level::Edit);
+        assert_eq!(eff_root[0].summary(), "Can edit through all pages");
+        assert!(effective_readers(std::slice::from_ref(&root_g), "notes/doc", false, true).is_empty());
+        let eff_sub = effective_readers(std::slice::from_ref(&g), "notes/sub", true, false);
+        assert_eq!(eff_sub.len(), 1);
+        assert_eq!(eff_sub[0].summary(), "Can edit through folder notes");
 
         // Knowledge shares deserialize optional inherited folder grants.
         let ks: KnowShares = serde_json::from_str(

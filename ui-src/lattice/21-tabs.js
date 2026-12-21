@@ -844,14 +844,13 @@
       // top-level navigation to ?name=... / ?view=know&key=... Carry Read mode
       // from the previously active tab into the destination so chained links
       // stay clickable in Read mode (while preserving Edit when coming from Edit).
-      const fromRead = !!(prevActive && prevActive.read);
+      const fromRead = !!(prevActive && prevActive.read && want.key);
       const hit = prevActive && sameDoc(prevActive, want) ? prevActive
         : allTabs().find((t) => sameDoc(t, want));
       if (hit) {
         focusG = groupOf(hit);
         tabs = focusG.tabs;
         activeTab = hit;
-        if (fromRead && hit !== prevActive) activeTab.read = true;
       } else {
         const t = mkTab(want.kind, want.key, want.ship, { read: fromRead });
         tabs.splice(activeTab ? tabs.indexOf(activeTab) + 1 : 0, 0, t);

@@ -910,6 +910,9 @@
     ::  Same-writer typing burst DOES coalesce intermediate rev 2
     %+  expect-eq  !>(`(unit @ud)``2)
     !>((coalesce-victim (mk ~[[3 ~m3 'owner' 'save'] [2 ~m2 'owner' 'save'] [1 ~m1 'owner' 'save']]) ~m5))
+    ::  Two distinct keys with different ids do not coalesce even if they share a label
+    %+  expect-eq  !>(`(unit @ud)`~)
+    !>((coalesce-victim (mk ~[[2 ~m2 'key-id2' 'save'] [1 ~m1 'key-id1' 'save'] [0 ~s0 'owner' 'create']]) ~m5))
   ==
 ::  Bug 4 + #3: writer attribution codec, 64-entry cap, and display mapping
 ++  test-writer-attribution-codec

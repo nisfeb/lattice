@@ -263,8 +263,11 @@
   //  remote shared memory opened in grub mode). In Read mode, memory front
   //  matter (author, source, verified dates, etc.) moves to the details panel
   //  instead of rendering above the heading, while raw text and exports keep it.
-  const isKnowView = () => (mode === 'know' && !knowFolder)
-    || !!(grubPath && typeof knowOf === 'function' && knowOf(grubPath));
+  const isKnowView = () => {
+    if (mode === 'know' && !knowFolder) return true;
+    const k = grubPath && typeof knowOf === 'function' ? knowOf(grubPath) : null;
+    return !!(k && !k.dir);
+  };
   //  the local render of the text in front, a link to a page not written
   //  yet marked in it once the tree has come (mdGhosts)
   const localBody = (tasks) => {
