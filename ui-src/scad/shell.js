@@ -26,7 +26,7 @@ export function shell(h) {
   let st = null, stP = null, ctl = null, seq = 0, noUpdate = false;
   //  the page the status was last asked for, the files the pane was
   //  mounted with, and whether something waits for an install to end
-  let page = null, mounted = '', waiting = false;
+  let page = null, mounted = '', mountedRemote = false, waiting = false;
   const store = () => { try { return JSON.parse(localStorage.latScadSt || 'null'); } catch { return null; } };
   //  an install that is running is never the answer to keep: it ends.
   //  An answer on its way is everybody's, so a caller content with the
@@ -117,7 +117,8 @@ export function shell(h) {
     const my = ++seq;
     //  a page that just opened asks again: the runtime may have come or
     //  gone since (Settings, another window)
-    const name = h.current() || '', turn = name !== page;
+    const name = (h.docKey ? h.docKey() : h.current()) || '', turn = name !== page;
+    const isRemote = !!(h.remote && h.remote());
     page = name;
     const s = await status(turn);
     if (my !== seq || !h.here()) return;
@@ -143,11 +144,17 @@ export function shell(h) {
     if (!wrap.offsetParent) return;
     const src = h.src();
     const opts = { name: h.name(), editable: h.editable() };
-    //  a pane mounted with another runtime (an update since) is made again
+    //  a pane mounted with another runtime (an update since) or switching
+    //  between local and remote models is made again so remote models ask first
     const f = st.files, sig = JSON.stringify(f);
-    if (ctl && sig !== mounted) { ctl.destroy(); ctl = null; }
+    if (ctl && (sig !== mounted || isRemote !== mountedRemote || (turn && isRemote))) { ctl.destroy(); ctl = null; }
     if (ctl) { ctl.update(src.value, opts); return; }
     mounted = sig;
+    mountedRemote = isRemote;
+    const ask = isRemote
+      ? 'This OpenSCAD model is from another ship. Run it in the 3D viewer?'
+      : h.isMobile() && localStorage.latScadOk !== '1'
+        ? 'Drawing this part downloads the OpenSCAD runtime from your ship, ' + mb(st.size) + ', once.' : '';
     ctl = mount(host, {
       ...opts,
       text: src.value,
@@ -162,9 +169,8 @@ export function shell(h) {
       onSnapshot: snap,
       //  the runtime did not load: ask the ship whether it is still there
       onFail: () => { status(true).then(follow); },
-      askFirst: h.isMobile() && localStorage.latScadOk !== '1'
-        ? 'Drawing this part downloads the OpenSCAD runtime from your ship, ' + mb(st.size) + ', once.' : '',
-      onAsked: () => { try { localStorage.latScadOk = '1'; } catch {} },
+      askFirst: ask,
+      onAsked: () => { if (!isRemote) { try { localStorage.latScadOk = '1'; } catch {} } },
     });
   }
 
@@ -176,6 +182,7 @@ export function shell(h) {
   //  kept.
   const kept = new Map();
   function readPage(name) {
+    if (h.remote && h.remote()) return Promise.resolve(null);
     const c = h.pageCache.get(name);
     if (c && typeof c.body === 'string') return Promise.resolve(c.body);
     const rev = h.revOf(name), k = kept.get(name);

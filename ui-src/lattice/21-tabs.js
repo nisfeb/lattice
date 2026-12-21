@@ -105,6 +105,7 @@
     sel: [src.selectionStart, src.selectionEnd], scroll: src.scrollTop,
     kind: curKind, pkind: pkind.value, rev: curRev, shown: pname.value,
     hist: viewingRev !== null, gone: deletedHere,
+    ro: src.readOnly, grubRev,
   });
   async function parkDoc(t) {
     const label = current || pname.value.trim() || 'this';
@@ -234,9 +235,11 @@
         exitRev();
         enterGrub(t.key, t.ship);
         src.value = s.body;
-        src.readOnly = false;
+        src.readOnly = !!s.ro;
+        if (typeof s.grubRev === 'number') grubRev = s.grubRev;
         if (s.pkind) pkind.value = s.pkind;
         curKind = s.kind;
+        grubLoading = false;
         render();
         pname.dispatchEvent(new Event('input'));
         refreshPreview();
