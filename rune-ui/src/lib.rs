@@ -2949,12 +2949,12 @@ fn explorer_view(s: &App, k: &Kit) -> El {
                 bc = bc.child(text("/").font(k.ty.small).color(c.text_faint));
             }
             let href = cr.href.clone();
-            bc = bc.child(Button::new(cr.label.clone()).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| explore_go(s, Some(href.clone()), true)).build(k).key(format!("exp-crumb-{i}")));
+            bc = bc.child(trunc_button(cr.label.clone()).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| explore_go(s, Some(href.clone()), true)).build(k).shrink().key(format!("exp-crumb-{i}")));
         }
         page = page.child(bc);
     }
     if !view.canon().is_empty() {
-        page = page.child(text(view.canon().to_owned()).font(k.ty.mono).color(c.text_muted).selectable(true).wrap());
+        page = page.child(text(view.canon().to_owned()).font(k.ty.mono).color(c.text_muted).selectable(true).wrap_anywhere());
     }
     match view {
         explorer::View::Dir { entries, truncated, .. } => {
@@ -3013,13 +3013,13 @@ fn explorer_view(s: &App, k: &Kit) -> El {
                 page = page.child(acts);
             }
             if !note.is_empty() {
-                page = page.child(text(note.clone()).font(k.ty.small).color(c.text_muted).wrap());
+                page = page.child(text(note.clone()).font(k.ty.small).color(c.text_muted).wrap_anywhere());
             }
             if !body.is_empty() {
                 if *is_doc {
                     page = page.child(Markdown::new(body.clone()).selectable(true).style(page_style(k)).build(k));
                 } else {
-                    page = page.child(text(body.clone()).font(k.ty.mono).color(c.text_base).wrap().selectable(true));
+                    page = page.child(text(body.clone()).font(k.ty.mono).color(c.text_base).wrap_anywhere().selectable(true));
                 }
             }
         }
@@ -12268,11 +12268,12 @@ fn right_pane(s: &App, k: &Kit) -> El {
                                 .key("page-error-chip")
                                 .font(k.ty.small)
                                 .color(k.c.danger.icon)
+                                .w_full()
                                 .px(8.0)
                                 .py(4.0)
                                 .radius(k.radius.sm)
                                 .fill(k.c.layer_02)
-                                .wrap(),
+                                .wrap_anywhere(),
                         );
                     }
                 }
@@ -16841,10 +16842,10 @@ fn make_from_template(s: &mut App) {
 
 fn template_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let Some((chosen, name)) = &s.tmpl else { return };
-    let mut pick = row().key("tmpl-list").w_full().gap(4.0).wrap();
+    let mut pick = row().key("tmpl-list").w_full().gap(4.0).flex_wrap();
     for t in &s.templates {
         let to = t.clone();
-        pick = pick.child(Button::new(t.clone()).control_size(ControlSize::Small).variant(if t == chosen { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).on_press(move |s: &mut App| {
+        pick = pick.child(trunc_button(t.clone()).control_size(ControlSize::Small).variant(if t == chosen { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).on_press(move |s: &mut App| {
             if let Some((chosen, name)) = s.tmpl.as_mut() {
                 // a name still as it was seeded follows the template chosen
                 if name.text.rsplit('/').next() == Some(chosen.as_str()) {
@@ -16854,7 +16855,7 @@ fn template_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 }
                 *chosen = to.clone();
             }
-        }).build(k).key(format!("tmpl-{t}")));
+        }).build(k).shrink().key(format!("tmpl-{t}")));
     }
     if s.templates.is_empty() {
         pick = pick.child(text(if s.templates_req.is_pending() { "Reading the templates" } else { "The ship has no templates." }).font(k.ty.small).color(k.c.text_muted));
@@ -19084,9 +19085,11 @@ fn moding_view(m: &Moding, sending: bool, k: &Kit) -> El {
         let who2 = who.clone();
         roles = roles.child(
             row()
+                .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(text(format!("{who} \u{b7} {role}")).font(k.ty.ui).color(c.text_base))
+                .flex_wrap()
+                .child(text(format!("{who} \u{b7} {role}")).help(who.clone()).font(k.ty.ui).color(c.text_base).truncate().grow(1.0).min_w(0.0))
                 .child(Button::new("Remove").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).help("Back to the board's default").disabled(sending).on_press(move |s: &mut App| forum_mod(s, ModAct::Unrole(who2.clone()))).build(k).key(format!("role-remove-{}", who.trim_start_matches('~')))),
         );
     }
@@ -19099,7 +19102,7 @@ fn moding_view(m: &Moding, sending: bool, k: &Kit) -> El {
     };
     roles = roles
         .child(TextInput::new(&m.fields[0]).label("Ship").placeholder("~sampel-palnet").on_edit(|s: &mut App| moding_field(s, 0)).build(k).w_full().key("role-who"))
-        .child(row().gap(4.0).child(pick("Reader", "reader")).child(pick("Poster", "poster")).child(pick("Moderator", "mod")).child(small("Set role", "role-set", || ModAct::Role)));
+        .child(row().w_full().gap(4.0).flex_wrap().child(pick("Reader", "reader")).child(pick("Poster", "poster")).child(pick("Moderator", "mod")).child(small("Set role", "role-set", || ModAct::Role)));
     let side = col()
         .key("mod-side")
         .w_full()
@@ -19202,19 +19205,19 @@ fn forum_view(f: &Forum, ours: &str, anon: bool, pics: &Pics, k: &Kit) -> El {
     let c = &k.c;
     let when = |da: &str| Rev { rev: 0, updated: da.to_owned() }.when();
     let muted = |t: String| text(t).font(k.ty.small).color(c.text_muted);
-    let mut page = col().key("forum").w_full().max_w(760.0).padding(28.0).gap(10.0);
+    let mut page = col().key("forum").w_full().max_w(760.0).min_w(0.0).padding(28.0).gap(10.0);
     // the posts other ships refused: this ship's own page of them, read
     if f.notes_open {
         let notes = f.notes.as_deref().unwrap_or_default();
         page = page.child(row().child(Button::new("\u{2039} Boards").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(forum_back).build(k).key("forum-back")));
         page = page.child(text("Refused posts").font(k.ty.body_medium).color(c.text_base));
-        page = page.child(muted("What another ship's board did not take from this one, and why.".into()).wrap());
+        page = page.child(muted("What another ship's board did not take from this one, and why.".into()).wrap_anywhere());
         if notes.is_empty() {
             return page.child(muted(if f.notes.is_some() { "No refusals.".into() } else { "reading\u{2026}".into() }));
         }
         page = page.child(row().child(Button::new("Clear").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Forget every refusal").on_press(forum_notes_clear).build(k).key("notes-clear")));
         for (i, (why, at)) in notes.iter().take(200).enumerate() {
-            page = page.child(col().key(format!("note-{i}")).w_full().padding(8.0).gap(2.0).child(text(why.clone()).font(k.ty.ui).color(c.text_base).wrap().selectable(true)).child(muted(at.clone())));
+            page = page.child(col().key(format!("note-{i}")).w_full().padding(8.0).gap(2.0).child(text(why.clone()).font(k.ty.ui).color(c.text_base).wrap_anywhere().selectable(true)).child(muted(at.clone()).wrap_anywhere()));
         }
         return page;
     }
@@ -19225,10 +19228,10 @@ fn forum_view(f: &Forum, ours: &str, anon: bool, pics: &Pics, k: &Kit) -> El {
     }
     if let Some(th) = &f.thread {
         let p = &th.post;
-        page = page.child(text(p.title.clone()).font(k.ty.body_medium).color(c.text_base).wrap());
-        page = page.child(muted(format!("{} \u{b7} {} \u{b7} {} point{} \u{b7} on {}", p.author, when(&p.created), p.up as i64 - p.down as i64, if p.up as i64 - p.down as i64 == 1 { "" } else { "s" }, th.title)));
+        page = page.child(text(p.title.clone()).font(k.ty.body_medium).color(c.text_base).wrap_anywhere());
+        page = page.child(muted(format!("{} \u{b7} {} \u{b7} {} point{} \u{b7} on {}", p.author, when(&p.created), p.up as i64 - p.down as i64, if p.up as i64 - p.down as i64 == 1 { "" } else { "s" }, th.title)).wrap_anywhere());
         if !p.tags.is_empty() {
-            page = page.child(row().gap(4.0).flex_wrap().children(p.tags.iter().map(|t| row().px(6.0).py(1.0).radius(k.radius.sm).fill(c.layer_01).child(text(format!("#{t}")).font(k.ty.small).color(c.text_muted)))));
+            page = page.child(row().w_full().gap(4.0).flex_wrap().children(p.tags.iter().map(|t| row().shrink().px(6.0).py(1.0).radius(k.radius.sm).fill(c.layer_01).child(text(format!("#{t}")).font(k.ty.small).color(c.text_muted).truncate().min_w(0.0)))));
         }
         // what may be done to the thread. The ship holds the rule on who may: what it refuses leaves the thread as it was
         let act = |label: String, _key: &str, help: &str| Button::new(label).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help(help.to_owned());
@@ -19275,14 +19278,14 @@ fn forum_view(f: &Forum, ours: &str, anon: bool, pics: &Pics, k: &Kit) -> El {
                     .child({
                         let id = cm.id;
                         let can_reply = !anon || f.anon_open != Some(false);
-                        row().gap(6.0).center_y().child(muted(match cm.up {
+                        row().w_full().gap(6.0).center_y().flex_wrap().child(muted(match cm.up {
                             // points as the web counts them: those given less those taken
                             Some(up) => {
                                 let n = up as i64 - cm.down.unwrap_or(0) as i64;
                                 format!("{} \u{b7} {} \u{b7} {n} point{}", cm.author, when(&cm.created), if n == 1 { "" } else { "s" })
                             }
                             None => format!("{} \u{b7} {}", cm.author, when(&cm.created)),
-                        })).children((!anon && cm.up.is_some()).then(|| Button::new("\u{25b2} Point").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).help("Give this comment your point").on_press(move |s: &mut App| forum_act(s, ForumAct::VoteComment(id))).build(k).key(format!("cvote-{id}")))).children(can_reply.then(|| Button::new("Reply").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).help("Answer this comment").on_press(move |s: &mut App| {
+                        }).wrap_anywhere().min_w(0.0).shrink()).children((!anon && cm.up.is_some()).then(|| Button::new("\u{25b2} Point").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).help("Give this comment your point").on_press(move |s: &mut App| forum_act(s, ForumAct::VoteComment(id))).build(k).key(format!("cvote-{id}")))).children(can_reply.then(|| Button::new("Reply").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).help("Answer this comment").on_press(move |s: &mut App| {
                             if let Some(f) = &mut s.forum {
                                 f.reply = Some(id);
                                 f.comment.focused = true;
@@ -19300,7 +19303,7 @@ fn forum_view(f: &Forum, ours: &str, anon: bool, pics: &Pics, k: &Kit) -> El {
         let to = f.reply.and_then(|id| th.comments.iter().find(|c| c.id == id));
         let mut write = col().key("forum-write").w_full().gap(6.0).pt(8.0);
         if let Some(cm) = to {
-            write = write.child(row().gap(6.0).center_y().child(muted(format!("Answering {}: {}", cm.author, cm.body.chars().take(60).collect::<String>()))).child(Button::new("Not an answer").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).on_press(|s: &mut App| {
+            write = write.child(row().w_full().gap(6.0).center_y().flex_wrap().child(muted(format!("Answering {}: {}", cm.author, cm.body.chars().take(60).collect::<String>())).truncate().grow(1.0).min_w(0.0)).child(Button::new("Not an answer").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).on_press(|s: &mut App| {
                 if let Some(f) = &mut s.forum {
                     f.reply = None;
                 }
@@ -19312,11 +19315,11 @@ fn forum_view(f: &Forum, ours: &str, anon: bool, pics: &Pics, k: &Kit) -> El {
         return page.child(write);
     }
     if let Some(b) = &f.board {
-        page = page.child(text(b.title.clone()).font(k.ty.body_medium).color(c.text_base).wrap());
+        page = page.child(text(b.title.clone()).font(k.ty.body_medium).color(c.text_base).wrap_anywhere());
         let said = [b.description.clone(), format!("{}, {}", b.board, if b.public { "public" } else { "private" }), format!("{} thread{}", b.count, if b.count == 1 { "" } else { "s" })];
-        page = page.child(muted(said.into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" \u{b7} ")).wrap());
+        page = page.child(muted(said.into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" \u{b7} ")).wrap_anywhere());
         if !b.sidebar.is_empty() {
-            page = page.child(el().key("board-sidebar").w_full().padding(8.0).radius(k.radius.md).fill(c.layer_01).child(text(b.sidebar.clone()).font(k.ty.small).color(c.text_base).wrap()));
+            page = page.child(col().key("board-sidebar").w_full().padding(8.0).radius(k.radius.md).fill(c.layer_01).child(text(b.sidebar.clone()).font(k.ty.small).color(c.text_base).wrap_anywhere()));
         }
         let sort = |label: &str, key: &str, to: ForumSort| {
             Button::new(label.to_owned()).control_size(ControlSize::Small).variant(if f.sort == to { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).on_press(move |s: &mut App| {
@@ -19391,10 +19394,10 @@ fn forum_view(f: &Forum, ours: &str, anon: bool, pics: &Pics, k: &Kit) -> El {
                         .key("ftag-find"),
                 );
             }
-            let mut chips = row().key("forum-tag-filter").gap(2.0).flex_wrap();
+            let mut chips = row().key("forum-tag-filter").w_full().gap(2.0).flex_wrap();
             for (tag, n) in &forum_tags_shown(&board_tags, &f.tag_find.text, &f.tags) {
                 let (on, tag2) = (f.tags.contains(tag), tag.clone());
-                chips = chips.child(Button::new(format!("#{tag} {n}")).control_size(ControlSize::Small).variant(if on { ButtonVariant::Contrast } else { ButtonVariant::GhostMuted }).on_press(move |s: &mut App| {
+                chips = chips.child(trunc_button(format!("#{tag} {n}")).control_size(ControlSize::Small).variant(if on { ButtonVariant::Contrast } else { ButtonVariant::GhostMuted }).on_press(move |s: &mut App| {
                     if let Some(f) = &mut s.forum {
                         match f.tags.iter().position(|t| *t == tag2) {
                             Some(i) => drop(f.tags.remove(i)),
@@ -19403,7 +19406,7 @@ fn forum_view(f: &Forum, ours: &str, anon: bool, pics: &Pics, k: &Kit) -> El {
                             None => {}
                         }
                     }
-                }).build(k).key(format!("ftag-{tag}")));
+                }).build(k).shrink().key(format!("ftag-{tag}")));
             }
             if !f.tags.is_empty() {
                 chips = chips.child(Button::new("Clear").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Show every thread again").on_press(|s: &mut App| {
@@ -19496,17 +19499,17 @@ fn forum_view(f: &Forum, ours: &str, anon: bool, pics: &Pics, k: &Kit) -> El {
                 .label(format!("Open the thread {}", p.title));
             // a thread about a link: its title leads to the link, as on the web, and what is under it opens the thread
             let out = forum_link(p.link.as_deref());
-            let title = text(if p.pinned { format!("\u{2022} {}", p.title) } else { p.title.clone() }).font(k.ty.ui_medium).wrap();
+            let title = text(if p.pinned { format!("\u{2022} {}", p.title) } else { p.title.clone() }).font(k.ty.ui_medium).wrap_anywhere();
             let lead = out.map(|url| {
-                row().px(8.0).pt(6.0).child(
-                    title.clone().key(format!("post-link-{id}")).color(c.text_accent).cursor(rune::Cursor::Pointer).role("link").label(format!("{}, a link to {url}", p.title)).on_press_tx(move |s: &mut App, tx| follow(s, &url, tx)),
+                row().w_full().px(8.0).pt(6.0).child(
+                    title.clone().key(format!("post-link-{id}")).color(c.text_accent).grow(1.0).min_w(0.0).cursor(rune::Cursor::Pointer).role("link").label(format!("{}, a link to {url}", p.title)).on_press_tx(move |s: &mut App, tx| follow(s, &url, tx)),
                 )
             });
             line = if lead.is_none() { line.child(title.color(c.text_base)) } else { line.pt(2.0) };
             let host = p.link.as_deref().and_then(|l| l.split("://").nth(1)).and_then(|r| r.split('/').next()).map(|h| format!(" \u{b7} {h}")).unwrap_or_default();
-            line = line.child(muted(format!("{} \u{b7} {} \u{b7} {points} point{} \u{b7} {} comment{}{host}{}", p.author, when(&p.created), if points == 1 { "" } else { "s" }, p.comments, if p.comments == 1 { "" } else { "s" }, if p.pinned { " \u{b7} pinned" } else { "" })));
+            line = line.child(muted(format!("{} \u{b7} {} \u{b7} {points} point{} \u{b7} {} comment{}{host}{}", p.author, when(&p.created), if points == 1 { "" } else { "s" }, p.comments, if p.comments == 1 { "" } else { "s" }, if p.pinned { " \u{b7} pinned" } else { "" })).wrap_anywhere());
             if !p.tags.is_empty() {
-                line = line.child(muted(p.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ")));
+                line = line.child(muted(p.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ")).wrap_anywhere());
             }
             // what the web's list has on each row: a vote, and for those who may, pin and delete. They sit
             // beside what opens the thread, not inside it, so a press on one does not open it too
@@ -19540,7 +19543,7 @@ fn forum_view(f: &Forum, ours: &str, anon: bool, pics: &Pics, k: &Kit) -> El {
             .w_full()
             .gap(6.0)
             .center_y()
-            .child(TextInput::new(&f.address).label("A board on another ship").placeholder("urb://~sampel-palnet/forum/board").on_edit(|s: &mut App| &mut s.forum.as_mut().expect("the forum is showing").address).on_submit(|s: &mut App, _| forum_go(s)).build(k).grow(1.0).key("board-address"))
+            .child(TextInput::new(&f.address).label("A board on another ship").placeholder("urb://~sampel-palnet/forum/board").on_edit(|s: &mut App| &mut s.forum.as_mut().expect("the forum is showing").address).on_submit(|s: &mut App, _| forum_go(s)).build(k).grow(1.0).min_w(0.0).key("board-address"))
             .child(Button::new("Open").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Read a board on another ship by its address").on_press(forum_go).build(k).key("board-go")),
     );
     if !anon {
@@ -19606,9 +19609,9 @@ fn forum_view(f: &Forum, ours: &str, anon: bool, pics: &Pics, k: &Kit) -> El {
                         .cursor(rune::Cursor::Pointer)
                         .on_press(move |s: &mut App| forum_open(s, name.clone(), None))
                         .label(format!("Open the board {}", b.title))
-                        .child(text(b.title.clone()).font(k.ty.ui_medium).color(c.text_base))
-                        .child(muted(format!("{}, {} \u{b7} {} thread{}", b.board, if b.public { "public" } else { "private" }, b.count, if b.count == 1 { "" } else { "s" })))
-                        .children((!b.description.is_empty()).then(|| muted(b.description.clone()).wrap())),
+                        .child(text(b.title.clone()).font(k.ty.ui_medium).color(c.text_base).wrap_anywhere())
+                        .child(muted(format!("{}, {} \u{b7} {} thread{}", b.board, if b.public { "public" } else { "private" }, b.count, if b.count == 1 { "" } else { "s" })).wrap_anywhere())
+                        .children((!b.description.is_empty()).then(|| muted(b.description.clone()).wrap_anywhere())),
                 );
             }
         }
@@ -19842,11 +19845,11 @@ fn settings_more(s: &App, st: &Settings, k: &Kit) -> El {
         .gap(6.0)
         .child(head("Map tiles"))
         .child(muted("Map pages draw their features on Mapbox's base maps. Your ship fetches each tile with your own Mapbox token and passes it on without keeping it, so Mapbox sees your ship and not this computer. Without a token, maps draw on a plain grid."))
-        .child(text(st.tiles.as_ref().map_or("Checking\u{2026}", api::tiles_say).to_owned()).key("tiles-state").font(k.ty.small).color(c.text_base).wrap())
+        .child(text(st.tiles.as_ref().map_or("Checking\u{2026}", api::tiles_say).to_owned()).key("tiles-state").font(k.ty.small).color(c.text_base).wrap_anywhere())
         .child(TextInput::new(&st.map_token).label("Mapbox token").placeholder("pk\u{2026}").secure().on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").map_token).build(k).w_full().key("tiles-token"))
         .child(row().gap(4.0).child(small("Save".into(), "tiles-save", || SetAct::Token(true))).child(small("Remove".into(), "tiles-remove", || SetAct::Token(false))))
         .child(muted("Optional local tile proxy: route tile fetches directly to a local or custom tile proxy URL on this computer instead of through your ship (your ship cookie is never sent to the proxy)."))
-        .child(text(proxy_state).key("tiles-proxy-state").font(k.ty.small).color(c.text_base).wrap())
+        .child(text(proxy_state).key("tiles-proxy-state").font(k.ty.small).color(c.text_base).wrap_anywhere())
         .child(TextInput::new(&st.tile_proxy).label("Local tile proxy URL").placeholder("http://127.0.0.1:8090/tile or https://.../{style}/{z}/{x}/{y}").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").tile_proxy).on_submit(|s: &mut App, _| save_tile_proxy(s, false)).build(k).w_full().key("tiles-proxy"))
         .child(
             row()
@@ -19905,7 +19908,7 @@ fn settings_more(s: &App, st: &Settings, k: &Kit) -> El {
             .key("scad-local")
             .font(k.ty.small)
             .color(c.text_base)
-            .wrap(),
+            .wrap_anywhere(),
         );
     }
     #[cfg(target_arch = "wasm32")]
@@ -19917,7 +19920,7 @@ fn settings_more(s: &App, st: &Settings, k: &Kit) -> El {
         None => scad = scad.child(muted("checking\u{2026}")),
         Some(rt) => {
             let (said, install, uninstall) = rt.says();
-            scad = scad.child(text(said).key("scad-state").font(k.ty.small).color(c.text_base).wrap());
+            scad = scad.child(text(said).key("scad-state").font(k.ty.small).color(c.text_base).wrap_anywhere());
             let mut acts = row().gap(4.0);
             if let Some(label) = install {
                 acts = acts.child(small(label, "scad-install", || SetAct::Runtime(true)));
@@ -19960,7 +19963,7 @@ fn settings_more(s: &App, st: &Settings, k: &Kit) -> El {
         .gap(6.0)
         .child(head("Search index"))
         .child(muted("Search covers your published pages, your private page sources and your memories. The ship's index is rebuilt on demand rather than continuously, so reindex after a batch of edits to make them findable."))
-        .child(row().gap(8.0).center_y().child(Button::new("Reindex my content").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(|s: &mut App| settings_do(s, SetAct::Reindex)).build(k).key("reindex")).child(text(st.reindex.clone()).key("reindex-state").font(k.ty.small).color(c.text_muted)));
+        .child(row().w_full().gap(8.0).center_y().flex_wrap().child(Button::new("Reindex my content").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(|s: &mut App| settings_do(s, SetAct::Reindex)).build(k).key("reindex")).child(text(st.reindex.clone()).key("reindex-state").font(k.ty.small).color(c.text_muted).wrap_anywhere().grow(1.0).min_w(0.0)));
     let advanced = col()
         .key("set-advanced")
         .w_full()
@@ -20307,8 +20310,8 @@ fn backups_view(st: &Settings, list: &[backups::Schedule], said: &str, busy: boo
                 .key(format!("bk-{i}"))
                 .w_full()
                 .gap(2.0)
-                .child(text(format!("{}: {}{}, {keep}{}", b.label, if b.ship.is_empty() { String::new() } else { format!("{} at {}, ", b.ship, b.url) }, backups::period(b.every_hours), if b.enabled { "" } else { " (paused)" })).key(format!("bk-head-{i}")).font(k.ty.small).color(c.text_base).wrap())
-                .child(text(format!("{} \u{b7} {}{}", b.dir, backups::ago(b.last_run, now), if late { ". The last run did not complete" } else { "" })).key(format!("bk-sub-{i}")).font(k.ty.small).color(if late { c.danger.icon } else { c.text_muted }).wrap())
+                .child(text(format!("{}: {}{}, {keep}{}", b.label, if b.ship.is_empty() { String::new() } else { format!("{} at {}, ", b.ship, b.url) }, backups::period(b.every_hours), if b.enabled { "" } else { " (paused)" })).key(format!("bk-head-{i}")).font(k.ty.small).color(c.text_base).wrap_anywhere())
+                .child(text(format!("{} \u{b7} {}{}", b.dir, backups::ago(b.last_run, now), if late { ". The last run did not complete" } else { "" })).key(format!("bk-sub-{i}")).font(k.ty.small).color(if late { c.danger.icon } else { c.text_muted }).wrap_anywhere())
                 .child(
                     row()
                         .gap(4.0)
@@ -20334,7 +20337,7 @@ fn backups_view(st: &Settings, list: &[backups::Schedule], said: &str, busy: boo
         .w_full()
         .gap(6.0)
         .center_y()
-        .child(TextInput::new(&st.bk_dir).label("Folder on this computer").placeholder("~/backups").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").bk_dir).build(k).grow(1.0).key("bk-dir"))
+        .child(TextInput::new(&st.bk_dir).label("Folder on this computer").placeholder("~/backups").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").bk_dir).build(k).grow(1.0).min_w(0.0).key("bk-dir"))
         .child(
             Button::new("Browse\u{2026}")
                 .control_size(ControlSize::Small)
@@ -20361,7 +20364,7 @@ fn backups_view(st: &Settings, list: &[backups::Schedule], said: &str, busy: boo
         .child(field(&st.bk_keep, "How many to keep", "0 keeps every one", "bk-keep", |st| &mut st.bk_keep))
         .child(bk_dir_row)
         .child(row().child(small("Add schedule", "bk-add".into(), BkAct::Add)))
-        .child(text(said.to_owned()).key("bk-said").font(k.ty.small).color(c.text_base).wrap())
+        .child(text(said.to_owned()).key("bk-said").font(k.ty.small).color(c.text_base).wrap_anywhere())
 }
 
 /// Maximum vault archive size read from disk for restore.
@@ -20450,14 +20453,14 @@ fn vault_view(#[cfg_attr(target_arch = "wasm32", allow(unused_variables))] st: &
                     .child(Button::new(if busy { "Exporting\u{2026}" } else { "Download vault archive" }).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(vault_export).build(k).key("vault-export"))
                     .child(Button::new("Restore from file\u{2026}").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(vault_restore).build(k).key("vault-restore")),
             )
-            .child(text(said.to_owned()).key("vault-said").font(k.ty.small).color(c.text_base).wrap());
+            .child(text(said.to_owned()).key("vault-said").font(k.ty.small).color(c.text_base).wrap_anywhere());
     }
     #[cfg(not(target_arch = "wasm32"))]
     let vault_dir_row = row()
         .w_full()
         .gap(6.0)
         .center_y()
-        .child(TextInput::new(&st.vault_dir).label("Folder to export to").placeholder("your home directory when left empty").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").vault_dir).build(k).grow(1.0).key("vault-dir"))
+        .child(TextInput::new(&st.vault_dir).label("Folder to export to").placeholder("your home directory when left empty").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").vault_dir).build(k).grow(1.0).min_w(0.0).key("vault-dir"))
         .child(
             Button::new("Browse\u{2026}")
                 .control_size(ControlSize::Small)
@@ -20486,7 +20489,7 @@ fn vault_view(#[cfg_attr(target_arch = "wasm32", allow(unused_variables))] st: &
         .w_full()
         .gap(6.0)
         .center_y()
-        .child(TextInput::new(&st.vault_file).label("Archive to restore from").placeholder("a lattice-vault tar on this computer").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").vault_file).build(k).grow(1.0).key("vault-file"))
+        .child(TextInput::new(&st.vault_file).label("Archive to restore from").placeholder("a lattice-vault tar on this computer").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").vault_file).build(k).grow(1.0).min_w(0.0).key("vault-file"))
         .child(
             Button::new("Browse\u{2026}")
                 .control_size(ControlSize::Small)
@@ -20520,7 +20523,7 @@ fn vault_view(#[cfg_attr(target_arch = "wasm32", allow(unused_variables))] st: &
         .child(row().gap(8.0).child(Button::new(if busy { "Exporting\u{2026}" } else { "Export vault" }).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(vault_export).build(k).key("vault-export")))
         .child(vault_file_row)
         .child(row().gap(8.0).child(Button::new("Restore vault\u{2026}").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(vault_restore).build(k).key("vault-restore")))
-        .child(text(said.to_owned()).key("vault-said").font(k.ty.small).color(c.text_base).wrap())
+        .child(text(said.to_owned()).key("vault-said").font(k.ty.small).color(c.text_base).wrap_anywhere())
 }
 
 fn local_view(st: &Settings, held: &[mounts::MountSpec], signed_in: bool, busy: bool, looking: bool, k: &Kit) -> El {
@@ -20543,9 +20546,11 @@ fn local_view(st: &Settings, held: &[mounts::MountSpec], signed_in: bool, busy: 
                 v = v.child(
                     row()
                         .key(format!("local-{i}"))
+                        .w_full()
                         .gap(8.0)
                         .center_y()
-                        .child(text(ship.ship.clone()).font(k.ty.mono).color(c.text_base))
+                        .flex_wrap()
+                        .child(text(ship.ship.clone()).help(ship.ship.clone()).font(k.ty.mono).color(c.text_base).truncate().min_w(0.0))
                         .child(text(ship.says()).key(format!("local-says-{i}")).font(k.ty.small).color(c.text_muted).grow(1.0).min_w(0.0).truncate())
                         .children(ship.lick.then(|| text("over lick").font(k.ty.small_medium).color(c.success.icon)))
                         .children(ship.lick.then(|| Button::new("Mount").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(busy).help("Its pages as a folder on this computer").on_press(move |s: &mut App| mount_ship(s, i)).build(k).key(format!("local-mount-{i}")))),
@@ -20557,9 +20562,10 @@ fn local_view(st: &Settings, held: &[mounts::MountSpec], signed_in: bool, busy: 
         // the ship this window is signed in to, wherever it runs: over HTTP, with this session
         v = v.child(muted("The ship you are signed in to can be mounted too, over HTTP with this session: every page, or one part of the tree.")).child(
             row()
+                .w_full()
                 .gap(6.0)
                 .center_y()
-                .child(TextInput::new(&st.mount_root).label("Part of the tree").placeholder("a folder like notes, or empty for every page").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").mount_root).build(k).grow(1.0).key("mount-root"))
+                .child(TextInput::new(&st.mount_root).label("Part of the tree").placeholder("a folder like notes, or empty for every page").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").mount_root).build(k).grow(1.0).min_w(0.0).key("mount-root"))
                 .child(Button::new("Mount this ship").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(mount_conn).build(k).key("mount-ship")),
         );
     }
@@ -20572,10 +20578,12 @@ fn local_view(st: &Settings, held: &[mounts::MountSpec], signed_in: bool, busy: 
             v = v.child(
                 row()
                     .key(format!("mount-{i}"))
+                    .w_full()
                     .gap(8.0)
                     .center_y()
+                    .flex_wrap()
                     .child(text(m.mountpoint.clone()).key(format!("mount-at-{i}")).font(k.ty.mono).color(c.text_base).grow(1.0).min_w(0.0).truncate())
-                    .child(text(format!("{} \u{b7} {}{}", if m.sock.is_empty() { "http" } else { "lick" }, if m.ship.is_empty() { "local" } else { m.ship.as_str() }, if m.root.is_empty() { String::new() } else { format!(" \u{b7} {}", m.root) })).key(format!("mount-how-{i}")).font(k.ty.small).color(c.text_muted))
+                    .child(text(format!("{} \u{b7} {}{}", if m.sock.is_empty() { "http" } else { "lick" }, if m.ship.is_empty() { "local" } else { m.ship.as_str() }, if m.root.is_empty() { String::new() } else { format!(" \u{b7} {}", m.root) })).key(format!("mount-how-{i}")).font(k.ty.small).color(c.text_muted).truncate().min_w(0.0))
                     .child(Button::new("Unmount").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(move |s: &mut App| unmount(s, i)).build(k).key(format!("unmount-{i}"))),
             );
         }
@@ -20640,9 +20648,10 @@ fn stack_view(s: &App, st: &Settings, k: &Kit) -> Option<El> {
             .child(muted("%grubbery is missing. lattice runs as a nexus inside it, so it is installed first, over Ames from a publishing ship. This takes a few minutes: the whole desk transfers over Ames."))
             .child(
                 row()
+                    .w_full()
                     .gap(6.0)
                     .center_y()
-                    .child(TextInput::new(&st.dist).label("Ship to install from").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").dist).build(k).grow(1.0).key("stack-dist"))
+                    .child(TextInput::new(&st.dist).label("Ship to install from").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").dist).build(k).grow(1.0).min_w(0.0).key("stack-dist"))
                     .child(
                         Button::new(if busy { "Installing\u{2026}" } else { "Install %grubbery" })
                             .control_size(ControlSize::Small)
@@ -20673,9 +20682,9 @@ fn stack_view(s: &App, st: &Settings, k: &Kit) -> Option<El> {
             .padding(8.0)
             .radius(k.radius.md)
             .fill(c.layer_01)
-            .child(text(chip_label).key("grubbery-status").font(k.ty.small_medium).color(chip_color));
+            .child(text(chip_label).key("grubbery-status").font(k.ty.small_medium).color(chip_color).wrap_anywhere());
         for (i, line) in st.grubbery.logs.iter().enumerate() {
-            log_box = log_box.child(text(line.clone()).key(format!("grubbery-log-{i}")).font(k.ty.mono).color(c.text_muted).wrap());
+            log_box = log_box.child(text(line.clone()).key(format!("grubbery-log-{i}")).font(k.ty.mono).color(c.text_muted).wrap_anywhere());
         }
         v = v.child(log_box);
     }
@@ -20711,8 +20720,8 @@ fn ship_view(s: &App, st: &Settings, k: &Kit) -> El {
         api::Link::SignedOut => (c.text_muted, "signed out: enter your +code to reconnect".to_owned()),
     };
     v = v
-        .child(row().gap(8.0).center_y().child(el().w(8.0).h(8.0).radius(4.0).fill(dot)).child(text(said).key("ship-state").font(k.ty.ui).color(c.text_base)))
-        .child(text(conn.url.clone()).key("ship-url").font(k.ty.mono).color(c.text_muted).truncate());
+        .child(row().w_full().gap(8.0).center_y().child(el().w(8.0).h(8.0).radius(4.0).fill(dot)).child(text(said).key("ship-state").font(k.ty.ui).color(c.text_base).wrap_anywhere().grow(1.0).min_w(0.0)))
+        .child(text(conn.url.clone()).key("ship-url").font(k.ty.mono).color(c.text_muted).w_full().truncate());
     if !st.connect {
         #[cfg(target_arch = "wasm32")]
         {
@@ -20824,7 +20833,7 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
             load_orrery_up(s);
         }).build(k).key("show-orrery"))
         .child(text("Show Send to orrery on pages when orrery is installed on your ship but not yet used.").font(k.ty.small).color(c.text_muted).wrap())
-        .child(el().w_full().padding(10.0).radius(k.radius.md).fill(c.layer_01).child(text("The quick brown fox jumps over the lazy dog \u{b7} 0123456789 \u{b7} il1 O0 \u{b7} |= ^- @ud").key("font-sample").font(sample).color(c.text_base).wrap()));
+        .child(col().w_full().padding(10.0).radius(k.radius.md).fill(c.layer_01).child(text("The quick brown fox jumps over the lazy dog \u{b7} 0123456789 \u{b7} il1 O0 \u{b7} |= ^- @ud").key("font-sample").font(sample).color(c.text_base).wrap_anywhere()));
     // what is worn is chosen here as on the web client's settings page. Themes themselves are made there or in Talon
     let worn = &s.prefs.worn;
     let themed = worn.look().bg.is_some();
@@ -20935,9 +20944,9 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
             s.prefs.save();
         }).build(k).key("publish-ask")));
     }
-    let muted = |t: &str| text(t.to_owned()).font(k.ty.small).color(c.text_muted).wrap();
+    let muted = |t: &str| text(t.to_owned()).font(k.ty.small).color(c.text_muted).wrap_anywhere();
     let panels = settings_panels_for(cfg!(target_arch = "wasm32"));
-    let mut page = col().key("settings").w_full().max_w(760.0).padding(28.0).gap(12.0).child(ship).children(stack_view(s, st, k));
+    let mut page = col().key("settings").w_full().max_w(760.0).min_w(0.0).padding(28.0).gap(12.0).child(ship).children(stack_view(s, st, k));
     if panels.local_piers_and_mounts {
         page = page.child(local_view(st, &s.global.mounts, s.conn.is_some(), s.global.mount_req.is_pending(), s.local_req.is_pending(), k));
     }
@@ -20959,7 +20968,7 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
                 .radius(k.radius.md)
                 .fill(c.layer_01)
                 .child(text("Copy this key now. It is not shown again.").font(k.ty.small_medium).color(c.text_base))
-                .child(text(token.clone()).key("key-secret").font(k.ty.mono).color(c.text_base).wrap())
+                .child(text(token.clone()).key("key-secret").font(k.ty.mono).color(c.text_base).wrap_anywhere().selectable(true))
                 .child(row().child(Button::new("Copy").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press_tx(move |s: &mut App, tx: &mut Tx| {
                     tx.copy(copy.clone());
                     s.note = "the key is copied".into();
@@ -20981,7 +20990,7 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
                     .padding(10.0)
                     .radius(k.radius.md)
                     .fill(c.layer_01)
-                    .child(text(key.title.clone()).font(k.ty.ui).color(c.text_base).wrap())
+                    .child(text(key.title.clone()).font(k.ty.ui).color(c.text_base).wrap_anywhere())
                     .child(muted(&key.detail))
                     .child(
                         row()
@@ -21590,10 +21599,10 @@ fn offers_bar(s: &App, k: &Kit) -> Option<El> {
             display_path(&s.dnames, &offer.path)
         };
         let label = if !offer.is_memory && ghost(s, &offer.path) { format!("{shown}  (not written)") } else { shown };
-        bar = bar.child(Button::new(label).control_size(ControlSize::Small).variant(if i == at { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).on_press_tx(move |s: &mut App, tx| {
+        bar = bar.child(trunc_button(label).control_size(ControlSize::Small).variant(if i == at { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).on_press_tx(move |s: &mut App, tx| {
             accept_link(s, start, &pick);
             tx.focus_when_shown(FIELD, false);
-        }).build(k).key(format!("offer-{i}")));
+        }).build(k).shrink().key(format!("offer-{i}")));
     }
     Some(bar.child(text("Tab or Enter to complete, arrows to choose, Esc to dismiss").font(k.ty.small).color(c.text_faint).grow(1.0).min_w(0.0).truncate()))
 }
@@ -21603,7 +21612,9 @@ fn login_view(s: &App, k: &Kit, inset: f32) -> El {
     let busy = s.login_req.is_pending();
     let mut card = col()
         .key("login")
-        .w(380.0)
+        .w_full()
+        .max_w(380.0)
+        .min_w(0.0)
         .padding(28.0)
         .gap(14.0)
         .radius(k.radius.lg)
@@ -21614,7 +21625,7 @@ fn login_view(s: &App, k: &Kit, inset: f32) -> El {
         .child(TextInput::new(&s.url).label("Ship address").placeholder("ship.example.com").on_edit(|s: &mut App| &mut s.url).on_submit(|s: &mut App, _| sign_in(s)).build(k).w_full().key("url"))
         .child(TextInput::new(&s.code).label("Access code").placeholder("+code").secure().on_edit(|s: &mut App| &mut s.code).on_submit(|s: &mut App, _| sign_in(s)).build(k).w_full().key("code"));
     if !s.login_err.is_empty() {
-        card = card.child(text(s.login_err.clone()).key("login-error").font(k.ty.small).color(c.danger.icon).wrap());
+        card = card.child(text(s.login_err.clone()).key("login-error").font(k.ty.small).color(c.danger.icon).wrap_anywhere());
     }
     let mut go = row().gap(8.0).center_y().child(Button::new("Sign in").variant(ButtonVariant::Contrast).disabled(busy).on_press(sign_in).build(k).key("sign-in"));
     if busy {
@@ -21635,12 +21646,12 @@ fn login_view(s: &App, k: &Kit, inset: f32) -> El {
     }
     // adding a ship beside the one in front: a way back to it
     if let (true, Some(now)) = (s.adding, &s.conn) {
-        card = card.child(Button::new(format!("Back to {}", now.ship())).variant(ButtonVariant::Ghost).on_press(|s: &mut App| s.adding = false).build(k).key("add-back"));
+        card = card.child(row().w_full().min_w(0.0).child(trunc_button(format!("Back to {}", now.ship())).variant(ButtonVariant::Ghost).on_press(|s: &mut App| s.adding = false).build(k).shrink().key("add-back")));
     }
     let drag = (inset > 0.0).then(|| {
         el().key("login-titlebar").pin(Some(0.0), Some(0.0), Some(0.0), None).h(rune_kit::shell::TOOLBAR_HEIGHT).window_drag().a11y_hidden()
     });
-    el().w_full().h_full().fill(c.bg_base).child(col().w_full().h_full().center().child(card)).children(drag)
+    el().w_full().h_full().fill(c.bg_base).child(col().w_full().h_full().px(16.0).center().child(card)).children(drag)
 }
 
 /// The ships signed in on this computer: go to one, add one, or sign out.
@@ -21704,7 +21715,7 @@ fn ships_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         }
     }).build(k).key("ship-add"));
     if let Some(name) = front {
-        acts = acts.child(Button::new(format!("Sign out of {name}")).variant(ButtonVariant::Ghost).on_press(|s: &mut App| sign_out_asked(s, false)).build(k).key("ship-out"));
+        acts = acts.child(trunc_button(format!("Sign out of {name}")).variant(ButtonVariant::Ghost).on_press(|s: &mut App| sign_out_asked(s, false)).build(k).shrink().key("ship-out"));
     }
     #[cfg(unix)]
     {
@@ -21847,9 +21858,9 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
             "Publish",
             ButtonVariant::Danger,
         ),
-        Prompt::Restore(a) => ("Restore this vault?", text(vault::question(a)).key("restore-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Restore", ButtonVariant::Danger),
-        Prompt::KeyRevoke(_, title) => ("Revoke this key?", text(format!("{title} stops working at once, and cannot be brought back.")).font(k.ty.ui).color(k.c.text_muted).wrap(), "Revoke", ButtonVariant::Danger),
-        Prompt::BoardDelete(name) => ("Delete this board?", text(format!("{name} and every thread on it are gone for everyone who reads it.")).font(k.ty.ui).color(k.c.text_muted).wrap(), "Delete", ButtonVariant::Danger),
+        Prompt::Restore(a) => ("Restore this vault?", text(vault::question(a)).key("restore-ask").font(k.ty.ui).color(k.c.text_muted).wrap_anywhere(), "Restore", ButtonVariant::Danger),
+        Prompt::KeyRevoke(_, title) => ("Revoke this key?", text(format!("{title} stops working at once, and cannot be brought back.")).font(k.ty.ui).color(k.c.text_muted).wrap_anywhere(), "Revoke", ButtonVariant::Danger),
+        Prompt::BoardDelete(name) => ("Delete this board?", text(format!("{name} and every thread on it are gone for everyone who reads it.")).font(k.ty.ui).color(k.c.text_muted).wrap_anywhere(), "Delete", ButtonVariant::Danger),
         Prompt::ForumTags(t) => {
             let board_tags = s.forum.as_ref().and_then(|f| f.board.as_ref()).map(|b| forum_board_tags(&b.posts)).unwrap_or_default();
             let mut body = col().w_full().gap(8.0).child(field(t, "Up to five: lowercase letters, digits and dashes. None clears them"));
@@ -21880,9 +21891,9 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         }
         Prompt::ForumDelete(comment) => (if comment.is_some() { "Delete this comment?" } else { "Delete this thread?" }, text(if comment.is_some() { "It is gone for everyone who reads the board." } else { "The thread and its comments are gone for everyone who reads the board." }).font(k.ty.ui).color(k.c.text_muted).wrap(), "Delete", ButtonVariant::Danger),
         Prompt::ForumRowDelete(..) => ("Delete this thread?", text("The thread and its comments are gone for everyone who reads the board.").font(k.ty.ui).color(k.c.text_muted).wrap(), "Delete", ButtonVariant::Danger),
-        Prompt::CommentRemove(page, _) => ("Remove this comment?", text(format!("It is gone from {page} for everyone who reads it, and cannot be brought back.")).key("comment-remove-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Remove", ButtonVariant::Danger),
-        Prompt::GroupDelete(name) => ("Delete this group?", text(format!("Deleting {name} drops every path grant the group holds. Ships in it will lose that access.")).key("group-delete-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Delete", ButtonVariant::Danger),
-        Prompt::BanShip(who) => ("Ban this ship?", text(format!("Banning {who} removes it from every group and revokes all of its grants. Unbanning later does not restore them.")).key("ban-ship-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Ban", ButtonVariant::Danger),
+        Prompt::CommentRemove(page, _) => ("Remove this comment?", text(format!("It is gone from {page} for everyone who reads it, and cannot be brought back.")).key("comment-remove-ask").font(k.ty.ui).color(k.c.text_muted).wrap_anywhere(), "Remove", ButtonVariant::Danger),
+        Prompt::GroupDelete(name) => ("Delete this group?", text(format!("Deleting {name} drops every path grant the group holds. Ships in it will lose that access.")).key("group-delete-ask").font(k.ty.ui).color(k.c.text_muted).wrap_anywhere(), "Delete", ButtonVariant::Danger),
+        Prompt::BanShip(who) => ("Ban this ship?", text(format!("Banning {who} removes it from every group and revokes all of its grants. Unbanning later does not restore them.")).key("ban-ship-ask").font(k.ty.ui).color(k.c.text_muted).wrap_anywhere(), "Ban", ButtonVariant::Danger),
         Prompt::Tag(t) => ("Tag this memory", field(t, "a tag"), "Tag", ButtonVariant::Contrast),
         Prompt::ShipLabel(..) => ("What to call this ship", match p {
             Prompt::ShipLabel(_, t) => field(t, "A name of your own for it, or nothing for the ship's"),
@@ -21892,7 +21903,7 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
             let held = ship_mounts(s, *all);
             let folders = held.iter().map(|m| m.mountpoint.clone()).collect::<Vec<_>>().join(", ");
             let said = format!("{} mounted with {} session: {folders}. Signing out unmounts {}. The pages stay on the ship.", if held.len() == 1 { "A folder is" } else { "Folders are" }, if *all { "these ships'" } else { "this ship's" }, if held.len() == 1 { "it" } else { "them" });
-            (if *all { "Sign out of every ship?" } else { "Sign out of this ship?" }, text(said).key("ship-out-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Unmount and sign out", ButtonVariant::Danger)
+            (if *all { "Sign out of every ship?" } else { "Sign out of this ship?" }, text(said).key("ship-out-ask").font(k.ty.ui).color(k.c.text_muted).wrap_anywhere(), "Unmount and sign out", ButtonVariant::Danger)
         }
         Prompt::Kind(t) => {
             let selected = kind_typed(&t.text).unwrap_or(t.text.as_str());
@@ -21928,8 +21939,8 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         }
         Prompt::MarkMove(_, t) => ("Move this bookmark to a folder", field(t, "A folder, or nothing for none"), "Move", ButtonVariant::Contrast),
         Prompt::LinkIn(_, t) => ("Move into my pages as", field(t, "a name, as notes/plan"), "Move", ButtonVariant::Contrast),
-        Prompt::Forget(sh) => ("Remove from shared with me?", text(format!("{} from {}. Nothing is deleted: it is {}'s, and their grant to you stays. It comes back here if they share it again.", swm::name(sh), sh.host, sh.host)).key("swm-forget-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Remove", ButtonVariant::Danger),
-        Prompt::MarkDrop(_, shown) => ("Remove this bookmark?", text(shown.clone()).key("mark-drop-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Remove", ButtonVariant::Danger),
+        Prompt::Forget(sh) => ("Remove from shared with me?", text(format!("{} from {}. Nothing is deleted: it is {}'s, and their grant to you stays. It comes back here if they share it again.", swm::name(sh), sh.host, sh.host)).key("swm-forget-ask").font(k.ty.ui).color(k.c.text_muted).wrap_anywhere(), "Remove", ButtonVariant::Danger),
+        Prompt::MarkDrop(_, shown) => ("Remove this bookmark?", text(shown.clone()).key("mark-drop-ask").font(k.ty.ui).color(k.c.text_muted).wrap_anywhere(), "Remove", ButtonVariant::Danger),
         Prompt::Param(_, _, t) => ("Set this parameter", field(t, "A value"), "Set", ButtonVariant::Contrast),
         Prompt::Token(t) => ("The ship's Mapbox token", field(t, "pk... to set it, or nothing to clear it"), "Set", ButtonVariant::Contrast),
         Prompt::Feature(at, t) => {
@@ -21975,18 +21986,18 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         Prompt::Delete(n) => {
             let held = under(&s.names, n).len();
             let (ask, says) = if s.names.contains(n) { ("Delete this page?", n.clone()) } else { ("Delete this folder?", format!("{n} and the {held} pages in it")) };
-            (ask, text(says).font(k.ty.ui).color(k.c.text_muted).wrap(), "Delete", ButtonVariant::Danger)
+            (ask, text(says).font(k.ty.ui).color(k.c.text_muted).wrap_anywhere(), "Delete", ButtonVariant::Danger)
         }
         Prompt::OpenGrub(t) => ("Open grub", field(t, "/apps/lattice/..."), "Open", ButtonVariant::Contrast),
         Prompt::GrubDiscard => ("Discard unsaved grub edits?", text("You have unsaved changes in this grub. Closing it will discard them.").font(k.ty.ui).color(k.c.text_muted).wrap(), "Discard", ButtonVariant::Danger),
         Prompt::SkillNew(t) => ("New skill", field(t, "lowercase-skill-name"), "Create", ButtonVariant::Contrast),
-        Prompt::SkillNewFile(skill, t) => ("Add file to skill", col().w_full().gap(6.0).child(text(format!("Skill: {skill}")).font(k.ty.small).color(k.c.text_muted)).child(field(t, "reference/notes.md")), "Create", ButtonVariant::Contrast),
-        Prompt::SkillDelete(name) => ("Delete this skill?", text(format!("{name} will be moved to the skills trash and can be restored later.")).font(k.ty.ui).color(k.c.text_muted).wrap(), "Delete", ButtonVariant::Danger),
-        Prompt::SkillDeleteFile(name, path) => ("Delete this skill file?", text(format!("Remove {path} from skill {name}?")).font(k.ty.ui).color(k.c.text_muted).wrap(), "Delete", ButtonVariant::Danger),
-        Prompt::SkillRestoreRev(name, rev, updated, _) => ("Restore skill revision?", text(format!("Restore {name} SKILL.md to revision #{rev} ({updated})?")).font(k.ty.ui).color(k.c.text_muted).wrap(), "Restore", ButtonVariant::Contrast),
+        Prompt::SkillNewFile(skill, t) => ("Add file to skill", col().w_full().gap(6.0).child(text(format!("Skill: {skill}")).font(k.ty.small).color(k.c.text_muted).wrap_anywhere()).child(field(t, "reference/notes.md")), "Create", ButtonVariant::Contrast),
+        Prompt::SkillDelete(name) => ("Delete this skill?", text(format!("{name} will be moved to the skills trash and can be restored later.")).font(k.ty.ui).color(k.c.text_muted).wrap_anywhere(), "Delete", ButtonVariant::Danger),
+        Prompt::SkillDeleteFile(name, path) => ("Delete this skill file?", text(format!("Remove {path} from skill {name}?")).font(k.ty.ui).color(k.c.text_muted).wrap_anywhere(), "Delete", ButtonVariant::Danger),
+        Prompt::SkillRestoreRev(name, rev, updated, _) => ("Restore skill revision?", text(format!("Restore {name} SKILL.md to revision #{rev} ({updated})?")).font(k.ty.ui).color(k.c.text_muted).wrap_anywhere(), "Restore", ButtonVariant::Contrast),
         Prompt::SkillDiscard => ("Discard unsaved skill edits?", text("You have unsaved changes in this skill. Cancelling will discard them.").key("skill-discard-ask").font(k.ty.ui).color(k.c.text_muted).wrap(), "Discard", ButtonVariant::Danger),
-        Prompt::KnowSupersede(old, t) => ("Supersede memory", col().w_full().gap(6.0).child(text(format!("Mark {old} as replaced by another memory key (leave empty to clear):")).font(k.ty.small).color(k.c.text_muted).wrap()).child(field(t, "project/lattice/new-key")), "Supersede", ButtonVariant::Contrast),
-        Prompt::KnowPrune(key, t) => ("Prune memory history", col().w_full().gap(6.0).child(text(format!("Drop older revisions of {key}. Keep how many newest revisions? (min 1)")).font(k.ty.small).color(k.c.text_muted).wrap()).child(field(t, "10")), "Prune", ButtonVariant::Danger),
+        Prompt::KnowSupersede(old, t) => ("Supersede memory", col().w_full().gap(6.0).child(text(format!("Mark {old} as replaced by another memory key (leave empty to clear):")).font(k.ty.small).color(k.c.text_muted).wrap_anywhere()).child(field(t, "project/lattice/new-key")), "Supersede", ButtonVariant::Contrast),
+        Prompt::KnowPrune(key, t) => ("Prune memory history", col().w_full().gap(6.0).child(text(format!("Drop older revisions of {key}. Keep how many newest revisions? (min 1)")).font(k.ty.small).color(k.c.text_muted).wrap_anywhere()).child(field(t, "10")), "Prune", ButtonVariant::Danger),
         Prompt::LegacyImport => (
             "Import from older %lattice agent?",
             col()
@@ -22834,10 +22845,10 @@ fn urb_got_with(s: &mut App, url: String, got: api::Urb, meta: Option<AnonPageMe
 /// start, which lists what was saved and what was visited, as the ship's own reader does.
 fn shared_view(s: &App, k: &Kit) -> El {
     let c = &k.c;
-    let go = |label: String, to: String, key: String| Button::new(label).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press_tx(move |s: &mut App, tx| browse_to(s, Some(to.clone()), tx)).build(k).key(key);
-    let mut page = col().w_full().max_w(760.0).padding(28.0).gap(16.0);
+    let go = |label: String, to: String, key: String| trunc_button(label).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press_tx(move |s: &mut App, tx| browse_to(s, Some(to.clone()), tx)).build(k).shrink().key(key);
+    let mut page = col().w_full().max_w(760.0).min_w(0.0).padding(28.0).gap(16.0);
     if let Some((path, entries)) = &s.urb_folder {
-        let mut head_row = row().w_full().center_y().justify_between().gap(8.0).child(text(format!("{path} \u{b7} {} in it", entries.len())).font(k.ty.small).color(c.text_muted));
+        let mut head_row = row().w_full().center_y().justify_between().gap(8.0).child(text(format!("{path} \u{b7} {} in it", entries.len())).help(path.clone()).font(k.ty.small).color(c.text_muted).truncate().grow(1.0).min_w(0.0));
         let our_actor = current_actor(s);
         let follow_allowed = s.conn.is_some() || s.anon;
         if let Some((host, fpath)) = follow_allowed.then(|| follow::folder_target(s.nav.cur(), &our_actor)).flatten() {
@@ -22857,7 +22868,7 @@ fn shared_view(s: &App, k: &Kit) -> El {
             let mid = url.clone();
             let b = go(if *folder { format!("{name}/") } else { name.clone() }, url.clone(), format!("urb-entry-{i}"))
                 .on_middle_press(move |s: &mut App, _| open_browser_tab(s, Some(mid.clone())));
-            rows = rows.child(row().child(b));
+            rows = rows.child(row().w_full().min_w(0.0).child(b));
         }
         if entries.is_empty() {
             rows = rows.child(text("Nothing is in it.").font(k.ty.small).color(c.text_faint));
@@ -22944,33 +22955,34 @@ fn shared_view(s: &App, k: &Kit) -> El {
             for (i, gl) in lines.into_iter().enumerate() {
                 match gl {
                     anon::GmiLine::Heading(1, h) => {
-                        start_col = start_col.child(text(h).font(k.ty.body_medium).color(c.text_base).wrap());
+                        start_col = start_col.child(text(h).font(k.ty.body_medium).color(c.text_base).wrap_anywhere());
                     }
                     anon::GmiLine::Heading(_, h) => {
-                        start_col = start_col.child(text(h).font(k.ty.body_medium).color(c.text_base).wrap());
+                        start_col = start_col.child(text(h).font(k.ty.body_medium).color(c.text_base).wrap_anywhere());
                     }
                     anon::GmiLine::Link { url, label } => {
                         let to = url.clone();
                         start_col = start_col.child(
-                            row().child(
-                                Button::new(label)
+                            row().w_full().min_w(0.0).child(
+                                trunc_button(label)
                                     .control_size(ControlSize::Small)
                                     .variant(ButtonVariant::Ghost)
                                     .help(url)
                                     .on_press_tx(move |s: &mut App, tx| browse_to(s, Some(to.clone()), tx))
                                     .build(k)
+                                    .shrink()
                                     .key(format!("start-gmi-link-{i}")),
                             ),
                         );
                     }
                     anon::GmiLine::Bullet(b) => {
-                        start_col = start_col.child(text(format!("\u{2022} {b}")).font(k.ty.small).color(c.text_muted).wrap());
+                        start_col = start_col.child(text(format!("\u{2022} {b}")).font(k.ty.small).color(c.text_muted).wrap_anywhere());
                     }
                     anon::GmiLine::Quote(q) => {
-                        start_col = start_col.child(text(q).font(k.ty.small).color(c.text_muted).wrap().pl(10.0));
+                        start_col = start_col.child(text(q).font(k.ty.small).color(c.text_muted).wrap_anywhere().pl(10.0));
                     }
                     anon::GmiLine::Text(t) => {
-                        start_col = start_col.child(text(t).font(k.ty.small).color(c.text_muted).wrap());
+                        start_col = start_col.child(text(t).font(k.ty.small).color(c.text_muted).wrap_anywhere());
                     }
                 }
             }
@@ -23229,6 +23241,16 @@ fn post_comment(s: &mut App) {
     });
 }
 
+/// A button whose label elides with "…" when constrained, showing the full text on hover.
+/// Call `.shrink()` on the built `El` so flex containers can narrow it below its full label width.
+fn trunc_button(label: impl Into<String>) -> Button {
+    let s: String = label.into();
+    let shown = s.clone();
+    Button::new(s.clone())
+        .help(s)
+        .label_with(move |font, ink| text(shown).font(font).color(ink).truncate().min_w(0.0).a11y_hidden())
+}
+
 /// One comment: who, when, what, and Remove. In the inbox it also names
 /// its page, which opens when pressed.
 fn comment_card(m: &Comment, k: &Kit, link: bool, held: bool, busy: bool) -> El {
@@ -23238,7 +23260,7 @@ fn comment_card(m: &Comment, k: &Kit, link: bool, held: bool, busy: bool) -> El 
     // a comet's name is long: it is cut to the room there is, and said whole on hover. What can be done
     // with the comment is on a row of its own, where a long name used to push it out of the pane
     let top = row().w_full().gap(6.0).center_y().child(text(m.author.clone()).help(m.author.clone()).font(k.ty.small_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0)).child(text(when).font(k.ty.small).color(c.text_faint));
-    let mut acts = row().w_full().gap(6.0).justify_end();
+    let mut acts = row().w_full().gap(6.0).justify_end().flex_wrap();
     if held {
         // a held comment is answered, not removed
         for approve in [true, false] {
@@ -23265,9 +23287,9 @@ fn comment_card(m: &Comment, k: &Kit, link: bool, held: bool, busy: bool) -> El 
             }).build(k).key(format!("comment-del-{}", m.id)))
     });
     if link {
-        card = card.child(row().child(Button::new(m.page.clone()).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| open_comment_page(s, &to)).build(k).key(format!("comment-page-{}", m.id))));
+        card = card.child(row().w_full().min_w(0.0).child(trunc_button(m.page.clone()).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| open_comment_page(s, &to)).build(k).shrink().key(format!("comment-page-{}", m.id))));
     }
-    card.child(text(m.body.clone()).font(k.ty.ui).color(c.text_base).wrap().selectable(true))
+    card.child(text(m.body.clone()).font(k.ty.ui).color(c.text_base).wrap_anywhere().selectable(true))
 }
 
 /// Opens the page a comment in the inbox is on, from either half.
@@ -23368,37 +23390,44 @@ fn open_notice(s: &mut App, n: &Notice) {
 fn activity_view(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let unread = s.notices.iter().filter(|n| !n.read).count();
-    let mut head = row().w_full().center_y().gap(8.0).child(text(if unread > 0 { format!("Activity, {unread} unread") } else { "Activity".to_owned() }).font(k.ty.ui_medium).color(c.text_base).grow(1.0));
+    let mut head = row().w_full().center_y().gap(8.0).flex_wrap().child(text(if unread > 0 { format!("Activity, {unread} unread") } else { "Activity".to_owned() }).font(k.ty.ui_medium).color(c.text_base).grow(1.0).min_w(0.0));
     if unread > 0 {
         head = head.child(Button::new("Mark all read").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| mark_read(s, None)).build(k).key("notice-read-all"));
     }
     let mut list = col().key("notice-list").w_full().gap(8.0).child(head);
     for n in &s.notices {
         let when = Rev { rev: 0, updated: n.when.clone() }.when();
-        let mut top = row()
-            .w_full()
-            .gap(6.0)
-            .center_y()
-            .child(text(if n.read { "" } else { "new" }).font(k.ty.small_medium).color(c.text_accent))
-            .child(text(n.who.clone()).font(k.ty.small_medium).color(c.text_base))
-            .child(text(n.label()).font(k.ty.small).color(c.text_muted).grow(1.0).min_w(0.0).truncate())
-            .child(text(when).font(k.ty.small).color(c.text_faint));
+        let mut top = row().w_full().gap(6.0).center_y();
         if !n.read {
-            let id = n.id.clone();
-            top = top.child(Button::new("Mark read").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).on_press(move |s: &mut App| mark_read(s, Some(id.clone()))).build(k).key(format!("notice-read-{}", n.id)));
+            top = top.child(text("new").font(k.ty.small_medium).color(c.text_accent));
         }
-        if n.opens() != Opens::Nothing {
-            let to = n.clone();
-            top = top.child(Button::new("Open").control_size(ControlSize::Small).on_press(move |s: &mut App| open_notice(s, &to)).build(k).key(format!("notice-open-{}", n.id)));
-        }
+        top = top
+            .child(text(n.who.clone()).help(n.who.clone()).font(k.ty.small_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0))
+            .child(text(when).font(k.ty.small).color(c.text_faint));
+        let label = n.label();
         let mut card = col().key(format!("notice-{}", n.id)).w_full().padding(8.0).gap(4.0).radius(k.radius.sm).fill(c.layer_01).child(top);
+        if !label.is_empty() {
+            card = card.child(text(label).font(k.ty.small).color(c.text_muted).wrap_anywhere());
+        }
+        if !n.read || n.opens() != Opens::Nothing {
+            let mut acts = row().w_full().gap(6.0).justify_end().flex_wrap();
+            if !n.read {
+                let id = n.id.clone();
+                acts = acts.child(Button::new("Mark read").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).on_press(move |s: &mut App| mark_read(s, Some(id.clone()))).build(k).key(format!("notice-read-{}", n.id)));
+            }
+            if n.opens() != Opens::Nothing {
+                let to = n.clone();
+                acts = acts.child(Button::new("Open").control_size(ControlSize::Small).on_press(move |s: &mut App| open_notice(s, &to)).build(k).key(format!("notice-open-{}", n.id)));
+            }
+            card = card.child(acts);
+        }
         if !n.body.is_empty() {
-            card = card.child(text(n.body.clone()).font(k.ty.ui).color(c.text_base).wrap().selectable(true));
+            card = card.child(text(n.body.clone()).font(k.ty.ui).color(c.text_base).wrap_anywhere().selectable(true));
         }
         list = list.child(card);
     }
     if s.notices.is_empty() {
-        list = list.child(text(if s.notices_req.is_pending() || s.inbox_fast_req.is_pending() { "Loading activity\u{2026}" } else { "No activity yet. Comments from other ships, forum replies, shares and asks to edit show here." }).font(k.ty.small).color(c.text_muted).wrap());
+        list = list.child(text(if s.notices_req.is_pending() || s.inbox_fast_req.is_pending() { "Loading activity\u{2026}" } else { "No activity yet. Comments from other ships, forum replies, shares and asks to edit show here." }).font(k.ty.small).color(c.text_muted).wrap_anywhere());
     }
     list
 }
@@ -23413,7 +23442,7 @@ fn inbox_view(s: &App, k: &Kit) -> El {
         list = list.child(comment_card(m, k, true, false, busy));
     }
     if s.comments.is_empty() {
-        list = list.child(text(if s.comments_req.is_pending() || s.inbox_fast_req.is_pending() { "Loading comments\u{2026}" } else { "No comments. They are off until switched on for a page, in its Comments pane." }).font(k.ty.small).color(c.text_muted).wrap());
+        list = list.child(text(if s.comments_req.is_pending() || s.inbox_fast_req.is_pending() { "Loading comments\u{2026}" } else { "No comments. They are off until switched on for a page, in its Comments pane." }).font(k.ty.small).color(c.text_muted).wrap_anywhere());
     }
     // what waits for an answer comes first, and only when something does
     let mut waiting = col().key("held-list").w_full().gap(8.0);
@@ -23424,9 +23453,10 @@ fn inbox_view(s: &App, k: &Kit) -> El {
         }
     }
     let head = col()
+        .w_full()
         .gap(4.0)
         .child(text("Inbox").font(k.ty.body_medium).color(c.text_base))
-        .child(text("What waits for your yes, what happened, and the comments on your pages, newest first.").font(k.ty.small).color(c.text_muted).wrap());
+        .child(text("What waits for your yes, what happened, and the comments on your pages, newest first.").font(k.ty.small).color(c.text_muted).wrap_anywhere());
     // how many of how many, as the web client says it: the ship sends the newest 200
     let shown = s.comments.len() as u64;
     let count = if s.comments_total > shown { format!("Comments: the newest {shown} of {}", s.comments_total) } else { "Comments".to_owned() };
@@ -23436,7 +23466,7 @@ fn inbox_view(s: &App, k: &Kit) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(col().w_full().items_center().child(col().w_full().max_w(760.0).padding(28.0).gap(16.0).child(head).child(waiting).child(activity_view(s, k)).child(list)))
+        .child(col().w_full().items_center().child(col().w_full().max_w(760.0).min_w(0.0).padding(28.0).gap(16.0).child(head).child(waiting).child(activity_view(s, k)).child(list)))
         .scroll(ScrollSpec { stick_bottom: false })
 }
 
@@ -23472,7 +23502,7 @@ fn comments_view(s: &App, k: &Kit) -> El {
             });
         }).build(k).key("comments-toggle"));
     // comets cost nothing to make, so each page says what their comments do
-    let mut comets = row().key("comets").w_full().gap(4.0).center_y();
+    let mut comets = row().key("comets").w_full().gap(4.0).center_y().flex_wrap();
     if on == Some(true) {
         let now = s.comets.get(&p.name).cloned().unwrap_or_default();
         comets = comets.child(text("Comets").font(k.ty.small).color(c.text_muted));
@@ -23549,8 +23579,8 @@ fn thread_view(t: &Thread, s: &App, k: &Kit) -> El {
         let when = Rev { rev: 0, updated: m.when.clone() }.when();
         list = list.child(
             col().key(format!("thread-{i}")).w_full().padding(8.0).gap(4.0).radius(k.radius.sm).fill(c.layer_01)
-                .child(row().w_full().gap(6.0).center_y().child(text(m.author.clone()).font(k.ty.small_medium).color(c.text_base)).child(text(when).font(k.ty.small).color(c.text_faint)))
-                .child(text(m.body.clone()).font(k.ty.ui).color(c.text_base).wrap().selectable(true)),
+                .child(row().w_full().gap(6.0).center_y().child(text(m.author.clone()).help(m.author.clone()).font(k.ty.small_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0)).child(text(when).font(k.ty.small).color(c.text_faint)))
+                .child(text(m.body.clone()).font(k.ty.ui).color(c.text_base).wrap_anywhere().selectable(true)),
         );
     }
     if t.list.is_empty() && t.sent.is_none() {
@@ -23565,8 +23595,8 @@ fn thread_view(t: &Thread, s: &App, k: &Kit) -> El {
         };
         list = list.child(
             col().key("thread-sent").w_full().padding(8.0).gap(4.0).radius(k.radius.sm).border(1.0, c.border_weak)
-                .child(text(said).font(k.ty.small).color(c.text_muted).wrap())
-                .child(text(body.clone()).font(k.ty.ui).color(c.text_muted).wrap()),
+                .child(text(said).font(k.ty.small).color(c.text_muted).wrap_anywhere())
+                .child(text(body.clone()).font(k.ty.ui).color(c.text_muted).wrap_anywhere()),
         );
     }
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
@@ -23587,13 +23617,13 @@ fn thread_view(t: &Thread, s: &App, k: &Kit) -> El {
     }).build(k).key("thread-again");
     let (blocked_msg, note) = thread_comment_policy(t, s.anon, caller_is_comet(s));
     let write = match blocked_msg {
-        Some(why) => col().key("comment-write").w_full().child(text(why).font(k.ty.small).color(c.text_muted).wrap()),
+        Some(why) => col().key("comment-write").w_full().child(text(why).font(k.ty.small).color(c.text_muted).wrap_anywhere()),
         None => {
             let verb = if !s.anon && t.comments_open == Some(true) { "Post to" } else { "Send to" };
             col().key("comment-write").w_full().gap(6.0)
                 .child(TextArea::new(&s.comment).label(format!("Your comment to {}", t.ship)).placeholder("Say something").rows(3).on_edit(|s: &mut App| &mut s.comment).build(k).w_full().key("comment-field"))
-                .child(text(note).font(k.ty.small).color(c.text_faint).wrap())
-                .child(row().child(Button::new(if s.comment_sending { "Sending\u{2026}".to_owned() } else { format!("{verb} {}", t.ship) }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(s.comment_sending).on_press(post_remote_comment).build(k).key("comment-send")))
+                .child(text(note).font(k.ty.small).color(c.text_faint).wrap_anywhere())
+                .child(row().w_full().min_w(0.0).child(trunc_button(if s.comment_sending { "Sending\u{2026}".to_owned() } else { format!("{verb} {}", t.ship) }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(s.comment_sending).on_press(post_remote_comment).build(k).shrink().key("comment-send")))
         }
     };
     col()
@@ -23797,12 +23827,13 @@ fn access_view(s: &App, k: &Kit) -> El {
             .w_full()
             .gap(10.0)
             .center_y()
+            .flex_wrap()
             .child(
                 col()
                     .gap(2.0)
                     .grow(1.0)
                     .min_w(0.0)
-                    .child(text(g.name.clone()).font(k.ty.ui_medium).color(c.text_base))
+                    .child(text(g.name.clone()).font(k.ty.ui_medium).color(c.text_base).truncate())
                     .child(text(format!("{ship_summary} \u{b7} {grant_summary}")).font(k.ty.small).color(c.text_muted)),
             )
             .child(Button::new("Members").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
@@ -23828,9 +23859,9 @@ fn access_view(s: &App, k: &Kit) -> El {
 
         // Members section
         let members = if g.ships.is_empty() {
-            text("No members yet. Press Members to add ships.").font(k.ty.small).color(c.text_faint)
+            text("No members yet. Press Members to add ships.").font(k.ty.small).color(c.text_faint).wrap_anywhere()
         } else {
-            text(g.ships.join("  ")).font(k.ty.mono).color(c.text_base).wrap().selectable(true)
+            text(g.ships.join("  ")).font(k.ty.mono).color(c.text_base).wrap_anywhere().selectable(true)
         };
         card = card.child(
             col()
@@ -23865,7 +23896,7 @@ fn access_view(s: &App, k: &Kit) -> El {
                     .build(k)
                     .key(format!("acl-perm-{}-{gi}", g.name))
                     .label(format!("{} access to {short}", if is_edit { "Edit" } else { "Read" }));
-                let rm_btn = Button::new(format!("{short} \u{d7}"))
+                let rm_btn = trunc_button(format!("{short} \u{d7}"))
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::GhostMuted)
                     .help(format!("Remove access to {full_r}"))
@@ -23876,9 +23907,11 @@ fn access_view(s: &App, k: &Kit) -> El {
                         }
                     })
                     .build(k)
+                    .shrink()
                     .key(format!("acl-grant-{}-{gi}", g.name));
                 grant_rows = grant_rows.child(
                     row()
+                        .shrink()
                         .gap(2.0)
                         .center_y()
                         .px(4.0)
@@ -23932,6 +23965,7 @@ fn access_view(s: &App, k: &Kit) -> El {
                     .w_full()
                     .gap(6.0)
                     .center_y()
+                    .flex_wrap()
                     .child(
                         TextInput::new(path_ed)
                             .placeholder("Page or folder name (e.g. notes/todo)")
@@ -23968,7 +24002,7 @@ fn access_view(s: &App, k: &Kit) -> El {
                 .fill(c.layer_01)
                 .child(text(summary).font(k.ty.small).color(c.text_muted).wrap());
             if !g.poke.is_empty() {
-                ro = ro.child(text(format!("Poke paths: {}", g.poke.join(", "))).font(k.ty.mono).color(c.text_faint).wrap().selectable(true));
+                ro = ro.child(text(format!("Poke paths: {}", g.poke.join(", "))).font(k.ty.mono).color(c.text_faint).wrap_anywhere().selectable(true));
             }
             card = card.child(ro);
         }
@@ -23990,7 +24024,7 @@ fn access_view(s: &App, k: &Kit) -> El {
             // the ship says where: followed only when it is a path of the ship's own
             let peers = g.peers_path().map(str::to_owned);
             old = old.child(
-                row().key(format!("old-group-{i}")).w_full().gap(8.0).center_y().child(text(g.said()).font(k.ty.small).color(c.text_base).help(g.roads.join("\n")).grow(1.0).min_w(0.0)).child(
+                row().key(format!("old-group-{i}")).w_full().gap(8.0).center_y().flex_wrap().child(text(g.said()).font(k.ty.small).color(c.text_base).help(g.roads.join("\n")).wrap_anywhere().grow(1.0).min_w(0.0)).child(
                     Button::new("Remove on Peers page")
                         .control_size(ControlSize::Small)
                         .help("Opens your ship's Peers page in the browser")
@@ -24055,10 +24089,11 @@ fn access_view(s: &App, k: &Kit) -> El {
     }
     for (i, a) in s.asks.pending.iter().enumerate() {
         let when = Rev { rev: 0, updated: a.when.clone() }.when();
-        let mut top = row().w_full().gap(6.0).center_y().child(text(a.ship.clone()).font(k.ty.small_medium).color(c.text_base)).child(text(format!("asks to edit {}", a.name)).font(k.ty.small).color(c.text_muted).grow(1.0).min_w(0.0).truncate()).child(text(when).font(k.ty.small).color(c.text_faint));
+        let top = row().w_full().gap(6.0).center_y().child(text(a.ship.clone()).help(a.ship.clone()).font(k.ty.small_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0)).child(text(when).font(k.ty.small).color(c.text_faint));
+        let mut acts = row().w_full().gap(6.0).justify_end().flex_wrap();
         for approve in [true, false] {
             let ask = a.clone();
-            top = top.child(Button::new(if approve { "Approve" } else { "Deny" }).control_size(ControlSize::Small).variant(if approve { ButtonVariant::Contrast } else { ButtonVariant::GhostMuted }).on_press(move |s: &mut App| {
+            acts = acts.child(Button::new(if approve { "Approve" } else { "Deny" }).control_size(ControlSize::Small).variant(if approve { ButtonVariant::Contrast } else { ButtonVariant::GhostMuted }).on_press(move |s: &mut App| {
                 let a = ask.clone();
                 let say = if approve { format!("{} may now edit {}", a.ship, a.name) } else { format!("declined {}'s request for {}", a.ship, a.name) };
                 match s.conn.clone() {
@@ -24073,7 +24108,19 @@ fn access_view(s: &App, k: &Kit) -> El {
                 }
             }).build(k).key(format!("ask-{}-{i}", if approve { "approve" } else { "deny" })));
         }
-        asks = asks.child(col().key(format!("ask-{i}")).w_full().padding(8.0).gap(4.0).radius(k.radius.sm).fill(c.layer_01).child(top).child(text(if a.note.is_empty() { "(no note)".to_owned() } else { a.note.clone() }).font(k.ty.ui).color(c.text_base).wrap()));
+        asks = asks.child(
+            col()
+                .key(format!("ask-{i}"))
+                .w_full()
+                .padding(8.0)
+                .gap(4.0)
+                .radius(k.radius.sm)
+                .fill(c.layer_01)
+                .child(top)
+                .child(text(format!("asks to edit {}", a.name)).font(k.ty.small).color(c.text_muted).wrap_anywhere())
+                .child(acts)
+                .child(text(if a.note.is_empty() { "(no note)".to_owned() } else { a.note.clone() }).font(k.ty.ui).color(c.text_base).wrap_anywhere()),
+        );
     }
     let (pub_shared, pub_web) = published_pages(page_names(s), &s.shares, s.conn.as_ref());
     let mut published = col().key("access-published").w_full().gap(8.0).child(text("Published pages").font(k.ty.ui_medium).color(c.text_base));
@@ -24137,15 +24184,16 @@ fn access_view(s: &App, k: &Kit) -> El {
         }
     }
     let head = col()
+        .w_full()
         .gap(4.0)
         .child(text("Access & sharing").font(k.ty.body_medium).color(c.text_base))
-        .child(text("Manage sharing groups, published pages, edit requests, and banned ships.").font(k.ty.small).color(c.text_muted).wrap());
+        .child(text("Manage sharing groups, published pages, edit requests, and banned ships.").font(k.ty.small).color(c.text_muted).wrap_anywhere());
     col()
         .key("access")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(col().w_full().items_center().child(col().w_full().max_w(760.0).padding(28.0).gap(16.0).child(head).child(asks).child(list).child(Divider::horizontal().build(k)).child(form).child(Divider::horizontal().build(k)).child(published).child(Divider::horizontal().build(k)).child(banned)))
+        .child(col().w_full().items_center().child(col().w_full().max_w(760.0).min_w(0.0).padding(28.0).gap(16.0).child(head).child(asks).child(list).child(Divider::horizontal().build(k)).child(form).child(Divider::horizontal().build(k)).child(published).child(Divider::horizontal().build(k)).child(banned)))
         .scroll(ScrollSpec { stick_bottom: false })
 }
 
@@ -24501,9 +24549,10 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
                     .py(6.0)
                     .gap(8.0)
                     .center_y()
+                    .flex_wrap()
                     .radius(k.radius.sm)
                     .fill(c.layer_01)
-                    .child(text(format!("Shared via folder {via_dir}/. Pick a mode above to give this page its own setting.")).font(k.ty.small).color(c.text_muted).wrap().grow(1.0).min_w(0.0))
+                    .child(text(format!("Shared via folder {via_dir}/. Pick a mode above to give this page its own setting.")).font(k.ty.small).color(c.text_muted).wrap_anywhere().grow(1.0).min_w(0.0))
                     .child(
                         Button::new("Folder settings")
                             .control_size(ControlSize::Small)
@@ -24526,9 +24575,10 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
                     .py(6.0)
                     .gap(8.0)
                     .center_y()
+                    .flex_wrap()
                     .radius(k.radius.sm)
                     .fill(c.layer_01)
-                    .child(text(format!("Its own setting. Folder {anc}/ is {anc_mode}.")).font(k.ty.small).color(c.text_muted).wrap().grow(1.0).min_w(0.0))
+                    .child(text(format!("Its own setting. Folder {anc}/ is {anc_mode}.")).font(k.ty.small).color(c.text_muted).wrap_anywhere().grow(1.0).min_w(0.0))
                     .child(
                         Button::new("Use folder setting")
                             .control_size(ControlSize::Small)
@@ -24548,6 +24598,7 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
             .w_full()
             .gap(10.0)
             .center_y()
+            .flex_wrap()
             .child(Switch::new(marked.unwrap_or(false)).label("Sensitive").disabled(marked.is_none() || s.op_req.is_pending()).on_toggle(flip_sens).build(k).key("sens-toggle"))
             .child(text(match marked {
                 Some(true) => "Folders and groups do not share it, and an agent key needs clearance to read it.",
@@ -24600,6 +24651,7 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
             .w_full()
             .gap(6.0)
             .center_y()
+            .flex_wrap()
             .child(TextInput::new(&s.grant_to).placeholder("~sampel-palnet").on_edit(|s: &mut App| &mut s.grant_to).on_submit(|s: &mut App, _| grant(s, false)).build(k).grow(1.0).min_w(0.0).key("grant-ship"))
             .child(Button::new("Can read").control_size(ControlSize::Small).disabled(granting).on_press(|s: &mut App| grant(s, false)).build(k).key("grant-read"))
             .child(Button::new("Can edit").control_size(ControlSize::Small).disabled(granting).on_press(|s: &mut App| grant(s, true)).build(k).key("grant-edit")),
@@ -25403,13 +25455,13 @@ fn search_view(s: &App, k: &Kit) -> El {
                     .w_full()
                     .gap(6.0)
                     .center_y()
-                    .children(h.ship.as_ref().map(|(label, _)| text(label.clone()).font(k.ty.text_xsmall_medium).color(k.c.text_accent).px(4.0).radius(k.radius.sm).fill(k.c.layer_02)))
+                    .children(h.ship.as_ref().map(|(label, _)| text(label.clone()).help(label.clone()).font(k.ty.text_xsmall_medium).color(k.c.text_accent).px(4.0).radius(k.radius.sm).fill(k.c.layer_02).truncate().max_w(90.0).min_w(0.0)))
                     // who reads it: a private page and a public one must not look alike in a list
                     .child(text(h.scope).font(k.ty.text_xsmall_medium).color(if h.scope == "clearweb" { k.c.warning.icon } else if h.scope == "urbit" { k.c.text_accent } else { k.c.text_muted }).px(4.0).radius(k.radius.sm).fill(k.c.layer_02))
                     .child(text(if h.dpath.is_empty() { h.key.clone() } else { h.dpath.clone() }).font(k.ty.small_medium).color(k.c.text_base).truncate().grow(1.0).min_w(0.0)),
             );
         if !h.snip.is_empty() {
-            r = r.child(text(h.snip.clone()).font(k.ty.small).color(k.c.text_muted).wrap());
+            r = r.child(text(h.snip.clone()).font(k.ty.small).color(k.c.text_muted).wrap_anywhere());
         }
         if s.search_at == Some(i) {
             r = r.fill(k.selection());
@@ -25958,7 +26010,7 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
                     .w_full()
                     .gap(4.0)
                     .center_y()
-                    .child(Button::new(key.clone()).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Read this rule").on_press(move |s: &mut App| {
+                    .child(trunc_button(key.clone()).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Read this rule").on_press(move |s: &mut App| {
                         if s.names.contains(&open) {
                             s.files.select(&open);
                             open_page(s, &open);
@@ -26867,10 +26919,12 @@ fn merge_pick_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
             .w_full()
             .center_y()
             .gap(6.0)
+            .flex_wrap()
             .child(
                 text(format!("Conflict {} ({})", i + 1, here::place_said(&cf.place)))
                     .font(k.ty.small_medium)
                     .color(c.text_base)
+                    .truncate()
                     .grow(1.0)
                     .min_w(0.0),
             )
@@ -26891,7 +26945,7 @@ fn merge_pick_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .fill(c.layer_01)
                 .border(1.0, if active { c.text_accent } else { c.border_weak })
                 .child(text(title.to_owned()).font(k.ty.small_medium).color(c.text_muted))
-                .child(text(shown).font(k.ty.mono).color(txt_col).wrap())
+                .child(text(shown).font(k.ty.mono).color(txt_col).wrap_anywhere())
         };
         let panes = row()
             .w_full()
@@ -26914,6 +26968,7 @@ fn merge_pick_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .w_full()
         .gap(8.0)
         .center_y()
+        .flex_wrap()
         .child(
             Button::new("Keep all yours")
                 .control_size(ControlSize::Small)
@@ -27301,7 +27356,7 @@ fn history_view(s: &App, k: &Kit) -> El {
                             view_rev(s, rev);
                         }
                     })
-                    .child(text(r.when()).font(k.ty.small).color(c.text_base).grow(1.0))
+                    .child(text(r.when()).font(k.ty.small).color(c.text_base).truncate().grow(1.0).min_w(0.0))
                     .child(text(format!("rev {rev}")).font(k.ty.small).color(c.text_faint));
                 if rev == shown {
                     line = line.fill(k.selection());
@@ -27309,7 +27364,7 @@ fn history_view(s: &App, k: &Kit) -> El {
                 list = list.child(line);
             }
         }
-        None => list = list.child(text(if s.conn.is_some() { "Reading the history" } else if s.anon { "A page read anonymously shows no history." } else { "Sample pages keep no history" }).font(k.ty.small).color(c.text_muted)),
+        None => list = list.child(text(if s.conn.is_some() { "Reading the history" } else if s.anon { "A page read anonymously shows no history." } else { "Sample pages keep no history" }).font(k.ty.small).color(c.text_muted).wrap_anywhere()),
     }
     col()
         .key("history")
@@ -27335,8 +27390,9 @@ fn banner(key: &str, say: String, verb: &str, act: fn(&mut App), k: &Kit) -> El 
         .py(8.0)
         .gap(12.0)
         .center_y()
+        .flex_wrap()
         .fill(k.c.layer_01)
-        .child(text(say).font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0))
+        .child(text(say).font(k.ty.small).color(k.c.text_base).wrap_anywhere().grow(1.0).min_w(0.0))
         .child(Button::new(verb).control_size(ControlSize::Small).on_press(act).build(k).key(format!("{key}-act")))
 }
 
@@ -27396,8 +27452,9 @@ fn body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .py(8.0)
                 .gap(8.0)
                 .center_y()
+                .flex_wrap()
                 .fill(k.c.layer_01)
-                .child(text(format!("Reading revision {}, not the {} as it is now", o.rev, if s.memory { "memory" } else { "page" })).font(k.ty.small).color(k.c.text_base).grow(1.0))
+                .child(text(format!("Reading revision {}, not the {} as it is now", o.rev, if s.memory { "memory" } else { "page" })).font(k.ty.small).color(k.c.text_base).wrap_anywhere().grow(1.0).min_w(0.0))
                 .child(Button::new("Restore this").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(restore).build(k).key("restore"))
                 .child(Button::new("Back to now").control_size(ControlSize::Small).on_press(|s: &mut App| s.old = None).build(k).key("leave-old"))
         }),
@@ -27450,7 +27507,7 @@ fn body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 ],
                 _ => Vec::new(),
             };
-            Some(row().key("stale").w_full().px(16.0).py(8.0).gap(8.0).center_y().fill(k.c.layer_01).child(text(say).font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0)).children(merge_btns).child(over))
+            Some(row().key("stale").w_full().px(16.0).py(8.0).gap(8.0).center_y().flex_wrap().fill(k.c.layer_01).child(text(say).font(k.ty.small).color(k.c.text_base).wrap_anywhere().grow(1.0).min_w(0.0)).children(merge_btns).child(over))
         }
         Some(TopBanner::RemoteDeleted) => Some(
             row()
@@ -27460,8 +27517,9 @@ fn body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .py(8.0)
                 .gap(8.0)
                 .center_y()
+                .flex_wrap()
                 .fill(k.c.layer_01)
-                .child(text("This page was deleted elsewhere. Autosave is paused so it is not silently recreated.").font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0))
+                .child(text("This page was deleted elsewhere. Autosave is paused so it is not silently recreated.").font(k.ty.small).color(k.c.text_base).wrap_anywhere().grow(1.0).min_w(0.0))
                 .children(s.editing.then(|| {
                     Button::new("Recreate page").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(|s: &mut App| {
                         s.remote_deleted = None;
@@ -27491,8 +27549,9 @@ fn body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .py(8.0)
                 .gap(8.0)
                 .center_y()
+                .flex_wrap()
                 .fill(k.c.layer_01)
-                .child(text(msg).font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0));
+                .child(text(msg).font(k.ty.small).color(k.c.text_base).wrap_anywhere().grow(1.0).min_w(0.0));
             if !*requested {
                 r = r.child(Button::new("Edit here instead").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(|#[cfg_attr(target_arch = "wasm32", allow(unused_variables))] s: &mut App| {
                     #[cfg(not(target_arch = "wasm32"))]
@@ -27516,8 +27575,9 @@ fn body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .py(8.0)
                 .gap(8.0)
                 .center_y()
+                .flex_wrap()
                 .fill(k.c.layer_01)
-                .child(text(msg.clone()).font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0))
+                .child(text(msg.clone()).font(k.ty.small).color(k.c.text_base).wrap_anywhere().grow(1.0).min_w(0.0))
                 .children((!s.prefs.legacy_done).then(|| {
                     Button::new("Import memories").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(|s: &mut App| {
                         s.prompt = Some(Prompt::LegacyImport);
@@ -27544,8 +27604,9 @@ fn body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .py(8.0)
                 .gap(8.0)
                 .center_y()
+                .flex_wrap()
                 .fill(k.c.layer_01)
-                .child(text(label).font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0))
+                .child(text(label).font(k.ty.small).color(k.c.text_base).wrap_anywhere().grow(1.0).min_w(0.0))
                 .child(Button::new("Restore draft").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(|s: &mut App| {
                     restore_recovery_draft(s);
                 }).build(k).key("recovery-draft-restore"))
@@ -27555,7 +27616,7 @@ fn body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         }),
         Some(TopBanner::HereWarn) => here_collides(s).map(|who| {
             // a warning and not a lock: the typing is not stopped
-            row().key("here-warn").w_full().px(16.0).py(8.0).gap(12.0).center_y().fill(k.c.layer_01).child(text(format!("{who} is editing this section too. What you both type here may not both be kept.")).font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0))
+            row().key("here-warn").w_full().px(16.0).py(8.0).gap(12.0).center_y().fill(k.c.layer_01).child(text(format!("{who} is editing this section too. What you both type here may not both be kept.")).font(k.ty.small).color(k.c.text_base).wrap_anywhere().grow(1.0).min_w(0.0))
         }),
         Some(TopBanner::Find) => s.find.as_ref().map(|q| find_bar(q, s, k)),
         Some(TopBanner::Outside) => {
@@ -27603,10 +27664,10 @@ fn folder_view(dir: &str, s: &App, k: &Kit) -> El {
                 .center_y()
                 .radius(k.radius.sm)
                 .on_press_tx(move |s: &mut App, tx| jump_to(s, &pick, tx))
-                .child(text(name.strip_prefix(dir).and_then(|r| r.strip_prefix('/')).unwrap_or(name).to_owned()).font(k.ty.ui).color(c.text_base).truncate()),
+                .child(text(name.strip_prefix(dir).and_then(|r| r.strip_prefix('/')).unwrap_or(name).to_owned()).font(k.ty.ui).color(c.text_base).truncate().grow(1.0).min_w(0.0)),
         );
     }
-    let mut acts = row().gap(8.0).center_y().child(Button::new(if s.memory { "New memory here" } else { "New page here" }).on_press(ask_new).build(k).key("folder-new"));
+    let mut acts = row().w_full().gap(8.0).center_y().flex_wrap().child(Button::new(if s.memory { "New memory here" } else { "New page here" }).on_press(ask_new).build(k).key("folder-new"));
     if !s.memory {
         let shared = s.dshares.contains_key(dir);
         acts = acts.child(Button::new(if shared { "Shared" } else { "Share" }).variant(ButtonVariant::Ghost).on_press(|s: &mut App| {
@@ -27629,15 +27690,16 @@ fn folder_view(dir: &str, s: &App, k: &Kit) -> El {
     }
     let dir_shown = if s.memory { dir.to_owned() } else { display_path(&s.dnames, dir) };
     let head = col()
+        .w_full()
         .gap(4.0)
-        .child(text(dir_shown).font(k.ty.body_medium).color(c.text_base))
+        .child(text(dir_shown).font(k.ty.body_medium).color(c.text_base).wrap_anywhere())
         .child(text(format!("{} {}", pages.len(), if s.memory { "memories" } else { "pages" })).font(k.ty.small).color(c.text_muted));
     col()
         .key("folder")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(col().w_full().items_center().child(col().w_full().max_w(760.0).padding(28.0).gap(16.0).child(head).child(acts).child(list)))
+        .child(col().w_full().items_center().child(col().w_full().max_w(760.0).min_w(0.0).padding(28.0).gap(16.0).child(head).child(acts).child(list)))
         .scroll(ScrollSpec { stick_bottom: false })
 }
 
@@ -28354,7 +28416,7 @@ fn closing(s: &mut App) {
 fn update_banner(s: &App, k: &Kit) -> Option<El> {
     let small = |label: &str| Button::new(label.to_owned()).control_size(ControlSize::Small);
     let later = |label: &str| small(label).variant(ButtonVariant::Ghost).on_press(update_later).build(k).key("update-later");
-    let line = |say: String| row().key("update-banner").role("status").w_full().px(16.0).py(8.0).gap(12.0).center_y().fill(k.c.layer_01).child(text(say).key("update-said").font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0));
+    let line = |say: String| row().key("update-banner").role("status").w_full().px(16.0).py(8.0).gap(12.0).center_y().flex_wrap().fill(k.c.layer_01).child(text(say).key("update-said").font(k.ty.small).color(k.c.text_base).wrap_anywhere().grow(1.0).min_w(0.0));
     match (&s.global.upd.stage, &s.global.upd.offer) {
         (UpdStage::Fetching, o) => {
             let pct = s.global.upd.pct.load(std::sync::atomic::Ordering::Relaxed);
@@ -28891,7 +28953,7 @@ fn conflicts_view(s: &App, k: &Kit) -> El {
             if let Some(live) = orig {
                 let live_open = live.clone();
                 acts = acts.child(
-                    Button::new(format!("Open live ({live})"))
+                    trunc_button(format!("Open live ({live})"))
                         .control_size(ControlSize::Small)
                         .variant(ButtonVariant::Contrast)
                         .on_press(move |s: &mut App| {
@@ -28901,6 +28963,7 @@ fn conflicts_view(s: &App, k: &Kit) -> El {
                             open_page(s, &live_open);
                         })
                         .build(k)
+                        .shrink()
                         .key(format!("conflict-live-{i}")),
                 );
             }
@@ -28942,7 +29005,7 @@ fn conflicts_view(s: &App, k: &Kit) -> El {
                 .radius(k.radius.md)
                 .fill(c.layer_01)
                 .border(1.0, c.border_weak)
-                .child(text(path).font(k.ty.mono).color(c.text_base).wrap().selectable(true))
+                .child(text(path).font(k.ty.mono).color(c.text_base).wrap_anywhere().selectable(true))
                 .child(acts);
             out = out.child(card);
         }
@@ -29009,13 +29072,14 @@ fn grub_view(s: &App, g: &GrubState, k: &Kit) -> El {
         .gap(8.0)
         .center_y()
         .justify_between()
+        .flex_wrap()
         .child(
             row()
                 .gap(8.0)
                 .center_y()
                 .grow(1.0)
                 .min_w(0.0)
-                .child(text(format!("grub: {}", g.path)).font(k.ty.mono).color(c.text_base).truncate())
+                .child(text(format!("grub: {}", g.path)).help(g.path.clone()).font(k.ty.mono).color(c.text_base).truncate().grow(1.0).min_w(0.0))
                 .children((!g.blot.is_empty()).then(|| text(g.blot.clone()).font(k.ty.text_xsmall_medium).color(c.text_muted).px(6.0).py(2.0).radius(k.radius.sm).fill(c.layer_02)))
                 .children(dirty.then(|| text("unsaved").font(k.ty.text_xsmall_medium).color(c.warning.icon))),
         );
@@ -29059,7 +29123,7 @@ fn grub_view(s: &App, g: &GrubState, k: &Kit) -> El {
                 .px(16.0)
                 .py(8.0)
                 .fill(c.layer_01)
-                .child(text("Read-only grub (this mark cannot be edited as text).").font(k.ty.small).color(c.text_muted)),
+                .child(text("Read-only grub (this mark cannot be edited as text).").font(k.ty.small).color(c.text_muted).wrap_anywhere().grow(1.0).min_w(0.0)),
         );
     }
     let spans = code_spans(&g.kind, &g.edit.text, k);
@@ -29093,7 +29157,7 @@ fn grub_view(s: &App, g: &GrubState, k: &Kit) -> El {
             .grow(1.0)
             .min_h(0.0)
             .padding(16.0)
-            .child(rune::rich(g.edit.text.clone(), spans).font(k.ty.mono).color(c.text_base).wrap().selectable(true))
+            .child(rune::rich(g.edit.text.clone(), spans).font(k.ty.mono).color(c.text_base).wrap_anywhere().selectable(true))
             .scroll(ScrollSpec { stick_bottom: false })
     };
     out.child(body)
@@ -29785,7 +29849,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
         let on = sk.tag == t;
         let tv = t.clone();
         tag_row = tag_row.child(
-            Button::new(format!("#{t}"))
+            trunc_button(format!("#{t}"))
                 .control_size(ControlSize::Small)
                 .variant(if on { ButtonVariant::Contrast } else { ButtonVariant::GhostMuted })
                 .on_press(move |s: &mut App| {
@@ -29794,6 +29858,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                     }
                 })
                 .build(k)
+                .shrink()
                 .key(format!("skills-tag-{t}")),
         );
     }
@@ -29844,9 +29909,6 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
             if row_item.sensitive {
                 title_row = title_row.child(text("sensitive").font(k.ty.text_xsmall_medium).color(c.warning.icon).px(4.0).radius(k.radius.sm).fill(c.layer_02));
             }
-            if let Some(sup) = row_item.superseded_by.as_deref().filter(|s| !s.is_empty()) {
-                title_row = title_row.child(text(format!("superseded by {sup}")).font(k.ty.text_xsmall_medium).color(c.danger.icon).px(4.0).radius(k.radius.sm).fill(c.layer_02));
-            }
             let mut card = col()
                 .key(format!("skill-row-{i}"))
                 .role("button")
@@ -29859,8 +29921,11 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                 .hover(c.hover)
                 .on_press(move |s: &mut App| skill_open(s, open_name.clone()))
                 .child(title_row);
+            if let Some(sup) = row_item.superseded_by.as_deref().filter(|s| !s.is_empty()) {
+                card = card.child(text(format!("superseded by {sup}")).help(format!("superseded by {sup}")).font(k.ty.text_xsmall_medium).color(c.danger.icon).px(4.0).radius(k.radius.sm).fill(c.layer_02).w_full().truncate());
+            }
             if !row_item.description.is_empty() {
-                card = card.child(text(row_item.description.clone()).font(k.ty.small).color(c.text_muted).wrap());
+                card = card.child(text(row_item.description.clone()).font(k.ty.small).color(c.text_muted).wrap_anywhere());
             }
             // Row metadata: tags, updated date, and file count.
             let mut meta_parts: Vec<String> = Vec::new();
@@ -29899,7 +29964,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
         let dirty = cur.edit && cur.editor.text != cur.was;
         let mut_locked = cur.edit || cur.saving || cur.rev_view.is_some();
 
-        let mut actions = row().gap(6.0).flex_wrap().center_y();
+        let mut actions = row().w_full().gap(6.0).flex_wrap().center_y();
         if cur.edit {
             actions = actions
                 .child(
@@ -30012,24 +30077,17 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                     .key("skills-close"),
             );
 
-        let header = row()
+        let header = col()
             .w_full()
-            .justify_between()
-            .center_y()
-            .gap(8.0)
-            .flex_wrap()
+            .gap(6.0)
             .child(
                 col()
+                    .w_full()
                     .gap(2.0)
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .center_y()
-                            .child(text(cur.detail.name.clone()).font(k.ty.body_medium).color(c.text_base))
-                            .children(cur.detail.superseded_by.as_deref().filter(|s| !s.is_empty()).map(|sup| {
-                                text(format!("superseded by {sup}")).key("skill-superseded-badge").font(k.ty.text_xsmall_medium).color(c.danger.icon).px(6.0).py(2.0).radius(k.radius.sm).fill(c.layer_02)
-                            })),
-                    )
+                    .child(text(cur.detail.name.clone()).font(k.ty.body_medium).color(c.text_base).wrap_anywhere())
+                    .children(cur.detail.superseded_by.as_deref().filter(|s| !s.is_empty()).map(|sup| {
+                        text(format!("superseded by {sup}")).key("skill-superseded-badge").help(format!("superseded by {sup}")).font(k.ty.text_xsmall_medium).color(c.danger.icon).px(6.0).py(2.0).radius(k.radius.sm).fill(c.layer_02).wrap_anywhere()
+                    }))
                     .child(
                         text(format!(
                             "{}{}",
@@ -30037,7 +30095,8 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                             Rev { rev: 0, updated: cur.detail.updated.clone() }.when()
                         ))
                         .font(k.ty.small)
-                        .color(c.text_faint),
+                        .color(c.text_faint)
+                        .wrap_anywhere(),
                     ),
             )
             .child(actions);
@@ -30047,13 +30106,14 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
             let rm_name = sname.clone();
             let rm_tag = t.clone();
             tag_bar = tag_bar.child(
-                Button::new(format!("#{t} x"))
+                trunc_button(format!("#{t} x"))
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::GhostMuted)
                     .disabled(mut_locked)
                     .help("Remove tag")
                     .on_press(move |s: &mut App| skill_toggle_tag(s, rm_name.clone(), rm_tag.clone(), false))
                     .build(k)
+                    .shrink()
                     .key(format!("skill-cur-tag-{t}")),
             );
         }
@@ -30100,12 +30160,13 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
             }
             let fp = f.path.clone();
             file_tabs = file_tabs.child(
-                Button::new(f.path.clone())
+                trunc_button(f.path.clone())
                     .control_size(ControlSize::Small)
                     .variant(if cur.file == f.path { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
                     .disabled(cur.edit || cur.saving)
                     .on_press(move |s: &mut App| skill_open_file(s, fp.clone()))
                     .build(k)
+                    .shrink()
                     .key(format!("skill-file-{i}")),
             );
         }
@@ -30137,7 +30198,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
             );
         }
 
-        let mut detail_col = col().w_full().grow(1.0).min_h(0.0).padding(16.0).gap(10.0).child(header).child(tag_bar).child(file_tabs).child(Divider::horizontal().build(k));
+        let mut detail_col = col().grow(1.0).h_full().min_w(0.0).min_h(0.0).padding(16.0).gap(10.0).child(header).child(tag_bar).child(file_tabs).child(Divider::horizontal().build(k));
 
         if let Some((rev, rev_updated, rev_body)) = &cur.rev_view {
             let (r_name, r_num, r_cur_upd, r_body) = (sname.clone(), *rev, cur.detail.updated.clone(), rev_body.clone());
@@ -30151,9 +30212,10 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                     .gap(8.0)
                     .center_y()
                     .justify_between()
+                    .flex_wrap()
                     .radius(k.radius.sm)
                     .fill(c.layer_01)
-                    .child(text(format!("Viewing revision #{rev} ({when})")).font(k.ty.small_medium).color(c.text_base))
+                    .child(text(format!("Viewing revision #{rev} ({when})")).font(k.ty.small_medium).color(c.text_base).wrap_anywhere().grow(1.0).min_w(0.0))
                     .child(
                         row()
                             .gap(6.0)
@@ -30229,7 +30291,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
             if cur.file == "SKILL.md" || cur.rev_view.is_some() {
                 let (fm, md_body) = skills::split_front_matter(shown_text);
                 if !fm.is_empty() {
-                    body_col = body_col.child(text(fm.to_owned()).font(k.ty.mono).color(c.text_muted).padding(10.0).radius(k.radius.sm).fill(c.layer_01).wrap().selectable(true));
+                    body_col = body_col.child(text(fm.to_owned()).font(k.ty.mono).color(c.text_muted).padding(10.0).radius(k.radius.sm).fill(c.layer_01).wrap_anywhere().selectable(true));
                 }
                 body_col = body_col.child(Markdown::new(md_body.to_owned()).selectable(true).on_link_tx(follow).style(page_style(k)).build(k));
             } else if cur.file.to_ascii_lowercase().ends_with(".md") {
@@ -30237,7 +30299,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
             } else {
                 let kind = if cur.file.ends_with(".json") { "json" } else { "txt" };
                 let spans = code_spans(kind, shown_text, k);
-                body_col = body_col.child(rune::rich(shown_text.to_owned(), spans).font(k.ty.mono).color(c.text_base).wrap().selectable(true));
+                body_col = body_col.child(rune::rich(shown_text.to_owned(), spans).font(k.ty.mono).color(c.text_base).wrap_anywhere().selectable(true));
             }
             col().key("skill-body-scroll").w_full().grow(1.0).min_h(0.0).child(body_col).scroll(ScrollSpec { stick_bottom: false })
         };
@@ -30245,8 +30307,8 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
         detail_col.child(content)
     } else {
         col()
-            .w_full()
             .grow(1.0)
+            .min_w(0.0)
             .h_full()
             .center()
             .gap(10.0)
@@ -30345,7 +30407,7 @@ fn know_tidy_view(_s: &App, report: Option<&api::KnowLint>, k: &Kit) -> El {
     let open_btn = |key_raw: &str, id: String| {
         let kstr = key_raw.trim_start_matches('/').to_owned();
         let label = kstr.clone();
-        Button::new(label).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| open_memory_from_tidy(s, &kstr)).build(k).key(id)
+        trunc_button(label).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| open_memory_from_tidy(s, &kstr)).build(k).shrink().key(id)
     };
     if !rep.duplicates.is_empty() {
         let mut sec = col().key("tidy-dups").w_full().gap(4.0).child(text(format!("Possible duplicates ({})", rep.duplicates.len())).font(k.ty.ui_medium).color(c.text_base));
@@ -30388,6 +30450,7 @@ fn know_tidy_view(_s: &App, report: Option<&api::KnowLint>, k: &Kit) -> El {
                     .w_full()
                     .gap(6.0)
                     .center_y()
+                    .flex_wrap()
                     .child(open_btn(&st.key, format!("tidy-stale-open-{i}")))
                     .child(text(format!("{}d since checked", st.days)).font(k.ty.small).color(c.text_muted).grow(1.0).min_w(0.0))
                     .child(Button::new("Verify").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(move |s: &mut App| verify_memory(s, vkey.clone())).build(k).key(format!("tidy-stale-verify-{i}"))),
@@ -30398,7 +30461,7 @@ fn know_tidy_view(_s: &App, report: Option<&api::KnowLint>, k: &Kit) -> El {
     if !rep.broken_links.is_empty() {
         let mut sec = col().key("tidy-broken").w_full().gap(4.0).child(text(format!("Broken links ({})", rep.broken_links.len())).font(k.ty.ui_medium).color(c.text_base));
         for (i, b) in rep.broken_links.iter().take(50).enumerate() {
-            sec = sec.child(row().w_full().gap(6.0).center_y().child(open_btn(&b.from, format!("tidy-broken-{i}"))).child(text(format!("-> missing {}", b.to)).font(k.ty.small).color(c.text_muted).truncate().grow(1.0).min_w(0.0)));
+            sec = sec.child(row().w_full().gap(6.0).center_y().flex_wrap().child(open_btn(&b.from, format!("tidy-broken-{i}"))).child(text(format!("-> missing {}", b.to)).font(k.ty.small).color(c.text_muted).truncate().grow(1.0).min_w(0.0)));
         }
         body = body.child(sec);
     }
@@ -30411,6 +30474,7 @@ fn know_tidy_view(_s: &App, report: Option<&api::KnowLint>, k: &Kit) -> El {
                     .w_full()
                     .gap(6.0)
                     .center_y()
+                    .flex_wrap()
                     .child(open_btn(&bs.key, format!("tidy-bs-open-{i}")))
                     .child(text(format!("-> {}", bs.to)).font(k.ty.small).color(c.text_muted).grow(1.0).min_w(0.0).truncate())
                     .child(
@@ -30443,7 +30507,7 @@ fn know_tidy_view(_s: &App, report: Option<&api::KnowLint>, k: &Kit) -> El {
     if !rep.oversized.is_empty() {
         let mut sec = col().key("tidy-big").w_full().gap(4.0).child(text(format!("Oversized ({})", rep.oversized.len())).font(k.ty.ui_medium).color(c.text_base));
         for (i, b) in rep.oversized.iter().take(50).enumerate() {
-            sec = sec.child(row().w_full().gap(6.0).center_y().child(open_btn(&b.key, format!("tidy-big-{i}"))).child(text(format!("{} bytes", b.bytes)).font(k.ty.small).color(c.text_muted)));
+            sec = sec.child(row().w_full().gap(6.0).center_y().flex_wrap().child(open_btn(&b.key, format!("tidy-big-{i}"))).child(text(format!("{} bytes", b.bytes)).font(k.ty.small).color(c.text_muted)));
         }
         body = body.child(sec);
     }
@@ -39255,6 +39319,552 @@ mod tests {
         }
         let mem_keys: Vec<String> = mem_rt.elements().into_iter().filter_map(|e| e.key).collect();
         assert!(!mem_keys.iter().any(|k| k.starts_with("cw:")), "memory mode must show no clearweb globes");
+    }
+
+    fn horizontal_overflows(rt: &rune::Runtime<App>, root_key: &str, vp_w: f32) -> Vec<String> {
+        let els = rt.elements();
+        let Some(root_idx) = els.iter().position(|e| e.key.as_deref() == Some(root_key)) else {
+            return vec![format!("missing root key '{root_key}'")];
+        };
+        let root = &els[root_idx];
+        let (r_left, r_right) = (root.rect[0], root.rect[0] + root.rect[2]);
+        let mut out = Vec::new();
+        if r_left < -1.5 || r_right > vp_w + 1.5 {
+            out.push(format!("root '{root_key}' rect {:?} exceeds viewport 0..{vp_w}", root.rect));
+        }
+        // Build subtree membership via parent pointers.
+        let mut in_tree = vec![false; els.len()];
+        in_tree[root_idx] = true;
+        for i in 0..els.len() {
+            let mut cur = els[i].parent;
+            while let Some(p) = cur {
+                if in_tree[p] {
+                    in_tree[i] = true;
+                    break;
+                }
+                cur = els[p].parent;
+            }
+        }
+        for (i, e) in els.iter().enumerate() {
+            if !in_tree[i] || i == root_idx || e.exiting || e.rect[2] <= 0.0 || e.rect[3] <= 0.0 {
+                continue;
+            }
+            let (left, right) = (e.rect[0], e.rect[0] + e.rect[2]);
+            let label = e.key.as_deref().or(e.text.as_deref()).unwrap_or(e.role);
+            let short: String = label.chars().take(48).collect();
+            if left < r_left - 1.5 || right > r_right + 1.5 {
+                out.push(format!(
+                    "[{root_key}] elem {i} ({} '{short}') rect {:?} overflows root [{r_left:.1}..{r_right:.1}]",
+                    e.role, e.rect
+                ));
+            }
+            if let Some(p_idx) = e.parent {
+                let p = &els[p_idx];
+                if p.rect[2] > 0.0 && p.rect[3] > 0.0 {
+                    let (p_left, p_right) = (p.rect[0], p.rect[0] + p.rect[2]);
+                    if left < p_left - 1.5 || right > p_right + 1.5 {
+                        let p_label = p.key.as_deref().unwrap_or(p.role);
+                        out.push(format!(
+                            "[{root_key}] elem {i} ({} '{short}') rect {:?} overflows parent {p_idx} ({p_label}) [{p_left:.1}..{p_right:.1}]",
+                            e.role, e.rect
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn render_and_check(s: App, root_key: &str, vp: (f32, f32)) -> Vec<String> {
+        let mut rt = rune::Runtime::new(s, view, vp, rune::Env::new(true, 1.0));
+        rt.window_focus(true);
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        horizontal_overflows(&rt, root_key, vp.0)
+    }
+
+    const STRESS_COMET: &str = "~bolsyn-rivmel-faldex-morlug--palnet-talsur-waclux-midsen";
+    const STRESS_URL: &str = "https://example.invalid/very/deep/unbroken/path/segment/with/a/really/long/query?token=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const STRESS_PATH: &str = "projects/engineering/architecture/2026/quarterly-deep-dive/unbroken-very-long-page-name-without-any-spaces";
+    const STRESS_KEY: &str = "lat_agent_secret_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn inbox_and_comments_keep_text_and_controls_inside_bounds() {
+        let mut failures: Vec<String> = Vec::new();
+        for vp in [(1280.0, 800.0), (390.0, 844.0)] {
+            // Inbox (notices, held comments, page comments with comet names, long paths, unbroken URLs)
+            {
+                let mut s = sample("welcome");
+                s.inbox = true;
+                s.notices = vec![
+                    Notice {
+                        id: "n1".into(),
+                        kind: "comment".into(),
+                        when: "~2026.11.17..20.36.35".into(),
+                        who: STRESS_COMET.into(),
+                        place: STRESS_PATH.into(),
+                        body: format!("Check {STRESS_URL} for details"),
+                        read: false,
+                        ..Default::default()
+                    },
+                    Notice {
+                        id: "n2".into(),
+                        kind: "reply".into(),
+                        when: "~2026.11.17..20.36.35".into(),
+                        who: STRESS_COMET.into(),
+                        place: "general".into(),
+                        post: 42,
+                        title: "VeryLongUnbrokenThreadTitleWithoutAnySpacesWhatsoeverThatMustWrapCleanly".into(),
+                        body: format!("Reply with unbroken token {STRESS_KEY} inside notice body"),
+                        read: false,
+                        ..Default::default()
+                    },
+                ];
+                s.held = vec![Comment {
+                    page: STRESS_PATH.into(),
+                    id: "h1".into(),
+                    author: STRESS_COMET.into(),
+                    when: "~2026.11.17..20.36.35".into(),
+                    body: format!("Held comment pointing to {STRESS_URL}"),
+                }];
+                s.comments = vec![Comment {
+                    page: STRESS_PATH.into(),
+                    id: "c1".into(),
+                    author: STRESS_COMET.into(),
+                    when: "~2026.11.17..20.36.35".into(),
+                    body: format!("Normal comment with unbroken link {STRESS_URL}"),
+                }];
+                let mut rt = rune::Runtime::new(s, view, vp, rune::Env::new(true, 1.0));
+                rt.window_focus(true);
+                for _ in 0..4 {
+                    rt.frame(0.016);
+                }
+                for e in horizontal_overflows(&rt, "inbox", vp.0) {
+                    failures.push(format!("vp={vp:?} inbox: {e}"));
+                }
+                let els = rt.elements();
+                for needle in ["Check https://example.invalid/", "Held comment pointing to https://", "Normal comment with unbroken link https://"] {
+                    let node = els.iter().find(|e| e.text.as_deref().is_some_and(|t| t.starts_with(needle)));
+                    match node {
+                        Some(n) if n.rect[3] >= 30.0 => {}
+                        Some(n) => failures.push(format!("vp={vp:?} inbox: text '{needle}...' did not wrap multi-line (rect {:?})", n.rect)),
+                        None => failures.push(format!("vp={vp:?} inbox: missing text '{needle}...'")),
+                    }
+                }
+            }
+
+            // Comments / remote thread right pane (260px inspector)
+            if vp.0 >= 800.0 {
+                let mut s = sample("welcome");
+                s.inspector.set_open(true);
+                s.pane = rpane::Tab::Comments;
+                let remote_path = format!("/{STRESS_PATH}");
+                s.remote = Some(Shared { host: STRESS_COMET.into(), path: remote_path.clone(), mode: "read".into(), dir: false, when: String::new(), kind: String::new(), rel: String::new() });
+                s.thread = Some(Thread {
+                    url: format!("urb://{STRESS_COMET}{remote_path}"),
+                    ship: STRESS_COMET.into(),
+                    page: remote_path.clone(),
+                    key: remote_path,
+                    comments_open: Some(true),
+                    comet_mode: "open".into(),
+                    comet_full_until: None,
+                    list: vec![Comment {
+                        page: STRESS_PATH.into(),
+                        id: "t1".into(),
+                        author: STRESS_COMET.into(),
+                        when: "~2026.11.17..20.36.35".into(),
+                        body: format!("Thread reply {STRESS_URL}"),
+                    }],
+                    all: true,
+                    sent: Some((format!("Pending {STRESS_URL}"), SentOutcome::Confirmed, 0)),
+                });
+                for e in render_and_check(s, "comments", vp) {
+                    failures.push(format!("vp={vp:?} thread: {e}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "found {} horizontal overflow(s):\n{}", failures.len(), failures.join("\n"));
+    }
+
+    #[test]
+    fn access_and_forum_keep_text_and_controls_inside_bounds() {
+        let mut failures: Vec<String> = Vec::new();
+        for vp in [(1280.0, 800.0), (390.0, 844.0)] {
+            // Access & Sharing
+            {
+                let mut s = sample("welcome");
+                s.access = true;
+                s.base = "/apps/lattice".into();
+                s.asks.pending = vec![api::Ask {
+                    ship: STRESS_COMET.into(),
+                    path: format!("/apps/lattice/{STRESS_PATH}"),
+                    name: STRESS_PATH.into(),
+                    note: format!("Please let me edit {STRESS_URL}"),
+                    when: "~2026.11.17..20.36.35".into(),
+                }];
+                s.groups = vec![api::Group {
+                    name: "engineering-reviewers".into(),
+                    ships: vec![STRESS_COMET.into(), "~sampel-palnet".into()],
+                    peek: vec![format!("/apps/lattice/{STRESS_PATH}")],
+                    make: vec![format!("/apps/lattice/{STRESS_PATH}/notes")],
+                    poke: vec![format!("/apps/lattice/eval/{STRESS_PATH}")],
+                    opaque: 2,
+                    ship: None,
+                    v: 2,
+                }];
+                s.old_groups = vec![api::OldGroup {
+                    name: "legacy-group".into(),
+                    ships: vec![STRESS_COMET.into(), "~sampel-palnet".into()],
+                    roads: vec![format!("/apps/lattice/{STRESS_PATH}")],
+                    peers: "/apps/groups/peers".into(),
+                }];
+                for e in render_and_check(s, "access", vp) {
+                    failures.push(format!("vp={vp:?} access: {e}"));
+                }
+            }
+
+            // Forum thread view with deep nested comet comments + refusals
+            {
+                let mut s = sample("welcome");
+                let f = Forum {
+                    notes: Some(vec![(format!("Refused because {STRESS_URL}"), format!("{STRESS_COMET}/general"))]),
+                    notes_open: true,
+                    thread: Some(api::Thread {
+                        board: format!("{STRESS_COMET}/general"),
+                        title: "GeneralDiscussionWithAnUnbrokenTitleForTestingOverflow".into(),
+                        post: api::ForumPost {
+                            id: 1,
+                            title: format!("UnbrokenPostTitle_{STRESS_PATH}"),
+                            author: STRESS_COMET.into(),
+                            created: "~2026.11.17..20.36.35".into(),
+                            link: Some(STRESS_URL.into()),
+                            body: Some(format!("Body with {STRESS_URL}")),
+                            up: 5,
+                            down: 1,
+                            comments: 4,
+                            pinned: false,
+                            tags: vec!["tag-one".into(), "very-long-unbroken-forum-tag-name-for-overflow-testing".into()],
+                            active: "~2026.11.17..20.36.35".into(),
+                        },
+                        comments: vec![
+                            api::ForumComment { id: 1, parent: None, author: STRESS_COMET.into(), created: "~2026.11.17..20.36.35".into(), body: format!("Top {STRESS_URL}"), up: Some(2), down: Some(0) },
+                            api::ForumComment { id: 2, parent: Some(1), author: STRESS_COMET.into(), created: "~2026.11.17..20.36.35".into(), body: format!("Nested {STRESS_URL}"), up: Some(1), down: Some(0) },
+                            api::ForumComment { id: 3, parent: Some(2), author: STRESS_COMET.into(), created: "~2026.11.17..20.36.35".into(), body: format!("Deep {STRESS_URL}"), up: Some(1), down: Some(0) },
+                            api::ForumComment { id: 4, parent: Some(3), author: STRESS_COMET.into(), created: "~2026.11.17..20.36.35".into(), body: format!("Deeper {STRESS_URL}"), up: Some(1), down: Some(0) },
+                        ],
+                        role: Some("mod".into()),
+                    }),
+                    reply: Some(4),
+                    ..Default::default()
+                };
+                s.forum = Some(f);
+                for e in render_and_check(s, "forum", vp) {
+                    failures.push(format!("vp={vp:?} forum-thread: {e}"));
+                }
+            }
+
+            // Forum board list view
+            {
+                let mut s = sample("welcome");
+                let f = Forum {
+                    board: Some(api::Board {
+                        board: format!("{STRESS_COMET}/general"),
+                        title: format!("BoardTitle_{STRESS_PATH}"),
+                        description: format!("Description with {STRESS_URL}"),
+                        public: true,
+                        count: 1,
+                        posts: vec![api::ForumPost {
+                            id: 1,
+                            title: format!("PostTitle_{STRESS_PATH}"),
+                            author: STRESS_COMET.into(),
+                            created: "~2026.11.17..20.36.35".into(),
+                            link: Some(STRESS_URL.into()),
+                            body: None,
+                            up: 10,
+                            down: 2,
+                            comments: 3,
+                            pinned: true,
+                            tags: vec!["architecture".into(), "unbroken-super-long-tag-identifier-0123456789".into()],
+                            active: "~2026.11.17..20.36.35".into(),
+                        }],
+                        sidebar: format!("Sidebar with {STRESS_URL}"),
+                        role: Some("mod".into()),
+                        page: Some(1),
+                    }),
+                    ..Default::default()
+                };
+                s.forum = Some(f);
+                for e in render_and_check(s, "forum", vp) {
+                    failures.push(format!("vp={vp:?} forum-board: {e}"));
+                }
+            }
+
+            // Page inspector share tab (260px right pane)
+            if vp.0 >= 800.0 {
+                let mut s = sample("welcome");
+                s.inspector.set_open(true);
+                s.pane = rpane::Tab::Page;
+                s.vias.insert("welcome".into(), STRESS_PATH.into());
+                s.groups = vec![api::Group {
+                    name: "g".into(),
+                    ships: vec![STRESS_COMET.into()],
+                    peek: vec!["/apps/lattice/pages/welcome".into()],
+                    make: Vec::new(),
+                    poke: Vec::new(),
+                    opaque: 0,
+                    ship: Some(STRESS_COMET.into()),
+                    v: 2,
+                }];
+                s.base = "/apps/lattice/pages".into();
+                for e in render_and_check(s, "page-tab", vp) {
+                    failures.push(format!("vp={vp:?} page-tab: {e}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "found {} horizontal overflow(s):\n{}", failures.len(), failures.join("\n"));
+    }
+
+    #[test]
+    fn settings_skills_and_tidy_keep_text_and_controls_inside_bounds() {
+        let mut failures: Vec<String> = Vec::new();
+        for vp in [(1280.0, 800.0), (390.0, 844.0)] {
+            // Settings
+            {
+                let mut s = sample("welcome");
+                let mut st = Settings::new();
+                st.token = Some(STRESS_KEY.into());
+                st.keys = Some(vec![api::AgentKey {
+                    id: "k1".into(),
+                    title: format!("Agent key for {STRESS_COMET} on {STRESS_PATH}"),
+                    detail: format!("read/write {STRESS_URL}"),
+                    ask: api::KeyAsk::default(),
+                    extra_web: serde_json::Map::new(),
+                }]);
+                st.reindex = format!("Reindexed {STRESS_PATH} via {STRESS_URL}");
+                st.grubbery.logs = vec![format!("installing {STRESS_URL}")];
+                s.settings = Some(st);
+                for e in render_and_check(s, "settings", vp) {
+                    failures.push(format!("vp={vp:?} settings: {e}"));
+                }
+            }
+
+            // Know Tidy
+            {
+                let mut s = sample("welcome");
+                s.know_tidy = Some(Some(api::KnowLint {
+                    counts: api::KnowLintCounts { duplicates: 1, broken_links: 1, bad_supersede: 1, untagged: 1, oversized: 1, stale: 1, orphans: 1 },
+                    duplicates: vec![api::KnowLintDup { a: STRESS_PATH.into(), b: format!("{STRESS_PATH}-v2"), overlap: 92 }],
+                    broken_links: vec![api::KnowLintBroken { from: STRESS_PATH.into(), to: format!("{STRESS_PATH}-missing") }],
+                    bad_supersede: vec![api::KnowLintBadSuper { key: STRESS_PATH.into(), to: format!("{STRESS_PATH}-gone") }],
+                    untagged: vec![STRESS_PATH.into()],
+                    oversized: vec![api::KnowLintBig { key: STRESS_PATH.into(), bytes: 123456 }],
+                    stale: vec![api::KnowLintStale { key: STRESS_PATH.into(), days: 90 }],
+                    orphans: vec![STRESS_PATH.into()],
+                }));
+                for e in render_and_check(s, "know-tidy", vp) {
+                    failures.push(format!("vp={vp:?} know-tidy: {e}"));
+                }
+            }
+
+            // Skills manager (and non-zero scroll viewport height)
+            if vp.0 >= 800.0 {
+                let mut s = sample("welcome");
+                let mut sk = SkillsState::new();
+                sk.loaded = true;
+                sk.list = vec![skills::SkillRow {
+                    name: "very-long-skill-identifier-with-many-segments-for-testing".into(),
+                    description: format!("Skill description referencing {STRESS_URL}"),
+                    tags: vec!["core".into(), "unbroken-long-tag-name-for-testing".into()],
+                    updated: "~2026.11.17..20.36.35".into(),
+                    author: STRESS_COMET.into(),
+                    sensitive: true,
+                    superseded_by: Some("replacement-very-long-skill-identifier-name".into()),
+                    files: 2,
+                }];
+                sk.cur = Some(SkillOpen {
+                    detail: skills::SkillDetail {
+                        name: "very-long-skill-identifier-with-many-segments-for-testing".into(),
+                        description: format!("Skill description referencing {STRESS_URL}"),
+                        body: format!("---\nurl: {STRESS_URL}\n---\nBody text"),
+                        tags: vec!["core".into()],
+                        updated: "~2026.11.17..20.36.35".into(),
+                        author: STRESS_COMET.into(),
+                        sensitive: false,
+                        superseded_by: Some("replacement-very-long-skill-identifier-name".into()),
+                        files: vec![skills::SkillFile { path: format!("{STRESS_PATH}.txt"), bytes: 100 }],
+                    },
+                    file: "SKILL.md".into(),
+                    file_updated: String::new(),
+                    text: format!("---\nurl: {STRESS_URL}\n---\nBody text"),
+                    was: String::new(),
+                    edit: false,
+                    editor: TextEdit::new(""),
+                    tag_input: TextEdit::new(""),
+                    hist: None,
+                    rev_view: Some((3, "~2026.11.17..20.36.35".into(), format!("---\nurl: {STRESS_URL}\n---\nOld rev"))),
+                    saving: false,
+                });
+                s.skills = Some(sk);
+                let mut rt = rune::Runtime::new(s, view, vp, rune::Env::new(true, 1.0));
+                rt.window_focus(true);
+                for _ in 0..4 {
+                    rt.frame(0.016);
+                }
+                for e in horizontal_overflows(&rt, "skills", vp.0) {
+                    failures.push(format!("vp={vp:?} skills: {e}"));
+                }
+                let scroll_h = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("skill-body-scroll")).map(|e| e.rect[3]).unwrap_or(0.0);
+                if scroll_h < 100.0 {
+                    failures.push(format!("vp={vp:?} skills: skill-body-scroll collapsed to height {scroll_h}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "found {} horizontal overflow(s):\n{}", failures.len(), failures.join("\n"));
+    }
+
+    #[test]
+    fn workspace_views_keep_text_and_controls_inside_bounds() {
+        let mut failures: Vec<String> = Vec::new();
+        for vp in [(1280.0, 800.0), (390.0, 844.0)] {
+            // Folder view
+            {
+                let mut s = sample("welcome");
+                s.open = None;
+                s.folder = Some(STRESS_PATH.into());
+                s.names.push(format!("{STRESS_PATH}/child-with-a-very-long-unbroken-filename-that-should-truncate"));
+                for e in render_and_check(s, "folder", vp) {
+                    failures.push(format!("vp={vp:?} folder: {e}"));
+                }
+            }
+
+            // Search sidebar
+            if vp.0 >= 800.0 {
+                let mut s = sample("welcome");
+                s.over = Some(Over::Search);
+                s.squery = TextEdit::new("test");
+                s.shits = vec![search::Hit {
+                    key: STRESS_PATH.into(),
+                    dpath: STRESS_PATH.into(),
+                    scope: "private",
+                    in_path: true,
+                    know: false,
+                    hits: 3,
+                    snip: format!("Snippet containing {STRESS_URL}"),
+                    ship: Some((STRESS_COMET.into(), "http://localhost:8080".into())),
+                }];
+                for e in render_and_check(s, "pages", vp) {
+                    failures.push(format!("vp={vp:?} search: {e}"));
+                }
+            }
+
+            // Sync conflicts view
+            {
+                let mut s = sample("welcome");
+                s.conflicts_open = true;
+                s.names.push(STRESS_PATH.into());
+                s.names.push(format!("conflicts/{STRESS_PATH}-2026-11-17"));
+                for e in render_and_check(s, "conflicts", vp) {
+                    failures.push(format!("vp={vp:?} conflicts: {e}"));
+                }
+            }
+
+            // Shared / Browser folder view
+            {
+                let mut s = sample("welcome");
+                s.shared_open = true;
+                s.urb_folder = Some((
+                    format!("urb://{STRESS_COMET}/{STRESS_PATH}"),
+                    vec![(STRESS_PATH.into(), format!("urb://{STRESS_COMET}/{STRESS_PATH}/item"), false)],
+                ));
+                for e in render_and_check(s, "shared", vp) {
+                    failures.push(format!("vp={vp:?} shared-folder: {e}"));
+                }
+            }
+
+            // Explorer file view
+            {
+                let mut s = sample("welcome");
+                s.exploring = true;
+                s.exp_view = Some(explorer::View::File {
+                    x_path: format!("/apps/lattice/x/{STRESS_COMET}/{STRESS_PATH}"),
+                    canon: format!("/apps/lattice/x/{STRESS_COMET}/{STRESS_PATH}"),
+                    crumbs: vec![
+                        explorer::Crumb { label: STRESS_COMET.into(), href: "/a".into() },
+                        explorer::Crumb { label: STRESS_PATH.into(), href: "/b".into() },
+                    ],
+                    body: format!("raw={STRESS_URL}"),
+                    is_doc: false,
+                    note: format!("Note referencing {STRESS_URL}"),
+                    has_raw: true,
+                });
+                for e in render_and_check(s, "explorer", vp) {
+                    failures.push(format!("vp={vp:?} explorer: {e}"));
+                }
+            }
+
+            // Prompt dialog with long path text
+            {
+                let mut s = sample("welcome");
+                s.prompt = Some(Prompt::CommentRemove(STRESS_PATH.into(), "c1".into()));
+                let mut rt = rune::Runtime::new(s, view, vp, rune::Env::new(true, 1.0));
+                rt.window_focus(true);
+                for _ in 0..4 {
+                    rt.frame(0.016);
+                }
+                let els = rt.elements();
+                if let Some(ask) = els.iter().find(|e| e.key.as_deref() == Some("comment-remove-ask")) {
+                    if ask.rect[3] < 30.0 {
+                        failures.push(format!("vp={vp:?} prompt: comment-remove-ask did not wrap multi-line (rect {:?})", ask.rect));
+                    }
+                } else {
+                    failures.push(format!("vp={vp:?} prompt: missing comment-remove-ask"));
+                }
+            }
+
+            // Template dialog with many long template names
+            {
+                let mut s = sample("welcome");
+                s.templates = vec![
+                    "weekly-engineering-review".into(),
+                    "architecture-decision-record".into(),
+                    "quarterly-planning-and-retrospective".into(),
+                    STRESS_PATH.into(),
+                ];
+                s.tmpl = Some(("weekly-engineering-review".into(), TextEdit::new("notes/weekly-engineering-review")));
+                for e in render_and_check(s, "tmpl-list", vp) {
+                    failures.push(format!("vp={vp:?} template: {e}"));
+                }
+            }
+
+            // Grub editor (read-only with long path and unbroken URL body)
+            {
+                let mut s = sample("welcome");
+                s.grub = Some(GrubState {
+                    path: format!("/apps/lattice/x/{STRESS_COMET}/{STRESS_PATH}"),
+                    blot: "txt".into(),
+                    kind: "txt".into(),
+                    editable: false,
+                    was: format!("value={STRESS_URL}"),
+                    edit: TextEdit::new(format!("value={STRESS_URL}")),
+                    saving: false,
+                });
+                for e in render_and_check(s, "grub-editor", vp) {
+                    failures.push(format!("vp={vp:?} grub: {e}"));
+                }
+            }
+
+            // Core rules agent notice in narrow sidebar
+            if vp.0 >= 800.0 {
+                let mut s = sample("welcome");
+                s.memory = true;
+                s.core_agents = vec![STRESS_PATH.into()];
+                for e in render_and_check(s, "core-notice", vp) {
+                    failures.push(format!("vp={vp:?} core-notice: {e}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "found {} horizontal overflow(s):\n{}", failures.len(), failures.join("\n"));
     }
 }
 
