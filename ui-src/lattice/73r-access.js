@@ -94,9 +94,27 @@
   // (its group grants keep their modes); deny tells it, and it may not
   // ask for that path again for a day.
   async function answerAsk(a, ok) {
-    const r = await mutate(api + '/access-answer?ship=' + encodeURIComponent(a.ship)
-      + '&path=' + encodeURIComponent(a.path) + '&do=' + (ok ? 'approve' : 'deny'));
-    if (!r || !r.ok) { st((ok ? 'approve' : 'deny') + ' failed' + await errText(r), false); return false; }
+    let sens = 0;
+    for (let again = false; ; again = true) {
+      const r = await mutate(api + '/access-answer?ship=' + encodeURIComponent(a.ship)
+        + '&path=' + encodeURIComponent(a.path) + '&do=' + (ok ? 'approve' : 'deny')
+        + (sens > 0 ? '&sens=' + sens : ''));
+      if (ok && r && r.status === 409 && !again) {
+        let j = null;
+        try { j = await r.clone().json(); } catch {}
+        if (j && j.sensitive > 0) {
+          const what = a.kind === 'know' ? 'memory' : 'page';
+          const msg = j.sensitive === 1
+            ? a.name + ' is marked sensitive. Approve edit access for ' + a.ship + ' on this ' + what + ' anyway?'
+            : a.name + ' includes ' + j.sensitive + ' sensitive items. Approve edit access for ' + a.ship + ' anyway?';
+          if (!(await askConfirm(msg, 'approve'))) return false;
+          sens = j.sensitive;
+          continue;
+        }
+      }
+      if (!r || !r.ok) { st((ok ? 'approve' : 'deny') + ' failed' + await errText(r), false); return false; }
+      break;
+    }
     askPend = askPend.filter((x) => !(x.ship === a.ship && x.path === a.path));
     st(ok ? a.ship + ' may now edit ' + a.name : 'declined ' + a.ship + "'s request for " + a.name);
     renderAsks();

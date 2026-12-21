@@ -5,6 +5,12 @@
   customElements.define('lat-history', class extends HTMLElement {
     connectedCallback() {
       this.innerHTML = `
+<style>
+#histlist.chips { flex-direction: column; flex-wrap: nowrap; }
+#histlist a { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 6px; border-radius: 7px; padding: 5px 9px; }
+#histlist .hist-when { font-weight: 500; }
+#histlist .hist-meta { font-size: .74rem; color: var(--muted); overflow-wrap: anywhere; }
+</style>
 <div id="histsec" hidden>
   <h3 id="histh">history</h3>
   <div id="histview" class="row" hidden>
@@ -102,6 +108,41 @@
     src.readOnly = false;
     histView.hidden = true;
   };
+  const HIST_OP_LABELS = {
+    create: 'created',
+    save: 'saved',
+    'conflict-save': 'conflict save',
+    'remote-save': 'remote edit',
+    move: 'moved',
+    'link-rewrite': 'links updated',
+    verify: 'verified',
+    supersede: 'superseded',
+    tag: 'tagged',
+    untag: 'untagged',
+    restore: 'restored',
+    keep: 'kept',
+    import: 'imported',
+  };
+  // Format optional writer / writer_kind / op metadata returned by
+  // /page-history and /know-history. Legacy revisions omit these fields.
+  function formatHistAttribution(v) {
+    const parts = [];
+    const writer = v && typeof v.writer === 'string' ? v.writer.trim() : '';
+    const wkind = v && typeof v.writer_kind === 'string' ? v.writer_kind.trim() : '';
+    const op = v && typeof v.op === 'string' ? v.op.trim() : '';
+    if (writer) {
+      if (wkind === 'owner' || (!wkind && writer === 'owner')) parts.push('you');
+      else if (wkind === 'agent') parts.push(writer + ' (agent)');
+      else parts.push(writer);
+    }
+    if (op) parts.push(HIST_OP_LABELS[op] || op);
+    return {
+      text: parts.join(' \u00b7 '),
+      writer,
+      writerKind: wkind,
+      op,
+    };
+  }
   async function loadHistory() {
     histList.textContent = '';
     if (!current) return;
@@ -134,13 +175,29 @@
       const when = m && new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]));
       const label = when && when.toLocaleString(undefined,
         { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+      const whenText = label || ('rev ' + v.rev);
+      const attr = formatHistAttribution(v);
       // label by timestamp, not the raw clay revision id. prune-hist thins
       // keystroke-scale autosaves, so the id skips (1, 2, 16) and the gaps
       // read as missing versions. The id lives on dataset.rev for restore.
-      a.textContent = label || ('rev ' + v.rev);
+      const wh = document.createElement('span');
+      wh.className = 'hist-when';
+      wh.textContent = whenText;
+      a.appendChild(wh);
+      if (attr.text) {
+        const meta = document.createElement('span');
+        meta.className = 'hist-meta';
+        meta.textContent = attr.text;
+        a.appendChild(meta);
+        if (attr.writer) a.dataset.writer = attr.writer;
+        if (attr.writerKind) a.dataset.writerKind = attr.writerKind;
+        if (attr.op) a.dataset.op = attr.op;
+      }
+      const fullLbl = attr.text ? whenText + ' \u00b7 ' + attr.text : whenText;
+      a.title = 'rev ' + v.rev + ' \u00b7 ' + fullLbl;
       a.dataset.rev = v.rev;
       a.className = v.rev === viewingRev ? 'on' : '';
-      a.onclick = () => openRev(v.rev, label);
+      a.onclick = () => openRev(v.rev, fullLbl);
       histList.appendChild(a);
     }
   }

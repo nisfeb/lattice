@@ -33,6 +33,43 @@
   let knowTag = '';         // active tag filter ('' = all)
   let knowHave = false;     // a know-list has landed this session
   const chipsEl = $('chips'), knowMeta = $('knowmeta'), ktagsEl = $('ktags');
+  const kdetSec = $('kdetsec'), kdetEl = $('kdetails');
+  //  Display order and labels for memory front-matter fields (author, source,
+  //  created, verified, verified-by, etc.). Any other front-matter fields are
+  //  rendered after these so nothing stripped from Read mode is hidden.
+  const KNOW_META_ORDER = ['author', 'source', 'created', 'verified', 'verified-by', 'superseded-by', 'sensitive', 'kept'];
+  const KNOW_META_LABELS = {
+    author: 'Author',
+    source: 'Source',
+    created: 'Created',
+    verified: 'Verified',
+    'verified-by': 'Verified by',
+    'superseded-by': 'Superseded by',
+    sensitive: 'Sensitive',
+    kept: 'Kept',
+  };
+  const knowMetaLabel = (k) => KNOW_META_LABELS[k]
+    || k.replace(/[-_]+/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
+  function renderKnowDetails() {
+    if (!kdetSec || !kdetEl) return;
+    kdetEl.textContent = '';
+    if (!isKnowView()) { kdetSec.hidden = true; return; }
+    const fm = knowFront(src.value);
+    const entries = fm.meta.filter(([, v]) => v !== '');
+    if (!entries.length) { kdetSec.hidden = true; return; }
+    const rank = (k) => { const i = KNOW_META_ORDER.indexOf(k); return i < 0 ? KNOW_META_ORDER.length : i; };
+    const ordered = entries.map((e, i) => [e[0], e[1], i])
+      .sort((a, b) => rank(a[0]) - rank(b[0]) || a[2] - b[2]);
+    for (const [k, v] of ordered) {
+      const dt = document.createElement('dt');
+      dt.textContent = knowMetaLabel(k);
+      const dd = document.createElement('dd');
+      dd.textContent = v;
+      kdetEl.append(dt, dd);
+    }
+    kdetSec.hidden = false;
+  }
+  src.addEventListener('input', () => { if (isKnowView()) renderKnowDetails(); });
   const knowList = $('knowlist');
   treeKeys(knowList, 'Memories');
   knowList.addEventListener('contextmenu', treeContext);     // 34-treemenu.js
@@ -230,6 +267,7 @@
     // the last memory's tags and date are not the folder's
     renderKnowTags([]);
     $('kupd').textContent = '';
+    if (typeof renderKnowDetails === 'function') renderKnowDetails();
     st('memory folder \u00b7 ' + path);
   }
   // paint a memory that is already in hand: openKnow's answer, or a tab's
@@ -245,6 +283,7 @@
     markCurrent();
     renderKnowTags(d.tags || []);
     $('kupd').textContent = 'updated ' + (d.updated || '');
+    if (typeof renderKnowDetails === 'function') renderKnowDetails();
     exitRev();
     resetPanels();
     st('memory · ' + (d.tags || []).map((t) => '#' + t).join(' '));
@@ -407,6 +446,7 @@
     src.value = '';
     render();
     prevBlank();
+    if (typeof renderKnowDetails === 'function') renderKnowDetails();
     markCurrent();
     // both listings are always painted in their own tabs. Refetch the one
     // this mode works on only when the beacon says it moved (revFresh,

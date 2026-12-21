@@ -1178,42 +1178,355 @@
   ?:  &((gth nl 0) ?=(^ af) |(=(']' i.af) =('|' i.af)))
     nl
   (wiki-cand-len t)
-::  +rewrite-wikilinks: rewrite [[from]] and [[from/...]] references in code
-::  text to the new name, including display-name wikilinks whose slug matches
-::  `from` or `from/...`. Boundary-checked so [[fromX]] is never clobbered.
-::
-++  rewrite-wikilinks
-  |=  [hay=tape from=tape to=tape]
+::  +take-line-raw: split `t` into the first line (including trailing LF if
+::  present) and the remainder.
+++  take-line-raw
+  |=  t=tape
+  ^-  [line=tape rest=tape]
+  =|  acc=tape
+  |-  ^-  [line=tape rest=tape]
+  ?~  t  [(flop acc) ~]
+  ?:  =('\0a' i.t)  [(flop [i.t acc]) t.t]
+  $(t t.t, acc [i.t acc])
+::  +fence-open: if `t` starts a fenced code block line (0..3 spaces, then
+::  3+ backticks with no backtick in info string, or 3+ tildes), return
+::  `[ch len]`.
+++  fence-open
+  |=  t=tape
+  ^-  (unit [ch=@tD len=@ud])
+  =/  sp=@ud  0
+  |-  ^-  (unit [ch=@tD len=@ud])
+  ?~  t  ~
+  ?:  &(=(' ' i.t) (lth sp 3))  $(t t.t, sp +(sp))
+  ?.  |(=('`' i.t) =('~' i.t))  ~
+  =/  ch=@tD  i.t
+  =/  fn=@ud  0
+  =/  s=tape  t
+  |-  ^-  (unit [ch=@tD len=@ud])
+  ?:  ?~(s | =(ch i.s))  $(s ?~(s ~ t.s), fn +(fn))
+  ?:  (lth fn 3)  ~
+  ?.  =('`' ch)  `[ch fn]
+  ::  CommonMark: a backtick fence info string cannot contain another '`',
+  ::  so ```code``` on one line is an inline code span, not a fence.
+  |-  ^-  (unit [ch=@tD len=@ud])
+  ?~  s  `[ch fn]
+  ?:  =('\0a' i.s)  `[ch fn]
+  ?:  =('`' i.s)  ~
+  $(s t.s)
+::  +is-fence-close: does `line` close a fenced block of `ch` with length >= `min`?
+++  is-fence-close
+  |=  [line=tape ch=@tD min=@ud]
+  ^-  ?
+  =/  sp=@ud  0
+  |-  ^-  ?
+  ?~  line  |
+  ?:  &(=(' ' i.line) (lth sp 3))  $(line t.line, sp +(sp))
+  =/  fn=@ud  0
+  =/  s=tape  line
+  |-  ^-  ?
+  ?:  ?~(s | =(ch i.s))  $(s ?~(s ~ t.s), fn +(fn))
+  ?:  (lth fn min)  |
+  |-  ^-  ?
+  ?~  s  &
+  ?.  |(=(' ' i.s) =('\09' i.s) =('\0d' i.s) =('\0a' i.s))  |
+  $(s t.s)
+::  +skip-fenced: consume an entire fenced code block starting at `t`.
+++  skip-fenced
+  |=  [t=tape ch=@tD min=@ud]
+  ^-  [chunk=tape rest=tape]
+  =/  [l0=tape r=tape]  (take-line-raw t)
+  =/  chunks=(list tape)  ~[l0]
+  |-  ^-  [chunk=tape rest=tape]
+  ?~  r  [(zing (flop chunks)) ~]
+  =/  [ln=tape nxt=tape]  (take-line-raw r)
+  ?:  (is-fence-close ln ch min)
+    [(zing (flop [ln chunks])) nxt]
+  $(r nxt, chunks [ln chunks])
+::  +skip-code-span: consume a CommonMark inline code span starting with
+::  one or more backticks at `t`. If unclosed, consumes only the opening
+::  backtick run so the rest of the document is still processed.
+++  skip-code-span
+  |=  t=tape
+  ^-  [chunk=tape rest=tape]
+  =/  [bn=@ud s=tape]
+    =/  n=@ud  0
+    =/  q=tape  t
+    |-  ^-  [@ud tape]
+    ?~  q  [n ~]
+    ?.  =('`' i.q)  [n q]
+    $(q t.q, n +(n))
+  =/  opn=tape  (sc bn t)
+  =|  mid=tape
+  =/  cur=tape  s
+  |-  ^-  [chunk=tape rest=tape]
+  ?~  cur  [opn s]
+  ?.  =('`' i.cur)  $(cur t.cur, mid [i.cur mid])
+  =/  [rn=@ud r=tape]
+    =/  n=@ud  0
+    =/  q=tape  cur
+    |-  ^-  [@ud tape]
+    ?~  q  [n ~]
+    ?.  =('`' i.q)  [n q]
+    $(q t.q, n +(n))
+  =/  run=tape  (sc rn cur)
+  ?:  =(rn bn)
+    [:(weld opn (flop mid) run) r]
+  $(cur r, mid (weld run mid))
+::  +url-run-len: length of a URL/query/fragment run until a markdown/prose
+::  delimiter (whitespace, ')', '>', '"', '\'', ']').
+++  url-run-len
+  |=  t=tape
+  ^-  @ud
+  =/  n=@ud  0
+  |-  ^-  @ud
+  ?~  t  n
+  ?:  ?|  (lte i.t ' ')
+          =(')' i.t)  =('>' i.t)  =('"' i.t)  =('\'' i.t)  =(']' i.t)
+      ==
+    n
+  $(t t.t, n +(n))
+::  +decode-url-slashes: replace %2F / %2f with '/', reporting separator
+::  style (0 = '/', 1 = "%2F", 2 = "%2f").
+++  decode-url-slashes
+  |=  t=tape
+  ^-  [dec=tape style=@ud]
+  =|  acc=tape
+  =/  sty=@ud  0
+  |-  ^-  [dec=tape style=@ud]
+  ?~  t  [(flop acc) sty]
+  ?:  =("%2F" (scag 3 `tape`t))
+    $(t (slag 3 `tape`t), acc ['/' acc], sty ?:(=(0 sty) 1 sty))
+  ?:  =("%2f" (scag 3 `tape`t))
+    $(t (slag 3 `tape`t), acc ['/' acc], sty ?:(=(0 sty) 2 sty))
+  $(t t.t, acc [i.t acc])
+::  +encode-url-slashes: re-encode '/' using `style` (0 = '/', 1 = "%2F", 2 = "%2f").
+++  encode-url-slashes
+  |=  [t=tape style=@ud]
+  ^-  tape
+  ?:  =(0 style)  t
+  =/  sep=tape  ?:(=(1 style) "%2F" "%2f")
+  =|  chunks=(list tape)
+  |-  ^-  tape
+  ?~  t  (zing (flop chunks))
+  ?:  =('/' i.t)  $(t t.t, chunks [sep chunks])
+  $(t t.t, chunks [~[i.t] chunks])
+::  +rewrite-name-val: rewrite a `/apps/lattice/app?name=<val>` value if it
+::  equals `from` or sits under `from/`, preserving leading slash and %2F style.
+++  rewrite-name-val
+  |=  [val=tape from=tape to=tape]
+  ^-  tape
+  =/  [dec=tape sty=@ud]  (decode-url-slashes val)
+  =/  had-lead=?  ?~(dec | =('/' i.dec))
+  =/  norm=tape  (strip-lead-slashes dec)
+  =/  fl=@ud  (lent from)
+  =/  fsl=tape  (weld from "/")
+  =/  fsl-len=@ud  +(fl)
+  =/  rew=(unit tape)
+    ?:  =(from norm)  `to
+    ?:  =(fsl (scag fsl-len norm))  `(weld to (slag fl norm))
+    ~
+  ?~  rew  val
+  =/  out=tape  ?:(had-lead ['/' u.rew] u.rew)
+  (encode-url-slashes out sty)
+::  +qry-has-know: true if `qry` contains a `view=know` query segment.
+++  qry-has-know
+  |=  qry=tape
+  ^-  ?
+  =/  cur=tape  qry
+  |-  ^-  ?
+  =/  ai=(unit @ud)  (find "&" cur)
+  =/  seg=tape  ?~(ai cur (sc u.ai cur))
+  ?:  =("view=know" seg)  &
+  ?~  ai  |
+  $(cur (sl +(u.ai) cur))
+::  +rewrite-app-url: rewrite the `name=` query param inside the query+fragment
+::  portion following `/apps/lattice/app?`, leaving `view=know` URLs untouched.
+++  rewrite-app-url
+  |=  [url=tape from=tape to=tape]
+  ^-  tape
+  =/  hi=(unit @ud)  (find "#" url)
+  =/  qry=tape   ?~(hi url (sc u.hi url))
+  ?:  (qry-has-know qry)  url
+  =/  frag=tape  ?~(hi ~ (sl u.hi url))
+  =|  parts=(list tape)
+  =/  cur=tape  qry
+  |-  ^-  tape
+  =/  ai=(unit @ud)  (find "&" cur)
+  =/  seg=tape  ?~(ai cur (sc u.ai cur))
+  =/  nseg=tape
+    ?.  =("name=" (sc 5 seg))  seg
+    (weld "name=" (rewrite-name-val (sl 5 seg) from to))
+  ?~  ai
+    =/  out=tape  (zing (flop `(list tape)`[nseg parts]))
+    (weld out frag)
+  =/  nxt=(list tape)  ["&" nseg parts]
+  $(cur (sl +(u.ai) cur), parts nxt)
+::  +extract-app-url-target: extract normalized page target from the
+::  query+fragment portion after `/apps/lattice/app?` (skipping `view=know`).
+++  extract-app-url-target
+  |=  url=tape
+  ^-  (unit @t)
+  =/  hi=(unit @ud)  (find "#" url)
+  =/  qry=tape  ?~(hi url (sc u.hi url))
+  ?:  (qry-has-know qry)  ~
+  =/  cur=tape  qry
+  |-  ^-  (unit @t)
+  =/  ai=(unit @ud)  (find "&" cur)
+  =/  seg=tape  ?~(ai cur (sc u.ai cur))
+  ?:  =("name=" (sc 5 seg))
+    =/  [dec=tape *]  (decode-url-slashes (sl 5 seg))
+    =/  norm=tape  (strip-wiki-slashes dec)
+    ?~(norm ~ `(crip norm))
+  ?~  ai  ~
+  $(cur (sl +(u.ai) cur))
+::  +rewrite-links-guarded: single-pass O(N) link rewriter skipping fenced
+::  code blocks (``` and ~~~), inline code spans (`...`, ``...``), and any
+::  wikilink whose normalized target is in `skip` (e.g. existing memory keys).
+::  When `do-md` is true, also rewrites `/apps/lattice/app?name=...` URLs.
+++  rewrite-links-guarded
+  |=  [hay=tape from=tape to=tape skip=(set @t) do-md=?]
   ^-  tape
   ?~  from  hay
   =/  fl=@ud  (lent from)
   =/  fsl=tape  (weld from "/")
   =/  fsl-len=@ud  +(fl)
+  =/  app-pre=tape  "/apps/lattice/app?"
+  =/  app-len=@ud  (lent app-pre)
+  =|  chunks=(list tape)
+  =/  sol=?  &
+  =/  t=tape  hay
   |-  ^-  tape
-  =/  i  (find "[[" hay)
-  ?~  i  hay
-  =/  pre=tape  (scag u.i hay)
-  =/  aft=tape  (slag (add u.i 2) hay)
-  ::  literal [[from (including unclosed at EOF)
-  ?:  =(from (scag fl aft))
-    =/  rest=tape  (slag fl aft)
-    =/  nx=tape  (scag 1 rest)
-    ?:  |(=(~ nx) =("]" nx) =("/" nx) =("|" nx))
-      (weld (weld pre (weld "[[" to)) $(hay rest))
-    (weld (weld pre "[[") $(hay aft))
-  ::  display-name [[Personal Work]] or [[My Folder/Personal Work|label]]
-  =/  cn=@ud  (wiki-cand-len aft)
-  =/  tail=tape  (slag cn aft)
-  ?:  &((gth cn 0) |(=("]]" (scag 2 tail)) =("|" (scag 1 tail))))
-    =/  sl=(unit tape)  (slug-wiki (scag cn aft))
-    ?^  sl
-      ?:  =(from u.sl)
-        (weld (weld pre (weld "[[" to)) $(hay tail))
-      ?:  =(fsl (scag fsl-len u.sl))
-        (weld (weld pre :(weld "[[" to (slag fl u.sl))) $(hay tail))
-      (weld (weld pre "[[") $(hay aft))
-    (weld (weld pre "[[") $(hay aft))
-  (weld (weld pre "[[") $(hay aft))
+  ?~  t  (zing (flop chunks))
+  ::  fenced code block at start of line
+  =/  fo=(unit [ch=@tD len=@ud])  ?.(sol ~ (fence-open t))
+  ?^  fo
+    =/  [chk=tape rst=tape]  (skip-fenced t ch.u.fo len.u.fo)
+    $(t rst, chunks [chk chunks], sol &)
+  ::  inline code span (single or multi-backtick)
+  ?:  =('`' i.t)
+    =/  [chk=tape rst=tape]  (skip-code-span t)
+    $(t rst, chunks [chk chunks], sol |)
+  ::  newline resets start-of-line for next iteration
+  ?:  =('\0a' i.t)
+    $(t t.t, chunks ["\0a" chunks], sol &)
+  ::  wikilink: [[from]], [[/from]], [[from/sub]], [[from|label]], display names
+  ?:  =("[[" (sc 2 t))
+    =/  aft=tape  (sl 2 t)
+    =/  lead=tape  ?~(aft "" ?:(=('/' i.aft) "/" ""))
+    =/  aft1=tape  ?~(aft ~ ?:(=('/' i.aft) t.aft aft))
+    =/  cn=@ud  (wiki-cand-len aft1)
+    =/  tail=tape  (sl cn aft1)
+    =/  closed=?  &((gth cn 0) |(=("]]" (sc 2 tail)) =("|" (sc 1 tail))))
+    =/  skip-hit=?
+      ?.  &(closed !=(~ skip))  |
+      =/  sl0=(unit tape)  (slug-wiki (sc cn aft1))
+      ?~  sl0  |
+      (~(has in skip) (crip (strip-wiki-slashes u.sl0)))
+    ?:  skip-hit
+      $(t aft, chunks ["[[" chunks], sol |)
+    ?:  =(from (sc fl aft1))
+      =/  rest=tape  (sl fl aft1)
+      =/  nx=tape  (sc 1 rest)
+      ?:  |(=(~ nx) =("]" nx) =("/" nx) =("|" nx))
+        =/  nc=(list tape)  [to lead "[[" chunks]
+        $(t rest, chunks nc, sol |)
+      $(t aft, chunks ["[[" chunks], sol |)
+    ?:  closed
+      =/  slw=(unit tape)  (slug-wiki (sc cn aft1))
+      ?^  slw
+        =/  norm=tape  (strip-wiki-slashes u.slw)
+        ?:  =(from norm)
+          =/  nc=(list tape)  [to lead "[[" chunks]
+          $(t tail, chunks nc, sol |)
+        ?:  =(fsl (sc fsl-len norm))
+          =/  nc=(list tape)  [(sl fl norm) to lead "[[" chunks]
+          $(t tail, chunks nc, sol |)
+        $(t aft, chunks ["[[" chunks], sol |)
+      $(t aft, chunks ["[[" chunks], sol |)
+    $(t aft, chunks ["[[" chunks], sol |)
+  ::  internal Markdown link: /apps/lattice/app?name=...
+  ?:  &(do-md =(app-pre (sc app-len t)))
+    =/  aft=tape  (sl app-len t)
+    =/  ulen=@ud  (url-run-len aft)
+    =/  raw-url=tape  (sc ulen aft)
+    =/  new-url=tape  (rewrite-app-url raw-url from to)
+    =/  nc=(list tape)  [new-url app-pre chunks]
+    $(t (sl ulen aft), chunks nc, sol |)
+  ::  ordinary byte: batch until the next newline, backtick, '[', or '/'
+  =/  [seg=tape nxt=tape]
+    =/  run=tape  ~[i.t]
+    =/  cur=tape  t.t
+    |-  ^-  [tape tape]
+    ?~  cur  [(flop run) ~]
+    ?:  ?|  =('\0a' i.cur)
+            =('`' i.cur)
+            =('[' i.cur)
+            &(do-md =('/' i.cur))
+        ==
+      [(flop run) cur]
+    $(cur t.cur, run [i.cur run])
+  $(t nxt, chunks [seg chunks], sol |)
+::  +rewrite-links-opt: unguarded wrapper over +rewrite-links-guarded.
+++  rewrite-links-opt
+  |=  [hay=tape from=tape to=tape do-md=?]
+  ^-  tape
+  (rewrite-links-guarded hay from to ~ do-md)
+::  +rewrite-wikilinks: rewrite [[from]] and [[from/...]] references in code
+::  text to the new name, including leading-slash and display-name wikilinks
+::  whose slug matches `from` or `from/...`. Skips fenced code blocks and
+::  inline code spans. Boundary-checked so [[fromX]] is never clobbered.
+++  rewrite-wikilinks
+  |=  [hay=tape from=tape to=tape]
+  ^-  tape
+  (rewrite-links-opt hay from to |)
+::  +rewrite-links: rewrite both wikilinks ([[old]], [[old|label]], [[old/sub]])
+::  and internal Markdown links (/apps/lattice/app?name=old), skipping fenced
+::  code blocks and inline code spans.
+++  rewrite-links
+  |=  [hay=tape from=tape to=tape]
+  ^-  tape
+  (rewrite-links-opt hay from to &)
+::  +internal-link-targets: normalized page targets from `/apps/lattice/app?name=...`
+::  links in `t`, in order, once each, skipping fenced code blocks and inline
+::  code spans.
+++  internal-link-targets
+  |=  t=tape
+  ^-  (list @t)
+  =/  app-pre=tape  "/apps/lattice/app?"
+  =/  app-len=@ud  (lent app-pre)
+  =|  seen=(set @t)
+  =|  out=(list @t)
+  =/  sol=?  &
+  |-  ^-  (list @t)
+  ?~  t  (flop out)
+  =/  fo=(unit [ch=@tD len=@ud])  ?.(sol ~ (fence-open t))
+  ?^  fo
+    =/  [* rst=tape]  (skip-fenced t ch.u.fo len.u.fo)
+    $(t rst, sol &)
+  ?:  =('`' i.t)
+    =/  [* rst=tape]  (skip-code-span t)
+    $(t rst, sol |)
+  ?:  =('\0a' i.t)
+    $(t t.t, sol &)
+  ?:  =(app-pre (sc app-len t))
+    =/  aft=tape  (sl app-len t)
+    =/  ulen=@ud  (url-run-len aft)
+    =/  tgt=(unit @t)  (extract-app-url-target (sc ulen aft))
+    =?  out   &(?=(^ tgt) !(~(has in seen) u.tgt))  [u.tgt out]
+    =?  seen  ?=(^ tgt)  (~(put in seen) u.tgt)
+    $(t (sl ulen aft), sol |)
+  $(t t.t, sol |)
+::  +all-link-targets: deduplicated union of wikilink targets and internal
+::  `/apps/lattice/app?name=...` link targets in `t`, in order.
+++  all-link-targets
+  |=  t=tape
+  ^-  (list @t)
+  =/  ws=(list @t)  (wikilink-targets t)
+  =/  ms=(list @t)  (internal-link-targets t)
+  =/  seen=(set @t)  (silt ws)
+  %+  weld  ws
+  %+  skip  ms
+  |=(x=@t (~(has in seen) x))
 ::  +trim-wiki-sp: strip leading and trailing ASCII spaces or tabs.
 ++  trim-wiki-sp
   |=  t=tape
@@ -1250,54 +1563,46 @@
   ?.  =('/' i.b)  b
   $(b t.b)
 ::  +wikilink-targets: normalized wikilink targets in `t`, in order, once each.
-::  Skips fenced code blocks and inline code spans, accepts [[name]],
-::  [[/name]], [[name|label]] and spaces inside brackets, and runs in linear
-::  time using the same lookahead bounds as +wikilinkify.
+::  Skips fenced code blocks (``` and ~~~) and inline code spans (matching
+::  +rewrite-links and +internal-link-targets), accepts [[name]], [[/name]],
+::  [[name|label]] and spaces inside brackets, and runs in linear time.
 ++  wikilink-targets
   |=  t=tape
   ^-  (list @t)
   =/  len=@ud  (lent t)
   =|  rb=(unit @ud)
   =/  nob=?  |
-  =|  nb=(unit (unit @ud))
-  =|  nt=(unit (unit @ud))
   =|  seen=(set @t)
   =|  out=(list @t)
+  =/  sol=?  &
   |-  ^-  (list @t)
   ?~  t  (flop out)
-  =.  nb  (next-at '[' t len nb)
-  =.  nt  (next-at '`' t len nt)
-  =/  pn=@ud  (sub len (max (fall (need nb) 0) (fall (need nt) 0)))
-  ?.  =(0 pn)  $(t (slag pn `tape`t), len (sub len pn))
-  ?:  =("```" (scag 3 `tape`t))
-    =/  aft=tape  (slag 3 `tape`t)
-    =/  end=(unit @ud)  (find "```" aft)
-    ?~  end  (flop out)
-    =/  n=@ud  (add u.end 3)
-    $(t (slag n aft), len (sub len (add 3 n)))
+  =/  fo=(unit [ch=@tD len=@ud])  ?.(sol ~ (fence-open t))
+  ?^  fo
+    =/  [chk=tape rst=tape]  (skip-fenced t ch.u.fo len.u.fo)
+    $(t rst, len (sub len (lent chk)), sol &)
   ?:  =('`' i.t)
-    =/  aft=tape  (slag 1 `tape`t)
-    =/  end=(unit @ud)  (find "`" aft)
-    ?~  end  $(t t.t, len (dec len))
-    =/  n=@ud  (add u.end 1)
-    $(t (slag n aft), len (sub len +(n)))
-  ?.  =("[[" (scag 2 `tape`t))  $(t t.t, len (dec len))
-  =/  aft0=tape  (slag 2 `tape`t)
+    =/  [chk=tape rst=tape]  (skip-code-span t)
+    $(t rst, len (sub len (lent chk)), sol |)
+  ?:  =('\0a' i.t)
+    $(t t.t, len (dec len), sol &)
+  ?.  =("[[" (sc 2 t))  $(t t.t, len (dec len), sol |)
+  =/  aft0=tape  (sl 2 t)
   =/  n=@ud  (wiki-target-len aft0)
-  ?:  =(0 n)  $(t t.t, len (dec len))
-  =/  tail=tape  (slag n aft0)
-  =/  sl=(unit tape)  (slug-wiki (scag n aft0))
-  ?~  sl  $(t t.t, len (dec len))
-  =/  norm=tape  (strip-wiki-slashes u.sl)
-  ?:  =("]]" (scag 2 tail))
+  ?:  =(0 n)  $(t t.t, len (dec len), sol |)
+  =/  tail=tape  (sl n aft0)
+  =/  slw=(unit tape)  (slug-wiki (sc n aft0))
+  ?~  slw  $(t t.t, len (dec len), sol |)
+  =/  norm=tape  (strip-wiki-slashes u.slw)
+  ?:  =("]]" (sc 2 tail))
     =/  used=@ud  :(add 2 n 2)
     =/  ntgt=(unit @t)  ?~(norm ~ `(crip norm))
     =?  out   &(?=(^ ntgt) !(~(has in seen) u.ntgt))  [u.ntgt out]
     =?  seen  ?=(^ ntgt)  (~(put in seen) u.ntgt)
-    $(t (slag 2 tail), len (sub len used))
-  ?.  =("|" (scag 1 tail))  $(t t.t, len (dec len))
-  ?:  nob  $(t t.t, len (dec len))
-  =/  laft=tape  (slag 1 tail)
+    $(t (sl 2 tail), len (sub len used), sol |)
+  ?.  =("|" (sc 1 tail))  $(t t.t, len (dec len), sol |)
+  ?:  nob  $(t t.t, len (dec len), sol |)
+  =/  laft=tape  (sl 1 tail)
   =/  pre=@ud  :(add 2 n 1)
   =/  ll=@ud  (sub len pre)
   =/  ln=@ud
@@ -1305,12 +1610,12 @@
     (wiki-label-len laft)
   =.  nob  =(ln ll)
   =.  rb   ?:(nob rb `(sub ll ln))
-  ?:  =(0 ln)  $(t t.t, len (dec len))
-  ?.  =("]]" (scag 2 (slag ln laft)))  $(t t.t, len (dec len))
+  ?:  =(0 ln)  $(t t.t, len (dec len), sol |)
+  ?.  =("]]" (sc 2 (sl ln laft)))  $(t t.t, len (dec len), sol |)
   =/  ntgt=(unit @t)  ?~(norm ~ `(crip norm))
   =?  out   &(?=(^ ntgt) !(~(has in seen) u.ntgt))  [u.ntgt out]
   =?  seen  ?=(^ ntgt)  (~(put in seen) u.ntgt)
-  $(t (slag (add ln 2) laft), len (sub len :(add pre ln 2)))
+  $(t (sl (add ln 2) laft), len (sub len :(add pre ln 2)), sol |)
 ::  +backlink-hit: does `body` wikilink to page `name`? Matches plain [[name]],
 ::  leading-slash [[/name]], labelled [[name|label]], and ignores code spans.
 ::

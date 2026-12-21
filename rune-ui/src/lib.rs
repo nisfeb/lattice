@@ -736,6 +736,407 @@ enum Prompt {
     LegacyImport,
     /// Close-window guard warning when closing with unsaved remote or conflicted edits.
     CloseGuard(String),
+    /// Pasting a `urb://` address into the inline Page title editor offers opening it in Browser instead of renaming.
+    TitleUrb(String),
+    /// Approving an edit ask for a sensitive memory or page requires explicit confirmation.
+    AskApproveSens(api::Ask, u32),
+}
+
+/// Friendly error banner shown near the document when a save fails (keeping raw details behind "Details").
+#[derive(Clone, Debug, PartialEq)]
+struct SaveErrorBanner {
+    message: String,
+    details: String,
+    show_details: bool,
+    status: String,
+}
+
+/// Friendly error banner shown near the browser address bar when opening a `urb://` address fails.
+#[derive(Clone, Debug, PartialEq)]
+struct BrowseErrorBanner {
+    url: String,
+    message: String,
+    details: String,
+    show_details: bool,
+}
+
+/// Parsed provenance front matter of a memory (`code/lib/lattice-know.hoon` `+front-split`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct KnowFrontMatter {
+    author: Option<String>,
+    source: Option<String>,
+    created: Option<String>,
+    verified: Option<String>,
+    verified_by: Option<String>,
+    superseded_by: Option<String>,
+    sensitive: Option<String>,
+    extra: Vec<(String, String)>,
+}
+
+/// Splits a memory body's leading YAML front matter (`---` ... `---`) from its prose,
+/// mirroring `+front-split` / `+field-of` in `code/lib/lattice-know.hoon`.
+/// Returns an empty `KnowFrontMatter` and the original body unchanged when there is no valid front matter.
+fn parse_know_frontmatter(body: &str) -> (KnowFrontMatter, &str) {
+    fn split_line(s: &str) -> (&str, &str) {
+        match s.find('\n') {
+            Some(i) => (&s[..=i], &s[i + 1..]),
+            None => (s, ""),
+        }
+    }
+    fn bare(line: &str) -> &str {
+        line.trim_end_matches([' ', '\t', '\r', '\n'])
+    }
+    fn unquote(s: &str) -> &str {
+        let b = s.as_bytes();
+        if b.len() >= 2 && ((b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'')) {
+            &s[1..s.len() - 1]
+        } else {
+            s
+        }
+    }
+    fn parse_field(line: &str) -> Option<(String, String)> {
+        let s = bare(line);
+        let (k_raw, v_raw) = s.split_once(':')?;
+        let k = unquote(k_raw.trim()).to_ascii_lowercase();
+        if k.is_empty() || k.contains([' ', '\t']) {
+            return None;
+        }
+        Some((k, v_raw.trim().to_owned()))
+    }
+
+    let (first, mut rest) = split_line(body);
+    if bare(first) != "---" {
+        return (KnowFrontMatter::default(), body);
+    }
+    let mut head_lines: Vec<&str> = Vec::new();
+    let mut top = true;
+    while !rest.is_empty() {
+        let (line, next) = split_line(rest);
+        if bare(line) == "---" && !top {
+            let fields: Vec<(String, String)> = head_lines.iter().filter_map(|l| parse_field(l)).collect();
+            if fields.is_empty() {
+                return (KnowFrontMatter::default(), body);
+            }
+            let mut fm = KnowFrontMatter::default();
+            for (k, v) in fields {
+                if v.is_empty() {
+                    continue;
+                }
+                match k.as_str() {
+                    "author" => fm.author = Some(v),
+                    "source" => fm.source = Some(v),
+                    "created" => fm.created = Some(v),
+                    "verified" => fm.verified = Some(v),
+                    "verified-by" => fm.verified_by = Some(v),
+                    "superseded-by" => fm.superseded_by = Some(v),
+                    "sensitive" => fm.sensitive = Some(v),
+                    "kept" => {}
+                    _ => fm.extra.push((k, v)),
+                }
+            }
+            let after = next.trim_start_matches(['\r', '\n']);
+            return (fm, after);
+        }
+        head_lines.push(line);
+        rest = next;
+        top = false;
+    }
+    (KnowFrontMatter::default(), body)
+}
+
+/// Memory body with leading provenance front matter stripped for Read mode display.
+fn know_body_without_frontmatter(body: &str) -> &str {
+    parse_know_frontmatter(body).1
+}
+
+/// Whether the currently open document is a local or remote shared Knowledge entry.
+fn is_memory_doc(s: &App) -> bool {
+    s.open.is_some() && (s.memory || s.remote.as_ref().is_some_and(Shared::know))
+}
+
+/// Extracts optional HTTP status code (`502: ...` or `502 ...`) and optional JSON `{error, outcome}` from a ship error string.
+fn parse_ship_error(raw: &str) -> (Option<u16>, Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    let (code, body) = if let Some(prefix) = trimmed.get(..3).filter(|p| p.bytes().all(|b| b.is_ascii_digit())) {
+        let rest = trimmed.get(3..).unwrap_or("");
+        if let Some(after) = rest.strip_prefix(": ").or_else(|| rest.strip_prefix(':')).or_else(|| rest.strip_prefix(' ')) {
+            (prefix.parse::<u16>().ok(), after.trim())
+        } else {
+            (None, trimmed)
+        }
+    } else {
+        (None, trimmed)
+    };
+    let parsed: Option<serde_json::Value> = serde_json::from_str(body).ok();
+    let outcome = parsed.as_ref().and_then(|v| v.get("outcome")).and_then(serde_json::Value::as_str).map(str::to_owned);
+    let error = parsed.as_ref().and_then(|v| v.get("error")).and_then(serde_json::Value::as_str).map(str::to_owned);
+    (code, outcome, error)
+}
+
+/// True when `entry` in `s.shared` covers the remote open document `rem` (direct match or containing folder).
+fn shared_entry_matches(entry: &Shared, rem: &Shared) -> bool {
+    if entry.host != rem.host {
+        return false;
+    }
+    if entry.path == rem.path {
+        return true;
+    }
+    if rem.know() {
+        if !entry.know() {
+            return false;
+        }
+        let r_rel = rem.rel.trim_matches('/');
+        if r_rel.is_empty() {
+            return false;
+        }
+        if !entry.dir {
+            return entry.rel.trim_matches('/') == r_rel;
+        }
+        if let Some(dir_rel) = swm::folder(entry) {
+            let d = dir_rel.trim_matches('/');
+            return !d.is_empty() && (r_rel == d || is_under(r_rel, d));
+        }
+        return false;
+    }
+    if entry.know() {
+        return false;
+    }
+    let r_name = rem.name().trim_matches('/');
+    if r_name.is_empty() {
+        return false;
+    }
+    if let Some(dir_rel) = swm::folder(entry) {
+        let d = dir_rel.trim_matches('/');
+        return !d.is_empty() && (r_name == d || is_under(r_name, d));
+    }
+    entry.name().trim_matches('/') == r_name
+}
+
+/// True ONLY when the current grant (`sh.mode` or matching entries in `shared`) explicitly confirms
+/// edit access has been downgraded to read-only. Never guesses from a bare 502 refusal.
+fn remote_edit_confirmed_revoked(sh: &Shared, shared: &[Shared]) -> bool {
+    if sh.mode == "read" {
+        return true;
+    }
+    let mut matched = false;
+    let mut any_edit = false;
+    for entry in shared {
+        if shared_entry_matches(entry, sh) {
+            matched = true;
+            if entry.editable() {
+                any_edit = true;
+            }
+        }
+    }
+    matched && !any_edit
+}
+
+/// Resolves the full host ball path for a `published` `urb://` remote entry from a matching `s.shared` grant
+/// so upgrading `mode` from `"published"` to `"edit"` targets the real host path (not a relative `urb://` path).
+fn resolve_remote_edit_path(entry: &Shared, rem: &Shared) -> Option<String> {
+    if rem.path.starts_with('/') {
+        return Some(rem.path.clone());
+    }
+    if rem.know() {
+        if !entry.dir && entry.path.ends_with("/entry") {
+            return Some(entry.path.clone());
+        }
+        if entry.dir {
+            let rel = format!("/{}", rem.rel.trim_matches('/'));
+            return swm::know_in(entry, &rel).map(|k| k.path);
+        }
+        return None;
+    }
+    if !swm::is_dir(entry) && entry.path.starts_with('/') {
+        return Some(entry.path.clone());
+    }
+    let raw_folder = swm::folder(entry)?;
+    let folder = raw_folder.trim_start_matches('/');
+    let pname = rem.name().trim_start_matches('/');
+    let needle = format!("/page/{folder}/dir-index");
+    let prefix = entry.path.strip_suffix(&needle)?;
+    Some(format!("{prefix}/page/{pname}/code"))
+}
+
+/// Updates the active `s.remote` entry's `mode` in place from `s.shared` when grants change
+/// (e.g. a host upgrades a shared Knowledge entry or Page from Read to Edit without restarting Rune).
+/// When upgrading a Browser-opened (`mode == "published"`) entry, also resolves its full host vault path
+/// and refreshes its revision via `browse` when `rev == 0` and not currently editing.
+fn sync_remote_mode(s: &mut App) -> bool {
+    let (matched, any_edit, cur_mode, cur_path, resolved_path) = {
+        let Some(rem) = s.remote.as_ref() else { return false };
+        let mut matched = false;
+        let mut any_edit = false;
+        let mut resolved: Option<String> = None;
+        let mut resolved_direct = false;
+        for entry in &s.shared {
+            if shared_entry_matches(entry, rem) {
+                matched = true;
+                if entry.editable() {
+                    any_edit = true;
+                    let is_direct = !swm::is_dir(entry);
+                    if (resolved.is_none() || (is_direct && !resolved_direct))
+                        && let Some(full) = resolve_remote_edit_path(entry, rem)
+                    {
+                        resolved = Some(full);
+                        resolved_direct = is_direct;
+                    }
+                }
+            }
+        }
+        (matched, any_edit, rem.mode.clone(), rem.path.clone(), resolved)
+    };
+    if !matched {
+        return false;
+    }
+    let next = if any_edit {
+        "edit"
+    } else if cur_mode == "published" {
+        // Keep published browser mode unless upgraded to edit.
+        return false;
+    } else {
+        "read"
+    };
+    if next == "edit" && !cur_path.starts_with('/') && resolved_path.is_none() {
+        // Never mark a relative `urb://` path editable without resolving its full host vault path.
+        return false;
+    }
+    let path_changed = next == "edit" && resolved_path.as_deref().is_some_and(|p| p != cur_path);
+    if cur_mode == next && !path_changed {
+        return false;
+    }
+    let updated_sh = if let Some(rem) = s.remote.as_mut() {
+        rem.mode = next.to_owned();
+        if next == "edit"
+            && let Some(full) = resolved_path
+        {
+            rem.path = full;
+        }
+        Some(rem.clone())
+    } else {
+        None
+    };
+    if next == "edit" {
+        // Edit access was granted live: clear any stale refusal banner.
+        s.save_error = None;
+        // Refresh rev from the host when a `published` entry (`rev == 0`) was upgraded while not editing.
+        if !s.editing
+            && s.open.as_ref().is_some_and(|p| p.rev == 0)
+            && !s.remote_req.is_pending()
+            && let (Some(c), Some(sh)) = (s.conn.clone(), updated_sh)
+        {
+            s.remote_from = Some(front(s));
+            s.remote_req.request((c, sh), |(c, sh)| c.browse(&sh));
+        }
+    }
+    true
+}
+
+/// Builds a human-readable save refusal banner with raw ship details tucked behind "Details".
+fn friendly_save_error(raw: &str, remote: Option<&Shared>, shared: &[Shared]) -> SaveErrorBanner {
+    let (code, outcome, json_err) = parse_ship_error(raw);
+    let lower = raw.to_ascii_lowercase();
+    if let Some(sh) = remote {
+        let host = &sh.host;
+        let is_conflict = code == Some(409) || outcome.as_deref() == Some("conflict") || lower.contains("conflict") || lower.contains("stale");
+        let is_unverified = code == Some(202) || outcome.as_deref() == Some("unverified");
+        let is_too_large = code == Some(413) || lower.contains("too large");
+        let is_unreachable = code == Some(504) || outcome.as_deref() == Some("unreachable");
+        let is_refused = code == Some(502) || code == Some(403) || outcome.as_deref() == Some("refused");
+        if is_conflict {
+            return SaveErrorBanner {
+                message: format!("Could not save because this document changed on {host} since you opened it. Copy your unsaved changes before cancelling — Cancel discards this draft."),
+                details: raw.to_owned(),
+                show_details: false,
+                status: format!("not saved: changed on {host}"),
+            };
+        }
+        if is_too_large {
+            return SaveErrorBanner {
+                message: format!("Could not save to {host} because the document is too large. Copy your unsaved changes before cancelling — Cancel discards this draft."),
+                details: raw.to_owned(),
+                show_details: false,
+                status: format!("not saved: body too large on {host}"),
+            };
+        }
+        if is_unverified {
+            return SaveErrorBanner {
+                message: format!("Sent to {host}, but the save was not confirmed yet. Copy your unsaved changes before cancelling, or reopen after cancelling to check whether it landed."),
+                details: raw.to_owned(),
+                show_details: false,
+                status: format!("sent to {host}, which did not confirm it"),
+            };
+        }
+        if is_unreachable {
+            return SaveErrorBanner {
+                message: format!("{host} did not answer in time, so these changes were not saved. Your draft is still open here — copy your unsaved changes before cancelling, or press Cancel to discard this draft."),
+                details: raw.to_owned(),
+                show_details: false,
+                status: format!("not saved: {host} did not answer"),
+            };
+        }
+        if is_refused {
+            let message = if remote_edit_confirmed_revoked(sh, shared) {
+                format!("Changes were not saved because your access on {host} is now read-only. Copy your unsaved changes before cancelling — Cancel discards this draft.")
+            } else {
+                format!("{host} refused to save these changes. Your draft is still open here — copy your unsaved changes before cancelling, or press Cancel to discard this draft.")
+            };
+            return SaveErrorBanner {
+                message,
+                details: raw.to_owned(),
+                show_details: false,
+                status: format!("not saved: refused by {host}"),
+            };
+        }
+        return SaveErrorBanner {
+            message: format!("Could not save changes to {host}. Your draft is still open here — copy your unsaved changes before cancelling, or press Cancel to discard this draft."),
+            details: raw.to_owned(),
+            show_details: false,
+            status: format!("not saved to {host}"),
+        };
+    }
+    let clean = json_err.unwrap_or_else(|| raw.strip_prefix("202: ").unwrap_or(raw).to_owned());
+    SaveErrorBanner {
+        message: "Changes were not saved. Copy your unsaved changes before cancelling — Cancel discards this draft.".to_owned(),
+        details: raw.to_owned(),
+        show_details: false,
+        status: format!("not saved: {clean}"),
+    }
+}
+
+/// True when `url` is a Knowledge entry or folder `urb://` address (`urb://~ship/k/...`).
+fn is_urb_know_url(url: &str) -> bool {
+    let Some((_, rest)) = url.trim().split_once("://") else { return false };
+    let Some((_, path)) = rest.split_once('/') else { return false };
+    let path = path.trim_end_matches('/');
+    path == "k" || path.starts_with("k/")
+}
+
+/// Builds a human-readable browser error banner with raw details tucked behind "Details".
+/// Preserves identical messaging for missing vs private Knowledge entries.
+fn friendly_browse_error(url: &str, raw: &str) -> BrowseErrorBanner {
+    let (code, _, json_err) = parse_ship_error(raw);
+    let lower = json_err.as_deref().unwrap_or(raw).to_ascii_lowercase();
+    let is_not_found = code == Some(404) || lower.contains("not found, or not shared with this ship") || lower.contains("not found");
+    let message = if is_not_found && (is_urb_know_url(url) || lower.contains("not shared with this ship")) {
+        "Entry not found or not shared with this ship".to_owned()
+    } else if is_not_found {
+        "Page not found or not shared with this ship".to_owned()
+    } else if code == Some(504) || lower.contains("did not answer") || lower.contains("timed out") {
+        "The host ship did not answer in time".to_owned()
+    } else if code == Some(403) {
+        "This ship does not have permission to open that address".to_owned()
+    } else if let Some(err) = json_err.filter(|s| !s.is_empty()) {
+        format!("Could not open address: {err}")
+    } else {
+        "Could not open that address".to_owned()
+    };
+    BrowseErrorBanner {
+        url: url.to_owned(),
+        message,
+        details: raw.to_owned(),
+        show_details: false,
+    }
 }
 
 /// Arbitrary local ball grub open in the grub editor (`40-grub.js`).
@@ -1005,6 +1406,8 @@ enum Op {
     Templated(String),
     /// An ask was sent or answered: what to say.
     Asked(String),
+    /// Approving an ask requires confirming sensitive content (`ask, count`).
+    AskConfirmSens(api::Ask, u32),
     /// Something about comments changed on the ship: what to say.
     Commented(String),
     /// The owner's own comment landed on a page of theirs: what to say, the page, and the text, which is let go only now.
@@ -1736,6 +2139,12 @@ struct ShipSession {
     edit_lock_at: f64,
     /// Non-empty when tree sync observed the currently open page was deleted remotely.
     remote_deleted: Option<String>,
+    /// Friendly save refusal banner shown near the document when a save fails.
+    save_error: Option<SaveErrorBanner>,
+    /// Friendly browser error banner shown near the address bar when opening a `urb://` address fails.
+    browse_error: Option<BrowseErrorBanner>,
+    /// Last `urb://` address requested via `urb_req`, kept so errors know the target URL.
+    urb_last_url: Option<String>,
     /// Tab strip context menu `(tab_index, pointer_press)`.
     tab_menu: Option<(usize, rune::PointerPress)>,
     /// Legacy `%lattice` gall agent migration check and import state (`98-legacy.js`).
@@ -2170,6 +2579,9 @@ impl Default for ShipSession {
             edit_lock_busy: None,
             edit_lock_at: 0.0,
             remote_deleted: None,
+            save_error: None,
+            browse_error: None,
+            urb_last_url: None,
             tab_menu: None,
             legacy_status_req: Latest::default(),
             legacy_migrate_req: Latest::default(),
@@ -3148,7 +3560,7 @@ fn browse_sample(s: &mut App) {
             Notice { id: "0v2.note".into(), kind: "reply".into(), when: "~2026.11.16..18.0.0".into(), who: "~sampel-palnet".into(), host: "~zod".into(), place: "tech".into(), title: "Rune".into(), read: true, ..Notice::default() },
         ];
         s.waiting = Waiting { held: 1, unread: 1 };
-        s.asks.pending = vec![Ask { ship: "~sampel-palnet".into(), path: "/x/page/notes/today/code".into(), name: "notes/today".into(), note: "I have a few fixes.".into(), when: "~2026.11.17..9.40.0".into() }];
+        s.asks.pending = vec![Ask { ship: "~sampel-palnet".into(), path: "/x/page/notes/today/code".into(), name: "notes/today".into(), note: "I have a few fixes.".into(), when: "~2026.11.17..9.40.0".into(), kind: "page".into() }];
         // and two memories, in the other half
         let knows = [("feedback/short-answers", "Keep answers short.\n\n**Why:** long ones are not read.\n"), ("project/lattice/rune", "An experimental native client, drawn with Rune.\n")];
         s.other.1 = knows.iter().map(|(k, _)| (*k).to_owned()).collect();
@@ -3516,9 +3928,28 @@ fn confirm(s: &mut App) {
         Some(p) => p,
         None => return,
     };
+    if let Prompt::TitleUrb(url) = &p {
+        open_browser_tab(s, Some(url.clone()));
+        return;
+    }
+    if let Prompt::AskApproveSens(a, sens) = &p {
+        let (a, sens) = (a.clone(), *sens);
+        let say = format!("{} may now edit {}", a.ship, a.name);
+        match s.conn.clone() {
+            Some(c) => s.op_req.request((c, a), move |(c, a)| match c.ask_answer(&a.ship, &a.path, true, sens)? {
+                api::KnowGrant::Done => Ok(Op::Asked(say)),
+                api::KnowGrant::Sens(n) => Ok(Op::AskConfirmSens(a, n)),
+            }),
+            None => {
+                s.asks.pending.retain(|x| *x != a);
+                s.note = say;
+            }
+        }
+        return;
+    }
     if let Prompt::Ask(sh, _) = &p {
-        // a memory cannot be asked for: its host is not asked for edit access
-        if sh.know() {
+        // Never ask for edit access when already editable, and for Knowledge only allow a single `/entry` (never a folder).
+        if sh.editable() || (sh.know() && (sh.dir || !sh.path.ends_with("/entry"))) {
             return;
         }
     }
@@ -3534,7 +3965,14 @@ fn confirm(s: &mut App) {
             }
             None => {
                 s.note = format!("asked {} for edit access to {}", sh.host, sh.name());
-                s.asks.sent.push(Ask { ship: sh.host.clone(), path: sh.path.clone(), name: sh.name().to_owned(), note: api::clip_note(note.trim()).to_owned(), when: String::new() });
+                s.asks.sent.push(Ask {
+                    ship: sh.host.clone(),
+                    path: sh.path.clone(),
+                    name: sh.name().to_owned(),
+                    note: api::clip_note(note.trim()).to_owned(),
+                    when: String::new(),
+                    kind: if sh.know() { "know".into() } else { "page".into() },
+                });
             }
         }
         return;
@@ -4175,7 +4613,7 @@ fn confirm(s: &mut App) {
                     Op::Deleted(n) => c.delete_tree(n)?,
                     Op::Shared(n, mode) => c.share(n, mode)?,
                     Op::ShareCleared(n) => c.share_clear(n)?,
-                    Op::KnowVerified(..) | Op::KnowSuperseded(..) | Op::KnowPruned(..) | Op::MoveTimedOut(..) | Op::Cored(..) | Op::Restored(..) | Op::Tagged(..) | Op::Granted(..) | Op::Ungranted(..) | Op::Grouped(..) | Op::SharedDir(..) | Op::Sensed(..) | Op::Commented(..) | Op::Posted(..) | Op::SentRemote(..) | Op::Asked(..) | Op::Templated(..) | Op::Uploaded { .. } | Op::Said(..) | Op::Wrote(..) | Op::SavedView(..) | Op::Tokened(..) | Op::MapIn { .. } | Op::Marks(..) | Op::Linked(..) | Op::Unlinked(..) | Op::Forgot(..) | Op::Know(..) => {}
+                    Op::KnowVerified(..) | Op::KnowSuperseded(..) | Op::KnowPruned(..) | Op::MoveTimedOut(..) | Op::Cored(..) | Op::Restored(..) | Op::Tagged(..) | Op::Granted(..) | Op::Ungranted(..) | Op::Grouped(..) | Op::SharedDir(..) | Op::Sensed(..) | Op::Commented(..) | Op::Posted(..) | Op::SentRemote(..) | Op::Asked(..) | Op::AskConfirmSens(..) | Op::Templated(..) | Op::Uploaded { .. } | Op::Said(..) | Op::Wrote(..) | Op::SavedView(..) | Op::Tokened(..) | Op::MapIn { .. } | Op::Marks(..) | Op::Linked(..) | Op::Unlinked(..) | Op::Forgot(..) | Op::Know(..) => {}
                 }
                 Ok(op)
             });
@@ -4605,6 +5043,10 @@ fn applied(s: &mut App, op: Op) {
             if s.access {
                 load_groups(s);
             }
+            return;
+        }
+        Op::AskConfirmSens(a, n) => {
+            s.prompt = Some(Prompt::AskApproveSens(a, n));
             return;
         }
         Op::Commented(say) => {
@@ -5341,9 +5783,11 @@ fn sync_read(s: &mut App) {
 
 /// The page as the reader draws it: its own text when it is Markdown,
 /// or what it was turned to. Nothing for a kind with a view of its own.
+/// For memories, strips leading YAML provenance front matter so Read mode opens cleanly on the prose
+/// while author, source, and verification dates show in the Details panel (and exports keep raw metadata).
 fn read_md<'a>(s: &'a App, p: &'a Page) -> Option<&'a str> {
     if p.kind == "md" {
-        return Some(&p.body);
+        return Some(if is_memory_doc(s) { know_body_without_frontmatter(&p.body) } else { &p.body });
     }
     s.read_as.as_ref().filter(|(n, rev, _)| *n == p.name && *rev == p.rev).map(|(_, _, t)| t.as_str())
 }
@@ -12049,7 +12493,7 @@ fn outline_of(s: &App) -> std::rc::Rc<[outline::Heading]> {
     let text = if s.editing {
         s.edit.text.as_str()
     } else if p.kind == "md" {
-        transformed = reader_src(&p.body, s);
+        transformed = reader_src(read_md(s, p).unwrap_or(&p.body), s);
         transformed.as_str()
     } else {
         p.body.as_str()
@@ -12221,15 +12665,109 @@ fn status_bar(s: &App, k: &Kit, busy: bool) -> El {
     out.children(issue.map(err_badge)).children(job_badge).children(bar.offline.map(|b| badge(b, "offline"))).children(bar.waiting.map(|b| badge(b, "waiting-saves"))).children(paused_badge)
 }
 
+/// Memory details panel in the right pane (`rpane::Tab::Page`): author, source, created/verified/updated dates, tags, and sharing.
+fn know_details_view(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+    let Some(p) = s.old.as_ref().filter(|_| !s.editing).or(s.open.as_ref()) else {
+        return col().key("know-details").w_full().padding(12.0).child(text("Open a memory to see its details.").font(k.ty.small).color(c.text_muted).wrap());
+    };
+    let (fm, _) = parse_know_frontmatter(&p.body);
+    let (tags, updated_raw) = if s.memory && s.remote.is_none() {
+        s.know_meta.get(&p.name).cloned().unwrap_or_default()
+    } else {
+        (Vec::new(), String::new())
+    };
+    let updated = Rev::format_when(&updated_raw);
+    let mut rows = col().key("know-details").w_full().padding(12.0).gap(10.0);
+    let mut header = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .child(text("Details").font(k.ty.ui_medium).color(c.text_base));
+    if s.memory && s.remote.is_none() && s.conn.is_some() {
+        header = header.child(
+            Button::new("Share")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .on_press(open_share)
+                .build(k)
+                .key("know-details-share"),
+        );
+    }
+    rows = rows.child(header);
+    let mut entries: Vec<(String, String, String)> = Vec::new();
+    let mut push = |key: &str, label: &str, val: String| {
+        if !val.trim().is_empty() {
+            entries.push((key.to_owned(), label.to_owned(), val));
+        }
+    };
+    if let Some(author) = fm.author {
+        push("author", "Author", author);
+    }
+    if let Some(source) = fm.source {
+        push("source", "Source", source);
+    }
+    if let Some(created) = fm.created {
+        push("created", "Created", created);
+    }
+    match (fm.verified, fm.verified_by) {
+        (Some(v), Some(by)) => push("verified", "Verified", format!("{v} by {by}")),
+        (Some(v), None) => push("verified", "Verified", v),
+        (None, Some(by)) => push("verified", "Verified by", by),
+        (None, None) => {}
+    }
+    if !updated.is_empty() {
+        push("updated", "Updated", updated);
+    }
+    if let Some(sup) = fm.superseded_by {
+        push("superseded-by", "Superseded by", sup);
+    }
+    if let Some(sens) = fm.sensitive {
+        push("sensitive", "Sensitive", sens);
+    }
+    for (ek, ev) in fm.extra {
+        push(&ek, &ek, ev);
+    }
+    let mut meta_list = col().key("know-details-meta").w_full().gap(6.0);
+    if entries.is_empty() {
+        meta_list = meta_list.child(text("No metadata recorded yet.").font(k.ty.small).color(c.text_muted).wrap());
+    } else {
+        for (key, label, val) in entries {
+            meta_list = meta_list.child(
+                col()
+                    .key(format!("know-detail-{key}"))
+                    .w_full()
+                    .gap(1.0)
+                    .child(text(label).font(k.ty.text_xsmall_medium).color(c.text_faint))
+                    .child(text(val).font(k.ty.small).color(c.text_base).wrap_anywhere().selectable(true)),
+            );
+        }
+    }
+    rows = rows.child(meta_list);
+    if !tags.is_empty() {
+        let mut sorted = tags;
+        sorted.sort();
+        let mut tag_row = row().key("know-details-tags").w_full().gap(4.0).flex_wrap();
+        for t in sorted {
+            tag_row = tag_row.child(text(format!("#{t}")).font(k.ty.small).color(c.text_muted).px(6.0).py(2.0).radius(k.radius.sm).fill(c.layer_02));
+        }
+        rows = rows.child(Divider::horizontal().build(k)).child(text("Tags").font(k.ty.small_medium).color(c.text_muted)).child(tag_row);
+    }
+    col().key("page-tab").w_full().h_full().min_h(0.0).child(rows).scroll(ScrollSpec { stick_bottom: false })
+}
+
 /// The right pane: its tabs as icons, then what the one in front shows.
 fn right_pane(s: &App, k: &Kit) -> El {
     let own = s.open.is_some() && !s.memory && s.remote.is_none();
     let mem = s.open.is_some() && s.memory && s.remote.is_none();
+    let remote_mem = s.open.is_some() && s.remote.as_ref().is_some_and(Shared::know);
     // a page of another ship read by address has its public thread as well
     let thread = thread_here(s).is_some();
-    // a local memory has outgoing links, backlinks, outline and history. Another ship's page has history and comments.
+    // a local memory has details, outgoing links, backlinks, outline and history. A shared memory has details and history.
     let tab_ok = |t: rpane::Tab| {
-        own || (mem && matches!(t, rpane::Tab::Out | rpane::Tab::Back | rpane::Tab::Outline | rpane::Tab::Hist))
+        own || (mem && matches!(t, rpane::Tab::Page | rpane::Tab::Out | rpane::Tab::Back | rpane::Tab::Outline | rpane::Tab::Hist))
+            || (remote_mem && t == rpane::Tab::Page)
             || t == rpane::Tab::Hist
             || (thread && t == rpane::Tab::Comments)
     };
@@ -12237,9 +12775,11 @@ fn right_pane(s: &App, k: &Kit) -> El {
     let mut tabs = row().key("rtabs").role("tablist").label("Right pane").w_full().gap(4.0).px(8.0).pt(8.0);
     // the tabs in the web client's order, each by the key its button in the header had
     for (what, key, name, icon) in rpane::TABS.iter().copied().filter(|t| tab_ok(t.0)) {
-        tabs = tabs.child(IconButton::new(icon).control_size(ControlSize::Large).variant(if what == now { IconButtonVariant::Neutral } else { IconButtonVariant::GhostMuted }).help(name).on_press(move |s: &mut App| pane_tab(s, what)).build(k).key(key));
+        let label = if what == rpane::Tab::Page && (mem || remote_mem) { "Details" } else { name };
+        tabs = tabs.child(IconButton::new(icon).control_size(ControlSize::Large).variant(if what == now { IconButtonVariant::Neutral } else { IconButtonVariant::GhostMuted }).help(label).on_press(move |s: &mut App| pane_tab(s, what)).build(k).key(key));
     }
     let body = match now {
+        rpane::Tab::Page if is_memory_doc(s) => know_details_view(s, k),
         rpane::Tab::Page => match share_body(s, k) {
             Some((_, body)) => {
                 let mut page_col = col().w_full().padding(12.0).gap(10.0);
@@ -12350,6 +12890,7 @@ fn show_page(s: &mut App, name: &str) {
     remote_cancel(s);
     clear_wave2_screens(s);
     s.remote_deleted = None;
+    s.save_error = None;
     s.page_err = None;
     s.page_err_req.cancel();
     s.remote = None;
@@ -12846,6 +13387,7 @@ fn start_edit(s: &mut App) {
         return;
     }
     s.note.clear();
+    s.save_error = None;
     // that autosave was refused was said of one edit of one page: this is another
     s.auto_held = false;
     // Open in source mode by default; Markdown pages offer the "Rich editor" button to switch.
@@ -12861,6 +13403,15 @@ fn start_edit(s: &mut App) {
     s.scad_edit_at = 0.0;
     s.editing = true;
     edit_lock_acquire(s);
+    // If a live-upgraded remote doc still has `rev == 0`, refresh its revision
+    // from the host so saving sends the real base revision instead of 0.
+    if p.rev == 0
+        && !s.remote_req.is_pending()
+        && let (Some(c), Some(sh)) = (s.conn.clone(), s.remote.clone())
+    {
+        s.remote_from = Some(front(s));
+        s.remote_req.request((c, sh), |(c, sh)| c.browse(&sh));
+    }
     if p.kind == "scad" && !s.memory && s.scad_preview {
         sync_scad(s);
     }
@@ -13224,6 +13775,7 @@ fn cancel_edit(s: &mut App) {
     release_edit_lock(s);
     s.editing = false;
     s.auto_held = false;
+    s.save_error = None;
     (s.moved_wait, s.moved_save, s.moved_changed) = (None, false, false);
     s.rev_req.cancel();
     // that the page changed elsewhere was said of this edit: the next one starts from the page as it then is
@@ -13292,7 +13844,11 @@ fn leave_edit(s: &mut App) -> bool {
     }
     // another ship's page, one that changed elsewhere, a remotely deleted page, and one locked in another window are saved on purpose only
     if s.remote.is_some() || s.stale || s.edit_lock_busy.is_some() || s.remote_deleted.as_deref() == Some(p.name.as_str()) {
-        s.note = "Save or cancel this edit first: it is not saved by itself".into();
+        s.note = if s.save_error.is_some() {
+            "Save or cancel this edit first (Cancel discards this draft; copy unsaved changes from the banner above)".into()
+        } else {
+            "Save or cancel this edit first: it is not saved by itself".into()
+        };
         return false;
     }
     // ponytail: a save on its way would land over this one's place in the list, so it is waited for. Carry the newer text behind it if this is met in use
@@ -13893,6 +14449,7 @@ fn landed(s: &mut App, p: Page) {
     }
     s.capture = false;
     s.remote_deleted = None;
+    s.save_error = None;
     s.open = Some(p);
     (s.stale, s.moved_changed) = (false, false);
     s.auto_held = false;
@@ -14427,6 +14984,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         match r {
             Ok(list) => {
                 s.shared = list;
+                sync_remote_mode(s);
                 redraw_tree(s, false);
                 load_folds(s);
             }
@@ -14665,7 +15223,17 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     s.global.recovery_drafts.insert(0, pending);
                 }
             }
-            Ok(_) => {
+            Ok((sh, p)) => {
+                // If editing started while a `rev == 0` refresh was in flight, adopt the host's
+                // revision only when the host body still matches the draft's base body.
+                if s.remote.as_ref().is_some_and(|r| r.host == sh.host && r.path == sh.path)
+                    && let Some(open) = s.open.as_mut()
+                    && open.rev == 0
+                    && p.rev > 0
+                    && open.body == p.body
+                {
+                    open.rev = p.rev;
+                }
                 if let Some(pending) = s.global.pending_recovery.take() {
                     s.global.recovery_drafts.insert(0, pending);
                 }
@@ -14813,6 +15381,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 s.held = fast.held;
                 s.notices = fast.items;
                 s.asks = fast.asks;
+                if s.remote.is_some() && !s.shared_req.is_pending() {
+                    load_shared(s);
+                }
                 // Fetch all-page comments after the fast inbox view has populated.
                 let need_comments = s.inbox || (s.inspector.is_open() && s.pane == rpane::Tab::Comments);
                 if need_comments
@@ -14850,6 +15421,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             Ok(list) => {
                 s.waiting.unread = list.iter().filter(|n| !n.read).count() as u32;
                 s.notices = list;
+                if s.remote.is_some() && !s.shared_req.is_pending() {
+                    load_shared(s);
+                }
             }
             Err(e) => s.note = format!("activity: {e}"),
         }
@@ -15810,7 +16384,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 if let Some(pending) = s.global.pending_recovery.take() {
                     s.global.recovery_drafts.insert(0, pending);
                 }
-                s.note = format!("address: {e}");
+                let url = s.urb_last_url.clone().unwrap_or_else(|| s.urb.text.trim().to_owned());
+                let err = friendly_browse_error(&url, &e);
+                s.note = err.message.clone();
+                s.browse_error = Some(err);
             }
         }
     }
@@ -16008,14 +16585,25 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     if s.conn.is_some() && !s.tree_req.is_pending() {
                         load_tree(s);
                     }
-                }
-                // a write another ship took and did not confirm may have landed: it is not said to be lost
-                let said = e.strip_prefix("202: ").map_or_else(|| format!("not saved: {e}"), str::to_owned);
-                if std::mem::take(&mut s.autosaving) {
-                    s.auto_held = true;
-                    s.note = format!("{said}. Autosave waits until you press Save");
+                    let said = e.strip_prefix("202: ").map_or_else(|| format!("not saved: {e}"), str::to_owned);
+                    if std::mem::take(&mut s.autosaving) {
+                        s.auto_held = true;
+                        s.note = format!("{said}. Autosave waits until you press Save");
+                    } else {
+                        s.note = said;
+                    }
                 } else {
-                    s.note = said;
+                    let banner = friendly_save_error(&e, s.remote.as_ref(), &s.shared);
+                    let said = banner.status.clone();
+                    if s.editing {
+                        s.save_error = Some(banner);
+                    }
+                    if std::mem::take(&mut s.autosaving) {
+                        s.auto_held = true;
+                        s.note = format!("{said}. Autosave waits until you press Save");
+                    } else {
+                        s.note = said;
+                    }
                 }
             }
         }
@@ -18153,6 +18741,7 @@ fn open_browser_tab(s: &mut App, to: Option<String>) {
     (s.forum, s.access, s.settings, s.inbox, s.exploring) = (None, false, None, false, false);
     s.nav = browse::Nav::default();
     s.urb = TextEdit::new("");
+    s.browse_error = None;
     s.shared_open = true;
     if let Some(url) = to {
         s.nav.go(&url);
@@ -18289,6 +18878,7 @@ fn browse_step(s: &mut App, back: bool) {
 /// Shows an address in the browser without a step being taken: the start page for the empty one.
 fn browse_show(s: &mut App, url: &str) {
     s.urb = TextEdit::new(url);
+    s.browse_error = None;
     if url.is_empty() {
         // a read still on its way is for an address left behind
         urb_cancel(s);
@@ -18365,6 +18955,62 @@ fn browser_bar(s: &App, k: &Kit) -> El {
         }).build(k).key("browser-star"));
     }
     let mut out = col().key("browser-bar").w_full().px(8.0).pb(6.0).gap(2.0).child(bar);
+    if let Some(err) = &s.browse_error {
+        let mut banner = col()
+            .key("browse-error-banner")
+            .w_full()
+            .mt(4.0)
+            .px(12.0)
+            .py(8.0)
+            .gap(6.0)
+            .radius(k.radius.md)
+            .fill(c.layer_01)
+            .border(1.0, c.border_weak)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(text(err.message.clone()).key("browse-error-msg").font(k.ty.small).color(c.text_base).wrap_anywhere().grow(1.0).min_w(0.0))
+                    .child(
+                        Button::new(if err.show_details { "Hide details" } else { "Details" })
+                            .control_size(ControlSize::Small)
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|s: &mut App| {
+                                if let Some(e) = &mut s.browse_error {
+                                    e.show_details = !e.show_details;
+                                }
+                            })
+                            .build(k)
+                            .key("browse-error-details-toggle"),
+                    )
+                    .child(
+                        Button::new("Dismiss")
+                            .control_size(ControlSize::Small)
+                            .variant(ButtonVariant::GhostMuted)
+                            .on_press(|s: &mut App| s.browse_error = None)
+                            .build(k)
+                            .key("browse-error-dismiss"),
+                    ),
+            );
+        if err.show_details {
+            banner = banner.child(
+                text(err.details.clone())
+                    .key("browse-error-details")
+                    .font(k.ty.mono)
+                    .color(c.text_muted)
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .radius(k.radius.sm)
+                    .fill(c.layer_02)
+                    .wrap_anywhere()
+                    .selectable(true),
+            );
+        }
+        out = out.child(banner);
+    }
     if s.urb.focused && !s.sugg.is_empty() {
         let mut list = col().key("browser-suggest").role("listbox").label("Suggestions").w_full().padding(4.0).radius(k.radius.md).fill(c.layer_01).border(1.0, c.border_weak);
         for (i, it) in s.sugg.iter().enumerate() {
@@ -19203,7 +19849,7 @@ fn refusals(f: &Forum, k: &Kit, always: bool) -> Option<El> {
 /// The forum: the boards, a board's threads, or a thread with its comments under what they answer.
 fn forum_view(f: &Forum, ours: &str, anon: bool, pics: &Pics, k: &Kit) -> El {
     let c = &k.c;
-    let when = |da: &str| Rev { rev: 0, updated: da.to_owned() }.when();
+    let when = |da: &str| Rev::format_when(da);
     let muted = |t: String| text(t).font(k.ty.small).color(c.text_muted);
     let mut page = col().key("forum").w_full().max_w(760.0).min_w(0.0).padding(28.0).gap(10.0);
     // the posts other ships refused: this ship's own page of them, read
@@ -21751,7 +22397,7 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         inp
             .on_edit(|s: &mut App| match s.prompt.as_mut().expect("a prompt is open") {
                 Prompt::ShipLabel(_, t) | Prompt::Kind(t) | Prompt::New(t) | Prompt::NewWriter(t) | Prompt::NewSheet(t) | Prompt::NewScad(t) | Prompt::NewKind(_, t) | Prompt::RenameSheet(_, t) | Prompt::WriterLink(t, _) | Prompt::Rename(_, t) | Prompt::Link(t) | Prompt::Ask(_, t) | Prompt::Duplicate(_, t) | Prompt::SendShip { name: t, .. } | Prompt::Token(t) | Prompt::Param(_, _, t) | Prompt::Tag(t) | Prompt::ForumTags(t) | Prompt::MarkMove(_, t) | Prompt::LinkIn(_, t) | Prompt::NewFolder(t) | Prompt::OpenGrub(t) | Prompt::SkillNew(t) | Prompt::SkillNewFile(_, t) | Prompt::KnowSupersede(_, t) | Prompt::KnowPrune(_, t) => t,
-                Prompt::Delete(_) | Prompt::ForumDelete(_) | Prompt::ForumRowDelete(..) | Prompt::CommentRemove(..) | Prompt::GroupDelete(_) | Prompt::BanShip(_) | Prompt::BoardDelete(_) | Prompt::KeyRevoke(..) | Prompt::MarkDrop(..) | Prompt::Forget(_) | Prompt::Publish(..) | Prompt::Restore(_) | Prompt::Feature(..) | Prompt::ShipOut(_) | Prompt::GrubDiscard | Prompt::SkillDelete(_) | Prompt::SkillDeleteFile(..) | Prompt::SkillRestoreRev(..) | Prompt::SkillDiscard | Prompt::LegacyImport | Prompt::CloseGuard(_) => unreachable!("it has no field of this kind"),
+                Prompt::Delete(_) | Prompt::ForumDelete(_) | Prompt::ForumRowDelete(..) | Prompt::CommentRemove(..) | Prompt::GroupDelete(_) | Prompt::BanShip(_) | Prompt::BoardDelete(_) | Prompt::KeyRevoke(..) | Prompt::MarkDrop(..) | Prompt::Forget(_) | Prompt::Publish(..) | Prompt::Restore(_) | Prompt::Feature(..) | Prompt::ShipOut(_) | Prompt::GrubDiscard | Prompt::SkillDelete(_) | Prompt::SkillDeleteFile(..) | Prompt::SkillRestoreRev(..) | Prompt::SkillDiscard | Prompt::LegacyImport | Prompt::CloseGuard(_) | Prompt::TitleUrb(_) | Prompt::AskApproveSens(..) => unreachable!("it has no field of this kind"),
                 #[cfg(unix)]
                 Prompt::IdOut(..) | Prompt::IdIn(..) | Prompt::IdUse(..) => unreachable!("it has fields of its own"),
             })
@@ -22036,6 +22682,26 @@ fn prompt_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
             "Close anyway",
             ButtonVariant::Danger,
         ),
+        Prompt::TitleUrb(url) => (
+            "Open urb:// address?",
+            text(format!("That looks like an Urbit address ({url}), not a page title. Your page was not renamed.")).key("title-urb-ask").font(k.ty.ui).color(k.c.text_muted).wrap_anywhere(),
+            "Open in Browser",
+            ButtonVariant::Contrast,
+        ),
+        Prompt::AskApproveSens(a, n) => {
+            let what = if a.kind == "know" { "memory" } else { "page" };
+            let msg = if *n == 1 {
+                format!("{} is marked sensitive. Approving gives {} edit access to this {what} anyway.", a.name, a.ship)
+            } else {
+                format!("{} includes {n} sensitive items. Approving gives {} edit access anyway.", a.name, a.ship)
+            };
+            (
+                "Share sensitive content?",
+                text(msg).key("ask-sens-confirm").font(k.ty.ui).color(k.c.text_muted).wrap_anywhere(),
+                "Approve anyway",
+                ButtonVariant::Danger,
+            )
+        }
     };
     let extra = (matches!(p, Prompt::New(_)) && !s.memory).then(|| {
         row()
@@ -22146,6 +22812,7 @@ fn show_remote(s: &mut App, sh: Shared, p: Page) {
     s.forum = None;
     s.folder = None;
     s.old = None;
+    s.save_error = None;
     (s.stale, s.moved_changed) = (false, false);
     s.note.clear();
     s.want = None;
@@ -22708,6 +23375,8 @@ fn urb_go(s: &mut App, to: Option<String>) {
         }
         return;
     }
+    s.browse_error = None;
+    s.urb_last_url = Some(url.clone());
     s.note = format!("reading {url}\u{2026}");
     s.remote_from = Some(front(s));
     s.urb_req.request((c, url), |(c, url)| c.urb_read(&url).map(|u| (url, u)));
@@ -22754,6 +23423,7 @@ fn urb_got_with(s: &mut App, url: String, got: api::Urb, meta: Option<AnonPageMe
         return;
     }
     s.note.clear();
+    s.browse_error = None;
     // the bar follows what is showing, however it was come to (a bookmark, a row of shared with me)
     s.nav.go(&url);
     s.urb = TextEdit::new(url.as_str());
@@ -23256,7 +23926,7 @@ fn trunc_button(label: impl Into<String>) -> Button {
 fn comment_card(m: &Comment, k: &Kit, link: bool, held: bool, busy: bool) -> El {
     let c = &k.c;
     let (page, id, to) = (m.page.clone(), m.id.clone(), m.page.clone());
-    let when = Rev { rev: 0, updated: m.when.clone() }.when();
+    let when = Rev::format_when(&m.when);
     // a comet's name is long: it is cut to the room there is, and said whole on hover. What can be done
     // with the comment is on a row of its own, where a long name used to push it out of the pane
     let top = row().w_full().gap(6.0).center_y().child(text(m.author.clone()).help(m.author.clone()).font(k.ty.small_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0)).child(text(when).font(k.ty.small).color(c.text_faint));
@@ -23396,7 +24066,7 @@ fn activity_view(s: &App, k: &Kit) -> El {
     }
     let mut list = col().key("notice-list").w_full().gap(8.0).child(head);
     for n in &s.notices {
-        let when = Rev { rev: 0, updated: n.when.clone() }.when();
+        let when = Rev::format_when(&n.when);
         let mut top = row().w_full().gap(6.0).center_y();
         if !n.read {
             top = top.child(text("new").font(k.ty.small_medium).color(c.text_accent));
@@ -23576,7 +24246,7 @@ fn thread_view(t: &Thread, s: &App, k: &Kit) -> El {
         }).build(k).key("thread-older")));
     }
     for (i, m) in t.list.iter().enumerate().skip(hidden) {
-        let when = Rev { rev: 0, updated: m.when.clone() }.when();
+        let when = Rev::format_when(&m.when);
         list = list.child(
             col().key(format!("thread-{i}")).w_full().padding(8.0).gap(4.0).radius(k.radius.sm).fill(c.layer_01)
                 .child(row().w_full().gap(6.0).center_y().child(text(m.author.clone()).help(m.author.clone()).font(k.ty.small_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0)).child(text(when).font(k.ty.small).color(c.text_faint)))
@@ -24088,7 +24758,7 @@ fn access_view(s: &App, k: &Kit) -> El {
         asks = asks.child(text(format!("Requests to edit: {}", s.asks.pending.len())).font(k.ty.ui_medium).color(c.text_base));
     }
     for (i, a) in s.asks.pending.iter().enumerate() {
-        let when = Rev { rev: 0, updated: a.when.clone() }.when();
+        let when = Rev::format_when(&a.when);
         let top = row().w_full().gap(6.0).center_y().child(text(a.ship.clone()).help(a.ship.clone()).font(k.ty.small_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0)).child(text(when).font(k.ty.small).color(c.text_faint));
         let mut acts = row().w_full().gap(6.0).justify_end().flex_wrap();
         for approve in [true, false] {
@@ -24097,9 +24767,9 @@ fn access_view(s: &App, k: &Kit) -> El {
                 let a = ask.clone();
                 let say = if approve { format!("{} may now edit {}", a.ship, a.name) } else { format!("declined {}'s request for {}", a.ship, a.name) };
                 match s.conn.clone() {
-                    Some(c) => s.op_req.request((c, a), move |(c, a)| {
-                        c.ask_answer(&a.ship, &a.path, approve)?;
-                        Ok(Op::Asked(say))
+                    Some(c) => s.op_req.request((c, a), move |(c, a)| match c.ask_answer(&a.ship, &a.path, approve, 0)? {
+                        api::KnowGrant::Done => Ok(Op::Asked(say)),
+                        api::KnowGrant::Sens(n) => Ok(Op::AskConfirmSens(a, n)),
                     }),
                     None => {
                         s.asks.pending.retain(|x| *x != a);
@@ -24117,7 +24787,7 @@ fn access_view(s: &App, k: &Kit) -> El {
                 .radius(k.radius.sm)
                 .fill(c.layer_01)
                 .child(top)
-                .child(text(format!("asks to edit {}", a.name)).font(k.ty.small).color(c.text_muted).wrap_anywhere())
+                .child(text(if a.kind == "know" { format!("asks to edit memory {}", a.name) } else { format!("asks to edit {}", a.name) }).font(k.ty.small).color(c.text_muted).wrap_anywhere())
                 .child(acts)
                 .child(text(if a.note.is_empty() { "(no note)".to_owned() } else { a.note.clone() }).font(k.ty.ui).color(c.text_base).wrap_anywhere()),
         );
@@ -24300,10 +24970,66 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
                 ),
         );
     }
-    // a holder's row: its mode, a button to change it, and one to take it back. Changing is a grant, so it is confirmed like one
-    let holder = |who: api::Holder, mode: &str, key: String| {
+    // Format a memory holder's effective access + sources (direct and/or inherited folder grant).
+    fn know_access_label(direct_mode: Option<&str>, inherited: Option<(&str, &str)>) -> String {
+        fn dir_clean(f: &str) -> &str {
+            f.trim_matches('/')
+        }
+        match (direct_mode, inherited) {
+            (Some("edit"), None) => "Can edit".to_owned(),
+            (Some(_), None) => "Can read".to_owned(),
+            (None, Some(("edit", from))) => format!("Can edit through folder {}", dir_clean(from)),
+            (None, Some((_, from))) => format!("Can read through folder {}", dir_clean(from)),
+            (Some("read"), Some(("edit", from))) => format!("Can edit through folder {} (direct: read)", dir_clean(from)),
+            (Some("edit"), Some(("edit", from))) => format!("Can edit (direct and through folder {})", dir_clean(from)),
+            (Some("edit"), Some((_, from))) => format!("Can edit (direct; also read through folder {})", dir_clean(from)),
+            (Some(_), Some((_, from))) => format!("Can read (direct and through folder {})", dir_clean(from)),
+            (None, None) => "Can read".to_owned(),
+        }
+    }
+    fn best_inh<'a>(list: &'a [api::KnowInheritedHolder], name: &str) -> Option<(&'a str, &'a str)> {
+        let mut found: Option<(&'a str, &'a str)> = None;
+        for h in list {
+            if h.name == name {
+                if h.mode == "edit" {
+                    return Some(("edit", h.from.as_str()));
+                }
+                if found.is_none() {
+                    found = Some((h.mode.as_str(), h.from.as_str()));
+                }
+            }
+        }
+        found
+    }
+    // a holder's row: its effective mode + sources, a button to change the direct grant, and one to take it back
+    let holder = |who: api::Holder, mode: &str, inh: Option<(&str, &str)>, key: String| {
         let edit = mode == "edit";
         let (flip, gone) = (who.clone(), who.clone());
+        let summary = know_access_label(Some(mode), inh);
+        let rm_help = if inh.is_some() {
+            "Remove direct grant (inherited folder access stays until changed on the folder)"
+        } else {
+            "Remove direct grant"
+        };
+        row()
+            .key(key)
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                col()
+                    .gap(1.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(text(who.name().to_owned()).font(k.ty.mono).color(c.text_base).truncate().min_w(0.0))
+                    .child(text(summary).font(k.ty.small).color(c.text_muted).wrap_anywhere().min_w(0.0)),
+            )
+            .child(Button::new(if edit { "Make read" } else { "Make edit" }).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| know_grant(s, flip.clone(), !edit)).build(k).key(format!("holder-mode-{}", who.name())))
+            .child(Button::new("Remove").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help(rm_help).on_press(move |s: &mut App| know_ungrant(s, gone.clone())).build(k).key(format!("ungrant-{}", who.name())))
+    };
+    let inh_only_holder = |name: &str, inh: (&str, &str), key: String| {
+        let summary = know_access_label(None, Some(inh));
         row()
             .key(key)
             .w_full()
@@ -24314,18 +25040,28 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
                     .gap(1.0)
                     .grow(1.0)
                     .min_w(0.0)
-                    .child(text(who.name().to_owned()).font(k.ty.mono).color(c.text_base).truncate().min_w(0.0))
-                    .child(text(if edit { "can edit" } else { "can read" }).font(k.ty.small).color(c.text_muted).truncate().min_w(0.0)),
+                    .child(text(name.to_owned()).font(k.ty.mono).color(c.text_base).truncate().min_w(0.0))
+                    .child(text(summary).font(k.ty.small).color(c.text_muted).wrap_anywhere().min_w(0.0)),
             )
-            .child(Button::new(if edit { "Make read" } else { "Make edit" }).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| know_grant(s, flip.clone(), !edit)).build(k).key(format!("holder-mode-{}", who.name())))
-            .child(Button::new("Remove").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| know_ungrant(s, gone.clone())).build(k).key(format!("ungrant-{}", who.name())))
     };
     let held = ks.info.as_ref();
+    let inh_ships = held.map_or(&[][..], |i| i.inherited.ships.as_slice());
+    let inh_groups = held.map_or(&[][..], |i| i.inherited.groups.as_slice());
     let mut ships = col().key("share-ships").w_full().gap(4.0).child(text("Ships").font(k.ty.small_medium).color(c.text_muted));
+    let mut seen_ships: Vec<&str> = Vec::new();
     for h in held.map_or(&[][..], |i| i.ships.as_slice()) {
-        ships = ships.child(holder(api::Holder::Ship(h.name.clone()), &h.mode, format!("reader-{}", h.name)));
+        seen_ships.push(h.name.as_str());
+        ships = ships.child(holder(api::Holder::Ship(h.name.clone()), &h.mode, best_inh(inh_ships, &h.name), format!("reader-{}", h.name)));
     }
-    if held.is_none_or(|i| i.ships.is_empty()) {
+    for h in inh_ships {
+        if !seen_ships.contains(&h.name.as_str()) {
+            seen_ships.push(h.name.as_str());
+            if let Some(inh) = best_inh(inh_ships, &h.name) {
+                ships = ships.child(inh_only_holder(&h.name, inh, format!("reader-{}", h.name)));
+            }
+        }
+    }
+    if seen_ships.is_empty() {
         ships = ships.child(text(if ks.dir { "Let a ship into every memory in this folder." } else { "No ship is let in by name." }).font(k.ty.small).color(c.text_faint));
     }
     let granting = s.granting && s.op_req.is_pending();
@@ -24334,6 +25070,7 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
             .w_full()
             .gap(6.0)
             .center_y()
+            .flex_wrap()
             .child(TextInput::new(&s.grant_to).placeholder("~sampel-palnet").on_edit(|s: &mut App| &mut s.grant_to).on_submit(|s: &mut App, _| know_grant_typed(s, false)).build(k).grow(1.0).min_w(0.0).key("grant-ship"))
             .child(Button::new("Can read").control_size(ControlSize::Small).disabled(granting).on_press(|s: &mut App| know_grant_typed(s, false)).build(k).key("grant-read"))
             .child(Button::new("Can edit").control_size(ControlSize::Small).disabled(granting).on_press(|s: &mut App| know_grant_typed(s, true)).build(k).key("grant-edit")),
@@ -24351,13 +25088,31 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
     body = body.child(ships).child(Divider::horizontal().build(k));
     // the groups holding it, then every group, to give it to
     let mut groups = col().key("share-groups").w_full().gap(4.0).child(text("Groups").font(k.ty.small_medium).color(c.text_muted));
+    let mut seen_groups: Vec<&str> = Vec::new();
     for h in held.map_or(&[][..], |i| i.groups.as_slice()) {
-        groups = groups.child(holder(api::Holder::Group(h.name.clone()), &h.mode, format!("holder-grp-{}", h.name)));
+        seen_groups.push(h.name.as_str());
+        groups = groups.child(holder(api::Holder::Group(h.name.clone()), &h.mode, best_inh(inh_groups, &h.name), format!("holder-grp-{}", h.name)));
     }
     // a ship's own group is that ship, under Ships. A group in a group cannot be granted a memory, and one holding it has its row above
     let holds = |name: &str| held.is_some_and(|i| i.groups.iter().any(|h| h.name == name));
+    let in_assignable_groups = |name: &str| {
+        s.groups.iter().any(|g| g.name == name && g.name != "public" && g.ship.is_none() && !g.name.contains('/') && !holds(&g.name))
+    };
+    // Inherited-only groups not listed in `s.groups` render here; groups in `s.groups` render below with Read/Edit buttons + inherited label.
+    for h in inh_groups {
+        if !seen_groups.contains(&h.name.as_str()) && !in_assignable_groups(&h.name) {
+            seen_groups.push(h.name.as_str());
+            if let Some(inh) = best_inh(inh_groups, &h.name) {
+                groups = groups.child(inh_only_holder(&h.name, inh, format!("holder-grp-{}", h.name)));
+            }
+        }
+    }
     for g in s.groups.iter().filter(|g| g.name != "public" && g.ship.is_none() && !g.name.contains('/') && !holds(&g.name)) {
-        let mut line = row().key(format!("grp-{}", g.name)).w_full().gap(6.0).center_y().child(text(g.name.clone()).font(k.ty.ui).color(c.text_base).grow(1.0).min_w(0.0).truncate());
+        let mut name_col = col().gap(1.0).grow(1.0).min_w(0.0).child(text(g.name.clone()).font(k.ty.ui).color(c.text_base).truncate().min_w(0.0));
+        if let Some(inh) = best_inh(inh_groups, &g.name) {
+            name_col = name_col.child(text(know_access_label(None, Some(inh))).key(format!("grp-inherited-{}", g.name)).font(k.ty.small).color(c.text_muted).wrap_anywhere().min_w(0.0));
+        }
+        let mut line = row().key(format!("grp-{}", g.name)).w_full().gap(6.0).center_y().child(name_col);
         for (label, edit) in [("Read", false), ("Edit", true)] {
             let (group, key) = (g.name.clone(), format!("grp-{}-{}", g.name, label.to_lowercase()));
             line = line.child(Button::new(label).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| know_grant(s, api::Holder::Group(group.clone()), edit)).build(k).key(key));
@@ -24606,17 +25361,13 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
                 None => "Asking the ship.",
             }).font(k.ty.small).color(c.text_muted).wrap().grow(1.0).min_w(0.0)),
     );
-    // the ships let in by name: works on both pages and folders
-    let who = if folder { api::dir_readers(&s.groups, &p.name) } else { api::readers(&s.groups, &p.name) };
+    // the ships let in by name: works on both pages and folders, showing effective access and its direct/inherited sources
+    let sensitive = !folder && marked == Some(true);
+    let who = api::effective_readers(&s.groups, &p.name, folder, sensitive);
     let mut ships = col().key("share-ships").w_full().gap(4.0).child(text("Ships").font(k.ty.small_medium).color(c.text_muted));
     for r in &who {
         let (page, ship) = (p.name.clone(), r.ship.clone());
-        let how = match (&r.via, r.edit) {
-            (Some(dir), true) => format!("can edit, through the folder {dir}"),
-            (Some(dir), false) => format!("can read, through the folder {dir}"),
-            (None, true) => "can edit".to_owned(),
-            (None, false) => "can read".to_owned(),
-        };
+        let how = r.summary();
         let mut line = row()
             .key(format!("reader-{}", r.ship))
             .w_full()
@@ -24628,11 +25379,16 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
                     .grow(1.0)
                     .min_w(0.0)
                     .child(text(r.ship.clone()).font(k.ty.mono).color(c.text_base).truncate().min_w(0.0))
-                    .child(text(how).font(k.ty.small).color(c.text_muted).truncate().min_w(0.0)),
+                    .child(text(how).key(format!("reader-access-{}", r.ship)).font(k.ty.small).color(c.text_muted).wrap_anywhere().min_w(0.0)),
             );
-        // a folder's grant is taken back on the folder, not here
-        if r.via.is_none() {
-            line = line.child(Button::new("Remove").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
+        // a folder's grant is taken back on the folder, not here; Remove acts on the direct grant
+        if r.has_direct() {
+            let rm_help = if r.inherited.is_empty() {
+                "Remove direct grant"
+            } else {
+                "Remove direct grant (inherited folder access stays until changed on the folder)"
+            };
+            line = line.child(Button::new("Remove").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help(rm_help).on_press(move |s: &mut App| {
                 let Some(c) = s.conn.clone() else { return };
                 s.op_req.request((c, page.clone(), ship.clone()), |(c, n, ship)| {
                     c.ungrant(&n, &ship)?;
@@ -24673,7 +25429,24 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
         let mut rows = col().key("share-groups").w_full().gap(4.0).child(text("Groups").font(k.ty.small_medium).color(c.text_muted));
         for g in groups {
             let now = if folder { g.level_dir(&s.base, &p.name) } else { g.level(&s.base, &p.name) };
-            let mut line = row().key(format!("grp-{}", g.name)).w_full().gap(6.0).center_y().child(text(g.name.clone()).font(k.ty.ui).color(c.text_base).grow(1.0).min_w(0.0).truncate());
+            let inherited = if sensitive { None } else { g.inherited_level(&s.base, &p.name, folder) };
+            let mut label_col = col()
+                .gap(1.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(text(g.name.clone()).font(k.ty.ui).color(c.text_base).truncate().min_w(0.0));
+            if let Some((lvl, dir)) = inherited {
+                let via_label = match lvl {
+                    Level::Edit => format!("Can edit through folder {dir}"),
+                    Level::Read => format!("Can read through folder {dir}"),
+                    Level::None => String::new(),
+                };
+                if !via_label.is_empty() {
+                    let via_color = if lvl == Level::Edit && now != Level::Edit { c.text_accent } else { c.text_muted };
+                    label_col = label_col.child(text(via_label).key(format!("grp-inherited-{}", g.name)).font(k.ty.text_xsmall).color(via_color).wrap_anywhere().min_w(0.0));
+                }
+            }
+            let mut line = row().key(format!("grp-{}", g.name)).w_full().gap(6.0).center_y().child(label_col);
             for (label, level) in [("None", Level::None), ("Read", Level::Read), ("Edit", Level::Edit)] {
                 let (group, page) = (g.name.clone(), p.name.clone());
                 let key = format!("grp-{}-{}", g.name, label.to_lowercase());
@@ -24824,6 +25597,13 @@ fn commit_title_edit(s: &mut App) {
         return;
     }
     let typed = te.input.text.trim();
+    // Guard against pasting a `urb://` address into the Page title editor:
+    // intercept it and offer "Open in Browser" or "Cancel" instead of renaming to `urb/~ship/...`.
+    if let Some(rest) = typed.get(..6).filter(|p| p.eq_ignore_ascii_case("urb://")).and_then(|_| typed.get(6..)) {
+        let url = api::urb_address(typed).unwrap_or_else(|| format!("urb://{rest}"));
+        s.prompt = Some(Prompt::TitleUrb(url));
+        return;
+    }
     let rooted = typed.starts_with('/');
     let raw = typed.trim_matches('/').trim();
     if raw.is_empty() || (!rooted && raw == te.was) {
@@ -25245,7 +26025,18 @@ fn open_mark(s: &mut App, at: usize, tx: &mut Tx) {
 
 /// The Bookmarks tab: a filter, then the bookmarks under their folders.
 fn marks_view(s: &App, k: &Kit) -> El {
-    let field = TextInput::new(&s.marks_q).placeholder("Filter bookmarks").leading_icon(&head::SEARCH).clear_button().on_edit(|s: &mut App| &mut s.marks_q).build(k).w_full().key("marks-filter");
+    let field = TextInput::new(&s.marks_q)
+        .placeholder("Filter bookmarks")
+        .leading_icon(&head::SEARCH)
+        .clear_button()
+        .on_edit(|s: &mut App| &mut s.marks_q)
+        .on_action(|s: &mut App, _| {
+            s.marks_q = TextEdit::new("");
+            s.marks_q.focused = true;
+        })
+        .build(k)
+        .w_full()
+        .key("marks-filter");
     let mut out = col().key("marks").w_full().grow(1.0).min_h(0.0).gap(8.0).child(field);
     let said = |t: &str| text(t.to_owned()).key("marks-note").font(k.ty.small).color(k.c.text_muted).wrap();
     let Some(list) = &s.marks else {
@@ -25353,6 +26144,13 @@ fn open_hit(s: &mut App, i: usize, tab: bool) {
     }
 }
 
+/// Clears the Search query and resets all search results.
+fn clear_search(s: &mut App) {
+    s.squery = TextEdit::new("");
+    s.squery.focused = true;
+    run_search(s);
+}
+
 /// The Search tab: the field, how many were found, and the results.
 fn search_view(s: &App, k: &Kit) -> El {
     let field = TextInput::new(&s.squery)
@@ -25361,6 +26159,7 @@ fn search_view(s: &App, k: &Kit) -> El {
         .clear_button()
         .on_edit(|s: &mut App| &mut s.squery)
         .on_change(|s: &mut App, _| run_search(s))
+        .on_action(|s: &mut App, _| clear_search(s))
         .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
             let n = s.shits.len();
             let key_at = |s: &App, i: usize| {
@@ -25793,6 +26592,11 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
             .clear_button()
             .on_edit(|s: &mut App| &mut s.query)
             .on_change(|s: &mut App, _| refilter(s))
+            .on_action(|s: &mut App, _| {
+                s.query = TextEdit::new("");
+                s.query.focused = true;
+                refilter(s);
+            })
             .build(k)
             .w_full()
             .key("filter")
@@ -26164,15 +26968,49 @@ fn here_page(s: &App) -> Option<String> {
 }
 
 /// Returns the `Shared` target for "Ask to edit" when viewing:
-/// 1. A direct read-only remote shared page (`s.remote` with `!sh.editable() && sh.mode != "published" && !sh.know()`),
-/// 2. A read-only page inside a shared folder (`s.remote` with `sh.mode == "published"` matching a read-only folder in `s.shared`), or
+/// 1. A direct read-only remote shared page or single read-only shared Knowledge entry (`s.remote`),
+/// 2. A read-only page inside a shared folder, or a single read-only Knowledge entry inside a shared Knowledge folder (never widening to the folder), or
 /// 3. A read-only linked page in the user's own tree (`s.links` with `mode != "edit"`).
 fn ask_edit_target(s: &App) -> Option<Shared> {
-    if s.memory || s.anon {
+    if s.anon {
         return None;
     }
     if let Some(sh) = &s.remote {
-        if sh.know() || sh.editable() {
+        if sh.editable() {
+            return None;
+        }
+        if sh.know() {
+            // Never widen edit requests to a Knowledge folder: only single `/entry` targets.
+            if sh.dir {
+                return None;
+            }
+            if sh.mode != "published" {
+                return sh.path.ends_with("/entry").then(|| sh.clone());
+            }
+            // Read-only Knowledge entry opened via `urb://~host/k/<key>`: recover its exact `/know/vault/<key>/entry` path from `s.shared`.
+            let rel = sh.rel.trim_matches('/');
+            if rel.is_empty() {
+                return None;
+            }
+            let rel_slash = format!("/{rel}");
+            for entry in &s.shared {
+                if entry.host != sh.host || entry.editable() || !entry.know() {
+                    continue;
+                }
+                if !entry.dir && entry.rel.trim_matches('/') == rel && entry.path.ends_with("/entry") {
+                    return Some(entry.clone());
+                }
+                if entry.dir
+                    && let Some(raw_folder) = swm::folder(entry)
+                {
+                    let folder = raw_folder.trim_matches('/');
+                    if !folder.is_empty() && is_under(rel, folder)
+                        && let Some(single) = swm::know_in(entry, &rel_slash)
+                    {
+                        return Some(single);
+                    }
+                }
+            }
             return None;
         }
         if sh.mode != "published" {
@@ -26203,6 +27041,9 @@ fn ask_edit_target(s: &App) -> Option<Shared> {
                 }
             }
         }
+        return None;
+    }
+    if s.memory {
         return None;
     }
     let p = s.open.as_ref()?;
@@ -27338,13 +28179,21 @@ fn history_view(s: &App, k: &Kit) -> El {
             let shown = scrubbed.unwrap_or(s.old.as_ref().map_or(newest, |o| o.rev));
             for r in revs {
                 let rev = r.rev;
-                let mut line = row()
-                    .key(format!("rev-{rev}"))
+                let attr = r.attribution();
+                let top = row()
                     .w_full()
-                    .h(30.0)
-                    .px(8.0)
                     .gap(8.0)
                     .center_y()
+                    .child(text(r.when()).font(k.ty.small).color(c.text_base).truncate().grow(1.0).min_w(0.0))
+                    .child(text(format!("rev {rev}")).font(k.ty.small).color(c.text_faint));
+                let mut line = col()
+                    .key(format!("rev-{rev}"))
+                    .w_full()
+                    .min_h(30.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .gap(2.0)
+                    .justify_center()
                     .radius(k.radius.sm)
                     .on_press(move |s: &mut App| match s.scrub.as_ref().and_then(|sc| sc.film.as_ref()?.frames.iter().position(|f| f.rev == rev)) {
                         Some(at) => scrub_to(s, at),
@@ -27356,8 +28205,18 @@ fn history_view(s: &App, k: &Kit) -> El {
                             view_rev(s, rev);
                         }
                     })
-                    .child(text(r.when()).font(k.ty.small).color(c.text_base).truncate().grow(1.0).min_w(0.0))
-                    .child(text(format!("rev {rev}")).font(k.ty.small).color(c.text_faint));
+                    .child(top);
+                if let Some(attr_text) = attr {
+                    line = line.child(
+                        text(attr_text.clone())
+                            .key(format!("rev-{rev}-writer"))
+                            .font(k.ty.text_xsmall)
+                            .color(c.text_muted)
+                            .truncate()
+                            .min_w(0.0)
+                            .help(attr_text),
+                    );
+                }
                 if rev == shown {
                     line = line.fill(k.selection());
                 }
@@ -27397,12 +28256,13 @@ fn banner(key: &str, say: String, verb: &str, act: fn(&mut App), k: &Kit) -> El 
 }
 
 /// Which top banner stands over the page body right now, enforcing banner precedence
-/// (old revision > remote deleted > local edit lock > stale conflict > presence soft-lock warning > legacy notice > find bar > outside content).
+/// (old revision > remote deleted > local edit lock > save error > stale conflict > presence soft-lock warning > legacy notice > find bar > outside content).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TopBanner {
     Old,
     RemoteDeleted,
     EditLock,
+    SaveError,
     Stale,
     RecoveryDraft,
     HereWarn,
@@ -27419,6 +28279,8 @@ fn top_banner(s: &App) -> Option<TopBanner> {
         Some(TopBanner::RemoteDeleted)
     } else if s.editing && s.edit_lock_busy.is_some() {
         Some(TopBanner::EditLock)
+    } else if s.editing && s.save_error.is_some() {
+        Some(TopBanner::SaveError)
     } else if s.editing && s.stale {
         Some(TopBanner::Stale)
     } else if !s.global.recovery_drafts.is_empty() {
@@ -27457,6 +28319,72 @@ fn body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .child(text(format!("Reading revision {}, not the {} as it is now", o.rev, if s.memory { "memory" } else { "page" })).font(k.ty.small).color(k.c.text_base).wrap_anywhere().grow(1.0).min_w(0.0))
                 .child(Button::new("Restore this").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(restore).build(k).key("restore"))
                 .child(Button::new("Back to now").control_size(ControlSize::Small).on_press(|s: &mut App| s.old = None).build(k).key("leave-old"))
+        }),
+        Some(TopBanner::SaveError) => s.save_error.as_ref().map(|err| {
+            let mut box_el = col()
+                .key("save-error-banner")
+                .w_full()
+                .px(16.0)
+                .py(10.0)
+                .gap(8.0)
+                .fill(k.c.layer_01)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(text(err.message.clone()).key("save-error-msg").font(k.ty.small).color(k.c.text_base).wrap_anywhere().grow(1.0).min_w(0.0))
+                        .child(
+                            Button::new("Copy unsaved changes")
+                                .control_size(ControlSize::Small)
+                                .variant(ButtonVariant::Contrast)
+                                .help("Copy your unsaved draft text to the clipboard")
+                                .on_press_tx(|s: &mut App, tx| {
+                                    tx.copy(edited(s));
+                                    s.note = "Unsaved changes copied to clipboard".into();
+                                })
+                                .build(k)
+                                .key("save-error-copy"),
+                        )
+                        .child(
+                            Button::new("Cancel")
+                                .control_size(ControlSize::Small)
+                                .variant(ButtonVariant::Ghost)
+                                .help("Discard this unsaved draft and leave edit mode")
+                                .on_press(cancel_edit)
+                                .build(k)
+                                .key("save-error-cancel"),
+                        )
+                        .child(
+                            Button::new(if err.show_details { "Hide details" } else { "Details" })
+                                .control_size(ControlSize::Small)
+                                .variant(ButtonVariant::GhostMuted)
+                                .on_press(|s: &mut App| {
+                                    if let Some(e) = &mut s.save_error {
+                                        e.show_details = !e.show_details;
+                                    }
+                                })
+                                .build(k)
+                                .key("save-error-details-toggle"),
+                        ),
+                );
+            if err.show_details {
+                box_el = box_el.child(
+                    text(err.details.clone())
+                        .key("save-error-details")
+                        .font(k.ty.mono)
+                        .color(k.c.text_muted)
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .radius(k.radius.sm)
+                        .fill(k.c.layer_02)
+                        .wrap_anywhere()
+                        .selectable(true),
+                );
+            }
+            box_el
         }),
         Some(TopBanner::Stale) => {
             // their text can be merged into what is typed here, by the page's blocks, or written over
@@ -29933,7 +30861,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                 meta_parts.push(row_item.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" "));
             }
             if !row_item.updated.is_empty() {
-                meta_parts.push(Rev { rev: 0, updated: row_item.updated.clone() }.when());
+                meta_parts.push(Rev::format_when(&row_item.updated));
             }
             if row_item.files > 1 {
                 meta_parts.push(format!("{} files", row_item.files));
@@ -30092,7 +31020,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                         text(format!(
                             "{}{}",
                             if cur.detail.author.is_empty() { String::new() } else { format!("by {}  ", cur.detail.author) },
-                            Rev { rev: 0, updated: cur.detail.updated.clone() }.when()
+                            Rev::format_when(&cur.detail.updated)
                         ))
                         .font(k.ty.small)
                         .color(c.text_faint)
@@ -30202,7 +31130,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
 
         if let Some((rev, rev_updated, rev_body)) = &cur.rev_view {
             let (r_name, r_num, r_cur_upd, r_body) = (sname.clone(), *rev, cur.detail.updated.clone(), rev_body.clone());
-            let when = Rev { rev: *rev, updated: rev_updated.clone() }.when();
+            let when = Rev::format_when(rev_updated);
             detail_col = detail_col.child(
                 row()
                     .key("skill-rev-banner")
@@ -30252,7 +31180,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
             }
             for r in revs.iter().take(20) {
                 let (h_name, h_rev) = (sname.clone(), r.rev);
-                let when = Rev { rev: r.rev, updated: r.updated.clone() }.when();
+                let when = Rev::format_when(&r.updated);
                 hrow = hrow.child(
                     Button::new(format!("#{} {}", r.rev, when))
                         .control_size(ControlSize::Small)
@@ -30522,18 +31450,14 @@ fn know_tidy_view(_s: &App, report: Option<&api::KnowLint>, k: &Kit) -> El {
     col().w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(body)).scroll(ScrollSpec { stick_bottom: false })
 }
 
-/// Memory metadata bar (tags, + tag, Verify, Supersede, Prune), rendered in both Read and Edit modes.
+/// Memory actions bar (tags, + tag, Verify, Supersede, Prune, Details), rendered in Read and Edit modes.
+/// Provenance metadata (author, source, created/verified/updated dates) lives in the Details right-pane panel.
 fn know_meta_bar(s: &App, p: &Page, k: &Kit) -> Option<El> {
     if !s.memory {
         return None;
     }
-    let c = &k.c;
-    let (tags, updated) = s.know_meta.get(&p.name).cloned().unwrap_or_default();
-    let when = Rev { rev: 0, updated }.when();
+    let (tags, _) = s.know_meta.get(&p.name).cloned().unwrap_or_default();
     let mut meta = row().key("know-meta").w_full().gap(6.0).center_y().flex_wrap();
-    if !when.is_empty() {
-        meta = meta.child(text(when).font(k.ty.small).color(c.text_faint));
-    }
     let mut sorted = tags;
     sorted.sort();
     for t in sorted {
@@ -30559,7 +31483,8 @@ fn know_meta_bar(s: &App, p: &Page, k: &Kit) -> Option<El> {
             let mut t = TextEdit::new("10");
             t.focused = true;
             s.prompt = Some(Prompt::KnowPrune(pr_name.clone(), t));
-        }).build(k).key("know-prune"));
+        }).build(k).key("know-prune"))
+        .child(Button::new("Details").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).help("Show author, source, and verification dates in the right pane").on_press(|s: &mut App| pane_tab(s, rpane::Tab::Page)).build(k).key("know-details-open"));
     Some(meta)
 }
 
@@ -30659,10 +31584,11 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                     || {
                         let pics = s.pics.clone();
                         let dname = |n: &str| (!s.memory && s.remote.is_none()).then(|| s.dnames.get(n).map(String::as_str)).flatten();
+                        let preview_raw = if is_memory_doc(s) { know_body_without_frontmatter(&s.preview_html) } else { s.preview_html.as_str() };
                         let preview_md = if kind == "md" {
-                            tlon::rewrite_markdown(&md::wikilinks_named(&s.preview_html, &|n| ghost(s, n), &dname), &s.tlon_groups)
+                            tlon::rewrite_markdown(&md::wikilinks_named(preview_raw, &|n| ghost(s, n), &dname), &s.tlon_groups)
                         } else {
-                            s.preview_html.clone()
+                            preview_raw.to_owned()
                         };
                         let tasks_aligned = interactive && md::task_states(&preview_md).len() == md::task_states(&s.edit.text).len();
                         let src_for_task = preview_md.clone();
@@ -39502,6 +40428,7 @@ mod tests {
                     name: STRESS_PATH.into(),
                     note: format!("Please let me edit {STRESS_URL}"),
                     when: "~2026.11.17..20.36.35".into(),
+                    kind: "page".into(),
                 }];
                 s.groups = vec![api::Group {
                     name: "engineering-reviewers".into(),
@@ -39865,6 +40792,545 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "found {} horizontal overflow(s):\n{}", failures.len(), failures.join("\n"));
+    }
+
+    #[test]
+    fn sharing_attribution_bug5_friendly_save_and_browse_errors() {
+        // 1. Refused remote Page save (502 JSON) shows friendly banner near document,
+        // keeps raw JSON behind Details, keeps unsaved-edit nav guard, and never claims access changed unless confirmed.
+        let mut s = sample("welcome");
+        s.conn = Some(Conn { url: "http://127.0.0.1:9".into(), cookie: "urbauth-~zod=0v1".into() });
+        let sh = Shared {
+            host: "~dinnyt-divsud".into(),
+            path: "/apps/lattice/page/notes/shared/code".into(),
+            mode: "edit".into(),
+            ..Shared::default()
+        };
+        s.shared = vec![sh.clone()];
+        show_remote(&mut s, sh.clone(), Page { name: "~dinnyt-divsud/notes/shared".into(), kind: "md".into(), body: "original\n".into(), rev: 2 });
+        start_edit(&mut s);
+        s.edit.text = "unsaved local draft\n".into();
+        let raw_502 = r#"502: {"ok":false,"error":"remote rejected the write","outcome":"refused"}"#;
+        s.save_for = Some("~dinnyt-divsud/notes/shared".into());
+        s.save_req.request((), move |()| Err(raw_502.to_owned()));
+        let mut tx = Tx::default();
+        for _ in 0..20 {
+            if !s.save_req.is_pending() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(poll(&mut s, 1.0, &mut tx));
+        assert!(s.editing, "editor stays open on refused save");
+        assert!(!s.note.contains('{'), "status bar must not dump raw JSON: {}", s.note);
+        assert_eq!(top_banner(&s), Some(TopBanner::SaveError));
+        let err = s.save_error.as_ref().expect("save error banner active");
+        assert!(!err.message.contains("read-only"), "must not claim access changed when grant is still edit: {}", err.message);
+        assert!(err.message.contains("Cancel"), "banner must explain Cancel discards draft: {}", err.message);
+        assert_eq!(err.details, raw_502);
+        assert!(!err.show_details, "raw details collapsed by default");
+
+        // Navigation guard stays intact while dirty.
+        assert!(!leave_edit(&mut s), "unsaved-edit guard must block leaving dirty remote edit");
+        assert!(s.note.starts_with("Save or cancel this edit first"), "{}", s.note);
+
+        // Render in headless Rune runtime: Copy unsaved changes, Cancel, Details toggle, and expandable details.
+        let mut rt = rune::Runtime::new(s, view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let has_key = |rt: &rune::Runtime<App>, key: &str| rt.elements().iter().any(|e| e.key.as_deref() == Some(key));
+        assert!(has_key(&rt, "save-error-banner"));
+        assert!(has_key(&rt, "save-error-copy"));
+        assert!(has_key(&rt, "save-error-cancel"));
+        assert!(has_key(&rt, "save-error-details-toggle"));
+        assert!(!has_key(&rt, "save-error-details"), "details hidden until toggled");
+
+        // Clicking Details reveals raw JSON details.
+        let toggle = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("save-error-details-toggle")).unwrap();
+        rt.pointer_down(toggle.rect[0] + toggle.rect[2] * 0.5, toggle.rect[1] + toggle.rect[3] * 0.5);
+        rt.pointer_up(toggle.rect[0] + toggle.rect[2] * 0.5, toggle.rect[1] + toggle.rect[3] * 0.5);
+        rt.frame(0.016);
+        assert!(has_key(&rt, "save-error-details"), "details shown after toggle");
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("save-error-details") && e.text.as_deref() == Some(raw_502)));
+
+        // Clicking Cancel discards draft and clears banner.
+        let cancel_btn = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("save-error-cancel")).unwrap();
+        rt.pointer_down(cancel_btn.rect[0] + cancel_btn.rect[2] * 0.5, cancel_btn.rect[1] + cancel_btn.rect[3] * 0.5);
+        rt.pointer_up(cancel_btn.rect[0] + cancel_btn.rect[2] * 0.5, cancel_btn.rect[1] + cancel_btn.rect[3] * 0.5);
+        rt.frame(0.016);
+        assert!(!rt.state.editing && rt.state.save_error.is_none());
+
+        // When current grant DOES confirm read-only, refusal message explicitly reflects it.
+        let confirmed_ro = friendly_save_error(
+            raw_502,
+            Some(&sh),
+            &[Shared { mode: "read".into(), ..sh.clone() }],
+        );
+        assert!(confirmed_ro.message.contains("read-only"), "confirmed read-only grant should mention it: {}", confirmed_ro.message);
+
+        // 2. Unavailable Knowledge (404) in Rune Browser: identical friendly message for missing vs private,
+        // rendered near address bar with technical details behind Details.
+        let raw_404 = r#"404: {"error":"not found, or not shared with this ship"}"#;
+        let missing = friendly_browse_error("urb://~nec/k/does-not-exist", raw_404);
+        let private = friendly_browse_error("urb://~nec/k/private-secret", raw_404);
+        assert_eq!(missing.message, "Entry not found or not shared with this ship");
+        assert_eq!(missing.message, private.message, "missing vs private Knowledge must show identical message");
+
+        let mut sb = sample("welcome");
+        sb.shared_open = true;
+        sb.urb = TextEdit::new("urb://~nec/k/private-secret");
+        sb.urb_last_url = Some("urb://~nec/k/private-secret".into());
+        sb.urb_req.request((), move |()| Err(raw_404.to_owned()));
+        for _ in 0..20 {
+            if !sb.urb_req.is_pending() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(poll(&mut sb, 1.0, &mut tx));
+        assert_eq!(sb.note, "Entry not found or not shared with this ship");
+        assert!(!sb.note.contains('{'), "status bar must not show raw 404 JSON");
+        let mut rtb = rune::Runtime::new(sb, view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rtb.frame(0.0);
+        assert!(has_key(&rtb, "browse-error-banner"));
+        assert!(rtb.elements().iter().any(|e| e.key.as_deref() == Some("browse-error-msg") && e.text.as_deref() == Some("Entry not found or not shared with this ship")));
+        assert!(!has_key(&rtb, "browse-error-details"));
+        let btoggle = rtb.elements().into_iter().find(|e| e.key.as_deref() == Some("browse-error-details-toggle")).unwrap();
+        rtb.pointer_down(btoggle.rect[0] + btoggle.rect[2] * 0.5, btoggle.rect[1] + btoggle.rect[3] * 0.5);
+        rtb.pointer_up(btoggle.rect[0] + btoggle.rect[2] * 0.5, btoggle.rect[1] + btoggle.rect[3] * 0.5);
+        rtb.frame(0.016);
+        assert!(has_key(&rtb, "browse-error-details"));
+    }
+
+    #[test]
+    fn desktop_bug_a_search_clear_button_clears_query_and_results() {
+        let mut s = sample("welcome");
+        s.global.sidebar.set_open(true);
+        s.over = Some(Over::Search);
+        s.squery = TextEdit::new("welcome");
+        run_search(&mut s);
+        assert!(!s.shits.is_empty() && s.sfound > 0, "search should have results before clearing");
+        s.search_at = Some(0);
+
+        let mut rt = rune::Runtime::new(s, view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        // Locate the clear ("action") button inside `search-field`.
+        let clear = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("action") && e.path.contains("search-field"))
+            .expect("search-field clear button must be rendered");
+        rt.pointer_down(clear.rect[0] + clear.rect[2] * 0.5, clear.rect[1] + clear.rect[3] * 0.5);
+        rt.pointer_up(clear.rect[0] + clear.rect[2] * 0.5, clear.rect[1] + clear.rect[3] * 0.5);
+        rt.frame(0.016);
+
+        assert!(rt.state.squery.text.is_empty(), "query text must be cleared");
+        assert!(rt.state.shits.is_empty(), "search results must be cleared");
+        assert_eq!(rt.state.sfound, 0, "search found count must reset to 0");
+        assert_eq!(rt.state.search_at, None, "search cursor must reset to None");
+    }
+
+    #[test]
+    fn desktop_bug_b_shared_knowledge_read_to_edit_live_refresh() {
+        let mut s = sample("welcome");
+        let dir_ro = Shared {
+            host: "~nec".into(),
+            path: "/apps/lattice/know/vault/team/dir-index".into(),
+            mode: "read".into(),
+            kind: "know".into(),
+            rel: "/team".into(),
+            dir: true,
+            ..Shared::default()
+        };
+        let entry = swm::know_in(&dir_ro, "/team/guide").unwrap();
+        s.shared = vec![dir_ro.clone()];
+        show_remote(&mut s, entry.clone(), Page { name: "~nec/team/guide".into(), kind: "md".into(), body: "# Guide\n".into(), rev: 2 });
+        assert!(!s.remote.as_ref().unwrap().editable(), "starts read-only");
+
+        // Host upgrades the shared Knowledge folder from Read to Edit -> shared_req arrives.
+        let dir_edit = Shared { mode: "edit".into(), ..dir_ro };
+        s.shared_req.request((), move |()| Ok(vec![dir_edit]));
+        let mut tx = Tx::default();
+        for _ in 0..20 {
+            if !s.shared_req.is_pending() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(poll(&mut s, 1.0, &mut tx));
+        assert_eq!(s.remote.as_ref().map(|r| r.mode.as_str()), Some("edit"), "active remote Knowledge must upgrade to edit live");
+
+        // Edit button renders immediately without restarting Rune.
+        let mut rt = rune::Runtime::new(s, view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("edit")), "Edit control must be usable immediately");
+
+        // Direct shared Page Read -> Edit live upgrade works too.
+        let mut sp = sample("welcome");
+        let page_ro = Shared { host: "~nec".into(), path: "/apps/lattice/page/notes/p/code".into(), mode: "read".into(), ..Shared::default() };
+        sp.shared = vec![page_ro.clone()];
+        show_remote(&mut sp, page_ro.clone(), Page { name: "~nec/notes/p".into(), kind: "md".into(), body: "hi".into(), rev: 1 });
+        sp.shared = vec![Shared { mode: "edit".into(), ..page_ro }];
+        assert!(sync_remote_mode(&mut sp));
+        assert_eq!(sp.remote.as_ref().map(|r| r.mode.as_str()), Some("edit"));
+
+        // Browser-opened (`mode == "published"`, relative path, `rev == 0`) Knowledge entry resolves its full vault path
+        // and triggers a host rev refresh when upgraded to Edit.
+        let mut sb_k = sample("welcome");
+        sb_k.conn = Some(Conn { url: "http://127.0.0.1:9".into(), cookie: "urbauth-~zod=0v1".into() });
+        let pub_know = Shared {
+            host: "~nec".into(),
+            path: "team/guide".into(),
+            mode: "published".into(),
+            kind: "know".into(),
+            rel: "/team/guide".into(),
+            dir: false,
+            ..Shared::default()
+        };
+        show_remote(&mut sb_k, pub_know, Page { name: "~nec/team/guide".into(), kind: "md".into(), body: "# Guide\n".into(), rev: 0 });
+        sb_k.shared = vec![Shared {
+            host: "~nec".into(),
+            path: "/apps/lattice/know/vault/team/dir-index".into(),
+            mode: "edit".into(),
+            kind: "know".into(),
+            rel: "/team".into(),
+            dir: true,
+            ..Shared::default()
+        }];
+        assert!(sync_remote_mode(&mut sb_k));
+        let upgraded_k = sb_k.remote.as_ref().unwrap();
+        assert_eq!(upgraded_k.mode, "edit");
+        assert_eq!(upgraded_k.path, "/apps/lattice/know/vault/team/guide/entry");
+        assert!(sb_k.remote_req.is_pending(), "rev == 0 published -> edit upgrade must trigger browse refresh");
+
+        // Browser-opened (`mode == "published"`) folder-shared Page resolves `<base>/page/<name>/code`.
+        let mut sb_p = sample("welcome");
+        let pub_page = Shared { host: "~nec".into(), path: "notes/plan".into(), mode: "published".into(), ..Shared::default() };
+        show_remote(&mut sb_p, pub_page, Page { name: "~nec/notes/plan".into(), kind: "md".into(), body: "hi".into(), rev: 0 });
+        sb_p.shared = vec![Shared { host: "~nec".into(), path: "/apps/lattice/page/notes/dir-index".into(), mode: "edit".into(), ..Shared::default() }];
+        assert!(sync_remote_mode(&mut sb_p));
+        let upgraded_p = sb_p.remote.as_ref().unwrap();
+        assert_eq!(upgraded_p.mode, "edit");
+        assert_eq!(upgraded_p.path, "/apps/lattice/page/notes/plan/code");
+    }
+
+    #[test]
+    fn feature12_title_edit_intercepts_urb_address_without_renaming() {
+        let mut s = sample("notes/today");
+        start_title_edit(&mut s);
+        s.title_edit.as_mut().unwrap().input = TextEdit::new("  urb://~dinnyt-divsud/lattice/upstream-request  ");
+        commit_title_edit(&mut s);
+
+        // Page must NOT be renamed to `urb/~dinnyt-divsud/...`.
+        assert_eq!(s.open.as_ref().map(|p| p.name.as_str()), Some("notes/today"));
+        assert!(matches!(&s.prompt, Some(Prompt::TitleUrb(u)) if u == "urb://~dinnyt-divsud/lattice/upstream-request"));
+
+        // Prompt renders "Open in Browser" and "Cancel".
+        let mut rt = rune::Runtime::new(s, view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("title-urb-ask")));
+        assert!(rt.elements().iter().any(|e| {
+            (e.key.as_deref() == Some("prompt-ok") && e.label.as_deref().is_some_and(|l| l.contains("Open in Browser")))
+                || e.text.as_deref() == Some("Open in Browser")
+        }));
+
+        // Cancel leaves local page untouched.
+        let cancel = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("prompt-cancel")).unwrap();
+        rt.pointer_down(cancel.rect[0] + cancel.rect[2] * 0.5, cancel.rect[1] + cancel.rect[3] * 0.5);
+        rt.pointer_up(cancel.rect[0] + cancel.rect[2] * 0.5, cancel.rect[1] + cancel.rect[3] * 0.5);
+        rt.frame(0.016);
+        assert!(rt.state.prompt.is_none());
+        assert_eq!(rt.state.open.as_ref().map(|p| p.name.as_str()), Some("notes/today"));
+
+        // Confirming "Open in Browser" parks the local page tab and opens the Browser tab to the urb:// URL.
+        start_title_edit(&mut rt.state);
+        rt.state.title_edit.as_mut().unwrap().input = TextEdit::new("urb://~dinnyt-divsud/lattice/report");
+        commit_title_edit(&mut rt.state);
+        confirm(&mut rt.state);
+        assert!(rt.state.shared_open, "should switch to Browser tab");
+        assert_eq!(rt.state.urb.text, "urb://~dinnyt-divsud/lattice/report");
+        assert!(rt.state.names.contains(&"notes/today".to_owned()), "local page must not be renamed");
+        assert!(rt.state.tabs.iter().any(|t| t.trail.iter().any(|n| n == "notes/today")), "local page stays intact in its tab");
+
+        // Ordinary local rename still works normally, including non-ASCII titles where byte 6 splits UTF-8.
+        let mut sr = sample("notes/today");
+        start_title_edit(&mut sr);
+        sr.title_edit.as_mut().unwrap().input = TextEdit::new("tomorrow");
+        commit_title_edit(&mut sr);
+        assert_eq!(sr.open.as_ref().map(|p| p.name.as_str()), Some("notes/tomorrow"));
+
+        for non_ascii in ["Resumé", "über日記"] {
+            let mut su = sample("notes/today");
+            start_title_edit(&mut su);
+            su.title_edit.as_mut().unwrap().input = TextEdit::new(non_ascii);
+            commit_title_edit(&mut su);
+            assert!(su.prompt.is_none());
+        }
+    }
+
+    #[test]
+    fn review_fixes_friendly_save_outcomes_sensitive_ask_and_rev0_refresh() {
+        let sh = Shared { host: "~nec".into(), path: "/apps/lattice/page/a/code".into(), mode: "edit".into(), ..Shared::default() };
+        let b202 = friendly_save_error("202 unverified", Some(&sh), std::slice::from_ref(&sh));
+        assert!(b202.message.contains("not confirmed"));
+        let b409 = friendly_save_error("409 {\"error\":\"conflict\"}", Some(&sh), std::slice::from_ref(&sh));
+        assert!(b409.message.contains("changed on ~nec"));
+        let b413 = friendly_save_error("413 {\"error\":\"body too large\"}", Some(&sh), std::slice::from_ref(&sh));
+        assert!(b413.message.contains("too large"));
+
+        // Sensitive ask confirmation prompt renders and approves on confirm.
+        let mut s = sample("welcome");
+        let ask = api::Ask {
+            ship: "~nec".into(),
+            path: "/apps/lattice/know/vault/sec/entry".into(),
+            name: "sec".into(),
+            note: "fix".into(),
+            when: "~2026.11.17..17.28.00".into(),
+            kind: "know".into(),
+        };
+        s.asks.pending.push(ask.clone());
+        applied(&mut s, Op::AskConfirmSens(ask.clone(), 1));
+        assert!(matches!(&s.prompt, Some(Prompt::AskApproveSens(a, 1)) if a.path == ask.path));
+        let mut rt = rune::Runtime::new(s, view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("ask-sens-confirm")));
+        confirm(&mut rt.state);
+        assert!(!rt.state.asks.pending.iter().any(|x| x.path == ask.path));
+
+        // In-flight remote refresh during editing adopts `rev > 0` iff base body still matches.
+        let mut se = sample("welcome");
+        show_remote(&mut se, sh.clone(), Page { name: "~nec/a".into(), kind: "md".into(), body: "hello".into(), rev: 0 });
+        start_edit(&mut se);
+        assert!(se.editing);
+        let mut tx = Tx::default();
+        let p_same = Page { name: "~nec/a".into(), kind: "md".into(), body: "hello".into(), rev: 5 };
+        se.remote_req.request((sh.clone(), p_same), Ok);
+        for _ in 0..200 {
+            poll(&mut se, 1.0, &mut tx);
+            if se.open.as_ref().map(|p| p.rev) == Some(5) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(se.open.as_ref().map(|p| p.rev), Some(5));
+
+        // If host body changed, do NOT silently adopt the newer rev.
+        let mut se2 = sample("welcome");
+        show_remote(&mut se2, sh.clone(), Page { name: "~nec/a".into(), kind: "md".into(), body: "hello".into(), rev: 0 });
+        start_edit(&mut se2);
+        let p_diff = Page { name: "~nec/a".into(), kind: "md".into(), body: "changed on host".into(), rev: 6 };
+        se2.remote_req.request((sh, p_diff), Ok);
+        for _ in 0..200 {
+            if !se2.remote_req.is_pending() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        poll(&mut se2, 1.0, &mut tx);
+        assert_eq!(se2.open.as_ref().map(|p| p.rev), Some(0));
+    }
+
+    #[test]
+    fn feature11_ask_to_edit_for_single_read_only_shared_knowledge() {
+        let mut s = sample("welcome");
+        let direct_ro = Shared {
+            host: "~nec".into(),
+            path: "/apps/lattice/know/vault/team/spec/entry".into(),
+            mode: "read".into(),
+            kind: "know".into(),
+            rel: "/team/spec".into(),
+            dir: false,
+            ..Shared::default()
+        };
+        show_remote(&mut s, direct_ro.clone(), Page { name: "~nec/team/spec".into(), kind: "md".into(), body: "# Spec\n".into(), rev: 1 });
+        let target = ask_edit_target(&s).expect("single read-only shared Knowledge entry must support Ask to edit");
+        assert_eq!(target.path, "/apps/lattice/know/vault/team/spec/entry");
+        assert!(!target.dir);
+
+        // Header shows Ask to edit button and confirm records the ask with kind == "know".
+        let mut rt = rune::Runtime::new(s, view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("ask-edit")));
+        rt.state.prompt = Some(Prompt::Ask(target, TextEdit::new("small fix")));
+        confirm(&mut rt.state);
+        assert_eq!(rt.state.asks.sent.len(), 1);
+        assert_eq!(rt.state.asks.sent[0].path, "/apps/lattice/know/vault/team/spec/entry");
+        assert_eq!(rt.state.asks.sent[0].kind, "know");
+
+        // Browsed read-only Knowledge entry inside a read-only shared Knowledge folder targets ONLY the single `/entry` (never `/dir-index`).
+        let mut sf = sample("welcome");
+        let dir_ro = Shared {
+            host: "~nec".into(),
+            path: "/apps/lattice/know/vault/team/dir-index".into(),
+            mode: "read".into(),
+            kind: "know".into(),
+            rel: "/team".into(),
+            dir: true,
+            ..Shared::default()
+        };
+        sf.shared = vec![dir_ro.clone()];
+        let pub_mem = Shared {
+            host: "~nec".into(),
+            path: "team/spec".into(),
+            mode: "published".into(),
+            kind: "know".into(),
+            rel: "/team/spec".into(),
+            dir: false,
+            ..Shared::default()
+        };
+        show_remote(&mut sf, pub_mem, Page { name: "~nec/team/spec".into(), kind: "md".into(), body: "# Spec\n".into(), rev: 0 });
+        let single = ask_edit_target(&sf).expect("folder-shared Knowledge entry resolves to single /entry");
+        assert_eq!(single.path, "/apps/lattice/know/vault/team/spec/entry");
+        assert!(!single.dir);
+
+        // A Knowledge folder itself is NEVER accepted for Ask to edit.
+        sf.remote = Some(dir_ro.clone());
+        assert!(ask_edit_target(&sf).is_none());
+        sf.prompt = Some(Prompt::Ask(dir_ro, TextEdit::new("widen")));
+        confirm(&mut sf);
+        assert!(sf.asks.sent.is_empty(), "confirm must refuse folder-level Knowledge ask");
+    }
+
+    #[test]
+    fn feature2_memory_metadata_in_details_panel_and_preserved_in_exports() {
+        let raw_body = "---\ncreated: 2026-12-01\nauthor: ~zod\nsource: agent\nverified: 2026-12-15\nverified-by: ~zod\nsuperseded-by: project/v2\n---\n\n# Architecture\n\nBody text here.\n";
+        let (fm, rest) = parse_know_frontmatter(raw_body);
+        assert_eq!(fm.author.as_deref(), Some("~zod"));
+        assert_eq!(fm.source.as_deref(), Some("agent"));
+        assert_eq!(fm.created.as_deref(), Some("2026-12-01"));
+        assert_eq!(fm.verified.as_deref(), Some("2026-12-15"));
+        assert_eq!(fm.verified_by.as_deref(), Some("~zod"));
+        assert_eq!(fm.superseded_by.as_deref(), Some("project/v2"));
+        assert!(rest.starts_with("# Architecture"), "rest: {rest:?}");
+        assert!(!rest.contains("verified:"), "front matter must be stripped from Read body");
+
+        // Horizontal rules around ordinary prose are NOT treated as front matter.
+        let prose_rules = "---\n\nJust prose here.\n\n---\n\nMore text.\n";
+        assert_eq!(know_body_without_frontmatter(prose_rules), prose_rules);
+
+        let mut s = sample("welcome");
+        s.memory = true;
+        s.open = Some(Page { name: "project/arch".into(), kind: "md".into(), body: raw_body.into(), rev: 1 });
+        s.know_meta.insert("project/arch".into(), (vec!["core".into()], "~2026.12.16..10.30.0".into()));
+        s.inspector.set_open(true);
+        s.pane = rpane::Tab::Page;
+
+        // Read mode strips front matter while raw p.body (used by exports/edit) preserves it intact.
+        assert_eq!(read_md(&s, s.open.as_ref().unwrap()), Some("# Architecture\n\nBody text here.\n"));
+        assert!(s.open.as_ref().unwrap().body.contains("verified: 2026-12-15"), "raw body keeps full metadata for exports");
+
+        // Headless UI: Details panel shows author, source, created, verified, updated; Read pane does not render raw front matter.
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let els = rt.elements();
+        assert!(els.iter().any(|e| e.key.as_deref() == Some("know-details")));
+        assert!(els.iter().any(|e| e.key.as_deref() == Some("know-detail-author")));
+        assert!(els.iter().any(|e| e.key.as_deref() == Some("know-detail-source")));
+        assert!(els.iter().any(|e| e.key.as_deref() == Some("know-detail-verified")));
+        assert!(els.iter().any(|e| e.key.as_deref() == Some("know-detail-created")));
+        assert!(els.iter().any(|e| e.key.as_deref() == Some("know-detail-updated")));
+        assert!(
+            !els.iter().any(|e| e.path.contains("reader-main") && e.text.as_deref().is_some_and(|t| t.contains("verified-by:"))),
+            "Read mode must not render front matter above heading"
+        );
+    }
+
+    #[test]
+    fn feature13_share_ui_and_history_writer_display() {
+        // 1. Page Share UI labels effective access and inherited folder sources beside direct grants.
+        let mut s = sample("notes/doc");
+        s.base = "/apps/lattice".into();
+        s.open = Some(Page { name: "notes/doc".into(), kind: "md".into(), body: "hi".into(), rev: 1 });
+        s.groups = vec![api::Group {
+            name: "team".into(),
+            ships: vec!["~nec".into()],
+            peek: vec!["/apps/lattice/page/notes/doc".into(), "/apps/lattice/page/notes".into(), "/apps/lattice/page/notes/dir-index".into()],
+            make: vec!["/apps/lattice/page/notes".into()],
+            poke: Vec::new(),
+            opaque: 0,
+            ship: None,
+            v: 2,
+        }];
+        s.inspector.set_open(true);
+        s.pane = rpane::Tab::Page;
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let els = rt.elements();
+        assert!(
+            els.iter().any(|e| e.key.as_deref() == Some("reader-access-~nec") && e.text.as_deref() == Some("Can edit through folder notes (direct: read)")),
+            "ship row must show effective folder edit + direct read"
+        );
+        assert!(
+            els.iter().any(|e| e.key.as_deref() == Some("grp-inherited-team") && e.text.as_deref() == Some("Can edit through folder notes")),
+            "group row must label inherited folder edit beside direct Read button"
+        );
+
+        // 2. Knowledge Share dialog shows inherited folder access beside direct grants without duplicating groups in `s.groups`.
+        let mut sk = sample("welcome");
+        sk.memory = true;
+        sk.sharing = true;
+        sk.groups = vec![api::Group {
+            name: "editors".into(),
+            ships: vec!["~nec".into()],
+            peek: Vec::new(),
+            make: Vec::new(),
+            poke: Vec::new(),
+            opaque: 0,
+            ship: None,
+            v: 2,
+        }];
+        sk.kshare = Some(KShare {
+            key: "/team/note".into(),
+            dir: false,
+            info: Some(api::KnowShares {
+                ships: vec![api::KnowHolder { name: "~nec".into(), mode: "read".into() }],
+                groups: Vec::new(),
+                sensitive: 0,
+                inherited: api::KnowInherited {
+                    ships: vec![
+                        api::KnowInheritedHolder { name: "~nec".into(), mode: "edit".into(), from: "/team".into() },
+                        api::KnowInheritedHolder { name: "~bus".into(), mode: "read".into(), from: "/team".into() },
+                    ],
+                    groups: vec![
+                        api::KnowInheritedHolder { name: "editors".into(), mode: "edit".into(), from: "/team".into() },
+                        api::KnowInheritedHolder { name: "external-group".into(), mode: "read".into(), from: "/team".into() },
+                    ],
+                },
+            }),
+            ask: None,
+            err: None,
+        });
+        let mut rtk = rune::Runtime::new(sk, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rtk.frame(0.0);
+        let kels = rtk.elements();
+        assert!(kels.iter().any(|e| e.text.as_deref() == Some("Can edit through folder team (direct: read)")));
+        assert!(kels.iter().any(|e| e.text.as_deref() == Some("Can read through folder team")));
+        assert!(kels.iter().any(|e| e.key.as_deref() == Some("ungrant-~nec")), "direct grant keeps Remove");
+        assert!(!kels.iter().any(|e| e.key.as_deref() == Some("ungrant-~bus")), "inherited-only holder has no Remove");
+        // Group in `s.groups` with inherited folder grant renders once (with Read/Edit buttons + inherited label), not duplicated.
+        assert!(kels.iter().any(|e| e.key.as_deref() == Some("grp-editors")));
+        assert!(kels.iter().any(|e| e.key.as_deref() == Some("grp-inherited-editors") && e.text.as_deref() == Some("Can edit through folder team")));
+        assert!(!kels.iter().any(|e| e.key.as_deref() == Some("holder-grp-editors")), "must not duplicate group present in s.groups");
+        // Inherited group absent from `s.groups` still renders as inherited-only holder.
+        assert!(kels.iter().any(|e| e.key.as_deref() == Some("holder-grp-external-group")));
+
+        // 3. History pane displays writer & op metadata and stays clean on legacy revisions.
+        let mut sh = sample("welcome");
+        sh.inspector.set_open(true);
+        sh.pane = rpane::Tab::Hist;
+        sh.revs = Some((
+            "welcome".into(),
+            vec![
+                Rev { rev: 3, updated: "~2026.12.20..12.00.00".into(), writer: Some("~nec".into()), writer_kind: Some("peer".into()), op: Some("remote-save".into()) },
+                Rev { rev: 2, updated: "~2026.12.20..11.00.00".into(), writer: Some("claude-laptop".into()), writer_kind: Some("agent".into()), op: Some("conflict-save".into()) },
+                Rev { rev: 1, updated: "~2026.12.20..10.00.00".into(), writer: None, writer_kind: None, op: None },
+            ],
+        ));
+        let mut rth = rune::Runtime::new(sh, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rth.frame(0.0);
+        let hels = rth.elements();
+        assert!(hels.iter().any(|e| e.key.as_deref() == Some("rev-3-writer") && e.text.as_deref() == Some("~nec \u{b7} remote save")));
+        assert!(hels.iter().any(|e| e.key.as_deref() == Some("rev-2-writer") && e.text.as_deref() == Some("claude-laptop (agent) \u{b7} conflict save")));
+        assert!(!hels.iter().any(|e| e.key.as_deref() == Some("rev-1-writer")), "legacy rev without attribution stays clean");
     }
 }
 

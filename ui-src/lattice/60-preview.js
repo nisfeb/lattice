@@ -259,6 +259,15 @@
       outShow(mdBlocked);
     } catch {}
   };
+  //  whether the live editor is showing a memory (local Knowledge entry, or a
+  //  remote shared memory opened in grub mode). In Read mode, memory front
+  //  matter (author, source, verified dates, etc.) moves to the details panel
+  //  instead of rendering above the heading, while raw text and exports keep it.
+  const isKnowView = () => {
+    if (mode === 'know' && !knowFolder) return true;
+    const k = grubPath && typeof knowOf === 'function' ? knowOf(grubPath) : null;
+    return !!(k && !k.dir);
+  };
   //  the local render of the text in front, a link to a page not written
   //  yet marked in it once the tree has come (mdGhosts)
   const localBody = (tasks) => {
@@ -267,7 +276,13 @@
     mdGhosts = ghostTest();
     mdKnow = knowTest();
     mdDname = dnameLookup();
-    try { return localHtml(kindNow(), src.value, tasks); } finally { mdGhosts = null; mdKnow = null; mdDname = null; mdOutside = false; }
+    try {
+      if (kindNow() === 'md' && isKnowView()) {
+        const fm = knowFront(src.value);
+        if (fm.lines) return mdToHtml(fm.rest, tasks, fm.lines);
+      }
+      return localHtml(kindNow(), src.value, tasks);
+    } finally { mdGhosts = null; mdKnow = null; mdDname = null; mdOutside = false; }
   };
   // ── links to pages not written yet ──────────────────────────────────────
   // A wikilink is dimmed when it names a page this ship could have and has
@@ -415,11 +430,16 @@
   };
   // a parked group's Read (28-splits.js): the same local render of its
   // text, no fit, or null for a kind only the ship renders
-  const ghostDoc = (kind, body) => {
+  const ghostDoc = (kind, body, isKnow = false) => {
     if (isRich(kind)) return richLib(kind) ? previewScrollbars() + richLib(kind).show(body) : null;
     if (!['md', 'gmi', 'html', 'text', 'scad'].includes(kind)) return null;
     try {
-      return kind === 'html' ? previewScrollbars() + body : localShell('') + localHtml(kind, body);
+      let text = body;
+      if (kind === 'md' && isKnow) {
+        const fm = knowFront(body);
+        if (fm.lines) text = fm.rest;
+      }
+      return kind === 'html' ? previewScrollbars() + text : localShell('') + localHtml(kind, text);
     } catch { return null; }
   };
 

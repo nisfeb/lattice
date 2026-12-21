@@ -371,6 +371,43 @@
     return out.join('\n');
   }
 
+  //  Memory YAML-like front matter (mirrors +front / +front-split in
+  //  code/lib/lattice-know.hoon). A block opens with `---` on line 0 and
+  //  closes with `---` on line >= 2, and counts as front matter only when at
+  //  least one line inside is a single-word `key: value` field (so a body
+  //  opening with a horizontal rule, prose, and another rule is left intact).
+  //  Returns { meta: [[k, v], ...], rest, lines } where `lines` is the number
+  //  of leading lines consumed (for task-checkbox and outline line offsets).
+  function knowFront(input) {
+    const raw = String(input == null ? '' : input);
+    const lines = raw.split('\n');
+    if (lines.length < 3 || lines[0].replace(/[ \t\r]+$/, '') !== '---')
+      return { meta: [], rest: raw, lines: 0 };
+    let close = -1;
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i].replace(/[ \t\r]+$/, '') === '---') {
+        if (i === 1) continue;
+        close = i;
+        break;
+      }
+    }
+    if (close < 0) return { meta: [], rest: raw, lines: 0 };
+    const meta = [];
+    for (let i = 1; i < close; i++) {
+      const bare = lines[i].replace(/[ \t\r]+$/, '');
+      const col = bare.indexOf(':');
+      if (col < 0) continue;
+      let k = bare.slice(0, col).trim();
+      if (k.length >= 2 && ((k[0] === '"' && k[k.length - 1] === '"')
+        || (k[0] === "'" && k[k.length - 1] === "'"))) k = k.slice(1, -1);
+      k = k.toLowerCase();
+      if (!k || /[ \t]/.test(k)) continue;
+      meta.push([k, bare.slice(col + 1).trim()]);
+    }
+    if (!meta.length) return { meta: [], rest: raw, lines: 0 };
+    return { meta, rest: lines.slice(close + 1).join('\n'), lines: close + 1 };
+  }
+
   //  a task line's content hash, as painted and as found again at click
   //  time (taskFlip, 60-preview.js): the line with its quote marks and a
   //  CR taken off, through FNV-1a. A box drawn from text that has changed

@@ -278,8 +278,12 @@
             [%fall %& [/pub %meta] [[/ %ud] 0]]
         ::  /pub/access: this lattice takes edit access requests at
         ::  /access.sig. An asker peeks it to tell an older host, which
-        ::  drops the poke, from one that filed it.
-            [%fall %& [/pub %access] [[/ %ud] 1]]
+        ::  drops the poke, from one that filed it. Version 2 also takes
+        ::  single shared Knowledge entry asks.
+            [%fall %& [/pub %access] [[/ %ud] 2]]
+        ::  /pub/page-edit: this lattice takes atomic host-side remote
+        ::  page saves at /page-edit.sig (with immediate %res reply).
+            [%fall %& [/pub %'page-edit'] [[/ %ud] 1]]
         ::  /pub/share-move: this lattice takes %mov notices at /shares.sig
         ::  under [/ %noun], updating shared entries, links and follows in
         ::  place when a host moves a shared file or folder.
@@ -568,6 +572,17 @@
         ::  for it (+send-public-how), and the sender comes from the
         ::  transport. It only pokes the writer, which checks the grant.
             [%fall %& [/ %'know.sig'] [[/ %sig] ~]]
+        ::  /page-edit.sig: the inbox for a receiver's atomic save of a
+        ::  shared page (+apply-page-edit), and for a host's %res reply to
+        ::  our own in-flight +remote-write. /page-edit-wait holds our
+        ::  pending outbound requests so only the expected host can answer
+        ::  a rid into /page-edit-res. /move-rewrite holds short-lived
+        ::  [pages memories] counts from %rewrite-links on page-move.
+            [%fall %& [/ %'page-edit.sig'] [[/ %sig] ~]]
+            [%fall %| /page-edit-wait empty-dir:loader]
+            [%fall %| /page-edit-res empty-dir:loader]
+            [%fall %| /page-edit-cap empty-dir:loader]
+            [%fall %| /move-rewrite empty-dir:loader]
         ::  /forum-sweep.sig: the forum prune timer. Behn-woken on a six-hour
         ::  grid; deletes through the one writer (+forum-sweep).
             [%fall %& [/ %'forum-sweep.sig'] [[/ %sig] ~]]
@@ -836,6 +851,15 @@
         ;<  [=from:fiber:nexus =sage:tarball]  bind:m  take-poke-from:io
         ;<  ~  bind:m  (apply-know-edit from sage)
         $
+      ::  /page-edit.sig: atomic host-side remote page saves and %res replies.
+          [~ %'page-edit.sig']
+        ;<  ~  bind:m  (rise-later prod "lattice /page-edit.sig" "")
+        ;<  ~  bind:m  (sweep-dir /page-edit-wait)
+        ;<  ~  bind:m  (sweep-dir /page-edit-res)
+        |-
+        ;<  [=from:fiber:nexus =sage:tarball]  bind:m  take-poke-from:io
+        ;<  ~  bind:m  (apply-page-edit from sage)
+        $
       ::  /forum-sweep.sig: the forum prune timer (see +forum-sweep-loop).
           [~ %'forum-sweep.sig']
         ;<  ~  bind:m  (rise-later prod "lattice /forum-sweep.sig" "")
@@ -1016,7 +1040,7 @@
           ;<  eg=?  bind:n  (edit-granted rel)
           ?.  eg  (pure:n |)
           ;<  ~  bind:n  ?:(lx (pure:(fiber:fiber:nexus ,~) ~) (set-edit-lock up rel))
-          ;<  ~  bind:n  (prune-hist (rf up pdir %code) history-keep history-window)
+          ;<  ~  bind:n  (prune-page rel)
           (pure:n !pc)
         =?  bild  !=(src held)
           ?:  lock  [%| edit-lock-msg]
@@ -1110,6 +1134,7 @@
           [~ %'fs.sig']
         ;<  ~  bind:m  (rise-later prod "lattice /fs.sig" "")
         ;<  ~  bind:m  sweep-link-done
+        ;<  ~  bind:m  (sweep-dir /move-rewrite)
         fs-serve
       ::  /link-reads/<id>: a live read of one link (+link-read-later), for a
       ::  lattice-fs read that answered from the link's cache. The grub holds
@@ -1444,7 +1469,8 @@
     (murn keeps.kd |=([pax=path src=@t pw=?] ?:(pw ~ `[pax src])))
   =/  marked=(list [pax=path src=@t])
     (murn keeps.kd |=([pax=path src=@t pw=?] ?.(pw ~ `[pax src])))
-  ;<  ~  bind:m  (poke-eval [%make-many (weld plain pages)])
+  ;<  ~  bind:m
+    (poke-eval [%make-many-by ?~(key 'owner' (key-wid u.key)) (weld plain pages)])
   ;<  ~  bind:m
     |-  ^-  form:m
     ?~  marked  (pure:m ~)
@@ -1643,10 +1669,11 @@
   ::  a create-only save is checked again where it lands (%make-new):
   ::  two creates of one name can both pass the checks above
   =/  new=?  (~(has by args) 'new')
+  =/  op=@t  ?:(?=(~ src.pc) 'create' ?:(conflicted 'conflict-save' 'save'))
   ;<  ~  bind:m
     %-  poke-eval
     ?:  new  [%make-new (pax-of u.name) src wid]
-    [%make-by (pax-of u.name) src wid claim]
+    [%make-by-op (pax-of u.name) src wid op claim]
   ::  answer once the write is down: the writer took the poke above
   ::  before it applied it. The next save's base check, and the rev
   ::  below, then see it.
@@ -2554,12 +2581,119 @@
     ::  sending it again is landed, never a conflict with ourselves.
     (pure:m &+[ud0 ud0])
   ::  the writer's base is behind the owner's page: refuse, so nothing
-  ::  overwrites text the writer never saw. Not a compare-and-swap: a third
-  ::  party's write landing between this peek and our make is overwritten,
-  ::  and the re-peek's rev below may already include a write after ours,
-  ::  which the writer then carries as its next base. The window is one
-  ::  round trip, the same apply-then-check caveat as a local page-save.
+  ::  overwrites text the writer never saw.
   ?:  &(?=(^ base) !=(u.base ud0))  (pure:m |+[409 'conflict'])
+  ::  for a lattice page code grub on a host advertising /pub/page-edit,
+  ::  use the authenticated host-side atomic /page-edit.sig path so
+  ::  concurrent peers editing the same base serialize in the host writer:
+  ::  exactly one wins (200 with its exact rev) and the other gets 409.
+  =/  nk  (notice-kind:ls `path`pax)
+  ?:  ?=([~ %page * %|] nk)
+    =/  hb=path
+      (scag (sub (lent `path`pax) :(add (lent (kind-root:ls %page)) (lent rel.u.nk) 1)) `path`pax)
+    ;<  has-cap=?  bind:m  (peer-page-edit-cap shp hb wait)
+    ?:  has-cap
+      (page-remote-save shp hb `path`pax file-road body ud0 wait)
+    (remote-write-legacy shp dir nam file-road sang.u.ms ud0 body wait)
+  (remote-write-legacy shp dir nam file-road sang.u.ms ud0 body wait)
+::  +peer-page-edit-cap: whether `shp` at `hb` advertises /pub/page-edit,
+::  cached under /page-edit-cap/<ship> (1h positive, 5m negative) so repeat
+::  remote saves do not pay a 5s probe on every write.
+++  peer-page-edit-cap
+  |=  [shp=@p hb=path wait=@dr]
+  =/  m  (fiber:fiber:nexus ,?)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  now=@da  bind:m  bowl-now
+  =/  cr=road:tarball  (rf up /page-edit-cap (scot %p shp))
+  ;<  cv=view:nexus  bind:m  (peek:fio cr ~)
+  =/  cached=(unit [at=@da chb=path ok=?])
+    ?.  ?=([%file *] cv)  ~
+    (mole |.(;;([at=@da chb=path ok=?] (sang-noun:tarball sang.cv))))
+  ?:  ?&  ?=(^ cached)
+          =(hb chb.u.cached)
+          (gte now at.u.cached)
+          (lth (sub now at.u.cached) ?:(ok.u.cached ~h1 ~m5))
+      ==
+    (pure:m ok.u.cached)
+  ;<  cap=(unit view:nexus)  bind:m
+    (peek-remote-quiet [%& %& (weld hb /pub) %'page-edit'] shp (min wait ~s5))
+  =/  ok=?  ?=([~ %file *] cap)
+  ;<  *  bind:m  (over-as-soft:io cr [[/ %noun] [now hb ok]] [/ %noun])
+  (pure:m ok)
+::  +page-remote-save: atomic host-side remote page save through the host's
+::  /page-edit.sig inbox. Registers `rid` locally in /page-edit-wait so our
+::  /page-edit.sig accepts an immediate sender-verified %res from `shp`
+::  (200 landed with exact rev, 409 conflict, or 403 refused), with a
+::  re-peek fallback on `file-road`. Carries our `self-base` so the host
+::  replies to the exact base we run at even if we are not in its peers.json.
+++  page-remote-save
+  |=  [shp=@p hb=path pax=path file-road=road:tarball body=@t ud0=@ud wait=@dr]
+  =/  m  (fiber:fiber:nexus ,(each [old=@ud new=@ud] [code=@ud msg=@t]))
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  sb=path  bind:m  self-base
+  ;<  nw=wire  bind:m  (nonce:io /pe)
+  =/  rid=@ta  (rear nw)
+  =/  wr=road:tarball  (rf up /page-edit-wait rid)
+  =/  rr=road:tarball  (rf up /page-edit-res rid)
+  =/  drop-tmp
+    =/  n  (fiber:fiber:nexus ,~)
+    ;<  *  bind:n  (cull-soft:io wr)
+    ;<  *  bind:n  (cull-soft:io rr)
+    (pure:n ~)
+  ;<  ~  bind:m  (put-file wr [/ %noun] shp)
+  =/  req=load:remo:nexus
+    :-  [/page-edit %& hb %'page-edit.sig']
+    [%poke [/lattice %page-edit] `page-edit:ls`[%0 pax body ud0 rid sb]]
+  ;<  ack=(unit (unit tang))  bind:m  (remote-load-ack shp req wait)
+  ?~  ack
+    ;<  ~  bind:m  drop-tmp
+    (pure:m |+[504 (unacked-msg shp)])
+  ?^  u.ack
+    ;<  ~  bind:m  drop-tmp
+    ;<  *  bind:m  (cull-soft:io (rf up /page-edit-cap (scot %p shp)))
+    (pure:m |+[502 'remote rejected the write'])
+  ;<  now=@da  bind:m  bowl-now
+  =/  until=@da  (add now wait)
+  =/  step=@ud  0
+  |-  ^-  form:m
+  ;<  rv=view:nexus  bind:m  (peek:fio rr ~)
+  ?:  ?=([%file *] rv)
+    =/  res=(unit [code=@ud rev=@ud msg=@t])
+      (mole |.(;;([code=@ud rev=@ud msg=@t] (sang-noun:tarball sang.rv))))
+    ?^  res
+      ;<  ~  bind:m  drop-tmp
+      ?:  =(200 code.u.res)  (pure:m &+[ud0 rev.u.res])
+      (pure:m |+[code.u.res ?:(=(msg.u.res '') 'conflict' msg.u.res)])
+    ;<  ~  bind:m  drop-tmp
+    (pure:m |+[502 'remote rejected the write'])
+  ;<  t=@da  bind:m  bowl-now
+  ?:  (gte t until)
+    ;<  ~  bind:m  drop-tmp
+    (pure:m |+[202 'the host took the save, and no new revision showed in time'])
+  ::  re-peek fallback every second tick (~500ms) in case %res was delayed
+  ;<  got=(unit (each [old=@ud new=@ud] [code=@ud msg=@t]))  bind:m
+    =/  n  (fiber:fiber:nexus ,(unit (each [old=@ud new=@ud] [code=@ud msg=@t])))
+    ?.  =(1 (mod step 2))  (pure:n ~)
+    ;<  vs=(unit view:nexus)  bind:n  (peek-remote-quiet file-road shp (min ~s2 (sub until t)))
+    ?.  &(?=([~ %file *] vs) (gth ud.cass.u.vs ud0))  (pure:n ~)
+    =/  nb=(unit @t)  (grub-text sang.u.vs)
+    ?.  =(nb `body)  (pure:n `|+[409 'conflict'])
+    (pure:n `&+[ud0 ud.cass.u.vs])
+  ?^  got
+    ;<  ~  bind:m  drop-tmp
+    (pure:m u.got)
+  ;<  ~  bind:m  (sleep-draining (div ~s1 4))
+  $(step +(step))
+::  +remote-write-legacy: raw grubbery %make path for non-page grubs and
+::  older hosts that do not advertise /pub/page-edit.
+++  remote-write-legacy
+  |=  $:  shp=@p  dir=path  nam=@ta  file-road=road:tarball
+          =sang:tarball  ud0=@ud  body=@t  wait=@dr
+      ==
+  =/  m  (fiber:fiber:nexus ,(each [old=@ud new=@ud] [code=@ud msg=@t]))
+  ^-  form:m
   ::  rebuild the noun in the grub's OWN shape (cord / wain / mime) and send
   ::  it under its OWN blot, with NO destination conversion. Converting
   ::  mime->blot at the destination needs the target marc to carry a mime
@@ -2567,16 +2701,18 @@
   ::  make SILENTLY on their side (found live: the save 403'd on the
   ::  revision check while a blot-converted remote_over "landed" an empty
   ::  body). Shape-preserving nouns need no tube; their marc just re-clams.
-  =/  dst=blot:tarball  p.sang.u.ms
-  =/  nn=*  (sang-noun:tarball sang.u.ms)
+  =/  dst=blot:tarball  p.sang
+  =/  nn=*  (sang-noun:tarball sang)
   ?:  &(?=(~ (mole |.(;;(@t nn)))) ?=(~ (mole |.(;;(wain nn)))) !=([/ %mime] dst))
     (pure:m |+[415 'grub shape not editable as text'])
+  =/  is-wain=?  &(?=(~ (mole |.(;;(@t nn)))) ?=(^ (mole |.(;;(wain nn)))))
+  =/  expected=@t  ?:(is-wain (of-wain:format (to-wain:format body)) body)
   =/  bd=[b=bask:tarball d=(unit blot:tarball)]
     ?:  ?=(^ (mole |.(;;(@t nn))))
       [[dst `*`body] ~]
-    ?:  ?=(^ (mole |.(;;(wain nn))))
+    ?:  is-wain
       [[dst `*`(to-wain:format body)] ~]
-    =/  mt=path  (fall (grub-mime-type sang.u.ms) /text/plain)
+    =/  mt=path  (fall (grub-mime-type sang) /text/plain)
     [[[/ %mime] `*``mime`[mt (as-octs:mimes:html body)]] ~]
   =/  req=load:remo:nexus  [[/remote-save %& dir nam] %make %.y %.n |+[b.bd d.bd]]
   ;<  ack=(unit (unit tang))  bind:m  (remote-load-ack shp req wait)
@@ -2589,6 +2725,8 @@
     ud.cass.u.vs
   ?.  (gth ud1 ud0)
     (pure:m |+[403 'write did not land — no make permission on that path?'])
+  ?.  &(?=([%file *] u.vs) =(`expected (grub-text sang.u.vs)))
+    (pure:m |+[409 'conflict'])
   (pure:m &+[ud0 ud1])
 ::  +unacked-msg: a write sent that the host did not ack in time
 ++  unacked-msg
@@ -3330,7 +3468,9 @@
     =/  bod=@t  (front-set:lk body.u.e 'verified' (iso-day:lk now))
     =/  by=@t  ?^(key by.u.key (~(gut by args) 'author' ''))
     =?  bod  !=('' by)  (front-set:lk bod 'verified-by' by)
-    ;<  ~  bind:m  (poke-know ?~(key [%save (spat u.ko) bod] [%key-save (spat u.ko) bod id.u.key]))
+    ;<  ~  bind:m
+      %-  poke-know
+      ?~(key [%save-by (spat u.ko) bod 'owner' 'verify'] [%key-save-by (spat u.ko) bod id.u.key 'verify'])
     ?~  key  (send-ok eyre-id)
     ;<  ~  bind:m  writer-sync
     ;<  bad=(unit [code=@ud msg=@t])  bind:m  (key-landed u.key u.ko bod)
@@ -3361,7 +3501,9 @@
     ?:  &(?=(^ key) ?=(^ nk) ?=(^ n) !(sensitive:lk u.e) (sensitive:lk u.n))
       (send-err eyre-id 403 'an agent key cannot supersede an ordinary entry with a sensitive one')
     =/  bod=@t  (front-set:lk body.u.e 'superseded-by' ?~(nk '' (spat u.nk)))
-    ;<  ~  bind:m  (poke-know ?~(key [%save (spat u.ok) bod] [%key-save (spat u.ok) bod id.u.key]))
+    ;<  ~  bind:m
+      %-  poke-know
+      ?~(key [%save-by (spat u.ok) bod 'owner' 'supersede'] [%key-save-by (spat u.ok) bod id.u.key 'supersede'])
     ?~  key  (send-ok eyre-id)
     ;<  ~  bind:m  writer-sync
     ;<  bad=(unit [code=@ud msg=@t])  bind:m  (key-landed u.key u.ok bod)
@@ -3507,6 +3649,8 @@
     =/  revs=(list [ud=@ud da=@da])
       %+  sort  (turn own |=([c=cass:clay *] [ud.c (~(gut by at) ud.c da.c)]))
       |=([a=[ud=@ud da=@da] b=[ud=@ud da=@da]] (gth ud.a ud.b))
+    ;<  wr=(map @ud rev-meta:lk)  bind:m  (read-writers up (pax-of u.name))
+    ;<  kby=(map @t @t)  bind:m  read-key-by
     %+  send-json  eyre-id
     %-  pairs:enjs:format
     :~  ['name' s+u.name]
@@ -3514,7 +3658,7 @@
         :-  %a
         %+  turn  revs
         |=  [ud=@ud da=@da]
-        (pairs:enjs:format ~[['rev' (numb:enjs:format ud)] ['updated' s+(scot %da da)]])
+        (rev-json ud da (~(get by wr) ud) kby)
     ==
   ::  page-source-at: a page's source AS OF a revision. Read-only view.
   ::  Restoring = the client re-saves the old body as a fresh revision, so
@@ -4095,18 +4239,25 @@
     ?:  (is-banned:ls bans u.shp)
       (send-err eyre-id 403 'that ship is banned, unban it first')
     ;<  sb=path  bind:m  self-base
-    =/  rl=(unit [rel=path dir=?])  (ask-rel:ls sb u.pp)
+    =/  rl=(unit [sk=share-kind:ls rel=path dir=?])  (ask-target:ls sb u.pp)
     ?~  rl  (send-err eyre-id 400 'not one of ours')
-    =/  pdir=path  (weld /page rel.u.rl)
     ;<  ex=?  bind:m
-      %-  peek-exists:fio
-      ?:(dir.u.rl (rv up pdir) (rf up pdir %code))
-    ?.  ex  (send-err eyre-id 404 'no such page')
+      ?:  ?=(%know sk.u.rl)
+        (peek-exists:fio (entry-road up /know/vault rel.u.rl))
+      =/  pdir=path  (weld /page rel.u.rl)
+      (peek-exists:fio ?:(dir.u.rl (rv up pdir) (rf up pdir %code)))
+    ?.  ex  (send-err eyre-id 404 ?:(?=(%know sk.u.rl) 'no such memory' 'no such page'))
+    =/  sens=@ud  (fall (rush (~(gut by args) 'sens' '') dem) 0)
     ;<  st=acl-out  bind:m
-      ?:  dir.u.rl  (share-folder-grant %page (ship-gname u.shp) (silt ~[u.shp]) 'edit' rel.u.rl 0)
+      ?:  ?=(%know sk.u.rl)
+        ;<  t=share-out  bind:(fiber:fiber:nexus ,acl-out)
+          (share-page-with %know u.shp 'edit' rel.u.rl sens)
+        (pure:(fiber:fiber:nexus ,acl-out) ?:(?=(%sens -.t) t -.t))
+      ?:  dir.u.rl  (share-folder-grant %page (ship-gname u.shp) (silt ~[u.shp]) 'edit' rel.u.rl sens)
       ;<  t=share-out  bind:(fiber:fiber:nexus ,acl-out)
-        (share-page-with %page u.shp 'edit' rel.u.rl 0)
+        (share-page-with %page u.shp 'edit' rel.u.rl sens)
       (pure:(fiber:fiber:nexus ,acl-out) ?:(?=(%sens -.t) t -.t))
+    ?^  st  (send-sens eyre-id n.st)
     ?:  ?=(%banned st)  (send-err eyre-id 403 'that ship is banned, unban it first')
     ?.  ?=(%ok st)  (ug-refused eyre-id)
     ;<  ~  bind:m  (tell &)
@@ -4632,7 +4783,11 @@
       ?.  |((~(has by args) 'dname') (~(has by args) 'dnames'))
         (send-err eyre-id 400 'same name')
       ;<  ~  bind:m  (poke-dnames args (pax-of u.to))
-      (send-json eyre-id (pairs:enjs:format ~[['moved' (numb:enjs:format 0)]]))
+      %+  send-json  eyre-id
+      %-  pairs:enjs:format
+      :~  ['moved' (numb:enjs:format 0)]
+          ['rewritten' (pairs:enjs:format ~[['pages' (numb:enjs:format 0)] ['memories' (numb:enjs:format 0)]])]
+      ==
     ;<  r=(each @ud [code=@ud msg=@t])  bind:m  (fs-move u.from u.to)
     ?:  ?=(%| -.r)  (send-err eyre-id code.p.r msg.p.r)
     ::  ?dname= / ?dnames=: the display names for the NEW path ('' on dname
@@ -4642,6 +4797,9 @@
     ::  the folders above the source that this move emptied, when it put
     ::  the whole path under a new one, go with it (+prune-husks)
     ;<  gone=(list path)  bind:m  (prune-husks (pax-of u.from) (pax-of u.to))
+    ::  atomically rewrite incoming wikilinks and internal links across
+    ::  prose pages and live memories, updating backlinks cleanly
+    ;<  [rpg=@ud rkn=@ud]  bind:m  (rewrite-moved-links (pax-of u.from) (pax-of u.to))
     ::  and the moved page's rev where it landed (0 for a folder): an
     ::  editor showing it saves from that rev now, not the source's
     ;<  ph=[rev=@ud src=(unit @t)]  bind:m  (page-head (pax-of u.to))
@@ -4650,6 +4808,7 @@
     :~  ['moved' (numb:enjs:format p.r)]
         ['rev' (numb:enjs:format rev.ph)]
         ['pruned' a+(turn gone |=(g=path s+(crip (pax-str g))))]
+        ['rewritten' (pairs:enjs:format ~[['pages' (numb:enjs:format rpg)] ['memories' (numb:enjs:format rkn)]])]
     ==
       ::  the commons query bridge (docs/obelisk-mirror.md section 6): raw
       ::  urQL in the body, the desk's result as JSON out. Owner-gated by
@@ -5523,6 +5682,11 @@
         |=([c=cass:clay *] ?.((in-life:lfl fl ud.c) ~ `[ud.c da.c]))
       |=  [a=[ud=@ud da=@da] b=[ud=@ud da=@da]]
       (lth ud.a ud.b)
+    =/  ko=(unit path)  (know-key u.raw)
+    ;<  wr=(map @ud rev-meta:lk)  bind:m
+      ?~  ko  (pure:(fiber:fiber:nexus ,(map @ud rev-meta:lk)) ~)
+      (read-writers-at (know-writers-road up ?:(trashed.u.hr /know/trash-vault /know/vault) u.ko))
+    ;<  kby=(map @t @t)  bind:m  read-key-by
     %+  send-json  eyre-id
     %-  pairs:enjs:format
     :~  ['key' s+u.raw]
@@ -5531,7 +5695,7 @@
         :-  %a
         %+  turn  revs
         |=  [ud=@ud da=@da]
-        (pairs:enjs:format ~[['rev' (numb:enjs:format ud)] ['updated' s+(scot %da da)]])
+        (rev-json ud da (~(get by wr) ud) kby)
     ==
   ::  a know entry's full content (body/tags/updated) AS OF a revision.
       [%'GET' %know-read-at]
@@ -5591,7 +5755,7 @@
       (mole |.(!<(know-entry:lk (need-vase:tarball sang.sn))))
     ?~  e  (send-err eyre-id 404 'not found')
     ;<  now=@da  bind:m  bowl-now
-    ;<  ~  bind:m  (poke-know [%import (spat u.ko) u.e(updated now)])
+    ;<  ~  bind:m  (poke-know [%restore-rev (spat u.ko) u.e(updated now)])
     (send-ok eyre-id)
   ::  prune a live key's history to the newest `keep` revisions (default 10, floor
   ::  1). DESTRUCTIVE + IRREVERSIBLE: %lose hard-drops the picked revisions and
@@ -6093,7 +6257,10 @@
     ::  the writer checks a key's save again and may refuse it, so wait
     ::  for its outcome rather than answer ok for a save that never landed
     ;<  ~  bind:m  writer-sync
-    ;<  bad=(unit [code=@ud msg=@t])  bind:m  (key-landed u.key u.ko ?>(?=(%key-save -.act.p.pl) body.act.p.pl))
+    =/  kbody=@t
+      ?:  ?=(%key-save -.act.p.pl)  body.act.p.pl
+      ?>(?=(%key-save-by -.act.p.pl) body.act.p.pl)
+    ;<  bad=(unit [code=@ud msg=@t])  bind:m  (key-landed u.key u.ko kbody)
     ?^  bad  (send-err eyre-id code.u.bad msg.u.bad)
     (send-json eyre-id out.p.pl)
   ::  many saves in one writer event: one store read, one duplicate pass,
@@ -6194,7 +6361,7 @@
       (send-err eyre-id 403 'an agent key cannot add the core tag: only the owner can')
     ;<  g=(unit [code=@ud msg=@t])  bind:m  (key-guard key u.ko & rnow)
     ?^  g  (send-err eyre-id code.u.g msg.u.g)
-    ;<  ~  bind:m  (poke-know [%tag (spat u.ko) u.tg])
+    ;<  ~  bind:m  (poke-know [%tag-by (spat u.ko) u.tg ?~(key 'owner' (key-wid u.key))])
     (send-ok eyre-id)
   ::
       [%'POST' %know-untag]
@@ -6209,7 +6376,7 @@
     ::  entry out of it (or puts one in, /know-tag)
     ?:  &(?=(^ key) (core-tag:lk u.tg))
       (send-err eyre-id 403 'an agent key cannot remove the core tag: only the owner can')
-    ;<  ~  bind:m  (poke-know [%untag (spat u.ko) u.tg])
+    ;<  ~  bind:m  (poke-know [%untag-by (spat u.ko) u.tg ?~(key 'owner' (key-wid u.key))])
     (send-ok eyre-id)
   ::  core entries an agent key tagged while keys still could: the
   ::  Knowledge view shows them in a notice until the owner keeps or
@@ -6228,7 +6395,7 @@
     ;<  now=@da  bind:m  bowl-now
     =/  bod=@t
       (front-set:lk (front-set:lk body.u.e 'source' 'user') 'kept' (iso-day:lk now))
-    ;<  ~  bind:m  (poke-know [%save (spat u.ko) bod])
+    ;<  ~  bind:m  (poke-know [%save-by (spat u.ko) bod 'owner' 'keep'])
     (send-ok eyre-id)
   ::
   ::  ── skills (lib/lattice-skills, docs/agent-knowledge.md, Skills) ──
@@ -7535,10 +7702,10 @@
 ::  /rune/source.json is configured, or receive pre-populated /rune/* grubs.
 ::  scripts/build-rune-web.mjs --check-pin keeps these constants in step with
 ::  scripts/lib/rune-web-pin.mjs.
-::  Pinned to the standalone rune-web-runtime-1.0.67 branch at a fixed commit
+::  Pinned to the standalone rune-web-runtime-1.0.68 branch at a fixed commit
 ::  on raw.githubusercontent.com (plain address, no signed release redirect).
-++  rune-url  ^-(@t 'https://raw.githubusercontent.com/nisfeb/lattice/b203159a476ce39576b112d7f4e7f60a85c2cc3c/')
-++  rune-ver  ^-(@t '1.0.67')
+++  rune-url  ^-(@t 'https://raw.githubusercontent.com/nisfeb/lattice/a063eea6327567fb42d44ae3b65d0cd07f1c4c6a/')
+++  rune-ver  ^-(@t '1.0.68')
 ++  rune-files
   ^-  (list rune-file:lrn)
   :~  :*  %'s-rune-bridge.js'  %'s-rune-bridge.js'
@@ -7578,12 +7745,12 @@
           866  'application/javascript'  ~
       ==
       :*  %'app.js'  %'app.js'
-          '79db988b726f2a1b95678327bb95243d77f8c1b02a7e6de7c6c7502773a0abc3'
+          '48a9aa89b394017cad48069a4604cf6744fbc320645f7ea56cd34ac0fa67743d'
           157.592  'application/javascript'  ~
       ==
       :*  %'app_bg.wasm'  %'app_bg.wasm.gz'
-          '5663d4751862ee9340c265b47d804df6d1aff39d4c47601073cba18c2f9091d1'
-          5.926.067  'application/wasm'  `'gzip'
+          '065e542b36c227e3650713f167219cf1cd0297494ac46282da9a8c6a9a55f62d'
+          5.952.485  'application/wasm'  `'gzip'
       ==
       :*  %'Inter-Medium.ttf'  %'Inter-Medium.ttf.gz'
           '78c514ebf366d3789811ebe754bd4737e2cb8a70006baf5bad9919dbe45d8b81'
@@ -8054,14 +8221,17 @@
   %+  turn  acts
   |=  act=know-action:lk
   ^-  (list [k=path imp=(unit know-entry:lk)])
-  =/  imp=(unit know-entry:lk)  ?:(?=(%import -.act) `entry.act ~)
+  =/  imp=(unit know-entry:lk)
+    ?:  ?=(%import -.act)  `entry.act
+    ?:  ?=(%restore-rev -.act)  `entry.act
+    ~
   %+  murn
     ?-  -.act
       %move  ~[from.act to.act]
     ::  split by shape: a bare key and a key with a second field sit at
     ::  different axes, so one case cannot name key.act for both
       ?(%del %restore)  ~[key.act]
-      ?(%save %key-save %tag %untag %import %import-trashed)  ~[key.act]
+      ?(%save %save-by %key-save %key-save-by %tag %untag %tag-by %untag-by %import %import-trashed %restore-rev)  ~[key.act]
     ::  its key is a path already, and +apply refused any that does not
     ::  come back from +know-key as itself
       %peer-save  ~[(spat key.act)]
@@ -8422,14 +8592,18 @@
   =|  bad=(map path [code=@ud msg=@t])
   |-  ^-  form:m
   ?~  acts  (pure:m bad)
-  ?.  ?=(%key-save -.i.acts)  $(acts t.acts)
+  =/  kb=(unit [kt=@t bod=@t])
+    ?:  ?=(%key-save -.i.acts)     `[key.i.acts body.i.acts]
+    ?:  ?=(%key-save-by -.i.acts)  `[key.i.acts body.i.acts]
+    ~
+  ?~  kb  $(acts t.acts)
   ::  a later save to the same key replaces this one's body: check that
-  =/  kt=@t  key.i.acts
-  ?:  (lien t.acts |=(a=know-action:lk &(?=(%key-save -.a) =(key.a kt))))
+  =/  kt=@t  kt.u.kb
+  ?:  (lien t.acts |=(a=know-action:lk &(?=(?(%key-save %key-save-by) -.a) =(key.a kt))))
     $(acts t.acts)
-  =/  ko=(unit path)  (know-key key.i.acts)
+  =/  ko=(unit path)  (know-key kt)
   ?~  ko  $(acts t.acts)
-  ;<  b=(unit [code=@ud msg=@t])  bind:m  (key-landed key u.ko body.i.acts)
+  ;<  b=(unit [code=@ud msg=@t])  bind:m  (key-landed key u.ko bod.u.kb)
   $(acts t.acts, bad ?~(b bad (~(put by bad) u.ko u.b)))
 ::  +writer-sync: return once the writer has finished every poke sent to
 ::  it before this one. It takes one poke at a time and answers a poke
@@ -8605,7 +8779,7 @@
   ?.  |(=('' source) =('user' source) =('agent' source))
     [%| 400 'source must be user or agent']
   ?:  (save-plain key args)
-    [%& [%save (spat ko) bod] (pairs:enjs:format ~[['ok' b+&]])]
+    [%& [%save-by (spat ko) bod 'owner' 'save'] (pairs:enjs:format ~[['ok' b+&]])]
   ::  the stamp writes the front matter. A block the body brought that
   ::  holds anything else is kept as text (+prose-of:lk), not dropped.
   =/  prose=@t  (prose-of:lk bod old)
@@ -8637,8 +8811,9 @@
     ?~  key  ?:(=('0' sarg) | |(=('1' sarg) was))
     |(=('1' sarg) was (tainted:ky u.key now))
   =/  body=@t  (stamp:lk old prose author source now sens)
+  =/  op=@t  ?:(?=(~ old) 'create' ?:(conflicted 'conflict-save' 'save'))
   :+  %&
-    ?~(key [%save (spat ko) body] [%key-save (spat ko) body id.u.key])
+    ?~(key [%save-by (spat ko) body 'owner' op] [%key-save-by (spat ko) body id.u.key op])
   %-  pairs:enjs:format
   :~  ['ok' b+&]
       ['created' b+?=(~ old)]
@@ -8684,8 +8859,10 @@
   =/  e=know-entry:lk
     %^  merge-save:lk  old
       ::  the body sits at another axis in each, so one case per shape
-      ?:  ?=(%save -.act.p.pl)  body.act.p.pl
-      ?>(?=(%key-save -.act.p.pl) body.act.p.pl)
+      ?:  ?=(%save -.act.p.pl)         body.act.p.pl
+      ?:  ?=(%save-by -.act.p.pl)      body.act.p.pl
+      ?:  ?=(%key-save -.act.p.pl)     body.act.p.pl
+      ?>(?=(%key-save-by -.act.p.pl) body.act.p.pl)
     bnow
   =/  rest=(list [path know-entry:lk])
     (skip pool |=([k=path *] =(k u.ko)))
@@ -10107,8 +10284,13 @@
     ;<  *  bind:m  (cull-soft:io (rf up /forum/notes i.ids))
     $(ids t.ids)
       %make
-    ;<  old=?  bind:m  (peek-exists:fio (rf up (weld /page pax.act) %code))
+    ;<  pc=[rev=@ud src=(unit @t)]  bind:m  (page-head pax.act)
+    =/  old=?  ?=(^ src.pc)
     ;<  ~  bind:m  (write-page root pax.act src.act &)
+    ;<  ~  bind:m
+      ?:  =(`src.act src.pc)  (pure:m ~)
+      ;<  ph=[rev=@ud src=(unit @t)]  bind:m  (page-head pax.act)
+      (note-writer up pax.act rev.ph 'owner' ?:(old 'save' 'create'))
     ::  a shared page's vault copy follows every write, not just the share
     ::  click, published in the background so the save answers at once
     ;<  pen=(unit [pub-pending:lp pub-trying:lp])  bind:m
@@ -10123,6 +10305,8 @@
     ?:  old  (pure:m ~)
     (grant-new %page root pax.act)
       %make-by
+    $(act [%make-by-op pax.act src.act who.act '' base.act])
+      %make-by-op
     ;<  pc=[rev=@ud src=(unit @t)]  bind:m  (page-head pax.act)
     ::  a claimed base is a page at that rev: gone since is moved past too
     ?:  ?&(?=(^ base.act) |(?=(~ src.pc) !=(u.base.act rev.pc)) !=(`src.act src.pc))
@@ -10130,13 +10314,16 @@
       (pure:m ~)
     ;<  old=?  bind:m  (peek-exists:fio (rf up (weld /page pax.act) %code))
     ;<  ~  bind:m  (write-page root pax.act src.act &)
+    =/  who=@t  ?:(=('' who.act) 'owner' who.act)
+    =/  op=@t   ?:(=('' op.act) ?:(old 'save' 'create') op.act)
     ;<  ~  bind:m
-      ?:  =('' who.act)  (pure:m ~)
-      ?^  src.pc  (note-writer up pax.act +(rev.pc) who.act)
+      ?^  src.pc
+        ?:  =(`src.act src.pc)  (pure:m ~)
+        (note-writer up pax.act +(rev.pc) who op)
       ::  a new page has no rev to count from: its first is 0, or above
       ::  the old ones at a name used before. Read the one it got.
       ;<  ph=[rev=@ud src=(unit @t)]  bind:m  (page-head pax.act)
-      (note-writer up pax.act rev.ph who.act)
+      (note-writer up pax.act rev.ph who op)
     ;<  pen=(unit [pub-pending:lp pub-trying:lp])  bind:m
       (pub-mark root now pax.act src.act)
     ;<  ~  bind:m  (yield-event root now pen pax.act /writer/yield)
@@ -10146,9 +10333,42 @@
       %make-new
     ::  create-only: a name taken since the route looked is left as it is
     ;<  taken=?  bind:m  (peek-exists:fio (rf up (weld /page pax.act) %code))
-    ?.  taken  $(act [%make-by pax.act src.act who.act ~])
+    ?.  taken  $(act [%make-by-op pax.act src.act who.act 'create' ~])
     %-  (say 1 ~[leaf+"lattice: a create of {(spud pax.act)} found a page there and was not written"])
     (pure:m ~)
+      %peer-page-save
+    ::  authenticated atomic remote page save from /page-edit.sig: check
+    ::  edit permission, body cap, page existence, base revision, and
+    ::  content-envelope safety atomically inside the single writer.
+    ;<  ok=?  bind:m  (page-may-edit who.act pax.act)
+    ?.  ok
+      ;<  ~  bind:m  (page-edit-reply who.act rbase.act rid.act 403 0 'remote rejected the write')
+      (refuse "a peer page save: {<who.act>} may not edit {(spud pax.act)}")
+    ?:  (gth (met 3 src.act) body-cap)
+      ;<  ~  bind:m  (page-edit-reply who.act rbase.act rid.act 413 0 'body too large')
+      (refuse "a peer page save: body over cap at {(spud pax.act)}")
+    ;<  pc=[rev=@ud src=(unit @t)]  bind:m  (page-head pax.act)
+    ?~  src.pc
+      ;<  ~  bind:m  (page-edit-reply who.act rbase.act rid.act 404 0 'no such file on that ship')
+      (refuse "a peer page save: no such page {(spud pax.act)}")
+    ?:  =(u.src.pc src.act)
+      (page-edit-reply who.act rbase.act rid.act 200 rev.pc '')
+    ?.  =(base.act rev.pc)
+      ;<  ~  bind:m  (page-edit-reply who.act rbase.act rid.act 409 rev.pc 'conflict')
+      (refuse "a peer page save: stale base at {(spud pax.act)}")
+    ?:  &(?=(^ (plain-body u.src.pc)) ?=(~ (plain-body src.act)))
+      ;<  ~  bind:m  (page-edit-reply who.act rbase.act rid.act 403 0 'remote rejected the write')
+      (refuse "a peer page save: non-content write to content page {(spud pax.act)}")
+    ;<  ~  bind:m  (write-page root pax.act src.act |)
+    ;<  ph=[rev=@ud src=(unit @t)]  bind:m  (page-head pax.act)
+    ;<  ~  bind:m  (note-writer up pax.act rev.ph (scot %p who.act) 'remote-save')
+    ;<  ~  bind:m  (page-edit-reply who.act rbase.act rid.act 200 rev.ph '')
+    ;<  pen=(unit [pub-pending:lp pub-trying:lp])  bind:m
+      (pub-mark root now pax.act src.act)
+    ;<  ~  bind:m  (yield-event root now pen pax.act /writer/yield)
+    (prune-page pax.act)
+      %rewrite-links
+    (rewrite-links-in root now rid.act from.act to.act)
       %move-make
     ::  a page a move copies to its new place, with a note beside it of
     ::  the source text it was copied from (`moved`). A move can run
@@ -10171,8 +10391,13 @@
       ?:(marked.act [%make-marked pax.act src.act] [%make pax.act src.act])
     (put-file mr [/ %noun] [from.act had.act])
       %make-marked
-    ;<  old=?  bind:m  (peek-exists:fio (rf up (weld /page pax.act) %code))
+    ;<  pc=[rev=@ud src=(unit @t)]  bind:m  (page-head pax.act)
+    =/  old=?  ?=(^ src.pc)
     ;<  ~  bind:m  (write-page root pax.act src.act |)
+    ;<  ~  bind:m
+      ?:  =(`src.act src.pc)  (pure:m ~)
+      ;<  ph=[rev=@ud src=(unit @t)]  bind:m  (page-head pax.act)
+      (note-writer up pax.act rev.ph 'owner' ?:(old 'save' 'create'))
     ;<  pen=(unit [pub-pending:lp pub-trying:lp])  bind:m
       (pub-mark root now pax.act src.act)
     ;<  ~  bind:m  (yield-event root now pen pax.act /writer/yield)
@@ -10180,6 +10405,8 @@
     ?:  old  (pure:m ~)
     (grant-new %page root pax.act)
       %make-many
+    $(act [%make-many-by 'owner' pages.act])
+      %make-many-by
     ::  Same work as %make, once per page, but inside ONE writer transaction.
     ::  The saving is the ~0.5s pier floor an upload used to pay per FILE. The
     ::  per-page darts are unchanged, so a batch is exactly as durable as the
@@ -10189,14 +10416,21 @@
     ::  the ship takes what is waiting. Unbroken, a key's 200-page batch held
     ::  the ship for as long as every write and compile took (security audit
     ::  run-1). Pokes to the writer stay queued meanwhile.
+    =/  who=@t  ?:(=('' who.act) 'owner' who.act)
     =|  done=@ud
     |-  ^-  form:m
     ?~  pages.act  (pure:m ~)
     ;<  ~  bind:m
       ?.  &(!=(0 done) =(0 (mod done 10)))  (pure:m ~)
       (sleep-draining (div ~s1 100))
-    ;<  old=?  bind:m  (peek-exists:fio (rf up (weld /page pax.i.pages.act) %code))
-    ;<  ~  bind:m  (make-page root pax.i.pages.act src.i.pages.act)
+    ;<  pc=[rev=@ud src=(unit @t)]  bind:m  (page-head pax.i.pages.act)
+    =/  old=?  ?=(^ src.pc)
+    ;<  ~  bind:m  (write-page root pax.i.pages.act src.i.pages.act &)
+    ;<  ~  bind:m
+      ?:  =(`src.i.pages.act src.pc)  (pure:m ~)
+      ;<  ph=[rev=@ud src=(unit @t)]  bind:m  (page-head pax.i.pages.act)
+      (note-writer up pax.i.pages.act rev.ph who ?:(old 'save' 'create'))
+    ;<  ~  bind:m  (prune-page pax.i.pages.act)
     ;<  *  bind:m  (pub-mark root now pax.i.pages.act src.i.pages.act)
     ;<  ~  bind:m  ?:(old (pure:m ~) (grant-new %page root pax.i.pages.act))
     $(pages.act t.pages.act, done +(done))
@@ -10805,6 +11039,7 @@
     :~  [k s+(scot %p who.r)]
         ['path' s+(spat pax.r)]
         ['name' s+(share-name:ls pax.r)]
+        ['kind' s+(ask-kind:ls pax.r)]
         ['note' s+note.r]
         ['when' (numb:enjs:format (rise-da-ms when.r))]
     ==
@@ -11336,7 +11571,7 @@
   ^-  form:m
   ?.  =([/lattice %eval-action] p.sage)  (pure:m |)
   =/  act=eval-action:le  !<(eval-action:le q.sage)
-  ?.  ?=(?(%make %make-marked %make-by %make-new %move-make) -.act)  (pure:m |)
+  ?.  ?=(?(%make %make-marked %make-by %make-by-op %make-new %move-make %peer-page-save) -.act)  (pure:m |)
   ;<  pen=pub-pending:lp  bind:m  (read-pub-pending root)
   =/  w=(unit pub-wait:lp)  (~(get by pen) (spat pax.act))
   (pure:m &(?=(^ w) |(dirty.u.w (gte sent.u.w now))))
@@ -11601,31 +11836,79 @@
 ++  prune-hist
   |=  [road=road:tarball keep=@ud window=@dr]
   (prune-hist-by road keep window ~)
-::  +writers-road / +read-writers / +note-writer: who wrote each of a
-::  page's revisions (+make-by), a map of rev to writer id beside its
-::  code grub. Not a tag on the revision: tagging makes a revision of its
-::  own, which moved the rev a save had just answered. The last 64 kept.
+::  +writers-road / +know-writers-road / +read-writers-at / +note-writer-at:
+::  who wrote each revision of a page or memory and what operation produced
+::  it, kept separate from editable text in a sibling `/writers` grub as
+::  `[%1 (map @ud rev-meta:lk)]`. Decodes legacy `(map @ud @t)` too.
 ++  writers-road
   |=  [up=@ud pax=path]
   ^-  road:tarball
   (rf up (weld /page pax) %writers)
+++  know-writers-road
+  |=  [up=@ud vbase=path key=path]
+  ^-  road:tarball
+  (rf up (weld vbase key) %writers)
+++  read-writers-at
+  |=  road=road:tarball
+  =/  m  (fiber:fiber:nexus ,(map @ud rev-meta:lk))
+  ^-  form:m
+  ;<  v=view:nexus  bind:m  (peek:fio road ~)
+  ?.  ?=([%file *] v)  (pure:m ~)
+  (pure:m (decode-writers:lk (sang-noun:tarball sang.v)))
 ++  read-writers
   |=  [up=@ud pax=path]
-  =/  m  (fiber:fiber:nexus ,(map @ud @t))
-  ^-  form:m
-  ;<  v=view:nexus  bind:m  (peek:fio (writers-road up pax) ~)
-  ?.  ?=([%file *] v)  (pure:m ~)
-  (pure:m (fall (mole |.(;;((map @ud @t) (sang-noun:tarball sang.v)))) ~))
+  (read-writers-at (writers-road up pax))
 ++  note-writer
-  |=  [up=@ud pax=path rev=@ud who=@t]
+  |=  [up=@ud pax=path rev=@ud who=@t op=@t]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
-  ;<  old=(map @ud @t)  bind:m  (read-writers up pax)
-  =/  new=(map @ud @t)  (~(put by old) rev who)
-  =/  ks=(list @ud)  (sort ~(tap in ~(key by new)) gth)
-  =?  new  (gth (lent ks) 64)
-    (malt (turn (scag 64 ks) |=(k=@ud [k (~(got by new) k)])))
-  (put-file (writers-road up pax) [/ %noun] new)
+  ;<  old=(map @ud rev-meta:lk)  bind:m  (read-writers up pax)
+  =/  new=(map @ud rev-meta:lk)  (put-writer:lk old rev who op)
+  (put-file (writers-road up pax) [/ %noun] [%1 new])
+++  read-know-writers
+  |=  [up=@ud key=path]
+  (read-writers-at (rf up (weld /know/vault key) %writers))
+++  note-know-writer
+  |=  [up=@ud key=path rev=@ud who=@t op=@t]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  old=(map @ud rev-meta:lk)  bind:m  (read-know-writers up key)
+  =/  new=(map @ud rev-meta:lk)  (put-writer:lk old rev who op)
+  (put-file (rf up (weld /know/vault key) %writers) [/ %noun] [%1 new])
+++  note-trash-writer
+  |=  [up=@ud key=path rev=@ud who=@t op=@t]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  old=(map @ud rev-meta:lk)  bind:m  (read-writers-at (rf up (weld /know/trash-vault key) %writers))
+  =/  new=(map @ud rev-meta:lk)  (put-writer:lk old rev who op)
+  (put-file (rf up (weld /know/trash-vault key) %writers) [/ %noun] [%1 new])
+++  read-key-by
+  =/  m  (fiber:fiber:nexus ,(map @t @t))
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  ks=keys:ky  bind:m  (read-keys (rf up / %keys))
+  (pure:m (~(run by ks) |=(r=key-row:ky by.r)))
+++  rev-json
+  |=  [ud=@ud da=@da meta=(unit rev-meta:lk) kby=(map @t @t)]
+  ^-  json
+  =/  base=(list [@t json])
+    ~[['rev' (numb:enjs:format ud)] ['updated' s+(scot %da da)]]
+  ?~  meta  (pairs:enjs:format base)
+  =/  wd=(unit [writer=@t kind=@t])  (writer-display:lk who.u.meta kby)
+  =/  wpart=(list [@t json])
+    ?~  wd  ~
+    ~[['writer' s+writer.u.wd] ['writer_kind' s+kind.u.wd]]
+  =/  opart=(list [@t json])
+    ?:  =('' op.u.meta)  ~
+    ~[['op' s+op.u.meta]]
+  (pairs:enjs:format :(weld base wpart opart))
+++  file-rev-now
+  |=  road=road:tarball
+  =/  m  (fiber:fiber:nexus ,(unit @ud))
+  ^-  form:m
+  ;<  v=view:nexus  bind:m  (peek:fio road ~)
+  ?.  ?=([%file *] v)  (pure:m ~)
+  (pure:m `ud.cass.v)
 ::  +floor-key / +read-floors / +hist-floor / +note-floor: grubbery keeps
 ::  one history per PATH, and a firm version outlives a delete (09653ae9:
 ::  %lose never drops the top, a cull keeps firm history). So a page or
@@ -11684,6 +11967,13 @@
 ::  writer id) for the coalesce: one writer's run only
 ++  prune-hist-by
   |=  [road=road:tarball keep=@ud window=@dr wr=(map @ud @t)]
+  (prune-hist-meta road keep window (~(run by wr) |=(w=@t `rev-meta:lk`[w 'save'])))
+::  +prune-hist-meta: +prune-hist with full `[who op]` attribution per rev.
+::  Uses +coalesce-key:lk so different writers and pinned operations
+::  (conflict-save, create, tag, untag, verify, supersede, restore, move,
+::  link-rewrite, keep, import) are never coalesced away inside the window.
+++  prune-hist-meta
+  |=  [road=road:tarball keep=@ud window=@dr wr=(map @ud rev-meta:lk)]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  bo=(each (list [=cass:clay tags=(set @t) tomb=?]) tang)  bind:m  (born:fio road)
@@ -11738,7 +12028,10 @@
     ?.  ?=([* * * *] live)  ~
     =/  vn=(unit @ud)
       %+  coalesce-victim:lk
-        (turn live |=(c=cass:clay [ud.c (~(gut by at) ud.c da.c) (~(gut by wr) ud.c '')]))
+        %+  turn  live
+        |=  c=cass:clay
+        =/  rm=rev-meta:lk  (~(gut by wr) ud.c ['' ''])
+        [ud.c (~(gut by at) ud.c da.c) (coalesce-key:lk ud.c who.rm op.rm)]
       window
     ?~(vn ~ `i.t.live)
   ;<  ~  bind:m
@@ -11815,14 +12108,21 @@
   ;<  ~  bind:m  (index-sync-page pax src)
   ?:  ex  (pure:m ~)
   (inherit-hoon root pax src)
-::  +prune-page: a page's source history held to its caps (+prune-hist)
+::  +prune-page: a page's source history held to its caps (+prune-hist-meta)
 ++  prune-page
   |=  pax=path
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
-  ;<  wr=(map @ud @t)  bind:m  (read-writers up pax)
-  (prune-hist-by (rf up (weld /page pax) %code) history-keep history-window wr)
+  ;<  wr=(map @ud rev-meta:lk)  bind:m  (read-writers up pax)
+  (prune-hist-meta (rf up (weld /page pax) %code) history-keep history-window wr)
+::  +prune-know: a memory's history held to its caps with real writer/op attribution
+++  prune-know
+  |=  [up=@ud vbase=path key=path]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  wr=(map @ud rev-meta:lk)  bind:m  (read-writers-at (know-writers-road up vbase key))
+  (prune-hist-meta (entry-road up vbase key) know-keep history-window wr)
 ::  +rewrite-root: replace the path-prefix `from` with `to` in code, only where
 ::  `from` ends at a path boundary (/ ) space " ] , or end), so a short root
 ::  can't clobber a longer path that merely starts with it.
@@ -11864,15 +12164,15 @@
 ::  own text, where the same bytes are prose (`GET /api/users`,
 ::  `cd /home/me`) and stay as written.
 ++  move-code
-  |=  [code=@t from=path to=path]
+  |=  [code=@t from=path to=path skip=(set @t)]
   ^-  @t
   =/  cb=(unit @tas)  (content-builder code)
   =/  prose=?  &(?=(^ cb) (~(has in content-builders) u.cb))
   %-  crip
-  %^  rewrite-wikilinks:gfm
+  %^  rewrite-links-guarded:gfm
       ?:(prose (trip code) (rewrite-root (trip code) (spud from) (spud to)))
     (pax-str from)
-  (pax-str to)
+  [(pax-str to) skip &]
 ::  +copy-tree: copy every PAGE under src (a [base rel] like [%page /mysite] or
 ::  [%template /site]) to dst, rewriting the source root path to the dest root in
 ::  each page's code. live=%.y -> dest is under /page and each page is MADE
@@ -11924,6 +12224,9 @@
   ::  capture pre-move raw holds under `from` before any page copies or
   ::  revocations mutate weirs, so recipients get accurate move notices
   ;<  pre=holds:ls  bind:m  (raw-holds-under %page from)
+  ;<  lc=link-cache:li  bind:m  current-links
+  =/  mem-keys=(set @t)
+    (silt (turn ~(tap in ~(key by kn.lc)) |=(k=path (crip (pax-str k)))))
   ::  the deep peek holds every page's code, share and name already: each
   ::  is read from this ball, not peeked again per page. The links at or
   ::  under `from` (they live under /links) go in at their paths.
@@ -12045,7 +12348,7 @@
   =/  own=(unit share-mode:le)  (fils-own-share pf)
   =/  dn=(unit @t)  (fils-dname pf)
   =/  dst=path  (weld to i.rels)
-  =/  newcode=@t  (move-code code from to)
+  =/  newcode=@t  (move-code code from to mem-keys)
   ::  a peer-written page stays marked where it lands (+make-page-as)
   ;<  pw=?  bind:m  (peer-written (weld from i.rels))
   =/  acts=(list eval-action:le)
@@ -12077,7 +12380,7 @@
 ::  alone (+page-own-grubs). The rest belong to the keys under it.
 ++  know-own-grubs
   ^-  (list @ta)
-  ~[%entry %sensitive %'grant-via' %'own-grants']
+  ~[%entry %writers %sensitive %'grant-via' %'own-grants']
 ::  +carried-grubs: a page's or folder's own state that goes with it on a
 ::  move, by grub name and mark. The rest is carried by the move's own
 ::  actions (code, name, share, sensitive mark, grants, links) or remade
@@ -12147,20 +12450,22 @@
   ;<  ~  bind:m  (tree-yield done 2)
   ;<  ~  bind:m
     %+  carry-page-hist
-      (rf up :(weld /page from i.rels) %code)
-    (rf up :(weld /page to i.rels) %code)
+      (weld from i.rels)
+    (weld to i.rels)
   $(rels t.rels, done +(done))
 ::  +carry-page-hist: the source's revisions, oldest first and each tagged
 ::  with the time it was saved (+rev-tag:lk), written at `dst` under the
-::  copy the move made there, which is then written again on top. There is
-::  no way to hand a revision to another road, so this is a replay. The
-::  move's own copy (and a catch-up copy) go, so the history reads as the
-::  source's with the moved head on top. A destination that already holds
-::  a tagged revision was carried before (a resumed move) and is left.
+::  copy the move made there, which is then written again on top. Also
+::  maps the source page's /writers attribution onto the new revisions at
+::  `to-pax` so writer/operation history survives page moves.
 ++  carry-page-hist
-  |=  [src=road:tarball dst=road:tarball]
+  |=  [from-pax=path to-pax=path]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  =/  src=road:tarball  (rf up (weld /page from-pax) %code)
+  =/  dst=road:tarball  (rf up (weld /page to-pax) %code)
+  ;<  swr=(map @ud rev-meta:lk)  bind:m  (read-writers up from-pax)
   ;<  sb=(each (list [=cass:clay tags=(set @t) tomb=?]) tang)  bind:m  (born:fio src)
   ?:  ?=(%| -.sb)  (pure:m ~)
   ;<  db=(each (list [=cass:clay tags=(set @t) tomb=?]) tang)  bind:m  (born:fio dst)
@@ -12182,6 +12487,13 @@
       |=  [c=cass:clay t=(set @t) tomb=?]
       ?:(|(tomb !(in-life:lfl sf ud.c)) ~ `[c t])
     |=([a=[c=cass:clay *] b=[c=cass:clay *]] (lth ud.c.a ud.c.b))
+  ::  even a 1-revision page carries its writer attribution to the moved rev
+  ?:  ?=([* ~] slive)
+    =/  hm=(unit rev-meta:lk)  (~(get by swr) ud.c.i.slive)
+    ;<  hr=(unit @ud)  bind:m  (file-rev-now dst)
+    ?~  hr  (pure:m ~)
+    =/  rm=rev-meta:lk  (fall hm ['owner' 'move'])
+    (note-writer up to-pax u.hr who.rm op.rm)
   ?.  ?=([* * *] slive)  (pure:m ~)
   ;<  pe=(each (list [c=cass:clay s=sage:tarball]) tang)  bind:m
     (peep:io src [%numb ~ ~])
@@ -12199,16 +12511,29 @@
   =/  stop=[c=cass:clay t=(set @t)]  (rear slive)
   =/  olds=(list [c=cass:clay t=(set @t)])  (snip `(list [c=cass:clay t=(set @t)])`slive)
   =/  drop=(set cass:clay)  (~(gas in *(set cass:clay)) (turn dlive |=([c=cass:clay *] c)))
+  =|  dwr=(map @ud rev-meta:lk)
   |-  ^-  form:m
   ?~  olds
     ;<  ~  bind:m  (over-gained:fio dst [/lattice %page] u.hb)
     ;<  ~  bind:m  (tag:io dst ~ (sy ~[(rev-tag:lk (rev-at:lk da.c.stop t.stop))]))
+    ;<  hr=(unit @ud)  bind:m  (file-rev-now dst)
+    =/  hm=rev-meta:lk  (fall (~(get by swr) ud.c.stop) ['owner' 'move'])
+    =?  dwr  ?=(^ hr)  (put-writer:lk dwr u.hr who.hm op.hm)
+    ;<  ~  bind:m
+      ?:  =(~ dwr)  (pure:m ~)
+      (put-file (writers-road up to-pax) [/ %noun] [%1 dwr])
     (lose:fio dst [%pick drop])
   =/  b=(unit @t)  (~(get by bodies) ud.c.i.olds)
   ?~  b  $(olds t.olds)
   ;<  ~  bind:m  (over-gained:fio dst [/lattice %page] u.b)
   ;<  ~  bind:m  (tag:io dst ~ (sy ~[(rev-tag:lk (rev-at:lk da.c.i.olds t.i.olds))]))
-  $(olds t.olds)
+  ;<  nr=(unit @ud)  bind:m  (file-rev-now dst)
+  =/  om=(unit rev-meta:lk)  (~(get by swr) ud.c.i.olds)
+  =/  ndwr=(map @ud rev-meta:lk)
+    ?~  nr  dwr
+    ?~  om  dwr
+    (put-writer:lk dwr u.nr who.u.om op.u.om)
+  $(olds t.olds, dwr ndwr)
 ::  +carry-comments: %carry's comments half. The comments and held comet
 ::  comments filed under /comments/<from> and /comments-held/<from> are
 ::  filed again under <to>, each page's public thread is laid at its new
@@ -12295,10 +12620,13 @@
     =/  code=@t  (fils-code (ball-fils ball.dv pax))
     ?:  =(`(sham code) (~(get by seen) pax))  ~
     `pax
+  ;<  lc=link-cache:li  bind:m  current-links
+  =/  mem-keys=(set @t)
+    (silt (turn ~(tap in ~(key by kn.lc)) |=(k=path (crip (pax-str k)))))
   |-  ^-  form:m
   ?~  late  (pure:m ~)
   =/  code=@t  (fils-code (ball-fils ball.dv i.late))
-  =/  newcode=@t  (move-code code from to)
+  =/  newcode=@t  (move-code code from to mem-keys)
   =/  dst=path  (weld to i.late)
   ;<  pw=?  bind:m  (peer-written (weld from i.late))
   ;<  ~  bind:m  (ensure-dirs up /page (snip dst))
@@ -13854,13 +14182,13 @@
   ^-  (set @t)
   =/  un=(unit [builder=@tas body=@t])  (unwrap-content code)
   =/  bod=@t  ?~(un code body.u.un)
-  (silt (wikilink-targets:gfm (trip bod)))
+  (silt (all-link-targets:gfm (trip bod)))
 ++  know-link-row
   |=  e=know-entry:lk
   ^-  kn-link-row:li
   :+  ?=(^ (superseded:lk e))
       (sensitive:lk e)
-    (silt (wikilink-targets:gfm (trip body.e)))
+    (silt (all-link-targets:gfm (trip body.e)))
 ++  read-links
   =/  m  (fiber:fiber:nexus ,(unit link-cache:li))
   ^-  form:m
@@ -14762,24 +15090,141 @@
     ?~  to    (pure:m [400 'missing to'])
     ;<  r=(each @ud [code=@ud msg=@t])  bind:m  (fs-move u.from u.to)
     ?:  ?=(%| -.r)  (pure:m p.r)
-    (pure:m [200 (en:json:html (pairs:enjs:format ~[['moved' (numb:enjs:format p.r)]]))])
+    ;<  [rpg=@ud rkn=@ud]  bind:m  (rewrite-moved-links (pax-of u.from) (pax-of u.to))
+    %-  pure:m
+    :-  200
+    %-  en:json:html
+    %-  pairs:enjs:format
+    :~  ['moved' (numb:enjs:format p.r)]
+        ['rewritten' (pairs:enjs:format ~[['pages' (numb:enjs:format rpg)] ['memories' (numb:enjs:format rkn)]])]
+    ==
   ==
-::  +sweep-link-done: delete every /link-done answer as the port starts.
-::  The port that polled for them is gone, so none has a reader. Each
-::  save fiber deletes its own a minute on, but a reload inside that
-::  minute ends the fiber first and leaves the answer for good.
-++  sweep-link-done
+::  +prose-link-builders: page builders whose body is prose where incoming
+::  wikilinks and internal /apps/lattice/app?name= links are rewritten on move.
+++  prose-link-builders  ^~(^-((set @tas) (sy `(list @tas)`~[%md %gmi %html %text])))
+::  +rewrite-moved-links: ask /main.sig to atomically rewrite incoming links
+::  after a move from `from` to `to`, answering `[pages memories]` updated.
+++  rewrite-moved-links
+  |=  [from=path to=path]
+  =/  m  (fiber:fiber:nexus ,[pages=@ud memories=@ud])
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  nw=wire  bind:m  (nonce:io /mw)
+  =/  rid=@ta  (rear nw)
+  ;<  ~  bind:m  (poke-eval [%rewrite-links rid from to])
+  ;<  ~  bind:m  writer-drain
+  =/  rr=road:tarball  (rf up /move-rewrite rid)
+  ;<  v=view:nexus  bind:m  (peek:fio rr ~)
+  ;<  *  bind:m  (cull-soft:io rr)
+  ?.  ?=([%file *] v)  (pure:m [0 0])
+  (pure:m (fall (mole |.(;;([@ud @ud] (sang-noun:tarball sang.v)))) [0 0]))
+::  +link-matches-prefix: true if normalized link target `tgt` equals `fstr`
+::  or sits under `fsl` (`from/`).
+++  link-matches-prefix
+  |=  [tgt=@t fstr=tape fsl=tape]
+  ^-  ?
+  =/  s=tape  (trip tgt)
+  |(=(fstr s) =(fsl (scag (lent fsl) s)))
+::  +rewrite-links-in: %rewrite-links in /main.sig. Uses /idx/links to select
+::  only prose pages and live memories whose outgoing targets match `from` or
+::  `from/`, rewriting incoming wikilinks and internal `/apps/lattice/app?name=`
+::  links to `to` while skipping fenced code blocks, inline code spans, and
+::  any wikilink naming an existing memory key. Updates link/search indexes
+::  and records attribution (`owner` / `link-rewrite`).
+++  rewrite-links-in
+  |=  [root=@ud now=@da rid=@ta from=path to=path]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
-  ;<  v=view:nexus  bind:m  (peek:fio (rv up /link-done) ~)
+  =/  fstr=tape  (pax-str from)
+  =/  tstr=tape  (pax-str to)
+  =/  fsl=tape   (weld fstr "/")
+  ;<  lc=link-cache:li  bind:m  current-links
+  =/  mem-keys=(set @t)
+    (silt (turn ~(tap in ~(key by kn.lc)) |=(k=path (crip (pax-str k)))))
+  ::  1. candidate prose pages from /idx/links
+  =/  pg-cands=(list path)
+    %+  murn  ~(tap by pg.lc)
+    |=  [pax=path outs=(set @t)]
+    ?.  (lien ~(tap in outs) |=(t=@t (link-matches-prefix t fstr fsl)))  ~
+    `pax
+  ;<  pg-cnt=@ud  bind:m
+    =/  n  (fiber:fiber:nexus ,@ud)
+    =|  cnt=@ud
+    =|  done=@ud
+    |-  ^-  form:n
+    ?~  pg-cands  (pure:n cnt)
+    ;<  ~  bind:n  (tree-yield done 10)
+    ;<  cv=view:nexus  bind:n  (peek:fio (rf up (weld /page i.pg-cands) %code) ~)
+    ?.  ?=([%file *] cv)  $(pg-cands t.pg-cands, done +(done))
+    =/  code=(unit @t)  (mole |.(;;(@t (sang-noun:tarball sang.cv))))
+    ?~  code  $(pg-cands t.pg-cands, done +(done))
+    =/  un=(unit [builder=@tas body=@t])  (unwrap-content u.code)
+    ?~  un  $(pg-cands t.pg-cands, done +(done))
+    ?.  (~(has in prose-link-builders) builder.u.un)
+      $(pg-cands t.pg-cands, done +(done))
+    =/  nb=@t  (crip (rewrite-links-guarded:gfm (trip body.u.un) fstr tstr mem-keys &))
+    ?:  =(nb body.u.un)  $(pg-cands t.pg-cands, done +(done))
+    =/  nsrc=@t  (wrap-content builder.u.un nb)
+    ;<  pw=?  bind:n  (peer-written i.pg-cands)
+    ;<  ~  bind:n  (write-page root i.pg-cands nsrc !pw)
+    ;<  ph=[rev=@ud src=(unit @t)]  bind:n  (page-head i.pg-cands)
+    ;<  ~  bind:n  (note-writer up i.pg-cands rev.ph 'owner' 'link-rewrite')
+    ;<  *  bind:n  (pub-mark root now i.pg-cands nsrc)
+    ;<  ~  bind:n  (prune-page i.pg-cands)
+    $(pg-cands t.pg-cands, cnt +(cnt), done +(done))
+  ::  2. candidate live memories from /idx/links
+  =/  kn-cands=(list path)
+    %+  murn  ~(tap by kn.lc)
+    |=  [k=path row=kn-link-row:li]
+    ?.  (lien ~(tap in outs.row) |=(t=@t (link-matches-prefix t fstr fsl)))  ~
+    `k
+  ;<  [kn-cnt=@ud kacts=(list know-action:lk)]  bind:m
+    =/  n  (fiber:fiber:nexus ,[@ud (list know-action:lk)])
+    =|  cnt=@ud
+    =|  acts=(list know-action:lk)
+    =|  done=@ud
+    |-  ^-  form:n
+    ?~  kn-cands  (pure:n [cnt (flop acts)])
+    ;<  ~  bind:n  (tree-yield done 10)
+    =/  road=road:tarball  (entry-road up /know/vault i.kn-cands)
+    ;<  cur=(unit know-entry:lk)  bind:n  (read-entry road)
+    ?~  cur  $(kn-cands t.kn-cands, done +(done))
+    =/  nb=@t  (crip (rewrite-links-guarded:gfm (trip body.u.cur) fstr tstr mem-keys &))
+    ?:  =(nb body.u.cur)  $(kn-cands t.kn-cands, done +(done))
+    =/  ne=know-entry:lk  u.cur(body nb, updated now)
+    ;<  ~  bind:n  (put-file road [/lattice %know-entry] ne)
+    ;<  ~  bind:n  (gain:fio road %.y)
+    ;<  rv=(unit @ud)  bind:n  (file-rev-now road)
+    ;<  ~  bind:n
+      ?~  rv  (pure:(fiber:fiber:nexus ,~) ~)
+      (note-know-writer up i.kn-cands u.rv 'owner' 'link-rewrite')
+    ;<  ~  bind:n  (prune-know up /know/vault i.kn-cands)
+    $(kn-cands t.kn-cands, cnt +(cnt), acts [[%save-by (spat i.kn-cands) nb 'owner' 'link-rewrite'] acts], done +(done))
+  ;<  ~  bind:m
+    ?~  kacts  (pure:m ~)
+    ;<  ~  bind:m  (terms-sync root kacts)
+    ;<  ~  bind:m  (links-sync-know kacts)
+    (delta-sync-know kacts)
+  (put-file (rf up /move-rewrite rid) [/ %noun] [pg-cnt kn-cnt])
+::  +sweep-dir: delete every direct file inside `dir` at fiber startup so
+::  ephemeral request/response markers never leak across crashes or reloads.
+++  sweep-dir
+  |=  dir=path
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  v=view:nexus  bind:m  (peek:fio (rv up dir) ~)
   ?.  ?=([%ball *] v)  (pure:m ~)
   ?~  fil.ball.v  (pure:m ~)
   =/  ids=(list @ta)  ~(tap in ~(key by contents.u.fil.ball.v))
   |-  ^-  form:m
   ?~  ids  (pure:m ~)
-  ;<  *  bind:m  (cull-soft:io (rf up /link-done i.ids))
+  ;<  *  bind:m  (cull-soft:io (rf up dir i.ids))
   $(ids t.ids)
+::  +sweep-link-done: delete every /link-done answer as the port starts.
+++  sweep-link-done
+  (sweep-dir /link-done)
 ::  +fs-serve: +lick-serve:io for the lattice-fs port, but waiting for the
 ::  next request with +take-in-drain, which eats strays instead of skipping
 ::  them. The port fiber lives until the next reload, and a reload keeps
@@ -16938,7 +17383,14 @@
   ?:  (is-banned:ls bans src)  (pure:m ~)
   ?.  (pax-ok:ls pax)  (pure:m ~)
   ;<  sb=path  bind:m  self-base
-  ?~  (ask-rel:ls sb pax)  (pure:m ~)
+  =/  tgt=(unit [sk=share-kind:ls rel=path dir=?])  (ask-target:ls sb pax)
+  ?~  tgt  (pure:m ~)
+  ;<  ex=?  bind:m
+    ?:  ?=(%know sk.u.tgt)
+      (peek-exists:fio (entry-road root /know/vault rel.u.tgt))
+    =/  pdir=path  (weld /page rel.u.tgt)
+    (peek-exists:fio ?:(dir.u.tgt (rv root pdir) (rf root pdir %code)))
+  ?.  ex  (pure:m ~)
   ;<  st=asks:ls  bind:m  (read-asks root)
   =/  fil  (ask-file:ls st src pax note now)
   ?:  ?=(?(%cool %full) -.fil)
@@ -17425,6 +17877,64 @@
   ;<  ok=?  bind:m  (know-may-edit u.src u.key)
   ?.  ok  (pure:m ~)
   (poke-know [%peer-save u.key body.u.ke base.u.ke u.src])
+::  +page-edit-reply: send an immediate %res reply back to `who`'s
+::  /page-edit.sig for request `rid` (fire-and-forget, as +access-send).
+::  Uses the sender-supplied `rbase` (non-empty and outside /sys) so peers
+::  at a non-default base receive %res even when absent from peers.json.
+++  page-edit-reply
+  |=  [who=@p rbase=path rid=@ta code=@ud rev=@ud msg=@t]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  known=(map @t json)  bind:m  read-peers
+  =/  dst=path
+    ?:  &(?=(^ rbase) !=(%sys i.rbase))  rbase
+    (known-base:lu known who)
+  =/  req=load:remo:nexus
+    :-  [/page-edit-res %& dst %'page-edit.sig']
+    [%poke [/lattice %page-edit] `page-edit:ls`[%res rid code rev msg]]
+  %+  poke:io  &+&+[/sys/gall %'main.sig']
+  [[/ %gall-poke] [[who %grubbery] grubbery-load+req]]
+::  +apply-page-edit: a /page-edit.sig poke (+page-edit:ls).
+::    %0   receiver's atomic save of a shared page -> checks ban, path,
+::         and +page-may-edit, then hands to /main.sig (%peer-page-save).
+::    %res host's immediate answer to our own in-flight +page-remote-save
+::         -> accepted ONLY when /page-edit-wait/<rid> expects `src`.
+++  apply-page-edit
+  |=  [=from:fiber:nexus =sage:tarball]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  =/  src=(unit @p)  (get-poke-src:io from)
+  ?~  src  (pure:m ~)
+  ?.  =([/lattice %page-edit] p.sage)  (pure:m ~)
+  =/  pe=(unit page-edit:ls)  (mole |.(;;(page-edit:ls q.q.sage)))
+  ?~  pe  (pure:m ~)
+  ?-    -.u.pe
+      %res
+    ;<  up=@ud  bind:m  nexus-up
+    =/  wr=road:tarball  (rf up /page-edit-wait rid.u.pe)
+    ;<  wv=view:nexus  bind:m  (peek:fio wr ~)
+    ?.  ?=([%file *] wv)  (pure:m ~)
+    =/  exp=(unit @p)  (mole |.(;;(@p (sang-noun:tarball sang.wv))))
+    ?.  =(exp src)  (pure:m ~)
+    ;<  ~  bind:m  (put-file (rf up /page-edit-res rid.u.pe) [/ %noun] [code.u.pe rev.u.pe msg.u.pe])
+    ;<  *  bind:m  (cull-soft:io wr)
+    (pure:m ~)
+  ::
+      %0
+    ;<  bans=banned:ls  bind:m  read-banned
+    ?:  (is-banned:ls bans u.src)  (pure:m ~)
+    ;<  sb=path  bind:m  self-base
+    =/  kr  (kind-rel:ls sb pax.u.pe)
+    ?.  ?=([~ %page *] kr)
+      (page-edit-reply u.src rbase.u.pe rid.u.pe 403 0 'remote rejected the write')
+    =/  rel=(unit path)  (code-page:ls %page rel.u.kr)
+    ?~  rel
+      (page-edit-reply u.src rbase.u.pe rid.u.pe 403 0 'remote rejected the write')
+    ;<  ok=?  bind:m  (page-may-edit u.src u.rel)
+    ?.  ok
+      (page-edit-reply u.src rbase.u.pe rid.u.pe 403 0 'remote rejected the write')
+    (poke-eval [%peer-page-save u.rel body.u.pe base.u.pe u.src rid.u.pe rbase.u.pe])
+  ==
 ++  strip-ship-from-groups
   |=  who=@p
   =/  m  (fiber:fiber:nexus ,(unit @ud))
@@ -23946,7 +24456,7 @@
   =/  ent=json
     %-  pairs:enjs:format
     :~  ['make' a+~]
-        ['poke' (arr ~['/shares.sig' '/comments.sig' '/forum.sig' '/access.sig' '/know.sig'])]
+        ['poke' (arr ~['/shares.sig' '/comments.sig' '/forum.sig' '/access.sig' '/know.sig' '/page-edit.sig'])]
         ['peek' (arr ['/pub/' (weld peeks bpeeks)])]
     ==
   ::  into public-how.json, which /groups.sig, the one writer of
@@ -24783,9 +25293,48 @@
     ?:  dir.p.it  (read-share-grants %know key.p.it)
     (read-own-grants %know key.p.it)
   ;<  n=@ud  bind:m  (know-sens-count key.p.it dir.p.it)
+  ::  inherited grants: for a single memory, read its actual `grant-via`
+  ::  folders (so sensitive exclusions stay exact); for a folder, walk
+  ::  strict ancestor folders above it.
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  inh=(list [g=@t md=@t from=path])  bind:m
+    =/  nm  (fiber:fiber:nexus ,(list [g=@t md=@t from=path]))
+    ?.  dir.p.it
+      ;<  v=view:nexus  bind:nm  (peek:fio (rf up (weld (kind-root:ls %know) key.p.it) %'grant-via') ~)
+      =/  gv=(map path (set @t))  (sang-gv ?.(?=([%file *] v) ~ `sang.v))
+      =/  dirs=(list path)  (sort ~(tap in ~(key by gv)) aor)
+      =|  acc=(list [g=@t md=@t from=path])
+      |-  ^-  form:nm
+      ?~  dirs  (pure:nm (flop acc))
+      ;<  fg=(map @t @t)  bind:nm  (read-share-grants %know i.dirs)
+      =/  gset=(set @t)  (~(gut by gv) i.dirs ~)
+      =/  rows=(list [g=@t md=@t from=path])
+        %+  murn  (sort ~(tap in gset) aor)
+        |=  g=@t
+        =/  md=(unit @t)  (~(get by fg) g)
+        ?~(md ~ ?:(=(u.md '') ~ `[g u.md i.dirs]))
+      $(dirs t.dirs, acc (weld (flop rows) acc))
+    ::  strict ancestor folders above `key.p.it`
+    =/  ancs=(list path)
+      =/  cur=path  key.p.it
+      =|  out=(list path)
+      |-  ^-  (list path)
+      ?:  (lte (lent cur) 1)  out
+      =/  par=path  (snip `path`cur)
+      $(cur par, out [par out])
+    =|  acc=(list [g=@t md=@t from=path])
+    |-  ^-  form:nm
+    ?~  ancs  (pure:nm (flop acc))
+    ;<  fg=(map @t @t)  bind:nm  (read-share-grants %know i.ancs)
+    =/  rows=(list [g=@t md=@t from=path])
+      %+  turn  (sort ~(tap by fg) |=([a=[g=@t *] b=[g=@t *]] (aor g.a g.b)))
+      |=([g=@t md=@t] [g md i.ancs])
+    $(ancs t.ancs, acc (weld (flop rows) acc))
   =/  l=(list [g=@t md=@t])
     (sort ~(tap by gs) |=([a=[g=@t *] b=[g=@t *]] (aor g.a g.b)))
-  ;<  sg=(map @t @p)  bind:m  (ship-groups (turn l head))
+  =/  all-gs=(list @t)
+    ~(tap in (~(gas in *(set @t)) (weld (turn l head) (turn inh |=(r=[g=@t *] g.r)))))
+  ;<  sg=(map @t @p)  bind:m  (ship-groups all-gs)
   =/  ship-of  |=(g=@t (~(get by sg) g))
   %+  send-json  eyre-id
   %-  pairs:enjs:format
@@ -24805,6 +25354,26 @@
       ^-  (unit json)
       ?^  (ship-of g)  ~
       `(pairs:enjs:format ~[['name' s+g] ['mode' s+md]])
+    ::
+      :-  'inherited'
+      %-  pairs:enjs:format
+      :~  :-  'ships'
+          :-  %a
+          %+  murn  inh
+          |=  [g=@t md=@t from=path]
+          ^-  (unit json)
+          =/  s=(unit @p)  (ship-of g)
+          ?~  s  ~
+          `(pairs:enjs:format ~[['ship' s+(scot %p u.s)] ['mode' s+md] ['from' s+(crip (pax-str from))]])
+        ::
+          :-  'groups'
+          :-  %a
+          %+  murn  inh
+          |=  [g=@t md=@t from=path]
+          ^-  (unit json)
+          ?^  (ship-of g)  ~
+          `(pairs:enjs:format ~[['name' s+g] ['mode' s+md] ['from' s+(crip (pax-str from))]])
+      ==
     ::
       ['sensitive' (numb:enjs:format n)]
   ==
@@ -25991,6 +26560,21 @@
   ;<  own=(map @t @t)  bind:m  (read-own-grants %know key)
   ;<  fold=(map @t @t)  bind:m  (read-via-grants key)
   (pure:m (know-edit-ok:ls who gs own fold))
+::  +page-may-edit: may `who` edit the page at `pax`? Checks every group
+::  holding `who` for a `make` road on `<sb>/page/<pax>/code` or a
+::  page-tree dir road at or above `<sb>/page/<pax>` (+page-edit-ok:ls).
+++  page-may-edit
+  |=  [who=@p pax=path]
+  =/  m  (fiber:fiber:nexus ,?)
+  ^-  form:m
+  ;<  sb=path  bind:m  self-base
+  ;<  ub=path  bind:m  ug-dir
+  ;<  vw=(unit view:nexus)  bind:m  (peek-soft:io [%& %| ub] ~)
+  ?.  ?=([~ %ball *] vw)  (pure:m |)
+  =/  gs=(list [ships=(set @p) make=(set *)])
+    %+  turn  (ug-groups ball.u.vw)
+    |=([g=@t ws=(set @p) w=weir:nexus] [ws `(set *)`make.w])
+  (pure:m (page-edit-ok:ls sb who pax gs))
 ::  +tell-holds-do: writer-only version of +tell-holds. Sends share notices
 ::  directly via +share-tell-do without poking /main.sig.
 ++  tell-holds-do
@@ -26360,6 +26944,8 @@
   ::  key may have been revoked or tainted. So check again here, against
   ::  the entry this save replaces, and never lower the sensitive mark.
       %key-save
+    (apply root now [%key-save-by key.act body.act kid.act 'save'])
+      %key-save-by
     =/  ko=(unit path)  (know-key key.act)
     ?~  ko  (refuse "a key save: the key does not parse: {(trip key.act)}")
     ;<  ks=keys:ky  bind:m  (read-keys (rf root / %keys))
@@ -26368,12 +26954,12 @@
     ;<  old=(unit know-entry:lk)  bind:m  (read-entry (entry-road up vbase u.ko))
     =/  r  (key-save-check:lk old sensitive.scope.u.kr (tainted:ky u.kr now) body.act)
     ?:  ?=(%| -.r)  (refuse "a key save at {(spud u.ko)}: {p.r}")
-    (apply root now [%save key.act p.r])
+    (apply root now [%save-by key.act p.r (key-wid u.kr) op.act])
   ::  a receiver's save, from /know.sig (+apply-know-edit). who came from
   ::  the transport. Checked here against the entry it replaces: the
   ::  cap, the receiver's edit grant and the base it read. A sensitive
   ::  memory stays sensitive, whatever front matter the body has. Then
-  ::  it is a %save. Each refusal is skip and log, like a bad key.
+  ::  it is a %save-by with the authenticated peer ship and 'remote-save'.
       %peer-save
     =/  kt=@t  (spat key.act)
     ?.  =(`key.act (know-key kt))
@@ -26393,9 +26979,11 @@
     ?.  =(base.act updated.u.u.old)
       (refuse "a peer save: the base is stale at {(trip kt)}")
     ;<  sen=?  bind:m  (item-sensitive %know key.act)
-    (apply root now [%save kt ?:(sen (raise-sens:lk body.act) body.act)])
+    (apply root now [%save-by kt ?:(sen (raise-sens:lk body.act) body.act) (scot %p who.act) 'remote-save'])
   ::
       %save
+    (apply root now [%save-by key.act body.act 'owner' 'save'])
+      %save-by
     ::  guard the key parse: a bad imported key (space, uppercase, no leading /)
     ::  would crash this single writer fiber, and rise-later would then refuse the
     ::  mutations that follow, for a minute or more. know-key mule-guards the stab. skip+log
@@ -26423,12 +27011,23 @@
     ::  segment, on every re-save, for nothing
     ;<  ~  bind:m  ?^(old (pure:m ~) (ensure-dirs up vbase key))
     ;<  ~  bind:m  ?^(old (pure:m ~) (prune-hist road 0 ~s0))
+    ;<  ~  bind:m
+      ?^  old  (pure:m ~)
+      ;<  *  bind:m  (cull-soft:io (know-writers-road up vbase key))
+      (pure:m ~)
     ;<  ~  bind:m  (put-file road [/lattice %know-entry] e)
     ;<  ~  bind:m  (gain:fio road %.y)
+    ;<  rv=(unit @ud)  bind:m  (file-rev-now road)
+    =/  who=@t  ?:(=('' who.act) 'owner' who.act)
+    =/  eff-op=@t  ?:(&(?=(~ old) |(=('' op.act) =('save' op.act))) 'create' ?:(=(op.act '') 'save' op.act))
+    ;<  ~  bind:m
+      ?~  rv  (pure:m ~)
+      (note-know-writer up key u.rv who eff-op)
     ::  memories are gained too, and autosave saves one revision per typing
     ::  pause, the same ceiling pages get, or the vault grows forever.
-    ::  know entries are a user-facing history surface too, so same window
-    (prune-hist road know-keep history-window)
+    ::  Pass real writer+op map so competing/conflicted and different-writer
+    ::  edits stay readable inside the 5-minute window.
+    (prune-know up vbase key)
   ::
       %del
     ::  guard the key parse: a bad imported key (space, uppercase, no leading /)
@@ -26442,29 +27041,27 @@
     =/  troad=road:tarball  (entry-road up tvbase key)
     ;<  old=(unit know-entry:lk)  bind:m  (read-entry road)
     ?~  old  (refuse "a delete: there is no such note: {(spud key)}")
-    ::  a memory saved at the key of one in the trash is a new one (%save),
-    ::  and the trash holds one memory a key: deleting the new one would
-    ::  write over the deleted one, the copy its owner may still restore
-    ::  Only a copy the trash index lists is one the owner can find and
-    ::  restore. A trash grub with no row (a culled one a ship upgrade
-    ::  brought back, or the copy of a delete that died before its row) is
-    ::  no deleted note to protect: it is written over, and its older
-    ::  revisions stay in the grub's history. Refusing there left the key
-    ::  undeletable for good, and the route answered ok.
     ;<  held=?  bind:m  (peek-exists:fio troad)
     ;<  trash=know-index:lk  bind:m  (read-index tx)
     ?:  &(held (~(has by trash) key))
       (refuse "a delete: a deleted note is in the trash at {(spud key)}")
     ::  MOVE to the trash vault: write the trash copy first (duplicate-on-crash,
-    ::  never lose), then cull the live grub, then swing the index rows.
+    ::  never lose), carry /writers attribution alongside it, then cull the live grub.
     ;<  ~  bind:m  (ensure-dirs up tvbase key)
     ;<  ~  bind:m  (put-file troad [/lattice %know-entry] u.old)
     ;<  ~  bind:m  (gain:fio troad %.y)
+    ;<  wr=(map @ud rev-meta:lk)  bind:m  (read-writers-at (know-writers-road up vbase key))
+    ;<  ~  bind:m
+      ?:  =(~ wr)  (pure:m ~)
+      (put-file (rf up (weld /know/trash-vault key) %writers) [/ %noun] [%1 wr])
+    ;<  *  bind:m  (cull-soft:io (know-writers-road up vbase key))
     ;<  ~  bind:m  (cull:fio road)
     (put-file tx [/lattice %know-index] (~(put by trash) key (to-index-entry:lk u.old)))
   ::
-      %tag    (retag root key.act tag.act %.y)
-      %untag  (retag root key.act tag.act %.n)
+      %tag      (retag root key.act tag.act %.y 'owner')
+      %untag    (retag root key.act tag.act %.n 'owner')
+      %tag-by   (retag root key.act tag.act %.y who.act)
+      %untag-by  (retag root key.act tag.act %.n who.act)
   ::
       %move
     ::  guard both keys: %move is reachable un-normalized via the direct grubbery
@@ -26484,17 +27081,15 @@
     ::  defense-in-depth against silent overwrite/data-loss).
     ;<  liv=(unit know-entry:lk)  bind:m  (read-entry troad)
     ?^  liv  (refuse "a move: the target exists: {(spud tk)}")
-    ::  make target first (duplicate-on-crash, never lose), cull source after.
-    ::  A cull tombs only the head and keeps every stored revision (the page
-    ::  %del arm says the same), and the next write at that road picks the
-    ::  old ones up again. So the target's leftover revisions (an entry once
-    ::  there that moved away) go before it is written, and the source's go
-    ::  before its cull, or the next memory saved at the old key shows this
-    ::  one's old bodies in its history, to any key that may read it.
     ;<  ~  bind:m  (prune-hist troad 0 ~s0)
     ;<  ~  bind:m  (ensure-dirs up vbase tk)
     ;<  ~  bind:m  (put-file troad [/lattice %know-entry] u.old)
     ;<  ~  bind:m  (gain:fio troad %.y)
+    ;<  trv=(unit @ud)  bind:m  (file-rev-now troad)
+    ;<  ~  bind:m
+      ?~  trv  (pure:m ~)
+      (put-file (rf up (weld /know/vault tk) %writers) [/ %noun] [%1 (put-writer:lk ~ u.trv 'owner' 'move')])
+    ;<  *  bind:m  (cull-soft:io (know-writers-road up vbase fk))
     ;<  ~  bind:m  (prune-hist froad 0 ~s0)
     ;<  ~  bind:m  (cull:fio froad)
     ::  if the target key was previously trashed, cull the orphan trash grub +
@@ -26502,13 +27097,10 @@
     ;<  trash=know-index:lk  bind:m  (read-index tx)
     ?.  (~(has by trash) tk)  (pure:m ~)
     ;<  *  bind:m  (cull-soft:io (entry-road up tvbase tk))
+    ;<  *  bind:m  (cull-soft:io (know-writers-road up tvbase tk))
     (put-file tx [/lattice %know-index] (~(del by trash) tk))
   ::
       %restore
-    ::  guard the key parse: a bad imported key (space, uppercase, no leading /)
-    ::  would crash this single writer fiber, and rise-later would then refuse the
-    ::  mutations that follow, for a minute or more. know-key mule-guards the stab. skip+log
-    ::  instead of crashing. The route also pre-validates, so this is belt-and-braces.
     =/  ko=(unit path)  (know-key key.act)
     ?~  ko  (refuse "a restore: the key does not parse: {(trip key.act)}")
     =/  key=path  u.ko
@@ -26516,7 +27108,6 @@
     =/  troad=road:tarball  (entry-road up tvbase key)
     ;<  old=(unit know-entry:lk)  bind:m  (read-entry troad)
     ?~  old
-      ::  prune a stale trash index row when troad is absent
       ;<  held=?  bind:m  (peek-exists:fio troad)
       ;<  ~  bind:m
         ?:  held  (pure:m ~)
@@ -26524,32 +27115,26 @@
         ?.  (~(has by trash) key)  (pure:m ~)
         (put-file tx [/lattice %know-index] (~(del by trash) key))
       (refuse "a restore: it is not in the trash: {(spud key)}")
-    ::  refuse to resurrect over a LIVE entry. The save/move/import writers already
-    ::  cull the trash grub when a key goes live again, so this can't normally fire.
-    ::  It's the last guard against a stale tomb clobbering live data.
     ;<  live=(unit know-entry:lk)  bind:m  (read-entry road)
     ?^  live  (refuse "a restore: a live note has the key: {(spud key)}")
-    ::  MOVE back from the trash vault: write the live grub, then cull the trash
-    ::  copy, then swing the index rows. The entry goes back stamped `updated`
-    ::  now. Unchanged, it is the same bytes the dead road last held, and a
-    ::  kernel that dedupes a write against a dead road's last version
-    ::  (de92127a) writes nothing: the restore answers ok, the trash copy is
-    ::  culled, and the note is gone from both.
+    ;<  twr=(map @ud rev-meta:lk)  bind:m  (read-writers-at (know-writers-road up tvbase key))
     ;<  ~  bind:m  (ensure-dirs up vbase key)
     ;<  ~  bind:m  (put-file road [/lattice %know-entry] u.old(updated now))
     ;<  ~  bind:m  (gain:fio road %.y)
+    ;<  rv=(unit @ud)  bind:m  (file-rev-now road)
+    ;<  ~  bind:m
+      =/  nwr=(map @ud rev-meta:lk)
+        ?~  rv  twr
+        (put-writer:lk twr u.rv 'owner' 'restore')
+      ?:  =(~ nwr)  (pure:m ~)
+      (put-file (rf up (weld /know/vault key) %writers) [/ %noun] [%1 nwr])
+    ;<  *  bind:m  (cull-soft:io (know-writers-road up tvbase key))
     ;<  ~  bind:m  (cull:fio troad)
+    ;<  ~  bind:m  (prune-know up vbase key)
     ;<  trash=know-index:lk  bind:m  (read-index tx)
     (put-file tx [/lattice %know-index] (~(del by trash) key))
   ::
-      %import
-    ::  write a live entry VERBATIM (preserve updated/tags/vector). An import,
-    ::  not a user edit, so no merge-save now-stamp. Mirror of %save minus the
-    ::  body merge. index row derives from the entry's own metadata.
-    ::  guard the key parse: a bad imported key (space, uppercase, no leading /)
-    ::  would crash this single writer fiber, and rise-later would then refuse the
-    ::  mutations that follow, for a minute or more. know-key mule-guards the stab. skip+log
-    ::  instead of crashing. The route also pre-validates, so this is belt-and-braces.
+      ?(%import %restore-rev)
     =/  ko=(unit path)  (know-key key.act)
     ?~  ko  (refuse "an import: the key does not parse: {(trip key.act)}")
     =/  key=path  u.ko
@@ -26557,19 +27142,19 @@
     ;<  ~  bind:m  (ensure-dirs up vbase key)
     ;<  ~  bind:m  (put-file road [/lattice %know-entry] entry.act)
     ;<  ~  bind:m  (gain:fio road %.y)
-    ;<  ~  bind:m  (prune-hist road know-keep history-window)
+    ;<  rv=(unit @ud)  bind:m  (file-rev-now road)
+    =/  op=@t  ?:(?=(%restore-rev -.act) 'restore' 'import')
+    ;<  ~  bind:m
+      ?~  rv  (pure:m ~)
+      (note-know-writer up key u.rv 'owner' op)
+    ;<  ~  bind:m  (prune-know up vbase key)
     ;<  trash=know-index:lk  bind:m  (read-index tx)
     ?.  (~(has by trash) key)  (pure:m ~)
     ;<  *  bind:m  (cull-soft:io (entry-road up tvbase key))
+    ;<  *  bind:m  (cull-soft:io (know-writers-road up tvbase key))
     (put-file tx [/lattice %know-index] (~(del by trash) key))
   ::
       %import-trashed
-    ::  land a trashed entry straight into the trash vault (import of an
-    ::  already-deleted entry). No live grub, no cull dance, just write + index.
-    ::  guard the key parse: a bad imported key (space, uppercase, no leading /)
-    ::  would crash this single writer fiber, and rise-later would then refuse the
-    ::  mutations that follow, for a minute or more. know-key mule-guards the stab. skip+log
-    ::  instead of crashing. The route also pre-validates, so this is belt-and-braces.
     =/  ko=(unit path)  (know-key key.act)
     ?~  ko  (refuse "an import to the trash: the key does not parse: {(trip key.act)}")
     =/  key=path  u.ko
@@ -26577,7 +27162,11 @@
     ;<  ~  bind:m  (ensure-dirs up tvbase key)
     ;<  ~  bind:m  (put-file troad [/lattice %know-entry] entry.act)
     ;<  ~  bind:m  (gain:fio troad %.y)
-    ;<  ~  bind:m  (prune-hist troad know-keep history-window)
+    ;<  rv=(unit @ud)  bind:m  (file-rev-now troad)
+    ;<  ~  bind:m
+      ?~  rv  (pure:m ~)
+      (note-trash-writer up key u.rv 'owner' 'import')
+    ;<  ~  bind:m  (prune-know up tvbase key)
     ;<  trash=know-index:lk  bind:m  (read-index tx)
     (put-file tx [/lattice %know-index] (~(put by trash) key (to-index-entry:lk entry.act)))
   ==
@@ -27977,7 +28566,7 @@
 ::  +retag: %tag / %untag, touch the entry's tag set + refresh its index row.
 ::
 ++  retag
-  |=  [root=@ud key-t=@t tag=@t add=?]
+  |=  [root=@ud key-t=@t tag=@t add=? who=@t]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
@@ -28000,7 +28589,15 @@
     ::  the case-fold landed stored it un-folded (e.g. 'Rust'), so a folded-only
     ::  del would leave it permanently unremovable.
     (del-tag:lk (del-tag:lk u.old ftag) tag)
-  (put-file road [/lattice %know-entry] e)
+  ?:  =(e u.old)  (pure:m ~)
+  ;<  ~  bind:m  (put-file road [/lattice %know-entry] e)
+  ;<  ~  bind:m  (gain:fio road %.y)
+  ;<  rv=(unit @ud)  bind:m  (file-rev-now road)
+  =/  eff-who=@t  ?:(=('' who) 'owner' who)
+  ;<  ~  bind:m
+    ?~  rv  (pure:m ~)
+    (note-know-writer up key u.rv eff-who ?:(add 'tag' 'untag'))
+  (prune-know up vbase key)
 ::  +entry-road: absolute road to a key's entry grub.
 ::
 ++  entry-road

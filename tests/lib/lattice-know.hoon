@@ -876,4 +876,69 @@
     (expect-eq !>(2) !>((lent broken.raw)))
     (expect-eq !>(`(list [path path])`~[[/m/one /missing]]) !>(broken.flt))
   ==
+::  Bugs 1 & 7: +coalesce-key preserves competing key saves (same or
+::  different key on conflict-save), orderly peer handoffs, and pinned ops
+::  inside the 5-minute history window while still coalescing same-writer bursts
+++  test-coalesce-key-and-bugs
+  =/  t0  ~2026.1.1
+  =/  mk
+    |=  xs=(list [n=@ud dt=@dr who=@t op=@t])
+    (turn xs |=([n=@ud dt=@dr who=@t op=@t] [n (add t0 dt) (coalesce-key n who op)]))
+  ;:  weld
+    ::  Bug 1a: different agent keys competing within 5m -> rev 1 kept
+    %+  expect-eq  !>(`(unit @ud)`~)
+    !>((coalesce-victim (mk ~[[2 ~m2 'key:agent-b' 'save'] [1 ~m1 'key:agent-a' 'save'] [0 ~s0 'owner' 'create']]) ~m5))
+    ::  Bug 1b: SAME key triggering PR #290 conflict-save within 5m -> prior rev 1 kept!
+    %+  expect-eq  !>(`(unit @ud)`~)
+    !>((coalesce-victim (mk ~[[2 ~m2 'key:agent-a' 'conflict-save'] [1 ~m1 'key:agent-a' 'save'] [0 ~s0 'key:agent-a' 'create']]) ~m5))
+    ::  Follow-up normal save after a conflict-save keeps the conflict-save rev too
+    %+  expect-eq  !>(`(unit @ud)`~)
+    !>((coalesce-victim (mk ~[[3 ~m3 'key:agent-a' 'save'] [2 ~m2 'key:agent-a' 'conflict-save'] [1 ~m1 'key:agent-a' 'save']]) ~m5))
+    ::  Bug 7: orderly peer handoff (~bus rev 1 -> ~nec rev 2 within 5m) -> rev 1 kept!
+    %+  expect-eq  !>(`(unit @ud)`~)
+    !>((coalesce-victim (mk ~[[2 ~m2 '~nec' 'remote-save'] [1 ~m1 '~bus' 'remote-save'] [0 ~s0 'owner' 'create']]) ~m5))
+    ::  When ~nec saves again (rev 3), ~nec's intermediate rev 2 coalesces while ~bus's rev 1 stays
+    %+  expect-eq  !>(`(unit @ud)``2)
+    !>((coalesce-victim (mk ~[[3 ~m3 '~nec' 'remote-save'] [2 ~m2 '~nec' 'remote-save'] [1 ~m1 '~bus' 'remote-save']]) ~m5))
+    ::  Pinned operations (tag, untag, verify, supersede, restore, link-rewrite) never coalesce
+    %+  expect-eq  !>(`(unit @ud)`~)
+    !>((coalesce-victim (mk ~[[2 ~m2 'owner' 'tag'] [1 ~m1 'owner' 'save'] [0 ~s0 'owner' 'create']]) ~m5))
+    %+  expect-eq  !>(`(unit @ud)`~)
+    !>((coalesce-victim (mk ~[[2 ~m2 'owner' 'save'] [1 ~m1 'owner' 'verify'] [0 ~s0 'owner' 'create']]) ~m5))
+    %+  expect-eq  !>(`(unit @ud)`~)
+    !>((coalesce-victim (mk ~[[2 ~m2 'owner' 'link-rewrite'] [1 ~m1 'owner' 'save'] [0 ~s0 'owner' 'create']]) ~m5))
+    ::  Same-writer typing burst DOES coalesce intermediate rev 2
+    %+  expect-eq  !>(`(unit @ud)``2)
+    !>((coalesce-victim (mk ~[[3 ~m3 'owner' 'save'] [2 ~m2 'owner' 'save'] [1 ~m1 'owner' 'save']]) ~m5))
+    ::  Two distinct keys with different ids do not coalesce even if they share a label
+    %+  expect-eq  !>(`(unit @ud)`~)
+    !>((coalesce-victim (mk ~[[2 ~m2 'key-id2' 'save'] [1 ~m1 'key-id1' 'save'] [0 ~s0 'owner' 'create']]) ~m5))
+  ==
+::  Bug 4 + #3: writer attribution codec, 64-entry cap, and display mapping
+++  test-writer-attribution-codec
+  =/  m1=(map @ud rev-meta)  (my ~[[1 ['owner' 'create']] [2 ['~bus' 'remote-save']]])
+  =/  legacy=(map @ud @t)  (my ~[[1 'win-abc'] [2 'key-k1']])
+  =/  kby=(map @t @t)  (my ~[['k1' 'claude-laptop']])
+  ::  fill 70 entries to test 64-entry newest cap
+  =/  big=(map @ud rev-meta)
+    =|  acc=(map @ud rev-meta)
+    =/  i=@ud  1
+    |-
+    ?:  (gth i 70)  acc
+    $(i +(i), acc (put-writer acc i 'owner' 'save'))
+  ;:  weld
+    (expect-eq !>(m1) !>((decode-writers [%1 m1])))
+    (expect-eq !>(`(map @ud rev-meta)`(my ~[[1 ['win-abc' 'save']] [2 ['key-k1' 'save']]])) !>((decode-writers legacy)))
+    (expect-eq !>(`(map @ud rev-meta)`~) !>((decode-writers %junk)))
+    (expect-eq !>(64) !>(~(wyt by big)))
+    (expect-eq !>(&) !>((~(has by big) 70)))
+    (expect-eq !>(|) !>((~(has by big) 1)))
+    (expect-eq !>(`(unit [writer=@t kind=@t])``['owner' 'owner']) !>((writer-display 'owner' kby)))
+    (expect-eq !>(`(unit [writer=@t kind=@t])``['owner' 'owner']) !>((writer-display 'win-abc123' kby)))
+    (expect-eq !>(`(unit [writer=@t kind=@t])``['~bus' 'peer']) !>((writer-display '~bus' kby)))
+    (expect-eq !>(`(unit [writer=@t kind=@t])``['claude-laptop' 'agent']) !>((writer-display 'key:claude-laptop' kby)))
+    (expect-eq !>(`(unit [writer=@t kind=@t])``['claude-laptop' 'agent']) !>((writer-display 'key-k1' kby)))
+    (expect-eq !>(`(unit [writer=@t kind=@t])``['unknown-id' 'agent']) !>((writer-display 'key-unknown-id' kby)))
+    (expect-eq !>(`(unit [writer=@t kind=@t])`~) !>((writer-display '' kby)))
+  ==
 --

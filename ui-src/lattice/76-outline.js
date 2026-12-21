@@ -121,6 +121,7 @@
     $('cmtrow').hidden = !(d && d.kind === 'page' && d.key && !linkOf(d.key));
     // the post box follows the flag, which can land after the list did
     if (rpApplies('comments', d)) paintCmBox();
+    if (typeof renderKnowDetails === 'function') renderKnowDetails();
   }
   // Always deferred: the callers are mid-paint (setOpen comes before the
   // body lands), and some run while later files are still loading.
@@ -146,7 +147,8 @@
   function paintOut() {
     const host = $('outlist');
     host.textContent = '';
-    const links = outLinks(src.value, rpText());
+    const body = isKnowView() ? knowFront(src.value).rest : src.value;
+    const links = outLinks(body, rpText());
     if (!links.length) {
       host.innerHTML = '<div class="muted">no outgoing links</div>';
       return;
@@ -189,7 +191,8 @@
   function paintOutline() {
     const host = $('ollist');
     host.textContent = '';
-    const hs = outline(src.value, rpText());
+    const fm = isKnowView() ? knowFront(src.value) : { rest: src.value, lines: 0 };
+    const hs = outline(fm.rest, rpText()).map((h) => ({ ...h, line: h.line + fm.lines }));
     if (!hs.length) {
       host.innerHTML = '<div class="muted">no headings</div>';
       return;

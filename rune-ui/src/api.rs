@@ -109,6 +109,26 @@ pub struct KnowHolder {
     pub mode: String,
 }
 
+/// One ship or group holding a memory through an ancestor folder.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct KnowInheritedHolder {
+    #[serde(default, alias = "ship")]
+    pub name: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default, alias = "via")]
+    pub from: String,
+}
+
+/// Inherited folder grants on a memory or folder of memories (`GET /know-shares`).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct KnowInherited {
+    #[serde(default)]
+    pub ships: Vec<KnowInheritedHolder>,
+    #[serde(default)]
+    pub groups: Vec<KnowInheritedHolder>,
+}
+
 /// Who holds a memory or a folder of memories, and the sensitive memories a grant would carry.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct KnowShares {
@@ -118,6 +138,8 @@ pub struct KnowShares {
     pub groups: Vec<KnowHolder>,
     #[serde(default)]
     pub sensitive: u32,
+    #[serde(default)]
+    pub inherited: KnowInherited,
 }
 
 /// How a grant of a memory came out.
@@ -411,7 +433,7 @@ pub fn old_groups(raw: &str) -> Option<Vec<OldGroup>> {
 }
 
 /// What a group may do with one page.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
     None,
     Read,
@@ -531,6 +553,42 @@ impl Group {
         }
     }
 
+    /// Strongest access this group inherits on `name` (page or folder) from an ancestor folder grant.
+    /// Returns `(Level::Edit | Level::Read, folder_path)` when an ancestor folder grants access.
+    pub fn inherited_level(&self, base: &str, name: &str, _folder: bool) -> Option<(Level, String)> {
+        let ancestor_of = |path: &str| -> Option<String> {
+            let rel = if !base.is_empty() {
+                path.strip_prefix(base)?.strip_prefix("/page/")?.trim_end_matches('/')
+            } else {
+                path.split_once("/page/")?.1.trim_end_matches('/')
+            };
+            if rel.is_empty() || rel.ends_with("/code") || rel.ends_with("/dir-index") {
+                return None;
+            }
+            name.strip_prefix(rel).is_some_and(|r| r.starts_with('/')).then(|| rel.to_owned())
+        };
+        let mut best_edit: Option<String> = None;
+        for p in &self.make {
+            if let Some(dir) = ancestor_of(p)
+                && best_edit.as_ref().is_none_or(|cur| dir.len() > cur.len())
+            {
+                best_edit = Some(dir);
+            }
+        }
+        if let Some(dir) = best_edit {
+            return Some((Level::Edit, dir));
+        }
+        let mut best_read: Option<String> = None;
+        for p in &self.peek {
+            if let Some(dir) = ancestor_of(p)
+                && best_read.as_ref().is_none_or(|cur| dir.len() > cur.len())
+            {
+                best_read = Some(dir);
+            }
+        }
+        best_read.map(|dir| (Level::Read, dir))
+    }
+
     /// This group with its grant on the folder `name` set to `level`.
     /// Matches `ui-src/lattice/66-share.js`: folder grants use the plain path
     /// (never `/code`) and drop `<road>/dir-index` when removing read access.
@@ -605,6 +663,7 @@ struct Streams {
 
 /// One ship's access to a page: `edit` or `read`, and the folder it comes
 /// through when the grant is a folder's and not the page's own.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reader {
     pub ship: String,
@@ -612,17 +671,149 @@ pub struct Reader {
     pub via: Option<String>,
 }
 
+/// One ship's effective access to a page or folder and the direct + inherited sources that grant it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccessEntry {
+    pub ship: String,
+    /// Effective level across all direct and inherited grants (`Level::Read` or `Level::Edit`).
+    pub effective: Level,
+    /// Direct grant on this page or folder itself (`Level::None`, `Level::Read`, or `Level::Edit`).
+    pub direct: Level,
+    /// Inherited ancestor-folder grants `(level, folder_path)`, sorted strongest then nearest first.
+    pub inherited: Vec<(Level, String)>,
+}
+
+impl AccessEntry {
+    pub fn has_direct(&self) -> bool {
+        self.direct != Level::None
+    }
+
+    /// Human-readable description of effective access and its direct/inherited sources.
+    pub fn summary(&self) -> String {
+        let best_inh = self.inherited.first();
+        let via = |dir: &str| if dir.is_empty() || dir == "/" { "all pages".to_owned() } else { format!("folder {dir}") };
+        match (self.direct, best_inh) {
+            (Level::Edit, None) => "Can edit".to_owned(),
+            (Level::Read, None) => "Can read".to_owned(),
+            (Level::None, Some((Level::Edit, dir))) => format!("Can edit through {}", via(dir)),
+            (Level::None, Some((Level::Read, dir))) => format!("Can read through {}", via(dir)),
+            (Level::Read, Some((Level::Edit, dir))) => format!("Can edit through {} (direct: read)", via(dir)),
+            (Level::Edit, Some((Level::Edit, dir))) => format!("Can edit (direct and through {})", via(dir)),
+            (Level::Edit, Some((Level::Read, dir))) => format!("Can edit (direct; also read through {})", via(dir)),
+            (Level::Read, Some((Level::Read, dir))) => format!("Can read (direct and through {})", via(dir)),
+            _ => "Can read".to_owned(),
+        }
+    }
+}
+
+/// Computes each ship's effective access and its direct + inherited folder sources for `name`.
+/// When `sensitive` is true (a page marked sensitive), inherited folder grants do not apply.
+pub fn effective_readers(groups: &[Group], name: &str, folder: bool, sensitive: bool) -> Vec<AccessEntry> {
+    let classify = |path: &str| -> Option<Option<String>> {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.ends_with("/page") && !trimmed.contains("/page/") {
+            if sensitive && !folder {
+                return None;
+            }
+            return Some(Some(String::new()));
+        }
+        let rel = path.split_once("/page/")?.1.trim_end_matches('/');
+        if rel.is_empty() || rel.ends_with("/dir-index") {
+            return None;
+        }
+        if folder {
+            if rel.ends_with("/code") {
+                return None;
+            }
+            if rel == name {
+                return Some(None);
+            }
+            return name.strip_prefix(rel).is_some_and(|r| r.starts_with('/')).then(|| Some(rel.to_owned()));
+        }
+        if rel == name || rel.strip_suffix("/code") == Some(name) {
+            return Some(None);
+        }
+        if sensitive {
+            return None;
+        }
+        (!rel.ends_with("/code") && name.strip_prefix(rel).is_some_and(|r| r.starts_with('/'))).then(|| Some(rel.to_owned()))
+    };
+    let upgrade = |cur: Level, next: Level| match (cur, next) {
+        (Level::Edit, _) | (_, Level::Edit) => Level::Edit,
+        (Level::Read, _) | (_, Level::Read) => Level::Read,
+        _ => Level::None,
+    };
+    let mut by_ship: std::collections::BTreeMap<String, (Level, std::collections::BTreeMap<String, Level>)> = std::collections::BTreeMap::new();
+    for g in groups {
+        let mut g_direct = Level::None;
+        let mut g_inh: std::collections::BTreeMap<String, Level> = std::collections::BTreeMap::new();
+        for p in &g.peek {
+            match classify(p) {
+                Some(None) => g_direct = upgrade(g_direct, Level::Read),
+                Some(Some(dir)) => {
+                    let e = g_inh.entry(dir).or_insert(Level::None);
+                    *e = upgrade(*e, Level::Read);
+                }
+                None => {}
+            }
+        }
+        for p in &g.make {
+            match classify(p) {
+                Some(None) => g_direct = upgrade(g_direct, Level::Edit),
+                Some(Some(dir)) => {
+                    let e = g_inh.entry(dir).or_insert(Level::None);
+                    *e = upgrade(*e, Level::Edit);
+                }
+                None => {}
+            }
+        }
+        if g_direct == Level::None && g_inh.is_empty() {
+            continue;
+        }
+        for ship in &g.ships {
+            let entry = by_ship.entry(ship.clone()).or_insert_with(|| (Level::None, std::collections::BTreeMap::new()));
+            entry.0 = upgrade(entry.0, g_direct);
+            for (dir, lvl) in &g_inh {
+                let e = entry.1.entry(dir.clone()).or_insert(Level::None);
+                *e = upgrade(*e, *lvl);
+            }
+        }
+    }
+    by_ship
+        .into_iter()
+        .map(|(ship, (direct, inh_map))| {
+            let mut inherited: Vec<(Level, String)> = inh_map.into_iter().filter(|(_, l)| *l != Level::None).map(|(d, l)| (l, d)).collect();
+            inherited.sort_by(|a, b| {
+                let rank = |l: Level| match l {
+                    Level::Edit => 2u8,
+                    Level::Read => 1,
+                    Level::None => 0,
+                };
+                rank(b.0).cmp(&rank(a.0)).then_with(|| b.1.len().cmp(&a.1.len())).then_with(|| a.1.cmp(&b.1))
+            });
+            let mut effective = direct;
+            for (l, _) in &inherited {
+                effective = upgrade(effective, *l);
+            }
+            AccessEntry { ship, effective, direct, inherited }
+        })
+        .collect()
+}
+
 /// The ships that may read the page `name`, from the access list: each
 /// with the widest access any of its groups gives, sorted by ship.
+#[cfg(test)]
 pub fn readers(groups: &[Group], name: &str) -> Vec<Reader> {
     readers_for(groups, name, false)
 }
 
 /// Ships granted access to the folder `name` directly or through an ancestor folder.
+#[cfg(test)]
 pub fn dir_readers(groups: &[Group], name: &str) -> Vec<Reader> {
     readers_for(groups, name, true)
 }
 
+#[cfg(test)]
 fn readers_for(groups: &[Group], name: &str, folder: bool) -> Vec<Reader> {
     // what a path grants on this page or folder: its own path, or a folder above it
     let on = |path: &str| -> Option<Option<String>> {
@@ -957,7 +1148,7 @@ pub struct Waiting {
     pub unread: u32,
 }
 
-/// An ask for edit on a page or folder: one waiting on this ship
+/// An ask for edit on a page, folder, or single memory: one waiting on this ship
 /// (`ship` asked), or one this ship sent (`host` was asked).
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Ask {
@@ -970,6 +1161,9 @@ pub struct Ask {
     pub note: String,
     #[serde(default, deserialize_with = "when_text")]
     pub when: String,
+    /// `"page"` or `"know"` (empty on older ships that omit `kind`).
+    #[serde(default)]
+    pub kind: String,
 }
 
 #[derive(Debug, Default, Deserialize, PartialEq)]
@@ -1271,26 +1465,71 @@ pub fn da_secs(da: &str) -> Option<i64> {
         .checked_add(sec)
 }
 
-/// One stored revision of a page.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+/// One stored revision of a page or memory.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Rev {
     pub rev: u64,
     /// When it was written, as the ship writes a date (`~2026.11.17..17.25.11..b165`).
     #[serde(default)]
     pub updated: String,
+    /// Who wrote this revision: `"owner"`, an agent key's `by`, or a peer `@p`.
+    #[serde(default)]
+    pub writer: Option<String>,
+    /// Writer category: `"owner"`, `"agent"`, or `"peer"`.
+    #[serde(default)]
+    pub writer_kind: Option<String>,
+    /// Operation that produced this revision (`"create"`, `"save"`, `"conflict-save"`, `"remote-save"`, `"verify"`, `"tag"`, etc.).
+    #[serde(default)]
+    pub op: Option<String>,
 }
 
 impl Rev {
-    /// The date as people write it: `2026-11-17 17:25`. The ship's own
-    /// text when it is not a date this reads.
-    pub fn when(&self) -> String {
-        let parts: Vec<&str> = self.updated.trim_start_matches('~').split("..").collect();
+    /// Formats a ship date (`~2026.11.17..17.25.11..b165`) as `2026-11-17 17:25`.
+    pub fn format_when(updated: &str) -> String {
+        let parts: Vec<&str> = updated.trim_start_matches('~').split("..").collect();
         let date: Vec<&str> = parts.first().map_or(Vec::new(), |d| d.split('.').collect());
         let time: Vec<&str> = parts.get(1).map_or(Vec::new(), |t| t.split('.').collect());
         match (date.as_slice(), time.as_slice()) {
             ([y, m, d], [h, min, ..]) => format!("{y}-{m:0>2}-{d:0>2} {h:0>2}:{min:0>2}"),
             ([y, m, d], _) => format!("{y}-{m:0>2}-{d:0>2}"),
-            _ => self.updated.clone(),
+            _ => updated.to_owned(),
+        }
+    }
+
+    /// The date as people write it: `2026-11-17 17:25`. The ship's own
+    /// text when it is not a date this reads.
+    pub fn when(&self) -> String {
+        Self::format_when(&self.updated)
+    }
+
+    /// Compact writer + operation attribution line for the History pane (`None` on pre-attribution revisions).
+    pub fn attribution(&self) -> Option<String> {
+        let writer = self.writer.as_deref().map(str::trim).filter(|w| !w.is_empty()).map(|w| match self.writer_kind.as_deref() {
+            Some("agent") => format!("{w} (agent)"),
+            Some("owner") => "owner".to_owned(),
+            _ => w.to_owned(),
+        });
+        let op = self.op.as_deref().map(str::trim).filter(|o| !o.is_empty()).map(|o| match o {
+            "create" => "created",
+            "save" => "saved",
+            "conflict-save" => "conflict save",
+            "remote-save" => "remote save",
+            "verify" => "verified",
+            "supersede" => "superseded",
+            "tag" => "tagged",
+            "untag" => "untagged",
+            "restore" => "restored",
+            "move" => "moved",
+            "link-rewrite" => "links updated",
+            "keep" => "kept",
+            "import" => "imported",
+            other => other,
+        });
+        match (writer, op) {
+            (Some(w), Some(o)) => Some(format!("{w} \u{b7} {o}")),
+            (Some(w), None) => Some(w),
+            (None, Some(o)) => Some(o.to_owned()),
+            (None, None) => None,
         }
     }
 }
@@ -3716,7 +3955,7 @@ pub struct AgentKey {
 /// The keys of the ship's answer (`GET /keys`), newest first as it gives them.
 pub fn agent_keys(json: &str) -> Result<Vec<AgentKey>, String> {
     let v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    let day = |da: &serde_json::Value| da.as_str().map(|d| format!("{} UTC", Rev { rev: 0, updated: d.to_owned() }.when()));
+    let day = |da: &serde_json::Value| da.as_str().map(|d| format!("{} UTC", Rev::format_when(d)));
     let list = |v: &serde_json::Value| v.as_array().map_or_else(String::new, |a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "));
     let csv = |v: &serde_json::Value| v.as_array().map_or_else(String::new, |a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "));
     let rows = v.as_array().ok_or("the ship did not give a list of keys")?;
@@ -6817,8 +7056,8 @@ impl Conn {
         // the ship waits on the host, and asks it once more where its lattice lives when the first try fails
         let raw = self.call_in(90, "GET", &format!("browse-file?ship={}&path={}", enc(&sh.host), enc(&sh.path)), None)?;
         let b: Browsed = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        // ponytail: a memory whose share no longer says edit (`+know-editable`) is made read only, never the other way.
-        // A memory listed to read under a folder shared to edit stays read only here
+        // A memory whose share no longer says edit (`+know-editable`) is made read-only;
+        // live Read -> Edit upgrades flow through `s.shared` / `sync_remote_mode`.
         let mode = if b.editable == Some(false) { "read".into() } else { sh.mode.clone() };
         Ok((Shared { mode, ..sh.clone() }, Page { name: format!("{}/{}", sh.host, sh.name()), body: b.body, kind: b.builder.unwrap_or_else(|| "text".into()), rev: b.rev }))
     }
@@ -7000,8 +7239,24 @@ impl Conn {
     }
 
     /// Approves an ask (that ship may then edit) or denies it.
-    pub fn ask_answer(&self, ship: &str, path: &str, approve: bool) -> Result<(), String> {
-        self.call("POST", &format!("access-answer?ship={}&path={}&do={}", enc(ship), enc(path), if approve { "approve" } else { "deny" }), Some("")).map(drop)
+    /// `sens` is the count of sensitive items confirmed by the owner; if the ship
+    /// responds 409 with a sensitive count, returns `Ok(KnowGrant::Sens(n))`.
+    pub fn ask_answer(&self, ship: &str, path: &str, approve: bool, sens: u32) -> Result<KnowGrant, String> {
+        let q = format!(
+            "access-answer?ship={}&path={}&do={}{}",
+            enc(ship),
+            enc(path),
+            if approve { "approve" } else { "deny" },
+            if sens > 0 { format!("&sens={sens}") } else { String::new() }
+        );
+        match self.call("POST", &q, Some("")) {
+            Ok(_) => Ok(KnowGrant::Done),
+            Err(e) if e.starts_with("409") => match e.split_once(' ').and_then(|(_, b)| serde_json::from_str::<Conflict>(b).ok()).and_then(|c| c.sensitive) {
+                Some(n) => Ok(KnowGrant::Sens(n)),
+                None => Err(e),
+            },
+            Err(e) => Err(e),
+        }
     }
 
     /// Asks a host for edit on what it shares read-only, with a note.
@@ -8059,7 +8314,7 @@ mod tests {
 
     #[test]
     fn a_ship_date_reads_as_a_date() {
-        let r = |u: &str| Rev { rev: 1, updated: u.into() }.when();
+        let r = |u: &str| Rev::format_when(u);
         assert_eq!(r("~2026.11.7..9.5.11..b165"), "2026-11-07 09:05");
         assert_eq!(r("~2026.11.17"), "2026-11-17");
         assert_eq!(r("soon"), "soon");
@@ -8080,7 +8335,7 @@ mod tests {
         assert_eq!(da_of_ms(1_794_947_795_000), "~2026.11.17..20.36.35");
         assert_eq!(da_of_ms(951_782_400_000), "~2000.2.29..0.0.0");
         let held: Inbox = serde_json::from_str(r#"{"items":[{"page":"a/b","id":"0v1","author":"~zod","when":1794947795000,"body":"hi"}]}"#).unwrap();
-        assert_eq!(Rev { rev: 0, updated: held.items[0].when.clone() }.when(), "2026-11-17 20:36");
+        assert_eq!(Rev::format_when(&held.items[0].when), "2026-11-17 20:36");
         let inbox: Inbox = serde_json::from_str(r#"{"items":[{"page":"a","id":"0v1","when":"~2026.11.17..20.36.35..0722"}]}"#).unwrap();
         assert_eq!(inbox.items[0].when, "~2026.11.17..20.36.35..0722");
     }
@@ -8132,7 +8387,7 @@ mod tests {
         let reply = |place: &str, post: u64| Notice { kind: "reply".into(), host: "~zod".into(), place: place.into(), post, ..Notice::default() }.opens();
         assert_eq!((reply("chat", 3), reply("chat", 0)), (Opens::Thread("chat".into(), Some(3)), Opens::Thread("chat".into(), None)));
         assert_eq!(reply("../x", 3), Opens::Nothing, "a board's name is a term, whatever a notice says");
-        assert_eq!(Rev { rev: 0, updated: n.items[0].when.clone() }.when(), "2026-11-17 20:36");
+        assert_eq!(Rev::format_when(&n.items[0].when), "2026-11-17 20:36");
         let w: Waiting = serde_json::from_str(r#"{"held":1,"unread":2}"#).unwrap();
         assert_eq!((w.held, w.unread), (1, 2));
     }
@@ -9437,7 +9692,7 @@ mod tests {
         assert!(!back.pages.contains(&"rune-probe".to_owned()));
         // asks: none wait on a lone ship, an answer to no ask is refused, and so is asking oneself
         assert_eq!(c.asks().unwrap(), Asks::default());
-        assert!(c.ask_answer("~bus", "/a/page/rune-probe/code", true).unwrap_err().starts_with("404"));
+        assert!(c.ask_answer("~bus", "/a/page/rune-probe/code", true, 0).unwrap_err().starts_with("404"));
         assert!(c.ask_edit(c.ship(), "/a/page/rune-probe/code", "please").unwrap_err().starts_with("400"));
         // the inbox's notices and counts answer, and marking all read leaves none unread
         let before = c.notices().unwrap();
@@ -10410,5 +10665,93 @@ mod tests {
             }
         });
         assert!(conn(&url_used, "~zod").orrery_present(false));
+    }
+
+    #[test]
+    fn effective_readers_group_inheritance_history_attribution_and_know_asks() {
+        // Feature #13: effective_readers distinguishes direct Read + inherited folder Edit.
+        let g = Group {
+            name: "team".into(),
+            ships: vec!["~nec".into()],
+            peek: vec!["/base/page/notes/doc".into(), "/base/page/notes".into(), "/base/page/notes/dir-index".into()],
+            make: vec!["/base/page/notes".into()],
+            poke: Vec::new(),
+            opaque: 0,
+            ship: None,
+            v: 2,
+        };
+        let eff = effective_readers(std::slice::from_ref(&g), "notes/doc", false, false);
+        assert_eq!(eff.len(), 1);
+        assert_eq!(eff[0].effective, Level::Edit);
+        assert_eq!(eff[0].direct, Level::Read);
+        assert_eq!(eff[0].inherited, vec![(Level::Edit, "notes".into())]);
+        assert_eq!(eff[0].summary(), "Can edit through folder notes (direct: read)");
+        assert_eq!(g.inherited_level("/base", "notes/doc", false), Some((Level::Edit, "notes".into())));
+
+        // Sensitive page suppresses inherited folder grants while keeping direct grant.
+        let eff_sens = effective_readers(std::slice::from_ref(&g), "notes/doc", false, true);
+        assert_eq!(eff_sens.len(), 1);
+        assert_eq!(eff_sens[0].effective, Level::Read);
+        assert!(eff_sens[0].inherited.is_empty());
+        assert_eq!(eff_sens[0].summary(), "Can read");
+
+        // Whole-tree root page grant (`/base/page`) shows as inherited across all pages,
+        // and folder inheritance works for subfolders too.
+        let root_g = Group {
+            name: "admins".into(),
+            ships: vec!["~bus".into()],
+            peek: vec!["/base/page".into()],
+            make: vec!["/base/page".into()],
+            poke: Vec::new(),
+            opaque: 0,
+            ship: None,
+            v: 2,
+        };
+        let eff_root = effective_readers(std::slice::from_ref(&root_g), "notes/doc", false, false);
+        assert_eq!(eff_root.len(), 1);
+        assert_eq!(eff_root[0].effective, Level::Edit);
+        assert_eq!(eff_root[0].summary(), "Can edit through all pages");
+        assert!(effective_readers(std::slice::from_ref(&root_g), "notes/doc", false, true).is_empty());
+        let eff_sub = effective_readers(std::slice::from_ref(&g), "notes/sub", true, false);
+        assert_eq!(eff_sub.len(), 1);
+        assert_eq!(eff_sub[0].summary(), "Can edit through folder notes");
+
+        // Knowledge shares deserialize optional inherited folder grants.
+        let ks: KnowShares = serde_json::from_str(
+            r#"{"ships":[{"ship":"~nec","mode":"read"}],"groups":[],"sensitive":0,"inherited":{"ships":[{"ship":"~nec","mode":"edit","from":"/team"},{"ship":"~bus","mode":"read","from":"/team"}],"groups":[{"name":"editors","mode":"edit","from":"/team"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(ks.ships.len(), 1);
+        assert_eq!(ks.inherited.ships.len(), 2);
+        assert_eq!(ks.inherited.ships[0].from, "/team");
+        assert_eq!(ks.inherited.groups[0].name, "editors");
+
+        // History Rev parses writer/writer_kind/op and stays backwards-compatible with legacy revisions.
+        let legacy: Rev = serde_json::from_str(r#"{"rev":1,"updated":"~2026.11.17..17.25.11"}"#).unwrap();
+        assert_eq!(legacy.attribution(), None);
+        let agent: Rev = serde_json::from_str(
+            r#"{"rev":2,"updated":"~2026.11.17..17.26.00","writer":"claude-laptop","writer_kind":"agent","op":"conflict-save"}"#,
+        )
+        .unwrap();
+        assert_eq!(agent.attribution().as_deref(), Some("claude-laptop (agent) \u{b7} conflict save"));
+        let peer: Rev = serde_json::from_str(
+            r#"{"rev":3,"updated":"~2026.11.17..17.27.00","writer":"~nec","writer_kind":"peer","op":"remote-save"}"#,
+        )
+        .unwrap();
+        assert_eq!(peer.attribution().as_deref(), Some("~nec \u{b7} remote save"));
+        let owner: Rev = serde_json::from_str(
+            r#"{"rev":4,"updated":"~2026.11.17..17.28.00","writer":"owner","writer_kind":"owner","op":"link-rewrite"}"#,
+        )
+        .unwrap();
+        assert_eq!(owner.attribution().as_deref(), Some("owner \u{b7} links updated"));
+
+        // Ask deserializes optional kind ("know" | "page").
+        let asks: Asks = serde_json::from_str(
+            r#"{"pending":[{"ship":"~nec","path":"/x/know/vault/team/note/entry","name":"team/note","note":"please","when":"~2026.11.17..17.28.00","kind":"know"}],"sent":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(asks.pending.len(), 1);
+        assert_eq!(asks.pending[0].kind, "know");
+        assert_eq!(asks.pending[0].name, "team/note");
     }
 }

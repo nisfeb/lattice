@@ -3,6 +3,11 @@
   customElements.define('lat-share', class extends HTMLElement {
     connectedCallback() {
       this.innerHTML = `
+<style>
+.grow-row { flex-wrap: wrap; }
+.eff-access { flex: 1 0 100%; font-size: .76rem; color: var(--muted); line-height: 1.3; padding: 1px 0 2px; }
+.eff-access.eff-up { color: var(--green); }
+</style>
 <div id="sharesec">
 <div id="sharetop">
 <h3>sharing</h3>
@@ -368,6 +373,7 @@
       // showShare comment documents): only apply if it is still current.
       if ((curFolder || current) !== target) return;
       cb.checked = on;
+      if (on) renderGroupAccess();
     } catch { if ((curFolder || current) === target) cb.checked = false; }
   };
   $('shsens').onchange = async () => {
@@ -397,6 +403,7 @@
     try { shared = (await r.json()).shared === true; } catch {}
     if (!here) return;
     cb.checked = want;
+    renderGroupAccess();
     $('shsensres').textContent = !want
       ? target + ' is no longer sensitive'
       : shared
@@ -416,6 +423,98 @@
   // per-group grant are the same kind of rule and read back the same way.
   // selfBase is set before permsLoaded, and nothing here runs before that.
   const pagePath = (name) => selfBase + '/page/' + name;
+  // ── effective access and inherited sources (Feature #13) ─────────────────
+  // A direct Read (or None) on a page or memory can sit under an ancestor
+  // folder or group grant that gives Read or Edit. Compute effective access
+  // and its sources so the Share UI shows e.g. "Can edit through folder X"
+  // beside the direct controls.
+  const MODE_RANK = { none: 0, read: 1, edit: 2 };
+  const ancestorFolders = (p) => {
+    const clean = String(p || '').replace(/^\/+|\/+$/g, '');
+    const segs = clean.split('/').filter(Boolean);
+    const out = [];
+    for (let i = 1; i < segs.length; i++) out.push(segs.slice(0, i).join('/'));
+    return out;
+  };
+  const formatAccessSource = (s) => {
+    const verb = s.mode === 'edit' ? 'Can edit' : 'Can read';
+    const fld = s.folder ? 'folder ' + s.folder : 'root folder';
+    if (s.via === 'folder') return verb + ' through ' + fld;
+    if (s.via === 'group-folder') return verb + ' through group ' + s.group + ' (' + fld + ')';
+    if (s.via === 'group') return verb + ' through group ' + s.group;
+    return verb;
+  };
+  const effectiveSummary = (directMode, sources) => {
+    if (!sources || !sources.length) return null;
+    const sorted = [...sources].sort((a, b) =>
+      (MODE_RANK[b.mode] || 0) - (MODE_RANK[a.mode] || 0)
+      || (b.folder || '').length - (a.folder || '').length);
+    const top = sorted[0];
+    const dirRank = MODE_RANK[directMode || 'none'] || 0;
+    const topRank = MODE_RANK[top.mode] || 0;
+    const labels = [];
+    for (const s of sorted) {
+      const lbl = formatAccessSource(s);
+      if (!labels.includes(lbl)) labels.push(lbl);
+    }
+    return {
+      mode: topRank >= dirRank ? top.mode : (directMode || 'none'),
+      higher: topRank > dirRank,
+      text: labels.join(' \u00b7 '),
+      sources: sorted,
+    };
+  };
+  function pageFolderMode(g, anc) {
+    const ap = pagePath(anc);
+    const peek = g.peek || [], make = g.make || [];
+    const hasDir = peek.includes(ap + '/dir-index')
+      || (peek.includes(ap) && !(typeof nodes !== 'undefined' && Array.isArray(nodes)
+        && nodes.some((x) => x.page && x.path === anc)));
+    if (!hasDir) return 'none';
+    return make.includes(ap) ? 'edit' : 'read';
+  }
+  function pageDirectMode(g, target, isFolder) {
+    const path = pagePath(target);
+    const peek = g.peek || [], make = g.make || [];
+    const sole = !isFolder && (peek.includes(path + '/dir-index')
+      || (typeof nodes !== 'undefined' && Array.isArray(nodes)
+        && nodes.some((x) => !x.page && x.path === target)));
+    const grant = sole ? path + '/code' : path;
+    const names = isFolder ? (x) => x === path : (x) => x === grant || x === path + '/code';
+    if (make.some(names)) return 'edit';
+    if (peek.some(names)) return 'read';
+    return 'none';
+  }
+  function pageEffectiveSources(g, target, isFolder) {
+    const sources = [];
+    const isSens = !isFolder && typeof sensKnown !== 'undefined' && sensKnown && sensKnown.get(target) === true;
+    const ancs = isSens ? [] : ancestorFolders(target);
+    for (const anc of ancs) {
+      const fm = pageFolderMode(g, anc);
+      if (fm !== 'none') sources.push({ mode: fm, via: 'folder', folder: anc });
+    }
+    if (g.ship) {
+      for (const og of permGroups) {
+        if (og === g || !Array.isArray(og.ships) || !og.ships.includes(g.ship)) continue;
+        const dm = pageDirectMode(og, target, isFolder);
+        if (dm !== 'none') sources.push({ mode: dm, via: 'group', group: og.name });
+        for (const anc of ancs) {
+          const fm = pageFolderMode(og, anc);
+          if (fm !== 'none') sources.push({ mode: fm, via: 'group-folder', group: og.name, folder: anc });
+        }
+      }
+    }
+    return sources;
+  }
+  function appendEffectiveNote(row, eff) {
+    if (!eff) return;
+    const note = document.createElement('div');
+    note.className = 'eff-access' + (eff.higher ? ' eff-up' : '');
+    note.dataset.effective = eff.mode;
+    note.textContent = eff.text;
+    note.title = 'Effective access: ' + eff.mode;
+    row.appendChild(note);
+  }
   // the group list's failed first load, with a retry. A page and a memory
   // say it the same way.
   function permsFailed(host) {
@@ -483,6 +582,7 @@
       const names = curFolder ? (x) => x === path : (x) => x === grant || x === path + '/code';
       const canRead = g.peek.some(names);
       const canEdit = g.make.some(names);
+      const directMode = canEdit ? 'edit' : canRead ? 'read' : 'none';
       mk('read', canRead, () => {
         if (canRead) {
           // dropping read drops edit. Edit without read cannot be exercised
@@ -499,6 +599,7 @@
         }
         permSave(g);
       });
+      appendEffectiveNote(row, effectiveSummary(directMode, pageEffectiveSources(g, target, !!curFolder)));
       host.appendChild(row);
     }
   }
@@ -531,8 +632,10 @@
     const h = $('knowhold');
     if (h) h.hidden = !on;
   }
-  let knowHold = null;     // {t, ships, groups, sensitive, ready, err} for the open target
-  // fills `h` from know-shares and repaints, unless the target moved on
+  let knowHold = null;     // {t, ships, groups, ancestors, sensitive, ready, err} for the open target
+  const cleanFolder = (f) => String(f || '').replace(/^\/+|\/+$/g, '');
+  // fills `h` from know-shares (preferring server-provided `inherited`, or
+  // falling back to ancestor folder queries on older ships) and repaints
   function knowLoad(h) {
     h.err = false;
     h.ready = fetch(api + '/know-shares?key=' + encodeURIComponent(h.t.key) + '&dir=' + h.t.dir)
@@ -542,10 +645,71 @@
         h.ships = j.ships || [];
         h.groups = j.groups || [];
         h.sensitive = j.sensitive | 0;
+        if (j.inherited && typeof j.inherited === 'object') {
+          const byFolder = new Map();
+          const take = (f) => {
+            const k = cleanFolder(f);
+            if (!byFolder.has(k)) byFolder.set(k, { folder: k, ships: [], groups: [] });
+            return byFolder.get(k);
+          };
+          for (const s of j.inherited.ships || [])
+            if (s && s.ship && s.mode && s.from) take(s.from).ships.push({ ship: s.ship, mode: s.mode });
+          for (const g of j.inherited.groups || [])
+            if (g && g.name && g.mode && g.from) take(g.from).groups.push({ name: g.name, mode: g.mode });
+          h.ancestors = [...byFolder.values()];
+        } else {
+          // On older ships without server-provided `inherited`, skip ancestor
+          // folder inference for a sensitive single memory so excluded entries
+          // are never falsely reported as inherited.
+          const ancs = (h.t.dir === 0 && h.sensitive > 0) ? [] : ancestorFolders(h.t.key);
+          h.ancestors = [];
+          if (ancs.length) {
+            const got = await Promise.all(ancs.map(async (anc) => {
+              try {
+                const ar = await fetch(api + '/know-shares?key=' + encodeURIComponent('/' + anc) + '&dir=1');
+                if (!ar || !ar.ok) return null;
+                const aj = await ar.json();
+                return { folder: anc, ships: aj.ships || [], groups: aj.groups || [] };
+              } catch { return null; }
+            }));
+            h.ancestors = got.filter(Boolean);
+          }
+        }
       })
       .catch(() => { h.err = true; })
       .then(() => { if (knowHold === h) { knowHoldRows(); renderGroupAccess(); } });
     return h.ready;
+  }
+  function knowEffectiveSources(h, kind, name) {
+    const sources = [];
+    const ancs = h.ancestors || [];
+    if (kind === 'ship') {
+      for (const a of ancs) {
+        const hit = (a.ships || []).find((s) => s.ship === name);
+        if (hit && hit.mode && hit.mode !== 'none')
+          sources.push({ mode: hit.mode, via: 'folder', folder: a.folder });
+      }
+      if (permsLoaded) {
+        for (const og of permGroups) {
+          if (og.ship || og.name.includes('/') || !Array.isArray(og.ships) || !og.ships.includes(name)) continue;
+          const dh = (h.groups || []).find((g) => g.name === og.name);
+          if (dh && dh.mode && dh.mode !== 'none')
+            sources.push({ mode: dh.mode, via: 'group', group: og.name });
+          for (const a of ancs) {
+            const ah = (a.groups || []).find((g) => g.name === og.name);
+            if (ah && ah.mode && ah.mode !== 'none')
+              sources.push({ mode: ah.mode, via: 'group-folder', group: og.name, folder: a.folder });
+          }
+        }
+      }
+    } else if (kind === 'group') {
+      for (const a of ancs) {
+        const hit = (a.groups || []).find((g) => g.name === name);
+        if (hit && hit.mode && hit.mode !== 'none')
+          sources.push({ mode: hit.mode, via: 'folder', folder: a.folder });
+      }
+    }
+    return sources;
   }
   function knowShareShow() {
     knowChrome(true);
@@ -553,13 +717,14 @@
     if (shres.classList) shres.classList.remove('busy');
     shres.textContent = '';
     const t = knowTarget();
-    knowHold = t ? { t, ships: [], groups: [], sensitive: 0, ready: null, err: false } : null;
+    knowHold = t ? { t, ships: [], groups: [], ancestors: [], sensitive: 0, ready: null, err: false } : null;
     knowHoldRows();
     renderGroupAccess();
     return knowHold ? knowLoad(knowHold) : undefined;
   }
-  // a holder's row: its name, and None, Read, Edit with the held one lit
-  function knowRow(host, kind, name, held) {
+  // a holder's row: its name, None/Read/Edit with the direct one lit, and any
+  // inherited folder/group effective-access source right beside it
+  function knowRow(host, kind, name, held, eff) {
     const row = document.createElement('div');
     row.className = 'grow-row';
     const nm = document.createElement('span');
@@ -574,6 +739,7 @@
       b.onclick = () => knowPick(kind, name, md);
       row.appendChild(b);
     }
+    appendEffectiveNote(row, eff);
     host.appendChild(row);
   }
   function knowHoldRows() {
@@ -584,7 +750,15 @@
     if (!h) { host.className = 'muted'; host.textContent = 'open a memory to grant access.'; return; }
     if (h.err) { host.className = 'muted'; host.textContent = 'could not read who this is shared with.'; return; }
     host.className = '';
-    for (const s of h.ships) knowRow(host, 'ship', s.ship, s.mode);
+    const shipNames = [...new Set([
+      ...(h.ships || []).map((s) => s.ship),
+      ...(h.ancestors || []).flatMap((a) => (a.ships || []).map((s) => s.ship)),
+    ])];
+    for (const ship of shipNames) {
+      const direct = ((h.ships || []).find((s) => s.ship === ship) || {}).mode || 'none';
+      const eff = effectiveSummary(direct, knowEffectiveSources(h, 'ship', ship));
+      knowRow(host, 'ship', ship, direct, eff);
+    }
   }
   // every group the ship has, and any the writer lists that it does not.
   // A ship's own group is that ship's row above (/share-groups names its
@@ -596,13 +770,18 @@
     const failed = !permsLoaded && permsErr;
     const own = permGroups.filter((g) => !g.ship && !g.name.includes('/'));
     const names = [...new Set([...(permsLoaded ? own.map((g) => g.name) : []),
-      ...h.groups.map((g) => g.name)])];
+      ...h.groups.map((g) => g.name),
+      ...(h.ancestors || []).flatMap((a) => (a.groups || []).map((g) => g.name))])];
     if (!names.length && !failed) {
       host.textContent = permsLoaded ? 'no groups yet — use manage → to make one.' : 'loading groups…';
       return;
     }
     host.className = '';
-    for (const n of names) knowRow(host, 'group', n, (h.groups.find((g) => g.name === n) || {}).mode);
+    for (const n of names) {
+      const direct = (h.groups.find((g) => g.name === n) || {}).mode || 'none';
+      const eff = effectiveSummary(direct, knowEffectiveSources(h, 'group', n));
+      knowRow(host, 'group', n, direct, eff);
+    }
     // the groups holding it still show, with the error and retry below
     if (failed) permsFailed(host.appendChild(document.createElement('div')));
   }
