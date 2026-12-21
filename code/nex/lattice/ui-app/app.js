@@ -12588,6 +12588,24 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   let acts = [];
   const ago = (ms) => new Date(ms).toLocaleString();
 
+  function isSelfCommentActivity(a) {
+    if (!a) return false;
+    const who = typeof a.who === 'string' ? a.who.trim() : '';
+    if (!who) return false;
+    const host = typeof a.host === 'string' ? a.host.trim() : '';
+    const self = typeof ourShip === 'string' ? ourShip.trim() : '';
+    if (a.kind === 'comment' || a.kind === 'reply') {
+      return (!!self && who === self) || (!!host && who === host);
+    }
+    if (a.kind === 'remote') {
+      return !!self && who === self;
+    }
+    return false;
+  }
+  function filterActivity(items) {
+    return (Array.isArray(items) ? items : []).filter((a) => !isSelfCommentActivity(a));
+  }
+
   function ibShow(tab, { fetchCm = true } = {}) {
     ibTab = tab;
     for (const b of document.querySelectorAll('#cmwrap .ibtabs button')) {
@@ -12752,7 +12770,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     try {
       const [r] = await Promise.all([busyFetch(api + '/notify'), loadAsks()]);
       if (!r.ok) { st('activity failed' + await errText(r), false); return false; }
-      acts = (await r.json()).items || [];
+      acts = filterActivity((await r.json()).items || []);
     } catch { st('activity failed', false); return false; }
     renderActivity();
     return true;
@@ -12810,7 +12828,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
         if (gen !== cmGen) return;
         if (d && Array.isArray(d.held) && Array.isArray(d.items)) {
           held = d.held;
-          acts = d.items;
+          acts = filterActivity(d.items);
           if (d.asks) {
             askPend = d.asks.pending || [];
             askSent = d.asks.sent || [];

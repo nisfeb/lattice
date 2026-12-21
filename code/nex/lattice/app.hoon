@@ -5250,8 +5250,12 @@
     ::  cap before sending, so a peer never has to defend against our client
     =/  body=@t
       ?:((gth (met 3 body) max-body:lc) (end [3 max-body:lc] body) body)
-    ;<  base=(unit path)  bind:m  (peer-base-cached u.shp)
     ;<  told=?  bind:m
+      =/  n  (fiber:fiber:nexus ,?)
+      ?:  =(u.shp our)
+        ;<  ~  bind:n  (poke-comment [(pax-of u.page) body])
+        (pure:n &)
+      ;<  base=(unit path)  bind:n  (peer-base-cached u.shp)
       %^  remote-load-poke-wait  u.shp
         :-  [/comment-notice %& (fall base desk-base:lu) %'comments.sig']
         [%poke [/lattice %comment-action] `comment-action:lc`[(pax-of u.page) body]]
@@ -10144,6 +10148,8 @@
   =/  rn=(unit reply-note:ln)  (mole |.(;;(reply-note:ln payload)))
   ?^  rn
     ?:  (is-comet:fr host)  (pure:m ~)
+    ;<  our=@p  bind:m  bowl-our
+    ?:  =(who.u.rn our)  (pure:m ~)
     ?.  ?&  !=(%$ board.u.rn)
             (lte (met 3 board.u.rn) board-cap:ln)
             ((sane %tas) board.u.rn)
@@ -10756,6 +10762,8 @@
     ;<  ~  bind:m
       (put-file (rf up (weld /comments pax.act) id.act) [/lattice %comment] u.c)
     ;<  ~  bind:m  (put-pub-thread up pax.act)
+    ;<  our=@p  bind:m  bowl-our
+    ?.  (comment-notify-ok:ln our author.u.c)  (pure:m ~)
     ;<  *  bind:m  (beacon-put root %comments now)
     (pure:m ~)
       %forms
@@ -10893,22 +10901,16 @@
   ;<  ~  bind:m
     ?:  =(author our)  (put-pub-thread up page.act)
     (poke-eval [%pub-thread page.act])
-  ::  another ship's comment is activity for the owner. It came through
-  ::  /comments.sig, not the writer, so it bumps /rev itself.
+  ::  another ship's comment is activity for the owner and stamps
+  ::  /beacon/comments so the badge can ask "anything new?" for one grub
+  ::  read. Our own comments on our own pages are stored and published
+  ::  normally, with no activity item, no /beacon/notify stamp, and no
+  ::  /beacon/comments bump.
+  ?.  (comment-notify-ok:ln our author)  (pure:m ~)
   ;<  ~  bind:m
-    ?:  =(author our)  (pure:m ~)
-    ;<  ~  bind:m
-      %+  notify-add  now
-      (make:ln %comment now author our (crip (pax-str page.act)) 0 '' body)
-    (bump-beacon %rev now)
-  ::  stamp /beacon/comments so the badge can ask "anything new?" for the
-  ::  price of ONE grub read. Without it the only answer was the full inbox
-  ::  — every comment body under /comments materialized and sorted, ~6s of
-  ::  the pier's serial time — refetched on a clock whether or not anything
-  ::  had arrived. Both arrival paths (owner route, remote notice) land
-  ::  here, so this stamp cannot miss a comment. Deletes leave it alone:
-  ::  they cannot create anything new, and the badge reads the stamp as a
-  ::  CHANGE detector, not a count.
+    %+  notify-add  now
+    (make:ln %comment now author our (crip (pax-str page.act)) 0 '' body)
+  ;<  ~  bind:m  (bump-beacon %rev now)
   ;<  *  bind:m  (beacon-put root %comments now)
   (pure:m ~)
 ::  +comet-mode-at: `page`'s comet mode, by the nearest comet-mode grub at
@@ -10955,6 +10957,8 @@
   |=  [now=@da i=item:ln]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
+  ;<  our=@p  bind:m  bowl-our
+  ?:  (self-comment:ln our i)  (pure:m ~)
   ;<  up=@ud  bind:m  nexus-up
   ;<  ~  bind:m  (ensure-dirs up /notify /items)
   ;<  ~  bind:m  (put-file (rf up /notify/items (item-id:ln i)) [/ %noun] i)
@@ -10970,11 +10974,13 @@
 ++  notify-items
   =/  m  (fiber:fiber:nexus ,(list [id=@ta i=item:ln]))
   ^-  form:m
+  ;<  our=@p  bind:m  bowl-our
   ;<  up=@ud  bind:m  nexus-up
   ;<  cv=view:nexus  bind:m  (peek:fio (rv up /notify/items) ~)
   ?.  ?=([%ball *] cv)  (pure:m ~)
   ?~  fil.ball.cv  (pure:m ~)
   %-  pure:m
+  %+  drop-self-comments:ln  our
   %+  murn  ~(tap by contents.u.fil.ball.cv)
   |=  [id=@ta =sang:tarball *]
   ^-  (unit [id=@ta i=item:ln])
@@ -17845,6 +17851,8 @@
   ?~  na  (pure:m ~)
   ;<  bans=banned:ls  bind:m  read-banned
   ?:  (is-banned:ls bans u.src)  (pure:m ~)
+  ;<  our=@p  bind:m  bowl-our
+  ?:  =(u.src our)  (poke-comment u.na)
   (apply-comment root u.src now u.na)
 ::  +apply-know-edit: a receiver's save of a memory we share, poked by
 ::  another ship over /know.sig. Who sent it comes from the transport.

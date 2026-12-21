@@ -70,9 +70,9 @@ const json = (status, body) => ({
   const src = cut(L + '69-shared.js', /const knowOf = [\s\S]*?\n {2}const swmRead = .*/, 'swm helpers') + '\n'
     + read(L + '73r-access.js') + '\n'
     + read(L + '73-comments.js')
-    + '\n;this.T = { cmLoad, ibShow, loadComments, get ibTab() { return ibTab; }, get acts() { return acts; }, get held() { return held; }, get pend() { return askPend; } };';
+    + '\n;this.T = { cmLoad, ibShow, loadComments, isSelfCommentActivity, filterActivity, get ibTab() { return ibTab; }, get acts() { return acts; }, get held() { return held; }, get pend() { return askPend; } };';
 
-  function bootInbox({ routes = {} } = {}) {
+  function bootInbox({ routes = {}, ourShip = '~zod' } = {}) {
     const tabHeld = new El('button'); tabHeld.dataset.ib = 'held';
     const tabAct = new El('button'); tabAct.dataset.ib = 'act';
     const tabCm = new El('button'); tabCm.dataset.ib = 'cm';
@@ -101,6 +101,7 @@ const json = (status, body) => ({
     };
     const ctx = {
       api: '/apps/lattice',
+      ourShip,
       sharedWithMe: [],
       grubPath: null, grubShip: null, curFolder: null, mode: 'pages', current: null,
       linkOf: () => null,
@@ -265,6 +266,93 @@ const json = (status, body) => ({
     await p1;
     check('forced loadComments(true) discards stale earlier response',
       !els.cmlist.textContent.includes('deleted'));
+  }
+
+  // Self-comment notification suppression: self comments/replies are dropped
+  // from Activity and never increment the unread badge, while other ships'
+  // comments, replies, shares, asks, and followed-folder updates are kept.
+  {
+    const { T, els } = bootInbox({
+      ourShip: '~zod',
+      routes: {
+        '/inbox': async () => json(200, {
+          held: [],
+          unread: 1,
+          items: [
+            { id: 's1', kind: 'comment', who: '~zod', host: '~zod', where: 'notes/a', post: 0, title: '', body: 'note to self', when: 200, read: false },
+          ],
+          asks: { pending: [], sent: [] },
+        }),
+        '/comments-inbox': async () => json(200, { items: [], total: 0 }),
+      },
+    });
+    await T.cmLoad();
+    check('self-comment-only /inbox payload produces empty Activity and no unread badge',
+      T.acts.length === 0
+      && els['rb-inbox'].dataset.n === undefined
+      && els.ibreadall.hidden === true
+      && /No activity yet/.test(els.ibact.textContent));
+  }
+
+  // Self-comment suppression works even before ourShip finishes loading (who === host),
+  // while preserving other ships' comments, remote host replies, and non-comment items.
+  {
+    const { T, els } = bootInbox({
+      ourShip: '',
+      routes: {
+        '/inbox': async () => json(200, {
+          held: [],
+          unread: 6,
+          items: [
+            { id: 's1', kind: 'comment', who: '~zod', host: '~zod', where: 'notes/a', post: 0, title: '', body: 'self comment', when: 200, read: false },
+            { id: 's2', kind: 'reply', who: '~zod', host: '~zod', where: 'main', post: 1, title: 'T', body: 'self reply', when: 201, read: false },
+            { id: 'p1', kind: 'comment', who: '~nec', host: '~zod', where: 'notes/a', post: 0, title: '', body: 'peer comment', when: 202, read: false },
+            { id: 'r1', kind: 'remote', who: '~nec', host: '~nec', where: 'main', post: 2, title: 'Board', body: 'host replied', when: 203, read: false },
+            { id: 'sh1', kind: 'share', who: '~bus', host: '~bus', where: '/apps/x/page/doc/code', post: 0, title: 'doc', body: 'shared doc', when: 204, read: false },
+            { id: 'f1', kind: 'folder', who: '~bus', host: '~bus', where: '/docs', post: 2, title: '2 new pages in /docs from ~bus', body: '', when: 205, read: false },
+          ],
+          asks: { pending: [], sent: [] },
+        }),
+        '/comments-inbox': async () => json(200, { items: [], total: 0 }),
+      },
+    });
+    await T.cmLoad();
+    check('mixed /inbox payload drops self comments/replies and preserves other-ship activity',
+      T.acts.map((a) => a.id).join(',') === 'p1,r1,sh1,f1',
+      T.acts.map((a) => a.id).join(','));
+    check('unread badge counts only other-ship activity after self-comment filtering',
+      els['rb-inbox'].dataset.n === '4'
+      && els.ibact.textContent.includes('peer comment')
+      && !els.ibact.textContent.includes('self comment')
+      && els.ibact.textContent.includes('host replied'));
+  }
+
+  // Fallback /notify path (older ship returning 404 for /inbox) also filters self-comments
+  // and self-remote replies while preserving other-ship notifications.
+  {
+    const { T, els } = bootInbox({
+      ourShip: '~zod',
+      routes: {
+        '/inbox': async () => json(404, { error: 'not found' }),
+        '/held-comments': async () => json(200, { items: [] }),
+        '/notify': async () => json(200, {
+          items: [
+            { id: 's1', kind: 'comment', who: '~zod', host: '~zod', where: 'notes/a', post: 0, title: '', body: 'self fallback', when: 300, read: false },
+            { id: 'sr1', kind: 'remote', who: '~zod', host: '~nec', where: 'main', post: 1, title: 'T', body: 'self remote', when: 301, read: false },
+            { id: 'p1', kind: 'comment', who: '~sampel-palnet', host: '~zod', where: 'notes/a', post: 0, title: '', body: 'other ship note', when: 302, read: false },
+          ],
+        }),
+        '/access-requests': async () => json(200, { pending: [], sent: [] }),
+        '/comments-inbox': async () => json(200, { items: [], total: 0 }),
+      },
+    });
+    await T.cmLoad();
+    check('fallback /notify path suppresses self comments/remote replies and delivers other-ship comments',
+      T.acts.length === 1 && T.acts[0].id === 'p1'
+      && els['rb-inbox'].dataset.n === '1'
+      && els.ibact.textContent.includes('other ship note')
+      && !els.ibact.textContent.includes('self fallback')
+      && !els.ibact.textContent.includes('self remote'));
   }
 }
 

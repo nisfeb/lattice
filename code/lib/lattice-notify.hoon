@@ -70,6 +70,30 @@
   |=  i=item
   ^-  @ta
   (scot %uv (sham i))
+::  +comment-notify-ok: should a comment by `author` on `our`'s page
+::  create an activity item and stamp /beacon/comments? Never for our own
+::  comments; yes for every other ship.
+++  comment-notify-ok
+  |=  [our=@p author=@p]
+  ^-  ?
+  !=(author our)
+::  +self-comment: is `i` a self-generated comment or reply notification
+::  authored by `our`? Such items are never filed, shown, or counted as
+::  unread. Other kinds (%folder, %share, %reshare, %unshare, %ask,
+::  %asked) and activity from other ships are unaffected.
+++  self-comment
+  |=  [our=@p i=item]
+  ^-  ?
+  ?&  ?=(?(%comment %reply %remote) kind.i)
+      =(who.i our)
+  ==
+::  +drop-self-comments: drop any stored self-comment or self-reply
+::  notifications authored by `our` so legacy or stray items never show
+::  in Activity or count as unread.
+++  drop-self-comments
+  |=  [our=@p items=(list [id=@ta i=item])]
+  ^-  (list [id=@ta i=item])
+  (skip items |=([@ta i=item] (self-comment our i)))
 ::  +is-read: whether an item counts as read
 ++  is-read
   |=  [s=seen id=@ta i=item]
