@@ -578,12 +578,16 @@
     %+  expect-eq  !>("`[[old]]` and [[new]]")
     !>((rewrite-wikilinks:md "`[[old]]` and [[old]]" "old" "new"))
   ==
-::  Feature #8: +internal-link-targets and +all-link-targets index internal links and skip code
+::  Feature #8: +internal-link-targets, +wikilink-targets, and +all-link-targets
+::  index internal links and skip backtick/tilde fenced blocks and inline code spans
 ++  test-internal-and-all-link-targets
   =/  doc=tape
-    "see [[alpha]] and [B](/apps/lattice/app?name=docs/beta#top) and [C](/apps/lattice/app?x=1&name=docs%2Fgamma) and `(/apps/lattice/app?name=ignored)`\0a```\0a[D](/apps/lattice/app?name=fenced)\0a```\0aand [[docs/beta]]"
+    "see [[alpha]] and [B](/apps/lattice/app?name=docs/beta#top) and [C](/apps/lattice/app?x=1&name=docs%2Fgamma) and `(/apps/lattice/app?name=ignored)`\0a```\0a[[fenced-bt]] [D](/apps/lattice/app?name=fenced)\0a```\0a~~~\0a[[fenced-tilde]] [E](/apps/lattice/app?name=tilde-md)\0a~~~\0aand [[docs/beta]]"
   ;:  weld
+    (expect-eq !>(`(list @t)`~['alpha' 'docs/beta']) !>((wikilink-targets:md doc)))
     (expect-eq !>(`(list @t)`~['docs/beta' 'docs/gamma']) !>((internal-link-targets:md doc)))
     (expect-eq !>(`(list @t)`~['alpha' 'docs/beta' 'docs/gamma']) !>((all-link-targets:md doc)))
+    (expect-eq !>(|) !>((backlink-hit:md "fenced-tilde" doc)))
+    (expect-eq !>(&) !>((backlink-hit:md "alpha" doc)))
   ==
 --

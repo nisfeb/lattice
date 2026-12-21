@@ -1536,54 +1536,46 @@
   ?.  =('/' i.b)  b
   $(b t.b)
 ::  +wikilink-targets: normalized wikilink targets in `t`, in order, once each.
-::  Skips fenced code blocks and inline code spans, accepts [[name]],
-::  [[/name]], [[name|label]] and spaces inside brackets, and runs in linear
-::  time using the same lookahead bounds as +wikilinkify.
+::  Skips fenced code blocks (``` and ~~~) and inline code spans (matching
+::  +rewrite-links and +internal-link-targets), accepts [[name]], [[/name]],
+::  [[name|label]] and spaces inside brackets, and runs in linear time.
 ++  wikilink-targets
   |=  t=tape
   ^-  (list @t)
   =/  len=@ud  (lent t)
   =|  rb=(unit @ud)
   =/  nob=?  |
-  =|  nb=(unit (unit @ud))
-  =|  nt=(unit (unit @ud))
   =|  seen=(set @t)
   =|  out=(list @t)
+  =/  sol=?  &
   |-  ^-  (list @t)
   ?~  t  (flop out)
-  =.  nb  (next-at '[' t len nb)
-  =.  nt  (next-at '`' t len nt)
-  =/  pn=@ud  (sub len (max (fall (need nb) 0) (fall (need nt) 0)))
-  ?.  =(0 pn)  $(t (slag pn `tape`t), len (sub len pn))
-  ?:  =("```" (scag 3 `tape`t))
-    =/  aft=tape  (slag 3 `tape`t)
-    =/  end=(unit @ud)  (find "```" aft)
-    ?~  end  (flop out)
-    =/  n=@ud  (add u.end 3)
-    $(t (slag n aft), len (sub len (add 3 n)))
+  =/  fo=(unit [ch=@tD len=@ud])  ?.(sol ~ (fence-open t))
+  ?^  fo
+    =/  [chk=tape rst=tape]  (skip-fenced t ch.u.fo len.u.fo)
+    $(t rst, len (sub len (lent chk)), sol &)
   ?:  =('`' i.t)
-    =/  aft=tape  (slag 1 `tape`t)
-    =/  end=(unit @ud)  (find "`" aft)
-    ?~  end  $(t t.t, len (dec len))
-    =/  n=@ud  (add u.end 1)
-    $(t (slag n aft), len (sub len +(n)))
-  ?.  =("[[" (scag 2 `tape`t))  $(t t.t, len (dec len))
-  =/  aft0=tape  (slag 2 `tape`t)
+    =/  [chk=tape rst=tape]  (skip-code-span t)
+    $(t rst, len (sub len (lent chk)), sol |)
+  ?:  =('\0a' i.t)
+    $(t t.t, len (dec len), sol &)
+  ?.  =("[[" (sc 2 t))  $(t t.t, len (dec len), sol |)
+  =/  aft0=tape  (sl 2 t)
   =/  n=@ud  (wiki-target-len aft0)
-  ?:  =(0 n)  $(t t.t, len (dec len))
-  =/  tail=tape  (slag n aft0)
-  =/  sl=(unit tape)  (slug-wiki (scag n aft0))
-  ?~  sl  $(t t.t, len (dec len))
-  =/  norm=tape  (strip-wiki-slashes u.sl)
-  ?:  =("]]" (scag 2 tail))
+  ?:  =(0 n)  $(t t.t, len (dec len), sol |)
+  =/  tail=tape  (sl n aft0)
+  =/  slw=(unit tape)  (slug-wiki (sc n aft0))
+  ?~  slw  $(t t.t, len (dec len), sol |)
+  =/  norm=tape  (strip-wiki-slashes u.slw)
+  ?:  =("]]" (sc 2 tail))
     =/  used=@ud  :(add 2 n 2)
     =/  ntgt=(unit @t)  ?~(norm ~ `(crip norm))
     =?  out   &(?=(^ ntgt) !(~(has in seen) u.ntgt))  [u.ntgt out]
     =?  seen  ?=(^ ntgt)  (~(put in seen) u.ntgt)
-    $(t (slag 2 tail), len (sub len used))
-  ?.  =("|" (scag 1 tail))  $(t t.t, len (dec len))
-  ?:  nob  $(t t.t, len (dec len))
-  =/  laft=tape  (slag 1 tail)
+    $(t (sl 2 tail), len (sub len used), sol |)
+  ?.  =("|" (sc 1 tail))  $(t t.t, len (dec len), sol |)
+  ?:  nob  $(t t.t, len (dec len), sol |)
+  =/  laft=tape  (sl 1 tail)
   =/  pre=@ud  :(add 2 n 1)
   =/  ll=@ud  (sub len pre)
   =/  ln=@ud
@@ -1591,12 +1583,12 @@
     (wiki-label-len laft)
   =.  nob  =(ln ll)
   =.  rb   ?:(nob rb `(sub ll ln))
-  ?:  =(0 ln)  $(t t.t, len (dec len))
-  ?.  =("]]" (scag 2 (slag ln laft)))  $(t t.t, len (dec len))
+  ?:  =(0 ln)  $(t t.t, len (dec len), sol |)
+  ?.  =("]]" (sc 2 (sl ln laft)))  $(t t.t, len (dec len), sol |)
   =/  ntgt=(unit @t)  ?~(norm ~ `(crip norm))
   =?  out   &(?=(^ ntgt) !(~(has in seen) u.ntgt))  [u.ntgt out]
   =?  seen  ?=(^ ntgt)  (~(put in seen) u.ntgt)
-  $(t (slag (add ln 2) laft), len (sub len :(add pre ln 2)))
+  $(t (sl (add ln 2) laft), len (sub len :(add pre ln 2)), sol |)
 ::  +backlink-hit: does `body` wikilink to page `name`? Matches plain [[name]],
 ::  leading-slash [[/name]], labelled [[name|label]], and ignores code spans.
 ::
