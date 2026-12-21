@@ -6936,7 +6936,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     const sec = $('sharesec');
     if (sec && sec.scrollIntoView) sec.scrollIntoView({ block: 'nearest' });
   }
-  action({ id: 'know-share', name: 'Share memory', home: 'Right pane › Page',
+  action({ id: 'know-share', name: 'Share memory', home: 'Right pane › Sharing',
     when: () => mode === 'know' && !!current && knowFolder === null,
     run: () => knowShareOpen({ kind: 'kmem', path: current }) });
 
@@ -9886,7 +9886,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     st(on ? 'comments on for ' + name : 'comments off for ' + name);
     rpSoon();
   };
-  clickAction('cmton', 'Comments on this page', 'Right pane › Page');
+  clickAction('cmton', 'Comments on this page', 'Right pane › Sharing');
 
 
   const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');

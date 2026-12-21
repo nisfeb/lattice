@@ -369,7 +369,7 @@ function makeEnv(opts = {}) {
     !!leftSlot
       && leftSlot.children.length === 2
       && !!backLink && backLink.getAttribute('href') === '/apps/grubbery' && backLink.getAttribute('aria-label') === 'Back to Grubbery'
-      && !!logoLink && logoLink.getAttribute('href') === '/apps/lattice' && logoLink.getAttribute('aria-label') === 'Lattice'
+      && !!logoLink && logoLink.getAttribute('href') === '/apps/lattice/app' && logoLink.getAttribute('aria-label') === 'Lattice'
       && !!logoImg && logoImg.getAttribute('src') === '/apps/lattice/icon.svg' && logoImg.getAttribute('alt') === ''
       && !leftSlot.children.some((c) => c.tagName === 'SPAN')
       && !!e.head.querySelector('style[data-lat-gtb-style]'));
@@ -449,6 +449,9 @@ function makeEnv(opts = {}) {
   const runeCtrl = runeEnv.api.createController({ window: runeEnv.win, document: runeEnv.doc, timeoutMs: 200 });
   await runeCtrl.mount();
   const runeBar = runeEnv.doc.getElementById('gtb-host').querySelector('grubbery-topbar');
+  const runeLogo = runeBar.querySelector('[slot="left"]') && runeBar.querySelector('[slot="left"]').querySelector('a.gtb-lat-logo');
+  check('Rune surface logo link stays on /apps/lattice/rune instead of bouncing to classic UI',
+    !!runeLogo && runeLogo.getAttribute('href') === '/apps/lattice/rune');
   runeBar.setAttribute('data-gtb-theme', 'dark');
   runeBar.dispatchEvent({ type: 'trinity-theme-change', detail: { theme: 'dark' } });
   check('Rune surface without theme.js reverts bar theme instead of mutating colorScheme',
@@ -679,6 +682,7 @@ function makeEnv(opts = {}) {
       && /--gtb-border:\s*var\(--border-soft\);/.test(gtbHostBlock[1])
       && /--gtb-text:\s*var\(--text\);/.test(gtbHostBlock[1])
       && !/(?:z-index|transform|filter|contain)\s*:/.test(gtbHostBlock[1])
+      && /@supports\s*\(color:\s*color-mix\(in srgb,\s*red,\s*blue\)\)\s*\{\s*\.gtb-host\s*\{[^}]*--gtb-text-muted:\s*color-mix\(in srgb,\s*var\(--text\)\s*70%,\s*var\(--pane\)\)/.test(indexHtml)
       && /body\.has-gtb > \.gtb-host\s*\{\s*padding-top:\s*env\(safe-area-inset-top\);\s*background:\s*var\(--pane\);\s*\}/.test(indexHtml)
       && /body\.has-gtb \.tgroup\.gfocus > \.fhead\s*\{\s*top:\s*var\(--gtb-top,\s*0px\);\s*\}/.test(indexHtml));
 
@@ -721,8 +725,9 @@ function makeEnv(opts = {}) {
   const renderBrowserPage = hoonArm(appHoon, 'render-browser-page');
 
   const barCssBar = hoonArm(appHoon, 'bar-css-bar');
-  check('app.hoon .gtb-host color-matches reader/forum --bg/--text/--border and sticky pads safe-area-inset-top',
+  check('app.hoon .gtb-host color-matches reader/forum --bg/--text/--border with color-mix @supports upgrade and sticky safe-area padding',
     barCssBar.includes('.gtb-host{flex:none;background:var(--bg,#fafafa);--gtb-bg:var(--bg,#fafafa);')
+      && barCssBar.includes('@supports(color:color-mix(in srgb,red,blue)){.gtb-host{')
       && barCssBar.includes('.gtb-host[data-gtb-sticky="1"]{position:sticky;top:0;z-index:60;padding-top:env(safe-area-inset-top);background:var(--bg,#fafafa)}'));
 
   const iconSvgArm = hoonArm(appHoon, 'icon-svg');
@@ -749,7 +754,7 @@ function makeEnv(opts = {}) {
       && commentsSrc.includes('page\\\'s Sharing tab.')
       && commentsSrc.includes('held in its Sharing tab.')
       && outlineSrc.includes('Switch them on in the Sharing tab.')
-      && !/['"][^'"\n]*Page tab[^'"\n]*['"]/.test(appJs));
+      && !/['"][^'"\n]*(?:Page tab|› Page)[^'"\n]*['"]/.test(appJs));
 
   check('app.hoon imports, lays, serves, versions, and SW-caches ui-app/topbar.js',
     /\/<\s+tbj\s+ui-app\/topbar\.js/.test(appHoon)

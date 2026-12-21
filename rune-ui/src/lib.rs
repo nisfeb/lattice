@@ -22085,7 +22085,7 @@ fn usable(s: &App, id: &str) -> bool {
         "skills" => (s.conn.is_some() || s.sample) && (s.prefs.show_know || s.memory || !s.other.1.is_empty()),
         "conflicts" => !conflicts::list(page_names(s)).is_empty() || s.conflicts_open,
         "ships" => s.conn.is_some() && !cfg!(target_arch = "wasm32"),
-        "signout" => signout_usable(cfg!(target_arch = "wasm32")),
+        "signout" => signout_usable(cfg!(target_arch = "wasm32"), s.conn.is_some()),
         "map-base" => usable(s, "edit") && !s.editing && s.map.as_ref().is_some_and(|m| s.open.as_ref().is_some_and(|p| p.name == m.name)),
         "map-import" => map_changes(s),
         "map-gpx" => page && s.map.is_some(),
@@ -26958,9 +26958,10 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
 }
 
 /// Whether the Sign out command is available: desktop manages local ship sessions,
-/// while the web UI runs inside Eyre/Grubbery's authenticated browser session.
-fn signout_usable(web: bool) -> bool {
-    !web
+/// while authenticated web UI runs inside Eyre/Grubbery's browser session.
+/// Guest/sample modes (`!has_conn`) still allow Leave/Close.
+fn signout_usable(web: bool, has_conn: bool) -> bool {
+    !web || !has_conn
 }
 
 /// Theme mode note or inline picker for Settings. On web, where the desktop sidebar
@@ -27004,10 +27005,10 @@ fn theme_mode_controls(s: &App, k: &Kit, themed: bool, web: bool) -> El {
 }
 
 /// Desktop-only sidebar footer bar (ship switcher, theme toggle, Sign out / Leave / Close).
-/// Omitted when running in the web UI (`wasm32`), where Grubbery provides account chrome
-/// and Sign out is non-functional.
+/// Omitted when running authenticated in the web UI (`wasm32` + `conn`), where Grubbery
+/// provides account chrome and Sign out is non-functional. Guest/sample views keep Leave/Close.
 fn sidebar_footer(s: &App, k: &Kit, web: bool) -> Option<El> {
-    if web {
+    if web && s.conn.is_some() {
         return None;
     }
     // the ship in front by the owner's own name for it, when they gave one
@@ -32319,14 +32320,11 @@ fn board_kit(s: &App, k: &Kit) -> Option<Kit> {
     look.bg.is_some().then(|| kit_from(look, k.dark))
 }
 
-/// The kit the window is drawn with: the theme the ship says is worn,
-/// and the accent over it, as the web client wears them. With no theme
-/// it is the built-in look, light or dark as the mode picked says.
 /// CSS custom properties that color-match the shared Grubbery top bar (`<grubbery-topbar>`)
 /// and host document root with Rune's active `Kit` in both light and dark modes.
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-fn web_chrome_vars(k: &Kit) -> [(&'static str, String); 15] {
-    let hex = |c: rune::Color| c.hex()[..7].to_owned();
+fn web_chrome_vars(k: &Kit) -> [(&'static str, String); 16] {
+    let hex = |c: rune::Color| c.hex().get(..7).unwrap_or("#000000").to_owned();
     let over_bg = |c: rune::Color, bg: rune::Color| {
         let a = c.a.clamp(0.0, 1.0);
         if a >= 0.995 { hex(c) } else { hex(bg.mix(c, a)) }
@@ -32341,6 +32339,7 @@ fn web_chrome_vars(k: &Kit) -> [(&'static str, String); 15] {
     let text = hex(k.c.text_base);
     let muted = hex(k.c.text_muted);
     let accent = hex(k.c.bg_accent);
+    let accent_hover = hex(k.c.bg_accent.mix(if k.dark { rune::Color::WHITE } else { rune::Color::BLACK }, 0.14));
     let on_accent = hex(k.c.text_contrast);
     [
         ("color-scheme", if k.dark { "dark".into() } else { "light".into() }),
@@ -32357,6 +32356,7 @@ fn web_chrome_vars(k: &Kit) -> [(&'static str, String); 15] {
         ("--gtb-text-secondary", muted.clone()),
         ("--gtb-text-muted", muted),
         ("--gtb-accent", accent),
+        ("--gtb-accent-hover", accent_hover),
         ("--gtb-on-accent", on_accent),
     ]
 }
@@ -32366,7 +32366,7 @@ fn sync_web_chrome(k: &Kit) {
     use wasm_bindgen::JsCast;
     let vars = web_chrome_vars(k);
     thread_local! {
-        static LAST: std::cell::RefCell<Option<[(&'static str, String); 15]>> = const { std::cell::RefCell::new(None) };
+        static LAST: std::cell::RefCell<Option<[(&'static str, String); 16]>> = const { std::cell::RefCell::new(None) };
     }
     let changed = LAST.with_borrow_mut(|last| {
         if last.as_ref() == Some(&vars) {
@@ -32391,6 +32391,9 @@ fn sync_web_chrome(k: &Kit) {
     }
 }
 
+/// The kit the window is drawn with: the theme the ship says is worn,
+/// and the accent over it, as the web client wears them. With no theme
+/// it is the built-in look, light or dark as the mode picked says.
 fn kit_of(prefs: &api::Prefs, system_dark: bool) -> Kit {
     kit_from(prefs.worn.look(), prefs.dark(system_dark))
 }
@@ -42158,19 +42161,21 @@ mod tests {
         assert_eq!(rpane::TABS[0].2, "Sharing");
         assert_eq!(rpane::Tab::Page.as_str(), "page");
         assert_eq!(rpane::Tab::from_name("page"), rpane::Tab::Page);
-        assert_eq!(rpane::Tab::from_name("sharing"), rpane::Tab::Page);
 
-        // 2. Desktop-only sidebar footer bar (including Sign out) is removed in web UI and kept on desktop.
-        let s = sample("welcome");
+        // 2. Desktop-only sidebar footer bar (including Sign out) is removed in authenticated web UI,
+        // kept for guest/sample views (Leave/Close), and kept on desktop.
+        let mut authed = sample("welcome");
+        authed.conn = Some(Conn { url: "https://ship.example".into(), cookie: "urbauth-~zod=abc".into() });
         let k_dark = Kit::neutral(true);
-        assert!(sidebar_footer(&s, &k_dark, true).is_none(), "web UI must omit desktop-only sidebar footer bar");
-        let desk_foot = sidebar_footer(&s, &k_dark, false).expect("desktop must keep sidebar footer bar");
+        assert!(sidebar_footer(&authed, &k_dark, true).is_none(), "authenticated web UI must omit desktop-only sidebar footer bar");
+        assert!(sidebar_footer(&sample("welcome"), &k_dark, true).is_some(), "guest/sample web view keeps Leave/Close footer");
+        assert!(sidebar_footer(&authed, &k_dark, false).is_some(), "desktop must keep sidebar footer bar");
         let desk_keys = keys_drawn(sample("welcome"), |s, _| sidebar_footer(s, &Kit::neutral(true), false).unwrap());
         assert!(desk_keys.iter().any(|k| k == "sign-out"), "desktop footer keeps sign-out button");
         assert!(desk_keys.iter().any(|k| k == "theme"), "desktop footer keeps theme button");
-        let _ = desk_foot;
-        assert!(!signout_usable(true), "web UI must disable non-functional signout palette command");
-        assert!(signout_usable(false), "desktop keeps signout palette command");
+        assert!(!signout_usable(true, true), "authenticated web UI must disable non-functional signout palette command");
+        assert!(signout_usable(true, false), "guest web UI keeps Leave/Close palette command");
+        assert!(signout_usable(false, true), "desktop keeps signout palette command");
 
         // 3. Web Settings provides inline Auto/Light/Dark controls when the sidebar footer is absent.
         let web_theme_keys = keys_drawn(sample("welcome"), |s, _| theme_mode_controls(s, &Kit::neutral(true), false, true));
@@ -42180,7 +42185,7 @@ mod tests {
         let desk_theme_keys = keys_drawn(sample("welcome"), |s, _| theme_mode_controls(s, &Kit::neutral(true), false, false));
         assert!(!desk_theme_keys.iter().any(|k| k == "theme-mode-system"));
 
-        // 4. Web chrome CSS vars match Rune's neutral light and dark ground colors.
+        // 4. Web chrome CSS vars match Rune's neutral light and dark ground colors and sync accent-hover.
         let light_vars: std::collections::HashMap<_, _> = web_chrome_vars(&Kit::neutral(false)).into_iter().collect();
         let dark_vars: std::collections::HashMap<_, _> = web_chrome_vars(&Kit::neutral(true)).into_iter().collect();
         assert_eq!(light_vars["color-scheme"], "light");
@@ -42190,6 +42195,8 @@ mod tests {
         assert_ne!(light_vars["--gtb-bg"], dark_vars["--gtb-bg"]);
         assert_eq!(light_vars["--gtb-bg"], "#f0f1f4");
         assert_eq!(dark_vars["--gtb-bg"], "#121314");
+        assert!(light_vars["--gtb-accent-hover"].starts_with('#'));
+        assert!(dark_vars["--gtb-accent-hover"].starts_with('#'));
     }
 }
 

@@ -126,6 +126,13 @@
     return path === '/apps/lattice/rune' || path.indexOf('/apps/lattice/rune/') === 0;
   }
 
+  function logoHref(win) {
+    var path = String((win && win.location && win.location.pathname) || '');
+    if (path === '/apps/lattice/rune' || path.indexOf('/apps/lattice/rune/') === 0) return '/apps/lattice/rune';
+    if (path === '/apps/lattice/app' || path.indexOf('/apps/lattice/app/') === 0) return '/apps/lattice/app';
+    return '/apps/lattice';
+  }
+
   function hasActiveCustomTheme(win) {
     try {
       var raw = win && win.localStorage && win.localStorage.getItem('latTheme');
@@ -299,10 +306,10 @@
         + '.gtb-lat-back{position:relative;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:7px;color:var(--gtb-text-secondary,var(--text,currentColor));text-decoration:none;border:1px solid transparent;transition:background .12s ease,color .12s ease,border-color .12s ease}'
         + '.gtb-lat-back:hover{background:var(--gtb-surface-hover,rgba(128,128,128,.14));color:var(--gtb-text,var(--text,currentColor));border-color:var(--gtb-border,rgba(128,128,128,.22))}'
         + '.gtb-lat-back:focus-visible{outline:2px solid var(--gtb-accent,var(--accent,#4a7c59));outline-offset:1px}'
-        + '.gtb-lat-logo{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:6px;overflow:hidden;flex:none;text-decoration:none}'
+        + '.gtb-lat-logo{position:relative;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:6px;flex:none;text-decoration:none}'
         + '.gtb-lat-logo:focus-visible{outline:2px solid var(--gtb-accent,var(--accent,#4a7c59));outline-offset:2px}'
-        + '.gtb-lat-logo img{width:100%;height:100%;display:block;object-fit:cover}'
-        + '@media(pointer:coarse){.gtb-lat-back::after{content:"";position:absolute;inset:-4px}}';
+        + '.gtb-lat-logo img{width:100%;height:100%;display:block;object-fit:cover;border-radius:6px}'
+        + '@media(pointer:coarse){.gtb-lat-back::after,.gtb-lat-logo::after{content:"";position:absolute;inset:-6px}}';
       head.appendChild(st);
       state.styleEl = st;
     }
@@ -320,10 +327,11 @@
       back.setAttribute('title', 'Back to Grubbery');
       back.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>';
 
+      var logoUrl = logoHref(win);
       var logo = doc.createElement('a');
       logo.className = 'gtb-lat-logo';
-      logo.href = '/apps/lattice';
-      logo.setAttribute('href', '/apps/lattice');
+      logo.href = logoUrl;
+      logo.setAttribute('href', logoUrl);
       logo.setAttribute('aria-label', 'Lattice');
       logo.setAttribute('title', 'Lattice');
 

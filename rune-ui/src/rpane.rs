@@ -39,7 +39,7 @@ impl Tab {
 
     pub fn from_name(name: &str) -> Tab {
         match name {
-            "page" | "sharing" => Tab::Page,
+            "page" => Tab::Page,
             "back" => Tab::Back,
             "outline" => Tab::Outline,
             "comments" => Tab::Comments,

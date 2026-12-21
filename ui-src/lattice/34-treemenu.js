@@ -50,7 +50,7 @@
     const sec = $('sharesec');
     if (sec && sec.scrollIntoView) sec.scrollIntoView({ block: 'nearest' });
   }
-  action({ id: 'know-share', name: 'Share memory', home: 'Right pane › Page',
+  action({ id: 'know-share', name: 'Share memory', home: 'Right pane › Sharing',
     when: () => mode === 'know' && !!current && knowFolder === null,
     run: () => knowShareOpen({ kind: 'kmem', path: current }) });
 

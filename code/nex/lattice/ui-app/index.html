@@ -56,7 +56,6 @@
    declaration cannot fall back for it; this block does. */
 @supports not (color: color-mix(in srgb, red, blue)) {
   :root { --pane: var(--raised); --ribbon: var(--raised); --sel: var(--selection); }
-  .gtb-host { --gtb-surface-hover: var(--surface); --gtb-text-secondary: var(--muted); --gtb-text-muted: var(--muted); }
 }
 html, body { margin: 0; height: 100vh; background: var(--bg); color: var(--text);
   font: 15px/1.5 var(--font, system-ui, sans-serif); overflow: hidden; }
@@ -1131,17 +1130,24 @@ ul.qlist a:hover { background: var(--surface); }
   background: var(--pane);
   --gtb-bg: var(--pane);
   --gtb-surface: var(--bg);
-  --gtb-surface-hover: color-mix(in srgb, var(--bg) 88%, var(--text));
+  --gtb-surface-hover: var(--surface);
   --gtb-surface-muted: var(--pane);
   --gtb-border: var(--border-soft);
   --gtb-border-strong: var(--border);
   --gtb-text: var(--text);
-  --gtb-text-secondary: color-mix(in srgb, var(--text) 78%, var(--bg));
-  --gtb-text-muted: color-mix(in srgb, var(--text) 68%, var(--bg));
+  --gtb-text-secondary: var(--muted);
+  --gtb-text-muted: var(--muted);
   --gtb-accent: var(--green);
   --gtb-accent-hover: var(--green-deep);
   --gtb-on-accent: var(--on-accent, #ffffff);
   --gtb-font-sans: var(--font, system-ui, sans-serif);
+}
+@supports (color: color-mix(in srgb, red, blue)) {
+  .gtb-host {
+    --gtb-surface-hover: color-mix(in srgb, var(--bg) 88%, var(--text));
+    --gtb-text-secondary: color-mix(in srgb, var(--text) 78%, var(--pane));
+    --gtb-text-muted: color-mix(in srgb, var(--text) 70%, var(--pane));
+  }
 }
 body.has-gtb { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
 body.has-gtb > .ws { flex: 1 1 0; height: auto; min-height: 0; }
