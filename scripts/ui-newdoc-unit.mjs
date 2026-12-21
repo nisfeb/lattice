@@ -255,8 +255,8 @@ console.log('# document types, icons, and labels');
   check('outline icon replaced with indented heading hierarchy', ICON.list[1] && !ICON.list[1].includes(oldFlatList) && ICON.list[1].includes('M4 6h16M8 11h12M12 16h8'));
   check('settings gear upgraded to toothed gear', ICON.gear[1] && !ICON.gear[1].includes(oldSunGear));
   check('knowledge icon replaced with open book (no bare diamond)', ICON.know[1] && !ICON.know[1].includes(oldDiamondKnow));
-  check('right-pane Page tab uses sliders icon instead of duplicating Settings gear',
-    frameSrc.includes("['page', 'sliders', 'Page']") && !!ICON.sliders);
+  check('right-pane Sharing tab uses sliders icon instead of duplicating Settings gear',
+    frameSrc.includes("['page', 'sliders', 'Sharing']") && !!ICON.sliders);
   check('floating tooltip #lattip is wired in 13-frame.js and styled in index.html',
     frameSrc.includes("tipEl.id = 'lattip'") && indexHtml.includes('.lattip {'));
 }

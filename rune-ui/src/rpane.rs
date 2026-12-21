@@ -39,7 +39,7 @@ impl Tab {
 
     pub fn from_name(name: &str) -> Tab {
         match name {
-            "page" => Tab::Page,
+            "page" | "sharing" => Tab::Page,
             "back" => Tab::Back,
             "outline" => Tab::Outline,
             "comments" => Tab::Comments,
@@ -53,7 +53,7 @@ impl Tab {
 /// scripts press it by (the one its button in the header had, where it
 /// had one), its name and its icon.
 pub const TABS: [(Tab, &str, &str, &Icon); 6] = [
-    (Tab::Page, "share", "Page", &SLIDERS),
+    (Tab::Page, "share", "Sharing", &SLIDERS),
     (Tab::Out, "links-toggle", "Outgoing links", &OUT),
     (Tab::Back, "backlinks-toggle", "Backlinks", &BACK),
     (Tab::Outline, "outline-toggle", "Outline", &LIST),

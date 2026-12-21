@@ -21729,7 +21729,7 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
     } else {
         theme = theme.child(text("The sample pages wear the built-in theme.").key("theme-worn").font(k.ty.small).color(c.text_muted).wrap());
     }
-    let theme = theme.child(text(if themed { "A theme brings its own light or dark." } else { "Light, dark, or whatever the system is set to: the button at the foot of the left pane. Kept on this computer." }).font(k.ty.small).color(c.text_muted).wrap());
+    let theme = theme.child(theme_mode_controls(s, k, themed, cfg!(target_arch = "wasm32")));
     // the way back from "do not ask again"
     let mut publishing = col()
         .key("set-publishing")
@@ -22085,6 +22085,7 @@ fn usable(s: &App, id: &str) -> bool {
         "skills" => (s.conn.is_some() || s.sample) && (s.prefs.show_know || s.memory || !s.other.1.is_empty()),
         "conflicts" => !conflicts::list(page_names(s)).is_empty() || s.conflicts_open,
         "ships" => s.conn.is_some() && !cfg!(target_arch = "wasm32"),
+        "signout" => signout_usable(cfg!(target_arch = "wasm32")),
         "map-base" => usable(s, "edit") && !s.editing && s.map.as_ref().is_some_and(|m| s.open.as_ref().is_some_and(|p| p.name == m.name)),
         "map-import" => map_changes(s),
         "map-gpx" => page && s.map.is_some(),
@@ -24952,7 +24953,7 @@ fn access_view(s: &App, k: &Kit) -> El {
     let (pub_shared, pub_web) = published_pages(page_names(s), &s.shares, s.conn.as_ref());
     let mut published = col().key("access-published").w_full().gap(8.0).child(text("Published pages").font(k.ty.ui_medium).color(c.text_base));
     if pub_shared.is_empty() && pub_web.is_empty() {
-        published = published.child(text("Nothing is published. Share a page from its Page tab and it shows here.").font(k.ty.small).color(c.text_muted).wrap());
+        published = published.child(text("Nothing is published. Share a page from its Sharing tab and it shows here.").font(k.ty.small).color(c.text_muted).wrap());
     } else {
         for (title, kind_key, rows) in [("Shared over Urbit", "shared", pub_shared), ("Clearweb", "clearweb", pub_web)] {
             if rows.is_empty() {
@@ -26565,38 +26566,7 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
             }
         }).build(k).key(tab.key));
     }
-    // the ship in front by the owner's own name for it, when they gave one
-    let who = s.conn.as_ref().map_or(if s.anon { "anonymous" } else { "sample pages" }.to_owned(), |c| s.ships.iter().find(|x| x.front && !x.label.is_empty()).map_or_else(|| c.ship().to_owned(), |x| format!("{} ({})", x.label, x.ship)));
-    let theme = Button::new(match s.prefs.theme.as_str() {
-        "dark" => "Dark",
-        "light" => "Light",
-        _ => "Auto",
-    })
-    .variant(ButtonVariant::GhostMuted)
-    .help("Theme: the system's, dark, or light")
-    .on_press(next_theme)
-    .build(k)
-    .key("theme");
-    let foot = row()
-        .w_full()
-        .center_y()
-        .justify_between()
-        .child(if s.conn.is_some() && !cfg!(target_arch = "wasm32") {
-            // the ship in front, and the way to the others signed in
-            let more = s.ships.len().saturating_sub(1);
-            row().role("button").label(if more > 0 { format!("{who}, and {more} more signed in. Ships") } else { format!("{who}. Ships") }).help("Ships signed in: go to another, add one, or sign out").grow(1.0).min_w(0.0).px(4.0).py(2.0).radius(k.radius.sm).hover(k.c.hover).on_press(|s: &mut App| {
-                s.ships = api::ships();
-                s.ships_open = true;
-            }).gap(6.0).center_y().children(s.ships.iter().find(|x| x.front).and_then(|x| rune::color::hex(&x.colour.to_lowercase())).map(|col| el().size(8.0, 8.0).radius(4.0).fill(col))).child(text(who).key("ship").font(k.ty.small_medium).color(k.c.text_muted).truncate()).children({
-                // what is unread on the ships not in front, so it is seen without going to them
-                let unread: usize = s.seen.lock().map(|m| s.ships.iter().filter(|x| !x.front).filter_map(|x| m.get(&x.url)).map(|x| x.unread).sum()).unwrap_or(0);
-                (unread > 0).then(|| text(format!("+{unread}")).key("ship-unread").label(format!("{unread} unread on your other ships")).font(k.ty.small_medium).color(k.c.text_accent))
-            }).key("ship-switch")
-        } else {
-            row().grow(1.0).min_w(0.0).child(text(who).key("ship").font(k.ty.small_medium).color(k.c.text_muted).truncate())
-        })
-        .child(theme)
-        .child(Button::new(if s.conn.is_some() { "Sign out" } else if s.anon { "Leave" } else { "Close" }).variant(ButtonVariant::GhostMuted).on_press(|s: &mut App| if s.conn.is_some() { sign_out_asked(s, false) } else { leave_guest(s) }).build(k).key("sign-out"));
+    let foot = sidebar_footer(s, k, cfg!(target_arch = "wasm32"));
     // rune-kit keeps a band over the sidebar for its own toggle, level with the top bar. When there are
     // no macOS traffic lights over it, the pane's tabs go up into the band beside the top bar so nothing is left blank
     let mut side = col().key("pages").w_full().grow(1.0).min_h(0.0).padding(8.0).gap(8.0).child(halves);
@@ -26606,8 +26576,8 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
     let raised = |side: El| col().w_full().h_full().min_h(0.0).hover_motion_within(rune::Anim::INSTANT, rune::Anim::INSTANT).child(side);
     // the search and the bookmarks show over the tree, so the tree is not built for them
     match s.over {
-        Some(Over::Search) => return raised(side.child(search_view(s, k)).child(foot)),
-        Some(Over::Marks) => return raised(side.child(marks_view(s, k)).child(foot)),
+        Some(Over::Search) => return raised(side.child(search_view(s, k)).children(foot)),
+        Some(Over::Marks) => return raised(side.child(marks_view(s, k)).children(foot)),
         None => {}
     }
     let q = if s.memory { s.query.text.trim().to_lowercase() } else { String::new() };
@@ -26984,7 +26954,127 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
         list
     });
     // what is said, the offline state and what waits are the status bar's, along the bottom of the window
-    raised(side.children(core).children(new_cta).children(filter).children(know_tools).children(tags_sec).child(heading).child(tree).children(trash).children(s.memory.then_some(row().gap(6.0).child(tidy_toggle).child(trash_toggle))).child(foot))
+    raised(side.children(core).children(new_cta).children(filter).children(know_tools).children(tags_sec).child(heading).child(tree).children(trash).children(s.memory.then_some(row().gap(6.0).child(tidy_toggle).child(trash_toggle))).children(foot))
+}
+
+/// Whether the Sign out command is available: desktop manages local ship sessions,
+/// while the web UI runs inside Eyre/Grubbery's authenticated browser session.
+fn signout_usable(web: bool) -> bool {
+    !web
+}
+
+/// Theme mode note or inline picker for Settings. On web, where the desktop sidebar
+/// footer bar is omitted, Settings provides Auto/Light/Dark buttons directly.
+fn theme_mode_controls(s: &App, k: &Kit, themed: bool, web: bool) -> El {
+    let c = &k.c;
+    if !themed && web {
+        let cur_mode = match s.prefs.theme.as_str() {
+            "dark" => "dark",
+            "light" => "light",
+            _ => "system",
+        };
+        let mut mode_row = row().key("theme-mode").gap(4.0).flex_wrap();
+        for (val, label) in [("system", "Auto"), ("light", "Light"), ("dark", "Dark")] {
+            mode_row = mode_row.child(
+                Button::new(label)
+                    .control_size(ControlSize::Small)
+                    .variant(if cur_mode == val { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                    .on_press(move |s: &mut App| {
+                        s.prefs.theme = val.to_owned();
+                        save_prefs(s);
+                    })
+                    .build(k)
+                    .key(format!("theme-mode-{val}")),
+            );
+        }
+        return col()
+            .w_full()
+            .gap(6.0)
+            .child(mode_row)
+            .child(text("Light, dark, or whatever the system is set to. Kept in this browser.").font(k.ty.small).color(c.text_muted).wrap());
+    }
+    text(if themed {
+        "A theme brings its own light or dark."
+    } else {
+        "Light, dark, or whatever the system is set to: the button at the foot of the left pane. Kept on this computer."
+    })
+    .font(k.ty.small)
+    .color(c.text_muted)
+    .wrap()
+}
+
+/// Desktop-only sidebar footer bar (ship switcher, theme toggle, Sign out / Leave / Close).
+/// Omitted when running in the web UI (`wasm32`), where Grubbery provides account chrome
+/// and Sign out is non-functional.
+fn sidebar_footer(s: &App, k: &Kit, web: bool) -> Option<El> {
+    if web {
+        return None;
+    }
+    // the ship in front by the owner's own name for it, when they gave one
+    let who = s.conn.as_ref().map_or(if s.anon { "anonymous" } else { "sample pages" }.to_owned(), |c| {
+        s.ships.iter().find(|x| x.front && !x.label.is_empty()).map_or_else(|| c.ship().to_owned(), |x| format!("{} ({})", x.label, x.ship))
+    });
+    let theme = Button::new(match s.prefs.theme.as_str() {
+        "dark" => "Dark",
+        "light" => "Light",
+        _ => "Auto",
+    })
+    .variant(ButtonVariant::GhostMuted)
+    .help("Theme: the system's, dark, or light")
+    .on_press(next_theme)
+    .build(k)
+    .key("theme");
+    Some(
+        row()
+            .key("sidebar-foot")
+            .w_full()
+            .center_y()
+            .justify_between()
+            .child(if s.conn.is_some() {
+                // the ship in front, and the way to the others signed in
+                let more = s.ships.len().saturating_sub(1);
+                row()
+                    .role("button")
+                    .label(if more > 0 { format!("{who}, and {more} more signed in. Ships") } else { format!("{who}. Ships") })
+                    .help("Ships signed in: go to another, add one, or sign out")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .px(4.0)
+                    .py(2.0)
+                    .radius(k.radius.sm)
+                    .hover(k.c.hover)
+                    .on_press(|s: &mut App| {
+                        s.ships = api::ships();
+                        s.ships_open = true;
+                    })
+                    .gap(6.0)
+                    .center_y()
+                    .children(s.ships.iter().find(|x| x.front).and_then(|x| rune::color::hex(&x.colour.to_lowercase())).map(|col| el().size(8.0, 8.0).radius(4.0).fill(col)))
+                    .child(text(who).key("ship").font(k.ty.small_medium).color(k.c.text_muted).truncate())
+                    .children({
+                        // what is unread on the ships not in front, so it is seen without going to them
+                        let unread: usize = s.seen.lock().map(|m| s.ships.iter().filter(|x| !x.front).filter_map(|x| m.get(&x.url)).map(|x| x.unread).sum()).unwrap_or(0);
+                        (unread > 0).then(|| text(format!("+{unread}")).key("ship-unread").label(format!("{unread} unread on your other ships")).font(k.ty.small_medium).color(k.c.text_accent))
+                    })
+                    .key("ship-switch")
+            } else {
+                row().grow(1.0).min_w(0.0).child(text(who).key("ship").font(k.ty.small_medium).color(k.c.text_muted).truncate())
+            })
+            .child(theme)
+            .child(
+                Button::new(if s.conn.is_some() {
+                    "Sign out"
+                } else if s.anon {
+                    "Leave"
+                } else {
+                    "Close"
+                })
+                .variant(ButtonVariant::GhostMuted)
+                .on_press(|s: &mut App| if s.conn.is_some() { sign_out_asked(s, false) } else { leave_guest(s) })
+                .build(k)
+                .key("sign-out"),
+            ),
+    )
 }
 
 /// The history pane: the open page's revisions, newest first.
@@ -32232,6 +32322,75 @@ fn board_kit(s: &App, k: &Kit) -> Option<Kit> {
 /// The kit the window is drawn with: the theme the ship says is worn,
 /// and the accent over it, as the web client wears them. With no theme
 /// it is the built-in look, light or dark as the mode picked says.
+/// CSS custom properties that color-match the shared Grubbery top bar (`<grubbery-topbar>`)
+/// and host document root with Rune's active `Kit` in both light and dark modes.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+fn web_chrome_vars(k: &Kit) -> [(&'static str, String); 15] {
+    let hex = |c: rune::Color| c.hex()[..7].to_owned();
+    let over_bg = |c: rune::Color, bg: rune::Color| {
+        let a = c.a.clamp(0.0, 1.0);
+        if a >= 0.995 { hex(c) } else { hex(bg.mix(c, a)) }
+    };
+    let bg = k.c.bg_deep;
+    let bg_hex = hex(bg);
+    let surface_hex = hex(k.c.bg_base);
+    let hover = over_bg(k.c.hover, bg);
+    let muted_bg = over_bg(k.c.layer_02, bg);
+    let border = over_bg(k.c.border_base, bg);
+    let border_strong = over_bg(k.c.border_strong, bg);
+    let text = hex(k.c.text_base);
+    let muted = hex(k.c.text_muted);
+    let accent = hex(k.c.bg_accent);
+    let on_accent = hex(k.c.text_contrast);
+    [
+        ("color-scheme", if k.dark { "dark".into() } else { "light".into() }),
+        ("--bg", bg_hex.clone()),
+        ("--text", text.clone()),
+        ("--muted", muted.clone()),
+        ("--gtb-bg", bg_hex),
+        ("--gtb-surface", surface_hex),
+        ("--gtb-surface-hover", hover),
+        ("--gtb-surface-muted", muted_bg),
+        ("--gtb-border", border),
+        ("--gtb-border-strong", border_strong),
+        ("--gtb-text", text),
+        ("--gtb-text-secondary", muted.clone()),
+        ("--gtb-text-muted", muted),
+        ("--gtb-accent", accent),
+        ("--gtb-on-accent", on_accent),
+    ]
+}
+
+#[cfg(target_arch = "wasm32")]
+fn sync_web_chrome(k: &Kit) {
+    use wasm_bindgen::JsCast;
+    let vars = web_chrome_vars(k);
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<[(&'static str, String); 15]>> = const { std::cell::RefCell::new(None) };
+    }
+    let changed = LAST.with_borrow_mut(|last| {
+        if last.as_ref() == Some(&vars) {
+            false
+        } else {
+            *last = Some(vars.clone());
+            true
+        }
+    });
+    if !changed {
+        return;
+    }
+    let Some(win) = web_sys::window() else { return };
+    let Some(doc) = win.document() else { return };
+    let Some(root) = doc.document_element().and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) else { return };
+    let style = root.style();
+    for (name, value) in &vars {
+        let _ = style.set_property(name, value);
+    }
+    if let Ok(ev) = web_sys::Event::new("lattheme") {
+        let _ = win.dispatch_event(&ev);
+    }
+}
+
 fn kit_of(prefs: &api::Prefs, system_dark: bool) -> Kit {
     kit_from(prefs.worn.look(), prefs.dark(system_dark))
 }
@@ -32499,6 +32658,8 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         s.global.primary.observe_edit(focused_edit_state(s), s.global.waker.as_ref());
     }
     let k = kit_of(&s.prefs, cx.system_dark());
+    #[cfg(target_arch = "wasm32")]
+    sync_web_chrome(&k);
     // asked for on every run of the view: one that does not ask is at full size
     cx.zoom(zoom_of(&s.prefs));
     #[cfg(not(target_arch = "wasm32"))]
@@ -41988,6 +42149,47 @@ mod tests {
         assert!(logged.iter().any(|(h, b)| h.starts_with("POST /apps/lattice/remote-save") && b.contains("- [x] todo")), "remote md task toggle must hit /remote-save");
         assert!(logged.iter().any(|(h, b)| h.starts_with("POST /apps/lattice/remote-save") && b.contains("w = 25;")), "remote scad param must hit /remote-save");
         assert!(logged.iter().any(|(h, b)| h.starts_with("POST /apps/lattice/know-save") && b == "new"), "own memory save_body must hit /know-save");
+    }
+
+    #[test]
+    fn header_chrome_sharing_rename_and_web_footer_removal() {
+        // 1. Right pane first tab is renamed from Page to Sharing while preserving persisted "page" key.
+        assert_eq!(rpane::TABS[0].0, rpane::Tab::Page);
+        assert_eq!(rpane::TABS[0].2, "Sharing");
+        assert_eq!(rpane::Tab::Page.as_str(), "page");
+        assert_eq!(rpane::Tab::from_name("page"), rpane::Tab::Page);
+        assert_eq!(rpane::Tab::from_name("sharing"), rpane::Tab::Page);
+
+        // 2. Desktop-only sidebar footer bar (including Sign out) is removed in web UI and kept on desktop.
+        let s = sample("welcome");
+        let k_dark = Kit::neutral(true);
+        assert!(sidebar_footer(&s, &k_dark, true).is_none(), "web UI must omit desktop-only sidebar footer bar");
+        let desk_foot = sidebar_footer(&s, &k_dark, false).expect("desktop must keep sidebar footer bar");
+        let desk_keys = keys_drawn(sample("welcome"), |s, _| sidebar_footer(s, &Kit::neutral(true), false).unwrap());
+        assert!(desk_keys.iter().any(|k| k == "sign-out"), "desktop footer keeps sign-out button");
+        assert!(desk_keys.iter().any(|k| k == "theme"), "desktop footer keeps theme button");
+        let _ = desk_foot;
+        assert!(!signout_usable(true), "web UI must disable non-functional signout palette command");
+        assert!(signout_usable(false), "desktop keeps signout palette command");
+
+        // 3. Web Settings provides inline Auto/Light/Dark controls when the sidebar footer is absent.
+        let web_theme_keys = keys_drawn(sample("welcome"), |s, _| theme_mode_controls(s, &Kit::neutral(true), false, true));
+        assert!(web_theme_keys.iter().any(|k| k == "theme-mode-system"));
+        assert!(web_theme_keys.iter().any(|k| k == "theme-mode-light"));
+        assert!(web_theme_keys.iter().any(|k| k == "theme-mode-dark"));
+        let desk_theme_keys = keys_drawn(sample("welcome"), |s, _| theme_mode_controls(s, &Kit::neutral(true), false, false));
+        assert!(!desk_theme_keys.iter().any(|k| k == "theme-mode-system"));
+
+        // 4. Web chrome CSS vars match Rune's neutral light and dark ground colors.
+        let light_vars: std::collections::HashMap<_, _> = web_chrome_vars(&Kit::neutral(false)).into_iter().collect();
+        let dark_vars: std::collections::HashMap<_, _> = web_chrome_vars(&Kit::neutral(true)).into_iter().collect();
+        assert_eq!(light_vars["color-scheme"], "light");
+        assert_eq!(dark_vars["color-scheme"], "dark");
+        assert_eq!(light_vars["--gtb-bg"], light_vars["--bg"]);
+        assert_eq!(dark_vars["--gtb-bg"], dark_vars["--bg"]);
+        assert_ne!(light_vars["--gtb-bg"], dark_vars["--gtb-bg"]);
+        assert_eq!(light_vars["--gtb-bg"], "#f0f1f4");
+        assert_eq!(dark_vars["--gtb-bg"], "#121314");
     }
 }
 

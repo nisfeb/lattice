@@ -163,7 +163,7 @@
         host.appendChild(row);
       }
     }
-    if (!any) note('nothing is published. Share a page from its Page tab and it shows here.');
+    if (!any) note('nothing is published. Share a page from its Sharing tab and it shows here.');
   }
   action({ id: 'published', name: 'Published pages', home: 'Ribbon › Access & groups',
     run: async () => { await aclOpen(); $('aclpub').scrollIntoView({ block: 'start' }); } });
@@ -295,7 +295,7 @@
     if (!grants.length) {
       const e = document.createElement('span');
       e.className = 'aclnote';
-      e.textContent = 'Nothing shared with this group yet. Share a page from its Page tab, or grant one below.';
+      e.textContent = 'Nothing shared with this group yet. Share a page from its Sharing tab, or grant one below.';
       list.appendChild(e);
     }
     for (const gr of grants) {
