@@ -14363,7 +14363,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
               const sr = /"rev"\s*:\s*"?(\d+)/.exec(data);
               if (sr) sharesRevs.add(sr[1]);
               if (name.slice(0, 3) !== 'old') sharesBumped(data);
-              else if (was || (data && data !== '0')) loadShared();
+              else if (was || (data && data !== '0')) loadShared(true);
               continue;
             }
             if (name.slice(-8) === ' /notify') {
@@ -14372,7 +14372,11 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
               lastNotify = data;
               const nr = /"rev"\s*:\s*"?(\d+)/.exec(data);
               if (nr) sharesRevs.add(nr[1]);
-              if (name.slice(0, 3) !== 'old' || was || (data && data !== '0')) notifyBumped();
+              if (name.slice(0, 3) !== 'old' || was) notifyBumped();
+              else if (data && data !== '0') {
+                refreshInboxBadge();
+                if (inboxOpen()) cmLoad();
+              }
               continue;
             }
             if (name.slice(-7) === ' /folds') {
@@ -14382,7 +14386,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
               const fr = /"rev"\s*:\s*"?(\d+)/.exec(data);
               if (fr) sharesRevs.add(fr[1]);
               if (name.slice(0, 3) !== 'old') foldsBumped(data);
-              else if (was || (data && data !== '0')) loadFolds();
+              else if (was || (data && data !== '0')) loadFolds(true);
               continue;
             }
             if (name.slice(-5) !== ' /rev') {

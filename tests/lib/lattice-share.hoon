@@ -1742,6 +1742,12 @@
     %+  expect-eq
       !>(`json`[%o (my ~[['/other' [%o ~]] ['/public' base-pub] ['/lattice/' ent]])])
       !>((merge-groups-json:ls extra-cur ent base-pub))
+    ::  null (~) or non-object cur/ph never crashes and yields default /public
+    (expect-eq !>(want-def) !>((merge-groups-json:ls ~ [%o ~] ~)))
+    (expect-eq !>(want-def) !>((merge-groups-json:ls [%s 'bad'] [%o ~] [%a ~])))
+    %+  expect-eq
+      !>(`json`[%o (my ~[['/public' with-pub] ['/lattice/' ent]])])
+      !>((merge-groups-json:ls ~ ent with-pub))
   ==
 ++  test-decode-add-job
   =/  j1=add-job:ls  [~nec [%add /apps/l/page/a/code 'edit']]

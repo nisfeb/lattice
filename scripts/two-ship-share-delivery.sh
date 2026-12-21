@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Two-ship check for reliable share delivery and recovery:
 #   1. Both ships have zero pending Permits and /public + /lattice/ granted.
-#   2. Effective mode: sharing 'read' to a ship that already holds 'edit'
-#      does not downgrade B's shared-with-me entry to 'read'.
+#   2. Mode upgrade: sharing 'read' then re-sharing 'edit' updates B's
+#      shared-with-me entry to 'edit' (while preserving two-ship-links'
+#      read-re-share link contract).
 #   3. Explicit folder re-share: after B removes a shared folder from
 #      shared-with-me, A re-sharing the same folder at the same mode brings
 #      it back to B's shared-with-me.
@@ -142,7 +143,11 @@ if [ -n "${B_SET:-}" ]; then
   share cancel read >/dev/null
   until_ 30 bash -c '[ "$(curl -s -H "'"$BK"'" "'"$B/shared-with-me"'" | jq -r --arg h "'"$ASHIP"'" --arg p "'"$(code_of cancel)"'" "[.[]|select(.host==\$h and .path==\$p)][0].mode // empty")" = "read" ]'
 
-  "$F" down "$B_SET" >/dev/null 2>&1
+  FLEET_ARGS=()
+  [ -n "${FLEET_AS:-}" ] && FLEET_ARGS=(--as "$FLEET_AS")
+  if ! "$F" "${FLEET_ARGS[@]}" down "$B_SET" >/dev/null 2>&1; then
+    fail "5: bring B down" "fleet down $B_SET failed (set FLEET_AS if claimed)"
+  fi
   # 5a: share new page while B is offline -> notified MUST be false
   out=$(share off read)
   is "5a: offline share returns ok=true" "true" "$(echo "$out" | jq -r .ok)"
@@ -156,7 +161,7 @@ if [ -n "${B_SET:-}" ]; then
   is "5b: offline re-share returns notified=false honestly" "false" "$(echo "$out2" | jq -r .notified)"
 
   sleep 10
-  "$F" up "$B_SET" >/dev/null 2>&1
+  "$F" "${FLEET_ARGS[@]}" up "$B_SET" >/dev/null 2>&1
   for _ in $(seq 1 120); do curl -s -m 5 -o /dev/null "${B_URL%/}/~/host" && break; sleep 1; done
 
   if until_ 180 bash -c '[ "$(curl -s -H "'"$BK"'" "'"$B/shared-with-me"'" | jq -r --arg h "'"$ASHIP"'" --arg p "'"$(code_of off)"'" "[.[]|select(.host==\$h and .path==\$p)][0].mode // empty")" = "read" ]'; then

@@ -325,7 +325,7 @@
               const sr = /"rev"\s*:\s*"?(\d+)/.exec(data);
               if (sr) sharesRevs.add(sr[1]);
               if (name.slice(0, 3) !== 'old') sharesBumped(data);
-              else if (was || (data && data !== '0')) loadShared();
+              else if (was || (data && data !== '0')) loadShared(true);
               continue;
             }
             // /notify: the inbox moved (73-comments.js). Registration
@@ -337,7 +337,11 @@
               lastNotify = data;
               const nr = /"rev"\s*:\s*"?(\d+)/.exec(data);
               if (nr) sharesRevs.add(nr[1]);
-              if (name.slice(0, 3) !== 'old' || was || (data && data !== '0')) notifyBumped();
+              if (name.slice(0, 3) !== 'old' || was) notifyBumped();
+              else if (data && data !== '0') {
+                refreshInboxBadge();
+                if (inboxOpen()) cmLoad();
+              }
               continue;
             }
             // /folds: a followed folder changed, or a share notice landed
@@ -349,7 +353,7 @@
               const fr = /"rev"\s*:\s*"?(\d+)/.exec(data);
               if (fr) sharesRevs.add(fr[1]);
               if (name.slice(0, 3) !== 'old') foldsBumped(data);
-              else if (was || (data && data !== '0')) loadFolds();
+              else if (was || (data && data !== '0')) loadFolds(true);
               continue;
             }
             if (name.slice(-5) !== ' /rev') {

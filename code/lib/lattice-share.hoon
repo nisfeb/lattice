@@ -575,8 +575,8 @@
 ++  merge-groups-json
   |=  [cur=json ent=json ph=json]
   ^-  json
-  =/  co=(map @t json)  ?.(?=(%o -.cur) ~ p.cur)
-  =/  po=(map @t json)  ?.(?=(%o -.ph) ~ p.ph)
+  =/  co=(map @t json)  ?.(?=([%o *] cur) ~ p.cur)
+  =/  po=(map @t json)  ?.(?=([%o *] ph) ~ p.ph)
   =/  o=(map @t json)  (~(put by co) '/lattice/' ent)
   :-  %o
   ?^  po  (~(put by o) '/public' ph)
