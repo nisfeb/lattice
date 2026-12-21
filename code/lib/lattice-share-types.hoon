@@ -44,4 +44,16 @@
 ::  sent it comes from the poke transport, never from this payload.
 ::
 +$  know-edit  [%0 pax=path body=@t base=@da]
+::  +$  page-edit: what /page-edit.sig takes.
+::    %0   receiver to host: atomic save of a shared page. `base` is the
+::         code grub's revision the receiver read; `rid` correlates the
+::         host's immediate %res answer back to the receiver's /page-edit.sig.
+::    %res host to receiver: immediate outcome of `rid` (200 landed with
+::         exact rev, 409 conflict with current rev, 403 refused).
+::  Sender identity always comes from the poke transport, never from payload.
+::
++$  page-edit
+  $%  [%0 pax=path body=@t base=@ud rid=@ta]
+      [%res rid=@ta code=@ud rev=@ud msg=@t]
+  ==
 --

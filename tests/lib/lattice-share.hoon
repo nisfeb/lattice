@@ -1629,4 +1629,64 @@
     (expect-eq !>(~[gname]) !>((ban-groups:ls (silt ~[gw-comet]) ~[[grp (silt ~[gw-comet])]])))
     (expect-eq !>(`(list move-job:ls)`~[[gw-comet /apps/l/page/a/code /apps/l/page/b/code 'edit']]) !>(mov.res))
   ==
+::  Bug 6: +page-edit-ok honors all 4 page edit grant forms and rejects read/non-members
+++  test-page-edit-ok
+  =/  sb=path  /apps/l
+  =/  froad=*  [%& %& /apps/l/page/notes/a %code]
+  =/  pdroad=*  [%& %| /apps/l/page/notes/a]
+  =/  foldroad=*  [%& %| /apps/l/page/notes]
+  =/  rootroad=*  [%& %| /apps/l/page]
+  =/  otherroad=*  [%& %| /apps/l/page/other]
+  =/  knowroad=*  [%& %| /apps/l/know/vault/notes]
+  ;:  weld
+    ::  direct /code file make grant
+    (expect-eq !>(&) !>((page-edit-ok:ls sb bus /notes/a ~[[(sy ~[bus]) (sy ~[froad])]])))
+    ::  page dir make grant
+    (expect-eq !>(&) !>((page-edit-ok:ls sb bus /notes/a ~[[(sy ~[bus]) (sy ~[pdroad])]])))
+    ::  ancestor folder make grant
+    (expect-eq !>(&) !>((page-edit-ok:ls sb bus /notes/a ~[[(sy ~[bus]) (sy ~[foldroad])]])))
+    ::  root /page dir make grant
+    (expect-eq !>(&) !>((page-edit-ok:ls sb bus /notes/a ~[[(sy ~[bus]) (sy ~[rootroad])]])))
+    ::  sibling folder make grant does NOT authorize /notes/a
+    (expect-eq !>(|) !>((page-edit-ok:ls sb bus /notes/a ~[[(sy ~[bus]) (sy ~[otherroad])]])))
+    ::  knowledge folder make grant does NOT authorize a page
+    (expect-eq !>(|) !>((page-edit-ok:ls sb bus /notes/a ~[[(sy ~[bus]) (sy ~[knowroad])]])))
+    ::  read-only (empty make set) rejected
+    (expect-eq !>(|) !>((page-edit-ok:ls sb bus /notes/a ~[[(sy ~[bus]) ~]])))
+    ::  non-member ship rejected
+    (expect-eq !>(|) !>((page-edit-ok:ls sb nec /notes/a ~[[(sy ~[bus]) (sy ~[froad])]])))
+    ::  empty page path rejected
+    (expect-eq !>(|) !>((page-edit-ok:ls sb bus ~ ~[[(sy ~[bus]) (sy ~[rootroad])]])))
+  ==
+::  Feature #11: +ask-target, +ask-kind, +share-name, and +hold-mode for single shared Knowledge entries
+++  test-ask-target-know
+  =/  sb=path  /apps/l
+  =/  kentry=path  /apps/l/know/vault/team/note/entry
+  =/  kdir=path  /apps/l/know/vault/team/'dir-index'
+  =/  pfile=path  /apps/l/page/notes/a/code
+  =/  pdir=path  /apps/l/page/notes/'dir-index'
+  =/  ps-direct=(map path @t)  (my ~[[kentry 'read']])
+  =/  ps-folder=(map path @t)  (my ~[[kdir 'read']])
+  =/  ps-folder-edit=(map path @t)  (my ~[[kdir 'edit']])
+  ;:  weld
+    ::  pages (file & folder) and single live knowledge entry accepted
+    (expect-eq !>(`[%page /notes/a |]) !>((ask-target:ls sb pfile)))
+    (expect-eq !>(`[%page /notes &]) !>((ask-target:ls sb pdir)))
+    (expect-eq !>(`[%know /team/note |]) !>((ask-target:ls sb kentry)))
+    ::  knowledge folder dir-index, sensitive, own-grants, trash-vault rejected
+    (expect-eq !>(~) !>((ask-target:ls sb kdir)))
+    (expect-eq !>(~) !>((ask-target:ls sb /apps/l/know/vault/team/note/sensitive)))
+    (expect-eq !>(~) !>((ask-target:ls sb /apps/l/know/vault/team/note/'own-grants')))
+    (expect-eq !>(~) !>((ask-target:ls sb /apps/l/know/trash-vault/team/note/entry)))
+    (expect-eq !>(~) !>((ask-target:ls sb /apps/l/know/vault/entry)))
+    ::  ask-kind and share-name formatting
+    (expect-eq !>('know') !>((ask-kind:ls kentry)))
+    (expect-eq !>('page') !>((ask-kind:ls pfile)))
+    (expect-eq !>('team/note') !>((share-name:ls kentry)))
+    (expect-eq !>('team/') !>((share-name:ls kdir)))
+    ::  hold-mode recognizes direct read-only memory AND memory inside read-only folder
+    (expect-eq !>(`'read') !>((hold-mode:ls ps-direct kentry)))
+    (expect-eq !>(`'read') !>((hold-mode:ls ps-folder kentry)))
+    (expect-eq !>(`'edit') !>((hold-mode:ls ps-folder-edit kentry)))
+  ==
 --

@@ -34,6 +34,18 @@
       ::  not written over it. A page gone since has moved past it too.
       ::  ~ claims nothing.
       [%make-by pax=path src=@t who=@t base=(unit @ud)]
+      ::  +make-by with an explicit operation tag ('create', 'save',
+      ::  'conflict-save', 'link-rewrite', etc.) recorded beside the writer.
+      [%make-by-op pax=path src=@t who=@t op=@t base=(unit @ud)]
+      ::  a receiver's atomic save of a shared page, from /page-edit.sig.
+      ::  who comes from the transport; the writer checks edit permission
+      ::  and base rev atomically before writing, records attribution, and
+      ::  answers the receiver's /page-edit.sig with %res for `rid`.
+      [%peer-page-save pax=path src=@t base=@ud who=@p rid=@ta]
+      ::  atomically rewrite incoming wikilinks and internal /apps/lattice/app
+      ::  links across prose pages and live memories after a page/folder move,
+      ::  storing [pages=@ud memories=@ud] at /move-rewrite/<rid>.
+      [%rewrite-links rid=@ta from=path to=path]
       ::  +make or +make-marked, for a page a move copies to pax from
       ::  under `from`, where its source hashed to `had`. Not written
       ::  when pax holds a page that an earlier run of the same move
@@ -48,6 +60,7 @@
       ::  ~0.5s floor serially. A 20-file drop was ~20 round-trips of pure
       ::  overhead. Same per-page work, paid once.
       [%make-many pages=(list [pax=path src=@t])]
+      [%make-many-by who=@t pages=(list [pax=path src=@t])]
       [%cmd pax=path txt=@t bud=@ud]    ::  send a command (bud = poke budget)
       ::  delete the page or folder at pax, and everything under it
       [%del pax=path]

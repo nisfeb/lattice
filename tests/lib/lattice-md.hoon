@@ -527,4 +527,63 @@
     (yes ?!((has "<audio" (ro '![a](javascript:alert(1).mp3)'))))
     (yes ?!((has "<audio" (ro '![a](//evil.example/s.mp3)'))))
   ==
+::  Feature #8: +rewrite-links rewrites wikilinks and internal /apps/lattice/app?name=
+::  Markdown links across page & folder moves while respecting path boundaries
+++  test-rewrite-links-wikilinks-and-md
+  =/  rw  |=(h=tape (rewrite-links:md h "docs/old" "archive/new"))
+  ;:  weld
+    ::  wikilinks: plain, leading-slash, labelled, folder subpaths, display-name
+    (expect-eq !>("see [[archive/new]]") !>((rw "see [[docs/old]]")))
+    (expect-eq !>("see [[/archive/new]]") !>((rw "see [[/docs/old]]")))
+    (expect-eq !>("[[archive/new|Read me]]") !>((rw "[[docs/old|Read me]]")))
+    (expect-eq !>("[[/archive/new|Read me]]") !>((rw "[[/docs/old|Read me]]")))
+    (expect-eq !>("[[archive/new/sub/p]]") !>((rw "[[docs/old/sub/p]]")))
+    (expect-eq !>("[[archive/new/sub/p|P]]") !>((rw "[[docs/old/sub/p|P]]")))
+    (expect-eq !>("[[archive/new]]") !>((rw "[[Docs/Old]]")))
+    ::  internal Markdown links: plain, %2F encoded, fragment, extra params, folder subpath
+    (expect-eq !>("[Next](/apps/lattice/app?name=archive/new)") !>((rw "[Next](/apps/lattice/app?name=docs/old)")))
+    (expect-eq !>("[Next](/apps/lattice/app?name=archive%2Fnew)") !>((rw "[Next](/apps/lattice/app?name=docs%2Fold)")))
+    (expect-eq !>("[Next](/apps/lattice/app?name=archive%2fnew)") !>((rw "[Next](/apps/lattice/app?name=docs%2fold)")))
+    (expect-eq !>("[Next](/apps/lattice/app?name=/archive/new)") !>((rw "[Next](/apps/lattice/app?name=/docs/old)")))
+    (expect-eq !>("[Next](/apps/lattice/app?name=archive/new#sec)") !>((rw "[Next](/apps/lattice/app?name=docs/old#sec)")))
+    (expect-eq !>("[Next](/apps/lattice/app?name=archive/new&x=1)") !>((rw "[Next](/apps/lattice/app?name=docs/old&x=1)")))
+    (expect-eq !>("[Next](/apps/lattice/app?x=1&name=archive/new#h)") !>((rw "[Next](/apps/lattice/app?x=1&name=docs/old#h)")))
+    (expect-eq !>("[Sub](/apps/lattice/app?name=archive/new/sub/p)") !>((rw "[Sub](/apps/lattice/app?name=docs/old/sub/p)")))
+    (expect-eq !>("[Sub](/apps/lattice/app?name=archive%2Fnew%2Fsub%2Fp)") !>((rw "[Sub](/apps/lattice/app?name=docs%2Fold%2Fsub%2Fp)")))
+    ::  path boundary checks: prefix collisions must NEVER be rewritten
+    (expect-eq !>("[[docs/old-2]] [[docs/older]]") !>((rw "[[docs/old-2]] [[docs/older]]")))
+    (expect-eq !>("[No](/apps/lattice/app?name=docs/old-2)") !>((rw "[No](/apps/lattice/app?name=docs/old-2)")))
+    (expect-eq !>("[No](/apps/lattice/app?name=docs/older)") !>((rw "[No](/apps/lattice/app?name=docs/older)")))
+  ==
+::  Feature #8: +rewrite-links skips fenced code blocks (``` and ~~~) and inline code spans
+++  test-rewrite-links-skips-code
+  =/  rw  |=(h=tape (rewrite-links:md h "old" "new"))
+  ;:  weld
+    ::  backtick fenced block
+    %+  expect-eq  !>("before [[new]]\0a```md\0a[[old]] [x](/apps/lattice/app?name=old)\0a```\0aafter [y](/apps/lattice/app?name=new)")
+    !>((rw "before [[old]]\0a```md\0a[[old]] [x](/apps/lattice/app?name=old)\0a```\0aafter [y](/apps/lattice/app?name=old)"))
+    ::  tilde fenced block
+    %+  expect-eq  !>("~~~\0a[[old]]\0a/apps/lattice/app?name=old\0a~~~\0a[[new]]")
+    !>((rw "~~~\0a[[old]]\0a/apps/lattice/app?name=old\0a~~~\0a[[old]]"))
+    ::  inline single-backtick code span
+    %+  expect-eq  !>("keep `[[old]]` and `[a](/apps/lattice/app?name=old)` rewrite [[new]]")
+    !>((rw "keep `[[old]]` and `[a](/apps/lattice/app?name=old)` rewrite [[old]]"))
+    ::  multi-backtick inline code span (including triple backtick on one line!)
+    %+  expect-eq  !>("keep `` `[[old]]` `` and ```[[old]]``` rewrite [[new]]")
+    !>((rw "keep `` `[[old]]` `` and ```[[old]]``` rewrite [[old]]"))
+    ::  unclosed backtick does not suppress later links
+    %+  expect-eq  !>("lone ` tick then [[new]]")
+    !>((rw "lone ` tick then [[old]]"))
+    ::  +rewrite-wikilinks also skips code
+    %+  expect-eq  !>("`[[old]]` and [[new]]")
+    !>((rewrite-wikilinks:md "`[[old]]` and [[old]]" "old" "new"))
+  ==
+::  Feature #8: +internal-link-targets and +all-link-targets index internal links and skip code
+++  test-internal-and-all-link-targets
+  =/  doc=tape
+    "see [[alpha]] and [B](/apps/lattice/app?name=docs/beta#top) and [C](/apps/lattice/app?x=1&name=docs%2Fgamma) and `(/apps/lattice/app?name=ignored)`\0a```\0a[D](/apps/lattice/app?name=fenced)\0a```\0aand [[docs/beta]]"
+  ;:  weld
+    (expect-eq !>(`(list @t)`~['docs/beta' 'docs/gamma']) !>((internal-link-targets:md doc)))
+    (expect-eq !>(`(list @t)`~['alpha' 'docs/beta' 'docs/gamma']) !>((all-link-targets:md doc)))
+  ==
 --

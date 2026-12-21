@@ -1220,6 +1220,53 @@
       a+(turn stale.l |=([k=path d=@ud] (pairs:enjs:format ~[['key' (ks k)] ['days' (num d)]])))
       ['orphans' a+(turn orphans.l ks)]
   ==
+::  +coalesce-key: the writer key fed to +coalesce-victim for revision `n`
+::  with recorded `[who op]`. Only ordinary repeated saves ('save',
+::  'remote-save', '') coalesce within one writer's run; creation,
+::  conflicted saves ('conflict-save'), tag changes, verifies, supersedes,
+::  restores, moves, and link rewrites are pinned so they are never
+::  collapsed away inside the 5-minute history window.
+++  coalesce-key
+  |=  [n=@ud who=@t op=@t]
+  ^-  @t
+  ?:  |(=('' op) =('save' op) =('remote-save' op))  who
+  (cat 3 'pin:' (scot %ud n))
+::  +$  rev-meta: authenticated writer and operation for one stored revision
++$  rev-meta  [who=@t op=@t]
+::  +decode-writers: decode a /writers grub noun, supporting both the
+::  tagged [%1 (map @ud rev-meta)] shape and legacy (map @ud @t).
+++  decode-writers
+  |=  n=*
+  ^-  (map @ud rev-meta)
+  =/  v1=(unit [%1 m=(map @ud rev-meta)])
+    (mole |.(;;([%1 m=(map @ud rev-meta)] n)))
+  ?^  v1  m.u.v1
+  =/  v0=(unit (map @ud @t))
+    (mole |.(;;((map @ud @t) n)))
+  ?~  v0  ~
+  (~(run by u.v0) |=(w=@t [w 'save']))
+::  +put-writer: record `[who op]` on revision `rev`, keeping the newest 64.
+++  put-writer
+  |=  [old=(map @ud rev-meta) rev=@ud who=@t op=@t]
+  ^-  (map @ud rev-meta)
+  =/  new=(map @ud rev-meta)  (~(put by old) rev [who op])
+  =/  ks=(list @ud)  (sort ~(tap in ~(key by new)) gth)
+  ?:  (lte (lent ks) 64)  new
+  (malt (turn (scag 64 ks) |=(k=@ud [k (~(got by new) k)])))
+::  +writer-display: map an internal writer id to its API `[writer kind]`.
+::  `key-by` maps legacy agent key ids (`key-<id>`) to their human `by`.
+++  writer-display
+  |=  [who=@t key-by=(map @t @t)]
+  ^-  (unit [writer=@t kind=@t])
+  ?:  =('' who)  ~
+  ?:  =('owner' who)  `['owner' 'owner']
+  ?:  =('win-' (end [3 4] who))  `['owner' 'owner']
+  ?:  =('~' (end [3 1] who))  `[who 'peer']
+  ?:  =('key:' (end [3 4] who))  `[(rsh [3 4] who) 'agent']
+  ?:  =('key-' (end [3 4] who))
+    =/  kid=@t  (rsh [3 4] who)
+    `[(~(gut by key-by) kid kid) 'agent']
+  `[who 'owner']
 ::  +coalesce-victim: which revision a save's history prune drops, given
 ::  the live revisions [number date] NEWEST FIRST. The middle of three
 ::  goes when it sits inside one window of BOTH neighbours: it is then a

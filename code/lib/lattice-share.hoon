@@ -461,6 +461,31 @@
       (~(has in ships) who)
       =('edit' (mode-max (~(gut by own) g '') (~(gut by fold) g '')))
   ==
+::  +page-edit-ok: may `who` edit the page at `pax` under our base `sb`?
+::  Some group holds `who` and its weir's `make` carries either the
+::  page's code file road (<sb>/page/<pax>/code) or a page-tree dir road
+::  at or above <sb>/page/<pax>.
+++  page-edit-ok
+  |=  $:  sb=path
+          who=@p
+          pax=path
+          gs=(list [ships=(set @p) make=(set *)])
+      ==
+  ^-  ?
+  ?~  pax  |
+  =/  pdir=path  :(weld sb /page pax)
+  =/  cfile=path  (snoc pdir %code)
+  %+  lien  gs
+  |=  [ships=(set @p) make=(set *)]
+  ?.  (~(has in ships) who)  |
+  %+  lien  ~(tap in make)
+  |=  r=*
+  =/  l  (road-lane r)
+  ?~  l  |
+  ?:  ?=(%& -.u.l)  =(p.u.l cfile)
+  =/  kr  (kind-rel sb p.u.l)
+  ?.  ?=([~ %page *] kr)  |
+  &((lte (lent p.u.l) (lent pdir)) =(p.u.l (scag (lent p.u.l) pdir)))
 ::  +road-text: an absolute road as an app's groups.json names it,
 ::  relative to `sb`, the app's root: a directory ends in /, a file does
 ::  not (the shell's +app-parse-road). ~ for a road outside `sb`, or a
@@ -1474,24 +1499,38 @@
     %+  skip  (ask-live nays.st now)
     |=(n=ask-nay &(=(who who.n) =(pax pax.n)))
   st(nays (scag ask-cap `(list ask-nay)`[[who pax now] nays]))
+::  +ask-target: the item or folder `pax` names under our base `sb`:
+::  pages (<sb>/page/<rel>/code or dir-index) and single memories
+::  (<sb>/know/vault/<rel>/entry only — never dir-index, sensitive, or
+::  trash-vault), rel never empty.
+++  ask-target
+  |=  [sb=path pax=path]
+  ^-  (unit [sk=share-kind rel=path dir=?])
+  =/  kr  (kind-rel sb pax)
+  ?~  kr  ~
+  ?~  rel.u.kr  ~
+  =/  end=@ta  (rear rel.u.kr)
+  =/  rel=path  (snip `path`rel.u.kr)
+  ?~  rel  ~
+  ?.  (levy `path`rel |=(s=@ta &(!=(%$ s) ((sane %ta) s))))  ~
+  ?:  =((kind-leaf sk.u.kr) end)  `[sk.u.kr rel |]
+  ?:  &(?=(%page sk.u.kr) =(%'dir-index' end))  `[%page rel &]
+  ~
 ::  +ask-rel: the page or folder `pax` names under our base `sb`, and
 ::  whether it is a folder: <sb>/page/<rel>/code or <sb>/page/<rel>/
 ::  dir-index, rel never empty
 ++  ask-rel
   |=  [sb=path pax=path]
   ^-  (unit [rel=path dir=?])
-  =/  pre=path  (weld sb /page)
-  =/  n=@ud  (lent pre)
-  ?.  =(pre (scag n pax))  ~
-  =/  tail=path  (slag n pax)
-  ?~  tail  ~
-  =/  end=@ta  (rear tail)
-  =/  rel=path  (snip `path`tail)
-  ?~  rel  ~
-  ?.  (levy `path`rel |=(s=@ta &(!=(%$ s) ((sane %ta) s))))  ~
-  ?:  =(%code end)  `[rel |]
-  ?:  =(%'dir-index' end)  `[rel &]
-  ~
+  =/  t  (ask-target sb pax)
+  ?.  ?=([~ %page *] t)  ~
+  `[rel.u.t dir.u.t]
+::  +ask-kind: 'know' for a memory notice path, else 'page'
+++  ask-kind
+  |=  pax=path
+  ^-  @t
+  =/  nk  (notice-kind pax)
+  ?:(?=([~ %know *] nk) 'know' 'page')
 ::  +hold-mode: the widest mode a ship's holds (`ps`, one ship's map from
 ::  +holds) give it on `pax`: the path itself, or a folder it holds whole
 ::  at or above it. ~ when it holds nothing there.
@@ -1531,19 +1570,15 @@
   |=  [st=sent host=@p pax=path]
   ^-  sent
   [%1 (skip out.st |=(o=ask-req &(=(who.o host) =(pax.o pax))))]
-::  +share-name: how a notice path reads to a person: a page by its rel,
-::  a folder by its rel and a slash, anything else as it is
+::  +share-name: how a notice path reads to a person: a page or memory by
+::  its rel, a folder by its rel and a slash, anything else as it is
 ++  share-name
   |=  pax=path
   ^-  @t
-  =/  i=(unit @ud)  (find /page pax)
-  ?~  i  (spat pax)
-  =/  tail=path  (slag +(u.i) pax)
-  ?~  tail  (spat pax)
-  =/  rel=tape  (slag 1 (spud (snip `path`tail)))
-  ?:  =(%'dir-index' (rear tail))  (crip (weld rel "/"))
-  ?:  =(%code (rear tail))  (crip rel)
-  (spat pax)
+  =/  nk  (notice-kind pax)
+  ?~  nk  (spat pax)
+  =/  rel=tape  (slag 1 (spud rel.u.nk))
+  ?:(dir.u.nk (crip (weld rel "/")) (crip rel))
 ::
 ::  ==  moving shared files and folders  ==
 ::
