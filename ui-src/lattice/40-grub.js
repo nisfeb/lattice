@@ -6,6 +6,9 @@
   // button, its own two endpoints.
   let grubPath = null;
   let grubShip = null;   // '~ship' when the grub lives on ANOTHER ship; null = local
+  // true between enterGrub and openGrub receiving its body/kind, so rich
+  // editors do not try to mount on the temporary empty buffer
+  let grubLoading = false;
   // the host's rev this editor read (or last wrote), a remote save's base:
   // a host page that moved past it answers a conflict, never an overwrite
   let grubRev = null;
@@ -24,7 +27,8 @@
   // overwrite wearing a 'saved' status. openPage clears inline; newFile,
   // selectFolder and setMode route through here.
   const exitGrub = () => {
-    grubPath = null; grubShip = null; grubRev = null; grubUnsure = null;
+    grubPath = null; grubShip = null; grubRev = null; grubUnsure = null; grubLoading = false;
+    writerNewDoc();
     if (grubPrevKind !== null) { pkind.value = grubPrevKind; grubPrevKind = null; }
     if (typeof renderKnowDetails === 'function') renderKnowDetails();
   };
@@ -44,6 +48,7 @@
     if (my !== openSeq) return;
     if (!r || !r.ok) {
       // the editor stays as enterGrub left it, empty and locked
+      grubLoading = false;
       st('could not open ' + p + (r ? ' (' + r.status + ')' : ''), false);
       return false;
     }
@@ -68,6 +73,8 @@
     //  label (its tip names the kind) the same way setOpen does
     pname.dispatchEvent(new Event('input'));
     curKind = mk;
+    grubLoading = false;
+    wrSrc.delete(wrKey());
     // paint once the kind is known: a highlight of the old kind is thrown
     // away when it answers
     render();
@@ -108,16 +115,18 @@
     }
   }
   function enterGrub(p, ship) {
-    src.value = '';
-    src.readOnly = true;
-    dirty = false;
-    render();
     grubPath = p;
     grubShip = ship || null;
     grubRev = null;
     grubUnsure = null;
+    grubLoading = true;
+    writerNewDoc();
+    src.value = '';
+    src.readOnly = true;
+    dirty = false;
     if (grubPrevKind === null) grubPrevKind = pkind.value;
     curFolder = null;
+    render();
     // nothing of the document before it stays in the pane either, while
     // the grub loads or after a load that fails
     prevBlank();
@@ -129,6 +138,7 @@
   }
   async function saveGrub() {
     if (!grubPath || src.readOnly) return;
+    if (!writerSync()) return;
     //  queued for this grub: a page or memory in front by then is not it
     if (saving) {
       const p = grubPath, s = grubShip;
@@ -182,7 +192,10 @@
         refused: 'not saved — ' + s + ' refused the write' + (j.error ? ': ' + j.error : ''),
       }[out] || 'save rejected: ' + (j.error || r.status);
       if (here) st(say, false);
-      if (here && (out === 'unverified' || /may still land/.test(j.error || ''))) grubUnsure = sent;
+      if (out === 'unverified' || /may still land/.test(j.error || '')) {
+        if (here) grubUnsure = sent;
+        else if (typeof tabGrubUnsure === 'function') tabGrubUnsure(p, s, sent);
+      }
       flushPending();
       return;
     }
@@ -208,7 +221,7 @@
     if (here && j && typeof j.moved === 'string') remapGrubLive(s, p, j.moved);
     if (here && j && typeof j.rev === 'number') grubRev = j.rev;
     if (here && src.value === sent) dirty = false;
-    if (!here) tabLanded('grub', (j && typeof j.moved === 'string') ? j.moved : p, sent, null, s);
+    if (!here) tabLanded('grub', (j && typeof j.moved === 'string') ? j.moved : p, sent, j && typeof j.rev === 'number' ? j.rev : null, s);
     if (here) st('saved');
     // bust the page DIRECTORY, not the grub: the cached views are the /x/
     // dir listing and page view, and none of their URLs name '/code'

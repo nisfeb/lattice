@@ -498,7 +498,17 @@
       // preview is the page's live data, which no client renderer can know.
       paintLocal();
     } else if (grubPath) {
-      prevNone();
+      if (isRich(kindNow()) && !grubLoading) {
+        const k = kindNow(), p = grubPath, s = grubShip;
+        prevDoc(localShell('') + '<p style="opacity:.6;text-align:center;margin-top:3em">Loading preview…</p>');
+        writerReady(k).then(() => {
+          if (grubPath === p && grubShip === s && kindNow() === k && !previewHidden()) refreshPreview();
+        }, () => {
+          if (grubPath === p && grubShip === s && kindNow() === k && !previewHidden()) prevNone();
+        });
+      } else {
+        prevNone();
+      }
     } else if (current) {
       fitCur = null; prev.style.minHeight = '';
       // preview=1: the ship adds the editor's scrollbar rules to an html

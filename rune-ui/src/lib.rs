@@ -2204,6 +2204,12 @@ struct ShipSession {
     queue: api::Queue,
     /// The page a save on its way carries, the revision it claims to be written over, whether it is a memory, and when it was sent, in seconds: put by if the ship does not answer.
     save_sent: Option<(Page, Option<u64>, bool, u64)>,
+    /// The remote share targeted by the in-flight `save_req`, kept independently of `s.remote` so leaving mid-save never treats a remote save as local.
+    save_remote: Option<Shared>,
+    /// One newer remote inline edit waiting behind an in-flight remote save, sent on the new rev once the in-flight save lands.
+    save_remote_next: Option<(Shared, Page)>,
+    /// When a 202 unverified remote inline save probes the host via `remote_req`, holds `(share, expected_body)` so we adopt the new rev if it landed without reverting edits if it did not.
+    remote_rev_probe: Option<(Shared, String)>,
     /// The saves that waited, on their way to the ship: each as it was sent, and how it came out.
     /// In turn, so it is on its way until its answer is taken: a `Latest` that has landed and not yet been looked at reads as done, and what waited was then sent a second time
     drain_req: inturn::InTurn<Drained>,
@@ -2618,6 +2624,9 @@ impl Default for ShipSession {
             offline: None,
             queue: api::Queue::new(),
             save_sent: None,
+            save_remote: None,
+            save_remote_next: None,
+            remote_rev_probe: None,
             unwritten: Vec::new(),
             drain_req: inturn::InTurn::default(),
             ops: Vec::new(),
@@ -7805,18 +7814,23 @@ fn saving(s: &App) -> bool {
     s.save_for.is_some()
 }
 
-/// Whether the page in front may be changed where it is read: one of
-/// the owner's own, not open in the editor. A save on its way does not
-/// hold a change back where the change can wait behind it.
+/// Whether the page in front may be changed where it is read: editable
+/// (own page, editable link, or editable shared page), not open in the
+/// source editor, and not waiting on a remote revision refresh. A save on
+/// its way does not hold a change back where the change can wait behind it.
 fn page_changes(s: &App) -> bool {
-    usable(s, "delete") && !s.editing && (!saving(s) || waits_behind(s))
+    usable(s, "edit")
+        && !s.editing
+        && (!saving(s) || waits_behind(s))
+        && !(s.remote.is_some() && s.remote_req.is_pending())
 }
 
 /// Whether a change made while a save is on its way can be put by and
-/// sent behind it (`save_body`): a page of this ship's. Another ship's
-/// page has nowhere to wait, so a change to it waits for the answer.
+/// sent behind it (`save_body`): local pages queue offline, and remote
+/// pages hold one pending edit to send on the new rev once the in-flight
+/// save lands.
 fn waits_behind(s: &App) -> bool {
-    s.remote.is_none() && s.conn.is_some()
+    s.conn.is_some()
 }
 
 /// The normalized selection rectangle `(r1, c1, r2, c2)` in a sheet, when a cell or range is picked.
@@ -9082,7 +9096,7 @@ fn set_param(s: &mut App, name: &str, change: impl Fn(&scad::Lit) -> Result<scad
         return;
     }
     if !page_changes(s) {
-        // Read-only or remote page: keep ephemeral -D override in memory and re-render.
+        // Read-only page: keep ephemeral -D override in memory and re-render.
         if s.scad_defs_for.as_deref() != Some(p.name.as_str()) {
             s.scad_defs.clear();
             s.scad_defs_for = Some(p.name.clone());
@@ -9366,12 +9380,30 @@ fn drain_behind(s: &mut App) -> bool {
     started
 }
 
+fn save_body_remote_now(s: &mut App, sh: Shared, page: Page) {
+    let Some(c) = s.conn.clone() else {
+        let rev = page.rev + 1;
+        landed_with(s, Page { rev, ..page }, Some(&sh));
+        return;
+    };
+    let base = page.rev;
+    s.save_sent = None;
+    s.save_remote = Some(sh.clone());
+    s.remote_rev_probe = None;
+    (s.save_for, s.save_half) = (Some(page.name.clone()), None);
+    s.save_req.request((c, page), move |(c, mut p)| {
+        p.rev = c.remote_save(&sh, &p.body, base)?;
+        Ok(p)
+    });
+}
+
 fn save_body(s: &mut App, p: Page, body: String) {
     let base = p.rev;
     let claimed = claim(s, &p);
     let memory = s.memory;
+    let remote = s.remote.clone();
     let page = Page { body, ..p };
-    let own = s.remote.is_none() && s.conn.is_some();
+    let own = remote.is_none() && s.conn.is_some();
     let waits_as = if memory { api::know_queue_name(&page.name) } else { page.name.clone() };
     if own && (s.offline.is_some() || s.queue.contains_key(&waits_as) || s.drain_req.is_pending() || api::held_by(&s.ops, &waits_as) || saving(s)) {
         // behind a save on its way with the ship answering: it is sent as soon as that one lands (`poll`), and is said as the save it is
@@ -9387,6 +9419,22 @@ fn save_body(s: &mut App, p: Page, body: String) {
         }
         return;
     }
+    if let Some(sh) = remote.clone().filter(|_| s.conn.is_some() && saving(s)) {
+        // One remote save is already in flight: show the new edit immediately
+        // and send it on the new rev as soon as the in-flight save lands.
+        if !s.editing && s.open.as_ref().is_some_and(|o| o.name == page.name) {
+            let before = s.open.replace(page.clone());
+            let prev = s.save_back.take().map(|(b, _)| b).or(before);
+            s.save_back = prev.map(|b| (b, page.clone()));
+            stale_views(s, &page.name);
+            sync_map(s);
+            sync_sheet(s);
+            sync_scad(s);
+        }
+        s.save_remote_next = Some((sh, page));
+        s.note = "saving\u{2026}".into();
+        return;
+    }
     match s.conn.clone() {
         Some(c) => {
             if own && !memory {
@@ -9397,6 +9445,8 @@ fn save_body(s: &mut App, p: Page, body: String) {
             }
             let at = api::since_epoch().map_or(0, |d| d.as_secs());
             s.save_sent = own.then(|| (page.clone(), claimed, memory, at));
+            s.save_remote = remote.clone();
+            s.remote_rev_probe = None;
             (s.save_for, s.save_half) = (Some(page.name.clone()), own.then_some(memory));
             // the change shows now, at the revision the page had, and the ship's answer is not waited for: it is put back if the ship refuses it
             if !s.editing && s.open.as_ref().is_some_and(|o| o.name == page.name) {
@@ -9404,7 +9454,7 @@ fn save_body(s: &mut App, p: Page, body: String) {
                 let before = s.open.replace(page.clone());
                 s.save_back = before.map(|b| (b, page.clone()));
                 // and it is the text held for the page, so it is what shows if the page is left and come back to
-                if s.remote.is_none() {
+                if remote.is_none() {
                     s.cache.insert(page.name.clone(), page.clone());
                 }
                 stale_views(s, &page.name);
@@ -9413,11 +9463,17 @@ fn save_body(s: &mut App, p: Page, body: String) {
                 sync_scad(s);
             }
             s.save_req.request((c, page), move |(c, mut p)| {
-                p.rev = c.save(&p, claimed)?;
+                if let Some(sh) = &remote {
+                    p.rev = c.remote_save(sh, &p.body, base)?;
+                } else if memory {
+                    c.know_save(&format!("/{}", p.name), &p.body)?;
+                } else {
+                    p.rev = c.save(&p, claimed)?;
+                }
                 Ok(p)
             })
         }
-        None => landed(s, Page { rev: base + 1, ..page }),
+        None => landed_with(s, Page { rev: base + 1, ..page }, remote.as_ref()),
     }
 }
 
@@ -11303,10 +11359,11 @@ fn orrery_or_source(f: &map::Feature) -> bool {
     prop("orrery").and_then(map::orrery_link).is_some() || prop("source").and_then(map::source_link).is_some()
 }
 
-/// Whether the map in front may be changed here: one of the owner's own
-/// pages, being read, and not the map orrery keeps.
+/// Whether the map in front may be changed here: editable (own page,
+/// editable link, or editable shared page), shown in the map UI, and
+/// not the map orrery keeps.
 fn map_changes(s: &App) -> bool {
-    usable(s, "map-base") && !kept_by_orrery(s) && (!saving(s) || waits_behind(s))
+    usable(s, "map-base") && !kept_by_orrery(s) && page_changes(s)
 }
 
 /// What a pin chosen here is kept by: the body a feature of orrery's map names.
@@ -14015,6 +14072,8 @@ fn write(s: &mut App) {
             }
             let at = api::since_epoch().map_or(0, |d| d.as_secs());
             s.save_sent = own.then(|| (p.clone(), claimed, memory, at));
+            s.save_remote = remote.clone();
+            s.remote_rev_probe = None;
             (s.save_for, s.save_half) = (Some(p.name.clone()), own.then_some(memory));
             s.save_req.request((c, p, fresh_rn), move |(c, mut p, rn)| {
                 if let Some(sh) = &remote {
@@ -14414,12 +14473,17 @@ fn stale_views(s: &mut App, name: &str) {
 }
 
 fn landed(s: &mut App, p: Page) {
+    let remote = s.remote.clone();
+    landed_with(s, p, remote.as_ref());
+}
+
+fn landed_with(s: &mut App, p: Page, save_remote: Option<&Shared>) {
     // Any recovered draft for this ship+page is now superseded by the landed save.
     let ship_url = s.conn.as_ref().map(|c| c.url.clone());
-    let remote_host = s.remote.as_ref().map(|r| r.host.clone());
-    clear_recovery_draft(s, ship_url.as_deref(), remote_host.as_deref(), &p.name);
+    let remote_host = save_remote.map(|r| r.host.as_str());
+    clear_recovery_draft(s, ship_url.as_deref(), remote_host, &p.name);
     // a page of another ship is not one of this ship's kept texts
-    if s.remote.is_none() {
+    if save_remote.is_none() {
         // a capture's first save is what makes the page
         let made = !s.memory && !s.names.contains(&p.name);
         if made {
@@ -14437,8 +14501,37 @@ fn landed(s: &mut App, p: Page) {
             refresh_tree(s);
         }
     }
+    let same_front = s.open.as_ref().is_some_and(|o| o.name == p.name)
+        && s.remote.as_ref().map(|r| (r.host.as_str(), r.path.as_str())) == save_remote.map(|r| (r.host.as_str(), r.path.as_str()));
+    // Send any newer remote inline edit that waited behind this save.
+    if let Some((next_sh, mut next_p)) = s.save_remote_next.take() {
+        let same_target = save_remote.is_some_and(|r| r.host == next_sh.host && r.path == next_sh.path) && next_p.name == p.name;
+        if same_target {
+            next_p.rev = p.rev;
+            if same_front && let Some(open) = s.open.as_mut() {
+                open.rev = p.rev;
+            }
+            if next_p.body != p.body {
+                s.save_error = None;
+                s.note = "saving\u{2026}".into();
+                save_body_remote_now(s, next_sh, next_p);
+                return;
+            }
+        } else {
+            if !same_front {
+                (s.save_again, s.autosaving) = (false, false);
+                s.note = format!("saved {}", p.name);
+                save_body_remote_now(s, next_sh, next_p);
+                return;
+            }
+            s.open = Some(p);
+            s.save_error = None;
+            save_body_remote_now(s, next_sh, next_p);
+            return;
+        }
+    }
     // the page was left while its save was on the way: it is kept, and what is in front stays as it is
-    if !s.open.as_ref().is_some_and(|o| o.name == p.name) {
+    if !same_front {
         (s.save_again, s.autosaving) = (false, false);
         s.note = format!("saved {}", p.name);
         return;
@@ -14454,7 +14547,7 @@ fn landed(s: &mut App, p: Page) {
     (s.stale, s.moved_changed) = (false, false);
     s.auto_held = false;
     s.note = "saved".into();
-    if !s.memory && s.remote.is_none() {
+    if !s.memory && save_remote.is_none() {
         load_page_errors(s, &page_name);
     }
     if std::mem::take(&mut s.save_again) {
@@ -15215,34 +15308,55 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     if let Some(r) = s.remote_req.take() {
         changed = true;
-        match r {
-            Ok((sh, p)) if !s.editing => {
-                if !gone_since(s) {
-                    show_remote(s, sh, p);
-                } else if let Some(pending) = s.global.pending_recovery.take() {
-                    s.global.recovery_drafts.insert(0, pending);
-                }
+        if let Some((probe_sh, probe_body)) = s.remote_rev_probe.take() {
+            if let Ok((sh, p)) = r
+                && s.remote.as_ref().is_some_and(|cur| cur.host == probe_sh.host && cur.path == probe_sh.path && cur.host == sh.host && cur.path == sh.path)
+                && let Some(open) = s.open.as_mut()
+                && open.name == p.name
+                && p.body == probe_body
+            {
+                let page_name = open.name.clone();
+                open.rev = p.rev;
+                s.save_error = None;
+                s.save_back = None;
+                let ship_url = s.conn.as_ref().map(|c| c.url.clone());
+                clear_recovery_draft(s, ship_url.as_deref(), Some(sh.host.as_str()), &page_name);
+                s.note = "saved".into();
+                stale_views(s, &page_name);
+                sync_map(s);
+                sync_sheet(s);
+                sync_scad(s);
             }
-            Ok((sh, p)) => {
-                // If editing started while a `rev == 0` refresh was in flight, adopt the host's
-                // revision only when the host body still matches the draft's base body.
-                if s.remote.as_ref().is_some_and(|r| r.host == sh.host && r.path == sh.path)
-                    && let Some(open) = s.open.as_mut()
-                    && open.rev == 0
-                    && p.rev > 0
-                    && open.body == p.body
-                {
-                    open.rev = p.rev;
+        } else {
+            match r {
+                Ok((sh, p)) if !s.editing => {
+                    if !gone_since(s) {
+                        show_remote(s, sh, p);
+                    } else if let Some(pending) = s.global.pending_recovery.take() {
+                        s.global.recovery_drafts.insert(0, pending);
+                    }
                 }
-                if let Some(pending) = s.global.pending_recovery.take() {
-                    s.global.recovery_drafts.insert(0, pending);
+                Ok((sh, p)) => {
+                    // If editing started while a `rev == 0` refresh was in flight, adopt the host's
+                    // revision only when the host body still matches the draft's base body.
+                    if s.remote.as_ref().is_some_and(|r| r.host == sh.host && r.path == sh.path)
+                        && let Some(open) = s.open.as_mut()
+                        && open.rev == 0
+                        && p.rev > 0
+                        && open.body == p.body
+                    {
+                        open.rev = p.rev;
+                    }
+                    if let Some(pending) = s.global.pending_recovery.take() {
+                        s.global.recovery_drafts.insert(0, pending);
+                    }
                 }
-            }
-            Err(e) => {
-                if let Some(pending) = s.global.pending_recovery.take() {
-                    s.global.recovery_drafts.insert(0, pending);
+                Err(e) => {
+                    if let Some(pending) = s.global.pending_recovery.take() {
+                        s.global.recovery_drafts.insert(0, pending);
+                    }
+                    s.note = format!("could not read it: {e}");
                 }
-                s.note = format!("could not read it: {e}");
             }
         }
     }
@@ -16485,10 +16599,21 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if saved.is_none() && ended {
         // a save that ended with no answer is not waited on for ever: nothing could be saved or left while it was
         changed = true;
+        let save_remote = s.save_remote.take();
+        s.save_remote_next = None;
         (s.save_for, s.save_half, s.save_sent) = (None, None, None);
         (s.save_again, s.autosaving) = (false, false);
         let back = s.save_back.take();
-        unshow(s, back);
+        if let Some(sh) = save_remote.as_ref() {
+            if !s.editing {
+                if let Some(open) = s.open.clone() {
+                    save_inline_recovery_draft(s, sh, &open.name, &open.body);
+                }
+                s.save_error = Some(friendly_save_error("the save ended with no answer", Some(sh), &s.shared));
+            }
+        } else {
+            unshow(s, back);
+        }
         s.note = "not saved: the save ended with no answer".into();
         // a change put by behind it goes all the same
         if s.offline.is_none() && !s.queue.is_empty() {
@@ -16500,6 +16625,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if let Some(r) = saved {
         changed = true;
         let sent = s.save_sent.take();
+        let save_remote = s.save_remote.take();
         let back = s.save_back.take();
         // a change put by behind this save while it was on its way goes now, whatever the answer
         let mut send_rest = false;
@@ -16533,10 +16659,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     }
                 }
                 // a read of the tree on its way may have been made before this save
-                if let Some(behind) = s.tree_behind.as_mut().filter(|_| !memory) {
+                if let Some(behind) = s.tree_behind.as_mut().filter(|_| !memory && save_remote.is_none()) {
                     behind.insert(p.name.clone());
                 }
-                landed(s, p);
+                landed_with(s, p, save_remote.as_ref());
                 send_rest = sent.is_some();
             }
             // the ship did not answer: the save waits here for it
@@ -16569,10 +16695,35 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             }
             Err(e) => {
                 s.save_again = false;
-                unshow(s, back);
+                let pending_next = s.save_remote_next.take();
                 send_rest = sent.is_some();
-                if let Some(v) = &mut s.writer {
-                    v.last_saved = None;
+                let remote_inline = save_remote.is_some() && !s.editing;
+                if !remote_inline {
+                    unshow(s, back);
+                    if let Some(v) = &mut s.writer {
+                        v.last_saved = None;
+                    }
+                } else if let Some(sh) = save_remote.as_ref() {
+                    // Keep the edited body visible and back it up to recovery_drafts so a failed remote inline save never loses work.
+                    let draft_page = pending_next
+                        .as_ref()
+                        .map(|(_, p)| (p.name.as_str(), p.body.as_str()))
+                        .or_else(|| back.as_ref().map(|(_, shown)| (shown.name.as_str(), shown.body.as_str())));
+                    if let Some((pname, pbody)) = draft_page {
+                        save_inline_recovery_draft(s, sh, pname, pbody);
+                    }
+                    // On 202 unverified, probe the host via browse to adopt the new rev if our write landed without reverting edits if it did not.
+                    let still_here = s.remote.as_ref().is_some_and(|r| r.host == sh.host && r.path == sh.path);
+                    if e.starts_with("202: ")
+                        && still_here
+                        && !s.remote_req.is_pending()
+                        && let Some(c) = s.conn.clone()
+                        && let Some((_, shown)) = back.as_ref()
+                    {
+                        s.remote_rev_probe = Some((sh.clone(), shown.body.clone()));
+                        let sh_req = sh.clone();
+                        s.remote_req.request((c, sh_req), |(c, sh)| c.browse(&sh));
+                    }
                 }
                 let lower_err = e.to_ascii_lowercase();
                 let conflict = e.starts_with("409") && (lower_err.contains("stale") || lower_err.contains("conflict")) && matches!(&sent, Some((_, _, false, _)));
@@ -16593,9 +16744,11 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                         s.note = said;
                     }
                 } else {
-                    let banner = friendly_save_error(&e, s.remote.as_ref(), &s.shared);
+                    let failed_remote = save_remote.as_ref().or(s.remote.as_ref());
+                    let banner = friendly_save_error(&e, failed_remote, &s.shared);
                     let said = banner.status.clone();
-                    if s.editing {
+                    let still_here = save_remote.as_ref().is_none_or(|sh| s.remote.as_ref().is_some_and(|r| r.host == sh.host && r.path == sh.path));
+                    if s.editing || (remote_inline && still_here) {
                         s.save_error = Some(banner);
                     }
                     if std::mem::take(&mut s.autosaving) {
@@ -21932,7 +22085,7 @@ fn usable(s: &App, id: &str) -> bool {
         "skills" => (s.conn.is_some() || s.sample) && (s.prefs.show_know || s.memory || !s.other.1.is_empty()),
         "conflicts" => !conflicts::list(page_names(s)).is_empty() || s.conflicts_open,
         "ships" => s.conn.is_some() && !cfg!(target_arch = "wasm32"),
-        "map-base" => own && !s.editing && s.map.as_ref().is_some_and(|m| s.open.as_ref().is_some_and(|p| p.name == m.name)),
+        "map-base" => usable(s, "edit") && !s.editing && s.map.as_ref().is_some_and(|m| s.open.as_ref().is_some_and(|p| p.name == m.name)),
         "map-import" => map_changes(s),
         "map-gpx" => page && s.map.is_some(),
         "tab" => true,
@@ -22816,8 +22969,12 @@ fn show_remote(s: &mut App, sh: Shared, p: Page) {
     (s.stale, s.moved_changed) = (false, false);
     s.note.clear();
     s.want = None;
+    let upgrade_published = sh.mode == "published";
     s.remote = Some(sh);
     s.open = Some(p);
+    if upgrade_published {
+        sync_remote_mode(s);
+    }
     sync_map(s);
     sync_sheet(s);
     sync_writer(s);
@@ -28279,7 +28436,7 @@ fn top_banner(s: &App) -> Option<TopBanner> {
         Some(TopBanner::RemoteDeleted)
     } else if s.editing && s.edit_lock_busy.is_some() {
         Some(TopBanner::EditLock)
-    } else if s.editing && s.save_error.is_some() {
+    } else if s.save_error.is_some() && (s.editing || (page_clear && s.remote.is_some())) {
         Some(TopBanner::SaveError)
     } else if s.editing && s.stale {
         Some(TopBanner::Stale)
@@ -28321,6 +28478,79 @@ fn body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .child(Button::new("Back to now").control_size(ControlSize::Small).on_press(|s: &mut App| s.old = None).build(k).key("leave-old"))
         }),
         Some(TopBanner::SaveError) => s.save_error.as_ref().map(|err| {
+            let mut hdr = row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(text(err.message.clone()).key("save-error-msg").font(k.ty.small).color(k.c.text_base).wrap_anywhere().grow(1.0).min_w(0.0));
+            if !s.editing {
+                hdr = hdr.child(
+                    Button::new("Retry")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Contrast)
+                        .help("Try saving your changes to the host again")
+                        .on_press(|s: &mut App| {
+                            if let Some(p) = s.open.clone() {
+                                let body = p.body.clone();
+                                s.save_error = None;
+                                save_body(s, p, body);
+                            }
+                        })
+                        .build(k)
+                        .key("save-error-retry"),
+                );
+            }
+            hdr = hdr.child(
+                Button::new("Copy unsaved changes")
+                    .control_size(ControlSize::Small)
+                    .variant(if s.editing { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                    .help("Copy your unsaved draft text to the clipboard")
+                    .on_press_tx(|s: &mut App, tx| {
+                        let txt = if s.editing {
+                            edited(s)
+                        } else {
+                            s.open.as_ref().map(|p| p.body.clone()).unwrap_or_default()
+                        };
+                        tx.copy(txt);
+                        s.note = "Unsaved changes copied to clipboard".into();
+                    })
+                    .build(k)
+                    .key("save-error-copy"),
+            );
+            if s.editing {
+                hdr = hdr.child(
+                    Button::new("Cancel")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Ghost)
+                        .help("Discard this unsaved draft and leave edit mode")
+                        .on_press(cancel_edit)
+                        .build(k)
+                        .key("save-error-cancel"),
+                );
+            } else {
+                hdr = hdr.child(
+                    Button::new("Dismiss")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Ghost)
+                        .help("Hide this banner while keeping your edits on screen")
+                        .on_press(|s: &mut App| s.save_error = None)
+                        .build(k)
+                        .key("save-error-dismiss"),
+                );
+            }
+            hdr = hdr.child(
+                Button::new(if err.show_details { "Hide details" } else { "Details" })
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(|s: &mut App| {
+                        if let Some(e) = &mut s.save_error {
+                            e.show_details = !e.show_details;
+                        }
+                    })
+                    .build(k)
+                    .key("save-error-details-toggle"),
+            );
             let mut box_el = col()
                 .key("save-error-banner")
                 .w_full()
@@ -28328,47 +28558,7 @@ fn body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .py(10.0)
                 .gap(8.0)
                 .fill(k.c.layer_01)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .flex_wrap()
-                        .child(text(err.message.clone()).key("save-error-msg").font(k.ty.small).color(k.c.text_base).wrap_anywhere().grow(1.0).min_w(0.0))
-                        .child(
-                            Button::new("Copy unsaved changes")
-                                .control_size(ControlSize::Small)
-                                .variant(ButtonVariant::Contrast)
-                                .help("Copy your unsaved draft text to the clipboard")
-                                .on_press_tx(|s: &mut App, tx| {
-                                    tx.copy(edited(s));
-                                    s.note = "Unsaved changes copied to clipboard".into();
-                                })
-                                .build(k)
-                                .key("save-error-copy"),
-                        )
-                        .child(
-                            Button::new("Cancel")
-                                .control_size(ControlSize::Small)
-                                .variant(ButtonVariant::Ghost)
-                                .help("Discard this unsaved draft and leave edit mode")
-                                .on_press(cancel_edit)
-                                .build(k)
-                                .key("save-error-cancel"),
-                        )
-                        .child(
-                            Button::new(if err.show_details { "Hide details" } else { "Details" })
-                                .control_size(ControlSize::Small)
-                                .variant(ButtonVariant::GhostMuted)
-                                .on_press(|s: &mut App| {
-                                    if let Some(e) = &mut s.save_error {
-                                        e.show_details = !e.show_details;
-                                    }
-                                })
-                                .build(k)
-                                .key("save-error-details-toggle"),
-                        ),
-                );
+                .child(hdr);
             if err.show_details {
                 box_el = box_el.child(
                     text(err.details.clone())
@@ -29067,6 +29257,30 @@ fn unsaved_close_warning(s: &App) -> Option<String> {
         }
     }
     None
+}
+
+/// Persists a failed remote inline edit into `recovery-drafts/` so the work is never lost.
+fn save_inline_recovery_draft(s: &mut App, sh: &Shared, page_name: &str, body: &str) {
+    let Some(c) = &s.conn else { return };
+    let Some(path) = recovery_draft_path_for(&c.url, Some(sh.host.as_str()), page_name) else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let draft = RecoveryDraft {
+        page: page_name.to_owned(),
+        ship_url: c.url.clone(),
+        ship: c.ship().to_owned(),
+        base_rev: None,
+        base_body: None,
+        remote_host: Some(sh.host.clone()),
+        remote: Some(sh.clone()),
+        memory: sh.know(),
+        body: body.to_owned(),
+        saved_at: api::since_epoch().map_or(0, |d| d.as_secs()),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&draft) {
+        let _ = api::write_private(&path, &bytes);
+    }
 }
 
 /// Persists any unsaved remote or conflicted edit under `recovery-drafts/<hash>.json`
@@ -32410,6 +32624,12 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 s.prompt = Some(Prompt::Ask(to.clone(), t));
             }).build(&k).key("ask-edit"));
         }
+    let (edit_lbl, read_lbl, toggle_lbl, toggle_help) = match s.open.as_ref().filter(|_| !s.memory).map(|p| p.kind.as_str()) {
+        Some("fodt") => ("Source", "Document", "Source or Document", "Source / Document (Ctrl+E)"),
+        Some("fods") => ("Source", "Sheet", "Source or Sheet", "Source / Sheet (Ctrl+E)"),
+        Some("geojson") => ("Source", "Map", "Source or Map", "Source / Map (Ctrl+E)"),
+        _ => ("Edit", "Read", "Edit or Read", "Edit / Read (Ctrl+E)"),
+    };
     if page && (can_edit || editing) {
         // Edit and Read, as one switch: Read from an edit saves what was typed, as Ctrl+E does
         let side = |label: &str, on: bool| Button::new(label).control_size(ControlSize::Small).variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Ghost });
@@ -32417,19 +32637,19 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             row()
                 .key("edit-read")
                 .role("group")
-                .label("Edit or Read")
+                .label(toggle_lbl)
                 .gap(2.0)
                 .padding(2.0)
                 .radius(k.radius.md)
                 .fill(k.c.layer_01)
-                .child(side("Edit", editing).help("Edit / Read (Ctrl+E)").on_press_tx(|s: &mut App, tx| {
+                .child(side(edit_lbl, editing).help(toggle_help).on_press_tx(|s: &mut App, tx| {
                     if !s.editing {
                         start_edit(s);
                         tx.instant();
                         tx.focus_when_shown(FIELD, false);
                     }
                 }).build(&k).key("edit"))
-                .child(side("Read", !editing).help("Edit / Read (Ctrl+E)").on_press_tx(|s: &mut App, tx| {
+                .child(side(read_lbl, !editing).help(toggle_help).on_press_tx(|s: &mut App, tx| {
                     if s.editing {
                         to_read(s);
                         tx.instant();
@@ -32638,7 +32858,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         let can_back = s.trail_at > 0;
         let can_fwd = s.trail_at + 1 < s.trail.len();
         let mob_edit = if page && (can_edit || editing) {
-            Button::new(if editing { "Read" } else { "Edit" })
+            Button::new(if editing { read_lbl } else { edit_lbl })
                 .control_size(ControlSize::Small)
                 .variant(if editing { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
                 .on_press_tx(|s: &mut App, tx| {
@@ -32894,7 +33114,7 @@ fn chord(s: &App, ev: &KeyEvent) -> Option<Chord> {
     if ev.key == Key::Delete && m == rune::Mods::default() {
         let in_sheet_cell = !s.editing && s.sheet.as_ref().is_some_and(|v| v.cursor.is_some());
         let in_map_picked = !s.editing && s.map.as_ref().is_some_and(|m| m.picked.is_some());
-        return (!in_sheet_cell && !in_map_picked && page_changes(s) && !saving(s) && s.open.is_some() && s.prompt.is_none() && s.palette.is_none() && s.jump.is_none()).then_some(Chord::Delete);
+        return (!in_sheet_cell && !in_map_picked && usable(s, "delete") && !s.editing && !saving(s) && s.open.is_some() && s.prompt.is_none() && s.palette.is_none() && s.jump.is_none()).then_some(Chord::Delete);
     }
     if m.alt {
         let capture_key = ev.is_command('n')
@@ -41331,6 +41551,443 @@ mod tests {
         assert!(hels.iter().any(|e| e.key.as_deref() == Some("rev-3-writer") && e.text.as_deref() == Some("~nec \u{b7} remote save")));
         assert!(hels.iter().any(|e| e.key.as_deref() == Some("rev-2-writer") && e.text.as_deref() == Some("claude-laptop (agent) \u{b7} conflict save")));
         assert!(!hels.iter().any(|e| e.key.as_deref() == Some("rev-1-writer")), "legacy rev without attribution stays clean");
+    }
+
+    #[test]
+    fn shared_typed_files_edit_in_appropriate_ui_and_use_remote_save() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        // 1. Shared FODT with edit permission: Writer editor is active inline,
+        // header toggle says Source / Document, Delete key does not delete,
+        // and edits save via /remote-save (not /page-save).
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_srv = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = stream.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let end = header_end.unwrap_or(raw.len());
+                let hdr = String::from_utf8_lossy(&raw[..end]);
+                let first_line = hdr.lines().next().unwrap_or("").to_owned();
+                let body = String::from_utf8_lossy(&raw[end..]).into_owned();
+                let resp = if first_line.starts_with("POST /apps/lattice/remote-save") {
+                    seen_srv.lock().unwrap().push((first_line, body));
+                    r#"{"ok":true,"outcome":"landed","rev":5,"prev-rev":4}"#
+                } else if first_line.starts_with("POST ") {
+                    seen_srv.lock().unwrap().push((first_line, body));
+                    r#"{"ok":false,"error":"unexpected POST"}"#
+                } else {
+                    "[]"
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp.len(),
+                    resp
+                );
+            }
+        });
+        let conn = Conn { url: format!("http://{addr}"), cookie: "urbauth-~zod=test".into() };
+
+        let mut s = init();
+        s.conn = Some(conn.clone());
+        let sh_fodt = Shared {
+            host: "~nec".into(),
+            path: "/apps/shell/desks/lattice.desk/desk/data/lattice.lattice_app/page/docs/report/code".into(),
+            mode: "edit".into(),
+            ..Shared::default()
+        };
+        show_remote(
+            &mut s,
+            sh_fodt.clone(),
+            Page { name: "~nec/docs/report".into(), body: writer::BLANK_FODT.to_owned(), kind: "fodt".into(), rev: 4 },
+        );
+        assert!(page_changes(&s), "editable shared FODT must allow inline editing");
+        assert!(writer_editable(&s), "editable shared FODT must enable Writer UI");
+        assert!(!usable(&s, "delete"), "shared file must not be deletable");
+        assert_eq!(
+            chord(&s, &KeyEvent { key: Key::Delete, mods: rune::Mods::default() }),
+            None,
+            "Delete key on editable shared page must not trigger Chord::Delete"
+        );
+
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let els = rt.elements();
+        assert!(els.iter().any(|e| e.key.as_deref() == Some("wr-bold")), "Writer toolbar must render on editable shared FODT");
+        assert!(els.iter().any(|e| e.key.as_deref() == Some("edit") && e.label.as_deref() == Some("Source")), "FODT header toggle must label raw XML as Source");
+        assert!(els.iter().any(|e| e.key.as_deref() == Some("read") && e.label.as_deref() == Some("Document")), "FODT header toggle must label rich view as Document");
+        let mut s = rt.state;
+
+        let p0 = s.writer.as_ref().unwrap().doc.first_editable_path().unwrap();
+        writer_pick(&mut s, p0.clone());
+        writer_mutate(&mut s, |doc, _| (doc.set_block_text(&p0, "Shared Writer edit"), Some(p0.clone())));
+        let mut tx = Tx::default();
+        for _ in 0..200 {
+            if !s.save_req.is_pending() {
+                poll(&mut s, 1.0, &mut tx);
+                if s.open.as_ref().is_some_and(|p| p.rev == 5) {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(s.open.as_ref().unwrap().rev, 5, "remote Writer edit must advance rev (note: {})", s.note);
+        assert_eq!(s.writer.as_ref().unwrap().rev, 5, "Writer view rev must stay synced after remote save");
+
+        // 2. Shared FODS with edit permission: Sheet UI is editable and saves via /remote-save.
+        let mut sf = init();
+        sf.conn = Some(conn.clone());
+        let sh_fods = Shared {
+            host: "~nec".into(),
+            path: "/apps/shell/desks/lattice.desk/desk/data/lattice.lattice_app/page/docs/budget/code".into(),
+            mode: "edit".into(),
+            ..Shared::default()
+        };
+        show_remote(
+            &mut sf,
+            sh_fods,
+            Page { name: "~nec/docs/budget".into(), body: sheet::BLANK_FODS.to_owned(), kind: "fods".into(), rev: 4 },
+        );
+        assert!(sheet_editable(&sf), "editable shared FODS must enable Sheet UI");
+        let mut rtf = rune::Runtime::new(sf, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rtf.frame(0.0);
+        assert!(rtf.elements().iter().any(|e| e.key.as_deref() == Some("read") && e.label.as_deref() == Some("Sheet")));
+        let mut sf = rtf.state;
+        let sf_page = sf.open.clone().unwrap();
+        let next_fods = sheet::set_cell(&sf_page.body, 0, 0, 0, "42").unwrap();
+        sheet_save_body(&mut sf, sf_page, next_fods);
+        for _ in 0..200 {
+            if !sf.save_req.is_pending() {
+                poll(&mut sf, 1.0, &mut tx);
+                if sf.open.as_ref().is_some_and(|p| p.rev == 5) {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(sf.open.as_ref().unwrap().rev, 5);
+
+        // 3. Shared GeoJSON with edit permission: Map UI is editable and saves via /remote-save.
+        let mut sm = init();
+        sm.conn = Some(conn);
+        let sh_map = Shared {
+            host: "~nec".into(),
+            path: "/apps/shell/desks/lattice.desk/desk/data/lattice.lattice_app/page/docs/route/code".into(),
+            mode: "edit".into(),
+            ..Shared::default()
+        };
+        let empty_map = r#"{"type":"FeatureCollection","lattice":{},"features":[]}"#;
+        show_remote(
+            &mut sm,
+            sh_map,
+            Page { name: "~nec/docs/route".into(), body: empty_map.into(), kind: "geojson".into(), rev: 4 },
+        );
+        assert!(map_changes(&sm), "editable shared GeoJSON must enable Map UI");
+        assert!(usable(&sm, "map-base"), "editable shared GeoJSON must allow basemap changes");
+        let mut rtm = rune::Runtime::new(sm, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rtm.frame(0.0);
+        assert!(rtm.elements().iter().any(|e| e.key.as_deref() == Some("read") && e.label.as_deref() == Some("Map")));
+        let mut sm = rtm.state;
+        assert!(write_map(&mut sm, |b| map::with_base(b, "outdoors")));
+        for _ in 0..200 {
+            if !sm.save_req.is_pending() {
+                poll(&mut sm, 1.0, &mut tx);
+                if sm.open.as_ref().is_some_and(|p| p.rev == 5) {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(sm.open.as_ref().unwrap().rev, 5);
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 3, "all three typed shared saves must hit the mock ship");
+        assert!(reqs[0].0.starts_with("POST /apps/lattice/remote-save?ship=~nec&") && reqs[0].0.contains("base=4") && reqs[0].1.contains("Shared Writer edit"), "{}", reqs[0].0);
+        assert!(reqs[1].0.starts_with("POST /apps/lattice/remote-save?ship=~nec&") && reqs[1].0.contains("base=4") && reqs[1].1.contains("42"), "{}", reqs[1].0);
+        assert!(reqs[2].0.starts_with("POST /apps/lattice/remote-save?ship=~nec&") && reqs[2].0.contains("base=4") && reqs[2].1.contains("outdoors"), "{}", reqs[2].0);
+
+        // 4. Read-only shared FODT and read-only linked FODT remain non-editable.
+        let mut sro = init();
+        show_remote(
+            &mut sro,
+            Shared { mode: "read".into(), ..sh_fodt },
+            Page { name: "~nec/docs/report".into(), body: writer::BLANK_FODT.to_owned(), kind: "fodt".into(), rev: 4 },
+        );
+        assert!(!writer_editable(&sro), "read-only shared FODT must stay read-only");
+
+        let mut slk = init();
+        slk.links.insert("linked-doc".into(), api::LinkTo { host: "~nec".into(), path: "/x/page/doc/code".into(), mode: "read".into() });
+        slk.open = Some(Page { name: "linked-doc".into(), body: writer::BLANK_FODT.to_owned(), kind: "fodt".into(), rev: 2 });
+        sync_writer(&mut slk);
+        assert!(!page_changes(&slk) && !writer_editable(&slk), "read-only linked FODT must stay read-only");
+
+        // 5. FODT opened via shared folder (published urb://) upgrades to edit immediately via sync_remote_mode.
+        let mut sdir = init();
+        sdir.shared = vec![Shared {
+            host: "~nec".into(),
+            path: "/apps/shell/desks/lattice.desk/desk/data/lattice.lattice_app/page/team/dir-index".into(),
+            mode: "edit".into(),
+            ..Shared::default()
+        }];
+        show_remote(
+            &mut sdir,
+            Shared { host: "~nec".into(), path: "team/plan".into(), mode: "published".into(), ..Shared::default() },
+            Page { name: "~nec/team/plan".into(), body: writer::BLANK_FODT.to_owned(), kind: "fodt".into(), rev: 0 },
+        );
+        assert_eq!(sdir.remote.as_ref().map(|r| r.mode.as_str()), Some("edit"), "shared folder edit grant must upgrade mode on open");
+        assert_eq!(
+            sdir.remote.as_ref().map(|r| r.path.as_str()),
+            Some("/apps/shell/desks/lattice.desk/desk/data/lattice.lattice_app/page/team/plan/code"),
+            "shared folder edit grant must resolve full host vault path"
+        );
+        assert!(writer_editable(&sdir), "upgraded shared folder FODT must be editable in Writer UI");
+    }
+
+    #[test]
+    fn shared_inline_save_handles_failures_pipelining_navigation_and_all_kinds() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        // Mock ship handling remote-save (normal, 502 refused, 202 unverified), browse-file, and know-save.
+        let mode: Arc<Mutex<String>> = Arc::new(Mutex::new("ok".into()));
+        let browse_body: Arc<Mutex<(String, u64)>> = Arc::new(Mutex::new((String::new(), 6)));
+        let log: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (mode_s, browse_s, log_s) = (mode.clone(), browse_body.clone(), log.clone());
+        std::thread::spawn(move || {
+            let mut next_rev = 5u64;
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = stream.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let end = header_end.unwrap_or(raw.len());
+                let hdr = String::from_utf8_lossy(&raw[..end]);
+                let first_line = hdr.lines().next().unwrap_or("").to_owned();
+                let body = String::from_utf8_lossy(&raw[end..]).into_owned();
+                let (status, resp) = if first_line.starts_with("POST /apps/lattice/remote-save") {
+                    log_s.lock().unwrap().push((first_line, body));
+                    let m = mode_s.lock().unwrap().clone();
+                    match m.as_str() {
+                        "refused" => ("502 Bad Gateway", r#"{"ok":false,"outcome":"refused","error":"remote rejected the write"}"#.to_owned()),
+                        "202" => ("202 Accepted", r#"{"ok":true,"outcome":"unverified","error":"~nec did not acknowledge"}"#.to_owned()),
+                        _ => {
+                            let r = next_rev;
+                            next_rev += 1;
+                            ("200 OK", format!(r#"{{"ok":true,"outcome":"landed","rev":{r},"prev-rev":{}}}"#, r - 1))
+                        }
+                    }
+                } else if first_line.starts_with("GET /apps/lattice/browse-file") {
+                    let (bb, br) = browse_s.lock().unwrap().clone();
+                    let j = serde_json::json!({"body": bb, "mark": "page", "builder": "fodt", "editable": true, "rev": br});
+                    ("200 OK", j.to_string())
+                } else if first_line.starts_with("POST /apps/lattice/know-save") {
+                    log_s.lock().unwrap().push((first_line, body));
+                    ("200 OK", r#"{"ok":true}"#.to_owned())
+                } else {
+                    ("200 OK", "[]".to_owned())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp.len(),
+                    resp
+                );
+            }
+        });
+        let conn = Conn { url: format!("http://{addr}"), cookie: "urbauth-~zod=test".into() };
+        let sh = |leaf: &str| Shared {
+            host: "~nec".into(),
+            path: format!("/apps/shell/desks/lattice.desk/desk/data/lattice.lattice_app/page/docs/{leaf}/code"),
+            mode: "edit".into(),
+            ..Shared::default()
+        };
+        let drain_save = |s: &mut App| {
+            let mut tx = Tx::default();
+            for _ in 0..200 {
+                if !s.save_req.is_pending() {
+                    poll(s, 1.0, &mut tx);
+                    if !saving(s) {
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+
+        // 1. M1 (refused): failed remote inline Writer save keeps edited body, preserves undo, and shows SaveError banner with Retry.
+        *mode.lock().unwrap() = "refused".into();
+        let mut s = init();
+        s.conn = Some(conn.clone());
+        let sh_doc = sh("report");
+        s.shared = vec![sh_doc.clone()];
+        show_remote(&mut s, sh_doc.clone(), Page { name: "~nec/docs/report".into(), body: writer::BLANK_FODT.to_owned(), kind: "fodt".into(), rev: 4 });
+        let p0 = s.writer.as_ref().unwrap().doc.first_editable_path().unwrap();
+        writer_pick(&mut s, p0.clone());
+        writer_mutate(&mut s, |doc, _| (doc.set_block_text(&p0, "Keep me on failure"), Some(p0.clone())));
+        drain_save(&mut s);
+        assert!(s.open.as_ref().unwrap().body.contains("Keep me on failure"), "failed remote inline save must not revert edited body");
+        assert!(!s.writer.as_ref().unwrap().undo.is_empty(), "failed remote inline save must preserve Writer undo stack");
+        assert_eq!(top_banner(&s), Some(TopBanner::SaveError), "SaveError banner must show inline for failed remote save");
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let els = rt.elements();
+        assert!(els.iter().any(|e| e.key.as_deref() == Some("save-error-retry")), "inline SaveError banner must offer Retry");
+        assert!(els.iter().any(|e| e.key.as_deref() == Some("save-error-copy")), "inline SaveError banner must offer Copy");
+
+        // 2. M1 (202 unverified): probes host rev via browse; adopts new rev when host holds our text, keeps draft if dropped.
+        let mut s202 = rt.state;
+        *mode.lock().unwrap() = "202".into();
+        let edited_body = s202.open.as_ref().unwrap().body.clone();
+        *browse_body.lock().unwrap() = (edited_body.clone(), 6);
+        let cur_p = s202.open.clone().unwrap();
+        save_body(&mut s202, cur_p, edited_body);
+        drain_save(&mut s202);
+        let mut tx = Tx::default();
+        for _ in 0..200 {
+            if !s202.remote_req.is_pending() {
+                poll(&mut s202, 1.0, &mut tx);
+                if s202.open.as_ref().is_some_and(|p| p.rev == 6) {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(s202.open.as_ref().unwrap().rev, 6, "202 probe matching our text must adopt host rev");
+        assert!(s202.save_error.is_none(), "202 probe matching our text must clear SaveError banner");
+
+        // 3. M2 (pipelined edits): second Sheet edit while first remote save is in flight stays enabled and sends on new rev.
+        *mode.lock().unwrap() = "ok".into();
+        let mut sp = init();
+        sp.conn = Some(conn.clone());
+        let sh_sheet = sh("budget");
+        show_remote(&mut sp, sh_sheet.clone(), Page { name: "~nec/docs/budget".into(), body: sheet::BLANK_FODS.to_owned(), kind: "fods".into(), rev: 4 });
+        let b1 = sheet::set_cell(&sp.open.as_ref().unwrap().body, 0, 0, 0, "first").unwrap();
+        let p_init = sp.open.clone().unwrap();
+        // Hold save_for manually to deterministically trigger the waiting-behind branch, then let both land.
+        save_body(&mut sp, p_init, b1);
+        assert!(saving(&sp) && sheet_editable(&sp), "Sheet must remain editable while remote save is in flight");
+        let p_mid = sp.open.clone().unwrap();
+        let b2 = sheet::set_cell(&p_mid.body, 0, 0, 1, "second").unwrap();
+        save_body(&mut sp, p_mid, b2);
+        assert!(sp.save_remote_next.is_some(), "second remote edit must wait behind in-flight save");
+        drain_save(&mut sp);
+        assert!(sp.save_remote_next.is_none());
+        assert!(sp.open.as_ref().unwrap().body.contains("second"));
+        assert!(sp.open.as_ref().unwrap().rev >= 6, "pipelined save must land on incremented rev");
+
+        // 4. m1 (leaving mid-save): navigating to a local page before remote save answers must not pollute s.names or s.cache.
+        let mut sl = init();
+        sl.conn = Some(conn.clone());
+        let sh_leave = sh("away");
+        show_remote(&mut sl, sh_leave, Page { name: "~nec/docs/away".into(), body: "- [ ] todo\n".into(), kind: "md".into(), rev: 4 });
+        toggle_md_task(&mut sl, "- [ ] todo\n", 2, true);
+        // Navigate away to a local page while save is in flight.
+        sl.remote = None;
+        sl.open = Some(Page { name: "welcome".into(), body: "# hi\n".into(), kind: "md".into(), rev: 1 });
+        drain_save(&mut sl);
+        assert!(!sl.names.iter().any(|n| n.contains("~nec")), "remote save landing after navigation must not enter local s.names");
+        assert!(!sl.cache.contains_key("~nec/docs/away"), "remote save landing after navigation must not enter local s.cache");
+        assert_eq!(sl.open.as_ref().map(|p| p.name.as_str()), Some("welcome"));
+
+        // 5. Remote SCAD parameter edit saves via /remote-save; own memory save_body uses /know-save.
+        let mut sc = init();
+        sc.conn = Some(conn.clone());
+        show_remote(&mut sc, sh("part"), Page { name: "~nec/docs/part".into(), body: "w = 10;\ncube(w);\n".into(), kind: "scad".into(), rev: 4 });
+        set_param(&mut sc, "w", |_| Ok(scad::Lit::Num(25.0)));
+        drain_save(&mut sc);
+        assert!(sc.open.as_ref().unwrap().body.contains("w = 25;"));
+
+        let mut smem = init();
+        smem.conn = Some(conn.clone());
+        smem.memory = true;
+        smem.open = Some(Page { name: "user/note".into(), body: "old".into(), kind: "md".into(), rev: 1 });
+        let mp = smem.open.clone().unwrap();
+        save_body(&mut smem, mp, "new".into());
+        drain_save(&mut smem);
+
+        // 6. Published folder FODT with live Conn triggers browse refresh and blocks page_changes while pending.
+        let mut sf_live = init();
+        sf_live.conn = Some(conn);
+        sf_live.shared = vec![Shared {
+            host: "~nec".into(),
+            path: "/apps/shell/desks/lattice.desk/desk/data/lattice.lattice_app/page/team/dir-index".into(),
+            mode: "edit".into(),
+            ..Shared::default()
+        }];
+        show_remote(
+            &mut sf_live,
+            Shared { host: "~nec".into(), path: "team/spec".into(), mode: "published".into(), ..Shared::default() },
+            Page { name: "~nec/team/spec".into(), body: writer::BLANK_FODT.to_owned(), kind: "fodt".into(), rev: 0 },
+        );
+        assert!(sf_live.remote_req.is_pending(), "published upgrade with live conn must trigger rev refresh");
+        assert!(!page_changes(&sf_live), "page_changes must wait while remote rev refresh is pending");
+
+        let logged = log.lock().unwrap();
+        assert!(logged.iter().any(|(h, b)| h.starts_with("POST /apps/lattice/remote-save") && b.contains("- [x] todo")), "remote md task toggle must hit /remote-save");
+        assert!(logged.iter().any(|(h, b)| h.starts_with("POST /apps/lattice/remote-save") && b.contains("w = 25;")), "remote scad param must hit /remote-save");
+        assert!(logged.iter().any(|(h, b)| h.starts_with("POST /apps/lattice/know-save") && b == "new"), "own memory save_body must hit /know-save");
     }
 }
 

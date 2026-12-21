@@ -2,13 +2,13 @@
 (function () {
 'use strict';
 // the served writer.js's hash (build-ui.mjs, 26-writer.js)
-const WRITER_H = '0v2.mie1c.vgquf.of3v1.tflpb.l84nt';
+const WRITER_H = '0v3.3adb0.jqs4e.g173t.rh8gq.ohvaj';
 // and sheet.js's, the spreadsheet editor (26-writer.js)
 const SHEET_H = '0v2.0tcad.o0071.vhf6k.1ndb0.qmdrm';
 // and map.js's, the map view (26-writer.js)
 const MAP_H = '0v2.qvi4q.9l1pi.jq76v.0pi55.tqmdd';
 // and scad.js's, the 3D pane of scad pages (26-scad.js)
-const SCAD_H = '0v4.50udo.0qbj6.9njfd.j9can.rl7ma';
+const SCAD_H = '0v2.jvmp9.sc5oq.dmbr0.9kj45.4b8p0';
 // and pdf.js's (78-pdf.js)
 const PDF_H = '0vsfmrl.oc0ab.tuss5.vl8kv.smcmm';
 // and skills.js's (95s-skills.js)
@@ -1946,6 +1946,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     sel: [src.selectionStart, src.selectionEnd], scroll: src.scrollTop,
     kind: curKind, pkind: pkind.value, rev: curRev, shown: pname.value,
     hist: viewingRev !== null, gone: deletedHere,
+    ro: src.readOnly, grubRev, grubUnsure,
   });
   async function parkDoc(t) {
     const label = current || pname.value.trim() || 'this';
@@ -2047,9 +2048,12 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
         exitRev();
         enterGrub(t.key, t.ship);
         src.value = s.body;
-        src.readOnly = false;
+        src.readOnly = !!s.ro;
+        if (typeof s.grubRev === 'number') grubRev = s.grubRev;
+        grubUnsure = s.grubUnsure ?? null;
         if (s.pkind) pkind.value = s.pkind;
         curKind = s.kind;
+        grubLoading = false;
         render();
         pname.dispatchEvent(new Event('input'));
         refreshPreview();
@@ -2460,7 +2464,17 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     for (const t of allTabs()) {
       if (t.kind !== kind || t.key !== name || (t.ship || null) !== ship || !t.snap) continue;
       if (t.snap.body === sent && t.snap.dirty) t.snap.dirty = false;
-      if (isRev(rev)) t.snap.rev = rev;
+      if (isRev(rev)) {
+        if (kind === 'grub') t.snap.grubRev = rev;
+        else t.snap.rev = rev;
+      }
+      if (kind === 'grub' && t.snap.grubUnsure === sent) t.snap.grubUnsure = null;
+    }
+  }
+  function tabGrubUnsure(name, ship, sent) {
+    for (const t of allTabs()) {
+      if (t.kind !== 'grub' || t.key !== name || (t.ship || null) !== (ship || null) || !t.snap) continue;
+      t.snap.grubUnsure = sent;
     }
   }
 
@@ -4257,7 +4271,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
 // ── src/26-scad.js ────────────────────────────────────────────────────────
 
   let scadG = null, scadQ = false, scadLoad = null, scadLive = false;
-  const scadHere = () => mode !== 'know' && !grubPath && curFolder === null && pkind.value === 'scad';
+  const scadHere = () => mode !== 'know' && !grubLoading && curFolder === null && pkind.value === 'scad';
   const scadOn = () => scadLive && scadHere();
   const scadReady = () => (window.LatScad ? Promise.resolve(window.LatScad)
     : scadLoad || (scadLoad = new Promise((ok, no) => {
@@ -4288,9 +4302,11 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
         here: scadHere,
         src: () => src,
         current: () => current,
-        name: () => current || (pname.value || '').trim() || 'untitled',
+        docKey: () => current || (grubPath ? (grubShip || '') + ':' + grubPath : ''),
+        remote: () => !!grubShip || !!(current && typeof linkOf === 'function' && linkOf(current)),
+        name: () => current || (grubPath ? (typeof sharedName === 'function' ? sharedName(grubPath) : grubPath) : (pname.value || '').trim() || 'untitled'),
         revOf: (name) => { const n = nodes.find((x) => x.page && x.path === name); return n ? n.rev : null; },
-        editable: () => !src.readOnly && viewingRev === null && !!current,
+        editable: () => !src.readOnly && viewingRev === null && (!!current || !!grubPath),
         live: () => scadLive,
         setLive: (on) => { scadLive = !!on; },
         refresh: () => refreshPreview(),
@@ -4328,8 +4344,8 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   const wrFocusMatches = (doc) => !!wrFocusNext && wrFocusNext.tab === doc.tab && wrFocusNext.n === doc.n && wrFocusNext.k === doc.k;
   const writerNewDoc = () => { wrDoc++; wrFocusNext = null; };
   const wrSrc = new Map();     // page -> why it shows as XML
-  const wrKey = () => current || '';
-  const richHere = () => (mode !== 'know' && !grubPath && curFolder === null && isRich(pkind.value) ? pkind.value : '');
+  const wrKey = () => current || (grubPath ? (grubShip || '') + ':' + grubPath : '');
+  const richHere = () => (mode !== 'know' && !grubLoading && curFolder === null && isRich(pkind.value) ? pkind.value : '');
   const writerSourceOn = () => !!richHere() && wrSrc.has(wrKey());
   const writerReady = (k = 'fodt') => (richLib(k) ? Promise.resolve(richLib(k))
     : wrLoad[k] || (wrLoad[k] = new Promise((ok, no) => {
@@ -4407,7 +4423,9 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     if (wrFor && wrFor.k === 'geojson') wrFor = null;
     if (!$('docarea').hidden) writerFollow();
   });
+  const isRemoteDoc = () => !!grubShip || !!(current && typeof linkOf === 'function' && linkOf(current));
   const mapLayer = async (name) => {
+    if (isRemoteDoc()) return null;
     const d = await bodyRead(String(name));
     return d && d.kind === 'geojson' ? d.body : null;
   };
@@ -4423,6 +4441,9 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     if (!k || writerSourceOn()) return writerOff();
     const kept = k === 'geojson' && current === 'orrery/map' && keptKnown.get(current) !== false;
     const body = src.value, ed = !src.readOnly && viewingRev === null && !kept;
+    const docName = current || (grubPath ? (typeof sharedName === 'function' ? sharedName(grubPath) : grubPath) : '');
+    const docKey = wrKey();
+    const remoteDoc = isRemoteDoc();
     wrShow(true);
     const doc = { tab: activeTab, n: wrDoc, k };
     if (wr && wrFor && wrFor.tab === doc.tab && wrFor.n === doc.n && wrFor.k === k && wr.base() === body) {
@@ -4440,12 +4461,12 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     const my = wrSeq;
     Promise.all([writerReady(k), k === 'geojson' ? tileStatus() : null]).then(([LW, tiles]) => {
       if (my !== wrSeq || src.value !== body || richHere() !== k || writerSourceOn()) return;
-      const opts = { text: body, editable: ed, name: current, cur: () => src.value, onChange: writerChanged,
+      const opts = { text: body, editable: ed, name: docName, docKey, cur: () => src.value, onChange: writerChanged,
         onText: (t) => { src.value = t; edited(); flushFresh(); }, onEditEnd: () => flushFresh(),
         onRefuse: (e) => { wrSaid = true; wrWhy = 'not saved: ' + e; st(wrWhy, false); } };
       if (k === 'geojson') Object.assign(opts, { onText: mapWrite, undo: () => mapUndo(false), redo: () => mapUndo(true),
         tiles, layer: mapLayer, md: (t) => mdToHtml(String(t)), openSettings: () => latOpenSettings('maps'),
-        openPage: (n) => openPage(String(n)) });
+        openPage: remoteDoc ? null : (n) => openPage(String(n)) });
       const c = LW.mount(wrBox(k), opts);
       if (c.error) { wrFocusNext = null; wrSrc.set(wrKey(), c.error); writerApply(); } else {
         wr = c; wrFor = doc;
@@ -7098,7 +7119,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     }
     if (!(await guardDirty())) return false;
     const my = openNext(bg);
-    grubPath = null;
+    grubPath = null; grubShip = null; grubRev = null; grubUnsure = null; grubLoading = false;
     if (mode === 'know') setMode('pages');
     src.readOnly = false;
     setFolderCtx(name);
@@ -8450,11 +8471,13 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
 // ── src/40-grub.js ────────────────────────────────────────────────────────
   let grubPath = null;
   let grubShip = null;   // '~ship' when the grub lives on ANOTHER ship; null = local
+  let grubLoading = false;
   let grubRev = null;
   let grubUnsure = null;
   let grubPrevKind = null;
   const exitGrub = () => {
-    grubPath = null; grubShip = null; grubRev = null; grubUnsure = null;
+    grubPath = null; grubShip = null; grubRev = null; grubUnsure = null; grubLoading = false;
+    writerNewDoc();
     if (grubPrevKind !== null) { pkind.value = grubPrevKind; grubPrevKind = null; }
     if (typeof renderKnowDetails === 'function') renderKnowDetails();
   };
@@ -8469,6 +8492,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     try { r = await busyFetch(url, undefined, 'open'); } catch {}
     if (my !== openSeq) return;
     if (!r || !r.ok) {
+      grubLoading = false;
       st('could not open ' + p + (r ? ' (' + r.status + ')' : ''), false);
       return false;
     }
@@ -8484,6 +8508,8 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     if ([...pkind.options].some((o) => o.value === mk)) pkind.value = mk;
     pname.dispatchEvent(new Event('input'));
     curKind = mk;
+    grubLoading = false;
+    wrSrc.delete(wrKey());
     render();
     refreshPreview();
     if (typeof renderKnowDetails === 'function') renderKnowDetails();
@@ -8510,16 +8536,18 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     }
   }
   function enterGrub(p, ship) {
-    src.value = '';
-    src.readOnly = true;
-    dirty = false;
-    render();
     grubPath = p;
     grubShip = ship || null;
     grubRev = null;
     grubUnsure = null;
+    grubLoading = true;
+    writerNewDoc();
+    src.value = '';
+    src.readOnly = true;
+    dirty = false;
     if (grubPrevKind === null) grubPrevKind = pkind.value;
     curFolder = null;
+    render();
     prevBlank();
     setOpen(null, { shown: grubLabel(p, grubShip), readOnly: true,
       url: '/apps/lattice/app?grub=' + encodeURIComponent(p) +
@@ -8527,6 +8555,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   }
   async function saveGrub() {
     if (!grubPath || src.readOnly) return;
+    if (!writerSync()) return;
     if (saving) {
       const p = grubPath, s = grubShip;
       queueSave(() => { if (grubPath === p && grubShip === s) return saveGrub(); });
@@ -8570,7 +8599,10 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
         refused: 'not saved — ' + s + ' refused the write' + (j.error ? ': ' + j.error : ''),
       }[out] || 'save rejected: ' + (j.error || r.status);
       if (here) st(say, false);
-      if (here && (out === 'unverified' || /may still land/.test(j.error || ''))) grubUnsure = sent;
+      if (out === 'unverified' || /may still land/.test(j.error || '')) {
+        if (here) grubUnsure = sent;
+        else if (typeof tabGrubUnsure === 'function') tabGrubUnsure(p, s, sent);
+      }
       flushPending();
       return;
     }
@@ -8588,7 +8620,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     if (here && j && typeof j.moved === 'string') remapGrubLive(s, p, j.moved);
     if (here && j && typeof j.rev === 'number') grubRev = j.rev;
     if (here && src.value === sent) dirty = false;
-    if (!here) tabLanded('grub', (j && typeof j.moved === 'string') ? j.moved : p, sent, null, s);
+    if (!here) tabLanded('grub', (j && typeof j.moved === 'string') ? j.moved : p, sent, j && typeof j.rev === 'number' ? j.rev : null, s);
     if (here) st('saved');
     bustPages(String(p).replace(/\/[^/]*$/, ''));
     flushPending();
@@ -9649,7 +9681,17 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     } else if (CONTENT()) {
       paintLocal();
     } else if (grubPath) {
-      prevNone();
+      if (isRich(kindNow()) && !grubLoading) {
+        const k = kindNow(), p = grubPath, s = grubShip;
+        prevDoc(localShell('') + '<p style="opacity:.6;text-align:center;margin-top:3em">Loading preview…</p>');
+        writerReady(k).then(() => {
+          if (grubPath === p && grubShip === s && kindNow() === k && !previewHidden()) refreshPreview();
+        }, () => {
+          if (grubPath === p && grubShip === s && kindNow() === k && !previewHidden()) prevNone();
+        });
+      } else {
+        prevNone();
+      }
     } else if (current) {
       fitCur = null; prev.style.minHeight = '';
       prevUrl(api + '/f/' + current + '?preview=1&t=' + Date.now());
