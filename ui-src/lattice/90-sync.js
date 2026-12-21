@@ -208,6 +208,14 @@
       refreshCommentBadge();
     }, 300);
   };
+  let notifyTimer = null;
+  const inboxOpen = () => toolShown === 'inbox' || !!($('cmwrap') && !$('cmwrap').hidden);
+  const notifyBumped = () => {
+    refreshInboxBadge(true);
+    if (!inboxOpen()) return;
+    clearTimeout(notifyTimer);
+    notifyTimer = setTimeout(() => { if (inboxOpen()) cmLoad(); }, 300);
+  };
   let lastRev = '';
   try { lastRev = localStorage.latBeaconRev || ''; } catch {}
   const noteRev = (rev) => {
@@ -308,7 +316,8 @@
             }
             // /shares: shared with me changed (69-shared.js). Registration
             // reports the stamp as it stood. One that moved since the last
-            // registration is a change this client missed.
+            // registration, or a non-zero stamp on first registration, is a
+            // change this client may have missed.
             if (name.slice(-8) === ' /shares') {
               if (data === lastShares) continue;
               const was = lastShares;
@@ -316,18 +325,19 @@
               const sr = /"rev"\s*:\s*"?(\d+)/.exec(data);
               if (sr) sharesRevs.add(sr[1]);
               if (name.slice(0, 3) !== 'old') sharesBumped(data);
-              else if (was) loadShared();
+              else if (was || (data && data !== '0')) loadShared();
               continue;
             }
             // /notify: the inbox moved (73-comments.js). Registration
-            // reports the stamp as it stood; one that moved since is news.
+            // reports the stamp as it stood; a move since, or a non-zero
+            // stamp on first registration, is news.
             if (name.slice(-8) === ' /notify') {
               if (data === lastNotify) continue;
               const was = lastNotify;
               lastNotify = data;
               const nr = /"rev"\s*:\s*"?(\d+)/.exec(data);
               if (nr) sharesRevs.add(nr[1]);
-              if (name.slice(0, 3) !== 'old' || was) refreshInboxBadge(true);
+              if (name.slice(0, 3) !== 'old' || was || (data && data !== '0')) notifyBumped();
               continue;
             }
             // /folds: a followed folder changed, or a share notice landed
@@ -339,7 +349,7 @@
               const fr = /"rev"\s*:\s*"?(\d+)/.exec(data);
               if (fr) sharesRevs.add(fr[1]);
               if (name.slice(0, 3) !== 'old') foldsBumped(data);
-              else if (was) loadFolds();
+              else if (was || (data && data !== '0')) loadFolds();
               continue;
             }
             if (name.slice(-5) !== ' /rev') {

@@ -327,6 +327,14 @@ def main():
                 bad.append(f'{SRC}:{i + 1}: {p} has no covering on-load row, so a reload drops it ({t})')
     for b in bad:
         print(b)
+    #  groups.json MUST be seeded (%fall), never %stay, so a fresh install
+    #  declares /public and /lattice/ on its first Permits screen.
+    a = src.index('++  on-load')
+    b_idx = src.index('++  on-file', a)
+    ol_body = '\n'.join(l for l in src[a:b_idx].split('\n') if not l.strip().startswith('::'))
+    if not re.search(r"\[%fall %& \[/ %'?groups\.json'?\]", ol_body):
+        bad.append(f"{SRC}: groups.json must be seeded with %fall in +on-load (not %stay)")
+        print(bad[-1])
     print(f'onload-check: {seen} writes, {len(files)} file rows, {len(dirs)} dir rows, {len(bad)} uncovered')
     sys.exit(1 if bad else 0)
 

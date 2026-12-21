@@ -1694,4 +1694,61 @@
     (expect-eq !>(`'read') !>((hold-mode:ls ps-folder kentry)))
     (expect-eq !>(`'edit') !>((hold-mode:ls ps-folder-edit kentry)))
   ==
+++  test-default-groups-and-merge
+  =/  base-pub=json
+    :-  %o
+    %-  my
+    :~  ['make' a+~]
+        :-  'poke'
+        :-  %a
+        :~  s+'/access.sig'  s+'/comments.sig'  s+'/forum.sig'
+            s+'/know.sig'    s+'/page-edit.sig'  s+'/shares.sig'
+        ==
+        ['peek' a+~[s+'/pub/']]
+    ==
+  =/  want-def=json
+    [%o (my ~[['/public' base-pub] ['/lattice/' [%o ~]]])]
+  =/  with-pub=json
+    (public-how-json:ls ~['/page/z/data' '/page/a/data'] ~['/forum/boards/b/pub/'])
+  =/  want-with-pub=json
+    :-  %o
+    %-  my
+    :~  ['make' a+~]
+        :-  'poke'
+        :-  %a
+        :~  s+'/access.sig'  s+'/comments.sig'  s+'/forum.sig'
+            s+'/know.sig'    s+'/page-edit.sig'  s+'/shares.sig'
+        ==
+        :-  'peek'
+        :-  %a
+        :~  s+'/forum/boards/b/pub/'  s+'/page/a/data'
+            s+'/page/z/data'          s+'/pub/'
+        ==
+    ==
+  =/  ent=json  [%o (my ~[['nec' [%o ~]]])]
+  =/  extra-cur=json
+    [%o (my ~[['/other' [%o ~]] ['/public' with-pub]])]
+  ;:  weld
+    (expect-eq !>(base-pub) !>(default-public-how:ls))
+    (expect-eq !>(want-def) !>(default-groups-json:ls))
+    (expect-eq !>(want-with-pub) !>(with-pub))
+    ::  empty cur + empty ph still guarantees /public and /lattice/
+    (expect-eq !>(want-def) !>((merge-groups-json:ls [%o ~] [%o ~] [%o ~])))
+    ::  empty ph keeps existing non-empty /public and unrelated keys
+    %+  expect-eq
+      !>(`json`[%o (my ~[['/other' [%o ~]] ['/public' with-pub] ['/lattice/' ent]])])
+      !>((merge-groups-json:ls extra-cur ent [%o ~]))
+    ::  non-empty ph replaces /public and keeps unrelated keys
+    %+  expect-eq
+      !>(`json`[%o (my ~[['/other' [%o ~]] ['/public' base-pub] ['/lattice/' ent]])])
+      !>((merge-groups-json:ls extra-cur ent base-pub))
+  ==
+++  test-decode-add-job
+  =/  j1=add-job:ls  [~nec [%add /apps/l/page/a/code 'edit']]
+  =/  j2=add-job:ls  [~bud [%dir /apps/l/page/a/'dir-index' 'read']]
+  ;:  weld
+    (expect-eq !>(`j1) !>((decode-add-job:ls j1)))
+    (expect-eq !>(`j2) !>((decode-add-job:ls j2)))
+    (expect-eq !>(~) !>((decode-add-job:ls [%bad 123])))
+  ==
 --

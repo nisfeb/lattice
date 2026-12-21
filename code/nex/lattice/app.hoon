@@ -230,10 +230,12 @@
             ::  path's (+note-floor). Dropped, a page or memory made at a
             ::  name used before would show the earlier one's versions.
             [%fall %& [/ %'hist-floors'] [[/ %noun] ~]]
-            ::  groups.json: the /public roads +send-public-how names for the
-            ::  shell. %stay: a load that dropped it would close /public
-            ::  until the writer next starts.
-            [%stay %& [/ %'groups.json']]
+            ::  groups.json: lattice's /public and /lattice/ group declarations
+            ::  for the shell. %fall seeds the baseline /public inboxes and
+            ::  empty /lattice/ on a fresh install so the first Permits screen
+            ::  (and %boot auto-consent) grants both keys in one step, while
+            ::  reloads keep the live file intact.
+            [%fall %& [/ %'groups.json'] [[/ %json] default-groups-json:ls]]
             ::  /ug: lattice's own sharing groups, laid out as
             ::  /sys/ames/usergroups is (<name>.grp/who.ships, how.weir).
             ::  The shell owns /sys/ames/usergroups and puts back what an app
@@ -386,6 +388,11 @@
         ::  on-file spawns a keep fiber that wakes whenever the peer edits that
         ::  remote page. /sub + /unsub make/cull these grubs.
             [%fall %| /sub/pages empty-dir:loader]
+        ::  /share-adds/<id>: a share notice (%add or %dir) waiting for
+        ::  verified delivery, one per ship and path (+queue-add, +share-tell-do).
+        ::  Covered, so a reload resumes delivery; each grub's fiber (+add-send)
+        ::  verifies peer liveness and retries with backoff until acked.
+            [%fall %| /share-adds empty-dir:loader]
         ::  /share-dels/<id>: a revoke notice waiting for its ack, one per
         ::  ship and page (+share-tell-do). Covered, so one a reload cut
         ::  short is sent again; each grub's fiber sends it (+del-send).
@@ -887,6 +894,14 @@
       ::  for the next wave). The keep is re-established from the stored
       ::  page-sub on reload. Culling the grub (via /unsub) tears down the
       ::  fiber and its keep (delete -> sub-wipe).
+          [[%share-adds ~] @]
+        ;<  ~  bind:m  (rise-later prod "lattice /share-adds" (trip name.rail))
+        ;<  st=vase  bind:m  get-state:io
+        =/  aj=(unit add-job:ls)  (decode-add-job:ls q.st)
+        ?~  aj
+          ;<  *  bind:m  (cull-soft:io (rf (lent path.rail) /share-adds name.rail))
+          (pure:m ~)
+        (add-send (lent path.rail) name.rail u.aj)
           [[%share-dels ~] @]
         ;<  ~  bind:m  (rise-later prod "lattice /share-dels" (trip name.rail))
         ;<  job=del-job:ls  bind:m  (get-state-as:io ,del-job:ls)
@@ -10056,13 +10071,24 @@
       %ok
     ?.  add  (send-ok eyre-id)
     ;<  sb=path  bind:m  self-base
-    =/  bpath=path  (weld sb /forum/boards/[nom])
-    ;<  base=(unit path)  bind:m  (peer-base-cached u.shp)
+    =/  bpax=path  (snoc (weld sb /forum/boards/[nom]) %content)
+    =/  act=action:ls  [%add bpax 'read']
+    ;<  ~  bind:m  (wait-grant-synced u.shp bpax 'read')
+    ;<  base=(unit path)  bind:m  (peer-base-live u.shp)
     ;<  told=?  bind:m
+      ?~  base  (pure:(fiber:fiber:nexus ,?) |)
       %^  remote-load-poke-wait  u.shp
-        :-  [/share-notice %& (fall base desk-base:lu) %'shares.sig']
-        [%poke [/lattice %share-notice] `action:ls`[%add (snoc bpath %content) 'read']]
+        :-  [/share-notice %& u.base %'shares.sig']
+        [%poke [/lattice %share-notice] act]
       ~s5
+    ;<  ~  bind:m
+      ?:  told
+        =/  ar=road:tarball  (rf up /share-adds (add-id u.shp bpax))
+        ;<  ax=?  bind:m  (peek-exists:fio ar)
+        ?.  ax  (pure:m ~)
+        ;<  *  bind:m  (cull-soft:io ar)
+        (pure:m ~)
+      (queue-add up u.shp act)
     %+  send-json  eyre-id
     (pairs:enjs:format ~[['ok' b+&] ['notified' b+told]])
   ==
@@ -12975,15 +13001,6 @@
   ;<  ~  bind:m  (ensure-dirs up /template prel)
   ;<  ~  bind:m  (put-file (rf up pdir %code) [/lattice %page] code)
   $(pages t.pages)
-::  +public-grp: the public usergroup's storage dir. Grubbery names usergroup
-::  dirs with a `.grp` suffix (+grp-storage-path in app/grubbery.hoon), a
-::  FOURTH framework drift past seen->view, loader ver->manifest and
-::  bowl->bowl.sig. We wrote to /usergroups/public, which does not exist, so
-::  the peek-exists guard below failed and EVERY share grant silently no-opped:
-::  cross-ship reads of shared/clearweb pages were denied. Clearweb over HTTP
-::  was unaffected, which is why it went unnoticed.
-::
-++  public-grp  ^-(path /sys/ames/usergroups/'public.grp')
 ::  +read-share: a page's sharing preset grub, %private if absent/malformed.
 ::
 ++  read-share
@@ -16004,6 +16021,24 @@
       [[/ %json] [%o (~(put by known) (scot %p shp) s+(spat u.pb))]]
     [/ %json]
   (pure:m pb)
+::  +peer-base-live: verify a peer's /pub/index answers right now.
+::  Checks the cached base in /peers.json first; if uncached or the cached
+::  base no longer answers (peer migrated, offline, or /public not yet
+::  approved), probes all +peer-bases:lu via +peer-base-remember. ~ means
+::  the peer is unreachable or its /public is closed.
+++  peer-base-live
+  |=  shp=@p
+  =/  m  (fiber:fiber:nexus ,(unit path))
+  ^-  form:m
+  ;<  known=(map @t json)  bind:m  read-peers
+  =/  hit=(unit json)  (~(get by known) (scot %p shp))
+  =/  pb=(unit path)  ?.(?=([~ %s *] hit) ~ (rush p.u.hit stap))
+  ?^  pb
+    ;<  ms=(unit view:nexus)  bind:m
+      (peek-remote-quiet [%& %& (weld u.pb /pub) %index] shp ~s5)
+    ?:  ?&(?=(^ ms) ?=([%file *] u.ms))  (pure:m pb)
+    (peer-base-remember shp)
+  (peer-base-remember shp)
 ::  +peer-moved: where a path under a peer's lattice reads now, for one
 ::  that got no answer: the peer is asked afresh which layout it runs
 ::  (+peer-base-remember, which also corrects /peers.json). ~ when the
@@ -16066,7 +16101,7 @@
   ::  or an unreachable peer, which blocks the user's request (a cross-ship
   ::  comment/share send) long enough for eyre to drop the channel.
   ;<  ms=(unit view:nexus)  bind:m
-    (peek-remote-wait-in [%& %& (weld i.bases /pub) %index] shp ~s8)
+    (peek-remote-quiet [%& %& (weld i.bases /pub) %index] shp ~s5)
   ?:  ?&(?=(^ ms) ?=([%file *] u.ms))  (pure:m `i.bases)
   $(bases t.bases)
 ++  peek-remote-wait
@@ -16182,12 +16217,7 @@
     ==
   =/  gfile=road:tarball  (rf root / %'groups.json')
   ;<  cur=json  bind:m  (json-at gfile)
-  =/  pub=(map @t json)  (rise-omap ph)
-  =/  new=json
-    =/  o=(map @t json)  (~(put by (rise-omap cur)) '/lattice/' ent)
-    :-  %o
-    ?~  pub  o
-    (~(put by o) '/public' ph)
+  =/  new=json  (merge-groups-json:ls cur ent ph)
   ?:  =(new cur)  (fault-clear ~['public-grant' 'groups-json'])
   ::  SOFT, because a veto is a crashed event that rolls back everything
   ::  this fiber already wrote
@@ -16825,9 +16855,11 @@
   ;<  =weir:nexus  bind:m  (mend-weir weir)
   ;<  b0=banned:ls  bind:m  read-banned
   =/  ok-who=(set @p)  (ban-drop:ls b0 who)
-  ;<  ok=?  bind:m  (ug-over [%& %& gdir %'who.ships'] [[/ %ships] ok-who])
-  ?.  ok  (pure:m %.n)
+  ::  write how.weir before who.ships so /groups.sig never wakes on a new
+  ::  group carrying members with an empty weir
   ;<  ok=?  bind:m  (ug-over [%& %& gdir %'how.weir'] [[/ %weir] weir])
+  ?.  ok  (pure:m %.n)
+  ;<  ok=?  bind:m  (ug-over [%& %& gdir %'who.ships'] [[/ %ships] ok-who])
   ?.  ok  (pure:m %.n)
   ;<  b1=banned:ls  bind:m  read-banned
   =/  late=(set @p)  (ban-drop:ls b1 ok-who)
@@ -17118,6 +17150,12 @@
     %^  aside-corrupt  root  (rf root / %shared)
     [%shared |=(n=* ?=(^ (mole |.(;;(shared:ls n)))))]
   ;<  bans=banned:ls  bind:m  read-banned
+  ::  for %add, check whether we already linked this page before enforcing
+  ::  host-full on /shared, since a linked page does not add to /shared
+  ;<  add-hits=(list [rel=path l=link:ll])  bind:m
+    ?.  &(?=(^ src) ?=(%add -.u.na) !(is-banned:ls bans u.src) (pax-ok:ls pax.u.na))
+      (pure:(fiber:fiber:nexus ,(list [rel=path l=link:ll])) ~)
+    (links-to u.src pax.u.na)
   ::  a stranger's notice is bounded before anything reads it: its path
   ::  (+pax-ok:ls), and how many entries its host may hold (+host-full:ls),
   ::  so one ship cannot fill the list and evict every other host's
@@ -17127,6 +17165,7 @@
     =/  pax=(unit path)  ?+(-.u.na ~ %add `pax.u.na, %dir `pax.u.na)
     ?~  pax  ~
     ?.  (pax-ok:ls u.pax)  `"path too long"
+    ?:  &(?=(%add -.u.na) ?=(^ add-hits))  ~
     ?:  (host-full:ls cur u.src u.pax)  `"over {<host-cap:ls>} entries"
     ~
   ?^  over
@@ -17142,17 +17181,21 @@
     ?.  ?=([%apps *] pax.u.na)  (pure:m ~)
     ?.  (mode-ok:ls mode.u.na)  (pure:m ~)
     ::  a page we already linked into our tree (/lib/lattice-link): the
-    ::  link takes the new mode, and the page does not come back to shared
-    ::  with me, which would give it two homes
-    ;<  hits=(list [rel=path l=link:ll])  bind:m  (links-to u.src pax.u.na)
-    ?^  hits
-      ::  the inbox hears of a mode change, as for a listed entry
-      =/  was=(unit @t)  ?:(?=(%local -.l.i.hits) ~ `mode.l.i.hits)
+    ::  link takes the new mode, clears a prior failed state, and does not
+    ::  come back to shared with me, which would give it two homes
+    ?^  add-hits
+      =/  was=(unit @t)
+        ?:  ?=(%local -.l.i.add-hits)  ~
+        ?.  ok.seen.l.i.add-hits  ~
+        `mode.l.i.add-hits
       ;<  ~  bind:m  (share-item root u.src pax.u.na mode.u.na was now)
-      %-  put-links
-      %+  turn  `(list [rel=path l=link:ll])`hits
-      |=  [rel=path l=link:ll]
-      [rel ?:(?=(%local -.l) l l(mode mode.u.na))]
+      ;<  ~  bind:m
+        %-  put-links
+        %+  turn  `(list [rel=path l=link:ll])`add-hits
+        |=  [rel=path l=link:ll]
+        [rel ?:(?=(%local -.l) l l(mode mode.u.na, seen [& now]))]
+      ;<  *  bind:m  (fold-stale root u.src pax.u.na now)
+      (bump-shares root (share-op was mode.u.na) u.src pax.u.na now)
     =/  was=(unit @t)  (entry-mode cur u.src pax.u.na)
     ;<  ~  bind:m
       %^  put-file  (rf root / %shared)  [/lattice %shared]
@@ -24390,7 +24433,7 @@
   ::  hoon, so only the ship catches it.
   =/  omit=(list path)  ~[/ui]
   =/  ours=(list @ta)
-    ~['weir.json' 'alias.json' 'link.json' 'manifest.json' 'tile.json' 'icon.svg' 'prism.js' 'carried.json']
+    ~['weir.json' 'alias.json' 'link.json' 'manifest.json' 'tile.json' 'icon.svg' 'prism.js' 'carried.json' 'groups.json' 'public-how.json']
   ?:  (lien omit |=(o=path =(o here)))  [~ ~]
   =?  fil.bol  ?=(^ fil.bol)
     =/  pp=pulp:tarball  u.fil.bol
@@ -24413,15 +24456,11 @@
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
-  =/  gdir=road:tarball  [%& %| public-grp]
-  ;<  ok=?  bind:m  (exists-soft gdir)
-  ?.  ok
-    (fault 'public-group' 0 "lattice: published pages stay on this ship: there is no /public usergroup" ~)
   ::  The roads go in our own groups.json, relative to our root, and the
   ::  shell derives the /public group from it once the owner grants that
-  ::  key. That is develop's way; our dist kernel's reg-how compat wrote
-  ::  the same file, so one source runs on both (version 133). A road is
-  ::  text there: a file '/shares.sig', a directory '/pub/'.
+  ::  key. Lattice writes public-how.json unconditionally without peeking
+  ::  /sys/ames/usergroups/public.grp, so refusing the optional usergroups
+  ::  peek or booting before usergroups.sig never blocks /public.
   ::
   ::  The /public entry is replaced whole, so it carries lattice's
   ::  COMPLETE public road set every time: the /pub dir (world-readable
@@ -24451,14 +24490,7 @@
     :~  (crip (weld (spud /forum/boards/[nom]/pub) "/"))
         (crip (weld (spud /forum/boards/[nom]/content) "/"))
     ==
-  ::  sorted, so an unchanged set compares equal to what the file holds
-  =/  arr  |=(ts=(list @t) `json`a+(turn (sort ts aor) |=(t=@t s+t)))
-  =/  ent=json
-    %-  pairs:enjs:format
-    :~  ['make' a+~]
-        ['poke' (arr ~['/shares.sig' '/comments.sig' '/forum.sig' '/access.sig' '/know.sig' '/page-edit.sig'])]
-        ['peek' (arr ['/pub/' (weld peeks bpeeks)])]
-    ==
+  =/  ent=json  (public-how-json:ls peeks bpeeks)
   ::  into public-how.json, which /groups.sig, the one writer of
   ::  groups.json, puts there as /public (+publish-groups)
   =/  pfile=road:tarball  (rf up / %'public-how.json')
@@ -25426,11 +25458,26 @@
     $(own t.own)
   ?.  tell  (pure:m &)
   ;<  h1=holds:ls  bind:m  holds-now
-  ;<  ~  bind:m  (tell-holds-do h0 h1)
+  =/  d  (holds-diff:ls h0 h1)
+  ::  an explicit per-ship folder re-share (who non-empty) sends a fresh
+  ::  %dir notice even when h0 == h1 so a missed or dismissed share recovers
+  =/  dir-pax=path  (snoc (at ~) %'dir-index')
+  =/  extra=(list [who=@p pax=path mode=@t])
+    %+  murn  ~(tap in who)
+    |=  w=@p
+    ^-  (unit [@p path @t])
+    ?:  (lien add.d |=([aw=@p ap=path *] &(=(aw w) =(ap dir-pax))))  ~
+    =/  hm=(unit @t)  (~(get by (~(gut by h1) w ~)) dir-pax)
+    ?~(hm ~ `[w dir-pax u.hm])
+  =/  all-add=(list [who=@p pax=path mode=@t])  (weld add.d extra)
+  ?:  &(?=(~ all-add) ?=(~ del.d))  (pure:m &)
+  ;<  ~  bind:m  (share-tell-do all-add del.d)
   (pure:m &)
 ::  +share-page-with: /share-file's grant on a page and its notice. Grant
-::  runs serialized in /main.sig; best-effort remote notice runs here in the
-::  HTTP fiber so /main.sig never blocks on a remote ship.
+::  runs serialized in /main.sig; verified notice runs here in the HTTP
+::  fiber so /main.sig never blocks on a remote ship. If the peer is offline
+::  or its /public is closed, the notice is queued in /share-adds for retry
+::  and notified reports %.n honestly.
 ++  share-page-with
   |=  [sk=share-kind:ls shp=@p mode=@t pax=path sens=@ud]
   =/  m  (fiber:fiber:nexus ,share-out)
@@ -25449,12 +25496,24 @@
   ?:  ?=(%refused -.u.res)  (pure:m [%refused ~])
   ;<  sb=path  bind:m  self-base
   =/  npax=path  (item-path:ls sk sb pax)
-  ;<  base=(unit path)  bind:m  (peer-base-cached shp)
+  =/  act=action:ls  [%add npax mode]
+  ;<  ~  bind:m  (wait-grant-synced shp npax mode)
+  ;<  base=(unit path)  bind:m  (peer-base-live shp)
   ;<  told=?  bind:m
+    ?~  base  (pure:(fiber:fiber:nexus ,?) |)
     %^  remote-load-poke-wait  shp
-      :-  [/share-notice %& (fall base desk-base:lu) %'shares.sig']
-      [%poke [/lattice %share-notice] `action:ls`[%add npax mode]]
+      :-  [/share-notice %& u.base %'shares.sig']
+      [%poke [/lattice %share-notice] act]
     ~s5
+  ;<  ~  bind:m
+    =/  n  (fiber:fiber:nexus ,~)
+    ?:  told
+      =/  ar=road:tarball  (rf up /share-adds (add-id shp npax))
+      ;<  ax=?  bind:n  (peek-exists:fio ar)
+      ?.  ax  (pure:n ~)
+      ;<  *  bind:n  (cull-soft:io ar)
+      (pure:n ~)
+    (queue-add up shp act)
   (pure:m [%ok told])
 ::  +own-held: the pages under a folder (`bl` its ball, `at` a page's
 ::  absolute dir) whose own grant in group `g` (`wr` its weir) changes as
@@ -26062,8 +26121,8 @@
     [%& %& *]  &(=((kind-leaf:ls sk) name.p.p.r) =(f (scag n path.p.p.r)))
   ==
 ::  +notice-group: a share notice to each ship in a group, as +grant-new
-::  and +revoke-folder-grants change what a folder granted. These run in
-::  the writer, so the notice is fire-and-forget (+share-notice-send).
+::  and +revoke-folder-grants change what a folder granted. Routes through
+::  +share-tell-do so adds and revokes both get verified delivery and retry.
 ++  notice-group
   |=  [gname=@t act=action:ls]
   =/  m  (fiber:fiber:nexus ,~)
@@ -26074,15 +26133,15 @@
   =/  ships=(list @p)
     ?.  ?=([%file *] wv)  ~
     ~(tap in (fall (mole |.(;;((set @p) (sang-noun:tarball sang.wv)))) ~))
-  ;<  known=(map @t json)  bind:m  read-peers
-  |-  ^-  form:m
   ?~  ships  (pure:m ~)
-  ;<  ~  bind:m  (share-notice-send known i.ships act)
-  $(ships t.ships)
-::  +share-notice-send: one share notice, fire-and-forget (as
-::  +forum-note-send). The peer's base comes from the cache alone, never a
-::  remote peek: an offline ship costs nothing, and simply misses the live
-::  update.
+  ?-  -.act
+    %add  (share-tell-do (turn ships |=(w=@p [w pax.act mode.act])) ~)
+    %dir  (share-tell-do (turn ships |=(w=@p [w pax.act mode.act])) ~)
+    %del  (share-tell-do ~ (turn ships |=(w=@p [w pax.act])))
+    %put  (pure:m ~)
+  ==
+::  +share-notice-send: one share notice, fire-and-forget fallback when a
+::  persistent delivery queue is over its cap.
 ++  share-notice-send
   |=  [known=(map @t json) who=@p act=action:ls]
   =/  m  (fiber:fiber:nexus ,~)
@@ -26092,13 +26151,120 @@
     [%poke [/lattice %share-notice] act]
   %+  poke:io  &+&+[/sys/gall %'main.sig']
   [[/ %gall-poke] [[who %grubbery] grubbery-load+req]]
+::  +add-id: a waiting share notice's grub name, one per ship and path
+++  add-id
+  |=  [who=@p pax=path]
+  ^-  @ta
+  (scot %uv (sham who pax))
+::  +queue-add: persist one %add or %dir notice in /share-adds for verified
+::  delivery with backoff retry, cancelling any pending revoke for the same
+::  ship and path.
+++  queue-add
+  |=  [up=@ud who=@p act=action:ls]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  =/  pax=path  ?-(-.act %add pax.act, %dir pax.act, %del pax.act, %put pax.act)
+  =/  dr=road:tarball  (rf up /share-dels (del-id who pax))
+  ;<  dx=?  bind:m  (peek-exists:fio dr)
+  ;<  *  bind:m  ?.(dx (pure:(fiber:fiber:nexus ,?) &) (cull-soft:io dr))
+  ;<  av=view:nexus  bind:m  (peek:fio (rv up /share-adds) ~)
+  =/  waiting=@ud
+    ?.  ?=([%ball *] av)  0
+    ?~(fil.ball.av 0 ~(wyt by contents.u.fil.ball.av))
+  ?:  (gte waiting add-cap:ls)
+    %-  (say 2 ~[leaf+"lattice: share queue full, {<who>} told once"])
+    ;<  known=(map @t json)  bind:m  read-peers
+    (share-notice-send known who act)
+  (put-file (rf up /share-adds (add-id who pax)) [/ %noun] `add-job:ls`[who act])
+::  +wait-grant-synced: wait briefly for the shell to materialize a granted
+::  road under /sys/ames/usergroups/lattice before sending a share notice,
+::  so a fast recipient clicking the toast does not race ahead of the weir.
+::  Returns immediately if /sys/ames/usergroups/ peek is refused.
+++  wait-grant-synced
+  |=  [who=@p pax=path mode=@t]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ?~  pax  (pure:m ~)
+  =/  want-f=road:tarball  [%& %& (snip `path`pax) (rear pax)]
+  =/  want-d=road:tarball  [%& %| pax]
+  =/  need-mk=?
+    ?&  =('edit' mode)
+        !(dir-key:ls pax)
+        =(%code (rear pax))
+    ==
+  =/  tries=@ud  0
+  |-  ^-  form:m
+  ;<  uv=(unit view:nexus)  bind:m  (peek-soft:io [%& %| (snoc ug-sys %lattice)] ~)
+  ?~  uv
+    ;<  sv=(unit view:nexus)  bind:m  (peek-soft:io [%& %| ug-sys] ~)
+    ?~  sv  (pure:m ~)
+    ?:  (gte tries 10)  (pure:m ~)
+    ;<  ~  bind:m  (sleep-draining (div ~s1 5))
+    $(tries +(tries))
+  ?.  ?=([%ball *] u.uv)
+    ?:  (gte tries 10)  (pure:m ~)
+    ;<  ~  bind:m  (sleep-draining (div ~s1 5))
+    $(tries +(tries))
+  =/  gs=(list [rel=path gb=ball:tarball])  (all-groups / ball.u.uv)
+  =/  live=?
+    %+  lien  gs
+    |=  [rel=path gb=ball:tarball]
+    =/  fils  ?~(fil.gb ~ contents.u.fil.gb)
+    =/  ws=(set @p)
+      =/  w  (~(get by fils) %'who.ships')
+      ?~  w  ~
+      (fall (mole |.(;;((set @p) (sang-noun:tarball sang.u.w)))) ~)
+    ?.  (~(has in ws) who)  |
+    =/  wr=weir:nexus
+      =/  h  (~(get by fils) %'how.weir')
+      ?~  h  *weir:nexus
+      (fall (mole |.(;;(weir:nexus (sang-noun:tarball sang.u.h)))) *weir:nexus)
+    ?&  |((~(has in peek.wr) want-f) (~(has in peek.wr) want-d))
+        |(!need-mk (~(has in make.wr) want-f))
+    ==
+  ?:  |(live (gte tries 10))  (pure:m ~)
+  ;<  ~  bind:m  (sleep-draining (div ~s1 5))
+  $(tries +(tries))
+::  +add-send: a /share-adds grub's fiber. Waits briefly for sender weir
+::  sync, verifies peer liveness (+peer-base-live), sends the notice, and
+::  retries with +del-waits:ls backoff until verified ack or out of tries.
+++  add-send
+  |=  [root=@ud name=@ta job=add-job:ls]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  =/  me=road:tarball  (rf root /share-adds name)
+  =/  pax=path
+    ?-(-.act.job %add pax.act.job, %dir pax.act.job, %del pax.act.job, %put pax.act.job)
+  =/  mode=@t
+    ?-(-.act.job %add mode.act.job, %dir mode.act.job, %del '', %put mode.act.job)
+  ;<  ~  bind:m  (wait-grant-synced who.job pax mode)
+  =/  tries=@ud  0
+  |-  ^-  form:m
+  ;<  base=(unit path)  bind:m  (peer-base-live who.job)
+  ;<  acked=?  bind:m
+    =/  bm  (fiber:fiber:nexus ,?)
+    ?~  base  (pure:bm |)
+    =/  req=load:remo:nexus
+      :-  [/share-notice %& u.base %'shares.sig']
+      [%poke [/lattice %share-notice] act.job]
+    ;<  r=(unit (unit tang))  bind:bm  (remote-load-ack who.job req ~s20)
+    (pure:bm ?=([~ ~] r))
+  =/  w=(unit @dr)  (del-waits:ls tries)
+  ?:  |(acked ?=(~ w))
+    ;<  ~  bind:m
+      ?:  acked  (pure:m ~)
+      %-  (say 2 ~[leaf+"lattice: share notice to {<who.job>} undelivered after {<+(tries)>} tries, dropped"])
+      (pure:m ~)
+    ;<  *  bind:m  (cull-soft:io me)
+    (pure:m ~)
+  ;<  ~  bind:m  (sleep-draining u.w)
+  $(tries +(tries))
 ::  +share-tell-do: the notices a grant or a revoke owes (+tell-holds),
-::  sent from the writer, a short sleep every tenth, as %make-many, so the
-::  ship takes what is waiting. An add is sent once, as before, and calls
-::  off a revoke still waiting for the same page. A revoke (%del) waits
-::  for its ack in a /share-dels grub of its own (+del-send), which sends
-::  it again with backoff (+del-waits:ls) until the peer acks or the
-::  tries run out, so a peer offline when it lost a page still hears.
+::  queued from the writer with a short sleep every tenth, as %make-many,
+::  so the ship takes what is waiting. Both adds (/share-adds, +add-send)
+::  and revokes (/share-dels, +del-send) verify peer liveness and retry
+::  with backoff (+del-waits:ls) until acked, and cancel each other for
+::  the same ship and path.
 ++  share-tell-do
   |=  $:  add=(list [who=@p pax=path mode=@t])
           del=(list [who=@p pax=path])
@@ -26109,7 +26275,13 @@
   ;<  our=@p  bind:m  bowl-our
   ;<  known=(map @t json)  bind:m  read-peers
   ;<  dv=view:nexus  bind:m  (peek:fio (rv up /share-dels) ~)
-  =/  waiting=@ud  ?.(?=([%ball *] dv) 0 ~(wyt by dir.ball.dv))
+  =/  d-wait=@ud
+    ?.  ?=([%ball *] dv)  0
+    ?~(fil.ball.dv 0 ~(wyt by contents.u.fil.ball.dv))
+  ;<  av=view:nexus  bind:m  (peek:fio (rv up /share-adds) ~)
+  =/  a-wait=@ud
+    ?.  ?=([%ball *] av)  0
+    ?~(fil.ball.av 0 ~(wyt by contents.u.fil.ball.av))
   =/  l=(list [who=@p na=action:ls])
     %+  weld
       %+  turn  add
@@ -26124,13 +26296,20 @@
     (sleep-draining (div ~s1 100))
   =/  pax=path  ?-(-.na.i.l %add pax.na.i.l, %dir pax.na.i.l, %del pax.na.i.l, %put pax.na.i.l)
   =/  dr=road:tarball  (rf up /share-dels (del-id who.i.l pax))
+  =/  ar=road:tarball  (rf up /share-adds (add-id who.i.l pax))
   ?.  ?=(%del -.na.i.l)
     ;<  dx=?  bind:m  (peek-exists:fio dr)
     ;<  *  bind:m  ?.(dx (pure:(fiber:fiber:nexus ,?) &) (cull-soft:io dr))
-    ;<  ~  bind:m  (share-notice-send known who.i.l na.i.l)
-    $(l t.l, done +(done))
+    ?:  (gte a-wait add-cap:ls)
+      %-  (say 2 ~[leaf+"lattice: share queue full, {<who.i.l>} told once"])
+      ;<  ~  bind:m  (share-notice-send known who.i.l na.i.l)
+      $(l t.l, done +(done))
+    ;<  ~  bind:m  (put-file ar [/ %noun] `add-job:ls`[who.i.l na.i.l])
+    $(l t.l, done +(done), a-wait +(a-wait))
+  ;<  ax=?  bind:m  (peek-exists:fio ar)
+  ;<  *  bind:m  ?.(ax (pure:(fiber:fiber:nexus ,?) &) (cull-soft:io ar))
   ::  over the cap, a revoke is sent once, as every notice was before
-  ?:  (gte waiting del-cap:ls)
+  ?:  (gte d-wait del-cap:ls)
     %-  (say 2 ~[leaf+"lattice: revoke queue full, {<who.i.l>} told once"])
     ;<  ~  bind:m  (share-notice-send known who.i.l na.i.l)
     $(l t.l, done +(done))
@@ -26160,16 +26339,17 @@
       ;<  ~  bind:m  (put-file odr [/ %noun] `del-job:ls`[who.i.l old.job.i.hs])
       $(hs t.hs)
     $(mine rest, targs targs1)
-  $(l t.l, done +(done), waiting +(waiting))
+  $(l t.l, done +(done), d-wait +(d-wait))
 ::  +del-id: a waiting revoke's grub name, one per ship and page
 ++  del-id
   |=  [who=@p pax=path]
   ^-  @ta
   (scot %uv (sham who pax))
-::  +del-send: a /share-dels grub's fiber. It sends its revoke and waits
-::  for the ack; unacked, it waits (+del-waits:ls) and sends again. Acked,
-::  refused, or out of tries, the grub goes and the fiber with it. A
-::  reload starts its tries again, so it stays bounded per run.
+::  +del-send: a /share-dels grub's fiber. Verifies peer liveness
+::  (+peer-base-live) and sends its revoke; unacked, nacked, or peer
+::  unreachable, it waits (+del-waits:ls) and sends again. Acked or out
+::  of tries, the grub goes and the fiber with it. A reload starts its
+::  tries again, so it stays bounded per run.
 ++  del-send
   |=  [root=@ud name=@ta job=del-job:ls]
   =/  m  (fiber:fiber:nexus ,~)
@@ -26178,15 +26358,19 @@
   =/  me=road:tarball  (rf root /share-dels name)
   =/  tries=@ud  0
   |-  ^-  form:m
-  ;<  known=(map @t json)  bind:m  read-peers
-  =/  req=load:remo:nexus
-    :-  [/share-notice %& (known-base:lu known who.job) %'shares.sig']
-    [%poke [/lattice %share-notice] `action:ls`[%del our pax.job]]
-  ;<  r=(unit (unit tang))  bind:m  (remote-load-ack who.job req ~s20)
+  ;<  base=(unit path)  bind:m  (peer-base-live who.job)
+  ;<  acked=?  bind:m
+    =/  bm  (fiber:fiber:nexus ,?)
+    ?~  base  (pure:bm |)
+    =/  req=load:remo:nexus
+      :-  [/share-notice %& u.base %'shares.sig']
+      [%poke [/lattice %share-notice] `action:ls`[%del our pax.job]]
+    ;<  r=(unit (unit tang))  bind:bm  (remote-load-ack who.job req ~s20)
+    (pure:bm ?=([~ ~] r))
   =/  w=(unit @dr)  (del-waits:ls tries)
-  ?:  |(?=(^ r) ?=(~ w))
+  ?:  |(acked ?=(~ w))
     ;<  ~  bind:m
-      ?^  r  (pure:m ~)
+      ?:  acked  (pure:m ~)
       %-  (say 2 ~[leaf+"lattice: revoke to {<who.job>} unacked after {<+(tries)>} tries, dropped"])
       (pure:m ~)
     ;<  *  bind:m  (cull-soft:io me)
@@ -26308,7 +26492,7 @@
   =/  me=road:tarball  (rf root /share-moves name)
   =/  tries=@ud  0
   |-  ^-  form:m
-  ;<  base=(unit path)  bind:m  (peer-base-cached who.job)
+  ;<  base=(unit path)  bind:m  (peer-base-live who.job)
   ;<  done=?  bind:m
     =/  bm  (fiber:fiber:nexus ,?)
     ?~  base  (pure:bm |)
@@ -26818,9 +27002,19 @@
       ?:(?=(%know sk) mode (mode-max:ls mode (~(gut by own) gname '')))
     ==
   ;<  ~  bind:m
-    ?.  tell  (pure:(fiber:fiber:nexus ,~) ~)
-    ;<  h1=holds:ls  bind:(fiber:fiber:nexus ,~)  holds-now
-    (tell-holds-do h0 h1)
+    ?:  tell
+      ;<  h1=holds:ls  bind:(fiber:fiber:nexus ,~)  holds-now
+      (tell-holds-do h0 h1)
+    ::  cancel any pending revoke for these ships so an old /share-dels
+    ::  fiber cannot later erase a page re-shared via +share-page-with
+    =/  npax=path  (item-path:ls sk sb pax)
+    =/  ws=(list @p)  ~(tap in who)
+    |-  ^-  form:m
+    ?~  ws  (pure:m ~)
+    =/  dr=road:tarball  (rf up /share-dels (del-id i.ws npax))
+    ;<  dx=?  bind:m  (peek-exists:fio dr)
+    ;<  *  bind:m  ?.(dx (pure:(fiber:fiber:nexus ,?) &) (cull-soft:io dr))
+    $(ws t.ws)
   (acl-res-put up rid [%ok ~])
 ::  +apply-acl-share-folder: share one folder with a group atomically in /main.sig.
 ::  A folder of memories with sensitive ones under it that the owner did

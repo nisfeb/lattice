@@ -145,7 +145,8 @@ pub struct KnowShares {
 /// How a grant of a memory came out.
 #[derive(Clone, Debug, PartialEq)]
 pub enum KnowGrant {
-    Done,
+    /// The grant landed, with notification or folder status when reported by the ship.
+    Done(Option<Granted>),
     /// The ship counts this many sensitive memories now, not the number sent.
     Sens(u32),
 }
@@ -635,7 +636,7 @@ impl Group {
 /// The ships in a list as typed, between spaces or commas, each with its
 /// sig. `Err` names the first that is not a ship's name.
 pub fn ship_list(typed: &str) -> Result<Vec<String>, String> {
-    typed.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()).map(|t| ship_name(t).ok_or_else(|| format!("{t} is not a ship's name"))).collect()
+    typed.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()).map(|t| ship_name_input(t).ok_or_else(|| format!("{t} is not a ship's name"))).collect()
 }
 
 /// Whether a `@p` names a comet (128-bit ship, written with `--`).
@@ -647,7 +648,7 @@ pub fn is_comet(ship: &str) -> bool {
 /// comet at once. `None` for anything else.
 pub fn ban_target(typed: &str) -> Option<String> {
     let t = typed.trim();
-    if t == "comets" { Some(t.to_owned()) } else { ship_name(t) }
+    if t.eq_ignore_ascii_case("comets") { Some("comets".to_owned()) } else { ship_name_input(t) }
 }
 
 /// A group's name as the ship takes it: lowercase letters, digits and
@@ -903,10 +904,30 @@ pub fn ship_name_input(typed: &str) -> Option<String> {
     ship_name(&typed.to_ascii_lowercase())
 }
 
-#[derive(Deserialize)]
-struct Granted {
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct Granted {
     #[serde(default)]
-    notified: bool,
+    pub notified: bool,
+    #[serde(default)]
+    pub folder: bool,
+}
+
+/// Parses `Granted` from a `/share-file` body when the response carries
+/// `notified` or `folder`. Returns `None` for empty or minimal bodies so
+/// callers can keep a plain fallback message.
+fn parse_granted_opt(body: &str) -> Option<Granted> {
+    #[derive(Deserialize)]
+    struct Raw {
+        #[serde(default)]
+        notified: Option<bool>,
+        #[serde(default)]
+        folder: Option<bool>,
+    }
+    let raw: Raw = serde_json::from_str(body).ok()?;
+    if raw.notified.is_none() && raw.folder.is_none() {
+        return None;
+    }
+    Some(Granted { notified: raw.notified.unwrap_or(false), folder: raw.folder.unwrap_or(false) })
 }
 
 /// A page another ship shared with this one: a notice it sent, not proof.
@@ -3596,12 +3617,32 @@ pub struct Wants {
 impl BeaconState {
     /// Takes one event. A stamp as it stood at registration is news only
     /// when it differs from the last one seen: something changed while
-    /// nobody was listening. A stamp that moves on a live stream is news.
+    /// nobody was listening. For shares and inbox notifications, a non-zero
+    /// stamp at first registration is also news, catching arrivals that
+    /// landed before the stream registered. A stamp that moves on a live
+    /// stream is news.
     pub fn take(&mut self, ev: Beacon) -> Wants {
         let mut w = Wants::default();
         // a stamp at registration is a missed change when one was seen before and it is not this one
         let moved = |last: &mut String, old: bool, stamp: String| {
             let news = if old { !last.is_empty() && !stamp.is_empty() && *last != stamp } else { true };
+            if !stamp.is_empty() {
+                *last = stamp;
+            }
+            news
+        };
+        // for shares and inbox, a non-zero stamp at first registration means an arrival
+        // landed before the beacon stream registered
+        let moved_or_boot = |last: &mut String, old: bool, stamp: String| {
+            let news = if old {
+                if last.is_empty() {
+                    !stamp.is_empty() && stamp != "0"
+                } else {
+                    !stamp.is_empty() && *last != stamp
+                }
+            } else {
+                stamp != *last
+            };
             if !stamp.is_empty() {
                 *last = stamp;
             }
@@ -3614,8 +3655,8 @@ impl BeaconState {
             }
             Beacon::Know { old, stamp } => w.know = moved(&mut self.know, old, stamp),
             // these two say the same stamp again when nothing moved
-            Beacon::Shares { old, stamp } => w.shared = stamp != self.shares && moved(&mut self.shares, old, stamp),
-            Beacon::Notify { old, stamp } => w.inbox = stamp != self.notify && moved(&mut self.notify, old, stamp),
+            Beacon::Shares { old, stamp } => w.shared = moved_or_boot(&mut self.shares, old, stamp),
+            Beacon::Notify { old, stamp } => w.inbox = moved_or_boot(&mut self.notify, old, stamp),
             Beacon::Folds { old, data } => w.folds = data != self.folds && moved(&mut self.folds, old, data),
             Beacon::Comments => w.inbox = true,
             Beacon::Down => self.live = false,
@@ -7250,7 +7291,7 @@ impl Conn {
             if sens > 0 { format!("&sens={sens}") } else { String::new() }
         );
         match self.call("POST", &q, Some("")) {
-            Ok(_) => Ok(KnowGrant::Done),
+            Ok(body) => Ok(KnowGrant::Done(parse_granted_opt(&body))),
             Err(e) if e.starts_with("409") => match e.split_once(' ').and_then(|(_, b)| serde_json::from_str::<Conflict>(b).ok()).and_then(|c| c.sensitive) {
                 Some(n) => Ok(KnowGrant::Sens(n)),
                 None => Err(e),
@@ -7349,12 +7390,12 @@ impl Conn {
     }
 
     /// Lets `ship` read (`edit` false) or edit a page or folder. Answers
-    /// whether the ship was told: the grant holds either way.
-    pub fn grant(&self, name: &str, ship: &str, edit: bool) -> Result<bool, String> {
+    /// whether the ship was told and whether the target is a folder: the grant
+    /// holds either way.
+    pub fn grant(&self, name: &str, ship: &str, edit: bool) -> Result<Granted, String> {
         let q = format!("share-file?name={}&ship={}&mode={}", enc(name), enc(ship), if edit { "edit" } else { "read" });
         // the ship tries to tell the other ship before it answers: about 30 s when that ship is not reachable
-        let g: Granted = serde_json::from_str(&self.call_in(120, "POST", &q, Some(""))?).map_err(|e| e.to_string())?;
-        Ok(g.notified)
+        serde_json::from_str(&self.call_in(120, "POST", &q, Some(""))?).map_err(|e| e.to_string())
     }
 
     /// Who holds a memory or a folder of memories, and how many sensitive
@@ -7369,7 +7410,7 @@ impl Conn {
     pub fn know_grant(&self, key: &str, dir: bool, who: &Holder, edit: bool, sens: u32) -> Result<KnowGrant, String> {
         let q = format!("share-file?kind=know&name={}&dir={}&mode={}&{}{}", enc(key), u8::from(dir), if edit { "edit" } else { "read" }, who.query(), if sens > 0 { format!("&sens={sens}") } else { String::new() });
         match self.call_in(120, "POST", &q, Some("")) {
-            Ok(_) => Ok(KnowGrant::Done),
+            Ok(body) => Ok(KnowGrant::Done(parse_granted_opt(&body))),
             Err(e) if e.starts_with("409") => match e.split_once(' ').and_then(|(_, b)| serde_json::from_str::<Conflict>(b).ok()).and_then(|c| c.sensitive) {
                 Some(n) => Ok(KnowGrant::Sens(n)),
                 None => Err(e),
@@ -8242,12 +8283,16 @@ mod tests {
         assert_eq!((edit.level(base, "a/b"), edit.peek.len(), edit.make.len()), (Level::Edit, 3, 1), "an edit grant reads too, and is not listed twice");
         assert_eq!(edit.with_level(base, "a/b", Level::None), g, "taking it back leaves the group as it was");
         assert_eq!(ship_list(" nec, ~bud\n~wes ").unwrap(), ["~nec", "~bud", "~wes"]);
+        assert_eq!(ship_list(" NEC, ~BUD ").unwrap(), ["~nec", "~bud"]);
         let swapped = edit.with_ships("wes ~nec wes").unwrap();
         assert_eq!((swapped.ships.clone(), swapped.peek.len(), swapped.make.len()), (vec!["~nec".to_owned(), "~wes".to_owned()], 3, 1), "new ships, once each, and the same paths");
-        assert!(edit.with_ships("").unwrap().ships.is_empty() && edit.with_ships("Nope").is_err());
-        assert_eq!(ship_list("nec Bad").unwrap_err(), "Bad is not a ship's name");
+        assert!(edit.with_ships("").unwrap().ships.is_empty() && edit.with_ships("bad_name").is_err());
+        assert_eq!(ship_list("nec bad!").unwrap_err(), "bad! is not a ship's name");
         assert!(ship_list("").unwrap().is_empty());
-        assert_eq!((ban_target(" comets "), ban_target("wes"), ban_target("Comets"), ban_target("")), (Some("comets".into()), Some("~wes".into()), None, None));
+        assert_eq!(
+            (ban_target(" comets "), ban_target("wes"), ban_target("Comets"), ban_target("~WES"), ban_target("bad!"), ban_target("")),
+            (Some("comets".into()), Some("~wes".into()), Some("comets".into()), Some("~wes".into()), None, None)
+        );
         assert!(group_name_ok("team-2") && !group_name_ok("Team") && !group_name_ok("2team") && !group_name_ok("") && !group_name_ok("a b"));
     }
 
@@ -9176,16 +9221,66 @@ mod tests {
         // memories have their own stamp
         assert_eq!(st.take(Beacon::Know { old: true, stamp: "7".into() }), Wants::default());
         assert!(st.take(Beacon::Know { old: false, stamp: "8".into() }).know);
-        // shares and the inbox say the same stamp again when nothing moved
-        assert_eq!(st.take(Beacon::Shares { old: true, stamp: "a".into() }), Wants::default());
-        assert_eq!(st.take(Beacon::Shares { old: false, stamp: "a".into() }), Wants::default());
+        // shares and the inbox say the same stamp again when nothing moved; a "0" stamp at first registration is empty
+        assert_eq!(st.take(Beacon::Shares { old: true, stamp: "0".into() }), Wants::default());
+        assert_eq!(st.take(Beacon::Shares { old: false, stamp: "0".into() }), Wants::default());
         assert!(st.take(Beacon::Shares { old: false, stamp: "b".into() }).shared);
         assert!(st.take(Beacon::Shares { old: true, stamp: "c".into() }).shared, "moved while the stream was down");
-        assert_eq!(st.take(Beacon::Notify { old: true, stamp: "n1".into() }), Wants::default());
+        assert_eq!(st.take(Beacon::Notify { old: true, stamp: "0".into() }), Wants::default());
         assert!(st.take(Beacon::Notify { old: false, stamp: "n2".into() }).inbox && st.take(Beacon::Comments).inbox);
         // listening again: at once in effect after a stream that lived, slower after each that did not, thirty seconds at most
         assert_eq!((beacon_fail(3, true, 80_000, false), beacon_fail(3, true, 2_000, true), beacon_fail(0, true, 2_000, false), beacon_fail(5, false, 0, false)), (0, 0, 1, 5));
         assert_eq!([beacon_wait(0, 0.5), beacon_wait(1, 0.5), beacon_wait(2, 0.5), beacon_wait(3, 0.0), beacon_wait(5, 1.0), beacon_wait(9, 0.5)], [3000, 3000, 6000, 6000, 30_000, 30_000]);
+    }
+
+    #[test]
+    fn beacon_fresh_install_boot_race_refreshes_shares_and_inbox() {
+        let mut st = BeaconState::default();
+        // Empty or zero stamps at first registration mean no arrivals yet.
+        assert_eq!(st.take(Beacon::Shares { old: true, stamp: String::new() }), Wants::default());
+        assert_eq!(st.take(Beacon::Notify { old: true, stamp: String::new() }), Wants::default());
+        assert_eq!(st.take(Beacon::Shares { old: true, stamp: "0".into() }), Wants::default());
+        assert_eq!(st.take(Beacon::Notify { old: true, stamp: "0".into() }), Wants::default());
+
+        // On a fresh boot where a share and notification already landed before SSE registered,
+        // the initial `old` events carry non-zero stamps and must trigger refreshes.
+        let mut race = BeaconState::default();
+        assert_eq!(race.take(Beacon::Shares { old: true, stamp: "1700000001".into() }), Wants { shared: true, ..Wants::default() });
+        assert_eq!(race.take(Beacon::Notify { old: true, stamp: "1700000002".into() }), Wants { inbox: true, ..Wants::default() });
+        // Repeating the same stamp on a live update or reconnect is not news.
+        assert_eq!(race.take(Beacon::Shares { old: false, stamp: "1700000001".into() }), Wants::default());
+        assert_eq!(race.take(Beacon::Notify { old: false, stamp: "1700000002".into() }), Wants::default());
+        race.take(Beacon::Down);
+        assert_eq!(race.take(Beacon::Shares { old: true, stamp: "1700000001".into() }), Wants::default());
+        assert_eq!(race.take(Beacon::Notify { old: true, stamp: "1700000002".into() }), Wants::default());
+    }
+
+    #[test]
+    fn grant_and_know_grant_parse_notified_and_folder_status() {
+        let (url, _) = serve(|a| {
+            if a.path.contains("name=folder") || a.path.contains("dir=1") {
+                ok(r#"{"ok":true,"notified":false,"folder":true}"#)
+            } else if a.path.contains("name=reached") || a.path.contains("name=%2Freached") {
+                ok(r#"{"ok":true,"notified":true}"#)
+            } else if a.path.contains("name=%2Fminimal") {
+                ok(r#"{"ok":true}"#)
+            } else if a.path.contains("name=%2Fempty") {
+                ok("")
+            } else {
+                ok(r#"{"ok":true,"notified":false}"#)
+            }
+        });
+        let c = conn(&url, "~zod");
+        assert_eq!(c.grant("folder", "~nec", false).unwrap(), Granted { notified: false, folder: true });
+        assert_eq!(c.grant("reached", "~nec", true).unwrap(), Granted { notified: true, folder: false });
+        assert_eq!(c.grant("offline", "~nec", false).unwrap(), Granted { notified: false, folder: false });
+
+        let ship = Holder::Ship("~nec".into());
+        assert_eq!(c.know_grant("/dir", true, &ship, false, 0).unwrap(), KnowGrant::Done(Some(Granted { notified: false, folder: true })));
+        assert_eq!(c.know_grant("/reached", false, &ship, true, 0).unwrap(), KnowGrant::Done(Some(Granted { notified: true, folder: false })));
+        assert_eq!(c.know_grant("/offline", false, &ship, false, 0).unwrap(), KnowGrant::Done(Some(Granted { notified: false, folder: false })));
+        assert_eq!(c.know_grant("/minimal", false, &ship, false, 0).unwrap(), KnowGrant::Done(None));
+        assert_eq!(c.know_grant("/empty", false, &ship, false, 0).unwrap(), KnowGrant::Done(None));
     }
 
     /// The change stream of a ship: registered, and a page saved while it is listened to comes down it.
@@ -9774,8 +9869,8 @@ mod tests {
         // only the first grant ever showed there (see PARITY.md), so it is printed.
         assert!(c.grant("rune-probe", "~zod", false).unwrap_err().starts_with("400"), "a grant to oneself is refused");
         if std::env::var("LATTICE_GRANT").is_ok() {
-            let notified = c.grant("rune-probe", "~nec", false).unwrap();
-            assert!(!notified, "a ship that is not there is not told");
+            let g = c.grant("rune-probe", "~nec", false).unwrap();
+            assert!(!g.notified, "a ship that is not there is not told");
             eprintln!("readers after a grant to ~nec: {:?}", readers(&c.groups().unwrap(), "rune-probe"));
         }
         assert!(c.groups().unwrap().iter().any(|g| g.name == "public"), "the access list reads");
@@ -10198,11 +10293,15 @@ mod tests {
             assert_eq!(ship_name(bad), None, "{bad}");
         }
 
-        // Groundwire 128-bit comet names work with or without ~, whitespace, or uppercase (via ship_name_input).
+        // Groundwire 128-bit comet names work with or without ~, whitespace, or uppercase (via ship_name_input, ship_list, ban_target).
         let comet = "~foppel-fitdyn-doznux-fithut--somdur-famdev-forpet-daplyd";
+        let comet_upper = comet.to_ascii_uppercase();
         assert_eq!(ship_name(comet), Some(comet.into()));
         assert_eq!(ship_name(&comet[1..]), Some(comet.into()));
-        assert_eq!(ship_name_input(&format!("  {}  ", comet.to_ascii_uppercase())), Some(comet.into()));
+        assert_eq!(ship_name_input(&format!("  {comet_upper}  ")), Some(comet.into()));
+        assert_eq!(ship_list(&format!("  {comet_upper}, ~NEC  ")).unwrap(), vec![comet.to_owned(), "~nec".to_owned()]);
+        assert_eq!(ban_target(&format!("  {comet_upper}  ")), Some(comet.into()));
+        assert_eq!(ban_target(&comet_upper[1..]), Some(comet.into()));
         assert!(is_comet(comet));
         let cg = Group {
             name: comet[1..].into(),

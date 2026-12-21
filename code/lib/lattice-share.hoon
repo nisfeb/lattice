@@ -534,6 +534,55 @@
         ['peek' (arr pk)]
     ==
   $(gs t.gs, out (~(put by out) name.i.gs g), lost :(add lost a b c))
+::  +public-pokes: the cross-ship inbox files lattice opens in /public.
+::  One list shared by +on-load and +send-public-how so a fresh install
+::  asks for /public on its very first Permits screen.
+++  public-pokes
+  ^-  (list @t)
+  ~['/access.sig' '/comments.sig' '/forum.sig' '/know.sig' '/page-edit.sig' '/shares.sig']
+::  +public-how-json: lattice's complete /public entry for groups.json,
+::  given extra shared page and public forum board peek roads. Sorted,
+::  so unchanged sets compare equal.
+++  public-how-json
+  |=  [peeks=(list @t) bpeeks=(list @t)]
+  ^-  json
+  =/  arr  |=(ts=(list @t) `json`a+(turn (sort ts aor) |=(t=@t s+t)))
+  :-  %o
+  %-  my
+  :~  ['make' a+~]
+      ['poke' (arr public-pokes)]
+      ['peek' (arr ['/pub/' (weld peeks bpeeks)])]
+  ==
+::  +default-public-how: the baseline /public roads (inboxes and /pub/)
+::  before any page or board is published.
+++  default-public-how
+  ^-  json
+  (public-how-json ~ ~)
+::  +default-groups-json: the initial groups.json laid by +on-load (%fall).
+::  Includes both /public and /lattice/ so the shell includes both keys
+::  on a fresh install's first Permits approval (and %boot auto-consent).
+++  default-groups-json
+  ^-  json
+  :-  %o
+  %-  my
+  :~  ['/public' default-public-how]
+      ['/lattice/' [%o ~]]
+  ==
+::  +merge-groups-json: merge /lattice/ (`ent`) and /public (`ph`) into
+::  the existing groups.json (`cur`). Any other keys in `cur` stay. When
+::  `ph` is empty (before +send-public-how has run), an existing /public
+::  stays, else +default-public-how fills it so /public is never dropped.
+++  merge-groups-json
+  |=  [cur=json ent=json ph=json]
+  ^-  json
+  =/  co=(map @t json)  ?.(?=(%o -.cur) ~ p.cur)
+  =/  po=(map @t json)  ?.(?=(%o -.ph) ~ p.ph)
+  =/  o=(map @t json)  (~(put by co) '/lattice/' ent)
+  :-  %o
+  ?^  po  (~(put by o) '/public' ph)
+  =/  prev=(unit json)  (~(get by o) '/public')
+  ?:  &(?=([~ %o *] prev) ?=(^ p.u.prev))  o
+  (~(put by o) '/public' default-public-how)
 ::  +grant-covers: does road `r` grant the page whose dir is `pg`? A dir
 ::  road at or above the page does, and so does a file road on a file in
 ::  the page's dir or below. With mak (the make side), a dir road below
@@ -1244,6 +1293,16 @@
 +$  del-job  [who=@p pax=path]
 ::  +del-cap: the most revoke notices waiting at once
 ++  del-cap  ^-(@ud 2.000)
+::  +$  add-job: a share notice (%add or %dir) waiting for verified
+::  delivery: to whom, and the notice action.
++$  add-job  [who=@p act=action]
+::  +add-cap: the most share notices waiting at once
+++  add-cap  ^-(@ud 2.000)
+::  +decode-add-job: soft decode of a /share-adds grub
+++  decode-add-job
+  |=  n=*
+  ^-  (unit add-job)
+  (mole |.(;;(add-job n)))
 ::  +grant-orphans: the folder grants a group's weir holds (`idx`: each
 ::  group and folder whose dir-index road it holds, and whether it may
 ::  edit) that no `share-grants` note covers (`recs`, folder to group to

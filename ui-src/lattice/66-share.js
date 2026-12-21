@@ -313,20 +313,20 @@
   const shareWith = async (md) => {
     if (mode === 'know') { knowShareWith(md); return; }
     const shp = normShip($('shwith').value);
-    if (!current) { st('open a page first', false); return; }
+    const target = (typeof curFolder !== 'undefined' && curFolder) || current;
+    if (!target) { st('open a page or folder first', false); return; }
     if (!shp) { st('enter a ship', false); return; }
-    // NAME the page rather than saying "this page". The editor's target can
+    // NAME the target rather than saying "this page". The editor's target can
     // change from eleven places (mode toggle, grub mode, memory open, rename,
     // …) and only four of them route through showShare, so a clear-on-change
     // hook is whack-a-mole. A fuzz run caught the message surviving the
     // pages/knowledge toggle. A message that names its own subject cannot go
     // false no matter what the editor does next, which is the property that
     // actually matters for a permissions UI.
-    const page = current;
     setGranting(true);
     let r = null;
     try {
-      r = await mutate(api + '/share-file?name=' + encodeURIComponent(page) +
+      r = await mutate(api + '/share-file?name=' + encodeURIComponent(target) +
         '&ship=' + encodeURIComponent(shp) + '&mode=' + md);
     } finally {
       setGranting(false);
@@ -337,9 +337,9 @@
       return;
     }
     const j = await r.json();
-    $('shres').textContent = shp + ' can now ' + md + ' ' + page +
-      (j.notified ? ' — notified.' : j.folder ? ', and they are told of the folder.'
-        : ' — could not notify (offline?); the grant holds.');
+    $('shres').textContent = shp + ' can now ' + md + ' ' + target +
+      (j.notified ? ', notified.' : j.folder ? ', and they are told of the folder.'
+        : ', queued to notify when reachable; the grant holds.');
     loadPerms();          // the peers panel shows the auto-group
   };
   $('shread').onclick = () => shareWith('read');
@@ -785,14 +785,14 @@
     // the groups holding it still show, with the error and retry below
     if (failed) permsFailed(host.appendChild(document.createElement('div')));
   }
-  // one grant, confirmed when it would share sensitive memories. true when
-  // it landed; the reason is on the status line when not
+  // one grant, confirmed when it would share sensitive memories. Returns the
+  // parsed JSON response when it landed, or null when not (reason on status).
   async function knowGrant(h, who, md) {
     await h.ready;
-    if (h.err) { st('share failed: could not read who this is shared with', false); return false; }
+    if (h.err) { st('share failed: could not read who this is shared with', false); return null; }
     let n = h.sensitive;
     for (let again = false; ; again = true) {
-      if (n > 0 && !(await askConfirm(knowWarn(h.t, n), 'share'))) return false;
+      if (n > 0 && !(await askConfirm(knowWarn(h.t, n), 'share'))) return null;
       const r = await mutate(api + '/share-file?' + knowQ(h.t) + '&' + who + '&mode=' + md +
         (n > 0 ? '&sens=' + n : ''));
       if (r && r.status === 409 && !again) {
@@ -800,8 +800,8 @@
         try { j = await r.clone().json(); } catch {}
         if (j && j.sensitive > 0) { n = j.sensitive; continue; }
       }
-      if (!r || !r.ok) { st('share failed' + await errText(r), false); return false; }
-      return true;
+      if (!r || !r.ok) { st('share failed' + await errText(r), false); return null; }
+      try { return (await r.json()) || {}; } catch { return {}; }
     }
   }
   // a row's pick. The target is read now: it can change while this runs
@@ -814,7 +814,7 @@
       const r = await mutate(api + '/unshare-file?' + knowQ(h.t) + '&' + who);
       ok = r && r.ok;
       if (!ok) st('share failed' + await errText(r), false);
-    } else ok = await knowGrant(h, who, md);
+    } else ok = !!(await knowGrant(h, who, md));
     if (ok) await knowLoad(h);
     return ok;
   }
@@ -824,14 +824,16 @@
     if (!h) { st('open a memory first', false); return; }
     if (!shp) { st('enter a ship', false); return; }
     setGranting(true);
-    let ok = false;
+    let j = null;
     try {
-      ok = await knowGrant(h, 'ship=' + encodeURIComponent(shp), md);
+      j = await knowGrant(h, 'ship=' + encodeURIComponent(shp), md);
     } finally {
       setGranting(false);
     }
-    $('shres').textContent = ok ? shp + ' can now ' + md + ' ' + h.t.key : '';
-    if (ok) { await knowLoad(h); loadPerms(); }
+    $('shres').textContent = j ? shp + ' can now ' + md + ' ' + h.t.key +
+      (j.notified ? ', notified.' : j.folder ? ', and they are told of the folder.'
+        : ', queued to notify when reachable; the grant holds.') : '';
+    if (j) { await knowLoad(h); loadPerms(); }
   }
   // ── know share: end ──────────────────────────────────────────────────────
   $('aclopen').onclick = () => aclOpen();

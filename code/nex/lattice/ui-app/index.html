@@ -209,7 +209,7 @@ select, option { color-scheme: inherit; }
 .swtoast { position: fixed; z-index: 60; right: 16px; bottom: 16px; max-width: 320px;
   padding: 8px 12px; background: var(--pane); border: 1px solid var(--border);
   border-radius: 6px; box-shadow: 0 6px 24px color-mix(in srgb, var(--text) 20%, transparent);
-  color: var(--text); font-size: .85rem; text-decoration: none; }
+  color: var(--text); font-size: .85rem; text-decoration: none; overflow-wrap: anywhere; }
 .swtoast:hover { border-color: var(--green); }
 .dtmenu { position: fixed; z-index: 60; display: flex; flex-direction: column;
   min-width: 150px; padding: 4px; background: var(--pane); border: 1px solid var(--border);
@@ -463,7 +463,7 @@ select, option { color-scheme: inherit; }
 #tagsh { cursor: pointer; }
 .chips a { padding: 3px 10px; border: 1px solid var(--border); border-radius: 999px;
   font-size: .78rem; text-decoration: none; color: inherit; background: var(--surface);
-  cursor: pointer; }
+  cursor: pointer; max-width: 100%; overflow-wrap: anywhere; }
 .chips a.on, .chips a:hover { border-color: var(--green); color: var(--green); }
 #histview { margin-bottom: 8px; }
 .uppanel { margin: 8px 0; padding: 9px 10px; border: 1px solid var(--border);
