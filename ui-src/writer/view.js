@@ -394,7 +394,7 @@ export function mount(host, opts = {}) {
     //  the table plugin goes last, its keys and mouse after everyone's: a
     //  drag or Shift+arrow across cells selects cells, and Delete or
     //  typing over them empties them, as LibreOffice does
-    plugins: [guard, tripleClick, dedupe(), keepHidden(), ...buildKeys(ctl), history(), dropCursor(), gapCursor(), pastePlugin(ctl, st, opts.name),
+    plugins: [guard, tripleClick, dedupe(), keepHidden(), ...buildKeys(ctl), history(), dropCursor(), gapCursor(), pastePlugin(ctl, st, opts.docKey || opts.name),
       tableEditing({ allowTableNodeSelection: true })],
   });
   const view = new EditorView(sheet, {

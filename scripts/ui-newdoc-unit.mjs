@@ -665,6 +665,8 @@ console.log('# newBlank single template load and wrFocusNext cleanup');
   const wState = {
     mode: 'pages',
     grubPath: null,
+    grubShip: null,
+    grubLoading: false,
     curFolder: null,
     current: null,
     curKind: null,
@@ -692,6 +694,9 @@ console.log('# newBlank single template load and wrFocusNext cleanup');
     render: () => wBox.writerApply(),
     get mode() { return wState.mode; },
     get grubPath() { return wState.grubPath; },
+    get grubShip() { return wState.grubShip; },
+    get grubLoading() { return wState.grubLoading; },
+    linkOf: () => null,
     get curFolder() { return wState.curFolder; },
     get current() { return wState.current; },
     get curKind() { return wState.curKind; },

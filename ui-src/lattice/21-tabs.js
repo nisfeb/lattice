@@ -105,7 +105,7 @@
     sel: [src.selectionStart, src.selectionEnd], scroll: src.scrollTop,
     kind: curKind, pkind: pkind.value, rev: curRev, shown: pname.value,
     hist: viewingRev !== null, gone: deletedHere,
-    ro: src.readOnly, grubRev,
+    ro: src.readOnly, grubRev, grubUnsure,
   });
   async function parkDoc(t) {
     const label = current || pname.value.trim() || 'this';
@@ -237,6 +237,7 @@
         src.value = s.body;
         src.readOnly = !!s.ro;
         if (typeof s.grubRev === 'number') grubRev = s.grubRev;
+        grubUnsure = s.grubUnsure ?? null;
         if (s.pkind) pkind.value = s.pkind;
         curKind = s.kind;
         grubLoading = false;
@@ -777,7 +778,17 @@
     for (const t of allTabs()) {
       if (t.kind !== kind || t.key !== name || (t.ship || null) !== ship || !t.snap) continue;
       if (t.snap.body === sent && t.snap.dirty) t.snap.dirty = false;
-      if (isRev(rev)) t.snap.rev = rev;
+      if (isRev(rev)) {
+        if (kind === 'grub') t.snap.grubRev = rev;
+        else t.snap.rev = rev;
+      }
+      if (kind === 'grub' && t.snap.grubUnsure === sent) t.snap.grubUnsure = null;
+    }
+  }
+  function tabGrubUnsure(name, ship, sent) {
+    for (const t of allTabs()) {
+      if (t.kind !== 'grub' || t.key !== name || (t.ship || null) !== (ship || null) || !t.snap) continue;
+      t.snap.grubUnsure = sent;
     }
   }
 

@@ -26,7 +26,7 @@ export function shell(h) {
   let st = null, stP = null, ctl = null, seq = 0, noUpdate = false;
   //  the page the status was last asked for, the files the pane was
   //  mounted with, and whether something waits for an install to end
-  let page = null, mounted = '', mountedRemote = false, waiting = false;
+  let page = null, mounted = '', mountedRemote = false, mountedKey = '', waiting = false;
   const store = () => { try { return JSON.parse(localStorage.latScadSt || 'null'); } catch { return null; } };
   //  an install that is running is never the answer to keep: it ends.
   //  An answer on its way is everybody's, so a caller content with the
@@ -110,6 +110,7 @@ export function shell(h) {
     bar.hidden = true;
     h.setLive(false);
     page = null;
+    mountedKey = '';
     if (ctl) { ctl.destroy(); ctl = null; }
   }
   async function follow() {
@@ -143,14 +144,16 @@ export function shell(h) {
     //  a pane nobody sees (Edit on a phone) is drawn when it shows
     if (!wrap.offsetParent) return;
     const src = h.src();
-    const opts = { name: h.name(), editable: h.editable() };
+    const opts = { name: h.name(), editable: h.editable(), canSnap: !!h.current() };
     //  a pane mounted with another runtime (an update since) or switching
-    //  between local and remote models is made again so remote models ask first
+    //  between local and remote models (or between two remote models) is made
+    //  again so every remote model asks before running
     const f = st.files, sig = JSON.stringify(f);
-    if (ctl && (sig !== mounted || isRemote !== mountedRemote || (turn && isRemote))) { ctl.destroy(); ctl = null; }
+    if (ctl && (sig !== mounted || isRemote !== mountedRemote || (isRemote && name !== mountedKey))) { ctl.destroy(); ctl = null; }
     if (ctl) { ctl.update(src.value, opts); return; }
     mounted = sig;
     mountedRemote = isRemote;
+    mountedKey = name;
     const ask = isRemote
       ? 'This OpenSCAD model is from another ship. Run it in the 3D viewer?'
       : h.isMobile() && localStorage.latScadOk !== '1'

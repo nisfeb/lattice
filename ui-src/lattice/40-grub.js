@@ -192,7 +192,10 @@
         refused: 'not saved — ' + s + ' refused the write' + (j.error ? ': ' + j.error : ''),
       }[out] || 'save rejected: ' + (j.error || r.status);
       if (here) st(say, false);
-      if (here && (out === 'unverified' || /may still land/.test(j.error || ''))) grubUnsure = sent;
+      if (out === 'unverified' || /may still land/.test(j.error || '')) {
+        if (here) grubUnsure = sent;
+        else if (typeof tabGrubUnsure === 'function') tabGrubUnsure(p, s, sent);
+      }
       flushPending();
       return;
     }
@@ -218,7 +221,7 @@
     if (here && j && typeof j.moved === 'string') remapGrubLive(s, p, j.moved);
     if (here && j && typeof j.rev === 'number') grubRev = j.rev;
     if (here && src.value === sent) dirty = false;
-    if (!here) tabLanded('grub', (j && typeof j.moved === 'string') ? j.moved : p, sent, null, s);
+    if (!here) tabLanded('grub', (j && typeof j.moved === 'string') ? j.moved : p, sent, j && typeof j.rev === 'number' ? j.rev : null, s);
     if (here) st('saved');
     // bust the page DIRECTORY, not the grub: the cached views are the /x/
     // dir listing and page view, and none of their URLs name '/code'
