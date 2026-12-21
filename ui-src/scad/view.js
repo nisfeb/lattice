@@ -379,8 +379,11 @@ export function mount(host, opts) {
   function update(t, more = {}) {
     const moved = more.name !== undefined && more.name !== o.name;
     Object.assign(o, more);
-    if (more.name !== undefined || more.editable !== undefined) {
-      if (bSnap) bSnap.disabled = !o.editable;
+    if (more.name !== undefined || more.editable !== undefined || more.canSnap !== undefined) {
+      if (bSnap) {
+        bSnap.disabled = !o.editable || o.canSnap === false;
+        bSnap.hidden = o.canSnap === false;
+      }
     }
     //  another page in this pane starts as a new pane would: nothing of
     //  the last page's part, view, -D values or console is left to pass
@@ -411,7 +414,10 @@ export function mount(host, opts) {
     schedule(was === '' ? 0 : 350);
   }
 
-  if (bSnap) bSnap.disabled = !o.editable;
+  if (bSnap) {
+    bSnap.disabled = !o.editable || o.canSnap === false;
+    bSnap.hidden = o.canSnap === false;
+  }
   update(text, { force: true });
   const mq = matchMedia('(prefers-color-scheme: dark)');
   const onScheme = () => vw && vw.setDark(dark());

@@ -26,9 +26,9 @@
   const wrFocusMatches = (doc) => !!wrFocusNext && wrFocusNext.tab === doc.tab && wrFocusNext.n === doc.n && wrFocusNext.k === doc.k;
   const writerNewDoc = () => { wrDoc++; wrFocusNext = null; };
   const wrSrc = new Map();     // page -> why it shows as XML
-  const wrKey = () => current || '';
+  const wrKey = () => current || (grubPath ? (grubShip || '') + ':' + grubPath : '');
   // the rich kind in front, or ''
-  const richHere = () => (mode !== 'know' && !grubPath && curFolder === null && isRich(pkind.value) ? pkind.value : '');
+  const richHere = () => (mode !== 'know' && !grubLoading && curFolder === null && isRich(pkind.value) ? pkind.value : '');
   const writerSourceOn = () => !!richHere() && wrSrc.has(wrKey());
   const writerReady = (k = 'fodt') => (richLib(k) ? Promise.resolve(richLib(k))
     : wrLoad[k] || (wrLoad[k] = new Promise((ok, no) => {
@@ -128,8 +128,10 @@
     if (wrFor && wrFor.k === 'geojson') wrFor = null;
     if (!$('docarea').hidden) writerFollow();
   });
-  // another map page, read-only, for a map's layers
+  const isRemoteDoc = () => !!grubShip || !!(current && typeof linkOf === 'function' && linkOf(current));
+  // another map page, read-only, for a map's layers (never on a remote or linked map)
   const mapLayer = async (name) => {
+    if (isRemoteDoc()) return null;
     const d = await bodyRead(String(name));
     return d && d.kind === 'geojson' ? d.body : null;
   };
@@ -149,6 +151,9 @@
     //  the ship has said, it is taken as kept
     const kept = k === 'geojson' && current === 'orrery/map' && keptKnown.get(current) !== false;
     const body = src.value, ed = !src.readOnly && viewingRev === null && !kept;
+    const docName = current || (grubPath ? (typeof sharedName === 'function' ? sharedName(grubPath) : grubPath) : '');
+    const docKey = wrKey();
+    const remoteDoc = isRemoteDoc();
     wrShow(true);
     const doc = { tab: activeTab, n: wrDoc, k };
     if (wr && wrFor && wrFor.tab === doc.tab && wrFor.n === doc.n && wrFor.k === k && wr.base() === body) {
@@ -168,12 +173,12 @@
     const my = wrSeq;
     Promise.all([writerReady(k), k === 'geojson' ? tileStatus() : null]).then(([LW, tiles]) => {
       if (my !== wrSeq || src.value !== body || richHere() !== k || writerSourceOn()) return;
-      const opts = { text: body, editable: ed, name: current, cur: () => src.value, onChange: writerChanged,
+      const opts = { text: body, editable: ed, name: docName, docKey, cur: () => src.value, onChange: writerChanged,
         onText: (t) => { src.value = t; edited(); flushFresh(); }, onEditEnd: () => flushFresh(),
         onRefuse: (e) => { wrSaid = true; wrWhy = 'not saved: ' + e; st(wrWhy, false); } };
       if (k === 'geojson') Object.assign(opts, { onText: mapWrite, undo: () => mapUndo(false), redo: () => mapUndo(true),
         tiles, layer: mapLayer, md: (t) => mdToHtml(String(t)), openSettings: () => latOpenSettings('maps'),
-        openPage: (n) => openPage(String(n)) });
+        openPage: remoteDoc ? null : (n) => openPage(String(n)) });
       const c = LW.mount(wrBox(k), opts);
       if (c.error) { wrFocusNext = null; wrSrc.set(wrKey(), c.error); writerApply(); } else {
         wr = c; wrFor = doc;

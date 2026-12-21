@@ -53,7 +53,7 @@
     const my = openNext(bg);
     // leaving grub mode: clear the flag or the save button would keep writing
     // to the grub while the editor shows a page
-    grubPath = null;
+    grubPath = null; grubShip = null; grubRev = null; grubUnsure = null; grubLoading = false;
     // and knowledge mode: search results and the comments inbox open pages
     // from know mode, and a stale mode routed the next save to /know-save —
     // a new memory named after the page, while the page kept its old body

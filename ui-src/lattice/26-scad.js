@@ -12,7 +12,7 @@
   // a page of another kind, and scad.js and the runtime are never asked for.
 
   let scadG = null, scadQ = false, scadLoad = null, scadLive = false;
-  const scadHere = () => mode !== 'know' && !grubPath && curFolder === null && pkind.value === 'scad';
+  const scadHere = () => mode !== 'know' && !grubLoading && curFolder === null && pkind.value === 'scad';
   //  the 3D pane covers the preview (the runtime is installed)
   const scadOn = () => scadLive && scadHere();
   const scadReady = () => (window.LatScad ? Promise.resolve(window.LatScad)
@@ -46,10 +46,12 @@
         here: scadHere,
         src: () => src,
         current: () => current,
-        name: () => current || (pname.value || '').trim() || 'untitled',
+        docKey: () => current || (grubPath ? (grubShip || '') + ':' + grubPath : ''),
+        remote: () => !!grubShip || !!(current && typeof linkOf === 'function' && linkOf(current)),
+        name: () => current || (grubPath ? (typeof sharedName === 'function' ? sharedName(grubPath) : grubPath) : (pname.value || '').trim() || 'untitled'),
         //  a page's rev in the tree, null when the tree has no such page
         revOf: (name) => { const n = nodes.find((x) => x.page && x.path === name); return n ? n.rev : null; },
-        editable: () => !src.readOnly && viewingRev === null && !!current,
+        editable: () => !src.readOnly && viewingRev === null && (!!current || !!grubPath),
         live: () => scadLive,
         setLive: (on) => { scadLive = !!on; },
         refresh: () => refreshPreview(),
