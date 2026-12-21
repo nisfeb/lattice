@@ -657,7 +657,10 @@
             if (g && g.name && g.mode && g.from) take(g.from).groups.push({ name: g.name, mode: g.mode });
           h.ancestors = [...byFolder.values()];
         } else {
-          const ancs = ancestorFolders(h.t.key);
+          // On older ships without server-provided `inherited`, skip ancestor
+          // folder inference for a sensitive single memory so excluded entries
+          // are never falsely reported as inherited.
+          const ancs = (h.t.dir === 0 && h.sensitive > 0) ? [] : ancestorFolders(h.t.key);
           h.ancestors = [];
           if (ancs.length) {
             const got = await Promise.all(ancs.map(async (anc) => {

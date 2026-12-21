@@ -555,6 +555,9 @@
       const t = activeTab;
       if (tabKey(t)) { t.back.push(tabEnc(t)); t.fwd = []; }
       retarget(t, want);
+      // Opening a blank page or memory in place (e.g. New memory / New page)
+      // leaves Read mode so the new empty document is ready to write.
+      if (!key) t.read = false;
       if (rn) t.startRn = rn;
       t.snap = null;
       tabsChanged();

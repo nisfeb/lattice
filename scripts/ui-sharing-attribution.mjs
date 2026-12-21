@@ -230,6 +230,14 @@ const json = (status, body) => ({
     await envOpen.t.openIn('page', 'notes/in-place');
     check(label + ': openIn in-place from Read tab stays in Read mode',
       envOpen.t.active().key === 'notes/in-place' && envOpen.t.active().read === true);
+    await envOpen.t.openIn('know', '');
+    check(label + ': openIn blank memory in-place from non-pinned Read tab switches to Edit',
+      envOpen.t.active().kind === 'know' && envOpen.t.active().key === '' && envOpen.t.active().read === false);
+    envOpen.t.setRead(true);
+    await envOpen.t.openIn('page', '');
+    check(label + ': openIn blank page in-place from non-pinned Read tab switches to Edit',
+      envOpen.t.active().kind === 'page' && envOpen.t.active().key === '' && envOpen.t.active().read === false);
+    envOpen.t.setRead(true);
     await envOpen.t.openIn('page', '', { newTab: true });
     check(label + ': openIn blank new page from Read tab opens in Edit mode',
       envOpen.t.active().key === '' && envOpen.t.active().read === false);
@@ -530,6 +538,27 @@ const json = (status, body) => ({
     check('legacy fallback still labels "Can edit through folder notes"',
       !!necNote && necNote.textContent === 'Can edit through folder notes',
       necNote && necNote.textContent);
+  }
+
+  // 3e. Knowledge legacy fallback: skip ancestor folder inference on sensitive memory
+  {
+    const fetched = [];
+    const env = makeShareEnv({
+      mode: 'know',
+      current: 'notes/secret',
+      knowFolder: null,
+      permGroups: [{ name: 'crew', ship: null, ships: [] }],
+      fetch: async (u) => {
+        fetched.push(u);
+        return json(200, { ships: [{ ship: '~nec', mode: 'read' }], groups: [], sensitive: 1 });
+      },
+    });
+    await env.s.knowShareShow();
+    check('legacy fallback skips ancestor folder fetch for sensitive single memory',
+      fetched.length === 1, JSON.stringify(fetched));
+    const necRow = env.els.knowhold.kids.find((r) => r.kids[0].textContent === '~nec');
+    const necNote = necRow && necRow.kids.find((k) => k.className.includes('eff-access'));
+    check('legacy fallback shows no false inherited folder access on sensitive memory', !necNote);
   }
 }
 

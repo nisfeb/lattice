@@ -2295,6 +2295,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
       const t = activeTab;
       if (tabKey(t)) { t.back.push(tabEnc(t)); t.fwd = []; }
       retarget(t, want);
+      if (!key) t.read = false;
       if (rn) t.startRn = rn;
       t.snap = null;
       tabsChanged();
@@ -10452,7 +10453,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
             if (g && g.name && g.mode && g.from) take(g.from).groups.push({ name: g.name, mode: g.mode });
           h.ancestors = [...byFolder.values()];
         } else {
-          const ancs = ancestorFolders(h.t.key);
+          const ancs = (h.t.dir === 0 && h.sensitive > 0) ? [] : ancestorFolders(h.t.key);
           h.ancestors = [];
           if (ancs.length) {
             const got = await Promise.all(ancs.map(async (anc) => {
