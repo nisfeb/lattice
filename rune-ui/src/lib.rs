@@ -923,22 +923,60 @@ fn remote_edit_confirmed_revoked(sh: &Shared, shared: &[Shared]) -> bool {
     matched && !any_edit
 }
 
+/// Resolves the full host ball path for a `published` `urb://` remote entry from a matching `s.shared` grant
+/// so upgrading `mode` from `"published"` to `"edit"` targets the real host path (not a relative `urb://` path).
+fn resolve_remote_edit_path(entry: &Shared, rem: &Shared) -> Option<String> {
+    if rem.path.starts_with('/') {
+        return Some(rem.path.clone());
+    }
+    if rem.know() {
+        if !entry.dir && entry.path.ends_with("/entry") {
+            return Some(entry.path.clone());
+        }
+        if entry.dir {
+            let rel = format!("/{}", rem.rel.trim_matches('/'));
+            return swm::know_in(entry, &rel).map(|k| k.path);
+        }
+        return None;
+    }
+    if !swm::is_dir(entry) && entry.path.starts_with('/') {
+        return Some(entry.path.clone());
+    }
+    let raw_folder = swm::folder(entry)?;
+    let folder = raw_folder.trim_start_matches('/');
+    let pname = rem.name().trim_start_matches('/');
+    let needle = format!("/page/{folder}/dir-index");
+    let prefix = entry.path.strip_suffix(&needle)?;
+    Some(format!("{prefix}/page/{pname}/code"))
+}
+
 /// Updates the active `s.remote` entry's `mode` in place from `s.shared` when grants change
 /// (e.g. a host upgrades a shared Knowledge entry or Page from Read to Edit without restarting Rune).
+/// When upgrading a Browser-opened (`mode == "published"`) entry, also resolves its full host vault path
+/// and refreshes its revision via `browse` when `rev == 0` and not currently editing.
 fn sync_remote_mode(s: &mut App) -> bool {
-    let (matched, any_edit, cur_mode) = {
+    let (matched, any_edit, cur_mode, cur_path, resolved_path) = {
         let Some(rem) = s.remote.as_ref() else { return false };
         let mut matched = false;
         let mut any_edit = false;
+        let mut resolved: Option<String> = None;
+        let mut resolved_direct = false;
         for entry in &s.shared {
             if shared_entry_matches(entry, rem) {
                 matched = true;
                 if entry.editable() {
                     any_edit = true;
+                    let is_direct = !swm::is_dir(entry);
+                    if (resolved.is_none() || (is_direct && !resolved_direct))
+                        && let Some(full) = resolve_remote_edit_path(entry, rem)
+                    {
+                        resolved = Some(full);
+                        resolved_direct = is_direct;
+                    }
                 }
             }
         }
-        (matched, any_edit, rem.mode.clone())
+        (matched, any_edit, rem.mode.clone(), rem.path.clone(), resolved)
     };
     if !matched {
         return false;
@@ -951,15 +989,37 @@ fn sync_remote_mode(s: &mut App) -> bool {
     } else {
         "read"
     };
-    if cur_mode == next {
+    if next == "edit" && !cur_path.starts_with('/') && resolved_path.is_none() {
+        // Never mark a relative `urb://` path editable without resolving its full host vault path.
         return false;
     }
-    if let Some(rem) = s.remote.as_mut() {
-        rem.mode = next.to_owned();
+    let path_changed = next == "edit" && resolved_path.as_deref().is_some_and(|p| p != cur_path);
+    if cur_mode == next && !path_changed {
+        return false;
     }
+    let updated_sh = if let Some(rem) = s.remote.as_mut() {
+        rem.mode = next.to_owned();
+        if next == "edit"
+            && let Some(full) = resolved_path
+        {
+            rem.path = full;
+        }
+        Some(rem.clone())
+    } else {
+        None
+    };
     if next == "edit" {
         // Edit access was granted live: clear any stale refusal banner.
         s.save_error = None;
+        // Refresh rev from the host when a `published` entry (`rev == 0`) was upgraded while not editing.
+        if !s.editing
+            && s.open.as_ref().is_some_and(|p| p.rev == 0)
+            && !s.remote_req.is_pending()
+            && let (Some(c), Some(sh)) = (s.conn.clone(), updated_sh)
+        {
+            s.remote_from = Some(front(s));
+            s.remote_req.request((c, sh), |(c, sh)| c.browse(&sh));
+        }
     }
     true
 }
@@ -24962,16 +25022,20 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
         seen_groups.push(h.name.as_str());
         groups = groups.child(holder(api::Holder::Group(h.name.clone()), &h.mode, best_inh(inh_groups, &h.name), format!("holder-grp-{}", h.name)));
     }
+    // a ship's own group is that ship, under Ships. A group in a group cannot be granted a memory, and one holding it has its row above
+    let holds = |name: &str| held.is_some_and(|i| i.groups.iter().any(|h| h.name == name));
+    let in_assignable_groups = |name: &str| {
+        s.groups.iter().any(|g| g.name == name && g.name != "public" && g.ship.is_none() && !g.name.contains('/') && !holds(&g.name))
+    };
+    // Inherited-only groups not listed in `s.groups` render here; groups in `s.groups` render below with Read/Edit buttons + inherited label.
     for h in inh_groups {
-        if !seen_groups.contains(&h.name.as_str()) {
+        if !seen_groups.contains(&h.name.as_str()) && !in_assignable_groups(&h.name) {
             seen_groups.push(h.name.as_str());
             if let Some(inh) = best_inh(inh_groups, &h.name) {
                 groups = groups.child(inh_only_holder(&h.name, inh, format!("holder-grp-{}", h.name)));
             }
         }
     }
-    // a ship's own group is that ship, under Ships. A group in a group cannot be granted a memory, and one holding it has its row above
-    let holds = |name: &str| held.is_some_and(|i| i.groups.iter().any(|h| h.name == name));
     for g in s.groups.iter().filter(|g| g.name != "public" && g.ship.is_none() && !g.name.contains('/') && !holds(&g.name)) {
         let mut name_col = col().gap(1.0).grow(1.0).min_w(0.0).child(text(g.name.clone()).font(k.ty.ui).color(c.text_base).truncate().min_w(0.0));
         if let Some(inh) = best_inh(inh_groups, &g.name) {
@@ -40837,6 +40901,45 @@ mod tests {
         sp.shared = vec![Shared { mode: "edit".into(), ..page_ro }];
         assert!(sync_remote_mode(&mut sp));
         assert_eq!(sp.remote.as_ref().map(|r| r.mode.as_str()), Some("edit"));
+
+        // Browser-opened (`mode == "published"`, relative path, `rev == 0`) Knowledge entry resolves its full vault path
+        // and triggers a host rev refresh when upgraded to Edit.
+        let mut sb_k = sample("welcome");
+        sb_k.conn = Some(Conn { url: "http://127.0.0.1:9".into(), cookie: "urbauth-~zod=0v1".into() });
+        let pub_know = Shared {
+            host: "~nec".into(),
+            path: "team/guide".into(),
+            mode: "published".into(),
+            kind: "know".into(),
+            rel: "/team/guide".into(),
+            dir: false,
+            ..Shared::default()
+        };
+        show_remote(&mut sb_k, pub_know, Page { name: "~nec/team/guide".into(), kind: "md".into(), body: "# Guide\n".into(), rev: 0 });
+        sb_k.shared = vec![Shared {
+            host: "~nec".into(),
+            path: "/apps/lattice/know/vault/team/dir-index".into(),
+            mode: "edit".into(),
+            kind: "know".into(),
+            rel: "/team".into(),
+            dir: true,
+            ..Shared::default()
+        }];
+        assert!(sync_remote_mode(&mut sb_k));
+        let upgraded_k = sb_k.remote.as_ref().unwrap();
+        assert_eq!(upgraded_k.mode, "edit");
+        assert_eq!(upgraded_k.path, "/apps/lattice/know/vault/team/guide/entry");
+        assert!(sb_k.remote_req.is_pending(), "rev == 0 published -> edit upgrade must trigger browse refresh");
+
+        // Browser-opened (`mode == "published"`) folder-shared Page resolves `<base>/page/<name>/code`.
+        let mut sb_p = sample("welcome");
+        let pub_page = Shared { host: "~nec".into(), path: "notes/plan".into(), mode: "published".into(), ..Shared::default() };
+        show_remote(&mut sb_p, pub_page, Page { name: "~nec/notes/plan".into(), kind: "md".into(), body: "hi".into(), rev: 0 });
+        sb_p.shared = vec![Shared { host: "~nec".into(), path: "/apps/lattice/page/notes/dir-index".into(), mode: "edit".into(), ..Shared::default() }];
+        assert!(sync_remote_mode(&mut sb_p));
+        let upgraded_p = sb_p.remote.as_ref().unwrap();
+        assert_eq!(upgraded_p.mode, "edit");
+        assert_eq!(upgraded_p.path, "/apps/lattice/page/notes/plan/code");
     }
 
     #[test]
@@ -41020,10 +41123,20 @@ mod tests {
             "group row must label inherited folder edit beside direct Read button"
         );
 
-        // 2. Knowledge Share dialog shows inherited folder access beside direct grants.
+        // 2. Knowledge Share dialog shows inherited folder access beside direct grants without duplicating groups in `s.groups`.
         let mut sk = sample("welcome");
         sk.memory = true;
         sk.sharing = true;
+        sk.groups = vec![api::Group {
+            name: "editors".into(),
+            ships: vec!["~nec".into()],
+            peek: Vec::new(),
+            make: Vec::new(),
+            poke: Vec::new(),
+            opaque: 0,
+            ship: None,
+            v: 2,
+        }];
         sk.kshare = Some(KShare {
             key: "/team/note".into(),
             dir: false,
@@ -41036,7 +41149,10 @@ mod tests {
                         api::KnowInheritedHolder { name: "~nec".into(), mode: "edit".into(), from: "/team".into() },
                         api::KnowInheritedHolder { name: "~bus".into(), mode: "read".into(), from: "/team".into() },
                     ],
-                    groups: Vec::new(),
+                    groups: vec![
+                        api::KnowInheritedHolder { name: "editors".into(), mode: "edit".into(), from: "/team".into() },
+                        api::KnowInheritedHolder { name: "external-group".into(), mode: "read".into(), from: "/team".into() },
+                    ],
                 },
             }),
             ask: None,
@@ -41049,6 +41165,12 @@ mod tests {
         assert!(kels.iter().any(|e| e.text.as_deref() == Some("Can read through folder team")));
         assert!(kels.iter().any(|e| e.key.as_deref() == Some("ungrant-~nec")), "direct grant keeps Remove");
         assert!(!kels.iter().any(|e| e.key.as_deref() == Some("ungrant-~bus")), "inherited-only holder has no Remove");
+        // Group in `s.groups` with inherited folder grant renders once (with Read/Edit buttons + inherited label), not duplicated.
+        assert!(kels.iter().any(|e| e.key.as_deref() == Some("grp-editors")));
+        assert!(kels.iter().any(|e| e.key.as_deref() == Some("grp-inherited-editors") && e.text.as_deref() == Some("Can edit through folder team")));
+        assert!(!kels.iter().any(|e| e.key.as_deref() == Some("holder-grp-editors")), "must not duplicate group present in s.groups");
+        // Inherited group absent from `s.groups` still renders as inherited-only holder.
+        assert!(kels.iter().any(|e| e.key.as_deref() == Some("holder-grp-external-group")));
 
         // 3. History pane displays writer & op metadata and stays clean on legacy revisions.
         let mut sh = sample("welcome");
