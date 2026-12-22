@@ -292,7 +292,8 @@ export const PUB_S3_MAX_BYTES = 500 * 1024 * 1024;
 
 export function pubS3TimeoutMs(size) {
   const n = typeof size === 'number' && Number.isFinite(size) && size > 0 ? size : 0;
-  return Math.min(3500000, Math.max(120000, Math.ceil(n / 102400) * 1000));
+  // Budget ~25 KiB/s with a 4-hour ceiling so slow uplinks can upload large podcast episodes.
+  return Math.min(14400000, Math.max(120000, Math.ceil(n / 25600) * 1000));
 }
 
 export async function uploadBlobToS3(blob, filename, s3cfg, opts = {}) {

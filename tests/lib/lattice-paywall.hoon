@@ -212,4 +212,38 @@
     (expect !>(?=(~ (find "wh1" (trip st)))))
     (expect !>(!(takes-bitcoin:lpw p.r4)))
   ==
+++  test-client-bucket-key-proxy-and-ipv6
+  =/  k-v4=@t    (client-bucket-key:lpw [%ipv4 .203.0.113.5] ~)
+  =/  k-loop=@t  (client-bucket-key:lpw [%ipv4 .127.0.0.1] ~)
+  =/  k-real=@t
+    (client-bucket-key:lpw [%ipv4 .127.0.0.1] ~[['X-Real-IP' '203.0.113.5']])
+  ::  Rightmost X-Forwarded-For entry wins over attacker-supplied leftmost entry
+  =/  k-xff-a=@t
+    (client-bucket-key:lpw [%ipv4 .127.0.0.1] ~[['X-Forwarded-For' '198.51.100.1, 203.0.113.5']])
+  =/  k-xff-b=@t
+    (client-bucket-key:lpw [%ipv6 `@is`1] ~[['x-forwarded-for' '198.51.100.99, 203.0.113.5']])
+  ::  Two IPv6 hosts in the same /64 prefix map to the same bucket; different /64 differs
+  =/  k-v6-a=@t
+    (client-bucket-key:lpw [%ipv6 .2001.db8.0.1.0.0.0.1] ~)
+  =/  k-v6-b=@t
+    (client-bucket-key:lpw [%ipv6 .2001.db8.0.1.ffff.ffff.ffff.fffe] ~)
+  =/  k-v6-c=@t
+    (client-bucket-key:lpw [%ipv6 .2001.db8.0.2.0.0.0.1] ~)
+  =/  k-v6-hdr=@t
+    (client-bucket-key:lpw [%ipv4 .127.0.0.1] ~[['x-real-ip' '[2001:db8:0:1::42]:54321']])
+  ::  IPv4-mapped IPv6 ::ffff:203.0.113.5 matches direct IPv4 203.0.113.5
+  =/  k-v4m=@t
+    (client-bucket-key:lpw [%ipv4 .127.0.0.1] ~[['x-real-ip' '::ffff:203.0.113.5']])
+  ;:  weld
+    (expect !>(!=('' k-v4)))
+    (expect-eq !>('') !>(k-loop))
+    (expect-eq !>(k-v4) !>(k-real))
+    (expect-eq !>(k-v4) !>(k-xff-a))
+    (expect-eq !>(k-v4) !>(k-xff-b))
+    (expect !>(!=('' k-v6-a)))
+    (expect-eq !>(k-v6-a) !>(k-v6-b))
+    (expect !>(!=(k-v6-a k-v6-c)))
+    (expect-eq !>(k-v6-a) !>(k-v6-hdr))
+    (expect-eq !>(k-v4) !>(k-v4m))
+  ==
 --

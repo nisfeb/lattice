@@ -986,6 +986,14 @@ check('app.hoon bundles ai.js, serves /app/ai.js immutably with ?h=, covers shel
   && appHoon.includes("=(%'ai.js' nam)")
   && appHoon.includes('skj aij tbj')
   && appHoon.includes('"/apps/lattice/app/ai.js"'));
+check('95a-ai.js checks unknown page sensitivity live and fails closed',
+  aiHookSrc.includes('sensitiveUnknown: sensUnknown')
+  && aiHookSrc.includes('/page-sensitive?name=')
+  && aiHookSrc.includes('checkSensitive: aiCheckSensitive'));
+check('ai.js awaits checkSensitive when sensitiveUnknown and flags streams ending without done',
+  aiSrc.includes('ctx.sensitiveUnknown')
+  && aiSrc.includes('host.checkSensitive')
+  && aiSrc.includes('The assistant stream ended early before completion.'));
 check('no browser-native alert/confirm/prompt dialogs in AI chat files',
   !/\b(?:alert|confirm|prompt)\s*\(/.test(aiSrc) && !/\b(?:alert|confirm|prompt)\s*\(/.test(aiHookSrc));
 check('no em-dashes in new AI chat files',

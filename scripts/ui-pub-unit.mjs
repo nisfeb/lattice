@@ -723,8 +723,8 @@ await test('loadS3Config, MIME/kind checks, and uploadBlobToS3 error handling', 
   assert.equal(parseS3Config({ configuration: { currentBucket: 'b' } }).region, 'us-east-1');
 
   assert.equal(pubS3TimeoutMs(1024), 120000);
-  assert.equal(pubS3TimeoutMs(200 * 1024 * 1024), 2048000);
-  assert.equal(pubS3TimeoutMs(1024 * 1024 * 1024), 3500000);
+  assert.equal(pubS3TimeoutMs(200 * 1024 * 1024), 8192000);
+  assert.equal(pubS3TimeoutMs(1024 * 1024 * 1024), 14400000);
   assert.equal(pubS3MimeOf('track.mp3', 'audio/mp3'), 'audio/mpeg');
   assert.equal(pubS3MimeOf('track.m4a', ''), 'audio/mp4');
   assert.equal(pubS3MediaKind('svg', 'image/svg+xml'), 'file', 'SVG blocked from public S3 image uploads');

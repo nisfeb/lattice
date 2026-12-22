@@ -1146,13 +1146,13 @@ async function runPublish(overrideVisibility) {
   };
   const pwValid = validatePaywallDraft(pwDraft);
   let paywallArg = null;
-  let skippedInvalidDraftPw = false;
+  let skippedInvalidDraftPwErr = '';
   if (pwValid.ok) {
     paywallArg = pwValid.config;
   } else if (vis === 'private') {
-    // Let creators save a private draft even with an unfinished paywall price,
+    // Let creators save a private draft even with an unfinished paywall config,
     // without touching or marking the server paywall state as synced.
-    skippedInvalidDraftPw = true;
+    skippedInvalidDraftPwErr = pwValid.error || 'Paywall settings were not saved.';
   } else {
     c.error = pwValid.error;
     renderMain();
@@ -1190,14 +1190,14 @@ async function runPublish(overrideVisibility) {
     c.visibility = result.visibility;
     c.initialVisibility = result.visibility;
     c.initialComments = c.allowComments;
-    if (result.paywall && !result.paywallWarning && !skippedInvalidDraftPw) {
+    if (result.paywall && !result.paywallWarning && !skippedInvalidDraftPwErr) {
       c.initialPaywall = result.paywall;
     }
     c.baseRev = result.rev;
     c.dirty = false;
     c.publishedResult = result;
-    if (skippedInvalidDraftPw) {
-      showToast('Draft saved (finish entering a valid Bitcoin paywall price before publishing).', 'info');
+    if (skippedInvalidDraftPwErr) {
+      showToast(`Draft saved (paywall not updated: ${skippedInvalidDraftPwErr})`, 'info');
     } else if (result.paywallWarning) {
       showToast(`Post saved, but paywall warning: ${result.paywallWarning}`, 'error');
     } else if (result.commentsWarning) {

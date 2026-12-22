@@ -5987,6 +5987,9 @@
     =/  res=(each (map @t @t) @t)  (merge-config:lpw old (req-body req))
     ?:  ?=(%| -.res)  (send-err eyre-id 400 p.res)
     ;<  ~  bind:m  (put-file (rf up /paywall %config) [/ %noun] [%1 p.res])
+    ;<  ~  bind:m
+      ?:  =((~(gut by old) 'site' '') (~(gut by p.res) 'site' ''))  (pure:m ~)
+      (poke-eval [%paywall-repub-stubs ~])
     (send-json eyre-id (config-status-json:lpw p.res))
       [%'GET' %'page-paywall']
     ?^  key  (send-err eyre-id 403 'outside this key\'s scope')
@@ -10920,6 +10923,14 @@
     ;<  pen=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up u.tok.act)
     ?:  |(?=(~ pen) &(settled.u.pen paid.u.pen))  (pure:m ~)
     (put-file (rf up /paywall/pending u.tok.act) [/ %noun] [%1 u.pen(paid &, settled &, at now)])
+      %paywall-repub-stubs
+    ;<  sn=view:nexus  bind:m  (peek:fio (rv root /page) ~)
+    ?.  ?=([%ball *] sn)  (pure:m ~)
+    =/  pages=(list [pax=path mode=share-mode:le])  (paywalled-rels ball.sn ~)
+    |-  ^-  form:m
+    ?~  pages  (pure:m ~)
+    ;<  ~  bind:m  (apply-share root now pax.i.pages mode.i.pages |)
+    $(pages t.pages)
       %reins-sheets-set
     (apply-reins-sheets-set root seen.act watches.act)
       %reins-sheet-create
@@ -21252,12 +21263,13 @@
 ++  paywall-client-key
   |=  req=inbound-request:eyre
   ^-  @t
-  ::  Skip per-client throttling for loopback addresses (reverse proxy / local
-  ::  dev) so proxied buyers do not share a single client bucket.
-  ?-  -.address.req
-    %ipv4  ?:(=(.127.0.0.1 +.address.req) '' (crip (hex-16:lpw (shax (jam address.req)))))
-    %ipv6  ?:(=(1 +.address.req) '' (crip (hex-16:lpw (shax (jam address.req)))))
-  ==
+  ::  Key per-client checkout rate limits by remote IP (IPv6 bucketed by /64).
+  ::  For native eyre client-IP forwarding behind nginx, set (overwrite, do not
+  ::  append, since eyre trusts the first element):
+  ::    proxy_set_header Forwarded "for=$remote_addr;proto=$scheme";
+  ::  When eyre still sees a loopback peer, +client-bucket-key falls back to
+  ::  X-Real-IP and then the rightmost X-Forwarded-For entry.
+  (client-bucket-key:lpw address.req header-list.request.req)
 ++  paywall-checkout-cookie-hdr
   |=  [pid=@uv pax=path tok=@ta cfg=(map @t @t) req=inbound-request:eyre]
   ^-  @t
@@ -25302,6 +25314,21 @@
   ?:  ?=(%private (fils-share fils))  kids
   ?:  (active:lpw (fils-paywall fils))  kids
   [rel kids]
+::  +paywalled-rels: every non-private page with an active paywall, so a
+::  site URL change in /paywall-settings can refresh their /pub/vault stubs.
+++  paywalled-rels
+  |=  [b=ball:tarball rel=path]
+  ^-  (list [pax=path mode=share-mode:le])
+  =/  fils  ?~(fil.b ~ contents.u.fil.b)
+  =/  kids=(list [pax=path mode=share-mode:le])
+    %-  zing
+    %+  turn  ~(tap by dir.b)
+    |=([nom=@ta kb=ball:tarball] (paywalled-rels kb (snoc rel nom)))
+  ?.  (~(has by fils) %code)  kids
+  =/  sm=share-mode:le  (fils-share fils)
+  ?:  ?=(%private sm)  kids
+  ?.  (active:lpw (fils-paywall fils))  kids
+  [[rel sm] kids]
 ::  +ball-fils: the grubs of the dir at `rel` under a peeked ball, ~ when
 ::  there is none. Pure: a walk holding the ball reads a page from it
 ::  without a dart.

@@ -799,6 +799,7 @@
 
     var turns = [];
     var busy = false;
+    var preflight = false;
     var reqSeq = 0;
     var activeAbort = null;
     var activeReader = null;
@@ -1453,7 +1454,7 @@
 
     async function sendPrompt(rawText) {
       var text = String(rawText == null ? '' : rawText).trim();
-      if (!text || busy) return false;
+      if (!text || busy || preflight) return false;
       if (!fetchFn) return false;
       if (utf8Bytes(text) > MAX_PROMPT_BYTES) {
         if (host.st) host.st('message exceeds ' + MAX_PROMPT_BYTES + ' bytes, shorten before sending', false);
@@ -1464,26 +1465,53 @@
       var ctx = getDocCtx({ sync: true });
       var sendIncludeDoc = includeDoc;
       var curDocKey = docKeyOf(ctx);
-      var isSensDoc = !!(sendIncludeDoc && ctx.hasDoc && (ctx.sensitive || ctx.ship));
+      var resolvedSens = !!ctx.sensitive;
+      var isSensDoc = false;
 
-      if (isSensDoc && !approvedSensitiveKeys[curDocKey]) {
-        var approvedForKey = curDocKey;
-        var why = ctx.sensitive
-          ? ('"' + (ctx.title || ctx.path || 'This document') + '" is marked sensitive.')
-          : ('"' + (ctx.title || ctx.path || 'This document') + '" is hosted on remote ship ' + ctx.ship + '.');
-        var approved = typeof host.askConfirm === 'function'
-          ? await host.askConfirm(why + ' Send its content to the AI provider?', 'Send with doc')
-          : false;
-        if (!approved) return false;
-        if (busy) return false;
-        ctx = getDocCtx({ sync: true });
-        curDocKey = docKeyOf(ctx);
-        if (curDocKey !== approvedForKey) {
-          if (host.st) host.st('active document changed while confirming, send cancelled', false);
-          return false;
+      preflight = true;
+      try {
+        if (sendIncludeDoc && ctx.hasDoc && ctx.mode === 'page' && !resolvedSens && ctx.sensitiveUnknown && !approvedSensitiveKeys[curDocKey]) {
+          var checkedForKey = curDocKey;
+          if (typeof host.checkSensitive === 'function') {
+            try { resolvedSens = !!(await host.checkSensitive(ctx.path)); }
+            catch (_) { resolvedSens = true; }
+            if (busy) return false;
+            ctx = getDocCtx({ sync: true });
+            curDocKey = docKeyOf(ctx);
+            if (curDocKey !== checkedForKey) {
+              if (host.st) host.st('active document changed while checking sensitivity, send cancelled', false);
+              return false;
+            }
+            if (ctx.sensitive) resolvedSens = true;
+          } else {
+            // Fail closed if page sensitivity is unknown and no live check is wired.
+            resolvedSens = true;
+          }
         }
-        approvedSensitiveKeys[approvedForKey] = true;
-        isSensDoc = !!(sendIncludeDoc && ctx.hasDoc && (ctx.sensitive || ctx.ship));
+
+        isSensDoc = !!(sendIncludeDoc && ctx.hasDoc && (resolvedSens || ctx.ship));
+
+        if (isSensDoc && !approvedSensitiveKeys[curDocKey]) {
+          var approvedForKey = curDocKey;
+          var why = resolvedSens
+            ? ('"' + (ctx.title || ctx.path || 'This document') + '" is marked sensitive.')
+            : ('"' + (ctx.title || ctx.path || 'This document') + '" is hosted on remote ship ' + ctx.ship + '.');
+          var approved = typeof host.askConfirm === 'function'
+            ? await host.askConfirm(why + ' Send its content to the AI provider?', 'Send with doc')
+            : false;
+          if (!approved) return false;
+          if (busy) return false;
+          ctx = getDocCtx({ sync: true });
+          curDocKey = docKeyOf(ctx);
+          if (curDocKey !== approvedForKey) {
+            if (host.st) host.st('active document changed while confirming, send cancelled', false);
+            return false;
+          }
+          approvedSensitiveKeys[approvedForKey] = true;
+          isSensDoc = !!(sendIncludeDoc && ctx.hasDoc && (resolvedSens || ctx.sensitive || ctx.ship));
+        }
+      } finally {
+        preflight = false;
       }
 
       var prior = turns.slice();
@@ -1664,8 +1692,13 @@
                 }
               }
               if (!finished && seq === reqSeq) {
-                if (aiTurn.content) finishOk(aiTurn.content, lastModel, lastTrunc, lastUsage);
-                else finishErr('The assistant stream ended before returning an answer.', false);
+                if (aiTurn.content) {
+                  if (lastModel) aiTurn.model = lastModel;
+                  aiTurn.truncated = true;
+                  finishErr('The assistant stream ended early before completion.', false);
+                } else {
+                  finishErr('The assistant stream ended before returning an answer.', false);
+                }
               }
               return;
             }

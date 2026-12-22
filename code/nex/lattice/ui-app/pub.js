@@ -288,7 +288,7 @@ const PUB_S3_MAX_BYTES = 500 * 1024 * 1024;
 
 function pubS3TimeoutMs(size) {
   const n = typeof size === 'number' && Number.isFinite(size) && size > 0 ? size : 0;
-  return Math.min(3500000, Math.max(120000, Math.ceil(n / 102400) * 1000));
+  return Math.min(14400000, Math.max(120000, Math.ceil(n / 25600) * 1000));
 }
 
 async function uploadBlobToS3(blob, filename, s3cfg, opts = {}) {
@@ -2622,11 +2622,11 @@ async function runPublish(overrideVisibility) {
   };
   const pwValid = validatePaywallDraft(pwDraft);
   let paywallArg = null;
-  let skippedInvalidDraftPw = false;
+  let skippedInvalidDraftPwErr = '';
   if (pwValid.ok) {
     paywallArg = pwValid.config;
   } else if (vis === 'private') {
-    skippedInvalidDraftPw = true;
+    skippedInvalidDraftPwErr = pwValid.error || 'Paywall settings were not saved.';
   } else {
     c.error = pwValid.error;
     renderMain();
@@ -2664,14 +2664,14 @@ async function runPublish(overrideVisibility) {
     c.visibility = result.visibility;
     c.initialVisibility = result.visibility;
     c.initialComments = c.allowComments;
-    if (result.paywall && !result.paywallWarning && !skippedInvalidDraftPw) {
+    if (result.paywall && !result.paywallWarning && !skippedInvalidDraftPwErr) {
       c.initialPaywall = result.paywall;
     }
     c.baseRev = result.rev;
     c.dirty = false;
     c.publishedResult = result;
-    if (skippedInvalidDraftPw) {
-      showToast('Draft saved (finish entering a valid Bitcoin paywall price before publishing).', 'info');
+    if (skippedInvalidDraftPwErr) {
+      showToast(`Draft saved (paywall not updated: ${skippedInvalidDraftPwErr})`, 'info');
     } else if (result.paywallWarning) {
       showToast(`Post saved, but paywall warning: ${result.paywallWarning}`, 'error');
     } else if (result.commentsWarning) {

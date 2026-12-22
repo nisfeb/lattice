@@ -564,4 +564,205 @@
   =.  next  ?:(=('' final-h) (~(del by next) 'btcpay-hook') (~(put by next) 'btcpay-hook' final-h))
   =.  next  ?:(=('' site) (~(del by next) 'site') (~(put by next) 'site' site))
   [%& next]
+::  +parse-ipv4: parse dotted-quad IPv4 tape ("a.b.c.d") into @if.
+::
+++  parse-ipv4
+  |=  t=tape
+  ^-  (unit @if)
+  =/  parts=(list tape)  (split-sep t '.')
+  ?.  =(4 (lent parts))  ~
+  =/  octs=(list (unit @ud))
+    %+  turn  parts
+    |=  p=tape
+    ^-  (unit @ud)
+    ?:  |(=(~ p) (gth (lent p) 3))  ~
+    =/  v=(unit @ud)  (rush (crip p) dem)
+    ?~(v ~ ?:(|(=(0 (lent p)) (gth u.v 255)) ~ v))
+  =/  ok=(list @ud)  (murn octs same)
+  ?.  =(4 (lent ok))  ~
+  ?.  ?=([@ @ @ @ ~] ok)  ~
+  ``@if`(add (lsh [3 3] i.ok) (add (lsh [3 2] i.t.ok) (add (lsh [3 1] i.t.t.ok) i.t.t.t.ok)))
+::  +split-sep: split a tape on a single ASCII separator character.
+::
+++  split-sep
+  |=  [t=tape sep=@tD]
+  ^-  (list tape)
+  =/  cur=tape  ~
+  =/  out=(list tape)  ~
+  |-
+  ?~  t  (flop [(flop cur) out])
+  ?:  =(sep i.t)
+    $(t t.t, cur ~, out [(flop cur) out])
+  $(t t.t, cur [i.t cur])
+::  +parse-hex16: parse 1..4 ASCII hex digits into a 16-bit @ud.
+::
+++  parse-hex16
+  |=  t=tape
+  ^-  (unit @ud)
+  ?:  |(=(~ t) (gth (lent t) 4))  ~
+  =/  acc=@ud  0
+  |-
+  ?~  t  `acc
+  =/  c=@tD  i.t
+  =/  d=(unit @ud)
+    ?:  &((gte c '0') (lte c '9'))  `(sub c '0')
+    ?:  &((gte c 'a') (lte c 'f'))  `(add 10 (sub c 'a'))
+    ?:  &((gte c 'A') (lte c 'F'))  `(add 10 (sub c 'A'))
+    ~
+  ?~  d  ~
+  $(t t.t, acc (add (mul acc 16) u.d))
+::  +parse-ipv6: parse an RFC 4291 IPv6 literal (with optional :: compression
+::  and optional trailing IPv4 dotted quad) into @is.
+::
+++  parse-ipv6
+  |=  t=tape
+  ^-  (unit @is)
+  ?~  t  ~
+  =/  raw=(list tape)  (split-sep t ':')
+  ::  Handle IPv4-embedded suffix (e.g. ::ffff:203.0.113.5).
+  =/  expanded=(unit (list tape))
+    =/  rev=(list tape)  (flop raw)
+    ?~  rev  ~
+    ?~  (find "." i.rev)  `raw
+    =/  v4=(unit @if)  (parse-ipv4 i.rev)
+    ?~  v4  ~
+    =/  hi=tape  (hex-4 (rsh [4 1] u.v4))
+    =/  lo=tape  (hex-4 (end [4 1] u.v4))
+    `(weld (flop t.rev) ~[hi lo])
+  ?~  expanded  ~
+  =/  segs=(list tape)  u.expanded
+  =/  empty-seg=(list tape)  ~[""]
+  ::  Locate optional :: compression (at most one).
+  =/  cut=(unit [left=(list tape) right=(list tape)])
+    ?:  ?=([~ ~ *] segs)
+      ::  Leading "::" (either "::" alone or "::rest").
+      =/  rest=(list tape)  t.t.segs
+      ?:  ?=([~ ~] rest)  `[~ ~]
+      ?^  (find empty-seg rest)  ~
+      `[~ rest]
+    =/  idx=(unit @ud)  (find empty-seg segs)
+    ?~  idx  ~
+    =/  l=(list tape)  (scag u.idx segs)
+    =/  r=(list tape)  (slag +(u.idx) segs)
+    ?:  ?=([~ ~] r)  `[l ~]
+    ?^  (find empty-seg r)  ~
+    `[l r]
+  =/  groups=(unit (list @ud))
+    ?^  cut
+      =/  ls=(list @ud)  (murn left.u.cut parse-hex16)
+      =/  rs=(list @ud)  (murn right.u.cut parse-hex16)
+      ?.  &(=((lent ls) (lent left.u.cut)) =((lent rs) (lent right.u.cut)))  ~
+      =/  tot=@ud  (add (lent ls) (lent rs))
+      ?.  (lth tot 8)  ~
+      `(weld ls (weld (reap (sub 8 tot) 0) rs))
+    ?.  =(8 (lent segs))  ~
+    =/  gs=(list @ud)  (murn segs parse-hex16)
+    ?.  =(8 (lent gs))  ~
+    `gs
+  ?~  groups  ~
+  ``@is`(roll u.groups |=([g=@ud acc=@ud] (add (lsh [4 1] acc) g)))
+::  +hex-4: render a 16-bit value as 1..4 lowercase hex digits.
+::
+++  hex-4
+  |=  v=@ud
+  ^-  tape
+  =/  h=tape  "0123456789abcdef"
+  :~  (snag (end [2 1] (rsh [2 3] v)) h)
+      (snag (end [2 1] (rsh [2 2] v)) h)
+      (snag (end [2 1] (rsh [2 1] v)) h)
+      (snag (end [2 1] v) h)
+  ==
+::  +parse-ip-text: parse an IP literal from X-Real-IP or X-Forwarded-For,
+::  stripping whitespace, quotes, [brackets]:port, a.b.c.d:port, or %zone.
+::
+++  parse-ip-text
+  |=  raw=@t
+  ^-  (unit address:eyre)
+  =/  t=tape  (trim-ws (trip raw))
+  =?  t  &((gte (lent t) 2) =('"' (snag 0 t)) =('"' (rear `tape`t)))
+    (scag (sub (lent t) 2) (slag 1 t))
+  =.  t  (trim-ws t)
+  ?:  =(~ t)  ~
+  ::  Bracketed IPv6 "[...]" with optional ":port".
+  ?:  ?=([%'[' *] t)
+    =/  cl=(unit @ud)  (find "]" t.t)
+    ?~  cl  ~
+    =/  inner=tape  (scag u.cl t.t)
+    =/  pct=(unit @ud)  (find "%" inner)
+    =?  inner  ?=(^ pct)  (scag u.pct inner)
+    (bind (parse-ipv6 inner) |=(ip=@is [%ipv6 ip]))
+  =/  pct=(unit @ud)  (find "%" t)
+  =?  t  ?=(^ pct)  (scag u.pct t)
+  ::  Single colon implies IPv4:port; multiple colons implies IPv6.
+  =/  colons=(list @ud)  (fand ":" t)
+  ?:  (gth (lent colons) 1)
+    (bind (parse-ipv6 t) |=(ip=@is [%ipv6 ip]))
+  =?  t  ?=([@ ~] colons)  (scag i.colons t)
+  (bind (parse-ipv4 t) |=(ip=@if [%ipv4 ip]))
+::  +addr-bucket: map an IP address to a rate-limit bucket, returning ~ for
+::  loopback/unspecified addresses. IPv6 addresses bucket by their /64 prefix
+::  (except IPv4-mapped ::ffff:a.b.c.d, which extracts the IPv4 address).
+::
+++  addr-bucket
+  |=  addr=address:eyre
+  ^-  (unit $%([%v4 @ud] [%v6 @ud]))
+  ?-  -.addr
+      %ipv4
+    ?:  |(=(0 +.addr) =(127 (rsh [3 3] +.addr)))  ~
+    `[%v4 `@ud`+.addr]
+      %ipv6
+    ?:  |(=(0 +.addr) =(1 +.addr))  ~
+    ?:  =(0xffff (rsh [5 1] +.addr))
+      =/  v4=@ud  (end [5 1] +.addr)
+      ?:  |(=(0 v4) =(127 (rsh [3 3] v4)))  ~
+      `[%v4 v4]
+    `[%v6 (rsh [6 1] +.addr)]
+  ==
+::  +header-last: value of the last header matching lowercase name `want`.
+::
+++  header-last
+  |=  [headers=header-list:http want=tape]
+  ^-  (unit @t)
+  =/  found=(unit @t)  ~
+  |-
+  ?~  headers  found
+  =/  nm=tape  (cass (trip key.i.headers))
+  $(headers t.headers, found ?:(=(want nm) `value.i.headers found))
+::  +rightmost-xff: rightmost non-empty comma-separated token from
+::  X-Forwarded-For (appended by the trusted reverse proxy, never leftmost).
+::
+++  rightmost-xff
+  |=  val=@t
+  ^-  (unit @t)
+  =/  parts=(list tape)  (flop (split-sep (trip val) ','))
+  |-
+  ?~  parts  ~
+  =/  tr=tape  (trim-ws i.parts)
+  ?~(tr $(parts t.parts) `(crip tr))
+::  +client-bucket-key: per-client rate-limit hash for checkout throttling.
+::  Uses address.req when non-loopback (bucketing IPv6 by /64). When the
+::  direct peer is loopback (reverse proxy without RFC 7239 Forwarded), falls
+::  back to X-Real-IP, then the rightmost X-Forwarded-For entry. Returns ''
+::  only when no non-loopback IP is available.
+::
+++  client-bucket-key
+  |=  [addr=address:eyre headers=header-list:http]
+  ^-  @t
+  =/  direct=(unit $%([%v4 @ud] [%v6 @ud]))  (addr-bucket addr)
+  ?^  direct  (crip (hex-16 (shax (jam u.direct))))
+  =/  from-real=(unit $%([%v4 @ud] [%v6 @ud]))
+    =/  h=(unit @t)  (header-last headers "x-real-ip")
+    ?~  h  ~
+    =/  p=(unit address:eyre)  (parse-ip-text u.h)
+    ?~(p ~ (addr-bucket u.p))
+  ?^  from-real  (crip (hex-16 (shax (jam u.from-real))))
+  =/  from-xff=(unit $%([%v4 @ud] [%v6 @ud]))
+    =/  h=(unit @t)  (header-last headers "x-forwarded-for")
+    ?~  h  ~
+    =/  tok=(unit @t)  (rightmost-xff u.h)
+    ?~  tok  ~
+    =/  p=(unit address:eyre)  (parse-ip-text u.tok)
+    ?~(p ~ (addr-bucket u.p))
+  ?~  from-xff  ''
+  (crip (hex-16 (shax (jam u.from-xff))))
 --

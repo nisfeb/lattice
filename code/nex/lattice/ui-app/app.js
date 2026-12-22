@@ -14,7 +14,7 @@ const PDF_H = '0vsfmrl.oc0ab.tuss5.vl8kv.smcmm';
 // and skills.js's (95s-skills.js)
 const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
 // and ai.js's (95a-ai.js)
-const AI_H = '0v4nva6.37u8h.0veqk.hl2jo.9bjh9';
+const AI_H = '0v1.cs4lc.1gglv.tt16t.0n3ch.h7g38';
 
 // ── src/00-framed.js ──────────────────────────────────────────────────────
   if (window.top !== window) {
@@ -15036,14 +15036,32 @@ const AI_H = '0v4nva6.37u8h.0veqk.hl2jo.9bjh9';
       const a = Math.min(src.selectionStart, src.selectionEnd), b = Math.max(src.selectionStart, src.selectionEnd);
       if (b > a) selection = { start: a, end: b, text: raw.slice(a, b) };
     }
+    const sensUnknown = !isGrub && !isKnow && !!current && !sensKnown.has(current);
     const sensitive = !!(current && sensKnown.get(current) === true)
       || (isKnow && typeof knowFront === 'function' && knowFront(raw).meta.some(([k, v]) => k === 'sensitive' && /^(true|yes|1)$/i.test(v)));
     return {
       hasDoc: true, mode: isGrub ? 'grub' : isKnow ? 'know' : 'page', tabId,
       path, title, kind, kindLabel: docTypeLabel(kind), content, rawContent: raw,
       selection, editable, editableReason, isRich: visualRich, sensitive,
+      sensitiveUnknown: sensUnknown,
       revision: isRev(curRev) ? curRev : null, ship: grubShip || null,
     };
+  }
+
+  async function aiCheckSensitive(path) {
+    if (!path) return false;
+    if (sensKnown.has(path)) return sensKnown.get(path) === true;
+    const gen = sensGen;
+    try {
+      const r = await fetch(api + '/page-sensitive?name=' + encodeURIComponent(path));
+      if (!r.ok) return true;
+      const d = await r.json();
+      const on = !!(d && d.on === true);
+      if (gen === sensGen) sensKnown.set(path, on);
+      return on;
+    } catch {
+      return true;
+    }
   }
 
   function aiApplyEdit(proposedText, opts = {}) {
@@ -15084,6 +15102,7 @@ const AI_H = '0v4nva6.37u8h.0veqk.hl2jo.9bjh9';
         if (!aiCtrl) {
           aiCtrl = lib.mount({
             getContext: aiDocContext, applyEdit: aiApplyEdit, askConfirm, st,
+            checkSensitive: aiCheckSensitive,
             onOpenChange: (open) => {
               aiFab.classList.toggle('is-open', !!open);
               aiFab.setAttribute('aria-expanded', open ? 'true' : 'false');

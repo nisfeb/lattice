@@ -220,6 +220,7 @@
       [%paywall-pending-paid tok=@ta]
       [%paywall-pending-drop tok=@ta]
       [%paywall-unlock pax=path pid=@uv code=@uv amount=@ud cur=currency:lpw tok=(unit @ta)]
+      [%paywall-repub-stubs ~]
       ::  same-ship Reins Kanban <-> Lattice fods sheet bridge (/reins-sheets.sig).
       ::  All watch-map, create, sync, and optimistic-CAS patch operations
       ::  serialize through /main.sig so revision checks and writes are atomic.
