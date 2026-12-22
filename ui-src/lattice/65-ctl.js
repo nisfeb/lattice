@@ -184,7 +184,7 @@
     st(on ? 'comments on for ' + name : 'comments off for ' + name);
     rpSoon();
   };
-  clickAction('cmton', 'Comments on this page', 'Right pane › Page');
+  clickAction('cmton', 'Comments on this page', 'Right pane › Sharing');
 
   // NB: the command box is gone from this panel. It POSTed to /page-cmd, the
   // input channel for a programmable page. The ROUTE stays, since public form

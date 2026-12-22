@@ -70,7 +70,7 @@
     // say WHY it might be empty. Comments are opt-in per page, so "none yet"
     // and "never enabled anywhere" look identical and mean different things
     empty = 'No comments. They are opt-in per page: switch them on in a '
-      + 'page\'s Page tab.',
+      + 'page\'s Sharing tab.',
     pageLink = true,
   } = {}) {
     if (!host) return;
@@ -221,7 +221,7 @@
     host.className = '';
     if (!held.length) {
       ibEmpty(host, 'Nothing held. Comet comments wait here when a page\'s comet '
-        + 'comments are set to held in its Page tab.');
+        + 'comments are set to held in its Sharing tab.');
       return;
     }
     const grid = document.createElement('div');

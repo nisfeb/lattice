@@ -1175,7 +1175,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   const PANES = {
     l: [['files', 'doc', 'Files', 'Ctrl+Shift+L'], ['know', 'know', 'Knowledge'],
       ['search', 'search', 'Search', 'Ctrl+Shift+F'], ['marks', 'mark', 'Bookmarks']],
-    r: [['page', 'sliders', 'Page'], ['out', 'out', 'Outgoing links'],
+    r: [['page', 'sliders', 'Sharing'], ['out', 'out', 'Outgoing links'],
       ['back', 'back', 'Backlinks'], ['outline', 'list', 'Outline'],
       ['comments', 'comment', 'Comments'], ['hist', 'hist', 'History']],
   };
@@ -1373,7 +1373,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
 
   {
     const chip = $('errchip');
-    chip.title = 'Show the error in the Page tab';
+    chip.title = 'Show the error in the Sharing tab';
     const sync = () => {
       const c = $('cerr');
       const t = c && c.className === 'err' ? c.textContent.trim() : '';
@@ -6936,7 +6936,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     const sec = $('sharesec');
     if (sec && sec.scrollIntoView) sec.scrollIntoView({ block: 'nearest' });
   }
-  action({ id: 'know-share', name: 'Share memory', home: 'Right pane › Page',
+  action({ id: 'know-share', name: 'Share memory', home: 'Right pane › Sharing',
     when: () => mode === 'know' && !!current && knowFolder === null,
     run: () => knowShareOpen({ kind: 'kmem', path: current }) });
 
@@ -9886,7 +9886,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     st(on ? 'comments on for ' + name : 'comments off for ' + name);
     rpSoon();
   };
-  clickAction('cmton', 'Comments on this page', 'Right pane › Page');
+  clickAction('cmton', 'Comments on this page', 'Right pane › Sharing');
 
 
   const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
@@ -10665,11 +10665,11 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     if (j) { await knowLoad(h); loadPerms(); }
   }
   $('aclopen').onclick = () => aclOpen();
-  clickAction('share-private', 'Make private', 'Right pane › Page');
-  clickAction('share-shared', 'Share over Urbit', 'Right pane › Page');
-  clickAction('share-clearweb', 'Publish to the clearweb', 'Right pane › Page');
-  clickAction('shsens', 'Mark sensitive', 'Right pane › Page');
-  clickAction('aclopen', 'Manage groups', 'Right pane › Page');
+  clickAction('share-private', 'Make private', 'Right pane › Sharing');
+  clickAction('share-shared', 'Share over Urbit', 'Right pane › Sharing');
+  clickAction('share-clearweb', 'Publish to the clearweb', 'Right pane › Sharing');
+  clickAction('shsens', 'Mark sensitive', 'Right pane › Sharing');
+  clickAction('aclopen', 'Manage groups', 'Right pane › Sharing');
 
 // ── src/67-perms.js ───────────────────────────────────────────────────────
   let permGroups = [];
@@ -12124,7 +12124,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
         host.appendChild(row);
       }
     }
-    if (!any) note('nothing is published. Share a page from its Page tab and it shows here.');
+    if (!any) note('nothing is published. Share a page from its Sharing tab and it shows here.');
   }
   action({ id: 'published', name: 'Published pages', home: 'Ribbon › Access & groups',
     run: async () => { await aclOpen(); $('aclpub').scrollIntoView({ block: 'start' }); } });
@@ -12245,7 +12245,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     if (!grants.length) {
       const e = document.createElement('span');
       e.className = 'aclnote';
-      e.textContent = 'Nothing shared with this group yet. Share a page from its Page tab, or grant one below.';
+      e.textContent = 'Nothing shared with this group yet. Share a page from its Sharing tab, or grant one below.';
       list.appendChild(e);
     }
     for (const gr of grants) {
@@ -12521,7 +12521,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   function renderComments(total, {
     host = $('cmlist'), items = inbox, sum = $('cmsum'), reload = () => loadComments(true),
     empty = 'No comments. They are opt-in per page: switch them on in a '
-      + 'page\'s Page tab.',
+      + 'page\'s Sharing tab.',
     pageLink = true,
   } = {}) {
     if (!host) return;
@@ -12661,7 +12661,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     host.className = '';
     if (!held.length) {
       ibEmpty(host, 'Nothing held. Comet comments wait here when a page\'s comet '
-        + 'comments are set to held in its Page tab.');
+        + 'comments are set to held in its Sharing tab.');
       return;
     }
     const grid = document.createElement('div');
@@ -13352,7 +13352,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     $('rpcmbody').disabled = off;
     $('rpcmpost').disabled = off;
     $('rpcmnote').textContent = cmtFor === current && cmtOn === false
-      ? 'Comments are off for this page. Switch them on in the Page tab.' : '';
+      ? 'Comments are off for this page. Switch them on in the Sharing tab.' : '';
   }
   $('rpcmpost').onclick = async () => {
     const page = current;
