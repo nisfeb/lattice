@@ -572,11 +572,13 @@ check('fenceFor exceeds runs longer than 6 backticks',
     && env.byId.get('latai-ctx').textContent.includes('notes/spec')
     && env.byId.get('latai-ctx').textContent.includes('sensitive'));
 
-  // Context bar preserves checkbox node identity across notifications
+  // Context bar preserves checkbox node identity and empty state does not re-render on same-doc edits
   const chkBefore = env.byId.get('latai-include-doc');
+  const emptyWrapBefore = env.byId.get('latai-feed').children[0];
   ctrl.notifyContext();
-  check('notifyContext preserves include-doc checkbox element without recreating it',
-    env.byId.get('latai-include-doc') === chkBefore);
+  check('notifyContext preserves include-doc checkbox and empty-state chips on same-doc edit',
+    env.byId.get('latai-include-doc') === chkBefore
+    && env.byId.get('latai-feed').children[0] === emptyWrapBefore);
 
   // Sensitive doc gate: denying confirm prevents sending to AI provider
   confirmAnswer = false;
@@ -687,7 +689,17 @@ check('fenceFor exceeds runs longer than 6 backticks',
   check('non-explicit code block omits Replace doc and keeps Insert/Append/Copy',
     !hasRepFallback && hasInsFallback);
 
-  // Truncated doc triggers explicit confirmation before Replace doc
+  // lattice-insert fence promotes Insert as primary and omits Replace doc
+  streamReply = 'Drafted section:\n```lattice-insert\n## Next Steps\n\n- Ship it\n```';
+  await ctrl.sendPrompt('Draft a section');
+  await flushTicks();
+  const insOnlyMsg = feed.children[feed.children.length - 1];
+  const hasRepOnInsert = insOnlyMsg.findAll((n) => n.dataset && n.dataset.act === 'replace').length > 0;
+  const insBtnPri = insOnlyMsg.findAll((n) => n.dataset && n.dataset.act === 'insert')[0];
+  check('lattice-insert fence omits Replace doc and styles Insert as primary',
+    !hasRepOnInsert && !!insBtnPri && insBtnPri.className.includes('pri'));
+
+  // Truncated doc triggers explicit confirmation before Replace doc, and doc-switch warning takes precedence
   docState = { ...docState, path: 'notes/huge', title: 'Huge', sensitive: false, content: 'Line content here.\n'.repeat(400), rawContent: 'Line content here.\n'.repeat(400) };
   streamReply = '```lattice-edit\nShort partial rewrite\n```';
   confirmMsgs = [];
@@ -701,6 +713,17 @@ check('fenceFor exceeds runs longer than 6 backticks',
   check('truncated document requires confirmation before Replace doc and warns about partial bytes',
     confirmMsgs.some((m) => m.includes('only saw'))
     && docState.rawContent.startsWith('Line content here.'));
+
+  // Switching away from a truncated doc shows the doc-changed warning rather than wrong doc byte counts
+  confirmMsgs = [];
+  docState = { ...docState, path: 'notes/small', title: 'Small', content: 'Tiny', rawContent: 'Tiny' };
+  ctrl.notifyContext();
+  const hugeRepSwitched = feed.children[feed.children.length - 1].findAll((n) => n.dataset && n.dataset.act === 'replace')[0];
+  hugeRepSwitched.click();
+  await flushTicks();
+  check('switched document warning takes precedence over truncated-doc warning',
+    confirmMsgs.some((m) => m.includes('Active document changed from "Huge" to "Small"'))
+    && docState.rawContent === 'Tiny');
 
   // Escape rules: ignored when defaultPrevented, ignored when focus is outside panel, works when inside panel
   const outsideEl = env.doc.createElement('textarea');

@@ -223,8 +223,9 @@
     if (ctx.ship) metaLines.push('Remote ship: ' + trimUtf8(String(ctx.ship), 64));
     if (ctx.editable) {
       metaLines.push(
-        'If the user asks to draft, rewrite, or edit this document, put the complete replacement text (or requested passage) inside a fenced ' +
-        editFence + ' ... ' + editFenceOpen + ' block so the user can apply it with one click.'
+        'If the user asks to rewrite or edit the entire document, put the complete replacement inside a fenced ' +
+        editFence + ' ... ' + editFenceOpen + ' block. If drafting a new passage or section to insert, use ' +
+        editFenceOpen + 'lattice-insert ... ' + editFenceOpen + ' instead.'
       );
     }
     var metaHeader = metaLines.join('\n') + '\n';
@@ -307,6 +308,14 @@
       if (history.length < docTurnCount && docChunkBytes.length) {
         shownBytes = Math.max(0, shownBytes - docChunkBytes.pop());
         docTruncated = true;
+        docTurnCount = history.length;
+        if (history.length >= 2 && history[history.length - 2].role === 'user') {
+          var note = '\n[Truncated: showing ' + shownBytes + ' of ' + totalBytes + ' bytes.]';
+          var prevU = history[history.length - 2].content;
+          if (prevU.indexOf('[Truncated:') < 0) {
+            history[history.length - 2].content = trimUtf8(prevU, Math.max(64, MAX_TURN_BYTES - utf8Bytes(note))) + note;
+          }
+        }
       }
     }
 
@@ -798,6 +807,7 @@
     var lastTruncated = false;
     var lastRenderedDocKey = '';
     var lastRenderedEditable = null;
+    var lastRenderedHasSel = false;
     var approvedSensitiveKeys = {};
 
     function getDocCtx(opts) {
@@ -979,12 +989,7 @@
       var preRaw = String(ctx.rawContent != null ? ctx.rawContent : (ctx.content || ''));
       var needsConfirm = false;
       var confirmMsg = '';
-      if (mode === 'replace' && turn.docTruncated) {
-        needsConfirm = true;
-        confirmMsg = 'The AI only saw ' + (turn.docShownBytes || 0) + ' of ' + (turn.docTotalBytes || 0) +
-          ' bytes of "' + (ctx.title || ctx.path || 'Untitled') +
-          '". Replacing the whole document could overwrite unseen content. Replace anyway?';
-      } else if (turn.docKey && curKey !== turn.docKey) {
+      if (turn.docKey && curKey !== turn.docKey) {
         needsConfirm = true;
         confirmMsg = 'Active document changed from "' + (turn.docTitle || 'previous document') +
           '" to "' + (ctx.title || ctx.path || 'Untitled') + '". Apply changes here?';
@@ -992,6 +997,11 @@
         needsConfirm = true;
         confirmMsg = 'This reply was generated without active document context. Replace "' +
           (ctx.title || ctx.path || 'Untitled') + '"?';
+      } else if (mode === 'replace' && turn.docTruncated) {
+        needsConfirm = true;
+        confirmMsg = 'The AI only saw ' + (turn.docShownBytes || 0) + ' of ' + (turn.docTotalBytes || 0) +
+          ' bytes of "' + (ctx.title || ctx.path || 'Untitled') +
+          '". Replacing the whole document could overwrite unseen content. Replace anyway?';
       } else if (mode === 'replace' && typeof turn.sentContent === 'string' && preRaw !== turn.sentContent) {
         needsConfirm = true;
         confirmMsg = 'You edited "' + (ctx.title || ctx.path || 'Untitled') +
@@ -1160,14 +1170,14 @@
       streamingBubbleEl = null;
       feedEl.setAttribute('aria-live', busy ? 'off' : 'polite');
       feedEl.innerHTML = '';
+      var curCtx = getDocCtx();
+      lastRenderedDocKey = docKeyOf(curCtx);
+      lastRenderedEditable = !!(curCtx.hasDoc && curCtx.editable);
+      lastRenderedHasSel = !!(curCtx.selection && curCtx.selection.text);
       if (!turns.length) {
         feedEl.appendChild(renderEmptyState());
         return;
       }
-
-      var curCtx = getDocCtx();
-      lastRenderedDocKey = docKeyOf(curCtx);
-      lastRenderedEditable = !!(curCtx.hasDoc && curCtx.editable);
 
       for (var i = 0; i < turns.length; i++) {
         var t = turns[i];
@@ -1233,7 +1243,8 @@
           var canEdit = !!(curCtx.hasDoc && curCtx.editable);
           var editWhy = curCtx.hasDoc ? (curCtx.editableReason || 'Active document is read-only') : 'Open a document to apply edits';
 
-          // Only offer full Replace / Replace selection for explicit lattice-edit blocks on complete responses.
+          // Only offer full Replace doc for full-document lattice-edit / lattice-replace blocks on complete responses.
+          var isPassageInsert = !!(explicitEdit && explicitEdit.preferredMode === 'insert');
           if (explicitEdit && !t.partial) {
             if (hasSelTarget) {
               var rsBtn = doc.createElement('button');
@@ -1249,24 +1260,26 @@
               })(t, applyTargetText);
               acts.appendChild(rsBtn);
             }
-            var repBtn = doc.createElement('button');
-            repBtn.type = 'button';
-            repBtn.className = (hasSelTarget && !t.selectionTruncated) ? 'latai-btn' : 'latai-btn pri';
-            repBtn.dataset.act = 'replace';
-            repBtn.textContent = t.docTruncated ? 'Replace doc (partial ctx)' : 'Replace doc';
-            repBtn.disabled = !canEdit;
-            if (!canEdit) repBtn.title = editWhy;
-            else if (t.docTruncated) repBtn.title = 'AI saw ' + (t.docShownBytes || 0) + ' of ' + (t.docTotalBytes || 0) + ' bytes';
-            (function (turnRef, txtRef) {
-              repBtn.addEventListener('click', function () { handleApply(turnRef, txtRef, 'replace'); });
-            })(t, applyTargetText);
-            acts.appendChild(repBtn);
-            if (opts.focusTurn === t && opts.focusAct === 'replace') focusTarget = repBtn;
+            if (!isPassageInsert) {
+              var repBtn = doc.createElement('button');
+              repBtn.type = 'button';
+              repBtn.className = (hasSelTarget && !t.selectionTruncated) ? 'latai-btn' : 'latai-btn pri';
+              repBtn.dataset.act = 'replace';
+              repBtn.textContent = t.docTruncated ? 'Replace doc (partial ctx)' : 'Replace doc';
+              repBtn.disabled = !canEdit;
+              if (!canEdit) repBtn.title = editWhy;
+              else if (t.docTruncated) repBtn.title = 'AI saw ' + (t.docShownBytes || 0) + ' of ' + (t.docTotalBytes || 0) + ' bytes';
+              (function (turnRef, txtRef) {
+                repBtn.addEventListener('click', function () { handleApply(turnRef, txtRef, 'replace'); });
+              })(t, applyTargetText);
+              acts.appendChild(repBtn);
+              if (opts.focusTurn === t && opts.focusAct === 'replace') focusTarget = repBtn;
+            }
           }
 
           var insBtn = doc.createElement('button');
           insBtn.type = 'button';
-          insBtn.className = 'latai-btn';
+          insBtn.className = (isPassageInsert && !t.partial && !(hasSelTarget && !t.selectionTruncated)) ? 'latai-btn pri' : 'latai-btn';
           insBtn.dataset.act = 'insert';
           insBtn.textContent = 'Insert';
           insBtn.disabled = !canEdit;
@@ -1275,6 +1288,7 @@
             insBtn.addEventListener('click', function () { handleApply(turnRef, txtRef, 'insert'); });
           })(t, applyTargetText);
           acts.appendChild(insBtn);
+          if (opts.focusTurn === t && opts.focusAct === 'replace' && !focusTarget) focusTarget = insBtn;
 
           var appBtn = doc.createElement('button');
           appBtn.type = 'button';
@@ -1813,7 +1827,8 @@
         var ctx = lastContext || { hasDoc: false };
         var dk = docKeyOf(ctx);
         var ed = !!(ctx.hasDoc && ctx.editable);
-        if (!turns.length || dk !== lastRenderedDocKey || ed !== lastRenderedEditable) {
+        var hasSel = !!(ctx.selection && ctx.selection.text);
+        if (dk !== lastRenderedDocKey || ed !== lastRenderedEditable || (!turns.length && hasSel !== lastRenderedHasSel)) {
           renderFeed(true);
         }
       }
