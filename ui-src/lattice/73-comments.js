@@ -155,10 +155,10 @@
   // followed-folder updates from other ships are always preserved.
   function isSelfCommentActivity(a) {
     if (!a) return false;
-    const who = typeof a.who === 'string' ? a.who.trim() : '';
+    const who = typeof a.who === 'string' ? a.who.trim().toLowerCase() : '';
     if (!who) return false;
-    const host = typeof a.host === 'string' ? a.host.trim() : '';
-    const self = typeof ourShip === 'string' ? ourShip.trim() : '';
+    const host = typeof a.host === 'string' ? a.host.trim().toLowerCase() : '';
+    const self = typeof ourShip === 'string' ? ourShip.trim().toLowerCase() : '';
     if (a.kind === 'comment' || a.kind === 'reply') {
       return (!!self && who === self) || (!!host && who === host);
     }

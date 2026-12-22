@@ -10762,8 +10762,6 @@
     ;<  ~  bind:m
       (put-file (rf up (weld /comments pax.act) id.act) [/lattice %comment] u.c)
     ;<  ~  bind:m  (put-pub-thread up pax.act)
-    ;<  our=@p  bind:m  bowl-our
-    ?.  (comment-notify-ok:ln our author.u.c)  (pure:m ~)
     ;<  *  bind:m  (beacon-put root %comments now)
     (pure:m ~)
       %forms
@@ -10901,11 +10899,16 @@
   ;<  ~  bind:m
     ?:  =(author our)  (put-pub-thread up page.act)
     (poke-eval [%pub-thread page.act])
-  ::  another ship's comment is activity for the owner and stamps
+  ::  another ship's comment is activity for the owner (it came through
+  ::  /comments.sig, not the writer, so it bumps /rev itself) and stamps
   ::  /beacon/comments so the badge can ask "anything new?" for one grub
-  ::  read. Our own comments on our own pages are stored and published
-  ::  normally, with no activity item, no /beacon/notify stamp, and no
-  ::  /beacon/comments bump.
+  ::  read instead of scanning every body under /comments. Deletes leave
+  ::  the stamp alone: they cannot create anything new, and the badge
+  ::  reads it as a change detector, not a count.
+  ::  Our own comments on our own pages are stored and published normally
+  ::  through the writer (which bumps /rev on its own), and deliberately
+  ::  skip activity filing, /beacon/notify, and /beacon/comments so self
+  ::  comments never trigger inbox notifications or badge wakeups.
   ?.  (comment-notify-ok:ln our author)  (pure:m ~)
   ;<  ~  bind:m
     %+  notify-add  now
@@ -10951,8 +10954,9 @@
   ;<  up=@ud  bind:m  nexus-up
   %^  put-file  (rf up /beacon %notify)  [/ %json]
   (pairs:enjs:format ~[['t' s+(scot %da now)] ['rev' (numb:enjs:format `@ud`now)]])
-::  +notify-add: file one activity item, cull past the cap, stamp the
-::  beacon. A caller outside the writer bumps /rev after it.
+::  +notify-add: file one activity item, purge any legacy self-comment
+::  grubs, cull past the cap, and stamp the beacon. A caller outside the
+::  writer bumps /rev after it.
 ++  notify-add
   |=  [now=@da i=item:ln]
   =/  m  (fiber:fiber:nexus ,~)
@@ -10962,30 +10966,38 @@
   ;<  up=@ud  bind:m  nexus-up
   ;<  ~  bind:m  (ensure-dirs up /notify /items)
   ;<  ~  bind:m  (put-file (rf up /notify/items (item-id:ln i)) [/ %noun] i)
-  ;<  items=(list [id=@ta i=item:ln])  bind:m  notify-items
-  =/  gone=(list @ta)  (overflow:ln items)
+  ;<  raw=(list [id=@ta i=item:ln])  bind:m  notify-items-raw
+  =/  stale=(list @ta)  (self-comment-ids:ln our raw)
+  =/  kept=(list [id=@ta i=item:ln])  (drop-self-comments:ln our raw)
+  =/  gone=(list @ta)  (weld stale (overflow:ln kept))
   ;<  ~  bind:m
     |-  ^-  form:m
     ?~  gone  (pure:m ~)
     ;<  *  bind:m  (cull-soft:io (rf up /notify/items i.gone))
     $(gone t.gone)
   (notify-stamp now)
-::  +notify-items: the stored activity items, by id, in no order
-++  notify-items
+::  +notify-items-raw: every stored activity item under /notify/items
+++  notify-items-raw
   =/  m  (fiber:fiber:nexus ,(list [id=@ta i=item:ln]))
   ^-  form:m
-  ;<  our=@p  bind:m  bowl-our
   ;<  up=@ud  bind:m  nexus-up
   ;<  cv=view:nexus  bind:m  (peek:fio (rv up /notify/items) ~)
   ?.  ?=([%ball *] cv)  (pure:m ~)
   ?~  fil.ball.cv  (pure:m ~)
   %-  pure:m
-  %+  drop-self-comments:ln  our
   %+  murn  ~(tap by contents.u.fil.ball.cv)
   |=  [id=@ta =sang:tarball *]
   ^-  (unit [id=@ta i=item:ln])
   =/  i  (mole |.(;;(item:ln (sang-noun:tarball sang))))
   ?~(i ~ `[id u.i])
+::  +notify-items: the stored activity items, by id, in no order, with
+::  any legacy self-comment or self-reply items excluded
+++  notify-items
+  =/  m  (fiber:fiber:nexus ,(list [id=@ta i=item:ln]))
+  ^-  form:m
+  ;<  our=@p  bind:m  bowl-our
+  ;<  raw=(list [id=@ta i=item:ln])  bind:m  notify-items-raw
+  (pure:m (drop-self-comments:ln our raw))
 ::  +notify-seen: the activity read state, nothing read when never written
 ++  notify-seen
   =/  m  (fiber:fiber:nexus ,seen:ln)
@@ -17849,10 +17861,10 @@
   ?.  =([/lattice %comment-action] p.sage)  (pure:m ~)
   =/  na=(unit comment-action:lc)  (mole |.(;;(comment-action:lc q.q.sage)))
   ?~  na  (pure:m ~)
-  ;<  bans=banned:ls  bind:m  read-banned
-  ?:  (is-banned:ls bans u.src)  (pure:m ~)
   ;<  our=@p  bind:m  bowl-our
   ?:  =(u.src our)  (poke-comment u.na)
+  ;<  bans=banned:ls  bind:m  read-banned
+  ?:  (is-banned:ls bans u.src)  (pure:m ~)
   (apply-comment root u.src now u.na)
 ::  +apply-know-edit: a receiver's save of a memory we share, poked by
 ::  another ship over /know.sig. Who sent it comes from the transport.

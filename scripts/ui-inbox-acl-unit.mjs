@@ -70,7 +70,7 @@ const json = (status, body) => ({
   const src = cut(L + '69-shared.js', /const knowOf = [\s\S]*?\n {2}const swmRead = .*/, 'swm helpers') + '\n'
     + read(L + '73r-access.js') + '\n'
     + read(L + '73-comments.js')
-    + '\n;this.T = { cmLoad, ibShow, loadComments, isSelfCommentActivity, filterActivity, get ibTab() { return ibTab; }, get acts() { return acts; }, get held() { return held; }, get pend() { return askPend; } };';
+    + '\n;this.T = { cmLoad, ibShow, loadComments, refreshInboxBadge, isSelfCommentActivity, filterActivity, get ibTab() { return ibTab; }, get acts() { return acts; }, get held() { return held; }, get pend() { return askPend; } };';
 
   function bootInbox({ routes = {}, ourShip = '~zod' } = {}) {
     const tabHeld = new El('button'); tabHeld.dataset.ib = 'held';
@@ -353,6 +353,26 @@ const json = (status, body) => ({
       && els.ibact.textContent.includes('other ship note')
       && !els.ibact.textContent.includes('self fallback')
       && !els.ibact.textContent.includes('self remote'));
+  }
+
+  // Edge cases: null ourShip, whitespace/case normalization, remote items with
+  // distinct who/host, and /notify-count badge refresh.
+  {
+    const { T, els } = bootInbox({
+      ourShip: null,
+      routes: {
+        '/notify-count': async () => json(200, { held: 0, unread: 2 }),
+      },
+    });
+    check('null ourShip safely suppresses self comment/reply with case and whitespace normalization',
+      T.isSelfCommentActivity({ kind: 'comment', who: ' ~ZOD ', host: '~zod' }) === true
+      && T.isSelfCommentActivity({ kind: 'reply', who: '~Zod', host: ' ~zod ' }) === true);
+    check('null ourShip preserves remote replies where who differs from host or equals host',
+      T.isSelfCommentActivity({ kind: 'remote', who: '~bus', host: '~nec' }) === false
+      && T.isSelfCommentActivity({ kind: 'remote', who: '~nec', host: '~nec' }) === false);
+    await T.refreshInboxBadge(true);
+    check('refreshInboxBadge reflects server /notify-count unread tally',
+      els['rb-inbox'].dataset.n === '2');
   }
 }
 

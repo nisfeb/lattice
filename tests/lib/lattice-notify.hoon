@@ -381,4 +381,20 @@
     (expect-eq !>(~[peer-cm host-rm share-it]) !>(kept))
     (expect-eq !>(3) !>((unread:ln s0 kept)))
   ==
+::  +self-comment-ids returns legacy self items for purging alongside +overflow
+::  without counting them against valid other-ship items
+++  test-self-comment-ids-and-overflow
+  =/  s1  (row (make:ln %comment t1 our our 'notes/a' 0 '' 'legacy self'))
+  =/  s2  (row (make:ln %reply t2 our our 'main' 1 'T' 'legacy reply'))
+  =/  p1  (row (make:ln %comment t2 pla our 'notes/a' 0 '' 'peer note'))
+  =/  p2  (row (make:ln %comment t3 nec our 'notes/a' 0 '' 'other peer'))
+  =/  raw=(list [id=@ta i=item:ln])  ~[s1 p1 s2 p2]
+  =/  stale=(list @ta)  (self-comment-ids:ln our raw)
+  =/  kept=(list [id=@ta i=item:ln])  (drop-self-comments:ln our raw)
+  =/  gone=(list @ta)  (weld stale (overflow:ln kept))
+  ;:  weld
+    (expect-eq !>(~[id.s1 id.s2]) !>(stale))
+    (expect-eq !>(~[id.s1 id.s2]) !>(gone))
+    (expect-eq !>(~[p1 p2]) !>(kept))
+  ==
 --
