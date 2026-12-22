@@ -16,9 +16,10 @@
 ::
 /<  *   /lib/lattice-eval-types.hoon
 /<  ft  /lib/lattice-forum-types.hoon
-/<  ll  /lib/lattice-link.hoon
-/<  ls  /lib/lattice-share.hoon
+/<  ll   /lib/lattice-link.hoon
+/<  ls   /lib/lattice-share.hoon
 /<  lpw  /lib/lattice-paywall.hoon
+/<  lrs  /lib/lattice-reins-sheets.hoon
 |%
 ::  +$  eval-action: page writes poked at the writer fiber (main.sig).
 ::
@@ -219,5 +220,14 @@
       [%paywall-pending-paid tok=@ta]
       [%paywall-pending-drop tok=@ta]
       [%paywall-unlock pax=path pid=@uv code=@uv amount=@ud cur=currency:lpw tok=(unit @ta)]
+      ::  same-ship Reins Kanban <-> Lattice fods sheet bridge (/reins-sheets.sig).
+      ::  All watch-map, create, sync, and optimistic-CAS patch operations
+      ::  serialize through /main.sig so revision checks and writes are atomic.
+      [%reins-sheets-set seen=@uv watches=(map path @t)]
+      [%reins-sheet-create seen=@uv sid=@t page=@t name=@t headers=(list @t)]
+      [%reins-sheet-patch seen=@uv sid=@t page=@t base=@ud patches=(list row-patch:lrs)]
+      [%reins-sheet-sync seen=@uv sid=@t page=@t]
+      [%reins-sheet-unwatch seen=@uv sid=@t page=@t]
+      [%reins-sheet-batch seen=@uv items=(list sheet-intent:lrs)]
   ==
 --
