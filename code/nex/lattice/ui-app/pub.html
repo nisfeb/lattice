@@ -254,6 +254,7 @@ a:hover { text-decoration: underline; }
 .pub-pill.media-audio { color: #b45309; border-color: rgba(180, 83, 9, 0.3); }
 .pub-pill.media-video { color: #7c3aed; border-color: rgba(124, 58, 237, 0.3); }
 .pub-pill.media-guide { color: var(--accent); border-color: var(--accent-tint); background: var(--accent-tint); }
+.pub-pill.paywall { color: #d97706; border-color: rgba(247, 147, 26, 0.4); background: rgba(247, 147, 26, 0.12); }
 .pub-badge.public { background: var(--accent-tint); color: var(--accent); border-color: transparent; }
 .pub-badge.network { color: #2f6f9f; border-color: rgba(47, 111, 159, 0.35); }
 .pub-badge.draft { color: var(--muted); }
@@ -836,7 +837,129 @@ a:hover { text-decoration: underline; }
   cursor: pointer;
 }
 .pub-toolbar button:hover { background: var(--surface); border-color: var(--border); }
+.pub-toolbar button.active { background: rgba(220, 38, 38, 0.12); border-color: rgba(220, 38, 38, 0.4); color: #dc2626; font-weight: 600; }
 .pub-tb-sep { width: 1px; height: 18px; background: var(--border); margin: 0 4px; }
+
+/* Podcast Recorder Deck */
+.pub-rec-deck {
+  padding: 16px 18px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pub-rec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.pub-rec-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--muted);
+  display: inline-block;
+}
+.pub-rec-dot.live {
+  background: #dc2626;
+  box-shadow: 0 0 0 4px rgba(220, 38, 38, 0.22);
+}
+.pub-rec-dot.paused { background: #d97706; }
+.pub-rec-body p { margin: 0 0 12px; }
+.pub-rec-live {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.pub-rec-timer {
+  font-family: var(--mono);
+  font-size: 1.35rem;
+  font-weight: 700;
+  min-width: 64px;
+}
+.pub-rec-meter {
+  flex: 1 1 160px;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border-soft);
+  overflow: hidden;
+}
+.pub-rec-meter-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.08s linear;
+}
+.pub-rec-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pub-rec-preview audio { width: 100%; }
+.pub-rec-upload-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pub-rec-upload-row input {
+  flex: 1 1 200px;
+  font: 14px/1.4 var(--sans);
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+}
+
+/* Bitcoin Paywall Composer Panel & Settings */
+.pub-pw-panel {
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(247, 147, 26, 0.35);
+  background: rgba(247, 147, 26, 0.06);
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pub-pw-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+.pub-pw-teaser-field { flex: 1 1 240px; }
+.pub-pw-teaser-field input { flex: 1; min-width: 180px; }
+.pub-pw-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.84rem;
+}
+.pub-upload-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--border);
+  background: var(--surface-alt);
+}
+.pub-modal.pub-modal-wide { width: min(500px, 100%); }
+.pub-webhook-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-alt);
+  overflow-wrap: anywhere;
+}
 .pub-comp-stage {
   border: 1px solid var(--border-soft);
   border-radius: 0 0 14px 14px;
@@ -990,7 +1113,7 @@ a:hover { text-decoration: underline; }
 }
 </style>
 <script src="/apps/lattice/app/theme.js" defer></script>
-<script src="/apps/lattice/pub/pub.js?h=0v4.ttmpv.6tf8h.7b3s5.e80io.0lgpu" defer></script>
+<script src="/apps/lattice/pub/pub.js?h=0v4.d43f2.o7lte.ii34n.tbnqn.jv7j7" defer></script>
 </head>
 <body>
 <div id="pub-root"><div class="pub-main"><div class="pub-loading-card">Loading Lattice Publish &amp; Discover&hellip;</div></div></div>

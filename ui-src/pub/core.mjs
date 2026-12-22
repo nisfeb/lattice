@@ -835,8 +835,83 @@ export function searchCatalog({
   };
 }
 
+export const PAYWALL_MAX_SATS = 2100000000;
+export const PAYWALL_MAX_CENTS = 10000000;
+export const PAYWALL_MAX_TEASER = 600;
+
+export function normalizePaywall(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return { enabled: false, amount: 0, currency: 'sats', teaser: '', unlocks: 0 };
+  }
+  const currency = raw.currency === 'usd' ? 'usd' : 'sats';
+  const amtNum = Number(raw.amount);
+  const amount = Number.isFinite(amtNum) && amtNum > 0 ? Math.floor(amtNum) : 0;
+  const enabled = Boolean(raw.enabled) && amount > 0;
+  const teaser = String(raw.teaser || '').trim().slice(0, PAYWALL_MAX_TEASER);
+  const unlocks = Number.isFinite(Number(raw.unlocks)) && Number(raw.unlocks) > 0
+    ? Math.floor(Number(raw.unlocks))
+    : 0;
+  return { enabled, amount, currency, teaser, unlocks };
+}
+
+export function formatPaywallPrice(pw) {
+  if (!pw || !pw.amount) return '';
+  if (pw.currency === 'usd') {
+    const dollars = Math.floor(pw.amount / 100);
+    const cents = String(pw.amount % 100).padStart(2, '0');
+    return `$${dollars.toLocaleString('en-US')}.${cents}`;
+  }
+  return `${Math.floor(pw.amount).toLocaleString('en-US')} sats`;
+}
+
+export function parsePaywallAmountInput(raw, currency) {
+  const s = String(raw || '').trim().replace(/[$,\s]/g, '');
+  if (!s) return 0;
+  if (currency === 'usd') {
+    if (!/^\d+(?:\.\d{1,2})?$/.test(s)) return NaN;
+    const [whole, frac = ''] = s.split('.');
+    return Number(whole) * 100 + Number(frac.padEnd(2, '0'));
+  }
+  if (!/^\d+$/.test(s)) return NaN;
+  return Number(s);
+}
+
+export function formatPaywallAmountInput(amount, currency) {
+  const n = Math.floor(Number(amount) || 0);
+  if (n <= 0) return '';
+  if (currency === 'usd') {
+    return `${Math.floor(n / 100)}.${String(n % 100).padStart(2, '0')}`;
+  }
+  return String(n);
+}
+
+export function validatePaywallDraft({ enabled, amount, currency, teaser }) {
+  const cur = currency === 'usd' ? 'usd' : 'sats';
+  const ts = String(teaser || '').trim();
+  if (ts.length > PAYWALL_MAX_TEASER) {
+    return { ok: false, error: `Paywall teaser must be ${PAYWALL_MAX_TEASER} characters or fewer.` };
+  }
+  if (!enabled) {
+    return { ok: true, config: { enabled: false, amount: 0, currency: cur, teaser: ts } };
+  }
+  if (!Number.isInteger(amount) || amount <= 0) {
+    return { ok: false, error: cur === 'usd' ? 'Enter a valid USD price (e.g. 5.00).' : 'Enter a positive price in sats (e.g. 5000).' };
+  }
+  const cap = cur === 'usd' ? PAYWALL_MAX_CENTS : PAYWALL_MAX_SATS;
+  if (amount > cap) {
+    return { ok: false, error: 'Paywall price exceeds the maximum allowed amount.' };
+  }
+  return { ok: true, config: { enabled: true, amount, currency: cur, teaser: ts } };
+}
+
+function paywallChanged(next, prev) {
+  const a = normalizePaywall(next);
+  const b = normalizePaywall(prev);
+  return a.enabled !== b.enabled || a.amount !== b.amount || a.currency !== b.currency || a.teaser !== b.teaser;
+}
+
 // 1-click publish workflow: save page body, apply visibility share mode, and
-// update comments only when creating a post or when the setting changed.
+// update comments and Bitcoin paywall when creating a post or when changed.
 // On partial failure after savePage succeeds, attaches savedPath and savedRev
 // to the thrown error so the caller updates composer state and avoids duplicates.
 export async function publishPostWorkflow(apiClient, opts) {
@@ -844,6 +919,13 @@ export async function publishPostWorkflow(apiClient, opts) {
   const body = String(opts.body || '').trim();
   if (!title) throw new Error('Add a title before publishing.');
   if (!body) throw new Error('Write something in your post before publishing.');
+
+  let pwConfig = null;
+  if (opts.paywall && typeof opts.paywall === 'object') {
+    const pv = validatePaywallDraft(opts.paywall);
+    if (!pv.ok) throw new Error(pv.error);
+    pwConfig = pv.config;
+  }
 
   let basePath = '';
   if (opts.isNew) {
@@ -911,6 +993,33 @@ export async function publishPostWorkflow(apiClient, opts) {
 
   const savedRev = saveResult && typeof saveResult.rev === 'number' ? saveResult.rev : 0;
 
+  // Apply paywall BEFORE setShare so a newly-created paywalled post never
+  // briefly publishes its unpaid body into /pub/vault before paywall-set runs.
+  let paywallWarning = '';
+  const shouldSetPaywall =
+    pwConfig &&
+    apiClient.setPaywall &&
+    ((opts.isNew && pwConfig.enabled) || paywallChanged(pwConfig, opts.initialPaywall));
+  if (shouldSetPaywall) {
+    const pwRes = await apiClient.setPaywall({ name: finalPath, paywall: pwConfig }).catch((e) => ({
+      ok: false,
+      error: String(e && e.message ? e.message : e),
+    }));
+    if (!pwRes || !pwRes.ok) {
+      paywallWarning = (pwRes && pwRes.error) || 'Could not update Bitcoin paywall setting.';
+    }
+  }
+
+  // If paywall failed to apply on a newly enabled paywalled post, refuse to
+  // flip visibility to clearweb/shared so paid content is never exposed free.
+  if (paywallWarning && pwConfig && pwConfig.enabled && visibility !== 'private') {
+    const err = new Error(`Post saved as draft, but Bitcoin paywall failed: ${paywallWarning}`);
+    err.saved = true;
+    err.savedPath = finalPath;
+    err.savedRev = savedRev;
+    throw err;
+  }
+
   const shareRes = await apiClient.setShare({ name: finalPath, mode: visibility });
   if (!shareRes.ok) {
     const err = new Error(shareRes.error || `Post saved, but visibility update failed (${shareRes.status})`);
@@ -942,6 +1051,8 @@ export async function publishPostWorkflow(apiClient, opts) {
     visibility,
     rev: savedRev,
     markdown: md,
+    paywall: pwConfig ? normalizePaywall(pwConfig) : null,
+    paywallWarning,
     commentsWarning,
     links: buildShareLinks({
       origin: opts.origin || '',

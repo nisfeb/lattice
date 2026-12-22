@@ -2,7 +2,7 @@
 // ui-pub-unit.mjs: fast pure-Node unit and component tests for the consumer
 // Lattice publishing and discovery front-end (/apps/lattice/pub).
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,19 +13,40 @@ import {
   defaultPostPath,
   detectDirectTarget,
   formatMediaSnippet,
+  formatPaywallAmountInput,
+  formatPaywallPrice,
   isEditablePostKind,
   isSafeEmbedUrl,
   isSafeUrl,
   isUserPostNode,
   mediaKindOfUrl,
+  normalizePaywall,
   normalizeVisibility,
+  parsePaywallAmountInput,
   parsePostDoc,
   publishPostWorkflow,
   renderRichContent,
   searchCatalog,
   slugifyTitle,
+  validatePaywallDraft,
   validatePostPath,
 } from '../ui-src/pub/core.mjs';
+import {
+  PUB_S3_MAX_BYTES,
+  buildS3UploadKey,
+  chooseRecordingFormat,
+  formatDuration,
+  formatFileSize,
+  isS3Ready,
+  loadS3Config,
+  parseS3Config,
+  parseS3Creds,
+  presignS3Put,
+  recordingFilename,
+  s3Hmac,
+  s3Sha256,
+  uploadBlobToS3,
+} from '../ui-src/pub/s3.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 let passed = 0;
@@ -396,6 +417,7 @@ await test('built pub.js boots deterministically in a minimal DOM and renders cu
     }
     if (url === '/apps/lattice/page-dump') return jsonResp({ nodes: [] });
     if (url === '/apps/lattice/bookmarks') return jsonResp({ ok: true, items: [] });
+    if (url === '/apps/lattice/paywall-settings') return jsonResp({ configured: false, btcpay_url: '', btcpay_store: '', key_set: false, hook_set: false, site_url: '', webhook_path: '/apps/lattice/hooks/btcpay' });
     return jsonResp({ ok: true });
   };
 
@@ -429,6 +451,179 @@ await test('built pub.js boots deterministically in a minimal DOM and renders cu
   assert.match(mainHtml, /Featured Creators/, 'renders Featured Creators section');
   assert.match(mainHtml, /Welcome to Lattice/, 'renders featured story card');
   assert.match(mainHtml, /\+ Start a post/, 'renders 1-click write CTA');
+  assert.match(mainHtml, /Record Podcast/, 'renders Record Podcast CTA');
+});
+
+console.log('==> podcast recording, S3 SigV4 upload, and playable audio embeds');
+
+await test('pure-JS SHA-256, HMAC, and SigV4 presign match node:crypto', () => {
+  const toHex = (u8) => Buffer.from(u8).toString('hex');
+  for (const msg of ['', 'abc', 'a'.repeat(55), 'a'.repeat(64), 'podcast episode 1 🎙️']) {
+    assert.equal(toHex(s3Sha256(msg)), createHash('sha256').update(msg).digest('hex'));
+  }
+  assert.equal(
+    toHex(s3Hmac('AWS4secret-key', '20261221')),
+    createHmac('sha256', 'AWS4secret-key').update('20261221').digest('hex'),
+  );
+
+  const now = new Date('2026-12-21T12:00:00Z');
+  const req = presignS3Put({
+    creds: { endpoint: 'https://s3.infinitum.test/s3', accessKeyId: 'test-access-id', secretAccessKey: 'test-secret-val' },
+    cfg: { bucket: 'media', region: 'us-east-1', publicUrlBase: '' },
+    key: 'lattice/sample-ep1.m4a',
+    contentType: 'audio/mp4',
+    now,
+  });
+  assert.ok(req.url.startsWith('https://s3.infinitum.test/s3/media/lattice/sample-ep1.m4a?'));
+  assert.ok(req.url.includes('X-Amz-Algorithm=AWS4-HMAC-SHA256'));
+  assert.equal(req.headers['Content-Type'], 'audio/mp4');
+  assert.equal(req.headers['x-amz-acl'], undefined, 'non-DO S3 omits DO extra headers');
+  assert.equal(req.publicUrl, 'https://s3.infinitum.test/s3/media/lattice/sample-ep1.m4a');
+
+  const doReq = presignS3Put({
+    creds: { endpoint: 'nyc3.digitaloceanspaces.com', accessKeyId: 'test-do-id', secretAccessKey: 'test-do-val' },
+    cfg: { bucket: 'pods', region: 'nyc3', publicUrlBase: 'https://cdn.example.com' },
+    key: 'lattice/abcd.weba',
+    contentType: 'audio/webm',
+    now,
+  });
+  assert.equal(doReq.headers['x-amz-acl'], 'public-read');
+  assert.equal(doReq.headers['Cache-Control'], 'public, max-age=3600');
+  assert.equal(doReq.publicUrl, 'https://cdn.example.com/lattice/abcd.weba');
+});
+
+await test('chooseRecordingFormat always picks audio extensions and renders playable <audio>', () => {
+  const cases = [
+    { supported: ['audio/mp4;codecs=mp4a.40.2'], wantExt: 'm4a', wantCt: 'audio/mp4' },
+    { supported: ['audio/webm;codecs=opus'], wantExt: 'weba', wantCt: 'audio/webm' },
+    { supported: ['audio/ogg;codecs=opus'], wantExt: 'ogg', wantCt: 'audio/ogg' },
+    { supported: [], wantExt: 'weba', wantCt: 'audio/webm' },
+  ];
+  for (const tc of cases) {
+    const fakeMR = { isTypeSupported: (m) => tc.supported.includes(m) };
+    const fmt = chooseRecordingFormat(fakeMR);
+    assert.equal(fmt.ext, tc.wantExt);
+    assert.equal(fmt.contentType, tc.wantCt);
+    const url = `https://s3.example.com/media/lattice/0123456789abcdef0123456789abcdef.${fmt.ext}`;
+    assert.equal(mediaKindOfUrl(url), 'audio', `${fmt.ext} must classify as audio, never video`);
+    const snippet = formatMediaSnippet('audio', url, 'Episode 1');
+    const html = renderRichContent(snippet, 'md', { own: true });
+    assert.match(html, /<audio controls preload="metadata"/, `${fmt.ext} embeds playable <audio>`);
+  }
+  assert.equal(formatDuration(0), '00:00');
+  assert.equal(formatDuration(125), '02:05');
+  assert.equal(formatDuration(3661), '1:01:01');
+  assert.equal(formatFileSize(1536), '1.5 KB');
+  assert.equal(recordingFilename('My First Podcast!', 'm4a'), 'my-first-podcast.m4a');
+});
+
+await test('loadS3Config and uploadBlobToS3 upload recorded audio and enforce limits', async () => {
+  const mockScry = async (url) => {
+    if (url.endsWith('credentials.json')) {
+      return { ok: true, json: async () => ({ 'storage-update': { credentials: { endpoint: 'https://s3.test/s3', 'access-key-id': 'k', 'secret-access-key': 's' } } }) };
+    }
+    return { ok: true, json: async () => ({ 'storage-update': { configuration: { 'current-bucket': 'bucket1', region: 'us-east-1', 'public-url-base': 'https://cdn.test' } } }) };
+  };
+  const loaded = await loadS3Config(mockScry);
+  assert.ok(loaded && isS3Ready(loaded.creds, loaded.cfg));
+  assert.equal(parseS3Creds({ credentials: { endpoint: 'e', accessKeyId: 'a', secretAccessKey: 's' } }).accessKeyId, 'a');
+  assert.equal(parseS3Config({ configuration: { currentBucket: 'b' } }).region, 'us-east-1');
+
+  const key = buildS3UploadKey('Secret Interview.m4a', 'audio/mp4', (u8) => u8.fill(0xab));
+  assert.equal(key, 'lattice/' + 'ab'.repeat(16) + '.m4a', 'randomized key hides original filename');
+
+  const puts = [];
+  const fakeBlob = { size: 4096, type: 'audio/webm;codecs=opus' };
+  const up = await uploadBlobToS3(fakeBlob, 'ep1.weba', loaded, {
+    contentType: 'audio/webm',
+    randomBytesFn: (u8) => u8.fill(0x11),
+    fetchFn: async (url, init) => {
+      puts.push({ url, init });
+      return { ok: true, status: 200, text: async () => '' };
+    },
+  });
+  assert.equal(puts.length, 1);
+  assert.equal(puts[0].init.method, 'PUT');
+  assert.equal(puts[0].init.headers['Content-Type'], 'audio/webm');
+  assert.equal(up.url, 'https://cdn.test/lattice/' + '11'.repeat(16) + '.weba');
+  assert.equal(up.mediaKind, 'audio');
+
+  await assert.rejects(
+    () => uploadBlobToS3({ size: PUB_S3_MAX_BYTES + 1, type: 'audio/mp4' }, 'huge.m4a', loaded),
+    /500 MB/,
+  );
+  await assert.rejects(
+    () => uploadBlobToS3(fakeBlob, 'ep1.weba', loaded, {
+      fetchFn: async () => ({ ok: false, status: 403, text: async () => 'AccessDenied' }),
+    }),
+    /rejected the upload/,
+  );
+});
+
+console.log('==> Bitcoin paywall helpers and fail-closed publish workflow');
+
+await test('paywall normalization, pricing, parsing, and validation', () => {
+  assert.deepEqual(normalizePaywall(null), { enabled: false, amount: 0, currency: 'sats', teaser: '', unlocks: 0 });
+  assert.equal(formatPaywallPrice({ amount: 5000, currency: 'sats' }), '5,000 sats');
+  assert.equal(formatPaywallPrice({ amount: 500, currency: 'usd' }), '$5.00');
+  assert.equal(formatPaywallPrice({ amount: 99, currency: 'usd' }), '$0.99');
+
+  assert.equal(parsePaywallAmountInput('5000', 'sats'), 5000);
+  assert.equal(parsePaywallAmountInput('5,000', 'sats'), 5000);
+  assert.equal(parsePaywallAmountInput('$5.00', 'usd'), 500);
+  assert.equal(parsePaywallAmountInput('12.5', 'usd'), 1250);
+  assert.ok(Number.isNaN(parsePaywallAmountInput('5.123', 'usd')));
+  assert.ok(Number.isNaN(parsePaywallAmountInput('abc', 'sats')));
+  assert.equal(formatPaywallAmountInput(500, 'usd'), '5.00');
+  assert.equal(formatPaywallAmountInput(5000, 'sats'), '5000');
+
+  assert.equal(validatePaywallDraft({ enabled: true, amount: 5000, currency: 'sats', teaser: 'Intro' }).ok, true);
+  assert.equal(validatePaywallDraft({ enabled: true, amount: 0, currency: 'sats', teaser: '' }).ok, false);
+  assert.equal(validatePaywallDraft({ enabled: false, amount: 0, currency: 'sats', teaser: '' }).ok, true);
+  assert.equal(validatePaywallDraft({ enabled: true, amount: 99999999999, currency: 'sats', teaser: '' }).ok, false);
+});
+
+await test('publishPostWorkflow sets Bitcoin paywall BEFORE setShare and fails closed on paywall error', async () => {
+  const order = [];
+  const okApi = {
+    async savePage() { order.push('savePage'); return { ok: true, status: 200, rev: 1 }; },
+    async setPaywall(req) { order.push(['setPaywall', req.paywall]); return { ok: true, status: 200 }; },
+    async setShare(req) { order.push(['setShare', req.mode]); return { ok: true, status: 200 }; },
+    async setComments() { order.push('setComments'); return { ok: true, status: 200 }; },
+  };
+  const res = await publishPostWorkflow(okApi, {
+    title: 'Paid Podcast Ep 1',
+    body: '![Ep 1](https://cdn.test/lattice/abc.m4a)',
+    visibility: 'clearweb',
+    paywall: { enabled: true, amount: 5000, currency: 'sats', teaser: 'Listen to the full episode.' },
+    isNew: true,
+    origin: 'https://ship.test',
+    ship: '~zod',
+  });
+  assert.equal(res.paywall.enabled, true);
+  assert.equal(res.paywall.amount, 5000);
+  assert.equal(order[0], 'savePage');
+  assert.equal(order[1][0], 'setPaywall', 'setPaywall must run before setShare');
+  assert.equal(order[2][0], 'setShare');
+
+  // Fail closed: if setPaywall fails on a newly enabled paid post, setShare must NOT be called
+  let shareCalled = false;
+  const failPwApi = {
+    async savePage() { return { ok: true, status: 200, rev: 2 }; },
+    async setPaywall() { return { ok: false, status: 500, error: 'paywall store error' }; },
+    async setShare() { shareCalled = true; return { ok: true, status: 200 }; },
+  };
+  await assert.rejects(
+    () => publishPostWorkflow(failPwApi, {
+      title: 'Paid Video',
+      body: '![Video](https://cdn.test/lattice/v.mp4)',
+      visibility: 'clearweb',
+      paywall: { enabled: true, amount: 500, currency: 'usd', teaser: '' },
+      isNew: true,
+    }),
+    /Bitcoin paywall failed/,
+  );
+  assert.equal(shareCalled, false, 'paid post must never flip public if setPaywall fails');
 });
 
 await test('review fixes: multi-line blockquote preserved, heading optional, invalid visibility defaults private, non-collision 409 does not retry', async () => {
