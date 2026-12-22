@@ -22,8 +22,10 @@
 ::  Retained up to pending-ttl (48h) while open so slow on-chain
 ::  confirmations settle, up to pending-closed-ttl (7d) after closing
 ::  (anchored to close/settle time), and 5m for unfilled reservations (inv='').
-::  Carries checkout link for same-browser invoice reuse and hashed client key
-::  who for per-client rate limiting.
+::  Carries checkout link for same-browser invoice reuse, hashed client key who
+::  for per-client rate limiting, and paid=? to protect Processing on-chain
+::  payments from eviction. Transient unlock codes live here (owner-only
+::  /paywall) until pruned; permanent unlock records store only hashes.
 ::
 +$  pending-pay
   $:  pax=path
@@ -35,10 +37,11 @@
       amount=@ud
       =currency
       at=@da
+      paid=?
       settled=?
   ==
 ::  +$  unlock-rec: stored at /paywall/unlocks/<pid-key> as [%1 unlock-rec].
-::  Only SHA-256 hashes of bearer unlock codes are stored, never raw codes.
+::  Permanent unlock records store only SHA-256 hashes of bearer unlock codes.
 ::
 +$  unlock-rec
   $:  hashes=(set @uv)
@@ -161,9 +164,11 @@
     pending-ttl
   (gth (add at.p ttl) now)
 ::  +evict-candidates: when live pending count reaches pending-total-max,
-::  return oldest tokens eligible for eviction (closed records, or unsettled
-::  invoices older than pending-evict-age = 65m, past BTCPay's 60m expiry)
-::  so abandoned checkouts never lock out new buyers while keeping disk <= 400.
+::  return oldest tokens eligible for eviction: first closed records
+::  (settled=&, whose permanent unlock hash is already in /paywall/unlocks),
+::  then unpaid (!paid) invoices older than pending-evict-age (65m, past
+::  BTCPay's 60m expiry). Paid-but-unconfirmed (paid=&) Processing invoices
+::  are NEVER evicted before pending-ttl (48h).
 ::
 ++  evict-candidates
   |=  [live=(list [tok=@ta p=pending-pay]) now=@da]
@@ -171,17 +176,18 @@
   =/  n=@ud  (lent live)
   ?:  (lth n pending-total-max)  ~
   =/  need=@ud  +((sub n pending-total-max))
-  =/  elig=(list [tok=@ta p=pending-pay])
-    %+  skim  live
-    |=  [tok=@ta p=pending-pay]
-    ?|  settled.p
-        &(!=('' inv.p) (lte (add at.p pending-evict-age) now))
-    ==
-  =/  ordered=(list [tok=@ta p=pending-pay])
-    %+  sort  elig
+  =/  by-age
     |=  [a=[tok=@ta p=pending-pay] b=[tok=@ta p=pending-pay]]
     (lth at.p.a at.p.b)
-  (turn (scag need ordered) head)
+  =/  closed=(list [tok=@ta p=pending-pay])
+    (sort (skim live |=([@ta p=pending-pay] settled.p)) by-age)
+  =/  abandoned=(list [tok=@ta p=pending-pay])
+    %+  sort
+      %+  skim  live
+      |=  [@ta p=pending-pay]
+      &(!settled.p !paid.p !=('' inv.p) (lte (add at.p pending-evict-age) now))
+    by-age
+  (turn (scag need (weld closed abandoned)) head)
 ::  +can-checkout: enforce short-window global burst cap (30 / 5 min, which
 ::  protects BTCPay even behind loopback proxies and stays below the 400-slot
 ::  eviction threshold over 65m), per-client hourly cap (10 / 1h for non-loopback

@@ -216,6 +216,7 @@
       [%paywall-set pax=path cfg=paywall-cfg:lpw]
       [%paywall-reserve tok=@ta pen=pending-pay:lpw]
       [%paywall-pending tok=@ta pen=pending-pay:lpw]
+      [%paywall-pending-paid tok=@ta]
       [%paywall-pending-drop tok=@ta]
       [%paywall-unlock pax=path pid=@uv code=@uv amount=@ud cur=currency:lpw tok=(unit @ta)]
   ==

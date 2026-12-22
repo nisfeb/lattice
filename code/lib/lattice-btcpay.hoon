@@ -183,7 +183,8 @@
   ==
 ::  +settled: only Settled means payment is final (Processing is unconfirmed).
 ::
-++  settled  |=(status=@t ^-(? =('Settled' status)))
+++  settled     |=(status=@t ^-(? =('Settled' status)))
+++  processing  |=(status=@t ^-(? =('Processing' status)))
 ::  ==  webhooks
 ::
 ::  +event-of: extract only the event type and invoiceId from a webhook body.

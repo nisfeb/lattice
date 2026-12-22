@@ -10829,6 +10829,12 @@
     ::  unconditionally so a paid invoice is never orphaned.
     ;<  ~  bind:m  (ensure-dirs up / /paywall/pending)
     (put-file (rf up /paywall/pending tok.act) [/ %noun] [%1 pen.act])
+      %paywall-pending-paid
+    ::  Mark an unconfirmed Processing payment paid=& so +evict-candidates
+    ::  never evicts it before pending-ttl (48h) while waiting for confirmations.
+    ;<  pen=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up tok.act)
+    ?:  |(?=(~ pen) paid.u.pen settled.u.pen)  (pure:m ~)
+    (put-file (rf up /paywall/pending tok.act) [/ %noun] [%1 u.pen(paid &)])
       %paywall-pending-drop
     ::  Cull an unfilled reservation (inv='', BTCPay failed before minting);
     ::  otherwise mark an expired/invalid invoice closed (settled=&, at=now)
@@ -21046,8 +21052,9 @@
   =/  pv  (~(get by fils) %paywall)
   ?~  pv  *paywall-cfg:lpw
   =/  g  (mole |.(;;([%1 paywall-cfg:lpw] (sang-noun:tarball sang.u.pv))))
-  ::  Fail closed when a %paywall file exists yet fails to parse.
-  ?~(g [& 1 %sats '' 0v0] +.u.g)
+  ::  Fail closed when a %paywall file exists yet fails to parse: amount > max-sats
+  ::  keeps +active=& (gating reads) while making +sane-cfg=| (blocking checkout).
+  ?~(g [& +(max-sats:lpw) %sats '' 0v0] +.u.g)
 ++  read-page-paywall
   |=  [up=@ud pax=path]
   =/  m  (fiber:fiber:nexus ,paywall-cfg:lpw)
@@ -21055,8 +21062,8 @@
   ;<  v=view:nexus  bind:m  (peek:fio (rf up (weld /page pax) %paywall) ~)
   ?.  ?=([%file *] v)  (pure:m *paywall-cfg:lpw)
   =/  g  (mole |.(;;([%1 paywall-cfg:lpw] (sang-noun:tarball sang.v))))
-  ::  Fail closed when a %paywall file exists yet fails to parse.
-  (pure:m ?~(g [& 1 %sats '' 0v0] +.u.g))
+  ::  Fail closed on corrupt %paywall (active=&, sane-cfg=|).
+  (pure:m ?~(g [& +(max-sats:lpw) %sats '' 0v0] +.u.g))
 ++  read-paywall-config
   |=  up=@ud
   =/  m  (fiber:fiber:nexus ,(map @t @t))
@@ -21150,7 +21157,7 @@
   %-  crip
   ;:  weld
     (trip (checkout-cookie-name:lpw pid pax))  "="  (trip tok)
-    "; Path=/apps/lattice/paywall; Max-Age=2700; HttpOnly; SameSite=Lax"
+    "; Path=/apps/lattice/paywall; Max-Age=604800; HttpOnly; SameSite=Lax"
     ?:(is-https "; Secure" "")
   ==
 ++  paywall-cookie-hdr
@@ -21236,6 +21243,7 @@
   ?.  ?=(%clearweb mode)  (send-err eyre-id 404 'not found')
   ;<  pw=paywall-cfg:lpw  bind:m  (read-page-paywall up pax)
   ?.  (active:lpw pw)  (send-err eyre-id 404 'not found')
+  ?.  (sane-cfg:lpw pw)  (send-err eyre-id 503 'paywall configuration error')
   ;<  cfg=(map @t @t)  bind:m  (read-paywall-config up)
   ?.  (takes-bitcoin:lpw cfg)
     (send-err eyre-id 503 'bitcoin paywall is not configured')
@@ -21243,13 +21251,24 @@
   =/  site=tape  (paywall-site-url cfg)
   ?:  =(~ site)
     (send-err eyre-id 503 'bitcoin paywall public site URL is not configured')
-  ::  Reuse this browser's existing open invoice for the same page if present
-  ::  so double-clicks and retries never mint duplicate BTCPay invoices.
+  ::  Check this browser's existing checkout cookie for the same page:
+  ::  1) If already settled & unlocked (e.g. webhook settled after buyer closed
+  ::     the tab), redirect to /paywall/return to deliver cookie + unlock code
+  ::     without asking them to pay twice.
+  ::  2) If still open and reusable, redirect to the existing BTCPay invoice.
   =/  ck-hdr=@t  (fall (get-header:http 'cookie' header-list.request.req) '')
   =/  prev-tok=(unit @ta)  (checkout-cookie-tok:lpw ck-hdr pid.pw pax)
   ;<  prev-pen=(unit pending-pay:lpw)  bind:m
     ?~  prev-tok  (pure:(fiber:fiber:nexus ,(unit pending-pay:lpw)) ~)
     (read-paywall-pending up u.prev-tok)
+  ;<  prev-unlocked=?  bind:m
+    =/  n  (fiber:fiber:nexus ,?)
+    ?.  &(?=(^ prev-tok) ?=(^ prev-pen) settled.u.prev-pen =(pid.pw pid.u.prev-pen))
+      (pure:n |)
+    ;<  rec=unlock-rec:lpw  bind:n  (read-paywall-unlocks up pid.pw pax)
+    (pure:n (is-unlocked:lpw rec code.u.prev-pen))
+  ?:  &(?=(^ prev-tok) prev-unlocked)
+    (send-see-other eyre-id (weld "/apps/lattice/paywall/return?tok=" (trip u.prev-tok)))
   ?:  &(?=(^ prev-pen) (reusable-pending:lpw u.prev-pen pid.pw pax amount.pw currency.pw now))
     (send-see-other eyre-id (trip link.u.prev-pen))
   ;<  eny=@uvJ  bind:m  get-entropy:io
@@ -21258,7 +21277,7 @@
   =/  who=@t  (paywall-client-key req)
   ::  Atomically reserve a checkout slot in the writer BEFORE calling BTCPay
   ::  so concurrent requests cannot bypass per-client or total storage caps.
-  =/  res=pending-pay:lpw  [pax pid.pw '' '' who code amount.pw currency.pw now |]
+  =/  res=pending-pay:lpw  [pax pid.pw '' '' who code amount.pw currency.pw now | |]
   ;<  ~  bind:m  (poke-eval [%paywall-reserve tok res])
   ;<  ~  bind:m  writer-drain
   ;<  reserved=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up tok)
@@ -21355,6 +21374,13 @@
       "<h1>Invoice expired</h1><p class=\"pw-teaser\">This Bitcoin invoice (<code>{(esc (trip inv.u.pen))}</code>) expired before payment settled. If you paid late, keep that invoice ID and contact the creator.</p><a class=\"pw-btn\" href=\"{(esc page-url)}\">Back to post</a>"
       ""
     ==
+  ?:  &(?=(^ inv) (processing:lbp status.u.inv) =(inv.u.pen id.u.inv) =(tok tok.u.inv))
+    ;<  ~  bind:m  (poke-eval [%paywall-pending-paid `@ta`tok])
+    %+  send-html-private  eyre-id
+    %:  paywall-html-shell  "Waiting for Bitcoin confirmation"
+      "<h1>Payment received, awaiting confirmation...</h1><p class=\"pw-teaser\">Your Bitcoin transaction has been seen by BTCPay Server and is waiting for confirmation. You can safely close this tab and return later from this browser.</p><a class=\"pw-btn sec\" href=\"/apps/lattice/paywall/return?tok={(esc (trip tok))}\">Refresh status</a>"
+      "<meta http-equiv=\"refresh\" content=\"10\">"
+    ==
   %+  send-html-private  eyre-id
   %:  paywall-html-shell  "Waiting for Bitcoin confirmation"
     "<h1>Waiting for confirmation...</h1><p class=\"pw-teaser\">Your payment is being confirmed on BTCPay Server. Lightning payments usually settle in seconds; on-chain payments settle after confirmation.</p><a class=\"pw-btn sec\" href=\"/apps/lattice/paywall/return?tok={(esc (trip tok))}\">Refresh status</a>"
@@ -21426,8 +21452,9 @@
   =/  ev  (event-of:lbp body)
   ?~  ev  (send-ok eyre-id)
   =/  is-settle=?  =('InvoiceSettled' type.u.ev)
+  =/  is-proc=?    |(=('InvoiceProcessing' type.u.ev) =('InvoiceReceivedPayment' type.u.ev))
   =/  is-dead=?    |(=('InvoiceExpired' type.u.ev) =('InvoiceInvalid' type.u.ev))
-  ?.  |(is-settle is-dead)  (send-ok eyre-id)
+  ?.  |(is-settle is-proc is-dead)  (send-ok eyre-id)
   ?.  (takes-bitcoin:lpw cfg)  (send-ok eyre-id)
   =/  get-req=request:http
     %:  invoice-get-request:lbp
@@ -21448,9 +21475,16 @@
             =(inv.u.pen id.u.inv)
             =((crip (pax-str pax.u.pen)) page.u.inv)
         ==
-      ~&  [%lattice-paywall-orphan id.u.inv page.u.inv]
       (send-err eyre-id 409 'pending checkout not found for settled invoice')
     ;<  ~  bind:m  (poke-eval [%paywall-unlock pax.u.pen pid.u.pen code.u.pen amount.u.pen currency.u.pen ``@ta`tok.u.inv])
+    ;<  ~  bind:m  writer-drain
+    (send-ok eyre-id)
+  ?:  ?&  ?=(^ pen)
+          =(inv.u.pen id.u.inv)
+          =((crip (pax-str pax.u.pen)) page.u.inv)
+          (processing:lbp status.u.inv)
+      ==
+    ;<  ~  bind:m  (poke-eval [%paywall-pending-paid `@ta`tok.u.inv])
     ;<  ~  bind:m  writer-drain
     (send-ok eyre-id)
   ?:  ?&  ?=(^ pen)

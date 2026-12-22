@@ -56,17 +56,20 @@
 ++  test-checkout-caps
   =/  now=@da  ~2026.12.21..12.00.00
   =/  lnk=@t   'https://btc.ex/i/1'
-  =/  fresh=pending-pay:lpw       [/posts/a 0v1 'i1' lnk 'cli1' 0v2 5.000 %sats (sub now ~m2) |]
-  =/  settled-p=pending-pay:lpw   [/posts/a 0v1 'i2' lnk 'cli1' 0v3 5.000 %sats (sub now ~m10) &]
-  =/  stale-p=pending-pay:lpw     [/posts/a 0v1 'i3' lnk 'cli1' 0v4 5.000 %sats (sub now ~h3) |]
-  =/  old-open=pending-pay:lpw    [/posts/a 0v1 'i4' lnk 'cli1' 0v5 5.000 %sats (sub now ~d3) |]
-  =/  old-closed=pending-pay:lpw  [/posts/a 0v1 'i5' lnk 'cli1' 0v6 5.000 %sats (sub now ~d8) &]
-  =/  old-res=pending-pay:lpw     [/posts/a 0v1 '' '' 'cli1' 0v7 5.000 %sats (sub now ~m10) |]
+  =/  fresh=pending-pay:lpw       [/posts/a 0v1 'i1' lnk 'cli1' 0v2 5.000 %sats (sub now ~m2) | |]
+  =/  settled-p=pending-pay:lpw   [/posts/a 0v1 'i2' lnk 'cli1' 0v3 5.000 %sats (sub now ~m10) & &]
+  =/  stale-p=pending-pay:lpw     [/posts/a 0v1 'i3' lnk 'cli1' 0v4 5.000 %sats (sub now ~h3) | |]
+  =/  proc-p=pending-pay:lpw      [/posts/a 0v1 'i6' lnk 'cli1' 0v8 5.000 %sats (sub now ~h3) & |]
+  =/  old-open=pending-pay:lpw    [/posts/a 0v1 'i4' lnk 'cli1' 0v5 5.000 %sats (sub now ~d3) | |]
+  =/  old-closed=pending-pay:lpw  [/posts/a 0v1 'i5' lnk 'cli1' 0v6 5.000 %sats (sub now ~d8) & &]
+  =/  old-res=pending-pay:lpw     [/posts/a 0v1 '' '' 'cli1' 0v7 5.000 %sats (sub now ~m10) | |]
   =/  cli-full=(list pending-pay:lpw)    (reap pending-client-max:lpw fresh)
   =/  burst-full=(list pending-pay:lpw)  (reap pending-burst-max:lpw fresh(who 'other'))
   =/  total-full=(list pending-pay:lpw)  (reap pending-total-max:lpw settled-p)
   =/  ev-list=(list [tok=@ta p=pending-pay:lpw])
-    [[%t-oldest stale-p(at (sub now ~h4))] (reap (dec pending-total-max:lpw) [%t-new fresh])]
+    [[%t-oldest stale-p(at (sub now ~h4))] [%t-proc proc-p(at (sub now ~h6))] (reap (sub pending-total-max:lpw 2) [%t-new fresh])]
+  =/  ev-closed-first=(list [tok=@ta p=pending-pay:lpw])
+    [[%t-closed settled-p] [%t-oldest stale-p(at (sub now ~h4))] (reap (sub pending-total-max:lpw 2) [%t-new fresh])]
   =/  ck-name=@t  (checkout-cookie-name:lpw 0v1 /posts/a)
   =/  ck-hdr=@t   (rap 3 ck-name '=t-abc123; other=1' ~)
   ;:  weld
@@ -89,9 +92,11 @@
     (expect !>((can-checkout:lpw (reap pending-total-max:lpw old-open) 'cli1' now)))
     (expect !>((can-checkout:lpw (reap pending-total-max:lpw old-closed) 'cli1' now)))
     (expect !>((can-checkout:lpw (reap pending-total-max:lpw old-res) 'cli1' now)))
-    ::  eviction selects oldest >65m-old abandoned record when at 400, preserving fresh ones
+    ::  eviction prioritizes closed records first, then oldest unpaid >65m records,
+    ::  and NEVER evicts paid-but-unconfirmed Processing invoices (paid=&)
     (expect-eq !>(`(list @ta)`~[%t-oldest]) !>((evict-candidates:lpw ev-list now)))
-    (expect-eq !>(`(list @ta)`~) !>((evict-candidates:lpw (reap pending-total-max:lpw [%t-new fresh]) now)))
+    (expect-eq !>(`(list @ta)`~[%t-closed]) !>((evict-candidates:lpw ev-closed-first now)))
+    (expect-eq !>(`(list @ta)`~) !>((evict-candidates:lpw (reap pending-total-max:lpw [%t-proc proc-p]) now)))
     ::  checkout cookie parsing and same-browser open invoice reuse
     (expect-eq !>(`(unit @ta)`[~ %t-abc123]) !>((checkout-cookie-tok:lpw ck-hdr 0v1 /posts/a)))
     (expect !>((reusable-pending:lpw fresh 0v1 /posts/a 5.000 %sats now)))
