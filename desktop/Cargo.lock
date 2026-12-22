@@ -1983,7 +1983,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-desktop"
-version = "1.0.69"
+version = "1.0.70"
 dependencies = [
  "base64 0.22.1",
  "fuser",
