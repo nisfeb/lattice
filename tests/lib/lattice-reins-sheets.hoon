@@ -354,24 +354,34 @@
   =.  ob  (outbox-push:rs ob s+'b')
   =.  ob  (outbox-push:rs ob s+'c')
   =/  got  (outbox-since:rs ob 1)
-  ::  verify 64-entry cap retention
+  ::  pruning delivered items removes id <= sent while preserving seq
+  =/  pr=outbox:rs  (outbox-prune:rs ob 2)
+  =/  pp=outbox:rs  (outbox-push-pruned:rs ob 2 s+'d')
+  ::  verify batch > 64 entries does not evict unsent replies, and cap holds
+  =/  n=@ud  (add 20 outbox-cap:rs)
   =/  big=outbox:rs  *outbox:rs
   =/  i=@ud  0
   =.  big
     |-  ^-  outbox:rs
-    ?:  =(80 i)  big
+    ?:  =(n i)  big
     $(i +(i), big (outbox-push:rs big (numb:enjs:format i)))
   ;:  weld
     (expect-eq !>(3) !>(seq.ob))
     (expect-eq !>(~[[2 s+'b'] [3 s+'c']]) !>(got))
-    (expect-eq !>(80) !>(seq.big))
+    (expect-eq !>(3) !>(seq.pr))
+    (expect-eq !>(~[[3 s+'c']]) !>(items.pr))
+    (expect-eq !>(4) !>(seq.pp))
+    (expect-eq !>(~[[3 s+'c'] [4 s+'d']]) !>((outbox-since:rs pp 2)))
+    (expect-eq !>(n) !>(seq.big))
+    (yes (gth outbox-cap:rs 64))
     (expect-eq !>(outbox-cap:rs) !>((lent items.big)))
-    (expect-eq !>(17) !>(id:(snag 0 (outbox-since:rs big 0))))
-    (expect-eq !>(80) !>(id:(rear (outbox-since:rs big 0))))
+    (expect-eq !>(21) !>(id:(snag 0 (outbox-since:rs big 0))))
+    (expect-eq !>(n) !>(id:(rear (outbox-since:rs big 0))))
   ==
 ++  test-second-tab-board-and-missing-notes-col
-  ::  Board is the 2nd worksheet (after Overview), lacks Notes column,
-  ::  and has a self-closing row + covered cell
+  ::  Board is the 2nd worksheet (after Overview) and lacks Ready/Spec/Notes:
+  ::  patch-board-fods still writes ID/Status and silently skips missing Notes,
+  ::  while read-board-rows refuses because required headers are missing.
   =/  xml=@t
     %-  crip
     ;:  weld
@@ -398,17 +408,283 @@
     ~[[2 (~(gas by *(map @t @t)) ~[['ID' 'K-9a01'] ['Status' 'Parked'] ['Notes' 'ignored because no Notes col']])]]
   ?>  ?=(%& -.pr)
   =/  rr  (read-board-rows:rs p.pr)
-  ?>  ?=(%& -.rr)
   =/  ot=tape  (trip p.pr)
   ;:  weld
     (yes (has "<table:table table:name=\"Overview\"><table:table-row><table:table-cell office:value-type=\"string\"><text:p>Intro</text:p></table:table-cell></table:table-row></table:table>" ot))
     ::  no xmlns:calcext in doc -> patcher must NOT introduce calcext:value-type
     (no (has "calcext:" ot))
+    (yes (has "<text:p>K-9a01</text:p>" ot))
+    (yes (has "<text:p>Parked</text:p>" ot))
+    ::  reader rejects sheet missing required headers (Ready/Spec/Notes)
+    (yes ?=(%| -.rr))
+    (yes (has "missing required header:" (trip ?:(?=(%| -.rr) p.rr ''))))
+  ==
+++  test-missing-required-headers-error
+  =/  mk
+    |=  hdrs=(list tape)
+    ^-  @t
+    =/  cells=tape
+      %-  zing
+      %+  turn  hdrs
+      |=(h=tape :(weld "<table:table-cell office:value-type=\"string\"><text:p>" h "</text:p></table:table-cell>"))
+    %-  crip
+    ;:  weld
+      "<?xml version=\"1.0\"?><office:document xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" office:mimetype=\"application/vnd.oasis.opendocument.spreadsheet\"><office:body><office:spreadsheet><table:table table:name=\"Board\">"
+      "<table:table-row>"
+      cells
+      "</table:table-row>"
+      "<table:table-row><table:table-cell office:value-type=\"string\"><text:p>K-1</text:p></table:table-cell></table:table-row>"
+      "</table:table></office:spreadsheet></office:body></office:document>"
+    ==
+  =/  r-noid    (read-board-rows:rs (mk ~["Ready" "Status" "Title" "Spec" "Notes"]))
+  =/  r-nordy   (read-board-rows:rs (mk ~["ID" "Status" "Title" "Spec" "Notes"]))
+  =/  r-nosts   (read-board-rows:rs (mk ~["ID" "Ready" "Title" "Spec" "Notes"]))
+  =/  r-nottl   (read-board-rows:rs (mk ~["ID" "Ready" "Status" "Spec" "Notes"]))
+  =/  r-nospc   (read-board-rows:rs (mk ~["ID" "Ready" "Status" "Title" "Notes"]))
+  =/  r-nonts   (read-board-rows:rs (mk ~["ID" "Ready" "Status" "Title" "Spec"]))
+  ::  row inserted above Row 1 pushes headers to Row 2
+  =/  shifted=@t
+    '<?xml version="1.0"?><office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:mimetype="application/vnd.oasis.opendocument.spreadsheet"><office:body><office:spreadsheet><table:table table:name="Board"><table:table-row><table:table-cell office:value-type="string"><text:p>Banner</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="string"><text:p>ID</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>Ready</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>Status</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>Title</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>Spec</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>Notes</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document>'
+  =/  r-shift   (read-board-rows:rs shifted)
+  ::  all 6 required headers (without optional Project/Priority) succeeds
+  =/  r-ok      (read-board-rows:rs (mk ~["ID" "Ready" "Status" "Title" "Spec" "Notes"]))
+  ;:  weld
+    (expect-eq !>([%| 'missing required header: ID']) !>(r-noid))
+    (expect-eq !>([%| 'missing required header: Ready']) !>(r-nordy))
+    (expect-eq !>([%| 'missing required header: Status']) !>(r-nosts))
+    (expect-eq !>([%| 'missing required header: Title']) !>(r-nottl))
+    (expect-eq !>([%| 'missing required header: Spec']) !>(r-nospc))
+    (expect-eq !>([%| 'missing required header: Notes']) !>(r-nonts))
+    (expect-eq !>([%| 'missing required header: ID']) !>(r-shift))
+    (yes ?=(%& -.r-ok))
+  ==
+++  test-row-cap-error-and-exact-limit
+  =/  mk-n
+    |=  n=@ud
+    ^-  @t
+    %-  crip
+    ;:  weld
+      "<?xml version=\"1.0\"?><office:document xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" office:mimetype=\"application/vnd.oasis.opendocument.spreadsheet\"><office:body><office:spreadsheet><table:table table:name=\"Board\">"
+      "<table:table-row>"
+      "<table:table-cell office:value-type=\"string\"><text:p>ID</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Ready</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Status</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Title</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Spec</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Notes</text:p></table:table-cell>"
+      "</table:table-row>"
+      "<table:table-row table:number-rows-repeated=\""
+      (a-co:co n)
+      "\">"
+      "<table:table-cell table:number-columns-repeated=\"3\"/>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Task</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Do it</text:p></table:table-cell>"
+      "</table:table-row>"
+      "<table:table-row table:number-rows-repeated=\"1046575\"><table:table-cell table:number-columns-repeated=\"6\"/></table:table-row>"
+      "</table:table></office:spreadsheet></office:body></office:document>"
+    ==
+  =/  r-over  (read-board-rows:rs (mk-n 2.001))
+  =/  r-ok    (read-board-rows:rs (mk-n 2.000))
+  ?>  ?=(%& -.r-ok)
+  ;:  weld
+    (expect-eq !>([%| 'sheet exceeds 2000 row limit']) !>(r-over))
+    (expect-eq !>(2.000) !>((lent p.r-ok)))
+  ==
+++  test-id-cell-patch-strict-errors
+  ::  1. Covered/merged ID cell must return error (not silent patched)
+  =/  cov-xml=@t
+    %-  crip
+    ;:  weld
+      "<?xml version=\"1.0\"?><office:document xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" office:mimetype=\"application/vnd.oasis.opendocument.spreadsheet\"><office:body><office:spreadsheet><table:table table:name=\"Board\">"
+      "<table:table-row>"
+      "<table:table-cell office:value-type=\"string\"><text:p>ID</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Ready</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Status</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Title</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Spec</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Notes</text:p></table:table-cell>"
+      "</table:table-row>"
+      "<table:table-row>"
+      "<table:covered-table-cell/>"
+      "<table:table-cell office:value-type=\"string\"><text:p>yes</text:p></table:table-cell>"
+      "<table:table-cell/>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Merged row</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Spec</text:p></table:table-cell>"
+      "<table:covered-table-cell/>"
+      "</table:table-row>"
+      "</table:table></office:spreadsheet></office:body></office:document>"
+    ==
+  =/  p-cov-id
+    (patch-board-fods:rs cov-xml ~[[2 (~(gas by *(map @t @t)) ~[['ID' 'K-1111']])]])
+  ::  Covered Notes cell (without ID) still skips cleanly
+  =/  p-cov-notes
+    (patch-board-fods:rs cov-xml ~[[2 (~(gas by *(map @t @t)) ~[['Notes' 'hi']])]])
+  ::  2. Missing ID column when patching ID must return error
+  =/  noid-xml=@t
+    '<?xml version="1.0"?><office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:mimetype="application/vnd.oasis.opendocument.spreadsheet"><office:body><office:spreadsheet><table:table table:name="Board"><table:table-row><table:table-cell office:value-type="string"><text:p>Title</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>Status</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="string"><text:p>Task</text:p></table:table-cell><table:table-cell/></table:table-row></table:table></office:spreadsheet></office:body></office:document>'
+  =/  p-noid
+    (patch-board-fods:rs noid-xml ~[[2 (~(gas by *(map @t @t)) ~[['ID' 'K-2222']])]])
+  ::  3. Target row out of bounds when patching ID must return error
+  =/  p-oob
+    (patch-board-fods:rs cov-xml ~[[99 (~(gas by *(map @t @t)) ~[['ID' 'K-3333']])]])
+  ;:  weld
+    (yes ?=(%| -.p-cov-id))
+    (yes (has "cannot write ID cell:" (trip ?:(?=(%| -.p-cov-id) p.p-cov-id ''))))
+    (yes ?=(%& -.p-cov-notes))
+    (yes ?=(%| -.p-noid))
+    (yes (has "cannot write ID cell:" (trip ?:(?=(%| -.p-noid) p.p-noid ''))))
+    (yes ?=(%| -.p-oob))
+    (yes (has "cannot write ID cell:" (trip ?:(?=(%| -.p-oob) p.p-oob ''))))
+  ==
+++  test-entity-heavy-attribute-linear-scan
+  ::  M1 regression: 500 entities inside a single formula attribute must scan
+  ::  in linear time (O(n)) and patch accurately without losing bytes.
+  =/  ents=tape  (zing (reap 500 "&gt;&quot;"))
+  =/  xml=@t
+    %-  crip
+    ;:  weld
+      "<?xml version=\"1.0\"?><office:document xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" office:mimetype=\"application/vnd.oasis.opendocument.spreadsheet\"><office:body><office:spreadsheet><table:table table:name=\"Board\">"
+      "<table:table-row>"
+      "<table:table-cell office:value-type=\"string\"><text:p>ID</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Ready</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Status</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Title</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Spec</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Notes</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Formula</text:p></table:table-cell>"
+      "</table:table-row>"
+      "<table:table-row>"
+      "<table:table-cell/>"
+      "<table:table-cell office:value-type=\"string\"><text:p>yes</text:p></table:table-cell>"
+      "<table:table-cell/>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Entity test</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Spec</text:p></table:table-cell>"
+      "<table:table-cell/>"
+      "<table:table-cell table:formula=\"of:="
+      ents
+      "\" office:value-type=\"string\"><text:p>x</text:p></table:table-cell>"
+      "</table:table-row>"
+      "</table:table></office:spreadsheet></office:body></office:document>"
+    ==
+  =/  pr  (patch-board-fods:rs xml ~[[2 (~(gas by *(map @t @t)) ~[['ID' 'K-e001'] ['Status' 'Working']])]])
+  ?>  ?=(%& -.pr)
+  =/  rr  (read-board-rows:rs p.pr)
+  ?>  ?=(%& -.rr)
+  ;:  weld
+    (yes (has ents (trip p.pr)))
     (expect-eq !>(1) !>((lent p.rr)))
-    (expect-eq !>('Only title') !>(title:(snag 0 p.rr)))
-    (expect-eq !>('K-9a01') !>(id:(snag 0 p.rr)))
-    (expect-eq !>('Parked') !>(status:(snag 0 p.rr)))
-    (expect-eq !>('') !>(notes:(snag 0 p.rr)))
+    (expect-eq !>('K-e001') !>(id:(snag 0 p.rr)))
+    (expect-eq !>('Working') !>(status:(snag 0 p.rr)))
+  ==
+++  test-duplicate-board-sheets-first-wins
+  ::  When two worksheets are named "Board", BOTH reader and patcher must pick
+  ::  the FIRST exact match so headers and splice always agree.
+  =/  xml=@t
+    %-  crip
+    ;:  weld
+      "<?xml version=\"1.0\"?><office:document xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" office:mimetype=\"application/vnd.oasis.opendocument.spreadsheet\"><office:body><office:spreadsheet>"
+      "<table:table table:name=\"Board\">"
+      "<table:table-row>"
+      "<table:table-cell office:value-type=\"string\"><text:p>ID</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Ready</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Status</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Title</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Spec</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>Notes</text:p></table:table-cell>"
+      "</table:table-row>"
+      "<table:table-row>"
+      "<table:table-cell/>"
+      "<table:table-cell office:value-type=\"string\"><text:p>yes</text:p></table:table-cell>"
+      "<table:table-cell/>"
+      "<table:table-cell office:value-type=\"string\"><text:p>First board task</text:p></table:table-cell>"
+      "<table:table-cell office:value-type=\"string\"><text:p>First spec</text:p></table:table-cell>"
+      "<table:table-cell/>"
+      "</table:table-row>"
+      "</table:table>"
+      "<table:table table:name=\"Board\">"
+      "<table:table-row><table:table-cell office:value-type=\"string\"><text:p>Decoy</text:p></table:table-cell></table:table-row>"
+      "<table:table-row><table:table-cell office:value-type=\"string\"><text:p>Second board untouched</text:p></table:table-cell></table:table-row>"
+      "</table:table>"
+      "</office:spreadsheet></office:body></office:document>"
+    ==
+  =/  pr  (patch-board-fods:rs xml ~[[2 (~(gas by *(map @t @t)) ~[['ID' 'K-1st'] ['Status' 'Queued']])]])
+  ?>  ?=(%& -.pr)
+  =/  rr  (read-board-rows:rs p.pr)
+  ?>  ?=(%& -.rr)
+  ;:  weld
+    (expect-eq !>(1) !>((lent p.rr)))
+    (expect-eq !>('K-1st') !>(id:(snag 0 p.rr)))
+    (expect-eq !>('Queued') !>(status:(snag 0 p.rr)))
+    (expect-eq !>('First board task') !>(title:(snag 0 p.rr)))
+    (yes (has "<text:p>Second board untouched</text:p>" (trip p.pr)))
+  ==
+++  test-c0-control-chars-stripped
+  ::  M4: C0 bytes < 0x20 other than TAB(9)/LF(10)/CR(13) must be stripped
+  ::  from template title, xml-esc, odf-line, and patched cell text.
+  =/  ansi-title=@t  (crip ~['A' `@tD`27 '[' '3' '1' 'm' 'B' `@tD`7 'C'])
+  =/  ansi-note=@t   (crip ~['o' 'k' `@tD`27 '[' '0' 'm' `@tD`0 `@tD`8 '\09' 'x' '\0a' 'y'])
+  =/  tmpl=@t  (make-board-fods:rs ansi-title ~)
+  =/  pr  (patch-board-fods:rs calc-fods ~[[2 (~(gas by *(map @t @t)) ~[['Notes' ansi-note]])]])
+  ?>  ?=(%& -.pr)
+  =/  rr  (read-board-rows:rs p.pr)
+  ?>  ?=(%& -.rr)
+  =/  no-bad-c0
+    |=  t=tape
+    ^-  ?
+    %+  levy  t
+    |=(c=@tD !(is-c0-bad:fs c))
+  ;:  weld
+    (yes (no-bad-c0 (trip tmpl)))
+    (yes (no-bad-c0 (trip p.pr)))
+    (yes (has "<dc:title>A[31mBC</dc:title>" (trip tmpl)))
+    (expect-eq !>('ok[0m\09x\0ay') !>(notes:(snag 0 p.rr)))
+  ==
+++  test-mismatched-closing-tags-refused
+  =/  bad1=@t
+    '<?xml version="1.0"?><office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:mimetype="application/vnd.oasis.opendocument.spreadsheet"><office:body><office:spreadsheet><table:table table:name="Board"><table:table-row><table:table-cell office:value-type="string"><text:p>ID</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>Ready</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>Status</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>Title</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>Spec</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>Notes</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell><text:p>x</wrong:tag></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document>'
+  =/  r1  (patch-board-fods:rs bad1 ~[[2 (~(gas by *(map @t @t)) ~[['ID' 'K-bad']])]])
+  =/  s1  (scan-spans:fs '<a><b></a></b>')
+  =/  s2  (scan-spans:fs '<a><b></b>')
+  ;:  weld
+    (yes ?=(%| -.r1))
+    (expect-eq !>([%| 'mismatched closing tag']) !>(s1))
+    (expect-eq !>([%| 'unclosed xml tag']) !>(s2))
+  ==
+++  test-owned-guard-and-snapshot-filtering
+  =/  snaps=(list sheet-snap-item:rs)
+    :~  ['0v1.a' 'boards/live' 'Live' 1 'active']
+        ['0v2.b' 'boards/pending' 'Pending' 0 'creating']
+        ['0v3.c' 'boards/broken' 'Broken' 0 'error']
+        ['0v4.d' 'boards/old' 'Old' 5 'archived']
+        ['0v5.e' 'boards/unowned' 'Unowned' 2 'active']
+    ==
+  =/  raw-w=(map path @t)  (snapshot-to-watches:rs snaps)
+  =/  owned=(map @t @t)
+    %-  ~(gas by *(map @t @t))
+    ~[['boards/live' '0v1.a'] ['boards/archived-owned' '0v9.z']]
+  =/  filt=(map path @t)  (filter-owned-watches:rs owned raw-w)
+  =/  ws=watch-state:rs  [0v0 filt owned]
+  ;:  weld
+    ::  snapshot-to-watches excludes creating, error, archived
+    (expect-eq !>(2) !>(~(wyt by raw-w)))
+    (yes (~(has by raw-w) /boards/live))
+    (no (~(has by raw-w) /boards/pending))
+    (no (~(has by raw-w) /boards/broken))
+    (no (~(has by raw-w) /boards/old))
+    ::  filter-owned-watches refuses to adopt pre-existing unowned page
+    (expect-eq !>((~(gas by *(map path @t)) ~[[/boards/live '0v1.a']])) !>(filt))
+    ::  is-owned-board & is-guarded-board (C3 agent-key guard)
+    (expect-eq !>(`'0v1.a') !>((is-owned-board:rs ws /boards/live)))
+    (expect-eq !>(`'0v9.z') !>((is-owned-board:rs ws /boards/archived-owned)))
+    (expect-eq !>(~) !>((is-owned-board:rs ws /boards/unowned)))
+    (yes (is-guarded-board:rs ws /boards/live))
+    (yes (is-guarded-board:rs ws /boards/archived-owned))
+    (no (is-guarded-board:rs ws /boards/unowned))
+    (no (is-guarded-board:rs ws /notes/live))
+    ::  idempotent create vs pre-existing page collision (M2/M3)
+    (expect-eq !>(%idempotent) !>((create-on-existing:rs ws 'boards/live' '0v1.a')))
+    (expect-eq !>(%conflict) !>((create-on-existing:rs ws 'boards/live' '0v9.other')))
+    (expect-eq !>(%conflict) !>((create-on-existing:rs ws 'boards/unowned' '0v5.e')))
   ==
 ++  test-decode-sheet-batch
   =/  j-batch=json

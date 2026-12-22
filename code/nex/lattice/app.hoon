@@ -667,11 +667,14 @@
             [%fall %& [/ %'acl-res'] [[/ %noun] *(list [@ta *])]]
         ::  /reins-sheets.sig: same-ship Gall bridge watching /sheets on
         ::  [our %reins] and poking %json results back. Fails soft when %reins
-        ::  is absent. /reins-sheets holds watched board paths + last fact hash;
-        ::  /reins-outbox queues outbound %json pokes from /main.sig.
+        ::  is absent. /reins-sheets holds watched board paths, bridge-owned
+        ::  board registry, and last fact hash; /reins-outbox queues outbound
+        ::  %json pokes from /main.sig; /reins-sent persists the last delivered
+        ::  outbox sequence cursor.
             [%fall %& [/ %'reins-sheets.sig'] [[/ %sig] ~]]
             [%fall %& [/ %'reins-sheets'] [[/ %noun] *watch-state:lrs]]
             [%fall %& [/ %'reins-outbox'] [[/ %noun] *outbox:lrs]]
+            [%fall %& [/ %'reins-sent'] [[/ %noun] 0]]
         ==
     ::
     ++  on-file
@@ -785,7 +788,7 @@
           ::  nor for reading the inbox or non-mutating reins bridge ops
           ?:  ?&  =([/lattice %eval-action] p.sage)
                   =/  ea=eval-action:le  !<(eval-action:le q.sage)
-                  ?|  ?=(?(%notify-read %reins-sheets-set %reins-sheet-sync %reins-sheet-unwatch) -.ea)
+                  ?|  ?=(?(%notify-read %reins-sheets-set %reins-sheet-sync %reins-sheet-unwatch %reins-outbox-ack) -.ea)
                       ?&  ?=(%reins-sheet-batch -.ea)
                           !(lien items.ea |=(it=sheet-intent:lrs ?=(?(%create-sheet %patch-sheet) -.it)))
                       ==
@@ -1350,6 +1353,17 @@
       `[403 'outside this key\'s scope']
     ~
   ?^  key-sync  (send-err eyre-id code.u.key-sync msg.u.key-sync)
+  ::  C3: refuse agent-key writes to Reins-owned/watched board pages
+  ;<  onto-reins=?  bind:m
+    =/  n  (fiber:fiber:nexus ,?)
+    ?~  key  (pure:n |)
+    =/  todo=(list [nam=@t typ=@t bod=@t bas=(unit @ud)])  items
+    |-  ^-  form:n
+    ?~  todo  (pure:n |)
+    ;<  rb=?  bind:n  (is-reins-guarded-board up (pax-of nam.i.todo))
+    ?:  rb  (pure:n &)
+    $(todo t.todo)
+  ?:  onto-reins  (send-err eyre-id 403 'reins board pages cannot be written by agent keys')
   ::  a key may not change the kind of a fodt, fods or geojson page (+fodt-at)
   ;<  onto-fodt=(unit rich)  bind:m
     =/  n  (fiber:fiber:nexus ,(unit rich))
@@ -4504,6 +4518,9 @@
     ::  the key's write grant is explicit consent from the owner.
     ?.  (may-path:ky u.key %local (pax-of u.name) %write)
       (send-err eyre-id 403 'outside this key\'s scope')
+    ::  C3: refuse agent-key writes to Reins-owned/watched board pages
+    ;<  rb=?  bind:m  (is-reins-guarded-board up (pax-of u.name))
+    ?:  rb  (send-err eyre-id 403 'reins board pages cannot be written by agent keys')
     ::  the scope check above is on the leaf. ?dnames= would also name the
     ::  folders above it, so keep only the names this key may write
     ;<  args=(map @t @t)  bind:m  (key-dname-args u.key rnow args (pax-of u.name))
@@ -7050,7 +7067,7 @@
           %+  line  '/sys/iris/'
           'fetch a web page you ask for and keep it as a note. This road is any URL, not only the ones you name'
           %+  line  '/sys/gall/'
-          'talk to other agents on this ship and to grubbery on other ships. This one road also reaches %hood, so it can install software here - lattice uses that only for the obelisk install button'
+          'talk to other agents on this ship (including obelisk and reins) and to grubbery on other ships. This one road also reaches %hood, so it can install software here - lattice uses that only for the obelisk install button'
         ::  Both of these were reached and never declared, and scripts/
         ::  weir-check.py is what found them - neither road appears in this
         ::  file, because both live inside the io arm.
@@ -7099,7 +7116,7 @@
         ::  Refuse this and lattice is unaffected except for the obelisk
         ::  mirror, which goes back to reporting not-installed.
           %+  line  '/sys/gall/'
-          'check whether the obelisk mirror is connected, by reading the subscription grubbery keeps for it. Refuse this and lattice still works; the settings page just cannot tell you whether the mirror is running'
+          'check whether the obelisk mirror and reins sheet bridge are connected, by reading the subscriptions grubbery keeps for them. Refuse this and lattice still works; those bridges just cannot run'
         ::  the peer mirror: every other ship's namespace appears under
         ::  /sys/ames/ships/<ship>/root, and reading a page someone else
         ::  published is a peek there. Without it the read is vetoed at
@@ -10339,6 +10356,13 @@
       %make-by
     $(act [%make-by-op pax.act src.act who.act '' base.act])
       %make-by-op
+    ::  defense-in-depth C3 guard: refuse agent-key writes to Reins board pages
+    ;<  rb=?  bind:m
+      ?.  (is-key-wid who.act)  (pure:(fiber:fiber:nexus ,?) |)
+      (is-reins-guarded-board root pax.act)
+    ?:  rb
+      %-  (say 1 ~[leaf+"lattice: refused key write to reins board {(spud pax.act)}"])
+      (pure:m ~)
     ;<  pc=[rev=@ud src=(unit @t)]  bind:m  (page-head pax.act)
     ::  a claimed base is a page at that rev: gone since is moved past too
     ?:  ?&(?=(^ base.act) |(?=(~ src.pc) !=(u.base.act rev.pc)) !=(`src.act src.pc))
@@ -10449,9 +10473,16 @@
     ::  the ship for as long as every write and compile took (security audit
     ::  run-1). Pokes to the writer stay queued meanwhile.
     =/  who=@t  ?:(=('' who.act) 'owner' who.act)
+    =/  keyw=?  (is-key-wid who)
     =|  done=@ud
     |-  ^-  form:m
     ?~  pages.act  (pure:m ~)
+    ;<  rb=?  bind:m
+      ?.  keyw  (pure:(fiber:fiber:nexus ,?) |)
+      (is-reins-guarded-board root pax.i.pages.act)
+    ?:  rb
+      %-  (say 1 ~[leaf+"lattice: refused key batch write to reins board {(spud pax.i.pages.act)}"])
+      $(pages.act t.pages.act)
     ;<  ~  bind:m
       ?.  &(!=(0 done) =(0 (mod done 10)))  (pure:m ~)
       (sleep-draining (div ~s1 100))
@@ -10755,6 +10786,8 @@
     (apply-reins-sheet-unwatch root seen.act sid.act page.act)
       %reins-sheet-batch
     (apply-reins-sheet-batch root now seen.act items.act)
+      %reins-outbox-ack
+    (apply-reins-outbox-ack root sent.act)
       %dname
     ::  the display name sits beside a page's %code or a folder's flags, as
     ::  a %name grub. '' clears it: the name typed at a rename was a valid
@@ -30285,34 +30318,78 @@
 ::
 ::  ── same-ship %reins Kanban fods sheet bridge ───────────────────────
 ::
+++  is-key-wid
+  |=  w=@t
+  ^-  ?
+  =("key-" (scag 4 (trip w)))
+++  is-reins-guarded-board
+  |=  [root=@ud pax=path]
+  =/  m  (fiber:fiber:nexus ,?)
+  ^-  form:m
+  ?.  (is-board-path:lrs pax)  (pure:m |)
+  ;<  ws=watch-state:lrs  bind:m  (read-reins-sheets root)
+  (pure:m (is-guarded-board:lrs ws pax))
 ++  read-reins-sheets
   |=  root=@ud
   =/  m  (fiber:fiber:nexus ,watch-state:lrs)
   ^-  form:m
   ;<  vw=view:nexus  bind:m  (peek:fio (rf root / %'reins-sheets') ~)
   ?.  ?=([%file *] vw)  (pure:m *watch-state:lrs)
-  (pure:m (fall (mole |.(;;(watch-state:lrs (sang-noun:tarball sang.vw)))) *watch-state:lrs))
+  =/  raw=*  (sang-noun:tarball sang.vw)
+  =/  cur=(unit watch-state:lrs)  (mole |.(;;(watch-state:lrs raw)))
+  ?^  cur  (pure:m u.cur)
+  ::  migrate legacy 2-tuple [seen watches] without wiping watches
+  =/  old=(unit [seen=@uv watches=(map path @t)])
+    (mole |.(;;([seen=@uv watches=(map path @t)] raw)))
+  ?^  old  (pure:m [seen.u.old watches.u.old ~])
+  %-  (say 2 ~[leaf+"lattice: reins-sheets state unreadable; resetting"])
+  (pure:m *watch-state:lrs)
 ++  write-reins-sheets
   |=  [root=@ud ws=watch-state:lrs]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   (put-file (rf root / %'reins-sheets') [/ %noun] ws)
+++  read-reins-sent
+  |=  root=@ud
+  =/  m  (fiber:fiber:nexus ,@ud)
+  ^-  form:m
+  ;<  vw=view:nexus  bind:m  (peek:fio (rf root / %'reins-sent') ~)
+  ?.  ?=([%file *] vw)  (pure:m 0)
+  (pure:m (fall (mole |.(;;(@ud (sang-noun:tarball sang.vw)))) 0))
+++  write-reins-sent
+  |=  [root=@ud sent=@ud]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  (put-file (rf root / %'reins-sent') [/ %noun] sent)
 ++  read-reins-outbox
   |=  root=@ud
   =/  m  (fiber:fiber:nexus ,outbox:lrs)
   ^-  form:m
   ;<  vw=view:nexus  bind:m  (peek:fio (rf root / %'reins-outbox') ~)
   ?.  ?=([%file *] vw)  (pure:m *outbox:lrs)
-  (pure:m (fall (mole |.(;;(outbox:lrs (sang-noun:tarball sang.vw)))) *outbox:lrs))
+  =/  cur=(unit outbox:lrs)  (mole |.(;;(outbox:lrs (sang-noun:tarball sang.vw))))
+  ?^  cur  (pure:m u.cur)
+  %-  (say 2 ~[leaf+"lattice: reins-outbox state unreadable; resetting"])
+  (pure:m *outbox:lrs)
 ++  push-reins-outbox
   |=  [root=@ud jon=json]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  ob=outbox:lrs  bind:m  (read-reins-outbox root)
-  (put-file (rf root / %'reins-outbox') [/ %noun] (outbox-push:lrs ob jon))
+  ;<  sent=@ud  bind:m  (read-reins-sent root)
+  (put-file (rf root / %'reins-outbox') [/ %noun] (outbox-push-pruned:lrs ob sent jon))
+++  apply-reins-outbox-ack
+  |=  [root=@ud sent=@ud]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  ob=outbox:lrs  bind:m  (read-reins-outbox root)
+  =/  pr=outbox:lrs  (outbox-prune:lrs ob sent)
+  ?:  =(items.pr items.ob)  (pure:m ~)
+  (put-file (rf root / %'reins-outbox') [/ %noun] pr)
 ::  +reins-on-page-saved: called from +write-page-inner on any EXTERNAL
 ::  save (owner HTTP, lattice-fs, Ames collaborator %peer-page-save, batch)
 ::  to a `/boards/<slug>` page. Never fires on internal bridge writes.
+::  Only serves pages owned by this bridge for the watched sheetId.
 ++  reins-on-page-saved
   |=  [root=@ud pax=path src=@t]
   =/  m  (fiber:fiber:nexus ,~)
@@ -30320,6 +30397,7 @@
   ;<  ws=watch-state:lrs  bind:m  (read-reins-sheets root)
   =/  sid=(unit @t)  (~(get by watches.ws) pax)
   ?~  sid  (pure:m ~)
+  ?.  =(sid (is-owned-board:lrs ws pax))  (pure:m ~)
   =/  un=(unit [builder=@tas body=@t])  (unwrap-content src)
   ?~  un  (pure:m ~)
   ?.  =(%fods builder.u.un)  (pure:m ~)
@@ -30335,7 +30413,9 @@
   ;<  ws=watch-state:lrs  bind:m  (read-reins-sheets root)
   ?:  &(!=(0v0 seen) =(seen seen.ws))  (pure:m ~)
   =/  ns=@uv  ?:(=(0v0 seen) seen.ws seen)
-  (write-reins-sheets root [ns watches])
+  ::  M3: never adopt pre-existing pages via snapshot; only watch owned pages
+  =/  nw=(map path @t)  (filter-owned-watches:lrs owned.ws watches)
+  (write-reins-sheets root [ns nw owned.ws])
 ++  apply-reins-sheet-unwatch
   |=  [root=@ud seen=@uv sid=@t page=@t]
   =/  m  (fiber:fiber:nexus ,~)
@@ -30347,7 +30427,7 @@
   =/  nw=(map path @t)
     ?~  px  watches.ws
     (~(del by watches.ws) u.px)
-  (write-reins-sheets root [ns nw])
+  (write-reins-sheets root [ns nw owned.ws])
 ++  apply-reins-sheet-create
   |=  [root=@ud now=@da seen=@uv sid=@t page=@t name=@t headers=(list @t)]
   =/  m  (fiber:fiber:nexus ,~)
@@ -30362,7 +30442,14 @@
   ;<  up=@ud  bind:m  nexus-up
   ;<  ex=?  bind:m  (peek-exists:fio (rf up (weld /page u.px) %code))
   ?:  ex
-    (push-reins-outbox root (en-bridge-error:lrs sid 'sheet page already exists'))
+    ::  Idempotent create (M2/M3): if this bridge ALREADY created the page
+    ::  for this exact sheetId, ensure it is watched and re-reply `created`
+    ::  with the current rev. Otherwise refuse and do NOT watch it.
+    ?:  ?=(%conflict (create-on-existing:lrs ws page sid))
+      (push-reins-outbox root (en-bridge-error:lrs sid 'sheet page already exists'))
+    ;<  pc=[rev=@ud src=(unit @t)]  bind:m  (page-head u.px)
+    ;<  ~  bind:m  (write-reins-sheets root [ns (~(put by watches.ws) u.px sid) owned.ws])
+    (push-reins-outbox root (en-bridge-created:lrs sid page rev.pc))
   ;<  lk=(unit [l=link:ll at=@da])  bind:m  (link-at u.px)
   ?^  lk
     (push-reins-outbox root (en-bridge-error:lrs sid 'sheet path is a link'))
@@ -30371,13 +30458,15 @@
     (push-reins-outbox root (en-bridge-error:lrs sid 'sheet path is under a link'))
   =/  xml=@t  (make-board-fods:lrs name headers)
   =/  src=@t  (wrap-content %fods xml)
-  ::  owner-side save path, tagged internal (notify-reins=|)
-  ;<  ~  bind:m  (write-page-inner root u.px src & |)
+  ::  trust=| (do not cull active edit locks), notify-reins=| (no echo loop)
+  ;<  ~  bind:m  (write-page-inner root u.px src | |)
   ;<  ph=[rev=@ud src=(unit @t)]  bind:m  (page-head u.px)
   ;<  ~  bind:m  (note-writer up u.px rev.ph 'reins' 'create')
   ;<  pen=(unit [pub-pending:lp pub-trying:lp])  bind:m
     (pub-mark root now u.px src)
-  ;<  ~  bind:m  (write-reins-sheets root [ns (~(put by watches.ws) u.px sid)])
+  ;<  ~  bind:m
+    %-  write-reins-sheets
+    [root ns (~(put by watches.ws) u.px sid) (~(put by owned.ws) page sid)]
   ;<  ~  bind:m  (push-reins-outbox root (en-bridge-created:lrs sid page rev.ph))
   ;<  ~  bind:m  (yield-event root now pen u.px /writer/yield)
   ;<  ~  bind:m  (prune-page u.px)
@@ -30389,17 +30478,20 @@
   ;<  ws=watch-state:lrs  bind:m  (read-reins-sheets root)
   ?:  &(!=(0v0 seen) =(seen seen.ws))  (pure:m ~)
   =/  ns=@uv  ?:(=(0v0 seen) seen.ws seen)
+  ;<  ~  bind:m  (write-reins-sheets root ws(seen ns))
   =/  px=(unit path)  (parse-board-path:lrs page)
   ?~  px
-    ;<  ~  bind:m  (write-reins-sheets root ws(seen ns))
     (push-reins-outbox root (en-bridge-error:lrs sid 'invalid board path'))
-  ;<  ~  bind:m  (write-reins-sheets root [ns (~(put by watches.ws) u.px sid)])
+  ::  M3: verify bridge ownership, existence, and fods format BEFORE watching
+  ?.  =(`sid (~(get by owned.ws) page))
+    (push-reins-outbox root (en-bridge-error:lrs sid 'sheet page is not owned by this bridge'))
   ;<  pc=[rev=@ud src=(unit @t)]  bind:m  (page-head u.px)
   ?~  src.pc
     (push-reins-outbox root (en-bridge-error:lrs sid 'sheet page not found'))
   =/  un=(unit [builder=@tas body=@t])  (unwrap-content u.src.pc)
   ?:  |(?=(~ un) !=(%fods builder.u.un))
     (push-reins-outbox root (en-bridge-error:lrs sid 'page is not a fods spreadsheet'))
+  ;<  ~  bind:m  (write-reins-sheets root [ns (~(put by watches.ws) u.px sid) owned.ws])
   =/  res=(each (list board-row:lrs) @t)  (read-board-rows:lrs body.u.un)
   ?:  ?=(%| -.res)
     (push-reins-outbox root (en-bridge-error:lrs sid p.res))
@@ -30415,6 +30507,9 @@
   =/  px=(unit path)  (parse-board-path:lrs page)
   ?~  px
     (push-reins-outbox root (en-bridge-error:lrs sid 'invalid board path'))
+  ::  M3: only patch pages owned by this bridge for sid
+  ?.  =(`sid (~(get by owned.ws) page))
+    (push-reins-outbox root (en-bridge-error:lrs sid 'sheet page is not owned by this bridge'))
   ;<  pc=[rev=@ud src=(unit @t)]  bind:m  (page-head u.px)
   ?~  src.pc
     (push-reins-outbox root (en-bridge-error:lrs sid 'sheet page not found'))
@@ -30435,8 +30530,8 @@
     (push-reins-outbox root (en-bridge-patched:lrs sid rev.pc))
   ;<  up=@ud  bind:m  nexus-up
   =/  nsrc=@t  (wrap-content %fods p.pr)
-  ::  owner-side save path, tagged internal (notify-reins=|) to prevent echo loop
-  ;<  ~  bind:m  (write-page-inner root u.px nsrc & |)
+  ::  trust=| (do not cull active edit locks), notify-reins=| (no echo loop)
+  ;<  ~  bind:m  (write-page-inner root u.px nsrc | |)
   ;<  ph=[rev=@ud src=(unit @t)]  bind:m  (page-head u.px)
   ;<  ~  bind:m  (note-writer up u.px rev.ph 'reins' 'reins-patch')
   ;<  pen=(unit [pub-pending:lp pub-trying:lp])  bind:m
@@ -30478,11 +30573,13 @@
   (pure:m ?:(&(?=(%& -.r) p.r) & |))
 ++  reins-sub-state
   |=  our=@p
-  =/  m  (fiber:fiber:nexus ,?(%none %dead %live))
+  =/  m  (fiber:fiber:nexus ,?(%none %dead %live %veto))
   ^-  form:m
   =/  road=road:tarball  `road:tarball`[%& %& (reins-sub-base our) %live]
   ;<  vw=(unit view:nexus)  bind:m  (peek-soft:io road ~)
-  ?~  vw  (pure:m %none)
+  ?~  vw  (pure:m %veto)
+  ?:  ?=(%veto -.u.vw)  (pure:m %veto)
+  ?:  ?=(?(%none %miss) -.u.vw)  (pure:m %none)
   ?.  ?=([%file *] u.vw)  (pure:m %dead)
   =/  yes=?  (fall (mole |.(!<(? (need-vase:tarball sang.u.vw)))) %.n)
   (pure:m ?:(yes %live %dead))
@@ -30491,8 +30588,9 @@
   =/  m  (fiber:fiber:nexus ,?)
   ^-  form:m
   ?:  =(0 n)  (pure:m %.n)
-  ;<  st=?(%none %dead %live)  bind:m  (reins-sub-state our)
+  ;<  st=?(%none %dead %live %veto)  bind:m  (reins-sub-state our)
   ?:  ?=(%live st)  (pure:m %.y)
+  ?:  ?=(%veto st)  (pure:m %.n)
   ;<  ~  bind:m  (sleep-draining (div ~s1 10))
   (reins-wait-live our (dec n))
 ++  reins-wait-data
@@ -30522,24 +30620,31 @@
   (pure:m `[raw u.mj])
 ++  reins-poke-json
   |=  [our=@p jon=json]
-  =/  m  (fiber:fiber:nexus ,~)
+  =/  m  (fiber:fiber:nexus ,?)
   ^-  form:m
   ;<  up=?  bind:m  reins-agent-live
-  ?.  up  (pure:m ~)
-  ;<  st=?(%none %dead %live)  bind:m  (reins-sub-state our)
-  ?.  ?=(%live st)  (pure:m ~)
-  ;<  *  bind:m  (fiber-try (gall-poke-fire %reins [%json jon]))
-  (pure:m ~)
+  ?.  up  (pure:m |)
+  ;<  st=?(%none %dead %live %veto)  bind:m  (reins-sub-state our)
+  ?.  ?=(%live st)  (pure:m |)
+  ;<  err=(unit tang)  bind:m  (fiber-try (gall-poke-fire %reins [%json jon]))
+  (pure:m ?=(~ err))
 ++  reins-flush-outbox
   |=  [root=@ud our=@p sent=@ud]
   =/  m  (fiber:fiber:nexus ,@ud)
   ^-  form:m
   ;<  ob=outbox:lrs  bind:m  (read-reins-outbox root)
   =/  todo=(list [id=@ud jon=json])  (outbox-since:lrs ob sent)
-  |-  ^-  form:m
-  ?~  todo  (pure:m sent)
-  ;<  ~  bind:m  (reins-poke-json our jon.i.todo)
-  $(todo t.todo, sent id.i.todo)
+  =/  orig=@ud  sent
+  ;<  ns=@ud  bind:m
+    |-  ^-  form:m
+    ?~  todo  (pure:m sent)
+    ;<  ok=?  bind:m  (reins-poke-json our jon.i.todo)
+    ?.  ok  (pure:m sent)
+    ;<  ~  bind:m  (write-reins-sent root id.i.todo)
+    $(todo t.todo, sent id.i.todo)
+  ?.  (gth ns orig)  (pure:m ns)
+  ;<  ~  bind:m  (poke-eval [%reins-outbox-ack ns])
+  (pure:m ns)
 ++  reins-handle-data
   |=  [our=@p last=(unit *)]
   =/  m  (fiber:fiber:nexus ,(unit *))
@@ -30567,7 +30672,7 @@
   |=  [w=wire r=road:tarball]
   =/  m  (fiber:fiber:nexus ,(unit tang))
   ^-  form:m
-  %+  fiber-try
+  %-  fiber-try
   =/  n  (fiber:fiber:nexus ,~)
   ;<  *  bind:n  (keep:io w r ~)
   (pure:n ~)
@@ -30601,6 +30706,7 @@
     ?:  ?|(=([/ %poke-ack] p.sage.u.in) =([/ %keen-response] p.sage.u.in))
       [%done %drain ~]
     [%skip ~]
+      [~ %pack * *]  [%done %drain ~]
       [~ %peek * *]  [%done %drain ~]
       [~ %veto %node * * *]
     ?:  |(=(/sheets wire.dart.u.in) =(/live wire.dart.u.in))
@@ -30624,26 +30730,30 @@
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  our=@p  bind:m  get-our:io
-  ;<  ob0=outbox:lrs  bind:m  (read-reins-outbox root)
+  ;<  sent=@ud  bind:m  (read-reins-sent root)
   ;<  *  bind:m  (keep:io /outbox (rf root / %'reins-outbox') ~)
-  =/  sent=@ud  seq.ob0
-  =/  kept=?    |
+  =/  kept=?      |
   =/  last=(unit *)  ~
+  =/  backoff=@dr  ~s10
   |-  ^-  form:m
   ;<  up=?  bind:m  reins-agent-live
   ?.  up
     ;<  ~  bind:m  ?.(kept (pure:m ~) (drop-reins-keeps our))
-    ;<  obn=outbox:lrs  bind:m  (read-reins-outbox root)
-    ;<  ~  bind:m  (reins-sleep-drain ~s30)
-    $(kept |, last ~, sent seq.obn)
-  ;<  st=?(%none %dead %live)  bind:m  (reins-sub-state our)
+    ;<  ~  bind:m  (reins-sleep-drain backoff)
+    $(kept |, last ~, backoff (min ~m10 (mul 2 backoff)))
+  ;<  st=?(%none %dead %live %veto)  bind:m  (reins-sub-state our)
+  ?:  ?=(%veto st)
+    ::  weir refused /sys/gall/ peek: never poke %gall-watch into a live sub
+    ;<  ~  bind:m  ?.(kept (pure:m ~) (drop-reins-keeps our))
+    ;<  ~  bind:m  (reins-sleep-drain backoff)
+    $(kept |, last ~, backoff (min ~m10 (mul 2 backoff)))
   ?.  ?=(%live st)
     ;<  ~  bind:m  ?.(kept (pure:m ~) (drop-reins-keeps our))
     ;<  *  bind:m  (fiber-try (gall-poke-fire %grubbery [%gall-watch [our %reins /sheets]]))
     ;<  ok=?  bind:m  (reins-wait-live our 40)
-    ?:  ok  $(kept |, last ~)
-    ;<  ~  bind:m  (reins-sleep-drain ~s30)
-    $(kept |, last ~)
+    ?:  ok  $(kept |, last ~, backoff ~s10)
+    ;<  ~  bind:m  (reins-sleep-drain backoff)
+    $(kept |, last ~, backoff (min ~m10 (mul 2 backoff)))
   ?.  kept
     ;<  has=?  bind:m  (reins-wait-data our 40)
     ?.  has
@@ -30656,11 +30766,11 @@
       (keep-soft /live [%& %& (reins-sub-base our) %live])
     ?:  |(?=(^ e1) ?=(^ e2))
       ;<  ~  bind:m  (drop-reins-keeps our)
-      ;<  ~  bind:m  (reins-sleep-drain ~s30)
-      $(kept |, last ~)
+      ;<  ~  bind:m  (reins-sleep-drain backoff)
+      $(kept |, last ~, backoff (min ~m10 (mul 2 backoff)))
     ;<  nl=(unit *)  bind:m  (reins-handle-data our last)
     ;<  ns=@ud  bind:m  (reins-flush-outbox root our sent)
-    $(kept &, last nl, sent ns)
+    $(kept &, last nl, sent ns, backoff ~s10)
   ::  connected event loop: wait for /sheets facts, /outbox pokes, /live changes, or 30s health tick
   ;<  now=@da  bind:m  bowl-now
   =/  until=@da  (add now ~s30)
@@ -30681,15 +30791,16 @@
     $(sent ns)
   ::
       %live
-    ;<  st2=?(%none %dead %live)  bind:m  (reins-sub-state our)
+    ;<  st2=?(%none %dead %live %veto)  bind:m  (reins-sub-state our)
     ?:  ?=(%live st2)  $
     ;<  ~  bind:m  (drop-reins-keeps our)
     ;<  ~  bind:m  (reins-sleep-drain ~s5)
-    ^$(kept |, last ~)
+    ^$(kept |, last ~, backoff ~s10)
   ::
       %veto
-    ;<  ~  bind:m  (reins-sleep-drain ~s30)
-    ^$(kept |, last ~)
+    ;<  ~  bind:m  (drop-reins-keeps our)
+    ;<  ~  bind:m  (reins-sleep-drain backoff)
+    ^$(kept |, last ~, backoff (min ~m10 (mul 2 backoff)))
   ::
       %tick
     ;<  nl=(unit *)  bind:m  (reins-handle-data our last)

@@ -9,13 +9,15 @@
 +$  board-row   board-row:lfs
 +$  row-patch   row-patch:lfs
 ::  /reins-sheets persistent state: hash of last processed `/sheets` fact
-::  (so a nexus reload never re-executes a stale create/patch) + active
-::  watched board page path -> Reins sheetId (`0v...`).
-+$  watch-state  [seen=@uv watches=(map path @t)]
+::  (so a nexus reload never re-executes a stale create/patch), active
+::  watched board page path -> Reins sheetId (`0v...`), and bridge-owned
+::  board registry (`boards/<slug>` -> sheetId) for every page created by
+::  this bridge.
++$  watch-state  [seen=@uv watches=(map path @t) owned=(map @t @t)]
 ::  /reins-outbox persistent queue of outbound `%json` pokes from /main.sig
 ::  to [our %reins], drained by /reins-sheets.sig via `keep:io`.
 +$  outbox  [seq=@ud items=(list [id=@ud jon=json])]
-++  outbox-cap  64
+++  outbox-cap  256
 +$  sheet-snap-item
   [id=@t page=@t name=@t rev=@ud status=@t]
 +$  sheet-intent
@@ -55,8 +57,48 @@
   |=  pax=path
   ^-  ?
   ?=([%boards @ ~] pax)
+::  +board-path-cord: canonical `boards/<slug>` cord for a `/boards/<slug>` path
+++  board-path-cord
+  |=  pax=path
+  ^-  (unit @t)
+  ?.  ?=([%boards @ ~] pax)  ~
+  `(cat 3 'boards/' i.t.pax)
+::  +is-owned-board: returns the owning sheetId iff `pax` was created by
+::  the bridge.
+++  is-owned-board
+  |=  [ws=watch-state pax=path]
+  ^-  (unit @t)
+  =/  k=(unit @t)  (board-path-cord pax)
+  ?~  k  ~
+  (~(get by owned.ws) u.k)
+::  +is-guarded-board: true iff `pax` is a bridge-owned or watched Reins
+::  board page (must be refused for agent-key writes).
+++  is-guarded-board
+  |=  [ws=watch-state pax=path]
+  ^-  ?
+  ?.  (is-board-path pax)  |
+  |((~(has by watches.ws) pax) ?=(^ (is-owned-board ws pax)))
+::  +create-on-existing: pure decision for `create-sheet` when a page
+::  already exists at `page`. Returns `%idempotent` iff this bridge owns
+::  `page` for the SAME `sid`, else `%conflict` (refuse and never watch).
+++  create-on-existing
+  |=  [ws=watch-state page=@t sid=@t]
+  ^-  ?(%idempotent %conflict)
+  ?:  =(`sid (~(get by owned.ws) page))  %idempotent
+  %conflict
+::  +filter-owned-watches: keep only watched entries whose path is owned
+::  by the bridge for the SAME sheetId (never adopt pre-existing pages).
+++  filter-owned-watches
+  |=  [owned=(map @t @t) watches=(map path @t)]
+  ^-  (map path @t)
+  %-  malt
+  %+  skim  ~(tap by watches)
+  |=  [pax=path sid=@t]
+  =/  k=(unit @t)  (board-path-cord pax)
+  &(?=(^ k) =(`sid (~(get by owned) u.k)))
 ::  +snapshot-to-watches: derive watched map from `sheets-snapshot`,
-::  keeping only non-archived entries with valid `boards/<slug>` paths.
+::  keeping only `active` entries with valid `boards/<slug>` paths
+::  (excluding `creating`, `error`, and `archived`).
 ++  snapshot-to-watches
   |=  items=(list sheet-snap-item)
   ^-  (map path @t)
@@ -64,11 +106,17 @@
   |-  ^-  (map path @t)
   ?~  items  m
   =*  it  i.items
-  ?:  =('archived' status.it)  $(items t.items)
+  ?.  =('active' status.it)  $(items t.items)
   =/  pax=(unit path)  (parse-board-path page.it)
   ?~  pax  $(items t.items)
   ?:  =('' id.it)  $(items t.items)
   $(items t.items, m (~(put by m) u.pax id.it))
+::  +outbox-prune: drop all entries with id <= `sent`
+++  outbox-prune
+  |=  [ob=outbox sent=@ud]
+  ^-  outbox
+  :-  seq.ob
+  (skim items.ob |=([id=@ud *] (gth id sent)))
 ::  +outbox-push: append one outbound `%json` poke, capping retained history
 ++  outbox-push
   |=  [ob=outbox jon=json]
@@ -76,6 +124,11 @@
   =/  nid=@ud  +(seq.ob)
   =/  all=(list [id=@ud jon=json])  [[nid jon] items.ob]
   [nid (scag outbox-cap all)]
+::  +outbox-push-pruned: drop already-delivered entries before appending
+++  outbox-push-pruned
+  |=  [ob=outbox sent=@ud jon=json]
+  ^-  outbox
+  (outbox-push (outbox-prune ob sent) jon)
 ::  +outbox-since: items with id > `last`, oldest first (ascending id)
 ++  outbox-since
   |=  [ob=outbox last=@ud]

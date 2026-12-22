@@ -506,7 +506,12 @@
       'calcext:value-type'
       'table:formula'
   ==
-::  +xml-esc: escape XML text / attribute values
+::  +is-c0-bad: XML 1.0 forbids C0 control bytes (< 0x20) other than TAB/LF/CR
+++  is-c0-bad
+  |=  c=@
+  ^-  ?
+  ?&((lth c 32) !=(9 c) !=(10 c) !=(13 c))
+::  +xml-esc: escape XML text / attribute values, stripping illegal C0 bytes
 ++  xml-esc
   |=  [t=tape is-attr=?]
   ^-  tape
@@ -514,6 +519,7 @@
   |-  ^-  tape
   ?~  t  (flop acc)
   =*  c  i.t
+  ?:  (is-c0-bad c)  $(t t.t)
   ?:  =('&' c)  $(t t.t, acc (weld ";pma&" acc))
   ?:  =('<' c)  $(t t.t, acc (weld ";tl&" acc))
   ?:  =('>' c)  $(t t.t, acc (weld ";tg&" acc))
@@ -542,6 +548,7 @@
   |-  ^-  tape
   ?~  t  (zing (flop acc))
   =*  c  i.t
+  ?:  (is-c0-bad c)  $(t t.t)
   ?:  =(13 c)  $(t t.t)
   ?:  =(9 c)   $(t t.t, at-start |, acc ["<text:tab/>" acc])
   ?:  =(' ' c)
@@ -623,7 +630,7 @@
     ^-  tape
     :(weld "     <table:table-cell table:style-name=\"ce1\" office:value-type=\"string\" calcext:value-type=\"string\"><text:p>" (odf-line (trip h)) "</text:p></table:table-cell>\0a")
   =/  meta-xml=tape
-    =/  tt=tape  (trim:lf (trip title))
+    =/  tt=tape  (trim:lf (skip (trip title) is-c0-bad))
     ?~  tt  " <office:meta><meta:generator>Lattice/Reins</meta:generator></office:meta>\0a"
     :(weld " <office:meta><dc:title>" (xml-esc tt |) "</dc:title><meta:generator>Lattice/Reins</meta:generator></office:meta>\0a")
   %-  crip
@@ -772,9 +779,23 @@
   ?~  bd  [%| 'missing Board worksheet']
   ?.  ?=(%e -.u.bd)  [%| 'missing Board worksheet']
   =/  rns=(list node)  (flop (raw-row-nodes k.u.bd ~))
-  ?~  rns  [%& ~]
-  ?.  ?=(%e -.i.rns)  [%& ~]
+  ?~  rns  [%| 'missing required header: ID']
+  ?.  ?=(%e -.i.rns)  [%| 'missing required header: ID']
   =/  hm=(map @t @ud)  (header-map k.i.rns)
+  =/  req=(list [@t @t])
+    :~  ['id' 'ID']
+        ['ready' 'Ready']
+        ['status' 'Status']
+        ['title' 'Title']
+        ['spec' 'Spec']
+        ['notes' 'Notes']
+    ==
+  =/  miss=(unit @t)
+    |-  ^-  (unit @t)
+    ?~  req  ~
+    ?.  (~(has by hm) -.i.req)  `+.i.req
+    $(req t.req)
+  ?^  miss  [%| (cat 3 'missing required header: ' u.miss)]
   =/  c-id=(unit @ud)   (~(get by hm) 'id')
   =/  c-rdy=(unit @ud)  (~(get by hm) 'ready')
   =/  c-sts=(unit @ud)  (~(get by hm) 'status')
@@ -785,7 +806,7 @@
   =/  c-nts=(unit @ud)  (~(get by hm) 'notes')
   =/  want-list=(list @ud)
     (murn `(list (unit @ud))`~[c-id c-rdy c-sts c-prj c-ttl c-spc c-pri c-nts] same)
-  ?~  want-list  [%& ~]
+  ?~  want-list  [%| 'missing required header: ID']
   =/  wl=(list @ud)  want-list
   =/  want=(set @ud)  (silt wl)
   =/  lim=@ud  (roll wl max)
@@ -801,7 +822,6 @@
   =|  cnt=@ud
   |-  ^-  (each (list board-row) @t)
   ?~  rest  [%& (flop out)]
-  ?:  (gte cnt max-board-rows)  [%& (flop out)]
   =*  rn  i.rest
   ?.  ?=(%e -.rn)  $(rest t.rest)
   =/  rr=@ud  (rep 'table:number-rows-repeated' a.rn)
@@ -811,6 +831,8 @@
   ::  skip blank rows (both Title and Spec blank after trimming) in O(1)
   ?:  &(=("" (trim:lf (trip ttl))) =("" (trim:lf (trip spc))))
     $(rest t.rest, rnum (add rnum rr))
+  ?:  (gth (add cnt rr) max-board-rows)
+    [%| 'sheet exceeds 2000 row limit']
   =/  base=board-row
     :*  0
         (get-v vals c-id)
@@ -822,11 +844,10 @@
         (get-v vals c-pri)
         (get-v vals c-nts)
     ==
-  =/  take=@ud  (min rr (sub max-board-rows cnt))
   =|  k=@ud
   |-  ^-  (each (list board-row) @t)
-  ?:  =(k take)
-    ^$(rest t.rest, rnum (add rnum rr), cnt (add cnt take), out out)
+  ?:  =(k rr)
+    ^$(rest t.rest, rnum (add rnum rr), cnt (add cnt rr), out out)
   $(k +(k), out [base(row (add rnum k)) out])
 ::
 ::  ── span-preserving XML scanner and minimal-cell patcher ─────────────
@@ -847,8 +868,11 @@
   =|  out=(list span-tok)
   =|  pos=@ud
   =|  dep=@ud
+  =|  stk=(list @t)
   |-  ^-  (each (list span-tok) @t)
-  ?~  s  [%& (flop out)]
+  ?~  s
+    ?^  stk  [%| 'unclosed xml tag']
+    [%& (flop out)]
   ?.  =('<' i.s)
     =/  [p2=@ud r=tape]  (skip-to-lt pos s)
     $(pos p2, s r)
@@ -874,11 +898,14 @@
     [%| 'a markup declaration']
   ?:  =('/' i.q)
     =/  [body=tape p2=@ud r=tape]  (scan-past-gt +(qp) t.q)
-    $(pos p2, s r, dep ?:(=(0 dep) 0 (dec dep)), out [[%close st p2 (crip (trim:lf body))] out])
+    =/  cn=@t  (crip (trim:lf body))
+    ?~  stk  [%| 'mismatched closing tag']
+    ?.  =(cn i.stk)  [%| 'mismatched closing tag']
+    $(pos p2, s r, dep (dec dep), stk t.stk, out [[%close st p2 cn] out])
   =/  [nm=@t as=(list attr) em=? p2=@ud r=tape]  (scan-open-tag qp q)
   ?:  em  $(pos p2, s r, out [[%open st p2 nm as &] out])
   ?:  (gte dep max-depth:lf)  [%| 'nested too deep']
-  $(pos p2, s r, dep +(dep), out [[%open st p2 nm as |] out])
+  $(pos p2, s r, dep +(dep), stk [nm stk], out [[%open st p2 nm as |] out])
 ++  skip-to-lt
   |=  [pos=@ud s=tape]
   ^-  [@ud tape]
@@ -928,9 +955,10 @@
   ?~  s  ~|(%unterminated !!)
   ?:  =(qc i.s)  [(flop acc) +(pos) t.s]
   ?.  =('&' i.s)  $(pos +(pos), s t.s, acc [i.s acc])
-  =/  [d=tape r=tape]  (entity:lf t.s)
-  =/  adv=@ud  (sub (lent s) (lent r))
-  $(pos (add pos adv), s r, acc (weld (flop d) acc))
+  =/  win=tape  (sc:lf 16 t.s)
+  =/  [d=tape wr=tape]  (entity:lf win)
+  =/  adv=@ud  +((sub (lent win) (lent wr)))
+  $(pos (add pos adv), s (sl:lf adv s), acc (weld (flop d) acc))
 ++  scan-open-tag
   |=  [pos=@ud q=tape]
   ^-  [@t (list attr) ? @ud tape]
@@ -984,12 +1012,12 @@
       =/  is-ex=?  =("Board" nm)
       =/  is-ci=?  =("board" (cass (trim:lf nm)))
       ?:  empty.t
-        =?  ex  is-ex  `~
+        =?  ex  &(is-ex ?=(~ ex))  `~
         =?  ci  &(is-ci ?=(~ ci))  `~
         $(ts t.ts)
       =/  [inner=(list span-tok) rest=(list span-tok)]
         (collect-to-close t.ts 0 ~)
-      =?  ex  is-ex  `inner
+      =?  ex  &(is-ex ?=(~ ex))  `inner
       =?  ci  &(is-ci ?=(~ ci))  `inner
       $(ts rest)
     ?:  empty.t  $(ts t.ts)
@@ -1146,10 +1174,11 @@
   ?:  =(1 k)  '<table:table-cell/>'
   (crip :(weld "<table:table-cell table:number-columns-repeated=\"" (a-co:co k) "\"/>"))
 ::  +patch-one-row: rewrite one single (unrepeated) row element, copying
-::  every untouched cell byte-for-byte and patching only target cols in `pm`
+::  every untouched cell byte-for-byte and patching only target cols in `pm`.
+::  Refuses with an error if the target ID cell is covered/merged.
 ++  patch-one-row
-  |=  [raw=@t re=row-elem pm=(map @ud @t) has-cx=?]
-  ^-  @t
+  |=  [raw=@t re=row-elem pm=(map @ud @t) has-cx=? id-col=(unit @ud)]
+  ^-  (each @t @t)
   =/  ra=(list attr)  (set-rep-attr a.re 'table:number-rows-repeated' 1)
   =/  ces=(list cell-elem)  (extract-cell-elems inner.re)
   =/  targs=(list [c=@ud v=@t])
@@ -1158,12 +1187,12 @@
   =|  col=@ud
   =|  acc=(list @t)
   =.  acc  [(crip :(weld "<table:table-row" (attrs-xml ra) ">")) acc]
-  |-  ^-  @t
+  |-  ^-  (each @t @t)
   ?~  ces
     ::  any remaining target columns beyond existing cells in this row
-    |-  ^-  @t
+    |-  ^-  (each @t @t)
     ?~  targs
-      (rap 3 (flop ['</table:table-row>' acc]))
+      [%& (rap 3 (flop ['</table:table-row>' acc]))]
     =/  gap=@ud  ?:((gth c.i.targs col) (sub c.i.targs col) 0)
     =?  acc  (gth gap 0)  [(emit-pad-cells gap) acc]
     =.  acc  [(emit-patched-cell raw ~ ~ v.i.targs has-cx) acc]
@@ -1183,18 +1212,20 @@
   =/  tag=@t  ?:(cov.ce 'table:covered-table-cell' 'table:table-cell')
   =/  cur=@ud  col
   =/  ir=(list [c=@ud v=@t])  in-run
-  |-  ^-  @t
+  |-  ^-  (each @t @t)
   ?~  ir
     =?  acc  (lth cur end)
       :_  acc
       (emit-elem-rep raw tag 'table:number-columns-repeated' a.ce empty.ce oe.ce cs.ce (sub end cur))
     ^$(ces t.ces, col end, targs (skip targs |=([c=@ud *] (lth c end))), acc acc)
+  ?:  &(cov.ce =(id-col `c.i.ir))
+    [%| 'cannot write ID cell: target cell is covered or merged']
   =?  acc  (gth c.i.ir cur)
     :_  acc
     (emit-elem-rep raw tag 'table:number-columns-repeated' a.ce empty.ce oe.ce cs.ce (sub c.i.ir cur))
   =.  acc
     ?:  cov.ce
-      ::  never overwrite a covered (merged) cell
+      ::  never overwrite a covered (merged) cell for optional Status/Notes
       [(emit-elem-rep raw tag 'table:number-columns-repeated' a.ce empty.ce oe.ce cs.ce 1) acc]
     [(emit-patched-cell raw a.ce keep.ce v.i.ir has-cx) acc]
   $(ir t.ir, cur +(c.i.ir))
@@ -1221,29 +1252,38 @@
   ?~  bd  [%| 'missing Board worksheet']
   ?.  ?=(%e -.u.bd)  [%| 'missing Board worksheet']
   =/  rns=(list node)  (flop (raw-row-nodes k.u.bd ~))
-  ?~  rns  [%& f]
-  ?.  ?=(%e -.i.rns)  [%& f]
-  =/  hm=(map @t @ud)  (header-map k.i.rns)
+  =/  hm=(map @t @ud)
+    ?~  rns  ~
+    ?.  ?=(%e -.i.rns)  ~
+    (header-map k.i.rns)
+  =/  id-col=(unit @ud)  (~(get by hm) 'id')
   ::  2. Filter patches strictly to Reins-owned columns present in Row 1,
-  ::     and only target rows >= 2 (never overwrite header Row 1!)
-  =|  by-row=(map @ud (map @ud @t))
-  =.  by-row
-    |-  ^-  (map @ud (map @ud @t))
-    ?~  patches  by-row
+  ::     and only target rows >= 2 (never overwrite header Row 1!).
+  ::     Fail explicitly if a patch requests writing ID and ID col is absent.
+  =/  built=(each (map @ud (map @ud @t)) @t)
+    =|  by-row=(map @ud (map @ud @t))
+    |-  ^-  (each (map @ud (map @ud @t)) @t)
+    ?~  patches  [%& by-row]
     =*  rp  i.patches
     ?:  (lth row.rp 2)  $(patches t.patches)
     =/  prev=(map @ud @t)  (~(gut by by-row) row.rp ~)
     =/  cs=(list [@t @t])  ~(tap by cells.rp)
-    =/  upd=(map @ud @t)
-      |-  ^-  (map @ud @t)
-      ?~  cs  prev
+    =/  upd=(each (map @ud @t) @t)
+      |-  ^-  (each (map @ud @t) @t)
+      ?~  cs  [%& prev]
       =/  cn=@t  (crip (cass (trim:lf (trip -.i.cs))))
       ?.  (~(has in reins-owned-cols) cn)  $(cs t.cs)
       =/  ci=(unit @ud)  (~(get by hm) cn)
-      ?~  ci  $(cs t.cs)
+      ?~  ci
+        ?:  =('id' cn)
+          [%| 'cannot write ID cell: missing ID column']
+        $(cs t.cs)
       $(cs t.cs, prev (~(put by prev) u.ci +.i.cs))
-    =?  by-row  !=(~ upd)  (~(put by by-row) row.rp upd)
+    ?:  ?=(%| -.upd)  upd
+    =?  by-row  !=(~ p.upd)  (~(put by by-row) row.rp p.upd)
     $(patches t.patches)
+  ?:  ?=(%| -.built)  built
+  =/  by-row=(map @ud (map @ud @t))  p.built
   ?:  =(~ by-row)  [%& f]
   ::  3. Scan exact XML byte spans inside worksheet `Board`
   =/  st  (scan-spans f)
@@ -1252,44 +1292,60 @@
   ?~  bt  [%| 'missing Board worksheet']
   =/  has-cx=?  calcext.u.bt
   =/  res=(list row-elem)  (extract-row-elems toks.u.bt)
-  ::  4. Build replacement list [span replacement-cord] for touched row elems
-  =|  rnum=@ud
-  =.  rnum  1
-  =|  reps=(list [sp=span txt=@t])
-  =.  reps
-    |-  ^-  (list [sp=span txt=@t])
-    ?~  res  (flop reps)
+  ::  4. Sort target rows once and walk alongside `rnum` in O(R + P log P)
+  =/  rem=(list [r=@ud pm=(map @ud @t)])
+    %+  sort  ~(tap by by-row)
+    |=([a=[r=@ud *] b=[r=@ud *]] (lth r.a r.b))
+  =/  rnum=@ud  1
+  =/  reps-res=(each (list [sp=span txt=@t]) @t)
+    =|  reps=(list [sp=span txt=@t])
+    |-  ^-  (each (list [sp=span txt=@t]) @t)
+    ?~  res
+      ::  If any unvisited target row requested writing ID, fail explicitly
+      ?:  ?&  ?=(^ id-col)
+              %+  lien  rem
+              |=([* pm=(map @ud @t)] (~(has by pm) u.id-col))
+          ==
+        [%| 'cannot write ID cell: target row not found']
+      [%& (flop reps)]
+    ?~  rem  [%& (flop reps)]
     =*  re  i.res
     =/  rr=@ud  (rep 'table:number-rows-repeated' a.re)
     =/  rend=@ud  (add rnum rr)
-    ::  find target rows in [rnum, rend)
-    =/  hits=(list [r=@ud pm=(map @ud @t)])
-      %+  sort
-        %+  skim  ~(tap by by-row)
-        |=([r=@ud *] &((gte r rnum) (lth r rend)))
-      |=([a=[r=@ud *] b=[r=@ud *]] (lth r.a r.b))
+    ::  take sorted targets in [rnum, rend), dropping any < rnum
+    =/  [hits=(list [r=@ud pm=(map @ud @t)]) rem2=(list [r=@ud pm=(map @ud @t)])]
+      =/  cur-rem=(list [r=@ud pm=(map @ud @t)])  rem
+      =|  acc=(list [r=@ud pm=(map @ud @t)])
+      |-  ^-  [(list [r=@ud pm=(map @ud @t)]) (list [r=@ud pm=(map @ud @t)])]
+      ?~  cur-rem  [(flop acc) ~]
+      ?:  (lth r.i.cur-rem rnum)  $(cur-rem t.cur-rem)
+      ?.  (lth r.i.cur-rem rend)  [(flop acc) cur-rem]
+      $(cur-rem t.cur-rem, acc [i.cur-rem acc])
     ?~  hits
-      $(res t.res, rnum rend)
+      $(res t.res, rnum rend, rem rem2)
     ::  split row run around targeted rows
     =/  cur=@ud  rnum
     =|  parts=(list @t)
     =/  hs=(list [r=@ud pm=(map @ud @t)])  hits
-    =/  rep-txt=@t
-      |-  ^-  @t
+    =/  rep-txt=(each @t @t)
+      |-  ^-  (each @t @t)
       ?~  hs
         =?  parts  (lth cur rend)
           :_  parts
           (emit-elem-rep f 'table:table-row' 'table:number-rows-repeated' a.re empty.re oe.re cs.re (sub rend cur))
-        (rap 3 (flop parts))
+        [%& (rap 3 (flop parts))]
       =?  parts  (gth r.i.hs cur)
         :_  parts
         (emit-elem-rep f 'table:table-row' 'table:number-rows-repeated' a.re empty.re oe.re cs.re (sub r.i.hs cur))
-      =.  parts  [(patch-one-row f re pm.i.hs has-cx) parts]
-      $(hs t.hs, cur +(r.i.hs))
-    $(res t.res, rnum rend, reps [[[s.re e.re] rep-txt] reps])
-  ?~  reps  [%& f]
+      =/  pr=(each @t @t)  (patch-one-row f re pm.i.hs has-cx id-col)
+      ?:  ?=(%| -.pr)  pr
+      $(hs t.hs, cur +(r.i.hs), parts [p.pr parts])
+    ?:  ?=(%| -.rep-txt)  rep-txt
+    $(res t.res, rnum rend, rem rem2, reps [[[s.re e.re] p.rep-txt] reps])
+  ?:  ?=(%| -.reps-res)  reps-res
+  ?:  =(~ p.reps-res)  [%& f]
   ::  5. Splice replacement spans into `f`, copying everything else verbatim
-  =/  rps=(list [sp=span txt=@t])  reps
+  =/  rps=(list [sp=span txt=@t])  p.reps-res
   =/  flen=@ud  (met 3 f)
   =|  at=@ud
   =|  chunks=(list @t)

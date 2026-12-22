@@ -219,5 +219,6 @@
       [%reins-sheet-sync seen=@uv sid=@t page=@t]
       [%reins-sheet-unwatch seen=@uv sid=@t page=@t]
       [%reins-sheet-batch seen=@uv items=(list sheet-intent:lrs)]
+      [%reins-outbox-ack sent=@ud]
   ==
 --
