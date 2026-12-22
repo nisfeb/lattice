@@ -57,6 +57,8 @@ const scadH = tag('scad.js');
 const pdfH = tag('pdf.js');
 // skills.js, the Skills tool tab (95s-skills.js), hand-written in ui-app/ too
 const skillsH = tag('skills.js');
+// ai.js, the floating AI chat sidebar (95a-ai.js), hand-written in ui-app/ too
+const aiH = tag('ai.js');
 
 writeFileSync(join(ui, 'app.js'),
   '/* BUILT FILE — do not edit. Source: ui-src/lattice/, build: scripts/build-ui.mjs */\n'
@@ -66,7 +68,8 @@ writeFileSync(join(ui, 'app.js'),
   + `// and map.js's, the map view (26-writer.js)\nconst MAP_H = '${mapH}';\n`
   + `// and scad.js's, the 3D pane of scad pages (26-scad.js)\nconst SCAD_H = '${scadH}';\n`
   + `// and pdf.js's (78-pdf.js)\nconst PDF_H = '${pdfH}';\n`
-  + `// and skills.js's (95s-skills.js)\nconst SKILLS_H = '${skillsH}';\n\n`
+  + `// and skills.js's (95s-skills.js)\nconst SKILLS_H = '${skillsH}';\n`
+  + `// and ai.js's (95a-ai.js)\nconst AI_H = '${aiH}';\n\n`
   + body + '})();\n');
 console.log(`built app.js from ${files.length} src files`);
 
