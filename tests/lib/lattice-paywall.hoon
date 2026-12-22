@@ -55,30 +55,40 @@
   ==
 ++  test-checkout-caps
   =/  now=@da  ~2026.12.21..12.00.00
-  =/  fresh=pending-pay:lpw       [/posts/a 0v1 'i1' 0v2 5.000 %sats (sub now ~m10) |]
-  =/  settled-p=pending-pay:lpw   [/posts/a 0v1 'i2' 0v3 5.000 %sats (sub now ~m10) &]
-  =/  stale-p=pending-pay:lpw     [/posts/a 0v1 'i3' 0v4 5.000 %sats (sub now ~h2) |]
-  =/  old-open=pending-pay:lpw    [/posts/a 0v1 'i4' 0v5 5.000 %sats (sub now ~d8) |]
-  =/  old-closed=pending-pay:lpw  [/posts/a 0v1 'i5' 0v6 5.000 %sats (sub now ~d2) &]
-  =/  old-res=pending-pay:lpw     [/posts/a 0v1 '' 0v7 5.000 %sats (sub now ~m10) |]
-  =/  page-full=(list pending-pay:lpw)   (reap pending-page-max:lpw fresh)
+  =/  lnk=@t   'https://btc.ex/i/1'
+  =/  fresh=pending-pay:lpw       [/posts/a 0v1 'i1' lnk 'cli1' 0v2 5.000 %sats (sub now ~m10) |]
+  =/  settled-p=pending-pay:lpw   [/posts/a 0v1 'i2' lnk 'cli1' 0v3 5.000 %sats (sub now ~m10) &]
+  =/  stale-p=pending-pay:lpw     [/posts/a 0v1 'i3' lnk 'cli1' 0v4 5.000 %sats (sub now ~h2) |]
+  =/  old-open=pending-pay:lpw    [/posts/a 0v1 'i4' lnk 'cli1' 0v5 5.000 %sats (sub now ~d8) |]
+  =/  old-closed=pending-pay:lpw  [/posts/a 0v1 'i5' lnk 'cli1' 0v6 5.000 %sats (sub now ~d2) &]
+  =/  old-res=pending-pay:lpw     [/posts/a 0v1 '' '' 'cli1' 0v7 5.000 %sats (sub now ~m10) |]
+  =/  cli-full=(list pending-pay:lpw)    (reap pending-client-max:lpw fresh)
   =/  total-full=(list pending-pay:lpw)  (reap pending-total-max:lpw settled-p)
+  =/  ck-name=@t  (checkout-cookie-name:lpw 0v1 /posts/a)
+  =/  ck-hdr=@t   (rap 3 ck-name '=t-abc123; other=1' ~)
   ;:  weld
     (expect !>((pending-live:lpw fresh now)))
     (expect !>((pending-live:lpw settled-p now)))
     (expect !>(!(pending-live:lpw old-open now)))
     (expect !>(!(pending-live:lpw old-closed now)))
     (expect !>(!(pending-live:lpw old-res now)))
-    (expect !>((can-checkout:lpw (reap pending-page-max:lpw settled-p) /posts/a now)))
-    (expect !>((can-checkout:lpw (reap pending-page-max:lpw stale-p) /posts/a now)))
-    (expect !>(!(can-checkout:lpw page-full /posts/a now)))
-    ::  per-page cap on /posts/a does not block /posts/b
-    (expect !>((can-checkout:lpw page-full /posts/b now)))
+    (expect !>((can-checkout:lpw (reap pending-client-max:lpw settled-p) 'cli1' now)))
+    (expect !>((can-checkout:lpw (reap pending-client-max:lpw stale-p) 'cli1' now)))
+    (expect !>(!(can-checkout:lpw cli-full 'cli1' now)))
+    ::  per-client cap on cli1 never locks out cli2 or loopback ('')
+    (expect !>((can-checkout:lpw cli-full 'cli2' now)))
+    (expect !>((can-checkout:lpw cli-full '' now)))
     ::  total retained cap bounds live records, never deadlocking on expired records
-    (expect !>(!(can-checkout:lpw total-full /posts/b now)))
-    (expect !>((can-checkout:lpw (reap pending-total-max:lpw old-open) /posts/a now)))
-    (expect !>((can-checkout:lpw (reap pending-total-max:lpw old-closed) /posts/a now)))
-    (expect !>((can-checkout:lpw (reap pending-total-max:lpw old-res) /posts/a now)))
+    (expect !>(!(can-checkout:lpw total-full 'cli2' now)))
+    (expect !>((can-checkout:lpw (reap pending-total-max:lpw old-open) 'cli1' now)))
+    (expect !>((can-checkout:lpw (reap pending-total-max:lpw old-closed) 'cli1' now)))
+    (expect !>((can-checkout:lpw (reap pending-total-max:lpw old-res) 'cli1' now)))
+    ::  checkout cookie parsing and same-browser open invoice reuse
+    (expect-eq !>(`(unit @ta)`[~ %t-abc123]) !>((checkout-cookie-tok:lpw ck-hdr 0v1 /posts/a)))
+    (expect !>((reusable-pending:lpw fresh 0v1 /posts/a 5.000 %sats now)))
+    (expect !>(!(reusable-pending:lpw settled-p 0v1 /posts/a 5.000 %sats now)))
+    (expect !>(!(reusable-pending:lpw stale-p 0v1 /posts/a 5.000 %sats now)))
+    (expect !>(!(reusable-pending:lpw fresh 0v1 /posts/a 9.000 %sats now)))
   ==
 ++  test-safe-teaser-strips-media-and-html
   =/  body=@t
@@ -142,8 +152,8 @@
 ++  test-config-merge-url-change-and-nulls
   =/  r1  (merge-config:lpw ~ '{"btcpay_url":"https://btc.ex","btcpay_store":"st1","btcpay_key":"secret1","btcpay_hook":"wh1","site_url":"https://ship.ex"}')
   ?.  ?=(%& -.r1)  (expect !>(|))
-  ::  same URL with blank key/hook preserves stored secrets
-  =/  r2  (merge-config:lpw p.r1 '{"btcpay_url":"https://btc.ex","btcpay_store":"st2","btcpay_key":"","btcpay_hook":"","site_url":"https://ship.ex"}')
+  ::  same URL (ignoring trailing slash/case) with blank key/hook preserves stored secrets
+  =/  r2  (merge-config:lpw p.r1 '{"btcpay_url":"HTTPS://BTC.EX/","btcpay_store":"st2","btcpay_key":"","btcpay_hook":"","site_url":"https://ship.ex"}')
   ?.  ?=(%& -.r2)  (expect !>(|))
   ::  changing btcpay_url drops stored key and hook unless newly provided (prevents exfiltration)
   =/  r-swap  (merge-config:lpw p.r2 '{"btcpay_url":"https://evil.ex","btcpay_store":"st2","btcpay_key":"","btcpay_hook":"","site_url":"https://ship.ex"}')

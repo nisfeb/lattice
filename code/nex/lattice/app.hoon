@@ -10811,7 +10811,7 @@
     ;<  ~  bind:m  (ensure-dirs up / /paywall/pending)
     ;<  ~  bind:m  (prune-paywall-pending up now)
     ;<  live=(list [tok=@ta p=pending-pay:lpw])  bind:m  (list-paywall-pending up)
-    ?.  (can-checkout:lpw (turn live tail) pax.pen.act now)
+    ?.  (can-checkout:lpw (turn live tail) who.pen.act now)
       (pure:m ~)
     (put-file (rf up /paywall/pending tok.act) [/ %noun] [%1 pen.act])
       %paywall-pending
@@ -10821,16 +10821,16 @@
     (put-file (rf up /paywall/pending tok.act) [/ %noun] [%1 pen.act])
       %paywall-pending-drop
     ::  Cull an unfilled reservation (inv='', BTCPay failed before minting);
-    ::  otherwise mark an expired/invalid invoice closed (settled=&) so it
-    ::  releases the 1-hour in-flight cap immediately while remaining available
-    ::  for 24 hours (pending-closed-ttl) in case of a late settlement.
+    ::  otherwise mark an expired/invalid invoice closed (settled=&, at=now)
+    ::  so it releases the 1-hour in-flight cap immediately while remaining
+    ::  available for 24 hours from close in case of a late settlement.
     ;<  pen=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up tok.act)
     ?~  pen  (pure:m ~)
     ?:  =('' inv.u.pen)
       ;<  *  bind:m  (cull-soft:io (rf up /paywall/pending tok.act))
       (pure:m ~)
     ?:  settled.u.pen  (pure:m ~)
-    (put-file (rf up /paywall/pending tok.act) [/ %noun] [%1 u.pen(settled &)])
+    (put-file (rf up /paywall/pending tok.act) [/ %noun] [%1 u.pen(settled &, at now)])
       %paywall-unlock
     ;<  ~  bind:m  (ensure-dirs up / /paywall/unlocks)
     =/  pkey=@ta  (pid-key:lpw pid.act pax.act)
@@ -10839,12 +10839,13 @@
     ;<  ~  bind:m
       ?:  =(next rec)  (pure:m ~)
       (put-file (rf up /paywall/unlocks pkey) [/ %noun] [%1 next])
-    ::  Mark the pending checkout settled so it stops consuming in-flight
-    ::  checkout capacity while remaining available for /paywall/return.
+    ::  Mark the pending checkout settled and anchor at=now so the buyer gets
+    ::  a full 24h from settlement (even for slow multi-day on-chain payments)
+    ::  to visit /paywall/return and claim their cookie and unlock code.
     ?~  tok.act  (pure:m ~)
     ;<  pen=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up u.tok.act)
     ?:  |(?=(~ pen) settled.u.pen)  (pure:m ~)
-    (put-file (rf up /paywall/pending u.tok.act) [/ %noun] [%1 u.pen(settled &)])
+    (put-file (rf up /paywall/pending u.tok.act) [/ %noun] [%1 u.pen(settled &, at now)])
       %dname
     ::  the display name sits beside a page's %code or a folder's flags, as
     ::  a %name grub. '' clears it: the name typed at a rename was a valid
@@ -21120,11 +21121,31 @@
   ?:  |(=('' s) !(http-url-ok:lpw s))  ""
   =/  t=tape  (trip s)
   ?~(t "" ?:(=('/' (rear t)) (snip t) t))
+++  paywall-client-key
+  |=  req=inbound-request:eyre
+  ^-  @t
+  ::  Skip per-client throttling for loopback addresses (reverse proxy / local
+  ::  dev) so proxied buyers do not share a single client bucket.
+  ?-  -.address.req
+    %ipv4  ?:(=(.127.0.0.1 +.address.req) '' (crip (hex-16:lpw (shax (jam address.req)))))
+    %ipv6  ?:(=(1 +.address.req) '' (crip (hex-16:lpw (shax (jam address.req)))))
+  ==
+++  paywall-checkout-cookie-hdr
+  |=  [pid=@uv pax=path tok=@ta cfg=(map @t @t) req=inbound-request:eyre]
+  ^-  @t
+  =/  site=tape  (trip (~(gut by cfg) 'site' ''))
+  =/  is-https=?  |(secure.req =("https://" (cass (scag 8 site))))
+  %-  crip
+  ;:  weld
+    (trip (checkout-cookie-name:lpw pid pax))  "="  (trip tok)
+    "; Path=/apps/lattice/paywall; Max-Age=2700; HttpOnly; SameSite=Lax"
+    ?:(is-https "; Secure" "")
+  ==
 ++  paywall-cookie-hdr
   |=  [pid=@uv pax=path code=@uv cfg=(map @t @t) req=inbound-request:eyre]
   ^-  @t
   =/  site=tape  (trip (~(gut by cfg) 'site' ''))
-  =/  is-https=?  |(secure.req =("https://" (scag 8 site)))
+  =/  is-https=?  |(secure.req =("https://" (cass (scag 8 site))))
   %-  crip
   ;:  weld
     (trip (cookie-name:lpw pid pax))  "="  (trip (scot %uv code))
@@ -21208,12 +21229,22 @@
   =/  site=tape  (paywall-site-url cfg)
   ?:  =(~ site)
     (send-err eyre-id 503 'bitcoin paywall public site URL is not configured')
+  ::  Reuse this browser's existing open invoice for the same page if present
+  ::  so double-clicks and retries never mint duplicate BTCPay invoices.
+  =/  ck-hdr=@t  (fall (get-header:http 'cookie' header-list.request.req) '')
+  =/  prev-tok=(unit @ta)  (checkout-cookie-tok:lpw ck-hdr pid.pw pax)
+  ;<  prev-pen=(unit pending-pay:lpw)  bind:m
+    ?~  prev-tok  (pure:(fiber:fiber:nexus ,(unit pending-pay:lpw)) ~)
+    (read-paywall-pending up u.prev-tok)
+  ?:  &(?=(^ prev-pen) (reusable-pending:lpw u.prev-pen pid.pw pax amount.pw currency.pw now))
+    (send-see-other eyre-id (trip link.u.prev-pen))
   ;<  eny=@uvJ  bind:m  get-entropy:io
   =/  tok=@ta  (crip :(weld "t-" (hex-16:lpw (end [3 8] (shax (jam [%tok eny now])))) (hex-16:lpw (end [3 8] (shax (jam [%tok2 eny]))))))
   =/  code=@uv  (end [3 16] (shax (jam [%code eny now pax])))
+  =/  who=@t  (paywall-client-key req)
   ::  Atomically reserve a checkout slot in the writer BEFORE calling BTCPay
-  ::  so concurrent requests cannot bypass per-page, hourly, or total caps.
-  =/  res=pending-pay:lpw  [pax pid.pw '' code amount.pw currency.pw now |]
+  ::  so concurrent requests cannot bypass per-client or total storage caps.
+  =/  res=pending-pay:lpw  [pax pid.pw '' '' who code amount.pw currency.pw now |]
   ;<  ~  bind:m  (poke-eval [%paywall-reserve tok res])
   ;<  ~  bind:m  writer-drain
   ;<  reserved=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up tok)
@@ -21242,13 +21273,15 @@
   ?:  |(?=(~ inv) =('' id.u.inv) =('' link.u.inv) !(http-url-ok:lpw link.u.inv))
     ;<  ~  bind:m  (poke-eval [%paywall-pending-drop tok])
     (send-err eyre-id 502 'BTCPay Server returned an invalid invoice')
-  =/  pen=pending-pay:lpw  res(inv id.u.inv)
+  =/  pen=pending-pay:lpw  res(inv id.u.inv, link link.u.inv)
   ;<  ~  bind:m  (poke-eval [%paywall-pending tok pen])
   ;<  ~  bind:m  writer-drain
   ;<  saved=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up tok)
   ?.  &(?=(^ saved) =(id.u.inv inv.u.saved))
     (send-err eyre-id 503 'could not record checkout; try again')
-  (send-see-other eyre-id (trip link.u.inv))
+  =/  ck-set=@t  (paywall-checkout-cookie-hdr pid.pw pax tok cfg req)
+  %+  send-simple:srv  eyre-id
+  [[303 ~[['location' link.u.inv] ['cache-control' 'private, no-store'] ['set-cookie' ck-set]]] ~]
 ++  serve-paywall-return
   |=  [eyre-id=@ta req=inbound-request:eyre args=(map @t @t)]
   =/  m  (fiber:fiber:nexus ,~)

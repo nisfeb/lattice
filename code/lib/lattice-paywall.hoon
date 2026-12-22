@@ -19,14 +19,17 @@
       pid=@uv
   ==
 ::  +$  pending-pay: stored at /paywall/pending/<tok> as [%1 pending-pay].
-::  Retained up to pending-ttl (7 days) so slow on-chain confirmations settle,
-::  while in-flight rate limits only count unsettled pendings within
-::  pending-window (1 hour).
+::  Retained up to pending-ttl (7 days) while open so slow on-chain
+::  confirmations settle, 24h after closing (anchored to close time), and 5m
+::  for unfilled reservations (inv=''). Carries checkout link for same-browser
+::  invoice reuse and hashed client key who for per-client rate limiting.
 ::
 +$  pending-pay
   $:  pax=path
       pid=@uv
       inv=@t
+      link=@t
+      who=@t
       code=@uv
       amount=@ud
       =currency
@@ -45,9 +48,9 @@
 ::  caps and limits
 ::
 ++  pending-total-max    400
-++  pending-max          100
-++  pending-page-max     20
+++  pending-client-max   10
 ++  pending-window       ~h1
+++  pending-reuse-window  ~m45
 ++  pending-reserve-ttl  ~m5
 ++  pending-closed-ttl   ~d1
 ++  pending-ttl          ~d7
@@ -100,6 +103,15 @@
   ^-  @t
   =/  seed=@  ?:(=(0v0 pid) (shax (jam pax)) (shax (jam [%pid pid])))
   (crip (weld "lattice_pw_" (hex-16 seed)))
+::  +checkout-cookie-name: short-lived cookie holding a browser's open checkout
+::  token so repeated clicks reuse the existing BTCPay invoice instead of
+::  minting duplicates.
+::
+++  checkout-cookie-name
+  |=  [pid=@uv pax=path]
+  ^-  @t
+  =/  seed=@  ?:(=(0v0 pid) (shax (jam pax)) (shax (jam [%pid pid])))
+  (crip (weld "lattice_pwc_" (hex-16 seed)))
 ::  +code-hash: hash a bearer unlock code before storing or checking it.
 ::
 ++  code-hash
@@ -139,22 +151,38 @@
     ?:  settled.p    pending-closed-ttl
     pending-ttl
   (gth (add at.p ttl) now)
-::  +can-checkout: check unexpired total pending cap plus site-wide and
-::  per-page in-flight caps (unsettled pendings younger than 1 hour).
+::  +can-checkout: enforce unexpired total pending storage bound plus per-client
+::  in-flight cap (unsettled pendings for the same client key within 1 hour)
+::  so one anonymous caller cannot lock out legitimate buyers on a page or site.
 ::
 ++  can-checkout
-  |=  [live=(list pending-pay) pax=path now=@da]
+  |=  [live=(list pending-pay) who=@t now=@da]
   ^-  ?
   =/  kept=(list pending-pay)
     (skim live |=(p=pending-pay (pending-live p now)))
   ?:  (gte (lent kept) pending-total-max)  |
-  =/  in-flight=(list pending-pay)
+  ?:  =('' who)  &
+  =/  for-client=@ud
+    %-  lent
     %+  skim  kept
-    |=(p=pending-pay &(!settled.p (gth (add at.p pending-window) now)))
-  ?:  (gte (lent in-flight) pending-max)  |
-  =/  for-page=@ud
-    (lent (skim in-flight |=(p=pending-pay =(pax pax.p))))
-  (lth for-page pending-page-max)
+    |=(p=pending-pay &(!settled.p =(who who.p) (gth (add at.p pending-window) now)))
+  (lth for-client pending-client-max)
+::  +reusable-pending: whether an open pending record referenced by a browser's
+::  checkout cookie can be reused directly instead of creating a new invoice.
+::
+++  reusable-pending
+  |=  [p=pending-pay pid=@uv pax=path amount=@ud =currency now=@da]
+  ^-  ?
+  ?&  !settled.p
+      !=('' inv.p)
+      !=('' link.p)
+      (http-url-ok link.p)
+      =(pid pid.p)
+      =(pax pax.p)
+      =(amount amount.p)
+      =(currency currency.p)
+      (gth (add at.p pending-reuse-window) now)
+  ==
 ::  +trim-ws: strip leading and trailing ASCII spaces and tabs.
 ::
 ++  trim-ws
@@ -181,14 +209,13 @@
   ?:  =(sep i.t)
     $(t t.t, cur ~, out [(flop cur) out])
   $(t t.t, cur [i.t cur])
-::  +cookie-code: extract the @uv unlock code for [pid pax] from a Cookie header.
+::  +cookie-val: extract a named cookie's trimmed (and unquoted) value.
 ::
-++  cookie-code
-  |=  [header=@t pid=@uv pax=path]
-  ^-  (unit @uv)
-  =/  want=tape  (trip (cookie-name pid pax))
+++  cookie-val
+  |=  [header=@t want=tape]
+  ^-  (unit @t)
   =/  parts=(list tape)  (split-char ';' (trip header))
-  |-  ^-  (unit @uv)
+  |-  ^-  (unit @t)
   ?~  parts  ~
   =/  pair=tape  (trim-ws i.parts)
   =/  eq=(unit @ud)  (find "=" pair)
@@ -198,7 +225,24 @@
   =/  v=tape  (trim-ws (slag +(u.eq) pair))
   =?  v  ?~(v | &((gte (lent v) 2) =('"' i.v) =('"' (rear v))))
     (scag (sub (lent v) 2) (slag 1 v))
-  (slaw %uv (crip v))
+  ?:(=(~ v) ~ `(crip v))
+::  +cookie-code: extract the @uv unlock code for [pid pax] from a Cookie header.
+::
+++  cookie-code
+  |=  [header=@t pid=@uv pax=path]
+  ^-  (unit @uv)
+  =/  v=(unit @t)  (cookie-val header (trip (cookie-name pid pax)))
+  ?~  v  ~
+  (slaw %uv u.v)
+::  +checkout-cookie-tok: extract the @ta checkout token from a Cookie header.
+::
+++  checkout-cookie-tok
+  |=  [header=@t pid=@uv pax=path]
+  ^-  (unit @ta)
+  =/  v=(unit @t)  (cookie-val header (trip (checkout-cookie-name pid pax)))
+  ?~  v  ~
+  ?.  ((sane %ta) u.v)  ~
+  ``@ta`u.v
 ::  +parse-code: parse a user-pasted unlock code (trims whitespace).
 ::
 ++  parse-code
@@ -253,7 +297,7 @@
   ^-  ?
   =/  t=tape  (trip u)
   ?:  =(~ t)  &
-  ?.  |(=("https://" (scag 8 t)) =("http://" (scag 7 t)))  |
+  ?.  |(=("https://" (cass (scag 8 t))) =("http://" (cass (scag 7 t))))  |
   %+  levy  t
   |=(c=@tD &((gth c 32) (lth c 127)))
 ::  +has-url-word: detect markdown/HTML embeds, links, protocol-relative URLs,
@@ -393,10 +437,20 @@
       ['site_url' s+site]
       ['webhook_path' s+'/apps/lattice/hooks/btcpay']
   ==
+::  +norm-url: normalize URL case and trailing slashes before comparing URLs.
+::
+++  norm-url
+  |=  u=@t
+  ^-  tape
+  =/  t=tape  (cass (trim-ws (trip u)))
+  |-  ^-  tape
+  ?:  &(?=(^ t) =('/' (rear `tape`t)))
+    $(t (snip `tape`t))
+  t
 ::  +merge-config: merge owner POST JSON into stored /paywall/config.
-::  Blank secret fields keep stored values ONLY when btcpay_url is unchanged;
-::  changing btcpay_url drops the old API key and webhook secret so stored
-::  credentials can never be exfiltrated to a newly pointed host.
+::  Blank secret fields keep stored values ONLY when normalized btcpay_url is
+::  unchanged; changing btcpay_url drops the old API key and webhook secret so
+::  stored credentials can never be exfiltrated to a newly pointed host.
 ::
 ++  merge-config
   |=  [old=(map @t @t) body=@t]
@@ -416,7 +470,7 @@
   ?.  (http-url-ok url)   [%| 'btcpay_url must start with http:// or https://']
   ?.  (http-url-ok site)  [%| 'site_url must start with http:// or https://']
   =/  old-url=@t  (~(gut by old) 'btcpay-url' '')
-  =/  url-changed=?  &(!=('' old-url) !=(url old-url))
+  =/  url-changed=?  &(!=('' old-url) !=((norm-url url) (norm-url old-url)))
   =/  has-k=?   (~(has by p.u.jon) 'btcpay_key')
   =/  has-h=?   (~(has by p.u.jon) 'btcpay_hook')
   =/  clear-h=?  (gb u.jon 'clear_hook')

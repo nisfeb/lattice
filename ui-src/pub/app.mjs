@@ -2502,8 +2502,8 @@ function renderComposerView() {
             </select>
           </label>
           <label class="pub-inline-field pub-pw-teaser-field">
-            <span>Free preview</span>
-            <input id="comp-pw-teaser" type="text" value="${escAttr(c.paywallTeaser)}" placeholder="Optional teaser shown above the paywall (media links stay hidden)..." maxlength="600">
+            <span>Free preview (blank auto-excerpts opening text)</span>
+            <input id="comp-pw-teaser" type="text" value="${escAttr(c.paywallTeaser)}" placeholder="Custom teaser above the paywall (if blank, ~240 plain-text chars auto-excerpt; media links hidden)..." maxlength="600">
           </label>
         </div>
         <div class="pub-pw-meta">
@@ -2726,11 +2726,18 @@ function renderModalHtml() {
   }
   if (m.kind === 'paywall-settings') {
     const ps = state.paywallSettings;
-    const defaultSite = ps.site_url || (typeof location !== 'undefined' && /^https?:\/\//i.test(location.origin || '') ? location.origin : '');
+    const d = m.draft || {};
+    const curBtcpayUrl = d.btcpay_url != null ? d.btcpay_url : ps.btcpay_url;
+    const curStore = d.btcpay_store != null ? d.btcpay_store : ps.btcpay_store;
+    const curKey = d.btcpay_key != null ? d.btcpay_key : '';
+    const curHook = d.btcpay_hook != null ? d.btcpay_hook : '';
+    const defaultSite = d.site_url != null
+      ? d.site_url
+      : (ps.site_url || (typeof location !== 'undefined' && /^https?:\/\//i.test(location.origin || '') ? location.origin : ''));
     const baseSite = defaultSite.replace(/\/+$/, '');
     const webhookFull = `${baseSite}${ps.webhook_path || '/apps/lattice/hooks/btcpay'}`;
     const isHttpWarn = typeof location !== 'undefined' && location.protocol === 'http:' && !/^(localhost|127\.0\.0\.1)$/i.test(location.hostname || '');
-    const btcpayHttpWarn = /^http:\/\//i.test(ps.btcpay_url || '') && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(ps.btcpay_url || '');
+    const btcpayHttpWarn = /^http:\/\//i.test(curBtcpayUrl || '') && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(curBtcpayUrl || '');
     return `
       <div class="pub-modal-bg" data-close-modal="1">
         <form class="pub-modal pub-modal-wide" id="paywall-settings-form" role="dialog" aria-modal="true" aria-labelledby="modal-ttl">
@@ -2741,19 +2748,19 @@ function renderModalHtml() {
           ${m.error ? `<div class="pub-banner err">${escHtml(m.error)}</div>` : ''}
           <label class="pub-field">
             <span>BTCPay Server URL</span>
-            <input id="pw-btcpay-url" type="url" value="${escAttr(ps.btcpay_url)}" placeholder="https://btcpay.example.com" autocomplete="off">
+            <input id="pw-btcpay-url" type="url" value="${escAttr(curBtcpayUrl)}" placeholder="https://btcpay.example.com" autocomplete="off">
           </label>
           <label class="pub-field">
             <span>Store ID</span>
-            <input id="pw-btcpay-store" type="text" value="${escAttr(ps.btcpay_store)}" placeholder="Store ID from BTCPay Settings" autocomplete="off">
+            <input id="pw-btcpay-store" type="text" value="${escAttr(curStore)}" placeholder="Store ID from BTCPay Settings" autocomplete="off">
           </label>
           <label class="pub-field">
-            <span>API Key ${ps.key_set ? '(saved — leave blank to keep)' : '(create &amp; view invoices)'}</span>
-            <input id="pw-btcpay-key" type="password" placeholder="${ps.key_set ? '••••••••••••' : 'BTCPay Greenfield API key'}" autocomplete="off">
+            <span>API Key ${ps.key_set ? '(saved; leave blank to keep unless changing BTCPay URL)' : '(create &amp; view invoices)'}</span>
+            <input id="pw-btcpay-key" type="password" value="${escAttr(curKey)}" placeholder="${ps.key_set ? '••••••••••••' : 'BTCPay Greenfield API key'}" autocomplete="off">
           </label>
           <label class="pub-field">
-            <span>Webhook Secret ${ps.hook_set ? '(saved — leave blank to keep)' : '(optional; return URL also verifies)'}</span>
-            <input id="pw-btcpay-hook" type="password" placeholder="${ps.hook_set ? '••••••••••••' : 'BTCPay webhook secret'}" autocomplete="off">
+            <span>Webhook Secret ${ps.hook_set ? '(saved; leave blank to keep unless changing BTCPay URL)' : '(optional; return URL also verifies)'}</span>
+            <input id="pw-btcpay-hook" type="password" value="${escAttr(curHook)}" placeholder="${ps.hook_set ? '••••••••••••' : 'BTCPay webhook secret'}" autocomplete="off">
           </label>
           <label class="pub-field">
             <span>Public Ship URL (required for checkout redirect)</span>
@@ -2879,7 +2886,17 @@ function renderModalHost() {
       e.preventDefault();
       if (!modalRef || modalRef.saving) return;
       const btcpayUrl = ($('#pw-btcpay-url', modalHostEl)?.value || '').trim();
+      const btcpayStore = ($('#pw-btcpay-store', modalHostEl)?.value || '').trim();
+      const btcpayKey = ($('#pw-btcpay-key', modalHostEl)?.value || '').trim();
+      const btcpayHook = ($('#pw-btcpay-hook', modalHostEl)?.value || '').trim();
       const siteUrl = ($('#pw-site-url', modalHostEl)?.value || '').trim();
+      modalRef.draft = {
+        btcpay_url: btcpayUrl,
+        btcpay_store: btcpayStore,
+        btcpay_key: btcpayKey,
+        btcpay_hook: btcpayHook,
+        site_url: siteUrl,
+      };
       if (btcpayUrl && !/^https?:\/\//i.test(btcpayUrl)) {
         modalRef.error = 'BTCPay Server URL must start with https:// or http://.';
         renderModalHost();
@@ -2895,9 +2912,9 @@ function renderModalHost() {
       renderModalHost();
       const payload = {
         btcpay_url: btcpayUrl,
-        btcpay_store: ($('#pw-btcpay-store', modalHostEl)?.value || '').trim(),
-        btcpay_key: ($('#pw-btcpay-key', modalHostEl)?.value || '').trim(),
-        btcpay_hook: ($('#pw-btcpay-hook', modalHostEl)?.value || '').trim(),
+        btcpay_store: btcpayStore,
+        btcpay_key: btcpayKey,
+        btcpay_hook: btcpayHook,
         site_url: siteUrl,
       };
       const r = await apiJson(`${API}/paywall-settings`, {
