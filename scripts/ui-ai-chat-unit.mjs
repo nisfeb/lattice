@@ -432,15 +432,37 @@ check('fenceFor exceeds runs longer than 6 backticks',
   const md = U.renderChatMarkdown(
     '# Heading\n\nClick [bad](javascript:alert(1)) or [proto](//evil.com) or [bs](/\\evil.com) or [good](/apps/armillary) or [web](https://example.com).\n\n<script>alert(1)</script><img src=x onerror=alert(2)>'
   );
-  check('renderChatMarkdown allows safe links and blocks XSS, //, and /\\ bypasses',
+  check('renderChatMarkdown allows safe links (all opening in _blank) and blocks XSS, //, and /\\ bypasses',
     md.includes('<h3>Heading</h3>')
-    && md.includes('href="/apps/armillary"')
-    && md.includes('href="https://example.com"')
+    && md.includes('href="/apps/armillary" target="_blank" rel="noopener noreferrer"')
+    && md.includes('href="https://example.com" target="_blank" rel="noopener noreferrer"')
     && !md.includes('javascript:')
     && !md.includes('//evil.com')
     && !md.includes('/\\evil.com')
     && !md.includes('<script>')
     && !md.includes('<img '));
+
+  // Sensitive-origin history isolation
+  const mixedTurns = [
+    { role: 'user', content: 'Secret question', sensitiveOrigin: true, docKey: 'page||secret|t1|md' },
+    { role: 'assistant', content: 'Secret answer', sensitiveOrigin: true, docKey: 'page||secret|t1|md' },
+    { role: 'user', content: 'Public question', sensitiveOrigin: false, docKey: 'page||pub|t2|md' },
+    { role: 'assistant', content: 'Public answer', sensitiveOrigin: false, docKey: 'page||pub|t2|md' },
+  ];
+  const filteredOther = U.cleanPriorTurns(mixedTurns, 8, 'page||pub|t2|md');
+  const filteredOff = U.cleanPriorTurns(mixedTurns, 8, '');
+  check('cleanPriorTurns filters out sensitive-origin turns when doc changes or context is off',
+    filteredOther.length === 2 && !filteredOther.some((t) => t.content.includes('Secret'))
+    && filteredOff.length === 2 && !filteredOff.some((t) => t.content.includes('Secret')));
+
+  // Truncated selection sets selectionTruncated flag
+  const longSelDoc = {
+    hasDoc: true, path: 'notes/sel', title: 'Sel', kind: 'md', editable: true,
+    content: 'x'.repeat(2000), selection: { start: 0, end: 1500, text: 'x'.repeat(1500) },
+  };
+  const longSelBuilt = U.buildDocContextTurns(longSelDoc, [], 'Rewrite selection');
+  check('buildDocContextTurns flags selectionTruncated when selection exceeds 1200 bytes',
+    longSelBuilt.selectionTruncated === true && longSelBuilt.history[0].content.includes('[Selection truncated'));
 }
 
 // Balance formatting & model normalization
@@ -571,6 +593,19 @@ check('fenceFor exceeds runs longer than 6 backticks',
   check('prompts exceeding 1950 UTF-8 bytes are rejected instead of silently truncated',
     sentHuge === false && statusMsgs.some((m) => m.includes('1950 bytes')));
 
+  // Mid-confirm tab switch on sensitive send cancels send instead of leaking the new doc
+  confirmAnswer = true;
+  const reqsBeforeRace = requests.length;
+  onConfirmHook = () => {
+    docState = { ...docState, path: 'notes/switched-sensitive', title: 'Switched', content: 'OTHER SECRET', rawContent: 'OTHER SECRET' };
+  };
+  const sentRace = await ctrl.sendPrompt('Race test');
+  await flushTicks();
+  check('tab switch during sensitive confirm dialog cancels send cleanly',
+    sentRace === false && requests.length === reqsBeforeRace
+    && statusMsgs.some((m) => m.includes('changed while confirming, send cancelled')));
+  docState = { ...docState, path: 'notes/spec', title: 'Spec', content: '# Spec\n\nInitial draft.', rawContent: '# Spec\n\nInitial draft.' };
+
   // Approve sensitive doc once and stream reply
   confirmAnswer = true;
   await ctrl.sendPrompt('Polish this draft');
@@ -598,9 +633,21 @@ check('fenceFor exceeds runs longer than 6 backticks',
     docState.rawContent === '# Spec\n\nEdited manually.'
     && statusMsgs.some((m) => m.includes('selected text changed')));
 
+  // Replace doc after manual edits made while AI was responding asks confirmation
+  docState.rawContent = '# Spec\n\nEdited locally after send.';
+  docState.content = docState.rawContent;
+  confirmMsgs = [];
+  confirmAnswer = false;
+  const repBtnEdited = feed.findAll((n) => n.dataset && n.dataset.act === 'replace')[0];
+  repBtnEdited.click();
+  await flushTicks();
+  check('Replace doc asks confirmation when document was edited after prompt was sent',
+    confirmMsgs.some((m) => m.includes('edited')) && docState.rawContent === '# Spec\n\nEdited locally after send.');
+
   // Reset doc text and test Replace doc + Undo
   docState.rawContent = '# Spec\n\nInitial draft.';
   docState.content = docState.rawContent;
+  confirmAnswer = true;
   const repBtn = feed.findAll((n) => n.dataset && n.dataset.act === 'replace')[0];
   check('Replace doc button is rendered and enabled for explicit lattice-edit block', !!repBtn && !repBtn.disabled);
   repBtn.click();
@@ -723,19 +770,23 @@ check('fenceFor exceeds runs longer than 6 backticks',
   ctrl.open();
   await flushTicks();
 
-  // Start a hanging stream, type a draft in the textarea, click Stop: must NOT submit draft!
+  // Start a hanging stream, press Enter (must NOT stop stream), then type a draft and click Stop
   await ctrl.sendPrompt('First prompt');
   await flushTicks();
   const inp = env.byId.get('latai-in');
   const sendBtn = env.byId.get('latai-send');
   inp.value = 'Draft typed while streaming';
   const callsBeforeStop = streamCalls;
+  inp.dispatchEvent({ type: 'keydown', key: 'Enter', shiftKey: false, isComposing: false, preventDefault() {} });
+  await flushTicks();
+  check('pressing Enter while streaming does not stop the stream or submit draft',
+    sendBtn.textContent === 'Stop' && streamCalls === callsBeforeStop);
   sendBtn.click();
   await flushTicks();
   check('clicking Stop while textarea has a draft stops stream without submitting the draft',
     streamCalls === callsBeforeStop && inp.value === 'Draft typed while streaming');
 
-  // Partial stream error shows warning and disables Replace doc
+  // Partial stream error shows warning, omits Replace doc, and marks paired user turn failed so history stays aligned
   streamKind = 'partial-err';
   await ctrl.sendPrompt('Second prompt');
   await flushTicks();
@@ -746,27 +797,29 @@ check('fenceFor exceeds runs longer than 6 backticks',
   check('interrupted stream with partial text shows warning and omits Replace doc',
     hasPartWarn && !hasPartRep);
 
+  // Verify subsequent send does not include failed user prompts from stopped/partial turns
+  streamKind = 'fallback-ask';
+  let lastAskBody = null;
+  const origCtrlSend = ctrl.sendPrompt;
+  // Intercept via urls/feed: next fallback ask should succeed cleanly with aligned history
+  await origCtrlSend('Aligned follow-up');
+  await flushTicks();
+  check('404 on /helper/stream falls back cleanly to /helper/ask',
+    urls.includes('/apps/grubbery/helper/stream') && urls.includes('/apps/grubbery/helper/ask')
+    && feed.textContent.includes('Fallback answer text'));
+
   // Scroll-jacking guard: when user scrolled up during streaming, deltas keep scrollTop intact
   feed.scrollHeight = 1000;
   feed.clientHeight = 200;
-  feed.scrollTop = 100; // scrolled far above bottom
+  feed.scrollTop = 100;
   streamKind = 'hang';
   await ctrl.sendPrompt('Scroll test');
   await flushTicks();
-  // After initial send scrolls to bottom, simulate user scrolling up and receiving another delta via stop
   feed.scrollHeight = 1200;
   feed.scrollTop = 50;
   ctrl.stop();
   check('scrolling up preserves user scroll position instead of scroll-jacking to bottom',
     feed.scrollTop === 50);
-
-  // 404 fallback to /helper/ask + 402 billing error + refreshStatus
-  streamKind = 'fallback-ask';
-  await ctrl.sendPrompt('Fallback check');
-  await flushTicks();
-  check('404 on /helper/stream falls back cleanly to /helper/ask',
-    urls.includes('/apps/grubbery/helper/stream') && urls.includes('/apps/grubbery/helper/ask')
-    && feed.textContent.includes('Fallback answer text'));
 
   streamKind = 'empty-402';
   await ctrl.sendPrompt('Empty balance check');

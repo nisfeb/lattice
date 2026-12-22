@@ -16,6 +16,7 @@
   var ARMILLARY_REFRESH_URL = '/apps/armillary/api/balance/refresh';
   var MAX_TURN_BYTES = 1950;
   var MAX_PROMPT_BYTES = 1950;
+  var MAX_SEL_BYTES = 1200;
   var MAX_HISTORY_TURNS = 8;
   var MAX_BODY_BYTES = 60000;
   var MODEL_PREF_KEY = 'latAiModel';
@@ -142,12 +143,13 @@
     return { chunks: out, consumedChars: pos, truncated: pos < s.length };
   }
 
-  function cleanPriorTurns(turns, maxTurns) {
+  function cleanPriorTurns(turns, maxTurns, activeDocKey) {
     var out = [];
     var list = Array.isArray(turns) ? turns : [];
     for (var i = 0; i < list.length; i++) {
       var t = list[i];
       if (!t || t.error || t.failed || t.streaming || t.partial) continue;
+      if (t.sensitiveOrigin && (!activeDocKey || t.docKey !== activeDocKey)) continue;
       if (t.role !== 'user' && t.role !== 'assistant') continue;
       var txt = String(t.content || '').trim();
       if (!txt) continue;
@@ -183,18 +185,20 @@
     var includeDoc = opts.includeDoc !== false;
     var prompt = trimUtf8(String(userPrompt || '').trim(), MAX_PROMPT_BYTES);
     var hasDoc = !!(includeDoc && ctx && ctx.hasDoc);
+    var activeKey = hasDoc ? docKeyOf(ctx) : '';
     if (!hasDoc) {
       return {
         prompt: prompt,
-        history: cleanPriorTurns(priorTurns, MAX_HISTORY_TURNS),
+        history: cleanPriorTurns(priorTurns, MAX_HISTORY_TURNS, ''),
         docIncluded: false,
         docTruncated: false,
+        selectionTruncated: false,
         shownBytes: 0,
         totalBytes: 0,
       };
     }
 
-    var allCleanPrior = cleanPriorTurns(priorTurns, MAX_HISTORY_TURNS);
+    var allCleanPrior = cleanPriorTurns(priorTurns, MAX_HISTORY_TURNS, activeKey);
     var priorPairs = Math.floor(allCleanPrior.length / 2);
     var keepPriorPairs = Math.min(priorPairs, 2);
     var maxDocPairs = Math.max(1, Math.min(3, Math.floor((MAX_HISTORY_TURNS - keepPriorPairs * 2) / 2)));
@@ -206,6 +210,7 @@
     var content = String(ctx.content == null ? '' : ctx.content);
     var totalBytes = utf8Bytes(content);
     var sel = ctx.selection && ctx.selection.text ? String(ctx.selection.text) : '';
+    var selectionTruncated = !!(sel && utf8Bytes(sel) > MAX_SEL_BYTES);
     var editFenceOpen = fenceFor(content + '\n' + sel);
     var editFence = editFenceOpen + 'lattice-edit';
 
@@ -226,12 +231,14 @@
 
     var selBlock = '';
     if (sel) {
-      var trimmedSel = trimUtf8(sel, 500);
+      var trimmedSel = trimUtf8(sel, MAX_SEL_BYTES);
       var selFence = fenceFor(trimmedSel);
-      selBlock = 'Selected excerpt:\n' + selFence + 'text\n' + trimmedSel + '\n' + selFence + '\n';
+      var selNote = selectionTruncated ? '\n[Selection truncated to ' + utf8Bytes(trimmedSel) + ' of ' + utf8Bytes(sel) + ' bytes.]' : '';
+      selBlock = 'Selected excerpt:\n' + selFence + 'text\n' + trimmedSel + '\n' + selFence + selNote + '\n';
     }
 
     var history = [];
+    var docChunkBytes = [];
     var shownBytes = 0;
     var docTruncated = false;
 
@@ -241,9 +248,9 @@
       history.push({ role: 'assistant', content: 'Understood. I have the active Lattice document context.' });
     } else {
       var docFence = fenceFor(content);
-      var wrapOverhead = utf8Bytes('Content:\n' + docFence + '\n\n' + docFence);
-      var firstCap = Math.max(200, MAX_TURN_BYTES - utf8Bytes(metaHeader) - utf8Bytes(selBlock) - wrapOverhead - 80);
-      var nextCap = Math.max(300, MAX_TURN_BYTES - utf8Bytes('Active Lattice document continued (part 2/3):\n') - wrapOverhead - 60);
+      var wrapOverhead = utf8Bytes('Content (part 1/3):\n' + docFence + '\n\n' + docFence + '\n[Truncated: showing 999999 of 999999 bytes.]');
+      var firstCap = Math.max(120, MAX_TURN_BYTES - utf8Bytes(metaHeader) - utf8Bytes(selBlock) - wrapOverhead - 16);
+      var nextCap = Math.max(240, MAX_TURN_BYTES - utf8Bytes('Active Lattice document continued (part 3/3):\n') - wrapOverhead - 16);
 
       var chunks = [];
       var firstSplit = splitUtf8Chunks(content, firstCap, 1);
@@ -261,7 +268,9 @@
 
       for (var idx = 0; idx < chunks.length; idx++) {
         var bodyPart = chunks[idx];
-        shownBytes += utf8Bytes(bodyPart);
+        var partBytes = utf8Bytes(bodyPart);
+        shownBytes += partBytes;
+        docChunkBytes.push(partBytes);
         var partFence = fenceFor(bodyPart);
         var truncNote = (idx === chunks.length - 1 && docTruncated)
           ? '\n[Truncated: showing ' + shownBytes + ' of ' + totalBytes + ' bytes.]'
@@ -274,7 +283,9 @@
           turnText = 'Active Lattice document continued (part ' + (idx + 1) + '/' + chunks.length + '):\n' +
             partFence + '\n' + bodyPart + '\n' + partFence + truncNote;
         }
-        history.push({ role: 'user', content: trimUtf8(turnText, MAX_TURN_BYTES) });
+        var finalTurn = trimUtf8(turnText, MAX_TURN_BYTES);
+        if (finalTurn.length < turnText.length) docTruncated = true;
+        history.push({ role: 'user', content: finalTurn });
         history.push({
           role: 'assistant',
           content: idx === chunks.length - 1
@@ -284,6 +295,7 @@
       }
     }
 
+    var docTurnCount = history.length;
     for (var k = 0; k < keptPrior.length && history.length < MAX_HISTORY_TURNS; k++) {
       history.push(keptPrior[k]);
     }
@@ -292,6 +304,10 @@
       var candidate = JSON.stringify({ prompt: prompt, history: history });
       if (utf8Bytes(candidate) <= MAX_BODY_BYTES) break;
       history.splice(history.length - 2, 2);
+      if (history.length < docTurnCount && docChunkBytes.length) {
+        shownBytes = Math.max(0, shownBytes - docChunkBytes.pop());
+        docTruncated = true;
+      }
     }
 
     return {
@@ -299,6 +315,7 @@
       history: history,
       docIncluded: true,
       docTruncated: docTruncated,
+      selectionTruncated: selectionTruncated,
       shownBytes: shownBytes,
       totalBytes: totalBytes,
     };
@@ -392,9 +409,7 @@
       var idx = linkSlots.length;
       var clean = safeHref(href);
       if (clean) {
-        var ext = /^https?:/i.test(clean);
-        var attrs = ext ? ' target="_blank" rel="noopener noreferrer"' : '';
-        linkSlots.push('<a href="' + escHtml(clean) + '"' + attrs + '>' + escHtml(label) + '</a>');
+        linkSlots.push('<a href="' + escHtml(clean) + '" target="_blank" rel="noopener noreferrer">' + escHtml(label) + '</a>');
       } else {
         linkSlots.push(escHtml(label));
       }
@@ -567,6 +582,7 @@
     var s = doc.createElement('style');
     s.id = STYLE_ID;
     s.textContent = [
+      '.latai-panel[hidden]{display:none!important;}',
       '.latai-panel{position:fixed;top:var(--gtb-top,0px);right:0;bottom:0;z-index:44;width:min(400px,calc(100vw - 12px));display:flex;flex-direction:column;background:var(--pane);color:var(--text);border-left:1px solid var(--border);box-shadow:-8px 0 28px color-mix(in srgb,var(--text) 16%,transparent);font:14px/1.45 var(--font,system-ui,sans-serif);}',
       '.latai-head{flex:none;display:flex;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid var(--border-soft);background:var(--pane);}',
       '.latai-title{display:inline-flex;align-items:center;gap:6px;font-weight:600;font-size:.92rem;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
@@ -575,14 +591,14 @@
       '.latai-bal{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-size:.74rem;font-weight:600;text-decoration:none;white-space:nowrap;}',
       '.latai-bal:hover{border-color:var(--green);}',
       '.latai-bal.ok{border-color:color-mix(in srgb,var(--green) 55%,var(--border));color:var(--green);}',
-      '.latai-bal.warn{border-color:#b8860b;color:#b8860b;}',
+      '.latai-bal.warn{border-color:#8a5a00;color:#8a5a00;}',
       '.latai-bal.err{border-color:var(--err-soft);color:var(--err);}',
       '.latai-ctx{flex:none;display:flex;align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid var(--border-soft);background:var(--bg);font-size:.78rem;min-width:0;}',
       '.latai-ctx-info{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px;}',
       '.latai-ctx-row{display:flex;align-items:center;gap:6px;min-width:0;}',
       '.latai-ctx-name{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
       '.latai-ctx-kind{flex:none;padding:0 5px;border-radius:4px;border:1px solid var(--border-soft);color:var(--muted);font-size:.68rem;font-family:var(--ed-font,ui-monospace,monospace);}',
-      '.latai-ctx-sens{border-color:#b8860b;color:#b8860b;}',
+      '.latai-ctx-sens{border-color:#8a5a00;color:#8a5a00;}',
       '.latai-ctx-path{color:var(--muted);font-size:.72rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--ed-font,ui-monospace,monospace);}',
       '.latai-ctx-toggle{flex:none;display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:var(--muted);white-space:nowrap;user-select:none;}',
       '.latai-ctx-toggle input{margin:0;cursor:pointer;accent-color:var(--green);}',
@@ -605,7 +621,7 @@
       '.latai-msg.user .latai-bubble{background:color-mix(in srgb,var(--green) 14%,var(--surface));border-color:color-mix(in srgb,var(--green) 35%,var(--border-soft));white-space:pre-wrap;}',
       '.latai-msg.assistant .latai-bubble{width:100%;background:var(--pane);}',
       '.latai-msg.assistant.err .latai-bubble{border-color:var(--err-soft);color:var(--err);}',
-      '.latai-warn-note{font-size:.75rem;color:#b8860b;padding:4px 8px;border-radius:6px;border:1px solid color-mix(in srgb,#b8860b 45%,transparent);background:color-mix(in srgb,#b8860b 10%,transparent);}',
+      '.latai-warn-note{font-size:.75rem;color:#8a5a00;padding:4px 8px;border-radius:6px;border:1px solid color-mix(in srgb,#8a5a00 45%,transparent);background:color-mix(in srgb,#8a5a00 10%,transparent);}',
       '.latai-bubble p{margin:0 0 7px;}',
       '.latai-bubble p:last-child{margin-bottom:0;}',
       '.latai-bubble h3,.latai-bubble h4{margin:8px 0 4px;font-size:.9rem;}',
@@ -637,6 +653,7 @@
       '.latai-send.stop{background:var(--err);border-color:var(--err);}',
       '.latai-foot-note{display:flex;justify-content:space-between;gap:8px;font-size:.72rem;color:var(--muted);}',
       '.latai-foot-note .warn{color:var(--err);}',
+      '@media (prefers-color-scheme:dark){.latai-bal.warn,.latai-ctx-sens,.latai-warn-note{color:#eab308;border-color:#eab308;}}',
       '@media (max-width:820px){.latai-panel{width:100vw;border-left:0;}body:not(.has-gtb) .latai-panel{padding-top:env(safe-area-inset-top);}.latai-in{font-size:16px;}}',
       '@media (prefers-reduced-motion:reduce){.latai-typing::before{animation-duration:2.4s;}}',
     ].join('\n');
@@ -690,8 +707,9 @@
         '<button type="button" id="latai-close" class="sbtn" title="Close AI sidebar (Esc)" aria-label="Close AI sidebar">&times;</button>' +
       '</div>' +
       '<div id="latai-ctx" class="latai-ctx"></div>' +
-      '<div id="latai-bar" class="latai-bar" hidden>' +
-        '<select id="latai-model" class="latai-model" aria-label="AI model"></select>' +
+      '<div id="latai-bar" class="latai-bar">' +
+        '<select id="latai-model" class="latai-model" aria-label="AI model" hidden></select>' +
+        '<span class="grow"></span>' +
         '<button type="button" id="latai-refresh" class="latai-btn" title="Refresh AI status and balance">Refresh</button>' +
       '</div>' +
       '<div id="latai-feed" class="latai-feed" role="log" aria-live="polite"></div>' +
@@ -782,9 +800,9 @@
     var lastRenderedEditable = null;
     var approvedSensitiveKeys = {};
 
-    function getDocCtx() {
+    function getDocCtx(opts) {
       try {
-        lastContext = host.getContext() || { hasDoc: false };
+        lastContext = host.getContext(opts) || { hasDoc: false };
       } catch (_) {
         lastContext = { hasDoc: false };
       }
@@ -812,7 +830,7 @@
       }
       if (barEl && modelSel) {
         if (models.length > 0) {
-          barEl.hidden = false;
+          modelSel.hidden = false;
           var curVal = selectedModel && models.some(function (m) { return m.id === selectedModel; })
             ? selectedModel
             : (defaultModel || models[0].id);
@@ -826,7 +844,7 @@
             modelSel.appendChild(opt);
           }
         } else {
-          barEl.hidden = true;
+          modelSel.hidden = true;
         }
       }
     }
@@ -943,12 +961,12 @@
           if (host.st) host.st('could not copy to clipboard', false);
         });
       } else {
-        done();
+        if (host.st) host.st('clipboard unavailable in this browser', false);
       }
     }
 
     async function handleApply(turn, text, mode) {
-      var ctx = getDocCtx();
+      var ctx = getDocCtx({ sync: true });
       if (!ctx.hasDoc) {
         if (host.st) host.st('open a document first to apply changes', false);
         return false;
@@ -958,6 +976,7 @@
         return false;
       }
       var curKey = docKeyOf(ctx);
+      var preRaw = String(ctx.rawContent != null ? ctx.rawContent : (ctx.content || ''));
       var needsConfirm = false;
       var confirmMsg = '';
       if (mode === 'replace' && turn.docTruncated) {
@@ -973,12 +992,15 @@
         needsConfirm = true;
         confirmMsg = 'This reply was generated without active document context. Replace "' +
           (ctx.title || ctx.path || 'Untitled') + '"?';
+      } else if (mode === 'replace' && typeof turn.sentContent === 'string' && preRaw !== turn.sentContent) {
+        needsConfirm = true;
+        confirmMsg = 'You edited "' + (ctx.title || ctx.path || 'Untitled') +
+          '" after sending this prompt. Replace the document anyway?';
       }
       if (needsConfirm) {
         var ok = typeof host.askConfirm === 'function' ? await host.askConfirm(confirmMsg, 'Apply') : false;
         if (!ok) return false;
-        // Re-read context after awaiting dialog in case the user switched or edited documents.
-        ctx = getDocCtx();
+        ctx = getDocCtx({ sync: true });
         if (!ctx.hasDoc || !ctx.editable || docKeyOf(ctx) !== curKey) {
           if (host.st) host.st('active document changed while confirming, apply cancelled', false);
           return false;
@@ -989,6 +1011,10 @@
       var sel = null;
       var effectiveMode = mode;
       if (mode === 'replace-selection') {
+        if (turn.selectionTruncated) {
+          if (host.st) host.st('selected text was truncated for AI context; use Insert or Copy instead', false);
+          return false;
+        }
         var cand = (turn.docKey === curKey && turn.selection) ? turn.selection : ctx.selection;
         if (!cand || typeof cand.start !== 'number' || typeof cand.end !== 'number' || cand.end <= cand.start) {
           if (host.st) host.st('no matching selection to replace', false);
@@ -1015,7 +1041,7 @@
         after: res.text,
         mode: effectiveMode,
       };
-      renderFeed();
+      renderFeed(true, { focusTurn: turn, focusAct: 'undo' });
       syncContextBar();
       return true;
     }
@@ -1026,7 +1052,7 @@
       var targetTitle = turn.applied.title;
       var beforeText = turn.applied.before;
       var afterText = turn.applied.after;
-      var ctx = getDocCtx();
+      var ctx = getDocCtx({ sync: true });
       if (!ctx.hasDoc || !ctx.editable || docKeyOf(ctx) !== targetKey) {
         if (host.st) host.st('switch back to "' + targetTitle + '" to undo', false);
         return false;
@@ -1037,7 +1063,7 @@
           ? await host.askConfirm('You edited "' + targetTitle + '" after applying AI changes. Revert anyway?', 'Revert')
           : false;
         if (!ok) return false;
-        ctx = getDocCtx();
+        ctx = getDocCtx({ sync: true });
         if (!ctx.hasDoc || !ctx.editable || docKeyOf(ctx) !== targetKey) {
           if (host.st) host.st('active document changed while confirming, undo cancelled', false);
           return false;
@@ -1049,7 +1075,7 @@
         return false;
       }
       turn.applied = null;
-      renderFeed();
+      renderFeed(true, { focusTurn: turn, focusAct: 'replace' });
       syncContextBar();
       if (host.st) host.st('reverted AI edit');
       return true;
@@ -1126,8 +1152,10 @@
       return wrap;
     }
 
-    function renderFeed(preserveScroll) {
+    function renderFeed(preserveScroll, opts) {
       if (!feedEl) return;
+      opts = opts || {};
+      var focusTarget = null;
       var stick = !preserveScroll || isNearBottom(feedEl);
       streamingBubbleEl = null;
       feedEl.setAttribute('aria-live', busy ? 'off' : 'polite');
@@ -1213,8 +1241,9 @@
               rsBtn.className = 'latai-btn pri';
               rsBtn.dataset.act = 'replace-selection';
               rsBtn.textContent = 'Replace selection';
-              rsBtn.disabled = !canEdit;
+              rsBtn.disabled = !canEdit || !!t.selectionTruncated;
               if (!canEdit) rsBtn.title = editWhy;
+              else if (t.selectionTruncated) rsBtn.title = 'Selected text exceeded context cap; use Insert or Copy instead';
               (function (turnRef, txtRef) {
                 rsBtn.addEventListener('click', function () { handleApply(turnRef, txtRef, 'replace-selection'); });
               })(t, applyTargetText);
@@ -1222,7 +1251,7 @@
             }
             var repBtn = doc.createElement('button');
             repBtn.type = 'button';
-            repBtn.className = hasSelTarget ? 'latai-btn' : 'latai-btn pri';
+            repBtn.className = (hasSelTarget && !t.selectionTruncated) ? 'latai-btn' : 'latai-btn pri';
             repBtn.dataset.act = 'replace';
             repBtn.textContent = t.docTruncated ? 'Replace doc (partial ctx)' : 'Replace doc';
             repBtn.disabled = !canEdit;
@@ -1232,6 +1261,7 @@
               repBtn.addEventListener('click', function () { handleApply(turnRef, txtRef, 'replace'); });
             })(t, applyTargetText);
             acts.appendChild(repBtn);
+            if (opts.focusTurn === t && opts.focusAct === 'replace') focusTarget = repBtn;
           }
 
           var insBtn = doc.createElement('button');
@@ -1282,6 +1312,7 @@
               undoBtn.addEventListener('click', function () { handleUndoApply(turnRef); });
             })(t);
             acts.appendChild(undoBtn);
+            if (opts.focusTurn === t && opts.focusAct === 'undo') focusTarget = undoBtn;
           }
 
           row.appendChild(acts);
@@ -1303,6 +1334,9 @@
       }
       if (stick) {
         try { feedEl.scrollTop = feedEl.scrollHeight; } catch (_) {}
+      }
+      if (focusTarget && !focusTarget.disabled && focusTarget.focus) {
+        try { focusTarget.focus(); } catch (_) {}
       }
     }
 
@@ -1333,6 +1367,9 @@
       for (var i = 0; i < turns.length; i++) {
         if (turns[i].streaming) {
           turns[i].streaming = false;
+          if (i > 0 && turns[i - 1] && turns[i - 1].role === 'user') {
+            turns[i - 1].failed = true;
+          }
           if (!turns[i].content) {
             turns[i].error = true;
             turns[i].content = 'Stopped.';
@@ -1410,12 +1447,13 @@
         return false;
       }
 
-      var ctx = getDocCtx();
+      var ctx = getDocCtx({ sync: true });
       var sendIncludeDoc = includeDoc;
       var curDocKey = docKeyOf(ctx);
+      var isSensDoc = !!(sendIncludeDoc && ctx.hasDoc && (ctx.sensitive || ctx.ship));
 
-      // Gate sending sensitive or remote-ship document content until explicitly approved for this document.
-      if (sendIncludeDoc && ctx.hasDoc && (ctx.sensitive || ctx.ship) && !approvedSensitiveKeys[curDocKey]) {
+      if (isSensDoc && !approvedSensitiveKeys[curDocKey]) {
+        var approvedForKey = curDocKey;
         var why = ctx.sensitive
           ? ('"' + (ctx.title || ctx.path || 'This document') + '" is marked sensitive.')
           : ('"' + (ctx.title || ctx.path || 'This document') + '" is hosted on remote ship ' + ctx.ship + '.');
@@ -1424,16 +1462,26 @@
           : false;
         if (!approved) return false;
         if (busy) return false;
-        approvedSensitiveKeys[curDocKey] = true;
-        ctx = getDocCtx();
+        ctx = getDocCtx({ sync: true });
         curDocKey = docKeyOf(ctx);
+        if (curDocKey !== approvedForKey) {
+          if (host.st) host.st('active document changed while confirming, send cancelled', false);
+          return false;
+        }
+        approvedSensitiveKeys[approvedForKey] = true;
+        isSensDoc = !!(sendIncludeDoc && ctx.hasDoc && (ctx.sensitive || ctx.ship));
       }
 
       var prior = turns.slice();
       var built = buildDocContextTurns(ctx, prior, text, { includeDoc: sendIncludeDoc });
       lastTruncated = !!built.docTruncated;
 
-      var userTurn = { role: 'user', content: text };
+      var userTurn = {
+        role: 'user',
+        content: text,
+        docKey: built.docIncluded ? curDocKey : '',
+        sensitiveOrigin: isSensDoc,
+      };
       var aiTurn = {
         role: 'assistant',
         content: '',
@@ -1443,9 +1491,12 @@
         model: '',
         usage: null,
         truncated: false,
+        sensitiveOrigin: isSensDoc,
         docKey: built.docIncluded ? curDocKey : '',
         docTitle: ctx.title || ctx.path || 'Untitled',
+        sentContent: built.docIncluded ? String(ctx.rawContent != null ? ctx.rawContent : (ctx.content || '')) : null,
         docTruncated: !!built.docTruncated,
+        selectionTruncated: !!built.selectionTruncated,
         docShownBytes: built.shownBytes || 0,
         docTotalBytes: built.totalBytes || 0,
         selection: ctx.selection ? { start: ctx.selection.start, end: ctx.selection.end, text: ctx.selection.text } : null,
@@ -1490,8 +1541,8 @@
         streamingBubbleEl = null;
         aiTurn.streaming = false;
         aiTurn.emptyBalance = !!emptyBalance;
+        userTurn.failed = true;
         if (!aiTurn.content) {
-          userTurn.failed = true;
           aiTurn.error = true;
           aiTurn.content = msg || 'AI request failed.';
         } else {
@@ -1685,6 +1736,7 @@
     if (newBtn) newBtn.addEventListener('click', function () {
       if (busy) stopStream();
       turns = [];
+      approvedSensitiveKeys = {};
       lastTruncated = false;
       syncContextBar();
       renderFeed(false);
@@ -1708,7 +1760,7 @@
     });
     if (formEl) formEl.addEventListener('submit', function (e) {
       if (e && e.preventDefault) e.preventDefault();
-      if (busy) { stopStream(); return; }
+      if (busy) return;
       var val = inputEl ? inputEl.value : '';
       if (!val.trim()) return;
       if (utf8Bytes(val.trim()) > MAX_PROMPT_BYTES) {
@@ -1732,6 +1784,7 @@
       inputEl.addEventListener('keydown', function (e) {
         if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
           if (e.preventDefault) e.preventDefault();
+          if (busy) return;
           if (formEl && typeof formEl.dispatchEvent === 'function') {
             formEl.dispatchEvent(new Event('submit', { cancelable: true }));
           }

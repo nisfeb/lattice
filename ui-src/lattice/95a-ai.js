@@ -26,7 +26,7 @@
     }));
   }
 
-  function aiDocContext() {
+  function aiDocContext(opts) {
     const tabId = activeTab && activeTab.id ? String(activeTab.id) : '';
     if (!docFront())
       return { hasDoc: false, mode: 'tool', tabId, path: '', title: activeTab ? TAB_KINDS[activeTab.kind].label(activeTab) : '', kind: '', content: '', rawContent: '', editable: false, editableReason: 'Switch to a document tab to apply edits' };
@@ -37,7 +37,7 @@
     const kind = curKind || pkind.value || 'md';
     const rich = richHere();
     const visualRich = !!rich && !writerSourceOn() && (rich === 'fodt' || rich === 'fods');
-    if (wrLive()) { try { writerSync(); } catch {} }
+    if (opts && opts.sync && wrLive()) { try { writerSync(); } catch {} }
     const raw = src ? src.value : '';
     let content = raw;
     if (visualRich) {
@@ -74,7 +74,7 @@
   }
 
   function aiApplyEdit(proposedText, opts = {}) {
-    const ctx = aiDocContext();
+    const ctx = aiDocContext({ sync: true });
     if (!ctx.hasDoc || !ctx.editable) return { ok: false, error: ctx.editableReason || 'Document is read-only' };
     const util = window.LatAi && window.LatAi._util;
     if (!util || typeof util.applyTextEdit !== 'function') return { ok: false, error: 'AI editor helper unavailable' };

@@ -14,7 +14,7 @@ const PDF_H = '0vsfmrl.oc0ab.tuss5.vl8kv.smcmm';
 // and skills.js's (95s-skills.js)
 const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
 // and ai.js's (95a-ai.js)
-const AI_H = '0vviil6.l39k8.sb64m.7b1r1.iqjfr';
+const AI_H = '0v3.cmi9i.j0gah.e7qi7.1lsto.vdda7';
 
 // ── src/00-framed.js ──────────────────────────────────────────────────────
   if (window.top !== window) {
@@ -14962,7 +14962,7 @@ const AI_H = '0vviil6.l39k8.sb64m.7b1r1.iqjfr';
     }));
   }
 
-  function aiDocContext() {
+  function aiDocContext(opts) {
     const tabId = activeTab && activeTab.id ? String(activeTab.id) : '';
     if (!docFront())
       return { hasDoc: false, mode: 'tool', tabId, path: '', title: activeTab ? TAB_KINDS[activeTab.kind].label(activeTab) : '', kind: '', content: '', rawContent: '', editable: false, editableReason: 'Switch to a document tab to apply edits' };
@@ -14973,7 +14973,7 @@ const AI_H = '0vviil6.l39k8.sb64m.7b1r1.iqjfr';
     const kind = curKind || pkind.value || 'md';
     const rich = richHere();
     const visualRich = !!rich && !writerSourceOn() && (rich === 'fodt' || rich === 'fods');
-    if (wrLive()) { try { writerSync(); } catch {} }
+    if (opts && opts.sync && wrLive()) { try { writerSync(); } catch {} }
     const raw = src ? src.value : '';
     let content = raw;
     if (visualRich) {
@@ -15010,7 +15010,7 @@ const AI_H = '0vviil6.l39k8.sb64m.7b1r1.iqjfr';
   }
 
   function aiApplyEdit(proposedText, opts = {}) {
-    const ctx = aiDocContext();
+    const ctx = aiDocContext({ sync: true });
     if (!ctx.hasDoc || !ctx.editable) return { ok: false, error: ctx.editableReason || 'Document is read-only' };
     const util = window.LatAi && window.LatAi._util;
     if (!util || typeof util.applyTextEdit !== 'function') return { ok: false, error: 'AI editor helper unavailable' };
