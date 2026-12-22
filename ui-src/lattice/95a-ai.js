@@ -1,4 +1,7 @@
   // ── floating AI chat sidebar: ui-app/ai.js, loaded on first open ────────
+  // var bindings avoid TDZ if paintPath fires aiContextChanged during early boot.
+  var aiLoad = null, aiCtrl = null, aiMountP = null, aiTimer = 0;
+
   const aiFab = document.createElement('button');
   aiFab.type = 'button';
   aiFab.id = 'aichat-fab';
@@ -10,8 +13,6 @@
   aiFab.setAttribute('aria-label', 'AI chat (Ctrl+Shift+A)');
   aiFab.innerHTML = ico('ai') + '<span class="aichat-fab-lbl">AI</span>';
   document.body.append(aiFab);
-
-  let aiLoad = null, aiCtrl = null, aiTimer = 0;
 
   function aiReady() {
     if (window.LatAi) return Promise.resolve(window.LatAi);
@@ -26,12 +27,13 @@
   }
 
   function aiDocContext() {
+    const tabId = activeTab && activeTab.id ? String(activeTab.id) : '';
     if (!docFront())
-      return { hasDoc: false, mode: 'tool', path: '', title: activeTab ? TAB_KINDS[activeTab.kind].label(activeTab) : '', kind: '', content: '', rawContent: '', editable: false, editableReason: 'Switch to a document tab to apply edits' };
+      return { hasDoc: false, mode: 'tool', tabId, path: '', title: activeTab ? TAB_KINDS[activeTab.kind].label(activeTab) : '', kind: '', content: '', rawContent: '', editable: false, editableReason: 'Switch to a document tab to apply edits' };
     if (curFolder !== null)
-      return { hasDoc: false, mode: 'folder', path: curFolder, title: displayPath(curFolder), kind: 'folder', content: '', rawContent: '', editable: false, editableReason: 'Open a document rather than a folder to apply edits' };
+      return { hasDoc: false, mode: 'folder', tabId, path: curFolder, title: displayPath(curFolder), kind: 'folder', content: '', rawContent: '', editable: false, editableReason: 'Open a document rather than a folder to apply edits' };
     if (grubLoading)
-      return { hasDoc: false, mode: 'grub', path: grubPath || '', title: grubPath || '', kind: '', content: '', rawContent: '', editable: false, editableReason: 'Document is still loading' };
+      return { hasDoc: false, mode: 'grub', tabId, path: grubPath || '', title: grubPath || '', kind: '', content: '', rawContent: '', editable: false, editableReason: 'Document is still loading' };
     const kind = curKind || pkind.value || 'md';
     const rich = richHere();
     const visualRich = !!rich && !writerSourceOn() && (rich === 'fodt' || rich === 'fods');
@@ -61,9 +63,10 @@
       const a = Math.min(src.selectionStart, src.selectionEnd), b = Math.max(src.selectionStart, src.selectionEnd);
       if (b > a) selection = { start: a, end: b, text: raw.slice(a, b) };
     }
-    const sensitive = !!(current && sensKnown.get(current) === true);
+    const sensitive = !!(current && sensKnown.get(current) === true)
+      || (isKnow && typeof knowFront === 'function' && knowFront(raw).meta.some(([k, v]) => k === 'sensitive' && /^(true|yes|1)$/i.test(v)));
     return {
-      hasDoc: true, mode: isGrub ? 'grub' : isKnow ? 'know' : 'page',
+      hasDoc: true, mode: isGrub ? 'grub' : isKnow ? 'know' : 'page', tabId,
       path, title, kind, kindLabel: docTypeLabel(kind), content, rawContent: raw,
       selection, editable, editableReason, isRich: visualRich, sensitive,
       revision: isRev(curRev) ? curRev : null, ship: grubShip || null,
@@ -100,25 +103,39 @@
     aiTimer = setTimeout(() => { if (aiCtrl) aiCtrl.notifyContext(); }, 80);
   }
 
-  async function aiToggle(force) {
-    if (!aiCtrl) {
+  function aiEnsureMounted() {
+    if (aiCtrl) return Promise.resolve(aiCtrl);
+    if (!aiMountP) {
       aiFab.disabled = true;
-      try {
-        const lib = await aiReady();
-        aiCtrl = lib.mount({
-          getContext: aiDocContext, applyEdit: aiApplyEdit, askConfirm, st,
-          onOpenChange: (open) => {
-            aiFab.classList.toggle('is-open', !!open);
-            aiFab.setAttribute('aria-expanded', open ? 'true' : 'false');
-          },
-          focusTrigger: () => { if (aiFab.isConnected) aiFab.focus(); },
-        });
-      } catch { st('ai.js did not load', false); return; }
-      finally { aiFab.disabled = false; }
+      aiMountP = aiReady().then((lib) => {
+        if (!aiCtrl) {
+          aiCtrl = lib.mount({
+            getContext: aiDocContext, applyEdit: aiApplyEdit, askConfirm, st,
+            onOpenChange: (open) => {
+              aiFab.classList.toggle('is-open', !!open);
+              aiFab.setAttribute('aria-expanded', open ? 'true' : 'false');
+            },
+            focusTrigger: () => { if (aiFab.isConnected) aiFab.focus(); },
+          });
+        }
+        return aiCtrl;
+      }).catch((err) => {
+        aiMountP = null;
+        throw err;
+      }).finally(() => {
+        aiFab.disabled = false;
+      });
     }
-    if (force === true) aiCtrl.open();
-    else if (force === false) aiCtrl.close();
-    else aiCtrl.toggle();
+    return aiMountP;
+  }
+
+  async function aiToggle(force) {
+    let ctrl;
+    try { ctrl = await aiEnsureMounted(); }
+    catch { st('ai.js did not load', false); return; }
+    if (force === true) ctrl.open();
+    else if (force === false) ctrl.close();
+    else ctrl.toggle();
   }
 
   aiFab.onclick = () => aiToggle();
@@ -126,7 +143,7 @@
   src.addEventListener('input', aiContextChanged);
   document.addEventListener('selectionchange', () => { if (document.activeElement === src) aiContextChanged(); });
   window.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'a') {
+    if (e && (e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && typeof e.key === 'string' && e.key.toLowerCase() === 'a') {
       e.preventDefault(); e.stopPropagation(); aiToggle();
     }
   }, true);
