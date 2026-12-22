@@ -2397,6 +2397,10 @@ function renderRecorderDeck() {
             <button type="button" class="pub-icon-btn danger" id="rec-cancel-btn">Cancel</button>
           </div>
         </div>
+      ` : rec.status === 'stopping' ? `
+        <div class="pub-rec-body">
+          <p class="pub-muted">Finalizing recording...</p>
+        </div>
       ` : `
         <div class="pub-rec-preview">
           <div class="pub-row-meta">

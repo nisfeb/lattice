@@ -357,6 +357,24 @@
       ?=(^ (find "www." lc))
       ?=(^ (find "/apps/lattice/" lc))
   ==
+::  +utf8-clip: truncate a UTF-8 tape to at most `lim` bytes without splitting
+::  a multibyte UTF-8 sequence (drops any trailing continuation bytes and their
+::  dangling lead byte when the cut lands inside a code point).
+::
+++  utf8-clip
+  |=  [lim=@ud t=tape]
+  ^-  tape
+  ?:  (lte (lent t) lim)  t
+  =/  cut=tape  (scag lim t)
+  =/  next=@  (snag lim t)
+  ?.  =(0x80 (dis next 0xc0))  cut
+  =/  rev=tape  (flop cut)
+  |-  ^-  tape
+  ?~  rev  ~
+  =/  b=@  i.rev
+  ?:  =(0x80 (dis b 0xc0))
+    $(rev t.rev)
+  (flop t.rev)
 ::  +safe-teaser: return the creator's custom teaser (if set) or a safe,
 ::  URL-free plain-text excerpt from the page body. Paid S3 audio/video URLs
 ::  never appear in an auto-extracted teaser.
@@ -365,12 +383,12 @@
   |=  [cfg=paywall-cfg body=@t]
   ^-  @t
   =/  custom=tape  (trim-ws (trip teaser.cfg))
-  ?:  ?=(^ custom)  (crip (scag max-teaser `tape`custom))
+  ?:  ?=(^ custom)  (crip (utf8-clip max-teaser `tape`custom))
   =/  lines=(list tape)  (split-char '\0a' (trip body))
   =/  acc=tape  ~
   |-  ^-  @t
   ?~  lines
-    (crip (scag 240 acc))
+    (crip (utf8-clip 240 acc))
   =/  ln=tape  (trim-ws i.lines)
   ?:  ?|  =(~ ln)
           =("#" (scag 1 ln))
@@ -384,7 +402,7 @@
   ?:  =(~ ln)  $(lines t.lines)
   =/  joined=tape  ?:(=(~ acc) ln (weld acc `tape`[' ' ln]))
   ?:  (gte (lent joined) 240)
-    (crip (weld (scag 237 joined) `tape`"..."))
+    (crip (weld (utf8-clip 237 joined) `tape`"..."))
   $(lines t.lines, acc joined)
 ::  +pub-stub: safe Markdown preview published to /pub/vault for paywalled pages
 ::  so Urbit Ames scries never leak the paid content or S3 media URLs.

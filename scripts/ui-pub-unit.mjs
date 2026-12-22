@@ -783,6 +783,9 @@ await test('paywall normalization, pricing, strict amount parsing, and validatio
   assert.equal(formatPaywallAmountInput(5000, 'sats'), '5000');
 
   assert.equal(validatePaywallDraft({ enabled: true, amount: 5000, currency: 'sats', teaser: 'Intro' }).ok, true);
+  // 250 3-byte CJK chars = 750 UTF-8 bytes > 600-byte server cap (must be rejected client-side too)
+  assert.equal(validatePaywallDraft({ enabled: true, amount: 5000, currency: 'sats', teaser: 'あ'.repeat(250) }).ok, false);
+  assert.equal(validatePaywallDraft({ enabled: true, amount: 5000, currency: 'sats', teaser: 'あ'.repeat(200) }).ok, true);
   assert.equal(validatePaywallDraft({ enabled: true, amount: 0, currency: 'sats', teaser: '' }).ok, false);
   assert.equal(validatePaywallDraft({ enabled: false, amount: 0, currency: 'sats', teaser: '' }).ok, true);
   assert.equal(validatePaywallDraft({ enabled: true, amount: 99999999999, currency: 'sats', teaser: '' }).ok, false);

@@ -116,6 +116,9 @@
   =/  auto=@t  (safe-teaser:lpw [& 5.000 %sats '' 0v1] body)
   =/  long-t=@t  (crip (reap 700 'x'))
   =/  capped=@t  (safe-teaser:lpw [& 5.000 %sats long-t 0v1] body)
+  ::  UTF-8 multibyte sequence clipping (3-byte CJK chars: 0xe3 0x81 0x82 + 0xe3 0x81 0x84)
+  =/  one=tape  (trip 0x82.81e3)
+  =/  cjk=tape  (weld one (trip 0x84.81e3))
   ;:  weld
     (expect-eq !>('A deep dive into sovereign publishing.') !>(auto))
     (expect !>(?=(~ (find "s3.example.com" (trip auto)))))
@@ -123,6 +126,11 @@
     (expect !>(?=(~ (find "cdn.example.com" (trip auto)))))
     (expect !>(?=(~ (find "www.example.com" (trip auto)))))
     (expect-eq !>(max-teaser:lpw) !>((met 3 capped)))
+    (expect-eq !>(~) !>((utf8-clip:lpw 2 cjk)))
+    (expect-eq !>(one) !>((utf8-clip:lpw 3 cjk)))
+    (expect-eq !>(one) !>((utf8-clip:lpw 4 cjk)))
+    (expect-eq !>(one) !>((utf8-clip:lpw 5 cjk)))
+    (expect-eq !>(cjk) !>((utf8-clip:lpw 6 cjk)))
   ==
 ++  test-pub-stub
   =/  body=@t  '# Ep 1\0a\0a![Audio](https://s3.example.com/secret.m4a)\0a\0aGreat episode.'

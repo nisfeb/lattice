@@ -1313,11 +1313,23 @@ function formatPaywallAmountInput(amount, currency) {
   return String(n);
 }
 
+function utf8ByteLength(s) {
+  const str = String(s || '');
+  if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(str).length;
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const cp = str.codePointAt(i);
+    if (cp > 0xffff) i++;
+    bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+  }
+  return bytes;
+}
+
 function validatePaywallDraft({ enabled, amount, currency, teaser }) {
   const cur = currency === 'usd' ? 'usd' : 'sats';
   const ts = String(teaser || '').trim();
-  if (ts.length > PAYWALL_MAX_TEASER) {
-    return { ok: false, error: `Paywall teaser must be ${PAYWALL_MAX_TEASER} characters or fewer.` };
+  if (utf8ByteLength(ts) > PAYWALL_MAX_TEASER) {
+    return { ok: false, error: `Paywall teaser must be ${PAYWALL_MAX_TEASER} UTF-8 bytes or fewer.` };
   }
   if (!enabled) {
     return { ok: true, config: { enabled: false, amount: 0, currency: cur, teaser: ts } };
@@ -3857,6 +3869,10 @@ function renderRecorderDeck() {
             <button type="button" class="pub-btn primary sm" id="rec-stop-btn">&#9632; Stop &amp; Review</button>
             <button type="button" class="pub-icon-btn danger" id="rec-cancel-btn">Cancel</button>
           </div>
+        </div>
+      ` : rec.status === 'stopping' ? `
+        <div class="pub-rec-body">
+          <p class="pub-muted">Finalizing recording...</p>
         </div>
       ` : `
         <div class="pub-rec-preview">
