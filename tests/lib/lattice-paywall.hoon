@@ -89,7 +89,7 @@
     (expect !>((can-checkout:lpw (reap pending-total-max:lpw old-open) 'cli1' now)))
     (expect !>((can-checkout:lpw (reap pending-total-max:lpw old-closed) 'cli1' now)))
     (expect !>((can-checkout:lpw (reap pending-total-max:lpw old-res) 'cli1' now)))
-    ::  eviction selects oldest >2h-old abandoned record when at 400, preserving fresh ones
+    ::  eviction selects oldest >65m-old abandoned record when at 400, preserving fresh ones
     (expect-eq !>(`(list @ta)`~[%t-oldest]) !>((evict-candidates:lpw ev-list now)))
     (expect-eq !>(`(list @ta)`~) !>((evict-candidates:lpw (reap pending-total-max:lpw [%t-new fresh]) now)))
     ::  checkout cookie parsing and same-browser open invoice reuse

@@ -4222,7 +4222,7 @@ function renderModalHtml() {
             <input id="pw-btcpay-key" type="password" placeholder="${ps.key_set ? '••••••••••••' : 'BTCPay Greenfield API key'}" autocomplete="off">
           </label>
           <label class="pub-field">
-            <span>Webhook Secret ${ps.hook_set ? '(saved; leave blank to keep unless changing BTCPay URL)' : '(optional; return URL also verifies)'}</span>
+            <span>Webhook Secret ${ps.hook_set ? '(saved; leave blank to keep unless changing BTCPay URL)' : '(recommended for off-tab unlocks; return URL also verifies)'}</span>
             <input id="pw-btcpay-hook" type="password" placeholder="${ps.hook_set ? '••••••••••••' : 'BTCPay webhook secret'}" autocomplete="off">
           </label>
           <label class="pub-field">

@@ -19,10 +19,11 @@
       pid=@uv
   ==
 ::  +$  pending-pay: stored at /paywall/pending/<tok> as [%1 pending-pay].
-::  Retained up to pending-ttl (7 days) while open so slow on-chain
-::  confirmations settle, 24h after closing (anchored to close time), and 5m
-::  for unfilled reservations (inv=''). Carries checkout link for same-browser
-::  invoice reuse and hashed client key who for per-client rate limiting.
+::  Retained up to pending-ttl (48h) while open so slow on-chain
+::  confirmations settle, up to pending-closed-ttl (7d) after closing
+::  (anchored to close/settle time), and 5m for unfilled reservations (inv='').
+::  Carries checkout link for same-browser invoice reuse and hashed client key
+::  who for per-client rate limiting.
 ::
 +$  pending-pay
   $:  pax=path
@@ -46,14 +47,17 @@
       cents-total=@ud
   ==
 ::  caps and limits
+::  Note: 30 checkouts / 5m = at most 390 checkouts over the 65m eviction age,
+::  which is strictly below pending-total-max (400), so no caller can fill all
+::  400 slots with un-evictable records.
 ::
 ++  pending-total-max     400
-++  pending-burst-max     60
+++  pending-burst-max     30
 ++  pending-burst-window  ~m5
 ++  pending-client-max    10
 ++  pending-window        ~h1
 ++  pending-reuse-window  ~m45
-++  pending-evict-age     ~h2
+++  pending-evict-age     ~m65
 ++  pending-reserve-ttl   ~m5
 ++  pending-closed-ttl    ~d7
 ++  pending-ttl           ~d2
@@ -158,7 +162,7 @@
   (gth (add at.p ttl) now)
 ::  +evict-candidates: when live pending count reaches pending-total-max,
 ::  return oldest tokens eligible for eviction (closed records, or unsettled
-::  invoices older than pending-evict-age = 2h, well past BTCPay's 60m expiry)
+::  invoices older than pending-evict-age = 65m, past BTCPay's 60m expiry)
 ::  so abandoned checkouts never lock out new buyers while keeping disk <= 400.
 ::
 ++  evict-candidates
@@ -178,10 +182,10 @@
     |=  [a=[tok=@ta p=pending-pay] b=[tok=@ta p=pending-pay]]
     (lth at.p.a at.p.b)
   (turn (scag need ordered) head)
-::  +can-checkout: enforce short-window global burst cap (60 / 5 min, which
-::  protects BTCPay even behind loopback proxies and recovers in 5 min),
-::  per-client hourly cap (10 / 1h for non-loopback IPs), and storage bound
-::  (checked after pruning and evicting old/closed records).
+::  +can-checkout: enforce short-window global burst cap (30 / 5 min, which
+::  protects BTCPay even behind loopback proxies and stays below the 400-slot
+::  eviction threshold over 65m), per-client hourly cap (10 / 1h for non-loopback
+::  IPs), and storage bound (checked after pruning and evicting old/closed records).
 ::
 ++  can-checkout
   |=  [live=(list pending-pay) who=@t now=@da]

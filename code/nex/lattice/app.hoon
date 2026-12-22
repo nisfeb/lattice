@@ -10793,12 +10793,12 @@
       ?.  =(0v0 pid.old)  (pure:(fiber:fiber:nexus ,@uv) pid.old)
       ;<  eny=@uvJ  bind:(fiber:fiber:nexus ,@uv)  get-entropy:io
       (pure:(fiber:fiber:nexus ,@uv) (end [3 16] (shax (jam [%pwid eny now pax.act]))))
-    ::  Keep stored price/currency/teaser when disabling with blank defaults
-    ::  so toggling off and back on preserves the creator's settings; +active
-    ::  gates all access checks.
+    ::  Keep stored price/currency (and teaser when blank) when disabling
+    ::  with amount=0 so toggling off and back on preserves the creator's
+    ::  settings; +active gates all access checks.
     =/  next=paywall-cfg:lpw
-      ?:  &(!enabled.cfg.act =(0 amount.cfg.act) =('' teaser.cfg.act))
-        old(enabled |, pid pid)
+      ?:  &(!enabled.cfg.act =(0 amount.cfg.act))
+        old(enabled |, pid pid, teaser ?:(=(~ (trip teaser.cfg.act)) teaser.old teaser.cfg.act))
       cfg.act(pid pid)
     ;<  ~  bind:m  (put-file (rf up pdir %paywall) [/ %noun] [%1 next])
     ;<  ~  bind:m  (send-public-how root)
@@ -10807,7 +10807,7 @@
     (apply-share root now pax.act mode |)
       %paywall-reserve
     ::  Atomically prune expired pending records, evict oldest closed or
-    ::  >2h-old abandoned checkouts if at pending-total-max, enforce
+    ::  >65m-old abandoned checkouts if at pending-total-max, enforce
     ::  +can-checkout inside the single writer, and reserve a slot (inv='')
     ::  BEFORE calling BTCPay.
     ;<  ~  bind:m  (ensure-dirs up / /paywall/pending)
@@ -10832,8 +10832,8 @@
       %paywall-pending-drop
     ::  Cull an unfilled reservation (inv='', BTCPay failed before minting);
     ::  otherwise mark an expired/invalid invoice closed (settled=&, at=now)
-    ::  so it releases the 1-hour in-flight cap immediately while remaining
-    ::  available for 24 hours from close in case of a late settlement.
+    ::  so it releases in-flight capacity immediately and becomes evictable
+    ::  while remaining retained up to pending-closed-ttl (7d) for late settles.
     ;<  pen=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up tok.act)
     ?~  pen  (pure:m ~)
     ?:  =('' inv.u.pen)
@@ -10850,7 +10850,7 @@
       ?:  =(next rec)  (pure:m ~)
       (put-file (rf up /paywall/unlocks pkey) [/ %noun] [%1 next])
     ::  Mark the pending checkout settled and anchor at=now so the buyer gets
-    ::  a full 24h from settlement (even for slow multi-day on-chain payments)
+    ::  up to pending-closed-ttl (7d from settlement, evictable only at 400)
     ::  to visit /paywall/return and claim their cookie and unlock code.
     ?~  tok.act  (pure:m ~)
     ;<  pen=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up u.tok.act)
@@ -21046,7 +21046,8 @@
   =/  pv  (~(get by fils) %paywall)
   ?~  pv  *paywall-cfg:lpw
   =/  g  (mole |.(;;([%1 paywall-cfg:lpw] (sang-noun:tarball sang.u.pv))))
-  ?~(g *paywall-cfg:lpw +.u.g)
+  ::  Fail closed when a %paywall file exists yet fails to parse.
+  ?~(g [& 1 %sats '' 0v0] +.u.g)
 ++  read-page-paywall
   |=  [up=@ud pax=path]
   =/  m  (fiber:fiber:nexus ,paywall-cfg:lpw)
@@ -21054,7 +21055,8 @@
   ;<  v=view:nexus  bind:m  (peek:fio (rf up (weld /page pax) %paywall) ~)
   ?.  ?=([%file *] v)  (pure:m *paywall-cfg:lpw)
   =/  g  (mole |.(;;([%1 paywall-cfg:lpw] (sang-noun:tarball sang.v))))
-  (pure:m ?~(g *paywall-cfg:lpw +.u.g))
+  ::  Fail closed when a %paywall file exists yet fails to parse.
+  (pure:m ?~(g [& 1 %sats '' 0v0] +.u.g))
 ++  read-paywall-config
   |=  up=@ud
   =/  m  (fiber:fiber:nexus ,(map @t @t))
