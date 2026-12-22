@@ -865,15 +865,17 @@ export function formatPaywallPrice(pw) {
 }
 
 export function parsePaywallAmountInput(raw, currency) {
-  const s = String(raw || '').trim().replace(/[$,\s]/g, '');
+  let s = String(raw || '').trim();
   if (!s) return 0;
   if (currency === 'usd') {
-    if (!/^\d+(?:\.\d{1,2})?$/.test(s)) return NaN;
-    const [whole, frac = ''] = s.split('.');
+    if (s.startsWith('$')) s = s.slice(1).trim();
+    if (!/^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?$/.test(s)) return NaN;
+    const clean = s.replace(/,/g, '');
+    const [whole, frac = ''] = clean.split('.');
     return Number(whole) * 100 + Number(frac.padEnd(2, '0'));
   }
-  if (!/^\d+$/.test(s)) return NaN;
-  return Number(s);
+  if (!/^(?:\d{1,3}(?:,\d{3})+|\d+)$/.test(s)) return NaN;
+  return Number(s.replace(/,/g, ''));
 }
 
 export function formatPaywallAmountInput(amount, currency) {
@@ -949,7 +951,32 @@ export async function publishPostWorkflow(apiClient, opts) {
   const visibility = ['clearweb', 'shared', 'private'].includes(opts.visibility)
     ? opts.visibility
     : 'private';
+  const prevVis = ['clearweb', 'shared', 'private'].includes(opts.initialVisibility)
+    ? opts.initialVisibility
+    : (opts.isNew ? 'private' : visibility);
+  const prevPw = normalizePaywall(opts.initialPaywall);
   const pageType = opts.type === 'gmi' ? 'gmi' : 'md';
+
+  // When editing an existing already-published post to newly enable a paywall,
+  // arm the paywall BEFORE saving the new paid body so the paid content is
+  // never momentarily exposed unprotected if save succeeds or setPaywall fails.
+  const preArmPaywall = Boolean(
+    !opts.isNew &&
+    pwConfig &&
+    pwConfig.enabled &&
+    !prevPw.enabled &&
+    prevVis !== 'private' &&
+    apiClient.setPaywall,
+  );
+  if (preArmPaywall) {
+    const preRes = await apiClient.setPaywall({ name: basePath, paywall: pwConfig }).catch((e) => ({
+      ok: false,
+      error: String(e && e.message ? e.message : e),
+    }));
+    if (!preRes || !preRes.ok) {
+      throw new Error(`Could not enable Bitcoin paywall before saving: ${(preRes && preRes.error) || 'request failed'}`);
+    }
+  }
 
   let finalPath = basePath;
   let saveResult = null;
@@ -993,27 +1020,36 @@ export async function publishPostWorkflow(apiClient, opts) {
 
   const savedRev = saveResult && typeof saveResult.rev === 'number' ? saveResult.rev : 0;
 
-  // Apply paywall BEFORE setShare so a newly-created paywalled post never
-  // briefly publishes its unpaid body into /pub/vault before paywall-set runs.
+  // Apply paywall BEFORE setShare so a newly-created or newly-published
+  // paywalled post never exposes unpaid content into /pub/vault or /c/.
   let paywallWarning = '';
-  const shouldSetPaywall =
+  let paywallSynced = preArmPaywall;
+  const movingToPublic = prevVis === 'private' && visibility !== 'private';
+  const shouldSetPaywall = Boolean(
+    !preArmPaywall &&
     pwConfig &&
     apiClient.setPaywall &&
-    ((opts.isNew && pwConfig.enabled) || paywallChanged(pwConfig, opts.initialPaywall));
+    ((opts.isNew && pwConfig.enabled) || (pwConfig.enabled && movingToPublic) || paywallChanged(pwConfig, prevPw)),
+  );
   if (shouldSetPaywall) {
     const pwRes = await apiClient.setPaywall({ name: finalPath, paywall: pwConfig }).catch((e) => ({
       ok: false,
       error: String(e && e.message ? e.message : e),
     }));
-    if (!pwRes || !pwRes.ok) {
+    if (pwRes && pwRes.ok) {
+      paywallSynced = true;
+    } else {
       paywallWarning = (pwRes && pwRes.error) || 'Could not update Bitcoin paywall setting.';
     }
   }
 
-  // If paywall failed to apply on a newly enabled paywalled post, refuse to
-  // flip visibility to clearweb/shared so paid content is never exposed free.
-  if (paywallWarning && pwConfig && pwConfig.enabled && visibility !== 'private') {
-    const err = new Error(`Post saved as draft, but Bitcoin paywall failed: ${paywallWarning}`);
+  // Fail closed whenever an enabled paywall fails to apply, regardless of
+  // visibility, so neither this publish nor a later publish can go live free.
+  if (paywallWarning && pwConfig && pwConfig.enabled) {
+    const msg = opts.isNew
+      ? `Post saved as draft, but Bitcoin paywall failed: ${paywallWarning}`
+      : `Post body saved, but Bitcoin paywall failed: ${paywallWarning}`;
+    const err = new Error(msg);
     err.saved = true;
     err.savedPath = finalPath;
     err.savedRev = savedRev;
@@ -1051,7 +1087,8 @@ export async function publishPostWorkflow(apiClient, opts) {
     visibility,
     rev: savedRev,
     markdown: md,
-    paywall: pwConfig ? normalizePaywall(pwConfig) : null,
+    paywall: paywallWarning ? null : (pwConfig ? normalizePaywall(pwConfig) : null),
+    paywallSynced,
     paywallWarning,
     commentsWarning,
     links: buildShareLinks({

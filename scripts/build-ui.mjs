@@ -6,6 +6,7 @@ import { createHash } from 'crypto';
 import { copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
+import vm from 'vm';
 
 const ui = join(dirname(fileURLToPath(import.meta.url)),
   '..', 'code', 'nex', 'lattice', 'ui-app');
@@ -94,7 +95,7 @@ const pubCore = stripExports(readFileSync(pubCorePath, 'utf8'));
 const pubApp = stripExports(readFileSync(pubAppPath, 'utf8'))
   .replace(/^import\s+\{[\s\S]*?\}\s+from\s+['"]\.\/(?:core|s3)\.mjs['"];?\s*\n?/gm, '')
   .trimEnd();
-writeFileSync(join(ui, 'pub.js'),
+const pubBundle =
   '/* BUILT FILE — do not edit. Source: ui-src/pub/, build: scripts/build-ui.mjs */\n'
   + '(function () {\n\'use strict\';\n\n'
   + '// ── pub/s3.mjs ─────────────────────────────────────────────────────────\n'
@@ -102,7 +103,18 @@ writeFileSync(join(ui, 'pub.js'),
   + '// ── pub/core.mjs ───────────────────────────────────────────────────────\n'
   + pubCore + '\n\n'
   + '// ── pub/app.mjs ────────────────────────────────────────────────────────\n'
-  + pubApp + '\n})();\n');
+  + pubApp + '\n})();\n';
+if (/^[ \t]*import\s+/m.test(pubBundle)) {
+  console.error('build-ui: unstripped import statement left in pub.js');
+  process.exit(1);
+}
+try {
+  new vm.Script(pubBundle, { filename: 'pub.js' });
+} catch (err) {
+  console.error('build-ui: pub.js failed syntax check (duplicate identifier or syntax error):', err.message);
+  process.exit(1);
+}
+writeFileSync(join(ui, 'pub.js'), pubBundle);
 const pubH = tag('pub.js');
 const pubHtmlPath = join(ui, 'pub.html');
 if (existsSync(pubHtmlPath)) {

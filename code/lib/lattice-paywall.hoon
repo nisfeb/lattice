@@ -8,24 +8,32 @@
 |%
 +$  currency  ?(%sats %usd)
 ::  +$  paywall-cfg: stored at /page/<pax>/paywall as [%1 paywall-cfg].
+::  pid is a stable random id minted when first enabled and carried across
+::  page moves so existing buyer cookies and unlock codes survive renames.
 ::
 +$  paywall-cfg
   $:  enabled=?
       amount=@ud
       =currency
       teaser=@t
+      pid=@uv
   ==
 ::  +$  pending-pay: stored at /paywall/pending/<tok> as [%1 pending-pay].
+::  Retained up to pending-ttl (7 days) so slow on-chain confirmations settle,
+::  while in-flight rate limits only count unsettled pendings within
+::  pending-window (1 hour).
 ::
 +$  pending-pay
   $:  pax=path
+      pid=@uv
       inv=@t
       code=@uv
       amount=@ud
       =currency
       at=@da
+      settled=?
   ==
-::  +$  unlock-rec: stored at /paywall/unlocks/<page-key> as [%1 unlock-rec].
+::  +$  unlock-rec: stored at /paywall/unlocks/<pid-key> as [%1 unlock-rec].
 ::  Only SHA-256 hashes of bearer unlock codes are stored, never raw codes.
 ::
 +$  unlock-rec
@@ -36,11 +44,13 @@
   ==
 ::  caps and limits
 ::
-++  pending-max  50
-++  pending-ttl  ~h2
-++  max-sats     2.100.000.000
-++  max-cents    10.000.000
-++  max-teaser   600
+++  pending-max       100
+++  pending-page-max  20
+++  pending-window    ~h1
+++  pending-ttl       ~d7
+++  max-sats          2.100.000.000
+++  max-cents         10.000.000
+++  max-teaser        600
 ::  +active: whether a page paywall actually gates access.
 ::
 ++  active
@@ -71,18 +81,22 @@
   =/  nib=@  (cut 2 [i 1] n)
   =/  c=@t  ?:((lth nib 10) (add '0' nib) (add 87 nib))
   $(i +(i), out [c out])
-::  +page-key: stable @ta grub name for a page path under /paywall/unlocks/.
+::  +pid-key: stable @ta grub name under /paywall/unlocks/ keyed by pid
+::  (falling back to path hash when pid is 0v0 for backward compatibility).
 ::
-++  page-key
-  |=  pax=path
+++  pid-key
+  |=  [pid=@uv pax=path]
   ^-  @ta
-  (crip (weld "p-" (hex-16 (shax (jam pax)))))
-::  +cookie-name: per-page cookie name so readers can unlock multiple posts.
+  =/  seed=@  ?:(=(0v0 pid) (shax (jam pax)) (shax (jam [%pid pid])))
+  (crip (weld "p-" (hex-16 seed)))
+::  +cookie-name: per-paywall cookie name so readers can unlock multiple posts
+::  and keep access when a paid page is renamed or moved.
 ::
 ++  cookie-name
-  |=  pax=path
+  |=  [pid=@uv pax=path]
   ^-  @t
-  (crip (weld "lattice_pw_" (hex-16 (shax (jam pax)))))
+  =/  seed=@  ?:(=(0v0 pid) (shax (jam pax)) (shax (jam [%pid pid])))
+  (crip (weld "lattice_pw_" (hex-16 seed)))
 ::  +code-hash: hash a bearer unlock code before storing or checking it.
 ::
 ++  code-hash
@@ -109,6 +123,19 @@
     sats-total   ?:(?=(%sats currency) (add sats-total.rec amount) sats-total.rec)
     cents-total  ?:(?=(%usd currency) (add cents-total.rec amount) cents-total.rec)
   ==
+::  +can-checkout: check site-wide and per-page in-flight caps, counting only
+::  unsettled pendings younger than pending-window (1 hour).
+::
+++  can-checkout
+  |=  [live=(list pending-pay) pax=path now=@da]
+  ^-  ?
+  =/  in-flight=(list pending-pay)
+    %+  skim  live
+    |=(p=pending-pay &(!settled.p (gth (add at.p pending-window) now)))
+  ?:  (gte (lent in-flight) pending-max)  |
+  =/  for-page=@ud
+    (lent (skim in-flight |=(p=pending-pay =(pax pax.p))))
+  (lth for-page pending-page-max)
 ::  +trim-ws: strip leading and trailing ASCII spaces and tabs.
 ::
 ++  trim-ws
@@ -135,12 +162,12 @@
   ?:  =(sep i.t)
     $(t t.t, cur ~, out [(flop cur) out])
   $(t t.t, cur [i.t cur])
-::  +cookie-code: extract the @uv unlock code for pax from an HTTP Cookie header.
+::  +cookie-code: extract the @uv unlock code for [pid pax] from a Cookie header.
 ::
 ++  cookie-code
-  |=  [header=@t pax=path]
+  |=  [header=@t pid=@uv pax=path]
   ^-  (unit @uv)
-  =/  want=tape  (trip (cookie-name pax))
+  =/  want=tape  (trip (cookie-name pid pax))
   =/  parts=(list tape)  (split-char ';' (trip header))
   |-  ^-  (unit @uv)
   ?~  parts  ~
@@ -150,7 +177,6 @@
   =/  k=tape  (trim-ws (scag u.eq pair))
   ?.  =(want k)  $(parts t.parts)
   =/  v=tape  (trim-ws (slag +(u.eq) pair))
-  ::  strip optional surrounding quotes
   =?  v  ?~(v | &((gte (lent v) 2) =('"' i.v) =('"' (rear v))))
     (scag (sub (lent v) 2) (slag 1 v))
   (slaw %uv (crip v))
@@ -207,16 +233,22 @@
   ?.  |(=("https://" (scag 8 t)) =("http://" (scag 7 t)))  |
   %+  levy  t
   |=(c=@tD &((gth c 32) (lth c 127)))
-::  +has-url-word: detect any token containing :// or /apps/lattice/ so
-::  auto-generated teasers never leak paid media links.
+::  +has-url-word: detect markdown/HTML embeds, links, protocol-relative URLs,
+::  or bare web addresses so auto-extracted teasers never leak paid media links.
 ::
 ++  has-url-word
   |=  t=tape
   ^-  ?
-  ?|  ?=(^ (find "://" t))
-      ?=(^ (find "![" t))
-      ?=(^ (find "](" t))
-      ?=(^ (find "/apps/lattice/" t))
+  =/  lc=tape  (cass t)
+  ?|  ?=(^ (find "://" lc))
+      ?=(^ (find "//" lc))
+      ?=(^ (find "![" lc))
+      ?=(^ (find "](" lc))
+      ?=(^ (find "src=" lc))
+      ?=(^ (find "href=" lc))
+      ?=(^ (find "<" lc))
+      ?=(^ (find "www." lc))
+      ?=(^ (find "/apps/lattice/" lc))
   ==
 ::  +safe-teaser: return the creator's custom teaser (if set) or a safe,
 ::  URL-free plain-text excerpt from the page body. Paid S3 audio/video URLs
@@ -240,7 +272,6 @@
           (has-url-word ln)
       ==
     $(lines t.lines)
-  ::  strip leading blockquote marker for clean preview text
   =?  ln  =("> " (scag 2 ln))  (trim-ws (slag 2 ln))
   =?  ln  =(">" (scag 1 ln))   (trim-ws (slag 1 ln))
   ?:  =(~ ln)  $(lines t.lines)
@@ -317,7 +348,7 @@
     ~
   ?~  cur  ~
   =/  ts=@t  (crip (trim-ws (trip (gs u.jon 'teaser'))))
-  =/  cfg=paywall-cfg  [en amt u.cur ts]
+  =/  cfg=paywall-cfg  [en amt u.cur ts 0v0]
   ?.  (sane-cfg cfg)  ~
   `cfg
 ::  +config-status-json: safe owner read of /paywall/config. Never returns secrets.
@@ -340,7 +371,9 @@
       ['webhook_path' s+'/apps/lattice/hooks/btcpay']
   ==
 ::  +merge-config: merge owner POST JSON into stored /paywall/config.
-::  Blank secret fields keep stored values; clear_bitcoin=true wipes BTCPay.
+::  Blank secret fields keep stored values ONLY when btcpay_url is unchanged;
+::  changing btcpay_url drops the old API key and webhook secret so stored
+::  credentials can never be exfiltrated to a newly pointed host.
 ::
 ++  merge-config
   |=  [old=(map @t @t) body=@t]
@@ -359,17 +392,20 @@
   =/  site=@t   (crip (trim-ws (trip (gs u.jon 'site_url'))))
   ?.  (http-url-ok url)   [%| 'btcpay_url must start with http:// or https://']
   ?.  (http-url-ok site)  [%| 'site_url must start with http:// or https://']
-  ::  keep existing secrets when incoming field is blank, unless explicitly cleared
+  =/  old-url=@t  (~(gut by old) 'btcpay-url' '')
+  =/  url-changed=?  &(!=('' old-url) !=(url old-url))
   =/  has-k=?   (~(has by p.u.jon) 'btcpay_key')
   =/  has-h=?   (~(has by p.u.jon) 'btcpay_hook')
   =/  clear-h=?  (gb u.jon 'clear_hook')
   =/  final-k=@t
     ?:  !=('' key)  key
+    ?:  url-changed  ''
     ?:  &(has-k ?=([~ ~] (~(get by p.u.jon) 'btcpay_key')))  ''
     (~(gut by old) 'btcpay-key' '')
   =/  final-h=@t
     ?:  clear-h  ''
     ?:  !=('' hook)  hook
+    ?:  url-changed  ''
     ?:  &(has-h ?=([~ ~] (~(get by p.u.jon) 'btcpay_hook')))  ''
     (~(gut by old) 'btcpay-hook' '')
   =/  next=(map @t @t)  old

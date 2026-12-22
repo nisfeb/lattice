@@ -128,11 +128,14 @@
       %sats  'BTC'
       %usd   'USD'
     ==
+  ::  Use a non-secret orderId derived by HMAC so the bearer tok never
+  ::  appears on BTCPay receipt pages or merchant order summaries.
+  =/  oid=@t  (crip (scag 16 (trip (hex-of (hmac-sha256 'lattice-order' tok)))))
   =/  meta=json
     %-  pairs:enjs:format
     :~  ['page' s+page]
         ['tok' s+tok]
-        ['orderId' s+tok]
+        ['orderId' s+oid]
         ['itemDesc' s+(rap 3 'Unlock ' page ~)]
     ==
   =/  check=json

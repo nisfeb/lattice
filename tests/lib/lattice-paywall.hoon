@@ -1,19 +1,19 @@
 ::  Unit tests for /lib/lattice-paywall: validation, hashing, cookies,
-::  unlock idempotency, safe media-free teaser extraction, pub stubs, and config.
+::  stable pid survival across moves, caps, safe teaser extraction, and config.
 ::
 /+  *test, lpw=lattice-paywall
 |%
 ++  test-active-and-sane
   ;:  weld
-    (expect !>((active:lpw [& 5.000 %sats ''])))
-    (expect !>(!(active:lpw [| 5.000 %sats ''])))
-    (expect !>(!(active:lpw [& 0 %sats ''])))
-    (expect !>((sane-cfg:lpw [& 5.000 %sats 'Listen to ep 1'])))
-    (expect !>((sane-cfg:lpw [& 500 %usd ''])))
-    (expect !>((sane-cfg:lpw [| 0 %sats ''])))
-    (expect !>(!(sane-cfg:lpw [& 0 %sats ''])))
-    (expect !>(!(sane-cfg:lpw [& 3.000.000.000 %sats ''])))
-    (expect !>(!(sane-cfg:lpw [& 20.000.000 %usd ''])))
+    (expect !>((active:lpw [& 5.000 %sats '' 0v1])))
+    (expect !>(!(active:lpw [| 5.000 %sats '' 0v1])))
+    (expect !>(!(active:lpw [& 0 %sats '' 0v1])))
+    (expect !>((sane-cfg:lpw [& 5.000 %sats 'Listen to ep 1' 0v1])))
+    (expect !>((sane-cfg:lpw [& 500 %usd '' 0v1])))
+    (expect !>((sane-cfg:lpw [| 0 %sats '' 0v0])))
+    (expect !>(!(sane-cfg:lpw [& 0 %sats '' 0v0])))
+    (expect !>(!(sane-cfg:lpw [& 3.000.000.000 %sats '' 0v0])))
+    (expect !>(!(sane-cfg:lpw [& 20.000.000 %usd '' 0v0])))
   ==
 ++  test-format-price
   ;:  weld
@@ -24,27 +24,49 @@
     (expect-eq !>("$0.99") !>((format-price:lpw 99 %usd)))
     (expect-eq !>("$1,234.05") !>((format-price:lpw 123.405 %usd)))
   ==
-++  test-cookie-and-unlocks
+++  test-cookie-pid-and-unlocks
   =/  pax=path  /posts/ep-1
-  =/  other=path  /posts/ep-2
+  =/  moved=path  /archive/ep-1
+  =/  pid=@uv  0v12345.abcde
+  =/  other-pid=@uv  0v99999.11111
   =/  code=@uv  0v1a2b3.4c5d6
-  =/  cn=@t  (cookie-name:lpw pax)
-  =/  hdr=@t  (rap 3 'urbauth=~zod=abc; ' cn '=' (scot %uv code) '; theme=dark' ~)
+  =/  code2=@uv  0v2b3c4.5d6e7
+  =/  cn=@t  (cookie-name:lpw pid pax)
+  ::  cookie survives rename when pid is carried; quoted values and spaces work
+  =/  hdr=@t  (rap 3 'urbauth=~zod=abc;  ' cn ' = "' (scot %uv code) '" ; theme=dark' ~)
   =/  rec0=unlock-rec:lpw  *unlock-rec:lpw
   =/  rec1=unlock-rec:lpw  (record-unlock:lpw rec0 code 5.000 %sats)
   ::  re-recording the same code (e.g. webhook + return) must be idempotent
   =/  rec2=unlock-rec:lpw  (record-unlock:lpw rec1 code 5.000 %sats)
+  ::  USD unlock increments cents-total cleanly
+  =/  rec3=unlock-rec:lpw  (record-unlock:lpw rec2 code2 500 %usd)
   ;:  weld
-    (expect-eq !>(`(unit @uv)`[~ code]) !>((cookie-code:lpw hdr pax)))
-    (expect-eq !>(`(unit @uv)`~) !>((cookie-code:lpw hdr other)))
+    (expect-eq !>((pid-key:lpw pid pax)) !>((pid-key:lpw pid moved)))
+    (expect-eq !>(`(unit @uv)`[~ code]) !>((cookie-code:lpw hdr pid moved)))
+    (expect-eq !>(`(unit @uv)`~) !>((cookie-code:lpw hdr other-pid pax)))
     (expect-eq !>(`(unit @uv)`[~ code]) !>((parse-code:lpw (rap 3 '  ' (scot %uv code) '  ' ~))))
     (expect !>(!(is-unlocked:lpw rec0 code)))
     (expect !>((is-unlocked:lpw rec1 code)))
     (expect !>(!(is-unlocked:lpw rec1 0v9999)))
     (expect-eq !>(1) !>(count.rec2))
     (expect-eq !>(5.000) !>(sats-total.rec2))
+    (expect-eq !>(2) !>(count.rec3))
+    (expect-eq !>(500) !>(cents-total.rec3))
   ==
-++  test-safe-teaser-strips-media-urls
+++  test-checkout-caps
+  =/  now=@da  ~2026.12.21..12.00.00
+  =/  fresh=pending-pay:lpw  [/posts/a 0v1 'i1' 0v2 5.000 %sats (sub now ~m10) |]
+  =/  settled-p=pending-pay:lpw  [/posts/a 0v1 'i2' 0v3 5.000 %sats (sub now ~m10) &]
+  =/  stale-p=pending-pay:lpw  [/posts/a 0v1 'i3' 0v4 5.000 %sats (sub now ~h2) |]
+  =/  page-full=(list pending-pay:lpw)  (reap pending-page-max:lpw fresh)
+  ;:  weld
+    (expect !>((can-checkout:lpw (reap pending-page-max:lpw settled-p) /posts/a now)))
+    (expect !>((can-checkout:lpw (reap pending-page-max:lpw stale-p) /posts/a now)))
+    (expect !>(!(can-checkout:lpw page-full /posts/a now)))
+    ::  per-page cap on /posts/a does not block /posts/b
+    (expect !>((can-checkout:lpw page-full /posts/b now)))
+  ==
+++  test-safe-teaser-strips-media-and-html
   =/  body=@t
     '''
     # Secret Podcast Episode
@@ -52,19 +74,27 @@
     > A deep dive into sovereign publishing.
 
     ![Episode 1 Audio](https://s3.example.com/lattice/secret-file.m4a)
-
+    <audio controls src="media/ep1.mp3"></audio>
+    <a href="https://s3.example.com/v.mp4">Watch</a>
+    Protocol relative //cdn.example.com/audio.ogg
+    Bare www.example.com/secret.mp4
     Listen here: https://s3.example.com/lattice/secret-video.mp4
     '''
-  =/  auto=@t  (safe-teaser:lpw [& 5.000 %sats ''] body)
-  =/  custom=@t  (safe-teaser:lpw [& 5.000 %sats 'Custom preview text'] body)
+  =/  auto=@t  (safe-teaser:lpw [& 5.000 %sats '' 0v1] body)
+  =/  long-t=@t  (crip (reap 700 'x'))
+  =/  capped=@t  (safe-teaser:lpw [& 5.000 %sats long-t 0v1] body)
   ;:  weld
     (expect-eq !>('A deep dive into sovereign publishing.') !>(auto))
-    (expect-eq !>('Custom preview text') !>(custom))
     (expect !>(?=(~ (find "s3.example.com" (trip auto)))))
+    (expect !>(?=(~ (find "media/ep1" (trip auto)))))
+    (expect !>(?=(~ (find "cdn.example.com" (trip auto)))))
+    (expect !>(?=(~ (find "www.example.com" (trip auto)))))
+    (expect-eq !>(max-teaser:lpw) !>((met 3 capped)))
   ==
 ++  test-pub-stub
   =/  body=@t  '# Ep 1\0a\0a![Audio](https://s3.example.com/secret.m4a)\0a\0aGreat episode.'
-  =/  stub=@t  (pub-stub:lpw 'Ep 1' [& 2.500 %sats 'Bonus episode preview'] body 'https://ship.test/apps/lattice/c/posts/ep1')
+  =/  stub=@t  (pub-stub:lpw 'Ep 1' [& 2.500 %sats 'Bonus episode preview' 0v1] body 'https://ship.test/apps/lattice/c/posts/ep1')
+  =/  stub-no-url=@t  (pub-stub:lpw 'Ep 1' [& 2.500 %sats '' 0v1] body '')
   =/  st=tape  (trip stub)
   ;:  weld
     (expect !>(?=(^ (find "# Ep 1" st))))
@@ -72,6 +102,7 @@
     (expect !>(?=(^ (find "2,500 sats" st))))
     (expect !>(?=(^ (find "https://ship.test/apps/lattice/c/posts/ep1" st))))
     (expect !>(?=(~ (find "s3.example.com" st))))
+    (expect !>(?=(^ (find "creator's web publication" (trip stub-no-url)))))
   ==
 ++  test-cfg-json-roundtrip
   =/  raw=@t  '{"enabled":true,"amount":5000,"currency":"sats","teaser":"Free intro"}'
@@ -85,12 +116,27 @@
     (expect-eq !>('Free intro') !>(teaser.u.parsed))
     (expect-eq !>(`(unit paywall-cfg:lpw)`~) !>((parse-cfg-json:lpw bad)))
   ==
-++  test-config-merge-and-masking
+++  test-http-url-ok
+  ;:  weld
+    (expect !>((http-url-ok:lpw '')))
+    (expect !>((http-url-ok:lpw 'https://btcpay.example.com')))
+    (expect !>((http-url-ok:lpw 'http://127.0.0.1:3401')))
+    (expect !>(!(http-url-ok:lpw 'javascript:alert(1)')))
+    (expect !>(!(http-url-ok:lpw 'https://bad url.example.com')))
+    (expect !>(!(http-url-ok:lpw 'https://bad\0a.example.com')))
+  ==
+++  test-config-merge-url-change-and-nulls
   =/  r1  (merge-config:lpw ~ '{"btcpay_url":"https://btc.ex","btcpay_store":"st1","btcpay_key":"secret1","btcpay_hook":"wh1","site_url":"https://ship.ex"}')
   ?.  ?=(%& -.r1)  (expect !>(|))
-  ::  blank key/hook on second save preserves stored secrets
+  ::  same URL with blank key/hook preserves stored secrets
   =/  r2  (merge-config:lpw p.r1 '{"btcpay_url":"https://btc.ex","btcpay_store":"st2","btcpay_key":"","btcpay_hook":"","site_url":"https://ship.ex"}')
   ?.  ?=(%& -.r2)  (expect !>(|))
+  ::  changing btcpay_url drops stored key and hook unless newly provided (prevents exfiltration)
+  =/  r-swap  (merge-config:lpw p.r2 '{"btcpay_url":"https://evil.ex","btcpay_store":"st2","btcpay_key":"","btcpay_hook":"","site_url":"https://ship.ex"}')
+  ?.  ?=(%& -.r-swap)  (expect !>(|))
+  ::  null key and clear_hook explicitly clear secrets
+  =/  r-null  (merge-config:lpw p.r2 '{"btcpay_url":"https://btc.ex","btcpay_store":"st2","btcpay_key":null,"clear_hook":true}')
+  ?.  ?=(%& -.r-null)  (expect !>(|))
   ::  bad URL scheme is rejected
   =/  r3  (merge-config:lpw p.r2 '{"btcpay_url":"javascript:alert(1)","btcpay_store":"st2"}')
   ::  status JSON must never contain secrets
@@ -102,7 +148,11 @@
     (expect !>((takes-bitcoin:lpw p.r2)))
     (expect-eq !>('secret1') !>((~(gut by p.r2) 'btcpay-key' '')))
     (expect-eq !>('wh1') !>((~(gut by p.r2) 'btcpay-hook' '')))
-    (expect-eq !>('st2') !>((~(gut by p.r2) 'btcpay-store' '')))
+    (expect-eq !>('') !>((~(gut by p.r-swap) 'btcpay-key' '')))
+    (expect-eq !>('') !>((~(gut by p.r-swap) 'btcpay-hook' '')))
+    (expect !>(!(takes-bitcoin:lpw p.r-swap)))
+    (expect-eq !>('') !>((~(gut by p.r-null) 'btcpay-key' '')))
+    (expect-eq !>('') !>((~(gut by p.r-null) 'btcpay-hook' '')))
     (expect !>(?=(%| -.r3)))
     (expect !>(?=(~ (find "secret1" (trip st)))))
     (expect !>(?=(~ (find "wh1" (trip st)))))

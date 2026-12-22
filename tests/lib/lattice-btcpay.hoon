@@ -1,5 +1,5 @@
 ::  Unit tests for /lib/lattice-btcpay: money formatting, Greenfield requests,
-::  invoice parsing, webhook events, and constant-time HMAC signature checks.
+::  invoice parsing, webhook events, and RFC 4231 HMAC-SHA256 verification.
 ::
 /+  *test, lbp=lattice-btcpay
 |%
@@ -13,6 +13,12 @@
   =/  bod=(unit octs)  body.req
   ?~  bod  ~
   (fall (de:json:html q.u.bod) ~)
+::  ==  RFC 4231 HMAC-SHA256 known-answer test
+::
+++  test-hmac-rfc4231
+  %+  expect-eq
+    !>('5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843')
+  !>((hex-of:lbp (hmac-sha256:lbp 'Jefe' 'what do ya want for nothing?')))
 ::  ==  money formatting
 ::
 ++  test-cents-to-usd
@@ -47,6 +53,8 @@
     (expect-eq !>('BTC') !>((gs:lbp jon 'currency')))
     (expect-eq !>('posts/ep1') !>((gs:lbp meta 'page')))
     (expect-eq !>('tok1') !>((gs:lbp meta 'tok')))
+    (expect !>(!=('tok1' (gs:lbp meta 'orderId'))))
+    (expect !>(!=('' (gs:lbp meta 'orderId'))))
     (expect-eq !>(back) !>((gs:lbp check 'redirectURL')))
     (expect-eq !>(`@ud`60) !>((gn:lbp check 'expirationMinutes')))
   ==
@@ -78,6 +86,8 @@
 ++  test-read-invoice
   =/  got  (read-invoice:lbp settled-json)
   ?~  got  (expect !>(|))
+  =/  non-obj-meta  (read-invoice:lbp '{"id":"inv_2","status":"New","metadata":"not-an-object"}')
+  ?~  non-obj-meta  (expect !>(|))
   ;:  weld
     (expect-eq !>('inv_1') !>(id.u.got))
     (expect-eq !>('https://btcpay.example.com/i/inv_1') !>(link.u.got))
@@ -86,6 +96,8 @@
     (expect-eq !>('BTC') !>(cur.u.got))
     (expect-eq !>('posts/ep1') !>(page.u.got))
     (expect-eq !>('tok1') !>(tok.u.got))
+    (expect-eq !>('') !>(page.u.non-obj-meta))
+    (expect-eq !>('') !>(tok.u.non-obj-meta))
   ==
 ++  test-read-invoice-junk
   ;:  weld
@@ -108,15 +120,15 @@
     (expect-eq !>(`(unit [type=@t id=@t])`~) !>((event-of:lbp 'junk')))
   ==
 ++  test-verify-sig
-  =/  sec=@t  'whsec_paywall'
-  =/  bod=@t  '{"type":"InvoiceSettled","invoiceId":"inv_1"}'
-  =/  sig=@t  (rap 3 'sha256=' (hex-of:lbp (hmac-sha256:lbp sec bod)) ~)
+  =/  sec=@t  'Jefe'
+  =/  bod=@t  'what do ya want for nothing?'
+  =/  sig=@t  'sha256=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843'
   ;:  weld
     (expect !>((verify-sig:lbp sec sig bod)))
     (expect !>(!(verify-sig:lbp 'wrong' sig bod)))
     (expect !>(!(verify-sig:lbp '' sig bod)))
     (expect !>(!(verify-sig:lbp sec 'sha256=deadbeef' bod)))
-    (expect !>(!(verify-sig:lbp sec (hex-of:lbp (hmac-sha256:lbp sec bod)) bod)))
+    (expect !>(!(verify-sig:lbp sec '5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843' bod)))
     (expect !>(!(verify-sig:lbp sec sig 'tampered')))
   ==
 --

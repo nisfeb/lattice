@@ -19,7 +19,6 @@ let _s3Enc = null;
 function s3EncodeUtf8(str) {
   if (!_s3Enc && typeof TextEncoder === 'function') _s3Enc = new TextEncoder();
   if (_s3Enc) return _s3Enc.encode(String(str));
-  // Fallback UTF-8 encoder for minimal JS sandboxes without TextEncoder
   const s = unescape(encodeURIComponent(String(str)));
   const out = new Uint8Array(s.length);
   for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
@@ -142,21 +141,31 @@ function s3PrefixEndpoint(ep) {
   return /^https?:\/\//i.test(t) ? t : 'https://' + t;
 }
 
-export async function loadS3Config(fetchFn = fetch) {
+// Returns { ok: true, creds, cfg } when %storage is ready, or
+// { ok: false, reason: 'unconfigured' | 'auth' | 'network' } on failure.
+export async function loadS3Config(fetchFn) {
+  const fn = typeof fetchFn === 'function' ? fetchFn : (typeof fetch === 'function' ? fetch : null);
+  if (!fn) return { ok: false, reason: 'network' };
   try {
     const [cr, cf] = await Promise.all([
-      fetchFn('/~/scry/storage/credentials.json', { credentials: 'same-origin' }),
-      fetchFn('/~/scry/storage/configuration.json', { credentials: 'same-origin' }),
+      fn('/~/scry/storage/credentials.json', { credentials: 'same-origin' }),
+      fn('/~/scry/storage/configuration.json', { credentials: 'same-origin' }),
     ]);
-    if (!cr.ok || !cf.ok) return null;
+    if (cr.status === 401 || cr.status === 403 || cf.status === 401 || cf.status === 403) {
+      return { ok: false, reason: 'auth' };
+    }
+    if (!cr.ok || !cf.ok) return { ok: false, reason: 'unconfigured' };
     const creds = parseS3Creds(await cr.json());
     const cfg = parseS3Config(await cf.json());
-    return isS3Ready(creds, cfg) ? { creds, cfg } : null;
+    if (!isS3Ready(creds, cfg)) return { ok: false, reason: 'unconfigured' };
+    return { ok: true, creds, cfg };
   } catch {
-    return null;
+    return { ok: false, reason: 'network' };
   }
 }
 
+// SVG is intentionally omitted from public S3 image uploads so active script
+// documents are never uploaded with public-read to a bucket origin.
 const PUB_S3_MIME = {
   mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', oga: 'audio/ogg',
   opus: 'audio/opus', flac: 'audio/flac', m4a: 'audio/mp4', aac: 'audio/aac',
@@ -164,14 +173,14 @@ const PUB_S3_MIME = {
   mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', ogv: 'video/ogg',
   mov: 'video/quicktime',
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
-  webp: 'image/webp', avif: 'image/avif', bmp: 'image/bmp', svg: 'image/svg+xml',
+  webp: 'image/webp', avif: 'image/avif', bmp: 'image/bmp',
 };
 
 const PUB_S3_AUDIO_EXT = new Set(['mp3', 'wav', 'ogg', 'oga', 'opus', 'flac', 'm4a', 'aac', 'weba']);
 const PUB_S3_VIDEO_EXT = new Set(['mp4', 'm4v', 'webm', 'ogv', 'mov']);
-const PUB_S3_IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'svg']);
+const PUB_S3_IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp']);
 
-function pubS3Ext(name) {
+export function pubS3Ext(name) {
   const s = String(name || '');
   const leaf = s.slice(s.lastIndexOf('/') + 1);
   const dot = leaf.lastIndexOf('.');
@@ -183,7 +192,8 @@ export function pubS3MediaKind(ext, mime = '') {
   if (PUB_S3_AUDIO_EXT.has(e)) return 'audio';
   if (PUB_S3_VIDEO_EXT.has(e)) return 'video';
   if (PUB_S3_IMAGE_EXT.has(e)) return 'image';
-  const m = String(mime || '').toLowerCase();
+  const m = String(mime || '').split(';')[0].trim().toLowerCase();
+  if (m === 'image/svg+xml') return 'file';
   if (m.startsWith('audio/')) return 'audio';
   if (m.startsWith('video/')) return 'video';
   if (m.startsWith('image/')) return 'image';
@@ -286,9 +296,15 @@ export function pubS3TimeoutMs(size) {
 }
 
 export async function uploadBlobToS3(blob, filename, s3cfg, opts = {}) {
-  const fetchFn = opts.fetchFn || fetch;
+  const fetchFn = typeof opts.fetchFn === 'function' ? opts.fetchFn : (typeof fetch === 'function' ? fetch : null);
+  if (!fetchFn) throw new Error('Network fetch is unavailable in this environment.');
   if (!s3cfg || !isS3Ready(s3cfg.creds, s3cfg.cfg)) {
     throw new Error('S3 storage is not configured on this ship (%storage).');
+  }
+  const endpoint = s3PrefixEndpoint(s3cfg.creds.endpoint);
+  const pageProto = opts.pageProtocol || (typeof location !== 'undefined' && location.protocol) || '';
+  if (pageProto === 'https:' && /^http:\/\//i.test(endpoint)) {
+    throw new Error('S3 endpoint uses plain HTTP while this page is HTTPS (blocked by browser mixed-content rules).');
   }
   const size = blob && typeof blob.size === 'number' ? blob.size : null;
   if (size !== null && size > PUB_S3_MAX_BYTES) {
@@ -298,7 +314,17 @@ export async function uploadBlobToS3(blob, filename, s3cfg, opts = {}) {
   const key = buildS3UploadKey(filename, contentType, opts.randomBytesFn);
   const req = presignS3Put({ creds: s3cfg.creds, cfg: s3cfg.cfg, key, contentType, now: opts.now });
   const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = ctl ? setTimeout(() => ctl.abort(), pubS3TimeoutMs(size)) : 0;
+  let timedOut = false;
+  const onExternalAbort = () => { if (ctl) ctl.abort(); };
+  if (opts.signal && ctl) {
+    if (opts.signal.aborted) {
+      const err = new Error('Upload cancelled.');
+      err.name = 'AbortError';
+      throw err;
+    }
+    opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const timer = ctl ? setTimeout(() => { timedOut = true; ctl.abort(); }, pubS3TimeoutMs(size)) : 0;
   let r;
   try {
     r = await fetchFn(req.url, {
@@ -308,10 +334,18 @@ export async function uploadBlobToS3(blob, filename, s3cfg, opts = {}) {
       signal: ctl ? ctl.signal : undefined,
     });
   } catch (e) {
-    if (e && e.name === 'AbortError') throw new Error('S3 upload timed out.');
+    if (e && e.name === 'AbortError') {
+      if (opts.signal && opts.signal.aborted && !timedOut) {
+        const err = new Error('Upload cancelled.');
+        err.name = 'AbortError';
+        throw err;
+      }
+      throw new Error('S3 upload timed out.');
+    }
     throw new Error('S3 upload failed (network or CORS).');
   } finally {
     if (timer) clearTimeout(timer);
+    if (opts.signal && ctl) opts.signal.removeEventListener('abort', onExternalAbort);
   }
   if (!r.ok) {
     let detail = '';
@@ -320,7 +354,12 @@ export async function uploadBlobToS3(blob, filename, s3cfg, opts = {}) {
       throw new Error('S3 storage quota or size limit exceeded (HTTP ' + r.status + ').');
     }
     if (r.status === 401 || r.status === 403) {
-      throw new Error('S3 storage rejected the upload (HTTP ' + r.status + ').');
+      const hint = /RequestTimeTooSkewed/i.test(detail)
+        ? ' (check your device clock)'
+        : /SignatureDoesNotMatch/i.test(detail)
+        ? ' (check S3 credentials or CORS)'
+        : ' (check S3 credentials, clock skew, or bucket CORS)';
+      throw new Error('S3 storage rejected the upload (HTTP ' + r.status + ')' + hint + '.');
     }
     throw new Error('S3 upload failed (HTTP ' + r.status + ').');
   }
@@ -356,6 +395,34 @@ export function chooseRecordingFormat(MediaRecorderCtor) {
     }
   }
   return { mimeType: '', contentType: 'audio/webm', ext: 'weba', label: 'Audio' };
+}
+
+// Derive matching audio extension and clean contentType from the actual
+// MediaRecorder.mimeType after instantiation (handles browser fallbacks such as
+// Safari defaulting to audio/mp4 even when no mimeType option was accepted).
+export function formatFromMime(actualMime, fallback) {
+  const raw = String(actualMime || '').trim().toLowerCase();
+  const base = raw.split(';')[0].trim();
+  if (base) {
+    const exact = RECORDING_CANDIDATES.find((c) => c.mimeType === raw);
+    if (exact) return { ...exact };
+    if (base === 'audio/mp4' || base === 'video/mp4') {
+      return { mimeType: actualMime, contentType: 'audio/mp4', ext: 'm4a', label: 'M4A' };
+    }
+    if (base === 'audio/ogg' || base === 'application/ogg') {
+      return { mimeType: actualMime, contentType: 'audio/ogg', ext: 'ogg', label: 'OGG Audio' };
+    }
+    if (base === 'audio/webm' || base === 'video/webm') {
+      return { mimeType: actualMime, contentType: 'audio/webm', ext: 'weba', label: 'WebM Audio' };
+    }
+    if (base === 'audio/wav' || base === 'audio/wave' || base === 'audio/x-wav') {
+      return { mimeType: actualMime, contentType: 'audio/wav', ext: 'wav', label: 'WAV Audio' };
+    }
+    if (base === 'audio/mpeg' || base === 'audio/mp3') {
+      return { mimeType: actualMime, contentType: 'audio/mpeg', ext: 'mp3', label: 'MP3 Audio' };
+    }
+  }
+  return fallback ? { ...fallback } : { mimeType: '', contentType: 'audio/webm', ext: 'weba', label: 'Audio' };
 }
 
 export function formatDuration(totalSeconds) {

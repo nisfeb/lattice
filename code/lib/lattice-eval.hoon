@@ -215,6 +215,7 @@
       ::  idempotent unlock recording.
       [%paywall-set pax=path cfg=paywall-cfg:lpw]
       [%paywall-pending tok=@ta pen=pending-pay:lpw]
-      [%paywall-unlock pax=path code=@uv amount=@ud cur=currency:lpw]
+      [%paywall-pending-drop tok=@ta]
+      [%paywall-unlock pax=path pid=@uv code=@uv amount=@ud cur=currency:lpw tok=(unit @ta)]
   ==
 --
