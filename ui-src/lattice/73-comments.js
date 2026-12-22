@@ -70,7 +70,7 @@
     // say WHY it might be empty. Comments are opt-in per page, so "none yet"
     // and "never enabled anywhere" look identical and mean different things
     empty = 'No comments. They are opt-in per page: switch them on in a '
-      + 'page\'s Page tab.',
+      + 'page\'s Sharing tab.',
     pageLink = true,
   } = {}) {
     if (!host) return;
@@ -150,6 +150,27 @@
   let acts = [];
   const ago = (ms) => new Date(ms).toLocaleString();
 
+  // Suppress self-generated comment or reply notifications even if an older
+  // ship or stale payload included one. Comments, replies, shares, asks, and
+  // followed-folder updates from other ships are always preserved.
+  function isSelfCommentActivity(a) {
+    if (!a) return false;
+    const who = typeof a.who === 'string' ? a.who.trim().toLowerCase() : '';
+    if (!who) return false;
+    const host = typeof a.host === 'string' ? a.host.trim().toLowerCase() : '';
+    const self = typeof ourShip === 'string' ? ourShip.trim().toLowerCase() : '';
+    if (a.kind === 'comment' || a.kind === 'reply') {
+      return (!!self && who === self) || (!!host && who === host);
+    }
+    if (a.kind === 'remote') {
+      return !!self && who === self;
+    }
+    return false;
+  }
+  function filterActivity(items) {
+    return (Array.isArray(items) ? items : []).filter((a) => !isSelfCommentActivity(a));
+  }
+
   function ibShow(tab, { fetchCm = true } = {}) {
     ibTab = tab;
     for (const b of document.querySelectorAll('#cmwrap .ibtabs button')) {
@@ -221,7 +242,7 @@
     host.className = '';
     if (!held.length) {
       ibEmpty(host, 'Nothing held. Comet comments wait here when a page\'s comet '
-        + 'comments are set to held in its Page tab.');
+        + 'comments are set to held in its Sharing tab.');
       return;
     }
     const grid = document.createElement('div');
@@ -321,7 +342,7 @@
       // offers approve and deny only while it waits.
       const [r] = await Promise.all([busyFetch(api + '/notify'), loadAsks()]);
       if (!r.ok) { st('activity failed' + await errText(r), false); return false; }
-      acts = (await r.json()).items || [];
+      acts = filterActivity((await r.json()).items || []);
     } catch { st('activity failed', false); return false; }
     renderActivity();
     return true;
@@ -398,7 +419,7 @@
         if (gen !== cmGen) return;
         if (d && Array.isArray(d.held) && Array.isArray(d.items)) {
           held = d.held;
-          acts = d.items;
+          acts = filterActivity(d.items);
           if (d.asks) {
             askPend = d.asks.pending || [];
             askSent = d.asks.sent || [];

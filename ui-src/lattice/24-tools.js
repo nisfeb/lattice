@@ -837,6 +837,13 @@
 
   // top to bottom, with Settings in the lower group
   ribbonAdd({ id: 'brief', icon: 'cal', name: "Today's page", run: (ev) => openBrief(ev) });
+  // a new browser tab with its address field focused, ready for a pasted
+  // urb:// link (the header is the front group's, 29-fhead.js)
+  ribbonAdd({ id: 'browser', icon: 'globe', name: 'Browser', run: async () => {
+    await browseIn();
+    const i = focusG && focusG.fhead && focusG.fhead.querySelector('.fhin');
+    if (i) i.focus();
+  } });
   ribbonAdd({ id: 'forum', icon: 'forum', name: 'Forum', run: () => toolOpen('forum'), when: forumShown });
   syncForumBtn();
   // the unread badge (73-comments.js) and the conflict count

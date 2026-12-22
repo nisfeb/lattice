@@ -29,6 +29,15 @@ const skillsJs = read('code/nex/lattice/ui-app/skills.js');
 const appJs = read('code/nex/lattice/ui-app/app.js');
 const appHoon = read('code/nex/lattice/app.hoon');
 const forumHoon = read('code/lib/lattice-forum-render.hoon');
+const pubHtml = read('code/nex/lattice/ui-app/pub.html');
+const pubJs = read('code/nex/lattice/ui-app/pub.js');
+const iconRootSvg = read('code/icon.svg');
+const iconNexSvg = read('code/nex/lattice/icon.svg');
+const frameSrc = read('ui-src/lattice/13-frame.js');
+const shareSrc = read('ui-src/lattice/66-share.js');
+const aclSrc = read('ui-src/lattice/72-acl.js');
+const commentsSrc = read('ui-src/lattice/73-comments.js');
+const outlineSrc = read('ui-src/lattice/76-outline.js');
 const toolsSrc = read('ui-src/lattice/24-tools.js');
 const bootSrc = read('ui-src/lattice/99-boot.js');
 
@@ -140,6 +149,11 @@ function makeEnv(opts = {}) {
           if (sel === 'grubbery-topbar' && c.tagName === 'GRUBBERY-TOPBAR') return c;
           if (sel === 'link[data-lat-gtb]' && c.tagName === 'LINK' && c.hasAttribute('data-lat-gtb')) return c;
           if (sel === 'script[data-lat-gtb]' && c.tagName === 'SCRIPT' && c.hasAttribute('data-lat-gtb')) return c;
+          if (sel === 'style[data-lat-gtb-style]' && c.tagName === 'STYLE' && c.hasAttribute('data-lat-gtb-style')) return c;
+          if (sel === '[slot="left"]' && c.getAttribute('slot') === 'left') return c;
+          if (sel === 'a.gtb-lat-back' && c.tagName === 'A' && c.className === 'gtb-lat-back') return c;
+          if (sel === 'a.gtb-lat-logo' && c.tagName === 'A' && c.className === 'gtb-lat-logo') return c;
+          if (sel === 'img' && c.tagName === 'IMG') return c;
           const hit = c.querySelector(sel);
           if (hit) return hit;
         }
@@ -347,6 +361,18 @@ function makeEnv(opts = {}) {
       && bar.hasAttribute('no-document-theme')
       && bar.hasAttribute('sticky')
       && bar.getAttribute('theme') === 'dark');
+  const leftSlot = bar.querySelector('[slot="left"]');
+  const backLink = leftSlot && leftSlot.querySelector('a.gtb-lat-back');
+  const logoLink = leftSlot && leftSlot.querySelector('a.gtb-lat-logo');
+  const logoImg = logoLink && logoLink.querySelector('img');
+  check('mounted <grubbery-topbar> slots a simplified top-left header with only back button and Lattice logo (no text or username)',
+    !!leftSlot
+      && leftSlot.children.length === 2
+      && !!backLink && backLink.getAttribute('href') === '/apps/grubbery' && backLink.getAttribute('aria-label') === 'Back to Grubbery'
+      && !!logoLink && logoLink.getAttribute('href') === '/apps/lattice/app' && logoLink.getAttribute('aria-label') === 'Lattice'
+      && !!logoImg && logoImg.getAttribute('src') === '/apps/lattice/icon.svg' && logoImg.getAttribute('alt') === ''
+      && !leftSlot.children.some((c) => c.tagName === 'SPAN')
+      && !!e.head.querySelector('style[data-lat-gtb-style]'));
   check('sets --gtb-top CSS variable and dispatches resize once on mount',
     e.html.style.getPropertyValue('--gtb-top') === '58px' && e.resizeEvents === 1);
 
@@ -423,6 +449,9 @@ function makeEnv(opts = {}) {
   const runeCtrl = runeEnv.api.createController({ window: runeEnv.win, document: runeEnv.doc, timeoutMs: 200 });
   await runeCtrl.mount();
   const runeBar = runeEnv.doc.getElementById('gtb-host').querySelector('grubbery-topbar');
+  const runeLogo = runeBar.querySelector('[slot="left"]') && runeBar.querySelector('[slot="left"]').querySelector('a.gtb-lat-logo');
+  check('Rune surface logo link stays on /apps/lattice/rune instead of bouncing to classic UI',
+    !!runeLogo && runeLogo.getAttribute('href') === '/apps/lattice/rune');
   runeBar.setAttribute('data-gtb-theme', 'dark');
   runeBar.dispatchEvent({ type: 'trinity-theme-change', detail: { theme: 'dark' } });
   check('Rune surface without theme.js reverts bar theme instead of mutating colorScheme',
@@ -444,8 +473,9 @@ function makeEnv(opts = {}) {
       && e.html.style.getPropertyValue('--text') === '#fedcba');
 
   ctrl.unmount();
-  check('unmount cleans up host, body.has-gtb, --gtb-top, and restores colorScheme',
+  check('unmount cleans up host, style tag, body.has-gtb, --gtb-top, and restores colorScheme',
     host.hidden === true
+      && !e.head.querySelector('style[data-lat-gtb-style]')
       && !e.body.classList.contains('has-gtb')
       && e.html.style.getPropertyValue('--gtb-top') === ''
       && e.html.style.colorScheme === 'dark');
@@ -642,9 +672,18 @@ function makeEnv(opts = {}) {
     /\.newcta\s*\{[^}]*height:\s*36px/.test(indexHtml)
       && /\.mbar \.sbtn\s*\{[^}]*width:\s*48px;\s*height:\s*40px/.test(indexHtml)
       && /@media\s*\(pointer:\s*coarse\)/.test(indexHtml));
-  check('index.html #gtb-host avoids creating a stacking context over modals and defaults --gtb-top to 0px',
+  const gtbHostBlock = indexHtml.match(/^\.gtb-host\s*\{([\s\S]*?)\}/m);
+  check('index.html #gtb-host avoids creating a stacking context over modals, color-matches --pane/--text/--border, and defaults --gtb-top to 0px',
     indexHtml.includes('<div id="gtb-host" class="gtb-host" hidden></div>')
-      && /\.gtb-host\s*\{\s*flex:\s*none;\s*\}/.test(indexHtml)
+      && !!gtbHostBlock
+      && /flex:\s*none;/.test(gtbHostBlock[1])
+      && /--gtb-bg:\s*var\(--pane\);/.test(gtbHostBlock[1])
+      && /--gtb-surface:\s*var\(--bg\);/.test(gtbHostBlock[1])
+      && /--gtb-border:\s*var\(--border-soft\);/.test(gtbHostBlock[1])
+      && /--gtb-text:\s*var\(--text\);/.test(gtbHostBlock[1])
+      && !/(?:z-index|transform|filter|contain)\s*:/.test(gtbHostBlock[1])
+      && /@supports\s*\(color:\s*color-mix\(in srgb,\s*red,\s*blue\)\)\s*\{\s*\.gtb-host\s*\{[^}]*--gtb-text-muted:\s*color-mix\(in srgb,\s*var\(--text\)\s*70%,\s*var\(--pane\)\)/.test(indexHtml)
+      && /body\.has-gtb > \.gtb-host\s*\{\s*padding-top:\s*env\(safe-area-inset-top\);\s*background:\s*var\(--pane\);\s*\}/.test(indexHtml)
       && /body\.has-gtb \.tgroup\.gfocus > \.fhead\s*\{\s*top:\s*var\(--gtb-top,\s*0px\);\s*\}/.test(indexHtml));
 
   check('settings.js tightens desktop buttons under @media(pointer:fine) and (min-width:821px)',
@@ -656,12 +695,12 @@ function makeEnv(opts = {}) {
   check('skills.js tightens .skb buttons on desktop fine pointer',
     /@media\s*\(pointer:\s*fine\)\s*and\s*\(min-width:\s*821px\)[\s\S]*?#skwrap \.skb\s*\{[^}]*padding:\s*3px 8px/.test(skillsJs));
 
-  check('rune.html mounts #gtb-host, declares Lattice green/theme root tokens with AA muted contrast, pads safe-area-inset-top, offsets canvas and a11y mirror, and tightens desktop status buttons',
+  check('rune.html mounts #gtb-host, declares Rune light/dark ground and --gtb-* color tokens, pads safe-area-inset-top, offsets canvas and a11y mirror, and tightens desktop status buttons',
     runeHtml.includes('<div id="gtb-host" class="gtb-host" hidden></div>')
       && runeHtml.includes('<script src="/apps/lattice/app/topbar.js" defer></script>')
-      && /:root\{[^}]*--green:var\(--accent,#4a7c59\)[^}]*--muted:#666/.test(runeHtml)
-      && /@media\(prefers-color-scheme:dark\)\{:root\{--bg:#1a1a1a;--text:#e6e6e6;--muted:#8a8a8a\}\}/.test(runeHtml)
-      && /\.gtb-host\{[^}]*padding-top:env\(safe-area-inset-top\);background:var\(--bg\)/.test(runeHtml)
+      && /:root\{[^}]*--bg:#f0f1f4[^}]*--text:#1a1c1f[^}]*--muted:#606369[^}]*--gtb-bg:var\(--bg\)/.test(runeHtml)
+      && /@media\(prefers-color-scheme:dark\)\{:root\{--bg:#121314;--surface:#1c1d20;[^}]*--text:#eff0f2;--muted:#a2a5aa/.test(runeHtml)
+      && /\.gtb-host\{[^}]*padding-top:env\(safe-area-inset-top\);background:var\(--gtb-bg,var\(--bg\)\)/.test(runeHtml)
       && /body\.has-gtb canvas\{top:var\(--gtb-top,0px\)!important;height:calc\(100% - var\(--gtb-top,0px\)\)!important\}/.test(runeHtml)
       && /body\.has-gtb \[data-rune-a11y\]\{top:var\(--gtb-top,0px\)!important\}/.test(runeHtml)
       && /@media\(pointer:fine\)\s*and\s*\(min-width:821px\)\{#status button,#status a\{padding:4px 10px/.test(runeHtml));
@@ -686,8 +725,36 @@ function makeEnv(opts = {}) {
   const renderBrowserPage = hoonArm(appHoon, 'render-browser-page');
 
   const barCssBar = hoonArm(appHoon, 'bar-css-bar');
-  check('app.hoon sticky .gtb-host pads safe-area-inset-top with var(--bg,#fafafa) fallback for forum pages',
-    barCssBar.includes('.gtb-host[data-gtb-sticky="1"]{position:sticky;top:0;z-index:60;padding-top:env(safe-area-inset-top);background:var(--bg,#fafafa)}'));
+  check('app.hoon .gtb-host color-matches reader/forum --bg/--text/--border with color-mix @supports upgrade and sticky safe-area padding',
+    barCssBar.includes('.gtb-host{flex:none;background:var(--bg,#fafafa);--gtb-bg:var(--bg,#fafafa);')
+      && barCssBar.includes('@supports(color:color-mix(in srgb,red,blue)){.gtb-host{')
+      && barCssBar.includes('.gtb-host[data-gtb-sticky="1"]{position:sticky;top:0;z-index:60;padding-top:env(safe-area-inset-top);background:var(--bg,#fafafa)}'));
+
+  const iconSvgArm = hoonArm(appHoon, 'icon-svg');
+  check('app.hoon +icon-svg serves imported code/nex/lattice/icon.svg (matching code/icon.svg) instead of legacy navy/amber icon',
+    iconRootSvg === iconNexSvg
+      && iconRootSvg.includes('#4c51bf')
+      && !iconRootSvg.includes('#f9a804')
+      && iconSvgArm.includes('`@t`q.q.icon')
+      && !iconSvgArm.includes('#f9a804')
+      && hoonArm(appHoon, 'manifest-json').includes('"theme_color":"#4c51bf"'));
+
+  check('/apps/lattice/pub renders /apps/lattice/icon.svg with rounded brand image styling',
+    pubHtml.includes('<link rel="icon" href="/apps/lattice/icon.svg" type="image/svg+xml">')
+      && pubHtml.includes('.pub-brand img { display: block; border-radius: 6px; }')
+      && pubJs.includes('src="/apps/lattice/icon.svg"'));
+
+  check('classic web UI renames Page tab to Sharing while preserving persisted page tab id',
+    frameSrc.includes("['page', 'sliders', 'Sharing']")
+      && frameSrc.includes("const TABDEF = { l: 'files', r: 'page' };")
+      && frameSrc.includes("Show the error in the Sharing tab")
+      && shareSrc.includes("'Right pane › Sharing'")
+      && !shareSrc.includes("'Right pane › Page'")
+      && aclSrc.includes('Share a page from its Sharing tab')
+      && commentsSrc.includes('page\\\'s Sharing tab.')
+      && commentsSrc.includes('held in its Sharing tab.')
+      && outlineSrc.includes('Switch them on in the Sharing tab.')
+      && !/(['"])(?:\\.|(?!\1)[^\\\n])*(?:\bPage tab\b|› Page)(?:\\.|(?!\1)[^\\\n])*\1/.test(appJs));
 
   check('app.hoon imports, lays, serves, versions, and SW-caches ui-app/topbar.js',
     /\/<\s+tbj\s+ui-app\/topbar\.js/.test(appHoon)

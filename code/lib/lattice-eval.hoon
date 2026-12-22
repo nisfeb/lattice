@@ -18,6 +18,7 @@
 /<  ft  /lib/lattice-forum-types.hoon
 /<  ll   /lib/lattice-link.hoon
 /<  ls   /lib/lattice-share.hoon
+/<  lpw  /lib/lattice-paywall.hoon
 /<  lrs  /lib/lattice-reins-sheets.hoon
 |%
 ::  +$  eval-action: page writes poked at the writer fiber (main.sig).
@@ -210,6 +211,16 @@
       [%acl-unshare-item rid=@ta sk=share-kind:ls gname=@t dir=? pax=path]
       [%acl-move-grants sk=share-kind:ls from=path to=(unit path) own=?]
       [%acl-move-share sk=share-kind:ls from=path to=path pre=holds:ls]
+      ::  Bitcoin paywall mutations serialized through the writer:
+      ::  per-page paywall config, atomic checkout slot reservation, pending
+      ::  invoice recording/cleanup, and idempotent unlock recording.
+      [%paywall-set pax=path cfg=paywall-cfg:lpw]
+      [%paywall-reserve tok=@ta pen=pending-pay:lpw]
+      [%paywall-pending tok=@ta pen=pending-pay:lpw]
+      [%paywall-pending-paid tok=@ta]
+      [%paywall-pending-drop tok=@ta]
+      [%paywall-unlock pax=path pid=@uv code=@uv amount=@ud cur=currency:lpw tok=(unit @ta)]
+      [%paywall-repub-stubs ~]
       ::  same-ship Reins Kanban <-> Lattice fods sheet bridge (/reins-sheets.sig).
       ::  All watch-map, create, sync, and optimistic-CAS patch operations
       ::  serialize through /main.sig so revision checks and writes are atomic.

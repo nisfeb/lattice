@@ -149,27 +149,27 @@ try {
   check('and no conflicts/ page was made',
     !(await treePaths(p1)).some((p) => p.startsWith('conflicts/')));
 
-  const mine = (await srcVal(p1)).replace('line ONE mine', 'line ONE mine again');
+  const mine = (await srcVal(p1)).replace('line ONE mine', 'line ONE alpha');
   await type(p1, mine);
-  const theirs = (await shipSource(p1, 'tw/b')).body.replace('line ONE mine', 'line ONE theirs again');
+  const theirs = (await shipSource(p1, 'tw/b')).body.replace('line ONE mine', 'line ONE beta');
   await shipPut(p1, 'tw/b', theirs);
   await save(p1);
   const kept = await waitFor(async () =>
     (await treePaths(p1)).find((p) => p.startsWith('conflicts/mine-tw-b-')), 60000, 1000);
   check('an edit to the same line is kept aside under conflicts/mine-tw-b-*', !!kept);
   const keptBody = kept ? (await shipSource(p1, kept)).body : '';
-  check('the kept page holds the editor\'s text', keptBody.includes('line ONE mine again'),
+  check('the kept page holds the editor\'s text', keptBody.includes('line ONE alpha'),
     JSON.stringify(keptBody));
   const shipB = (await shipSource(p1, 'tw/b')).body;
   check('the ship keeps theirs, not written over',
-    shipB.includes('line ONE theirs again') && !shipB.includes('line ONE mine again'), JSON.stringify(shipB));
-  check('the editor keeps the unsaved text', (await srcVal(p1)).includes('line ONE mine again'));
+    shipB.includes('line ONE beta') && !shipB.includes('line ONE alpha'), JSON.stringify(shipB));
+  check('the editor keeps the unsaved text', (await srcVal(p1)).includes('line ONE alpha'));
   // the bar is painted once the kept copy's save answers, which can be
   // after the copy shows in the tree: wait for it
   check('and a bar says it changed elsewhere', !!(await waitFor(() =>
     p1.evaluate(() => !document.getElementById('casbar').hidden), 30000)));
   await p1.evaluate(() => document.getElementById('castheirs').click());
-  const showsTheirs = await waitFor(async () => (await srcVal(p1)).includes('line ONE theirs again'), 30000);
+  const showsTheirs = await waitFor(async () => (await srcVal(p1)).includes('line ONE beta'), 30000);
   check('"Show theirs" shows theirs', !!showsTheirs, JSON.stringify(await srcVal(p1)));
 
   // -- 3. one queue, two windows: B's save leaves A's record alone ---------

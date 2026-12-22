@@ -450,7 +450,7 @@ try {
     .map((b) => (b.title === b.getAttribute('aria-label') ? b.title : '!' + b.title)
       .replace(/^(Inbox), \S+ unread$/, '$1')));
   check('ribbon order and tooltips', JSON.stringify(names) === JSON.stringify([
-    "Today's page", 'Forum', 'Inbox', 'Access & groups',
+    "Today's page", 'Browser', 'Forum', 'Inbox', 'Access & groups',
     'Sync conflicts', 'Command palette (Ctrl+K)', 'Settings (Ctrl+,)']), JSON.stringify(names));
 
   const front = () => page.evaluate(() => {

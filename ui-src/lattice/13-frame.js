@@ -37,7 +37,7 @@
   const PANES = {
     l: [['files', 'doc', 'Files', 'Ctrl+Shift+L'], ['know', 'know', 'Knowledge'],
       ['search', 'search', 'Search', 'Ctrl+Shift+F'], ['marks', 'mark', 'Bookmarks']],
-    r: [['page', 'sliders', 'Page'], ['out', 'out', 'Outgoing links'],
+    r: [['page', 'sliders', 'Sharing'], ['out', 'out', 'Outgoing links'],
       ['back', 'back', 'Backlinks'], ['outline', 'list', 'Outline'],
       ['comments', 'comment', 'Comments'], ['hist', 'hist', 'History']],
   };
@@ -278,7 +278,7 @@
   // section because #cerr does not exist yet: <lat-ctl> upgrades later.
   {
     const chip = $('errchip');
-    chip.title = 'Show the error in the Page tab';
+    chip.title = 'Show the error in the Sharing tab';
     const sync = () => {
       const c = $('cerr');
       const t = c && c.className === 'err' ? c.textContent.trim() : '';

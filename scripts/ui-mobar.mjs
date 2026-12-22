@@ -154,6 +154,12 @@ try {
   await closeAll(m);
 
   // every placement-map home reachable: on screen as is, or after one drawer
+  // Knowledge is hidden by default until enabled or populated (ui-default-visibility.mjs);
+  // enable it here so its drawer tab is also checked for touch reachability.
+  await m.evaluate(() => {
+    localStorage.latShowKnow = '1';
+    window.dispatchEvent(new StorageEvent('storage', { key: 'latShowKnow', newValue: '1' }));
+  });
   const HOMES = ['#newfile', '#upbtn', '[data-pt=know]', '[data-pt=marks]', '#tmenu', '#tread',
     '[data-pt=page]', '[data-pt=hist]', '#rb-settings', '#rb-access', '#rb-inbox'];
   for (const sel of HOMES) {

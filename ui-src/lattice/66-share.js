@@ -839,8 +839,8 @@
   $('aclopen').onclick = () => aclOpen();
   // the panel's palette actions. Going public still asks (askPublish),
   // since the action is the button's own click.
-  clickAction('share-private', 'Make private', 'Right pane › Page');
-  clickAction('share-shared', 'Share over Urbit', 'Right pane › Page');
-  clickAction('share-clearweb', 'Publish to the clearweb', 'Right pane › Page');
-  clickAction('shsens', 'Mark sensitive', 'Right pane › Page');
-  clickAction('aclopen', 'Manage groups', 'Right pane › Page');
+  clickAction('share-private', 'Make private', 'Right pane › Sharing');
+  clickAction('share-shared', 'Share over Urbit', 'Right pane › Sharing');
+  clickAction('share-clearweb', 'Publish to the clearweb', 'Right pane › Sharing');
+  clickAction('shsens', 'Mark sensitive', 'Right pane › Sharing');
+  clickAction('aclopen', 'Manage groups', 'Right pane › Sharing');

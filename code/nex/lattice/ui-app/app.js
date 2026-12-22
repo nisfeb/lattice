@@ -13,6 +13,8 @@ const SCAD_H = '0v2.jvmp9.sc5oq.dmbr0.9kj45.4b8p0';
 const PDF_H = '0vsfmrl.oc0ab.tuss5.vl8kv.smcmm';
 // and skills.js's (95s-skills.js)
 const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
+// and ai.js's (95a-ai.js)
+const AI_H = '0v3.9idqs.dngt6.77hfp.pvjbp.6rta2';
 
 // ── src/00-framed.js ──────────────────────────────────────────────────────
   if (window.top !== window) {
@@ -856,6 +858,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     updir: ['0 0 24 24', 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 16v-6M9 13l3-3 3 3', 'stroke'],
     trash: ['0 0 24 24', 'M4 7h16M10 11v6M14 11v6M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-12M9 7V4h6v3', 'stroke'],
     tidy: ['0 0 24 24', 'M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8zM19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z', 'stroke'],
+    ai: ['0 0 24 24', 'M12 3l2.1 6.1L20 11.2l-5.9 2.1L12 19.4l-2.1-6.1L4 11.2l5.9-2.1zM19 3v3M17.5 4.5h3M5 18v2M4 19h2', 'stroke'],
     sort: ['0 0 24 24', 'M7 4v16M3 16l4 4 4-4M17 20V4M13 8l4-4 4 4', 'stroke'],
     fold: ['0 0 24 24', 'M7 15l5 5 5-5M7 9l5-5 5 5', 'stroke'],
     out: ['0 0 24 24', 'M7 17L17 7M8 7h9v9', 'stroke'],
@@ -1175,7 +1178,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   const PANES = {
     l: [['files', 'doc', 'Files', 'Ctrl+Shift+L'], ['know', 'know', 'Knowledge'],
       ['search', 'search', 'Search', 'Ctrl+Shift+F'], ['marks', 'mark', 'Bookmarks']],
-    r: [['page', 'sliders', 'Page'], ['out', 'out', 'Outgoing links'],
+    r: [['page', 'sliders', 'Sharing'], ['out', 'out', 'Outgoing links'],
       ['back', 'back', 'Backlinks'], ['outline', 'list', 'Outline'],
       ['comments', 'comment', 'Comments'], ['hist', 'hist', 'History']],
   };
@@ -1373,7 +1376,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
 
   {
     const chip = $('errchip');
-    chip.title = 'Show the error in the Page tab';
+    chip.title = 'Show the error in the Sharing tab';
     const sync = () => {
       const c = $('cerr');
       const t = c && c.className === 'err' ? c.textContent.trim() : '';
@@ -3062,6 +3065,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     p.title = v && !tool
       ? (shown !== v ? shown + ' (' + v + ')' : shown) + ' · ' + docTypeLabel(pkind.value)
       : '';
+    if (typeof aiContextChanged === 'function') aiContextChanged();
   }
   pname.addEventListener('input', paintPath);
   pkind.addEventListener('change', paintPath);
@@ -3874,6 +3878,11 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   let paletteOpen = () => {};
 
   ribbonAdd({ id: 'brief', icon: 'cal', name: "Today's page", run: (ev) => openBrief(ev) });
+  ribbonAdd({ id: 'browser', icon: 'globe', name: 'Browser', run: async () => {
+    await browseIn();
+    const i = focusG && focusG.fhead && focusG.fhead.querySelector('.fhin');
+    if (i) i.focus();
+  } });
   ribbonAdd({ id: 'forum', icon: 'forum', name: 'Forum', run: () => toolOpen('forum'), when: forumShown });
   syncForumBtn();
   ribbonAdd({ id: 'inbox', icon: 'inbox', name: 'Inbox', run: () => toolOpen('inbox') });
@@ -6936,7 +6945,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     const sec = $('sharesec');
     if (sec && sec.scrollIntoView) sec.scrollIntoView({ block: 'nearest' });
   }
-  action({ id: 'know-share', name: 'Share memory', home: 'Right pane › Page',
+  action({ id: 'know-share', name: 'Share memory', home: 'Right pane › Sharing',
     when: () => mode === 'know' && !!current && knowFolder === null,
     run: () => knowShareOpen({ kind: 'kmem', path: current }) });
 
@@ -9886,7 +9895,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     st(on ? 'comments on for ' + name : 'comments off for ' + name);
     rpSoon();
   };
-  clickAction('cmton', 'Comments on this page', 'Right pane › Page');
+  clickAction('cmton', 'Comments on this page', 'Right pane › Sharing');
 
 
   const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
@@ -10665,11 +10674,11 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     if (j) { await knowLoad(h); loadPerms(); }
   }
   $('aclopen').onclick = () => aclOpen();
-  clickAction('share-private', 'Make private', 'Right pane › Page');
-  clickAction('share-shared', 'Share over Urbit', 'Right pane › Page');
-  clickAction('share-clearweb', 'Publish to the clearweb', 'Right pane › Page');
-  clickAction('shsens', 'Mark sensitive', 'Right pane › Page');
-  clickAction('aclopen', 'Manage groups', 'Right pane › Page');
+  clickAction('share-private', 'Make private', 'Right pane › Sharing');
+  clickAction('share-shared', 'Share over Urbit', 'Right pane › Sharing');
+  clickAction('share-clearweb', 'Publish to the clearweb', 'Right pane › Sharing');
+  clickAction('shsens', 'Mark sensitive', 'Right pane › Sharing');
+  clickAction('aclopen', 'Manage groups', 'Right pane › Sharing');
 
 // ── src/67-perms.js ───────────────────────────────────────────────────────
   let permGroups = [];
@@ -12124,7 +12133,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
         host.appendChild(row);
       }
     }
-    if (!any) note('nothing is published. Share a page from its Page tab and it shows here.');
+    if (!any) note('nothing is published. Share a page from its Sharing tab and it shows here.');
   }
   action({ id: 'published', name: 'Published pages', home: 'Ribbon › Access & groups',
     run: async () => { await aclOpen(); $('aclpub').scrollIntoView({ block: 'start' }); } });
@@ -12245,7 +12254,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     if (!grants.length) {
       const e = document.createElement('span');
       e.className = 'aclnote';
-      e.textContent = 'Nothing shared with this group yet. Share a page from its Page tab, or grant one below.';
+      e.textContent = 'Nothing shared with this group yet. Share a page from its Sharing tab, or grant one below.';
       list.appendChild(e);
     }
     for (const gr of grants) {
@@ -12521,7 +12530,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   function renderComments(total, {
     host = $('cmlist'), items = inbox, sum = $('cmsum'), reload = () => loadComments(true),
     empty = 'No comments. They are opt-in per page: switch them on in a '
-      + 'page\'s Page tab.',
+      + 'page\'s Sharing tab.',
     pageLink = true,
   } = {}) {
     if (!host) return;
@@ -12589,6 +12598,24 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   let held = [];
   let acts = [];
   const ago = (ms) => new Date(ms).toLocaleString();
+
+  function isSelfCommentActivity(a) {
+    if (!a) return false;
+    const who = typeof a.who === 'string' ? a.who.trim().toLowerCase() : '';
+    if (!who) return false;
+    const host = typeof a.host === 'string' ? a.host.trim().toLowerCase() : '';
+    const self = typeof ourShip === 'string' ? ourShip.trim().toLowerCase() : '';
+    if (a.kind === 'comment' || a.kind === 'reply') {
+      return (!!self && who === self) || (!!host && who === host);
+    }
+    if (a.kind === 'remote') {
+      return !!self && who === self;
+    }
+    return false;
+  }
+  function filterActivity(items) {
+    return (Array.isArray(items) ? items : []).filter((a) => !isSelfCommentActivity(a));
+  }
 
   function ibShow(tab, { fetchCm = true } = {}) {
     ibTab = tab;
@@ -12661,7 +12688,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     host.className = '';
     if (!held.length) {
       ibEmpty(host, 'Nothing held. Comet comments wait here when a page\'s comet '
-        + 'comments are set to held in its Page tab.');
+        + 'comments are set to held in its Sharing tab.');
       return;
     }
     const grid = document.createElement('div');
@@ -12754,7 +12781,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     try {
       const [r] = await Promise.all([busyFetch(api + '/notify'), loadAsks()]);
       if (!r.ok) { st('activity failed' + await errText(r), false); return false; }
-      acts = (await r.json()).items || [];
+      acts = filterActivity((await r.json()).items || []);
     } catch { st('activity failed', false); return false; }
     renderActivity();
     return true;
@@ -12812,7 +12839,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
         if (gen !== cmGen) return;
         if (d && Array.isArray(d.held) && Array.isArray(d.items)) {
           held = d.held;
-          acts = d.items;
+          acts = filterActivity(d.items);
           if (d.asks) {
             askPend = d.asks.pending || [];
             askSent = d.asks.sent || [];
@@ -13352,7 +13379,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     $('rpcmbody').disabled = off;
     $('rpcmpost').disabled = off;
     $('rpcmnote').textContent = cmtFor === current && cmtOn === false
-      ? 'Comments are off for this page. Switch them on in the Page tab.' : '';
+      ? 'Comments are off for this page. Switch them on in the Sharing tab.' : '';
   }
   $('rpcmpost').onclick = async () => {
     const page = current;
@@ -14944,6 +14971,175 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   clickAction('knew', 'New memory', 'Knowledge toolbar', undefined, knowShown);
   clickAction('ktidy', 'Tidy memories', 'Knowledge toolbar', undefined, knowShown);
   clickAction('ktrash', 'Memory trash', 'Knowledge toolbar', undefined, knowShown);
+
+// ── src/95a-ai.js ─────────────────────────────────────────────────────────
+  var aiLoad = null, aiCtrl = null, aiMountP = null, aiTimer = 0;
+
+  const aiFab = document.createElement('button');
+  aiFab.type = 'button';
+  aiFab.id = 'aichat-fab';
+  aiFab.className = 'aichat-fab';
+  aiFab.dataset.action = 'aichat';
+  aiFab.setAttribute('aria-controls', 'aichat-panel');
+  aiFab.setAttribute('aria-expanded', 'false');
+  aiFab.title = 'AI chat (Ctrl+Shift+A)';
+  aiFab.setAttribute('aria-label', 'AI chat (Ctrl+Shift+A)');
+  aiFab.innerHTML = ico('ai') + '<span class="aichat-fab-lbl">AI</span>';
+  document.body.append(aiFab);
+
+  function aiReady() {
+    if (window.LatAi) return Promise.resolve(window.LatAi);
+    return aiLoad || (aiLoad = new Promise((ok, no) => {
+      const s = document.createElement('script');
+      const fail = () => { aiLoad = null; s.remove(); no(); };
+      s.src = '/apps/lattice/app/ai.js?h=' + AI_H;
+      s.onload = () => (window.LatAi ? ok(window.LatAi) : fail());
+      s.onerror = fail;
+      document.head.append(s);
+    }));
+  }
+
+  function aiDocContext(opts) {
+    const tabId = activeTab && activeTab.id ? String(activeTab.id) : '';
+    if (!docFront())
+      return { hasDoc: false, mode: 'tool', tabId, path: '', title: activeTab ? TAB_KINDS[activeTab.kind].label(activeTab) : '', kind: '', content: '', rawContent: '', editable: false, editableReason: 'Switch to a document tab to apply edits' };
+    if (curFolder !== null)
+      return { hasDoc: false, mode: 'folder', tabId, path: curFolder, title: displayPath(curFolder), kind: 'folder', content: '', rawContent: '', editable: false, editableReason: 'Open a document rather than a folder to apply edits' };
+    if (grubLoading)
+      return { hasDoc: false, mode: 'grub', tabId, path: grubPath || '', title: grubPath || '', kind: '', content: '', rawContent: '', editable: false, editableReason: 'Document is still loading' };
+    const kind = curKind || pkind.value || 'md';
+    const rich = richHere();
+    const visualRich = !!rich && !writerSourceOn() && (rich === 'fodt' || rich === 'fods');
+    if (opts && opts.sync && wrLive()) { try { writerSync(); } catch {} }
+    const raw = src ? src.value : '';
+    let content = raw;
+    if (visualRich) {
+      const lib = richLib(rich);
+      if (lib && lib.extract && typeof lib.extract.text === 'function') {
+        try { content = lib.extract.text(raw) || ''; } catch { content = ''; }
+      } else {
+        content = raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      }
+    }
+    const isKnow = mode === 'know', isGrub = !!grubPath;
+    const path = isGrub ? grubPath : (current || (pname.value || '').trim() || '');
+    const title = isGrub ? grubLabel(grubPath, grubShip)
+      : isKnow ? (path || 'Untitled memory')
+      : (path ? displayLeaf(path) : ('Untitled ' + docType(kind).name.split(' / ')[0]));
+    let editable = true, editableReason = '';
+    if (viewingRev !== null) { editable = false; editableReason = 'Viewing a historical revision (read-only)'; }
+    else if (src && src.readOnly) { editable = false; editableReason = grubShip ? 'Shared document is read-only' : 'Document is read-only'; }
+    else if (visualRich) { editable = false; editableReason = 'Visual ' + RICH[rich].ed + ' documents cannot be overwritten directly. Copy the edit or switch to XML source.'; }
+    else if (rich === 'geojson' && current === 'orrery/map' && keptKnown.get(current) !== false) { editable = false; editableReason = 'Orrery-managed map is read-only'; }
+    let selection = null;
+    if (editable && !visualRich && src && typeof src.selectionStart === 'number' && typeof src.selectionEnd === 'number') {
+      const a = Math.min(src.selectionStart, src.selectionEnd), b = Math.max(src.selectionStart, src.selectionEnd);
+      if (b > a) selection = { start: a, end: b, text: raw.slice(a, b) };
+    }
+    const sensUnknown = !isGrub && !isKnow && !!current && !sensKnown.has(current);
+    const sensitive = !!(current && sensKnown.get(current) === true)
+      || (isKnow && typeof knowFront === 'function' && knowFront(raw).meta.some(([k, v]) => k === 'sensitive' && /^(true|yes|1)$/i.test(v)));
+    return {
+      hasDoc: true, mode: isGrub ? 'grub' : isKnow ? 'know' : 'page', tabId,
+      path, title, kind, kindLabel: docTypeLabel(kind), content, rawContent: raw,
+      selection, editable, editableReason, isRich: visualRich, sensitive,
+      sensitiveUnknown: sensUnknown,
+      revision: isRev(curRev) ? curRev : null, ship: grubShip || null,
+    };
+  }
+
+  async function aiCheckSensitive(path) {
+    if (!path) return false;
+    if (sensKnown.has(path)) return sensKnown.get(path) === true;
+    const gen = sensGen;
+    try {
+      const r = await fetch(api + '/page-sensitive?name=' + encodeURIComponent(path));
+      if (!r.ok) return true;
+      const d = await r.json();
+      const on = !!(d && d.on === true);
+      if (gen === sensGen) sensKnown.set(path, on);
+      return on;
+    } catch {
+      return true;
+    }
+  }
+
+  function aiApplyEdit(proposedText, opts = {}) {
+    const ctx = aiDocContext({ sync: true });
+    if (!ctx.hasDoc || !ctx.editable) return { ok: false, error: ctx.editableReason || 'Document is read-only' };
+    const util = window.LatAi && window.LatAi._util;
+    if (!util || typeof util.applyTextEdit !== 'function') return { ok: false, error: 'AI editor helper unavailable' };
+    const sel = opts.selection || (src ? { start: src.selectionStart || 0, end: src.selectionEnd || 0 } : null);
+    const out = util.applyTextEdit(src.value, proposedText, opts.mode || 'replace', sel);
+    if (out.text === src.value) return { ok: true, text: out.text };
+    let fired = false;
+    const onIn = () => { fired = true; };
+    src.addEventListener('input', onIn, { once: true });
+    const applied = srcExec(() => {
+      src.setSelectionRange(0, src.value.length);
+      return document.execCommand(out.text ? 'insertText' : 'delete', false, out.text);
+    });
+    src.removeEventListener('input', onIn);
+    if (!applied || src.value !== out.text) { src.value = out.text; edited(); }
+    else if (!fired) edited();
+    try { src.setSelectionRange(out.selStart, out.selEnd); } catch {}
+    if (activeTab && activeTab.read) showPreview();
+    st(grubPath ? 'applied AI edit, Ctrl+S to save' : 'applied AI edit');
+    return { ok: true, text: src.value };
+  }
+
+  function aiContextChanged() {
+    if (!aiCtrl) return;
+    clearTimeout(aiTimer);
+    aiTimer = setTimeout(() => { if (aiCtrl) aiCtrl.notifyContext(); }, 80);
+  }
+
+  function aiEnsureMounted() {
+    if (aiCtrl) return Promise.resolve(aiCtrl);
+    if (!aiMountP) {
+      aiFab.disabled = true;
+      aiMountP = aiReady().then((lib) => {
+        if (!aiCtrl) {
+          aiCtrl = lib.mount({
+            getContext: aiDocContext, applyEdit: aiApplyEdit, askConfirm, st,
+            checkSensitive: aiCheckSensitive,
+            onOpenChange: (open) => {
+              aiFab.classList.toggle('is-open', !!open);
+              aiFab.setAttribute('aria-expanded', open ? 'true' : 'false');
+            },
+            focusTrigger: () => { if (aiFab.isConnected) aiFab.focus(); },
+          });
+        }
+        return aiCtrl;
+      }).catch((err) => {
+        aiMountP = null;
+        throw err;
+      }).finally(() => {
+        aiFab.disabled = false;
+      });
+    }
+    return aiMountP;
+  }
+
+  async function aiToggle(force) {
+    let ctrl;
+    try { ctrl = await aiEnsureMounted(); }
+    catch { st('ai.js did not load', false); return; }
+    if (force === true) ctrl.open();
+    else if (force === false) ctrl.close();
+    else ctrl.toggle();
+  }
+
+  aiFab.onclick = () => aiToggle();
+  action({ id: 'aichat', name: 'Toggle AI chat', home: 'Floating button', keys: 'Ctrl+Shift+A', run: () => aiToggle() });
+  src.addEventListener('input', aiContextChanged);
+  document.addEventListener('selectionchange', () => { if (document.activeElement === src) aiContextChanged(); });
+  window.addEventListener('keydown', (e) => {
+    if (e && (e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && typeof e.key === 'string' && e.key.toLowerCase() === 'a') {
+      e.preventDefault(); e.stopPropagation(); aiToggle();
+    }
+  }, true);
+  window.latAi = { toggle: aiToggle, getContext: aiDocContext };
 
 // ── src/95s-skills.js ─────────────────────────────────────────────────────
   const skWrap = document.createElement('div');

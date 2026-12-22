@@ -253,6 +253,7 @@
     p.title = v && !tool
       ? (shown !== v ? shown + ' (' + v + ')' : shown) + ' · ' + docTypeLabel(pkind.value)
       : '';
+    if (typeof aiContextChanged === 'function') aiContextChanged();
   }
   // every writer of the name goes through setOpen (20-state.js), which fires
   // 'input' on the field, and typing fires it natively

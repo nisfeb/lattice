@@ -98,7 +98,7 @@ try {
   const after = await p.evaluate(() => ({
     pages: document.querySelectorAll('#treelist a.pg[href*="name="]').length,
     stray: document.querySelectorAll('#treelist a.pg:not([href*="name="])').length,
-    sec: document.getElementById('treesec').textContent,
+    sec: (document.querySelector('#treesec > span') || document.getElementById('treesec')).textContent.trim(),
   }));
   check('a reload with a memory tab in front still paints the Files tree',
     after.pages > 0 && after.stray === 0 && after.sec === 'files', JSON.stringify(after));

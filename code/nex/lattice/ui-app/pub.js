@@ -2,6 +2,450 @@
 (function () {
 'use strict';
 
+// ── pub/s3.mjs ─────────────────────────────────────────────────────────
+
+const S3_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+let _s3Enc = null;
+function s3EncodeUtf8(str) {
+  if (!_s3Enc && typeof TextEncoder === 'function') _s3Enc = new TextEncoder();
+  if (_s3Enc) return _s3Enc.encode(String(str));
+  const s = unescape(encodeURIComponent(String(str)));
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
+}
+const s3Bytes = (v) => (v instanceof Uint8Array ? v : s3EncodeUtf8(v));
+const s3Hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+const s3Str = (v) => (typeof v === 'string' ? v.trim() : '');
+
+function s3Sha256(input) {
+  const msg = s3Bytes(input);
+  const len = msg.length;
+  const blocks = Math.ceil((len + 9) / 64);
+  const buf = new Uint8Array(blocks * 64);
+  buf.set(msg);
+  buf[len] = 0x80;
+  const dv = new DataView(buf.buffer);
+  const hi = Math.floor(len / 0x20000000);
+  const lo = (len << 3) >>> 0;
+  dv.setUint32(buf.length - 8, hi, false);
+  dv.setUint32(buf.length - 4, lo, false);
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  for (let off = 0; off < buf.length; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + S3_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  const out = new Uint8Array(32);
+  const odv = new DataView(out.buffer);
+  odv.setUint32(0, h0, false); odv.setUint32(4, h1, false);
+  odv.setUint32(8, h2, false); odv.setUint32(12, h3, false);
+  odv.setUint32(16, h4, false); odv.setUint32(20, h5, false);
+  odv.setUint32(24, h6, false); odv.setUint32(28, h7, false);
+  return out;
+}
+
+function s3Hmac(key, data) {
+  let k = s3Bytes(key);
+  if (k.length > 64) k = s3Sha256(k);
+  const pad = new Uint8Array(64);
+  pad.set(k);
+  const ipad = new Uint8Array(64), opad = new Uint8Array(64);
+  for (let i = 0; i < 64; i++) { ipad[i] = pad[i] ^ 0x36; opad[i] = pad[i] ^ 0x5c; }
+  const d = s3Bytes(data);
+  const inner = new Uint8Array(64 + d.length);
+  inner.set(ipad); inner.set(d, 64);
+  const ih = s3Sha256(inner);
+  const outer = new Uint8Array(96);
+  outer.set(opad); outer.set(ih, 64);
+  return s3Sha256(outer);
+}
+
+function s3UriEnc(s) {
+  const bytes = s3EncodeUtf8(s);
+  let out = '';
+  for (const c of bytes) {
+    if ((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39)
+      || c === 0x2d || c === 0x5f || c === 0x2e || c === 0x7e) {
+      out += String.fromCharCode(c);
+    } else {
+      out += '%' + c.toString(16).toUpperCase().padStart(2, '0');
+    }
+  }
+  return out;
+}
+
+function s3EncPath(k) {
+  return String(k).split('/').map(s3UriEnc).join('/');
+}
+
+function parseS3Creds(body) {
+  if (!body || typeof body !== 'object') return null;
+  const inner = (body['storage-update'] && body['storage-update'].credentials)
+    || body.credentials || body;
+  if (!inner || typeof inner !== 'object') return null;
+  return {
+    endpoint: s3Str(inner.endpoint),
+    accessKeyId: s3Str(inner['access-key-id'] || inner.accessKeyId),
+    secretAccessKey: s3Str(inner['secret-access-key'] || inner.secretAccessKey),
+  };
+}
+
+function parseS3Config(body) {
+  if (!body || typeof body !== 'object') return null;
+  const inner = (body['storage-update'] && body['storage-update'].configuration)
+    || body.configuration || body;
+  if (!inner || typeof inner !== 'object') return null;
+  return {
+    bucket: s3Str(inner['current-bucket'] || inner.currentBucket),
+    region: s3Str(inner.region) || 'us-east-1',
+    publicUrlBase: s3Str(inner['public-url-base'] || inner.publicUrlBase),
+    service: s3Str(inner.service),
+  };
+}
+
+function isS3Ready(creds, cfg) {
+  return !!(creds && cfg && creds.endpoint && creds.accessKeyId && creds.secretAccessKey && cfg.bucket);
+}
+
+function s3PrefixEndpoint(ep) {
+  const t = s3Str(ep).replace(/\/+$/, '');
+  return /^https?:\/\//i.test(t) ? t : 'https://' + t;
+}
+
+async function loadS3Config(fetchFn) {
+  const fn = typeof fetchFn === 'function' ? fetchFn : (typeof fetch === 'function' ? fetch : null);
+  if (!fn) return { ok: false, reason: 'network' };
+  try {
+    const [cr, cf] = await Promise.all([
+      fn('/~/scry/storage/credentials.json', { credentials: 'same-origin' }),
+      fn('/~/scry/storage/configuration.json', { credentials: 'same-origin' }),
+    ]);
+    if (cr.status === 401 || cr.status === 403 || cf.status === 401 || cf.status === 403) {
+      return { ok: false, reason: 'auth' };
+    }
+    if (!cr.ok || !cf.ok) return { ok: false, reason: 'unconfigured' };
+    const creds = parseS3Creds(await cr.json());
+    const cfg = parseS3Config(await cf.json());
+    if (!isS3Ready(creds, cfg)) return { ok: false, reason: 'unconfigured' };
+    return { ok: true, creds, cfg };
+  } catch {
+    return { ok: false, reason: 'network' };
+  }
+}
+
+const PUB_S3_MIME = {
+  mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', oga: 'audio/ogg',
+  opus: 'audio/opus', flac: 'audio/flac', m4a: 'audio/mp4', aac: 'audio/aac',
+  weba: 'audio/webm',
+  mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', ogv: 'video/ogg',
+  mov: 'video/quicktime',
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+  webp: 'image/webp', avif: 'image/avif', bmp: 'image/bmp',
+};
+
+const PUB_S3_AUDIO_EXT = new Set(['mp3', 'wav', 'ogg', 'oga', 'opus', 'flac', 'm4a', 'aac', 'weba']);
+const PUB_S3_VIDEO_EXT = new Set(['mp4', 'm4v', 'webm', 'ogv', 'mov']);
+const PUB_S3_IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp']);
+
+function pubS3Ext(name) {
+  const s = String(name || '');
+  const leaf = s.slice(s.lastIndexOf('/') + 1);
+  const dot = leaf.lastIndexOf('.');
+  return dot > 0 ? leaf.slice(dot + 1).toLowerCase() : '';
+}
+
+function pubS3MediaKind(ext, mime = '') {
+  const e = String(ext || '').toLowerCase();
+  if (PUB_S3_AUDIO_EXT.has(e)) return 'audio';
+  if (PUB_S3_VIDEO_EXT.has(e)) return 'video';
+  if (PUB_S3_IMAGE_EXT.has(e)) return 'image';
+  const m = String(mime || '').split(';')[0].trim().toLowerCase();
+  if (m === 'image/svg+xml') return 'file';
+  if (m.startsWith('audio/')) return 'audio';
+  if (m.startsWith('video/')) return 'video';
+  if (m.startsWith('image/')) return 'image';
+  return 'file';
+}
+
+function pubS3MimeOf(filename, fileType) {
+  let t = String(fileType || '').split(';')[0].trim().toLowerCase();
+  if (t === 'audio/mp3') t = 'audio/mpeg';
+  if (t && t !== 'application/octet-stream') return t;
+  return PUB_S3_MIME[pubS3Ext(filename)] || 'application/octet-stream';
+}
+
+function buildS3UploadKey(filename, mime, randomBytesFn) {
+  const ok = (x) => (/^[a-z0-9]{1,8}$/.test(x) ? x : '');
+  const baseMime = String(mime || '').split(';')[0].trim().toLowerCase();
+  let ext = ok(pubS3Ext(filename));
+  if (!ext) {
+    if (baseMime === 'audio/mp4') ext = 'm4a';
+    else if (baseMime === 'audio/webm') ext = 'weba';
+    else if (baseMime === 'audio/ogg') ext = 'ogg';
+    else if (baseMime === 'audio/mpeg') ext = 'mp3';
+    else if (baseMime === 'audio/wav') ext = 'wav';
+    else {
+      const sub = baseMime.split('/')[1] || '';
+      ext = ok(sub);
+    }
+  }
+  const rnd = new Uint8Array(16);
+  if (typeof randomBytesFn === 'function') {
+    randomBytesFn(rnd);
+  } else if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(rnd);
+  } else {
+    throw new Error('Secure random generator unavailable for S3 upload key');
+  }
+  const id = s3Hex(rnd);
+  return 'lattice/' + (ext ? id + '.' + ext : id);
+}
+
+function presignS3Put({ creds, cfg, key, contentType, now }) {
+  const endpoint = s3PrefixEndpoint(creds.endpoint);
+  const baseUrl = endpoint + '/' + s3UriEnc(cfg.bucket) + '/' + s3EncPath(key);
+  const parsed = new URL(baseUrl);
+  const host = parsed.host;
+  const canonicalUri = parsed.pathname;
+  const d = now || new Date();
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const dateStamp = '' + d.getUTCFullYear() + pad2(d.getUTCMonth() + 1) + pad2(d.getUTCDate());
+  const amzDate = dateStamp + 'T' + pad2(d.getUTCHours()) + pad2(d.getUTCMinutes()) + pad2(d.getUTCSeconds()) + 'Z';
+  const region = cfg.region || 'us-east-1';
+  const isDO = host.toLowerCase().includes('digitaloceanspaces.com');
+  const extra = isDO ? {
+    'cache-control': 'public, max-age=3600',
+    'content-type': contentType,
+    'x-amz-acl': 'public-read',
+  } : {};
+  const signedNames = ['host', ...Object.keys(extra)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const signedHeaders = signedNames.join(';');
+  const scope = dateStamp + '/' + region + '/s3/aws4_request';
+  const credential = creds.accessKeyId + '/' + scope;
+  const qEntries = [
+    ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
+    ['X-Amz-Credential', credential],
+    ['X-Amz-Date', amzDate],
+    ['X-Amz-Expires', '3600'],
+    ['X-Amz-SignedHeaders', signedHeaders],
+  ].map(([k, v]) => [s3UriEnc(k), s3UriEnc(v)])
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const canonicalQuery = qEntries.map(([k, v]) => k + '=' + v).join('&');
+  const canonicalHeaders = signedNames.map((n) => n + ':' + (n === 'host' ? host : extra[n]).trim() + '\n').join('');
+  const canonicalRequest = 'PUT\n' + canonicalUri + '\n' + canonicalQuery + '\n'
+    + canonicalHeaders + '\n' + signedHeaders + '\nUNSIGNED-PAYLOAD';
+  const stringToSign = 'AWS4-HMAC-SHA256\n' + amzDate + '\n' + scope + '\n' + s3Hex(s3Sha256(canonicalRequest));
+  const kDate = s3Hmac('AWS4' + creds.secretAccessKey, dateStamp);
+  const kRegion = s3Hmac(kDate, region);
+  const kService = s3Hmac(kRegion, 's3');
+  const kSigning = s3Hmac(kService, 'aws4_request');
+  const sig = s3Hex(s3Hmac(kSigning, stringToSign));
+  const headers = { 'Content-Type': contentType };
+  if (isDO) {
+    headers['Cache-Control'] = extra['cache-control'];
+    headers['x-amz-acl'] = extra['x-amz-acl'];
+  }
+  const base = s3Str(cfg.publicUrlBase).replace(/\/+$/, '');
+  const enc = s3EncPath(key);
+  const publicUrl = base ? base + '/' + enc : endpoint + '/' + s3UriEnc(cfg.bucket) + '/' + enc;
+  return {
+    url: baseUrl + '?' + canonicalQuery + '&X-Amz-Signature=' + sig,
+    headers,
+    publicUrl,
+  };
+}
+
+const PUB_S3_MAX_BYTES = 500 * 1024 * 1024;
+
+function pubS3TimeoutMs(size) {
+  const n = typeof size === 'number' && Number.isFinite(size) && size > 0 ? size : 0;
+  return Math.min(14400000, Math.max(120000, Math.ceil(n / 25600) * 1000));
+}
+
+async function uploadBlobToS3(blob, filename, s3cfg, opts = {}) {
+  const fetchFn = typeof opts.fetchFn === 'function' ? opts.fetchFn : (typeof fetch === 'function' ? fetch : null);
+  if (!fetchFn) throw new Error('Network fetch is unavailable in this environment.');
+  if (!s3cfg || !isS3Ready(s3cfg.creds, s3cfg.cfg)) {
+    throw new Error('S3 storage is not configured on this ship (%storage).');
+  }
+  const endpoint = s3PrefixEndpoint(s3cfg.creds.endpoint);
+  const pageProto = opts.pageProtocol || (typeof location !== 'undefined' && location.protocol) || '';
+  if (pageProto === 'https:' && /^http:\/\//i.test(endpoint)) {
+    throw new Error('S3 endpoint uses plain HTTP while this page is HTTPS (blocked by browser mixed-content rules).');
+  }
+  const size = blob && typeof blob.size === 'number' ? blob.size : null;
+  if (size !== null && size > PUB_S3_MAX_BYTES) {
+    throw new Error('File exceeds the 500 MB upload limit.');
+  }
+  const contentType = pubS3MimeOf(filename, opts.contentType || (blob && blob.type));
+  const key = buildS3UploadKey(filename, contentType, opts.randomBytesFn);
+  const req = presignS3Put({ creds: s3cfg.creds, cfg: s3cfg.cfg, key, contentType, now: opts.now });
+  const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timedOut = false;
+  const onExternalAbort = () => { if (ctl) ctl.abort(); };
+  if (opts.signal && ctl) {
+    if (opts.signal.aborted) {
+      const err = new Error('Upload cancelled.');
+      err.name = 'AbortError';
+      throw err;
+    }
+    opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const timer = ctl ? setTimeout(() => { timedOut = true; ctl.abort(); }, pubS3TimeoutMs(size)) : 0;
+  let r;
+  try {
+    r = await fetchFn(req.url, {
+      method: 'PUT',
+      headers: req.headers,
+      body: blob,
+      signal: ctl ? ctl.signal : undefined,
+    });
+  } catch (e) {
+    if (e && e.name === 'AbortError') {
+      if (opts.signal && opts.signal.aborted && !timedOut) {
+        const err = new Error('Upload cancelled.');
+        err.name = 'AbortError';
+        throw err;
+      }
+      throw new Error('S3 upload timed out.');
+    }
+    throw new Error('S3 upload failed (network or CORS).');
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (opts.signal && ctl) opts.signal.removeEventListener('abort', onExternalAbort);
+  }
+  if (!r.ok) {
+    let detail = '';
+    try { detail = (await r.text()).trim().slice(0, 160); } catch {}
+    if (r.status === 413 || /quota|limit|too large/i.test(detail)) {
+      throw new Error('S3 storage quota or size limit exceeded (HTTP ' + r.status + ').');
+    }
+    if (r.status === 401 || r.status === 403) {
+      const hint = /RequestTimeTooSkewed/i.test(detail)
+        ? ' (check your device clock)'
+        : /SignatureDoesNotMatch/i.test(detail)
+        ? ' (check S3 credentials or CORS)'
+        : ' (check S3 credentials, clock skew, or bucket CORS)';
+      throw new Error('S3 storage rejected the upload (HTTP ' + r.status + ')' + hint + '.');
+    }
+    throw new Error('S3 upload failed (HTTP ' + r.status + ').');
+  }
+  const ext = pubS3Ext(key);
+  return {
+    url: req.publicUrl,
+    key,
+    ext,
+    contentType,
+    size,
+    mediaKind: pubS3MediaKind(ext, contentType),
+  };
+}
+
+const RECORDING_CANDIDATES = [
+  { mimeType: 'audio/mp4;codecs=mp4a.40.2', contentType: 'audio/mp4', ext: 'm4a', label: 'M4A (AAC)' },
+  { mimeType: 'audio/mp4', contentType: 'audio/mp4', ext: 'm4a', label: 'M4A' },
+  { mimeType: 'audio/webm;codecs=opus', contentType: 'audio/webm', ext: 'weba', label: 'WebM Audio (Opus)' },
+  { mimeType: 'audio/ogg;codecs=opus', contentType: 'audio/ogg', ext: 'ogg', label: 'OGG (Opus)' },
+  { mimeType: 'audio/webm', contentType: 'audio/webm', ext: 'weba', label: 'WebM Audio' },
+  { mimeType: 'audio/ogg', contentType: 'audio/ogg', ext: 'ogg', label: 'OGG Audio' },
+];
+
+function chooseRecordingFormat(MediaRecorderCtor) {
+  if (MediaRecorderCtor && typeof MediaRecorderCtor.isTypeSupported === 'function') {
+    for (const c of RECORDING_CANDIDATES) {
+      try {
+        if (MediaRecorderCtor.isTypeSupported(c.mimeType)) return { ...c };
+      } catch {}
+    }
+  }
+  return { mimeType: '', contentType: 'audio/webm', ext: 'weba', label: 'Audio' };
+}
+
+function formatFromMime(actualMime, fallback) {
+  const raw = String(actualMime || '').trim().toLowerCase();
+  const base = raw.split(';')[0].trim();
+  if (base) {
+    const exact = RECORDING_CANDIDATES.find((c) => c.mimeType === raw);
+    if (exact) return { ...exact };
+    if (base === 'audio/mp4' || base === 'video/mp4') {
+      return { mimeType: actualMime, contentType: 'audio/mp4', ext: 'm4a', label: 'M4A' };
+    }
+    if (base === 'audio/ogg' || base === 'application/ogg') {
+      return { mimeType: actualMime, contentType: 'audio/ogg', ext: 'ogg', label: 'OGG Audio' };
+    }
+    if (base === 'audio/webm' || base === 'video/webm') {
+      return { mimeType: actualMime, contentType: 'audio/webm', ext: 'weba', label: 'WebM Audio' };
+    }
+    if (base === 'audio/wav' || base === 'audio/wave' || base === 'audio/x-wav') {
+      return { mimeType: actualMime, contentType: 'audio/wav', ext: 'wav', label: 'WAV Audio' };
+    }
+    if (base === 'audio/mpeg' || base === 'audio/mp3') {
+      return { mimeType: actualMime, contentType: 'audio/mpeg', ext: 'mp3', label: 'MP3 Audio' };
+    }
+  }
+  return fallback ? { ...fallback } : { mimeType: '', contentType: 'audio/webm', ext: 'weba', label: 'Audio' };
+}
+
+function formatDuration(totalSeconds) {
+  const sec = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+function formatFileSize(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return '';
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1).replace(/\.0$/, '') + ' KB';
+  if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1).replace(/\.0$/, '') + ' MB';
+  return (n / (1024 * 1024 * 1024)).toFixed(2).replace(/\.?0+$/, '') + ' GB';
+}
+
+function recordingFilename(title, ext = 'weba') {
+  const stem = String(title || '')
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48) || 'podcast-episode';
+  const cleanExt = /^[a-z0-9]{1,6}$/.test(String(ext || '').toLowerCase())
+    ? String(ext).toLowerCase()
+    : 'weba';
+  return `${stem}.${cleanExt}`;
+}
+
 // ── pub/core.mjs ───────────────────────────────────────────────────────
 
 const AUDIO_EXTS = new Set(['mp3', 'm4a', 'wav', 'ogg', 'oga', 'flac', 'opus', 'aac', 'weba']);
@@ -817,11 +1261,107 @@ function searchCatalog({
   };
 }
 
+const PAYWALL_MAX_SATS = 2100000000;
+const PAYWALL_MAX_CENTS = 10000000;
+const PAYWALL_MAX_TEASER = 600;
+
+function normalizePaywall(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return { enabled: false, amount: 0, currency: 'sats', teaser: '', unlocks: 0 };
+  }
+  const currency = raw.currency === 'usd' ? 'usd' : 'sats';
+  const amtNum = Number(raw.amount);
+  const amount = Number.isFinite(amtNum) && amtNum > 0 ? Math.floor(amtNum) : 0;
+  const enabled = Boolean(raw.enabled) && amount > 0;
+  const teaser = String(raw.teaser || '').trim().slice(0, PAYWALL_MAX_TEASER);
+  const unlocks = Number.isFinite(Number(raw.unlocks)) && Number(raw.unlocks) > 0
+    ? Math.floor(Number(raw.unlocks))
+    : 0;
+  return { enabled, amount, currency, teaser, unlocks };
+}
+
+function formatPaywallPrice(pw) {
+  if (!pw || !pw.amount) return '';
+  if (pw.currency === 'usd') {
+    const dollars = Math.floor(pw.amount / 100);
+    const cents = String(pw.amount % 100).padStart(2, '0');
+    return `$${dollars.toLocaleString('en-US')}.${cents}`;
+  }
+  return `${Math.floor(pw.amount).toLocaleString('en-US')} sats`;
+}
+
+function parsePaywallAmountInput(raw, currency) {
+  let s = String(raw || '').trim();
+  if (!s) return 0;
+  if (currency === 'usd') {
+    if (s.startsWith('$')) s = s.slice(1).trim();
+    if (!/^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?$/.test(s)) return NaN;
+    const clean = s.replace(/,/g, '');
+    const [whole, frac = ''] = clean.split('.');
+    return Number(whole) * 100 + Number(frac.padEnd(2, '0'));
+  }
+  if (!/^(?:\d{1,3}(?:,\d{3})+|\d+)$/.test(s)) return NaN;
+  return Number(s.replace(/,/g, ''));
+}
+
+function formatPaywallAmountInput(amount, currency) {
+  const n = Math.floor(Number(amount) || 0);
+  if (n <= 0) return '';
+  if (currency === 'usd') {
+    return `${Math.floor(n / 100)}.${String(n % 100).padStart(2, '0')}`;
+  }
+  return String(n);
+}
+
+function utf8ByteLength(s) {
+  const str = String(s || '');
+  if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(str).length;
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const cp = str.codePointAt(i);
+    if (cp > 0xffff) i++;
+    bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+  }
+  return bytes;
+}
+
+function validatePaywallDraft({ enabled, amount, currency, teaser }) {
+  const cur = currency === 'usd' ? 'usd' : 'sats';
+  const ts = String(teaser || '').trim();
+  if (utf8ByteLength(ts) > PAYWALL_MAX_TEASER) {
+    return { ok: false, error: `Paywall teaser must be ${PAYWALL_MAX_TEASER} UTF-8 bytes or fewer.` };
+  }
+  if (!enabled) {
+    return { ok: true, config: { enabled: false, amount: 0, currency: cur, teaser: ts } };
+  }
+  if (!Number.isInteger(amount) || amount <= 0) {
+    return { ok: false, error: cur === 'usd' ? 'Enter a valid USD price (e.g. 5.00).' : 'Enter a positive price in sats (e.g. 5000).' };
+  }
+  const cap = cur === 'usd' ? PAYWALL_MAX_CENTS : PAYWALL_MAX_SATS;
+  if (amount > cap) {
+    return { ok: false, error: 'Paywall price exceeds the maximum allowed amount.' };
+  }
+  return { ok: true, config: { enabled: true, amount, currency: cur, teaser: ts } };
+}
+
+function paywallChanged(next, prev) {
+  const a = normalizePaywall(next);
+  const b = normalizePaywall(prev);
+  return a.enabled !== b.enabled || a.amount !== b.amount || a.currency !== b.currency || a.teaser !== b.teaser;
+}
+
 async function publishPostWorkflow(apiClient, opts) {
   const title = String(opts.title || '').trim();
   const body = String(opts.body || '').trim();
   if (!title) throw new Error('Add a title before publishing.');
   if (!body) throw new Error('Write something in your post before publishing.');
+
+  let pwConfig = null;
+  if (opts.paywall && typeof opts.paywall === 'object') {
+    const pv = validatePaywallDraft(opts.paywall);
+    if (!pv.ok) throw new Error(pv.error);
+    pwConfig = pv.config;
+  }
 
   let basePath = '';
   if (opts.isNew) {
@@ -845,7 +1385,29 @@ async function publishPostWorkflow(apiClient, opts) {
   const visibility = ['clearweb', 'shared', 'private'].includes(opts.visibility)
     ? opts.visibility
     : 'private';
+  const prevVis = ['clearweb', 'shared', 'private'].includes(opts.initialVisibility)
+    ? opts.initialVisibility
+    : (opts.isNew ? 'private' : visibility);
+  const prevPw = normalizePaywall(opts.initialPaywall);
   const pageType = opts.type === 'gmi' ? 'gmi' : 'md';
+
+  const preArmPaywall = Boolean(
+    !opts.isNew &&
+    pwConfig &&
+    pwConfig.enabled &&
+    !prevPw.enabled &&
+    prevVis !== 'private' &&
+    apiClient.setPaywall,
+  );
+  if (preArmPaywall) {
+    const preRes = await apiClient.setPaywall({ name: basePath, paywall: pwConfig }).catch((e) => ({
+      ok: false,
+      error: String(e && e.message ? e.message : e),
+    }));
+    if (!preRes || !preRes.ok) {
+      throw new Error(`Could not enable Bitcoin paywall before saving: ${(preRes && preRes.error) || 'request failed'}`);
+    }
+  }
 
   let finalPath = basePath;
   let saveResult = null;
@@ -888,6 +1450,38 @@ async function publishPostWorkflow(apiClient, opts) {
 
   const savedRev = saveResult && typeof saveResult.rev === 'number' ? saveResult.rev : 0;
 
+  let paywallWarning = '';
+  let paywallSynced = preArmPaywall;
+  const movingToPublic = prevVis === 'private' && visibility !== 'private';
+  const shouldSetPaywall = Boolean(
+    !preArmPaywall &&
+    pwConfig &&
+    apiClient.setPaywall &&
+    ((opts.isNew && pwConfig.enabled) || (pwConfig.enabled && movingToPublic) || paywallChanged(pwConfig, prevPw)),
+  );
+  if (shouldSetPaywall) {
+    const pwRes = await apiClient.setPaywall({ name: finalPath, paywall: pwConfig }).catch((e) => ({
+      ok: false,
+      error: String(e && e.message ? e.message : e),
+    }));
+    if (pwRes && pwRes.ok) {
+      paywallSynced = true;
+    } else {
+      paywallWarning = (pwRes && pwRes.error) || 'Could not update Bitcoin paywall setting.';
+    }
+  }
+
+  if (paywallWarning && pwConfig && pwConfig.enabled) {
+    const msg = opts.isNew
+      ? `Post saved as draft, but Bitcoin paywall failed: ${paywallWarning}`
+      : `Post body saved, but Bitcoin paywall failed: ${paywallWarning}`;
+    const err = new Error(msg);
+    err.saved = true;
+    err.savedPath = finalPath;
+    err.savedRev = savedRev;
+    throw err;
+  }
+
   const shareRes = await apiClient.setShare({ name: finalPath, mode: visibility });
   if (!shareRes.ok) {
     const err = new Error(shareRes.error || `Post saved, but visibility update failed (${shareRes.status})`);
@@ -919,6 +1513,9 @@ async function publishPostWorkflow(apiClient, opts) {
     visibility,
     rev: savedRev,
     markdown: md,
+    paywall: paywallWarning ? null : (pwConfig ? normalizePaywall(pwConfig) : null),
+    paywallSynced,
+    paywallWarning,
     commentsWarning,
     links: buildShareLinks({
       origin: opts.origin || '',
@@ -978,8 +1575,16 @@ const state = {
     subtitle: '',
     body: '',
     visibility: 'clearweb',
+    initialVisibility: 'private',
     allowComments: true,
     initialComments: true,
+    paywallEnabled: false,
+    paywallAmountInput: '5000',
+    paywallSatsInput: '5000',
+    paywallUsdInput: '5.00',
+    paywallCurrency: 'sats',
+    paywallTeaser: '',
+    initialPaywall: null,
     baseRev: null,
     mode: 'write', // write | split | preview
     saving: false,
@@ -988,6 +1593,40 @@ const state = {
     error: '',
     selStart: null,
     selEnd: null,
+  },
+
+  s3: {
+    checked: false,
+    checking: false,
+    ready: false,
+    bucket: '',
+    reason: '',
+  },
+
+  recorder: {
+    open: false,
+    status: 'idle', // idle | starting | recording | paused | recorded | uploading
+    elapsedSec: 0,
+    level: 0,
+    mimeType: '',
+    contentType: 'audio/webm',
+    ext: 'weba',
+    formatLabel: 'Audio',
+    blob: null,
+    blobUrl: '',
+    caption: '',
+    error: '',
+  },
+
+  paywallSettings: {
+    loaded: false,
+    configured: false,
+    btcpay_url: '',
+    btcpay_store: '',
+    key_set: false,
+    hook_set: false,
+    site_url: '',
+    webhook_path: '/apps/lattice/hooks/btcpay',
   },
 
   modal: null,
@@ -1006,6 +1645,18 @@ let currentHash = '#discover';
 let lastFocusBeforeModal = null;
 const inFlightFollows = new Set();
 const inFlightBookmarks = new Set();
+
+let activeMediaStream = null;
+let activeMediaRecorder = null;
+let activeRecTimer = null;
+let activeAudioCtx = null;
+let activeMeterRaf = null;
+let activeUploadAbort = null;
+let recStartedMs = 0;
+let recAccumMs = 0;
+let recSessionSeq = 0;
+let composerSeq = 0;
+let s3InFlightPromise = null;
 
 function $(sel, scope) {
   return (scope || document).querySelector(sel);
@@ -1117,6 +1768,20 @@ const apiClient = {
     const r = await apiJson(`${API}/page-comments?${qs.toString()}`, { method: 'POST' });
     return { ok: r.ok, status: r.status, error: r.error };
   },
+  async setPaywall({ name, paywall }) {
+    const qs = new URLSearchParams({ name });
+    const r = await apiJson(`${API}/page-paywall?${qs.toString()}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        enabled: Boolean(paywall && paywall.enabled),
+        amount: Number(paywall && paywall.amount) || 0,
+        currency: (paywall && paywall.currency) === 'usd' ? 'usd' : 'sats',
+        teaser: String((paywall && paywall.teaser) || ''),
+      }),
+    });
+    return { ok: r.ok, status: r.status, data: r.data, error: r.error };
+  },
 };
 
 function findCreator(ship) {
@@ -1158,15 +1823,27 @@ function closeModal() {
   lastFocusBeforeModal = null;
 }
 
+function hasActiveRecordingState() {
+  return state.recorder.status === 'starting'
+    || state.recorder.status === 'recording'
+    || state.recorder.status === 'paused'
+    || state.recorder.status === 'stopping'
+    || state.recorder.status === 'uploading'
+    || Boolean(state.recorder.blob);
+}
+
 function guardDirtyNavigation(proceed) {
-  if (state.view === 'write' && state.composer.dirty && !state.composer.saving) {
+  if (state.view === 'write' && (state.composer.dirty || hasActiveRecordingState()) && !state.composer.saving) {
     openModal({
       kind: 'confirm',
-      title: 'Discard unsaved changes?',
-      message: 'You have unsaved edits in your post. Leaving now will discard them.',
+      title: hasActiveRecordingState() ? 'Discard active recording & unsaved edits?' : 'Discard unsaved changes?',
+      message: hasActiveRecordingState()
+        ? 'Leaving now will stop and discard your un-uploaded podcast recording and any unsaved edits.'
+        : 'You have unsaved edits in your post. Leaving now will discard them.',
       confirmLabel: 'Discard & leave',
       danger: true,
       onConfirm: () => {
+        resetRecorderState();
         state.composer.dirty = false;
         closeModal();
         proceed();
@@ -1175,6 +1852,439 @@ function guardDirtyNavigation(proceed) {
     return;
   }
   proceed();
+}
+
+function s3StatusSummary() {
+  if (state.s3.checking) return 'Checking S3 storage...';
+  if (state.s3.ready) return `S3 ready (${state.s3.bucket})`;
+  if (state.s3.reason === 'auth') return 'S3 check unauthorized (re-login to upload)';
+  if (state.s3.reason === 'network') return 'Could not reach ship storage — retry to upload';
+  return 'S3 not configured (%storage) — local download still works';
+}
+
+function updateS3StatusDom() {
+  const recLbl = $('#rec-s3-label', mainEl);
+  if (recLbl) recLbl.textContent = s3StatusSummary();
+  const upBtn = $('#rec-upload-btn', mainEl);
+  if (upBtn && state.recorder.status === 'recorded') {
+    upBtn.disabled = !state.s3.ready;
+  }
+  const modLbl = $('#media-s3-status', modalHostEl);
+  if (modLbl) {
+    modLbl.textContent = state.s3.ready
+      ? `Bucket: ${state.s3.bucket}`
+      : state.s3.checking
+      ? 'Checking S3...'
+      : 'Requires %storage S3';
+  }
+}
+
+async function ensureS3Status(force = false) {
+  if (!force && state.s3.checked) return state.s3.ready;
+  if (s3InFlightPromise) return s3InFlightPromise;
+  state.s3.checking = true;
+  updateS3StatusDom();
+  s3InFlightPromise = (async () => {
+    try {
+      const res = await loadS3Config();
+      state.s3.checked = true;
+      state.s3.ready = Boolean(res && res.ok);
+      state.s3.bucket = res && res.ok ? String(res.cfg.bucket || '') : '';
+      state.s3.reason = res && !res.ok ? String(res.reason || 'unconfigured') : '';
+      return state.s3.ready;
+    } finally {
+      state.s3.checking = false;
+      s3InFlightPromise = null;
+      updateS3StatusDom();
+    }
+  })();
+  return s3InFlightPromise;
+}
+
+async function fetchFreshS3Config() {
+  const res = await loadS3Config();
+  state.s3.checked = true;
+  state.s3.ready = Boolean(res && res.ok);
+  state.s3.bucket = res && res.ok ? String(res.cfg.bucket || '') : '';
+  state.s3.reason = res && !res.ok ? String(res.reason || 'unconfigured') : '';
+  updateS3StatusDom();
+  return res;
+}
+
+async function loadPaywallSettings() {
+  try {
+    const r = await apiJson(`${API}/paywall-settings`);
+    if (r.ok && r.data && typeof r.data === 'object') {
+      state.paywallSettings = {
+        loaded: true,
+        configured: Boolean(r.data.configured),
+        btcpay_url: String(r.data.btcpay_url || ''),
+        btcpay_store: String(r.data.btcpay_store || ''),
+        key_set: Boolean(r.data.key_set),
+        hook_set: Boolean(r.data.hook_set),
+        site_url: String(r.data.site_url || ''),
+        webhook_path: String(r.data.webhook_path || '/apps/lattice/hooks/btcpay'),
+      };
+      if (state.view === 'studio') renderMain();
+      const pwHint = $('#comp-pw-conn', mainEl);
+      if (pwHint) {
+        pwHint.innerHTML = state.paywallSettings.configured
+          ? `BTCPay connected (${escHtml(state.paywallSettings.btcpay_url)}). Gates the web post, podcast, or video behind one Bitcoin payment.`
+          : `BTCPay Server is not configured yet. <button type="button" class="pub-text-btn" data-action="paywall-settings">Configure BTCPay &#8594;</button>`;
+      }
+    }
+  } catch { /* ignore if route absent on older host */ }
+}
+
+function stopAudioMeter() {
+  if (activeMeterRaf && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(activeMeterRaf);
+  }
+  activeMeterRaf = null;
+  if (activeAudioCtx) {
+    try { activeAudioCtx.close(); } catch {}
+    activeAudioCtx = null;
+  }
+}
+
+function stopRecorderHardware() {
+  clearInterval(activeRecTimer);
+  activeRecTimer = null;
+  stopAudioMeter();
+  if (activeMediaStream) {
+    try {
+      for (const track of activeMediaStream.getTracks()) track.stop();
+    } catch {}
+    activeMediaStream = null;
+  }
+  activeMediaRecorder = null;
+}
+
+function revokeRecorderBlob() {
+  if (state.recorder.blobUrl && typeof URL !== 'undefined' && URL.revokeObjectURL) {
+    try { URL.revokeObjectURL(state.recorder.blobUrl); } catch {}
+  }
+  state.recorder.blob = null;
+  state.recorder.blobUrl = '';
+}
+
+function resetRecorderState(keepOpen = false) {
+  recSessionSeq++;
+  if (activeUploadAbort) {
+    try { activeUploadAbort.abort(); } catch {}
+    activeUploadAbort = null;
+  }
+  if (activeMediaRecorder && activeMediaRecorder.state !== 'inactive') {
+    try { activeMediaRecorder.stop(); } catch {}
+  }
+  stopRecorderHardware();
+  revokeRecorderBlob();
+  recStartedMs = 0;
+  recAccumMs = 0;
+  state.recorder = {
+    open: Boolean(keepOpen),
+    status: 'idle',
+    elapsedSec: 0,
+    level: 0,
+    mimeType: '',
+    contentType: 'audio/webm',
+    ext: 'weba',
+    formatLabel: 'Audio',
+    blob: null,
+    blobUrl: '',
+    caption: '',
+    error: '',
+  };
+}
+
+function updateRecorderLiveDom() {
+  const timerEl = $('#rec-timer', mainEl);
+  if (timerEl) timerEl.textContent = formatDuration(state.recorder.elapsedSec);
+  const barEl = $('#rec-meter-fill', mainEl);
+  if (barEl) barEl.style.width = Math.round(Math.min(1, Math.max(0, state.recorder.level)) * 100) + '%';
+}
+
+function startAudioMeter(stream, sessionId) {
+  stopAudioMeter();
+  const AudioCtx = (typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext)) || null;
+  if (!AudioCtx || !stream) return;
+  try {
+    const ctx = new AudioCtx();
+    const src = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    src.connect(analyser);
+    activeAudioCtx = ctx;
+    const buf = new Uint8Array(analyser.frequencyBinCount);
+    const tick = () => {
+      if (sessionId !== recSessionSeq || activeAudioCtx !== ctx || state.recorder.status !== 'recording') {
+        state.recorder.level = 0;
+        updateRecorderLiveDom();
+        return;
+      }
+      analyser.getByteTimeDomainData(buf);
+      let sumSq = 0;
+      for (let i = 0; i < buf.length; i++) {
+        const v = (buf[i] - 128) / 128;
+        sumSq += v * v;
+      }
+      const rms = Math.sqrt(sumSq / buf.length);
+      state.recorder.level = Math.min(1, rms * 3.5);
+      updateRecorderLiveDom();
+      if (typeof requestAnimationFrame === 'function') {
+        activeMeterRaf = requestAnimationFrame(tick);
+      }
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      activeMeterRaf = requestAnimationFrame(tick);
+    }
+  } catch { /* level meter is optional */ }
+}
+
+async function startPodcastRecording() {
+  if (state.recorder.status === 'starting' || state.recorder.status === 'recording' || state.recorder.status === 'uploading') {
+    return;
+  }
+  state.recorder.error = '';
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function' || typeof MediaRecorder === 'undefined') {
+    state.recorder.error = 'Audio recording is not supported in this browser (or requires HTTPS / localhost).';
+    renderMain();
+    return;
+  }
+  revokeRecorderBlob();
+  const mySession = ++recSessionSeq;
+  const sessionChunks = [];
+  let sessionFailed = false;
+  recAccumMs = 0;
+  state.recorder.status = 'starting';
+  renderMain();
+
+  const chosen = chooseRecordingFormat(MediaRecorder);
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (err) {
+    if (mySession !== recSessionSeq) return;
+    state.recorder.status = 'idle';
+    const name = err && err.name;
+    state.recorder.error = name === 'NotAllowedError'
+      ? 'Microphone permission was denied. Allow microphone access in your browser and try again.'
+      : name === 'NotFoundError'
+      ? 'No microphone was found on this device.'
+      : `Could not start microphone: ${String(err && err.message ? err.message : err)}`;
+    renderMain();
+    return;
+  }
+
+  if (mySession !== recSessionSeq) {
+    try { for (const t of stream.getTracks()) t.stop(); } catch {}
+    return;
+  }
+
+  let mr;
+  try {
+    mr = chosen.mimeType ? new MediaRecorder(stream, { mimeType: chosen.mimeType }) : new MediaRecorder(stream);
+  } catch {
+    try {
+      mr = new MediaRecorder(stream);
+    } catch (err) {
+      try { for (const t of stream.getTracks()) t.stop(); } catch {}
+      state.recorder.status = 'idle';
+      state.recorder.error = `Could not initialize audio recorder: ${String(err && err.message ? err.message : err)}`;
+      renderMain();
+      return;
+    }
+  }
+
+  const fmt = formatFromMime(mr.mimeType, chosen);
+
+  activeMediaStream = stream;
+  activeMediaRecorder = mr;
+  state.recorder.mimeType = mr.mimeType || fmt.mimeType;
+  state.recorder.contentType = fmt.contentType;
+  state.recorder.ext = fmt.ext;
+  state.recorder.formatLabel = fmt.label;
+  state.recorder.status = 'recording';
+  state.recorder.elapsedSec = 0;
+  state.recorder.level = 0;
+  if (!state.recorder.caption) {
+    state.recorder.caption = state.composer.title.trim() || 'Podcast Episode';
+  }
+  recStartedMs = Date.now();
+
+  mr.ondataavailable = (ev) => {
+    if (mySession !== recSessionSeq) return;
+    if (ev && ev.data && ev.data.size > 0) sessionChunks.push(ev.data);
+  };
+  mr.onerror = () => {
+    if (mySession !== recSessionSeq) return;
+    sessionFailed = true;
+    stopRecorderHardware();
+    state.recorder.status = 'idle';
+    state.recorder.error = 'Recording stopped due to a browser audio error.';
+    renderMain();
+  };
+  mr.onstop = () => {
+    if (mySession !== recSessionSeq) return;
+    stopRecorderHardware();
+    if (sessionFailed) return;
+    const finalFmt = formatFromMime(mr.mimeType, fmt);
+    state.recorder.contentType = finalFmt.contentType;
+    state.recorder.ext = finalFmt.ext;
+    state.recorder.formatLabel = finalFmt.label;
+    const blob = new Blob(sessionChunks, { type: finalFmt.contentType || 'audio/webm' });
+    if (!blob.size) {
+      state.recorder.status = 'idle';
+      state.recorder.error = 'Recording was empty. Check your microphone input and try again.';
+      renderMain();
+      return;
+    }
+    state.recorder.blob = blob;
+    state.recorder.blobUrl = (typeof URL !== 'undefined' && URL.createObjectURL) ? URL.createObjectURL(blob) : '';
+    state.recorder.status = 'recorded';
+    state.recorder.level = 0;
+    renderMain();
+  };
+
+  mr.start(1000);
+  activeRecTimer = setInterval(() => {
+    if (mySession !== recSessionSeq) return;
+    if (state.recorder.status === 'recording') {
+      state.recorder.elapsedSec = Math.floor((recAccumMs + (Date.now() - recStartedMs)) / 1000);
+      updateRecorderLiveDom();
+    }
+  }, 250);
+  startAudioMeter(stream, mySession);
+  renderMain();
+}
+
+function togglePausePodcastRecording() {
+  const mr = activeMediaRecorder;
+  if (!mr) return;
+  const mySession = recSessionSeq;
+  if (state.recorder.status === 'recording' && typeof mr.pause === 'function') {
+    mr.pause();
+    recAccumMs += Date.now() - recStartedMs;
+    state.recorder.elapsedSec = Math.floor(recAccumMs / 1000);
+    state.recorder.status = 'paused';
+    state.recorder.level = 0;
+    stopAudioMeter();
+    renderMain();
+  } else if (state.recorder.status === 'paused' && typeof mr.resume === 'function') {
+    mr.resume();
+    recStartedMs = Date.now();
+    state.recorder.status = 'recording';
+    startAudioMeter(activeMediaStream, mySession);
+    renderMain();
+  }
+}
+
+function stopPodcastRecording() {
+  if (!activeMediaRecorder || activeMediaRecorder.state === 'inactive' || state.recorder.status === 'stopping') return;
+  if (state.recorder.status === 'recording') {
+    recAccumMs += Date.now() - recStartedMs;
+    recStartedMs = Date.now();
+  }
+  state.recorder.elapsedSec = Math.max(1, Math.floor(recAccumMs / 1000));
+  state.recorder.status = 'stopping';
+  stopAudioMeter();
+  try { activeMediaRecorder.stop(); } catch {}
+}
+
+async function uploadRecordedPodcast() {
+  const rec = state.recorder;
+  if (!rec.blob || rec.status === 'uploading') return;
+  const mySession = recSessionSeq;
+  const myComposer = composerSeq;
+  const blobToUpload = rec.blob;
+  const extToUse = rec.ext;
+  const ctToUse = rec.contentType;
+  const caption = (rec.caption || state.composer.title || 'Podcast Episode').trim();
+  rec.error = '';
+  rec.status = 'uploading';
+  const abortCtl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  activeUploadAbort = abortCtl;
+  renderMain();
+  try {
+    const s3res = await fetchFreshS3Config();
+    if (mySession !== recSessionSeq || myComposer !== composerSeq) return;
+    if (!s3res || !s3res.ok) {
+      const msg = s3res && s3res.reason === 'auth'
+        ? 'Session unauthorized to read %storage credentials. Sign in again and retry.'
+        : s3res && s3res.reason === 'network'
+        ? 'Could not reach your ship to read %storage settings. Check your connection and retry.'
+        : 'S3 storage is not configured on this ship. Configure %storage in Urbit settings, or download your recording locally.';
+      throw new Error(msg);
+    }
+    const fname = recordingFilename(caption, extToUse);
+    const up = await uploadBlobToS3(blobToUpload, fname, s3res, {
+      contentType: ctToUse,
+      signal: abortCtl ? abortCtl.signal : undefined,
+    });
+    if (mySession !== recSessionSeq || myComposer !== composerSeq) return;
+    const snippet = formatMediaSnippet('audio', up.url, caption);
+    if (!snippet) throw new Error('Uploaded S3 URL could not be formatted for embedding.');
+    if (!state.composer.title.trim() && caption) {
+      state.composer.title = caption;
+    }
+    activeUploadAbort = null;
+    resetRecorderState(false);
+    insertAtSavedCursor(`\n\n${snippet}\n\n`);
+    showToast('Podcast audio uploaded to S3 and embedded!', 'ok');
+    renderMain();
+  } catch (err) {
+    if (activeUploadAbort === abortCtl) activeUploadAbort = null;
+    if (mySession !== recSessionSeq || myComposer !== composerSeq) return;
+    state.recorder.status = 'recorded';
+    state.recorder.error = String(err && err.message ? err.message : err);
+    renderMain();
+  }
+}
+
+async function uploadMediaFileToS3(file, preferredKind, caption) {
+  if (!file) return false;
+  const actualKind = pubS3MediaKind(pubS3Ext(file.name), file.type);
+  if (actualKind === 'file') {
+    showToast(`Unsupported media file type (${file.name}). Choose an audio, video, or raster image file.`, 'error');
+    return false;
+  }
+  if (preferredKind && actualKind !== preferredKind) {
+    showToast(`Expected a ${preferredKind} file, but "${file.name}" is ${actualKind}.`, 'error');
+    return false;
+  }
+  const myComposer = composerSeq;
+  const s3res = await fetchFreshS3Config();
+  if (myComposer !== composerSeq) return false;
+  if (!s3res || !s3res.ok) {
+    showToast('Configure %storage S3 on your ship to upload media files directly.', 'error');
+    return false;
+  }
+  try {
+    showToast(`Uploading ${file.name} to S3...`, 'info');
+    const up = await uploadBlobToS3(file, file.name, s3res);
+    if (myComposer !== composerSeq) return false;
+    const label = (caption || humanizePath(file.name.replace(/\.[^.]+$/, ''))).trim();
+    const snippet = formatMediaSnippet(actualKind, up.url, label);
+    if (!snippet) throw new Error('Could not embed uploaded URL.');
+    closeModal();
+    insertAtSavedCursor(`\n\n${snippet}\n\n`);
+    showToast(`Uploaded ${file.name} to S3 and embedded!`, 'ok');
+    return true;
+  } catch (err) {
+    if (myComposer !== composerSeq) return false;
+    showToast(String(err && err.message ? err.message : err), 'error');
+    return false;
+  }
+}
+
+function openPaywallSettingsModal() {
+  const modalObj = { kind: 'paywall-settings', saving: false, dirty: false, error: '' };
+  openModal(modalObj);
+  loadPaywallSettings().then(() => {
+    if (state.modal === modalObj && !modalObj.dirty && !modalObj.saving) {
+      renderModalHost();
+    }
+  });
 }
 
 async function bootData() {
@@ -1205,6 +2315,7 @@ async function bootData() {
     if (bms.ok && bms.data && Array.isArray(bms.data.items)) {
       state.bookmarks = bms.data.items;
     }
+    loadPaywallSettings();
     state.loaded = true;
   } catch (err) {
     state.loadError = String(err && err.message ? err.message : err);
@@ -1356,9 +2467,11 @@ function confirmDeletePost(node) {
   });
 }
 
-function openNewComposer() {
+function openNewComposer(opts = {}) {
   guardDirtyNavigation(() => {
     navSeq++;
+    composerSeq++;
+    resetRecorderState(Boolean(opts.record));
     state.composer = {
       loading: false,
       isNew: true,
@@ -1371,8 +2484,16 @@ function openNewComposer() {
       subtitle: '',
       body: '',
       visibility: 'clearweb',
+      initialVisibility: 'private',
       allowComments: true,
       initialComments: true,
+      paywallEnabled: false,
+      paywallAmountInput: '5000',
+      paywallSatsInput: '5000',
+      paywallUsdInput: '5.00',
+      paywallCurrency: 'sats',
+      paywallTeaser: '',
+      initialPaywall: normalizePaywall(null),
       baseRev: null,
       mode: 'write',
       saving: false,
@@ -1382,7 +2503,8 @@ function openNewComposer() {
       selStart: null,
       selEnd: null,
     };
-    navigate('#write');
+    if (opts.record) ensureS3Status();
+    navigate(opts.record ? '#write?record=1' : '#write');
   });
 }
 
@@ -1393,6 +2515,8 @@ async function openEditComposer(path) {
     return;
   }
   const seq = ++navSeq;
+  composerSeq++;
+  resetRecorderState(false);
   state.view = 'write';
   state.composer = {
     loading: true,
@@ -1404,8 +2528,16 @@ async function openEditComposer(path) {
     subtitle: '',
     body: '',
     visibility: 'private',
+    initialVisibility: 'private',
     allowComments: true,
     initialComments: true,
+    paywallEnabled: false,
+    paywallAmountInput: '5000',
+    paywallSatsInput: '5000',
+    paywallUsdInput: '5.00',
+    paywallCurrency: 'sats',
+    paywallTeaser: '',
+    initialPaywall: normalizePaywall(null),
     baseRev: null,
     mode: 'write',
     saving: false,
@@ -1435,6 +2567,8 @@ async function openEditComposer(path) {
   const parsed = parsePostDoc(r.data.body || '', existingNode && existingNode.dname, cleanPath);
   const vis = normalizeVisibility(r.data.share);
   const commentsFlag = Boolean(r.data.comments);
+  const pw = normalizePaywall(r.data.paywall);
+  const amtStr = pw.enabled ? formatPaywallAmountInput(pw.amount, pw.currency) : (pw.currency === 'usd' ? '5.00' : '5000');
   state.composer = {
     loading: false,
     isNew: false,
@@ -1447,8 +2581,16 @@ async function openEditComposer(path) {
     subtitle: parsed.subtitle,
     body: parsed.hasHeading ? parsed.bodyWithoutHeader : (r.data.body || ''),
     visibility: vis.mode,
+    initialVisibility: vis.mode,
     allowComments: commentsFlag,
     initialComments: commentsFlag,
+    paywallEnabled: pw.enabled,
+    paywallAmountInput: amtStr,
+    paywallSatsInput: pw.enabled && pw.currency === 'sats' ? amtStr : '5000',
+    paywallUsdInput: pw.enabled && pw.currency === 'usd' ? amtStr : '5.00',
+    paywallCurrency: pw.currency,
+    paywallTeaser: pw.teaser,
+    initialPaywall: pw,
     baseRev: typeof r.data.rev === 'number' ? r.data.rev : null,
     mode: 'write',
     saving: false,
@@ -1469,6 +2611,27 @@ async function runPublish(overrideVisibility) {
   const c = state.composer;
   if (c.saving || c.loading) return;
   const vis = overrideVisibility || c.visibility;
+  const pwAmount = c.paywallEnabled
+    ? parsePaywallAmountInput(c.paywallAmountInput, c.paywallCurrency)
+    : 0;
+  const pwDraft = {
+    enabled: Boolean(c.paywallEnabled),
+    amount: pwAmount,
+    currency: c.paywallCurrency,
+    teaser: c.paywallTeaser,
+  };
+  const pwValid = validatePaywallDraft(pwDraft);
+  let paywallArg = null;
+  let skippedInvalidDraftPwErr = '';
+  if (pwValid.ok) {
+    paywallArg = pwValid.config;
+  } else if (vis === 'private') {
+    skippedInvalidDraftPwErr = pwValid.error || 'Paywall settings were not saved.';
+  } else {
+    c.error = pwValid.error;
+    renderMain();
+    return;
+  }
   c.saving = true;
   c.error = '';
   c.publishedResult = null;
@@ -1483,8 +2646,11 @@ async function runPublish(overrideVisibility) {
       body: c.body,
       includeHeading,
       visibility: vis,
+      initialVisibility: c.initialVisibility,
       allowComments: c.allowComments,
       initialComments: c.initialComments,
+      paywall: paywallArg,
+      initialPaywall: c.initialPaywall,
       isNew: c.isNew,
       baseRev: c.baseRev,
       origin: location.origin,
@@ -1496,11 +2662,19 @@ async function runPublish(overrideVisibility) {
     c.path = result.path;
     c.customPath = true;
     c.visibility = result.visibility;
+    c.initialVisibility = result.visibility;
     c.initialComments = c.allowComments;
+    if (result.paywall && !result.paywallWarning && !skippedInvalidDraftPwErr) {
+      c.initialPaywall = result.paywall;
+    }
     c.baseRev = result.rev;
     c.dirty = false;
     c.publishedResult = result;
-    if (result.commentsWarning) {
+    if (skippedInvalidDraftPwErr) {
+      showToast(`Draft saved (paywall not updated: ${skippedInvalidDraftPwErr})`, 'info');
+    } else if (result.paywallWarning) {
+      showToast(`Post saved, but paywall warning: ${result.paywallWarning}`, 'error');
+    } else if (result.commentsWarning) {
       showToast('Post saved, but comments setting could not be updated.', 'error');
     } else {
       showToast(vis === 'private' ? 'Draft saved' : 'Published!', 'ok');
@@ -1589,6 +2763,7 @@ async function openReader(target) {
       share: vis.mode,
       commentsOpen: Boolean(r.data.comments),
       comments: commentsList,
+      paywall: normalizePaywall(r.data.paywall),
       clearweb: links.webUrl,
       summary: parsed.excerpt,
       words: parsed.words,
@@ -1798,12 +2973,15 @@ function navigate(hash) {
 
 function syncFromHash() {
   const targetHash = location.hash || '#discover';
-  if (state.view === 'write' && state.composer.dirty && !state.composer.saving && targetHash !== currentHash) {
+  if (state.view === 'write' && (state.composer.dirty || hasActiveRecordingState()) && !state.composer.saving && targetHash !== currentHash) {
     if (history && history.replaceState) {
       history.replaceState(null, '', currentHash);
     }
     guardDirtyNavigation(() => navigate(targetHash));
     return;
+  }
+  if (state.view === 'write' && !targetHash.startsWith('#write')) {
+    resetRecorderState(false);
   }
   currentHash = targetHash;
   const raw = targetHash.replace(/^#/, '');
@@ -1852,6 +3030,14 @@ function syncFromHash() {
     } else {
       navSeq++;
       state.view = 'write';
+      if (params.get('record') === '1') {
+        state.recorder.open = true;
+        ensureS3Status();
+        if (history && history.replaceState) {
+          history.replaceState(null, '', '#write');
+          currentHash = '#write';
+        }
+      }
       render();
     }
     return;
@@ -1946,12 +3132,18 @@ async function handleImportFile(file) {
     renderMain();
     return;
   }
-  const kind = mediaKindOfUrl(name);
+  const kind = pubS3MediaKind(pubS3Ext(name), file.type);
+  const s3Ready = await ensureS3Status();
+  if (s3Ready && (kind === 'audio' || kind === 'video' || kind === 'image')) {
+    await uploadMediaFileToS3(file, kind, humanizePath(name.replace(/\.[^.]+$/, '')));
+    return;
+  }
+  const fallbackKind = kind === 'file' ? mediaKindOfUrl(name) : kind;
   showToast(
-    `Paste a hosted ${kind === 'link' ? 'media' : kind} URL (for example an S3 link) to embed ${name}.`,
+    `Paste a hosted ${fallbackKind === 'link' ? 'media' : fallbackKind} URL (or configure %storage S3) to embed ${name}.`,
     'info',
   );
-  openMediaModal(kind === 'link' ? 'image' : kind, humanizePath(name.replace(/\.[^.]+$/, '')));
+  openMediaModal(fallbackKind === 'link' ? 'image' : fallbackKind, humanizePath(name.replace(/\.[^.]+$/, '')));
 }
 
 function openMediaModal(mediaKind, presetCaption = '') {
@@ -1960,6 +3152,7 @@ function openMediaModal(mediaKind, presetCaption = '') {
     state.composer.selStart = ta.selectionStart ?? ta.value.length;
     state.composer.selEnd = ta.selectionEnd ?? state.composer.selStart;
   }
+  ensureS3Status();
   openModal({ kind: 'media', mediaKind, presetCaption });
 }
 
@@ -1974,6 +3167,13 @@ function renderMediaPill(media) {
   if (m === 'video') return '<span class="pub-pill media-video">&#9654; Video</span>';
   if (m === 'guide') return '<span class="pub-pill media-guide">Guide</span>';
   return '<span class="pub-pill">Read</span>';
+}
+
+function renderPaywallPill(rawPw) {
+  const pw = normalizePaywall(rawPw);
+  if (!pw.enabled) return '';
+  const price = formatPaywallPrice(pw);
+  return `<span class="pub-pill paywall" title="Bitcoin Paywall">&#8383; ${escHtml(price)}</span>`;
 }
 
 function renderCreatorCard(c) {
@@ -2046,6 +3246,7 @@ function renderDiscoverView() {
         <p>Follow independent creators, listen and watch without algorithms, and publish your own posts to the web and the Urbit network in one click.</p>
         <div class="pub-hero-actions">
           <button type="button" class="pub-btn primary lg" data-action="new-post">+ Start a post</button>
+          <button type="button" class="pub-btn lg" data-action="new-podcast">&#9679; Record Podcast</button>
           <a href="#studio" class="pub-btn lg">My Posts (${state.localPages.filter((n) => isUserPostNode(n, false)).length})</a>
         </div>
       </div>
@@ -2104,6 +3305,7 @@ function renderDiscoverView() {
               <article class="pub-story-card">
                 <div class="pub-story-meta">
                   <span class="pub-badge ${vis.badge}">${escHtml(vis.label)}</span>
+                  ${renderPaywallPill(n.paywall)}
                   <span class="pub-dot">&middot;</span>
                   <span class="pub-muted">${mins} min read</span>
                 </div>
@@ -2416,6 +3618,13 @@ function renderReaderView() {
 
     <article class="pub-article">
       <header class="pub-article-head">
+        ${doc.isLocal && doc.paywall && doc.paywall.enabled ? `
+          <div class="pub-row-meta">
+            ${renderPaywallPill(doc.paywall)}
+            ${doc.paywall.unlocks ? `<span class="pub-muted">${doc.paywall.unlocks} unlock${doc.paywall.unlocks === 1 ? '' : 's'}</span>` : ''}
+            <span class="pub-muted">Unlocked for you as owner</span>
+          </div>
+        ` : ''}
         <h1>${escHtml(doc.title)}</h1>
         ${doc.subtitle ? `<p class="pub-article-sub">${escHtml(doc.subtitle)}</p>` : ''}
         <div class="pub-byline">
@@ -2550,6 +3759,10 @@ function renderStudioView() {
         <p class="pub-muted">${state.our ? `Publishing from ${escHtml(state.our)}` : 'Your personal publishing studio'}</p>
       </div>
       <div class="pub-row-gap">
+        <button type="button" class="pub-btn" data-action="paywall-settings">
+          &#8383; Bitcoin Paywall${state.paywallSettings.configured ? ' &#10003;' : ''}
+        </button>
+        <button type="button" class="pub-btn" data-action="new-podcast">&#9679; Record Podcast</button>
         <button type="button" class="pub-btn primary" data-action="new-post">+ New Post</button>
       </div>
     </section>
@@ -2590,6 +3803,7 @@ function renderStudioView() {
               <div class="pub-list-main">
                 <div class="pub-row-meta">
                   <span class="pub-badge ${vis.badge}">${escHtml(vis.label)}</span>
+                  ${renderPaywallPill(n.paywall)}
                   ${n._meta.mediaType !== 'article' ? renderMediaPill(n._meta.mediaType) : ''}
                   ${!isPost ? `<span class="pub-pill">${escHtml(n.kind || 'file')}</span>` : ''}
                   <span class="pub-muted">${n._meta.readMinutes} min read &middot; /${escHtml(n.path)}</span>
@@ -2612,6 +3826,75 @@ function renderStudioView() {
         }).join('')}
       </div>
     `}
+  `;
+}
+
+function renderRecorderDeck() {
+  const rec = state.recorder;
+  if (!rec.open) return '';
+  const s3Ready = state.s3.ready;
+  const s3Label = s3StatusSummary();
+
+  return `
+    <section class="pub-rec-deck" aria-label="Podcast audio recorder">
+      <div class="pub-rec-head">
+        <div class="pub-row-gap">
+          <span class="pub-rec-dot ${rec.status === 'recording' ? 'live' : rec.status === 'paused' ? 'paused' : ''}" aria-hidden="true"></span>
+          <strong>Podcast Recorder</strong>
+          <span class="pub-pill" id="rec-s3-label">${escHtml(s3Label)}</span>
+        </div>
+        <button type="button" class="pub-icon-btn" id="rec-close-btn" ${rec.status === 'uploading' ? 'disabled' : ''}>Close</button>
+      </div>
+
+      ${rec.error ? `<div class="pub-banner err">${escHtml(rec.error)}</div>` : ''}
+
+      ${(rec.status === 'idle' || rec.status === 'starting') ? `
+        <div class="pub-rec-body">
+          <p class="pub-muted">Record voice or podcast audio straight from your browser while reading your notes below. Upload directly to your S3 bucket and embed a playable audio player.</p>
+          <div class="pub-row-gap">
+            <button type="button" class="pub-btn primary" id="rec-start-btn" ${rec.status === 'starting' ? 'disabled' : ''}>
+              ${rec.status === 'starting' ? 'Requesting microphone...' : '&#9679; Start Recording'}
+            </button>
+            ${!s3Ready && state.s3.checked ? `<button type="button" class="pub-btn sm" id="rec-recheck-s3">Re-check S3</button>` : ''}
+          </div>
+        </div>
+      ` : (rec.status === 'recording' || rec.status === 'paused') ? `
+        <div class="pub-rec-live">
+          <div class="pub-rec-timer" id="rec-timer">${escHtml(formatDuration(rec.elapsedSec))}</div>
+          <div class="pub-rec-meter" aria-label="Audio input level">
+            <div class="pub-rec-meter-fill" id="rec-meter-fill" style="width:${Math.round(rec.level * 100)}%"></div>
+          </div>
+          <div class="pub-row-gap">
+            <button type="button" class="pub-btn sm" id="rec-pause-btn">${rec.status === 'paused' ? 'Resume' : 'Pause'}</button>
+            <button type="button" class="pub-btn primary sm" id="rec-stop-btn">&#9632; Stop &amp; Review</button>
+            <button type="button" class="pub-icon-btn danger" id="rec-cancel-btn">Cancel</button>
+          </div>
+        </div>
+      ` : rec.status === 'stopping' ? `
+        <div class="pub-rec-body">
+          <p class="pub-muted">Finalizing recording...</p>
+        </div>
+      ` : `
+        <div class="pub-rec-preview">
+          <div class="pub-row-meta">
+            <span class="pub-pill media-audio">&#9835; ${escHtml(rec.formatLabel)}</span>
+            <span class="pub-muted">${escHtml(formatDuration(rec.elapsedSec))}${rec.blob ? ` &middot; ${escHtml(formatFileSize(rec.blob.size))}` : ''}</span>
+          </div>
+          ${rec.blobUrl ? `<audio controls preload="metadata" src="${escAttr(rec.blobUrl)}"></audio>` : ''}
+          <div class="pub-rec-upload-row">
+            <input id="rec-caption-input" type="text" value="${escAttr(rec.caption)}" placeholder="Episode or clip title..." ${rec.status === 'uploading' ? 'disabled' : ''}>
+            <button type="button" class="pub-btn primary" id="rec-upload-btn" ${rec.status === 'uploading' || !s3Ready ? 'disabled' : ''}>
+              ${rec.status === 'uploading' ? 'Uploading to S3...' : 'Upload to S3 & Embed'}
+            </button>
+          </div>
+          <div class="pub-row-gap">
+            ${rec.blobUrl ? `<a class="pub-text-btn" href="${escAttr(rec.blobUrl)}" download="${escAttr(recordingFilename(rec.caption || state.composer.title, rec.ext))}">Download backup copy</a>` : ''}
+            <button type="button" class="pub-text-btn" id="rec-rerecord-btn" ${rec.status === 'uploading' ? 'disabled' : ''}>Re-record</button>
+            ${!s3Ready ? `<button type="button" class="pub-text-btn" id="rec-recheck-s3">Re-check S3</button>` : ''}
+          </div>
+        </div>
+      `}
+    </section>
   `;
 }
 
@@ -2652,7 +3935,7 @@ function renderComposerView() {
       <div class="pub-published-banner">
         <div>
           <strong>${res.visibility === 'private' ? 'Draft saved!' : 'Your post is live!'}</strong>
-          <p class="pub-muted">${escHtml(res.title)} &middot; /${escHtml(res.path)}</p>
+          <p class="pub-muted">${escHtml(res.title)} &middot; /${escHtml(res.path)}${res.paywall && res.paywall.enabled ? ` &middot; &#8383; ${escHtml(formatPaywallPrice(res.paywall))}` : ''}</p>
         </div>
         <div class="pub-row-gap">
           ${res.links.webUrl ? `<button type="button" class="pub-btn sm primary" data-copy="${escAttr(res.links.webUrl)}">Copy Web Link</button>` : ''}
@@ -2679,7 +3962,42 @@ function renderComposerView() {
         <input type="checkbox" id="comp-comments" ${c.allowComments ? 'checked' : ''}>
         <span>Allow comments</span>
       </label>
+      <label class="pub-check">
+        <input type="checkbox" id="comp-paywall-on" ${c.paywallEnabled ? 'checked' : ''}>
+        <span>&#8383; Bitcoin Paywall</span>
+      </label>
     </div>
+
+    ${c.paywallEnabled ? `
+      <div class="pub-pw-panel">
+        <div class="pub-pw-row">
+          <label class="pub-inline-field">
+            <span>Price</span>
+            <input id="comp-pw-amount" class="pub-pw-amt-input" type="text" inputmode="decimal" value="${escAttr(c.paywallAmountInput)}" placeholder="${c.paywallCurrency === 'usd' ? '5.00' : '5000'}">
+          </label>
+          <label class="pub-inline-field">
+            <span>Currency</span>
+            <select id="comp-pw-currency">
+              <option value="sats" ${c.paywallCurrency === 'sats' ? 'selected' : ''}>Sats (BTC / Lightning)</option>
+              <option value="usd" ${c.paywallCurrency === 'usd' ? 'selected' : ''}>USD (paid in BTC / Lightning)</option>
+            </select>
+          </label>
+          <label class="pub-inline-field pub-pw-teaser-field">
+            <span>Free preview (blank auto-excerpts opening text)</span>
+            <input id="comp-pw-teaser" type="text" value="${escAttr(c.paywallTeaser)}" placeholder="Custom teaser above the paywall (if blank, ~240 plain-text chars auto-excerpt; media links hidden)..." maxlength="600">
+          </label>
+        </div>
+        <div class="pub-pw-meta">
+          <span class="pub-muted" id="comp-pw-conn">${state.paywallSettings.configured
+            ? `BTCPay connected (${escHtml(state.paywallSettings.btcpay_url)}). Gates the web post, podcast, or video behind one Bitcoin payment.`
+            : `BTCPay Server is not configured yet. <button type="button" class="pub-text-btn" data-action="paywall-settings">Configure BTCPay &#8594;</button>`}</span>
+          ${c.visibility !== 'clearweb' ? `<span class="pub-muted">&middot; Bitcoin paywalls require <strong>Public Web</strong> visibility to unlock (Urbit network readers see a teaser stub).</span>` : ''}
+          <span class="pub-muted">&middot; Note: S3 media URLs stay hidden until unlock, though anyone given a direct S3 link can fetch it.</span>
+        </div>
+      </div>
+    ` : ''}
+
+    ${renderRecorderDeck()}
 
     <div class="pub-toolbar" role="toolbar" aria-label="Formatting and media">
       <button type="button" data-fmt="h2" title="Heading">H2</button>
@@ -2689,9 +4007,10 @@ function renderComposerView() {
       <button type="button" data-fmt="list" title="Bullet list">&bull; List</button>
       <button type="button" data-fmt="code" title="Code">&lt;/&gt;</button>
       <span class="pub-tb-sep"></span>
-      <button type="button" data-media-modal="image" title="Insert image">+ Image</button>
-      <button type="button" data-media-modal="audio" title="Insert audio player">+ Audio</button>
-      <button type="button" data-media-modal="video" title="Insert video player">+ Video</button>
+      <button type="button" id="comp-record-btn" class="${state.recorder.open ? 'active' : ''}" title="Record podcast audio in browser and upload to S3">&#9679; Record Podcast</button>
+      <button type="button" data-media-modal="image" title="Insert or upload image">+ Image</button>
+      <button type="button" data-media-modal="audio" title="Insert or upload audio">+ Audio</button>
+      <button type="button" data-media-modal="video" title="Insert or upload video">+ Video</button>
       <button type="button" id="comp-import-btn" title="Import markdown or text file">Import Text</button>
       <input type="file" id="comp-file-input" hidden accept=".md,.markdown,.txt,.gmi">
     </div>
@@ -2850,16 +4169,27 @@ function renderModalHtml() {
       mk === 'audio' ? 'https://example.com/episode-01.mp3'
       : mk === 'video' ? 'https://example.com/clip.mp4'
       : 'https://example.com/photo.jpg';
+    const accept =
+      mk === 'audio' ? 'audio/*,.mp3,.m4a,.wav,.ogg,.oga,.opus,.flac,.aac,.weba'
+      : mk === 'video' ? 'video/*,.mp4,.webm,.mov,.m4v,.ogv'
+      : 'image/png,image/jpeg,image/gif,image/webp,image/avif,.png,.jpg,.jpeg,.gif,.webp,.avif';
     const heading =
-      mk === 'audio' ? 'Insert Audio Player'
-      : mk === 'video' ? 'Insert Video Player'
-      : 'Insert Image';
+      mk === 'audio' ? 'Insert or Upload Audio'
+      : mk === 'video' ? 'Insert or Upload Video'
+      : 'Insert or Upload Image';
     return `
       <div class="pub-modal-bg" data-close-modal="1">
         <form class="pub-modal" id="media-modal-form" role="dialog" aria-modal="true" aria-labelledby="modal-ttl">
           <h3 id="modal-ttl">${escHtml(heading)}</h3>
+          <div class="pub-upload-box">
+            <div class="pub-row-gap">
+              <button type="button" class="pub-btn sm" id="media-s3-pick-btn">Upload ${escHtml(mk)} file to S3</button>
+              <span class="pub-muted pub-small" id="media-s3-status">${state.s3.ready ? `Bucket: ${escHtml(state.s3.bucket)}` : state.s3.checking ? 'Checking S3...' : 'Requires %storage S3'}</span>
+            </div>
+            <input type="file" id="media-s3-file" hidden accept="${escAttr(accept)}">
+          </div>
           <label class="pub-field">
-            <span>Media URL</span>
+            <span>Or paste media URL</span>
             <input id="media-url-input" type="text" required placeholder="${escAttr(placeholder)}" autocomplete="off">
           </label>
           <label class="pub-field">
@@ -2869,7 +4199,60 @@ function renderModalHtml() {
           <p class="pub-muted pub-small">Supports https:// or /apps/lattice/f/... image, MP3/M4A/WAV/OGG audio, and MP4/WebM video links (including S3 links).</p>
           <div class="pub-modal-btns">
             <button type="button" class="pub-btn" data-close-modal="1">Cancel</button>
-            <button type="submit" class="pub-btn primary">Insert</button>
+            <button type="submit" class="pub-btn primary">Insert URL</button>
+          </div>
+        </form>
+      </div>
+    `;
+  }
+  if (m.kind === 'paywall-settings') {
+    const ps = state.paywallSettings;
+    const d = m.draft || {};
+    const curBtcpayUrl = d.btcpay_url != null ? d.btcpay_url : ps.btcpay_url;
+    const curStore = d.btcpay_store != null ? d.btcpay_store : ps.btcpay_store;
+    const defaultSite = d.site_url != null
+      ? d.site_url
+      : (ps.site_url || (typeof location !== 'undefined' && /^https?:\/\//i.test(location.origin || '') ? location.origin : ''));
+    const baseSite = defaultSite.replace(/\/+$/, '');
+    const webhookFull = `${baseSite}${ps.webhook_path || '/apps/lattice/hooks/btcpay'}`;
+    const isHttpWarn = typeof location !== 'undefined' && location.protocol === 'http:' && !/^(localhost|127\.0\.0\.1)$/i.test(location.hostname || '');
+    const btcpayHttpWarn = /^http:\/\//i.test(curBtcpayUrl || '') && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(curBtcpayUrl || '');
+    return `
+      <div class="pub-modal-bg" data-close-modal="1">
+        <form class="pub-modal pub-modal-wide" id="paywall-settings-form" role="dialog" aria-modal="true" aria-labelledby="modal-ttl">
+          <h3 id="modal-ttl">&#8383; Bitcoin Paywall (BTCPay Server)</h3>
+          <p class="pub-muted pub-small">Connect your BTCPay Server store to gate posts, podcasts, and videos behind a single Bitcoin or Lightning payment. Secrets are stored privately on your ship and never sent back.</p>
+          ${isHttpWarn ? `<div class="pub-banner err">Warning: this page is served over plain HTTP. Prefer HTTPS before submitting API secrets.</div>` : ''}
+          ${btcpayHttpWarn ? `<div class="pub-banner err">Warning: your BTCPay URL uses plain HTTP for a non-local host. Use HTTPS so your API key is not sent in cleartext.</div>` : ''}
+          ${m.error ? `<div class="pub-banner err">${escHtml(m.error)}</div>` : ''}
+          <label class="pub-field">
+            <span>BTCPay Server URL</span>
+            <input id="pw-btcpay-url" type="url" value="${escAttr(curBtcpayUrl)}" placeholder="https://btcpay.example.com" autocomplete="off">
+          </label>
+          <label class="pub-field">
+            <span>Store ID</span>
+            <input id="pw-btcpay-store" type="text" value="${escAttr(curStore)}" placeholder="Store ID from BTCPay Settings" autocomplete="off">
+          </label>
+          <label class="pub-field">
+            <span>API Key ${ps.key_set ? '(saved; leave blank to keep unless changing BTCPay URL)' : '(create &amp; view invoices)'}</span>
+            <input id="pw-btcpay-key" type="password" placeholder="${ps.key_set ? '••••••••••••' : 'BTCPay Greenfield API key'}" autocomplete="off">
+          </label>
+          <label class="pub-field">
+            <span>Webhook Secret ${ps.hook_set ? '(saved; leave blank to keep unless changing BTCPay URL)' : '(recommended for off-tab unlocks; return URL also verifies)'}</span>
+            <input id="pw-btcpay-hook" type="password" placeholder="${ps.hook_set ? '••••••••••••' : 'BTCPay webhook secret'}" autocomplete="off">
+          </label>
+          <label class="pub-field">
+            <span>Public Ship URL (required for checkout redirect)</span>
+            <input id="pw-site-url" type="url" value="${escAttr(defaultSite)}" placeholder="${escAttr(location.origin)}" autocomplete="off" required>
+          </label>
+          <div class="pub-webhook-hint">
+            <span class="pub-muted pub-small">Webhook URL: <code>${escHtml(webhookFull)}</code></span>
+            <button type="button" class="pub-text-btn" data-copy="${escAttr(webhookFull)}">Copy</button>
+          </div>
+          <div class="pub-modal-btns">
+            ${ps.configured ? `<button type="button" class="pub-btn danger" id="pw-clear-btn" ${m.saving ? 'disabled' : ''}>Disconnect</button>` : ''}
+            <button type="button" class="pub-btn" data-close-modal="1">Cancel</button>
+            <button type="submit" class="pub-btn primary" ${m.saving ? 'disabled' : ''}>${m.saving ? 'Saving...' : 'Save Settings'}</button>
           </div>
         </form>
       </div>
@@ -2935,6 +4318,28 @@ function renderModalHost() {
   modalHostEl.innerHTML = renderModalHtml();
   const mediaForm = $('#media-modal-form', modalHostEl);
   if (mediaForm) {
+    const pickBtn = $('#media-s3-pick-btn', modalHostEl);
+    const fileInp = $('#media-s3-file', modalHostEl);
+    if (pickBtn && fileInp) {
+      pickBtn.addEventListener('click', () => fileInp.click());
+      fileInp.addEventListener('change', async () => {
+        const f = fileInp.files && fileInp.files[0];
+        if (!f) return;
+        const cap = ($('#media-cap-input', modalHostEl)?.value || '').trim();
+        const mk = (state.modal && state.modal.mediaKind) || '';
+        pickBtn.disabled = true;
+        pickBtn.textContent = 'Uploading...';
+        try {
+          await uploadMediaFileToS3(f, mk, cap);
+        } finally {
+          fileInp.value = '';
+          if (pickBtn.isConnected) {
+            pickBtn.disabled = false;
+            pickBtn.textContent = `Upload ${mk || 'media'} file to S3`;
+          }
+        }
+      });
+    }
     mediaForm.addEventListener('submit', (e) => {
       e.preventDefault();
       const url = ($('#media-url-input', modalHostEl)?.value || '').trim();
@@ -2949,6 +4354,105 @@ function renderModalHost() {
       insertAtSavedCursor(`\n\n${snippet}\n\n`);
       showToast('Media added to post', 'ok');
     });
+  }
+  const pwForm = $('#paywall-settings-form', modalHostEl);
+  if (pwForm) {
+    const modalRef = state.modal;
+    pwForm.addEventListener('input', () => {
+      if (modalRef) modalRef.dirty = true;
+    });
+    pwForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!modalRef || modalRef.saving) return;
+      const btcpayUrl = ($('#pw-btcpay-url', modalHostEl)?.value || '').trim();
+      const btcpayStore = ($('#pw-btcpay-store', modalHostEl)?.value || '').trim();
+      const btcpayKey = ($('#pw-btcpay-key', modalHostEl)?.value || '').trim();
+      const btcpayHook = ($('#pw-btcpay-hook', modalHostEl)?.value || '').trim();
+      const siteUrl = ($('#pw-site-url', modalHostEl)?.value || '').trim();
+      modalRef.draft = {
+        btcpay_url: btcpayUrl,
+        btcpay_store: btcpayStore,
+        site_url: siteUrl,
+      };
+      if (btcpayUrl && !/^https?:\/\//i.test(btcpayUrl)) {
+        modalRef.error = 'BTCPay Server URL must start with https:// or http://.';
+        renderModalHost();
+        return;
+      }
+      if (!siteUrl || !/^https?:\/\//i.test(siteUrl)) {
+        modalRef.error = 'Public Ship URL is required and must start with https:// or http://.';
+        renderModalHost();
+        return;
+      }
+      modalRef.saving = true;
+      modalRef.error = '';
+      renderModalHost();
+      const payload = {
+        btcpay_url: btcpayUrl,
+        btcpay_store: btcpayStore,
+        btcpay_key: btcpayKey,
+        btcpay_hook: btcpayHook,
+        site_url: siteUrl,
+      };
+      const r = await apiJson(`${API}/paywall-settings`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!r.ok || !r.data) {
+        if (state.modal === modalRef) {
+          modalRef.saving = false;
+          modalRef.error = r.error || `Could not save settings (${r.status})`;
+          renderModalHost();
+        }
+        return;
+      }
+      state.paywallSettings = {
+        loaded: true,
+        configured: Boolean(r.data.configured),
+        btcpay_url: String(r.data.btcpay_url || ''),
+        btcpay_store: String(r.data.btcpay_store || ''),
+        key_set: Boolean(r.data.key_set),
+        hook_set: Boolean(r.data.hook_set),
+        site_url: String(r.data.site_url || ''),
+        webhook_path: String(r.data.webhook_path || '/apps/lattice/hooks/btcpay'),
+      };
+      if (state.modal === modalRef) closeModal();
+      showToast(state.paywallSettings.configured ? 'BTCPay Bitcoin paywall configured!' : 'Paywall settings saved', 'ok');
+      renderMain();
+    });
+    const clearBtn = $('#pw-clear-btn', modalHostEl);
+    if (clearBtn) {
+      clearBtn.addEventListener('click', async () => {
+        if (!modalRef || modalRef.saving) return;
+        modalRef.saving = true;
+        clearBtn.disabled = true;
+        const r = await apiJson(`${API}/paywall-settings`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ clear_bitcoin: true, site_url: state.paywallSettings.site_url || '' }),
+        });
+        if (r.ok && r.data) {
+          state.paywallSettings = {
+            loaded: true,
+            configured: false,
+            btcpay_url: '',
+            btcpay_store: '',
+            key_set: false,
+            hook_set: false,
+            site_url: String(r.data.site_url || ''),
+            webhook_path: String(r.data.webhook_path || '/apps/lattice/hooks/btcpay'),
+          };
+          if (state.modal === modalRef) closeModal();
+          showToast('BTCPay disconnected', 'ok');
+          renderMain();
+        } else {
+          if (state.modal === modalRef) modalRef.saving = false;
+          showToast(r.error || 'Could not disconnect BTCPay', 'error');
+          if (clearBtn.isConnected) clearBtn.disabled = false;
+        }
+      });
+    }
   }
   const confirmBtn = $('#modal-confirm-btn', modalHostEl);
   if (confirmBtn && state.modal && typeof state.modal.onConfirm === 'function') {
@@ -3148,6 +4652,11 @@ function bindMainEvents() {
   const compVis = $('#comp-vis', mainEl);
   const compPath = $('#comp-path', mainEl);
   const compComments = $('#comp-comments', mainEl);
+  const compPaywallOn = $('#comp-paywall-on', mainEl);
+  const compPwAmount = $('#comp-pw-amount', mainEl);
+  const compPwCurrency = $('#comp-pw-currency', mainEl);
+  const compPwTeaser = $('#comp-pw-teaser', mainEl);
+  const compRecordBtn = $('#comp-record-btn', mainEl);
   const compPubBtn = $('#comp-pub-btn', mainEl);
   const compDraftBtn = $('#comp-draft-btn', mainEl);
   const compImportBtn = $('#comp-import-btn', mainEl);
@@ -3196,6 +4705,7 @@ function bindMainEvents() {
   if (compVis) {
     compVis.addEventListener('change', () => {
       state.composer.visibility = compVis.value;
+      if (state.composer.paywallEnabled) renderMain();
     });
   }
   if (compPath) {
@@ -3212,6 +4722,126 @@ function bindMainEvents() {
       state.composer.allowComments = compComments.checked;
     });
   }
+  if (compPaywallOn) {
+    compPaywallOn.addEventListener('change', () => {
+      state.composer.paywallEnabled = compPaywallOn.checked;
+      state.composer.dirty = true;
+      if (compPaywallOn.checked && !state.composer.paywallAmountInput) {
+        state.composer.paywallAmountInput = state.composer.paywallCurrency === 'usd' ? '5.00' : '5000';
+      }
+      renderMain();
+    });
+  }
+  if (compPwAmount) {
+    compPwAmount.addEventListener('input', () => {
+      state.composer.paywallAmountInput = compPwAmount.value;
+      if (state.composer.paywallCurrency === 'usd') state.composer.paywallUsdInput = compPwAmount.value;
+      else state.composer.paywallSatsInput = compPwAmount.value;
+      state.composer.dirty = true;
+    });
+  }
+  if (compPwCurrency) {
+    compPwCurrency.addEventListener('change', () => {
+      const next = compPwCurrency.value === 'usd' ? 'usd' : 'sats';
+      state.composer.paywallCurrency = next;
+      state.composer.paywallAmountInput = next === 'usd'
+        ? (state.composer.paywallUsdInput || '5.00')
+        : (state.composer.paywallSatsInput || '5000');
+      state.composer.dirty = true;
+      renderMain();
+    });
+  }
+  if (compPwTeaser) {
+    compPwTeaser.addEventListener('input', () => {
+      state.composer.paywallTeaser = compPwTeaser.value;
+      state.composer.dirty = true;
+    });
+  }
+  if (compRecordBtn) {
+    compRecordBtn.addEventListener('click', () => {
+      const ta = $('#comp-body', mainEl);
+      if (ta) {
+        state.composer.selStart = ta.selectionStart ?? ta.value.length;
+        state.composer.selEnd = ta.selectionEnd ?? state.composer.selStart;
+      }
+      if (state.recorder.open) {
+        if (hasActiveRecordingState()) {
+          openModal({
+            kind: 'confirm',
+            title: 'Discard recording?',
+            message: 'Closing the recorder will stop and discard your un-uploaded audio.',
+            confirmLabel: 'Discard',
+            danger: true,
+            onConfirm: () => {
+              resetRecorderState(false);
+              closeModal();
+              renderMain();
+            },
+          });
+        } else {
+          state.recorder.open = false;
+          renderMain();
+        }
+      } else {
+        state.recorder.open = true;
+        ensureS3Status();
+        renderMain();
+      }
+    });
+  }
+
+  const recCloseBtn = $('#rec-close-btn', mainEl);
+  if (recCloseBtn) {
+    recCloseBtn.addEventListener('click', () => {
+      if (hasActiveRecordingState()) {
+        openModal({
+          kind: 'confirm',
+          title: 'Discard recording?',
+          message: 'Closing the recorder will stop and discard your un-uploaded audio.',
+          confirmLabel: 'Discard',
+          danger: true,
+          onConfirm: () => {
+            resetRecorderState(false);
+            closeModal();
+            renderMain();
+          },
+        });
+      } else {
+        state.recorder.open = false;
+        renderMain();
+      }
+    });
+  }
+  const recStartBtn = $('#rec-start-btn', mainEl);
+  if (recStartBtn) recStartBtn.addEventListener('click', startPodcastRecording);
+  const recPauseBtn = $('#rec-pause-btn', mainEl);
+  if (recPauseBtn) recPauseBtn.addEventListener('click', togglePausePodcastRecording);
+  const recStopBtn = $('#rec-stop-btn', mainEl);
+  if (recStopBtn) recStopBtn.addEventListener('click', stopPodcastRecording);
+  const recCancelBtn = $('#rec-cancel-btn', mainEl);
+  if (recCancelBtn) {
+    recCancelBtn.addEventListener('click', () => {
+      resetRecorderState(true);
+      renderMain();
+    });
+  }
+  const recRerecordBtn = $('#rec-rerecord-btn', mainEl);
+  if (recRerecordBtn) {
+    recRerecordBtn.addEventListener('click', () => {
+      resetRecorderState(true);
+      renderMain();
+    });
+  }
+  const recCaption = $('#rec-caption-input', mainEl);
+  if (recCaption) {
+    recCaption.addEventListener('input', () => {
+      state.recorder.caption = recCaption.value;
+    });
+  }
+  const recUploadBtn = $('#rec-upload-btn', mainEl);
+  if (recUploadBtn) recUploadBtn.addEventListener('click', uploadRecordedPodcast);
+  const recRecheckS3 = $('#rec-recheck-s3', mainEl);
+  if (recRecheckS3) recRecheckS3.addEventListener('click', () => ensureS3Status(true));
   if (compPubBtn) {
     compPubBtn.addEventListener('click', triggerPrimaryPublish);
   }
@@ -3244,6 +4874,14 @@ function handleClick(e) {
   }
   if (target.dataset.action === 'new-post') {
     openNewComposer();
+    return;
+  }
+  if (target.dataset.action === 'new-podcast') {
+    openNewComposer({ record: true });
+    return;
+  }
+  if (target.dataset.action === 'paywall-settings') {
+    openPaywallSettingsModal();
     return;
   }
   if (target.dataset.action === 'clear-search') {
@@ -3348,10 +4986,13 @@ function init() {
   document.addEventListener('keydown', handleKeydown);
   window.addEventListener('hashchange', syncFromHash);
   window.addEventListener('beforeunload', (e) => {
-    if (state.view === 'write' && state.composer.dirty && !state.composer.saving) {
+    if (state.view === 'write' && (state.composer.dirty || hasActiveRecordingState()) && !state.composer.saving) {
       e.preventDefault();
       e.returnValue = '';
     }
+  });
+  window.addEventListener('pagehide', () => {
+    resetRecorderState(false);
   });
   bootData();
 }

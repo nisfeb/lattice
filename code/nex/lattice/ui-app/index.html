@@ -1125,11 +1125,34 @@ ul.qlist a:hover { background: var(--surface); }
    No transform/filter/contain or stacking-context z-index on body or .gtb-host
    so fixed popovers anchor cleanly to the viewport and escape over app panes
    while modal dialogs (.dlg) still cover the bar itself. */
-.gtb-host { flex: none; }
+.gtb-host {
+  flex: none;
+  background: var(--pane);
+  --gtb-bg: var(--pane);
+  --gtb-surface: var(--bg);
+  --gtb-surface-hover: var(--surface);
+  --gtb-surface-muted: var(--pane);
+  --gtb-border: var(--border-soft);
+  --gtb-border-strong: var(--border);
+  --gtb-text: var(--text);
+  --gtb-text-secondary: var(--muted);
+  --gtb-text-muted: var(--muted);
+  --gtb-accent: var(--green);
+  --gtb-accent-hover: var(--green-deep);
+  --gtb-on-accent: var(--on-accent, #ffffff);
+  --gtb-font-sans: var(--font, system-ui, sans-serif);
+}
+@supports (color: color-mix(in srgb, red, blue)) {
+  .gtb-host {
+    --gtb-surface-hover: color-mix(in srgb, var(--bg) 88%, var(--text));
+    --gtb-text-secondary: color-mix(in srgb, var(--text) 78%, var(--pane));
+    --gtb-text-muted: color-mix(in srgb, var(--text) 70%, var(--pane));
+  }
+}
 body.has-gtb { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
 body.has-gtb > .ws { flex: 1 1 0; height: auto; min-height: 0; }
 @media (max-width: 820px) {
-  body.has-gtb > .gtb-host { padding-top: env(safe-area-inset-top); background: var(--bg); }
+  body.has-gtb > .gtb-host { padding-top: env(safe-area-inset-top); background: var(--pane); }
   body.has-gtb > .ws { padding-top: 0; }
   body.has-gtb .ws .pane, body.has-gtb .ws.nt #lpane, body.has-gtb .ws.nc #rpane {
     top: var(--gtb-top, 0px); }
@@ -1162,6 +1185,25 @@ body.has-gtb > .ws { flex: 1 1 0; height: auto; min-height: 0; }
   .ibtabs button { padding: 2px 8px; font-size: .82rem; border-radius: 5px; }
   .dlgopt { padding: 6px 10px; font-size: .86rem; border-radius: 5px; }
   .dlgbtns button { padding: 4px 11px; font-size: .85rem; border-radius: 5px; }
+}
+
+/* floating AI chat trigger (95a-ai.js, ui-app/ai.js) */
+.aichat-fab { position: fixed; right: 22px; bottom: 38px; z-index: 35;
+  display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 12px;
+  border: 1px solid var(--border); border-radius: 999px;
+  background: var(--pane); color: var(--text); font: inherit; font-size: .82rem; font-weight: 600;
+  cursor: pointer; box-shadow: 0 4px 16px color-mix(in srgb, var(--text) 16%, transparent);
+  transition: border-color .12s, background .12s, transform .12s; }
+.aichat-fab .ic { width: 15px; height: 15px; color: var(--green); }
+.aichat-fab:hover { border-color: var(--green);
+  background: color-mix(in srgb, var(--green) 10%, var(--pane)); }
+.aichat-fab:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+.aichat-fab.is-open { right: calc(min(400px, calc(100vw - 12px)) + 12px);
+  border-color: var(--green); background: color-mix(in srgb, var(--green) 14%, var(--pane)); }
+@media (max-width: 820px) {
+  .aichat-fab { right: 12px; bottom: calc(62px + env(safe-area-inset-bottom));
+    height: 40px; padding: 0 12px; }
+  .aichat-fab.is-open { display: none; }
 }
 
 </style>

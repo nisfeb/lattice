@@ -255,7 +255,7 @@
     $('rpcmbody').disabled = off;
     $('rpcmpost').disabled = off;
     $('rpcmnote').textContent = cmtFor === current && cmtOn === false
-      ? 'Comments are off for this page. Switch them on in the Page tab.' : '';
+      ? 'Comments are off for this page. Switch them on in the Sharing tab.' : '';
   }
   $('rpcmpost').onclick = async () => {
     const page = current;
