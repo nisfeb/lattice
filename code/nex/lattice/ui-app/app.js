@@ -10218,13 +10218,13 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   const shareWith = async (md) => {
     if (mode === 'know') { knowShareWith(md); return; }
     const shp = normShip($('shwith').value);
-    if (!current) { st('open a page first', false); return; }
+    const target = (typeof curFolder !== 'undefined' && curFolder) || current;
+    if (!target) { st('open a page or folder first', false); return; }
     if (!shp) { st('enter a ship', false); return; }
-    const page = current;
     setGranting(true);
     let r = null;
     try {
-      r = await mutate(api + '/share-file?name=' + encodeURIComponent(page) +
+      r = await mutate(api + '/share-file?name=' + encodeURIComponent(target) +
         '&ship=' + encodeURIComponent(shp) + '&mode=' + md);
     } finally {
       setGranting(false);
@@ -10235,9 +10235,9 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
       return;
     }
     const j = await r.json();
-    $('shres').textContent = shp + ' can now ' + md + ' ' + page +
-      (j.notified ? ' — notified.' : j.folder ? ', and they are told of the folder.'
-        : ' — could not notify (offline?); the grant holds.');
+    $('shres').textContent = shp + ' can now ' + md + ' ' + target +
+      (j.notified ? ', notified.' : j.folder ? ', and they are told of the folder.'
+        : ', queued to notify when reachable; the grant holds.');
     loadPerms();          // the peers panel shows the auto-group
   };
   $('shread').onclick = () => shareWith('read');
@@ -10619,10 +10619,10 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   }
   async function knowGrant(h, who, md) {
     await h.ready;
-    if (h.err) { st('share failed: could not read who this is shared with', false); return false; }
+    if (h.err) { st('share failed: could not read who this is shared with', false); return null; }
     let n = h.sensitive;
     for (let again = false; ; again = true) {
-      if (n > 0 && !(await askConfirm(knowWarn(h.t, n), 'share'))) return false;
+      if (n > 0 && !(await askConfirm(knowWarn(h.t, n), 'share'))) return null;
       const r = await mutate(api + '/share-file?' + knowQ(h.t) + '&' + who + '&mode=' + md +
         (n > 0 ? '&sens=' + n : ''));
       if (r && r.status === 409 && !again) {
@@ -10630,8 +10630,8 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
         try { j = await r.clone().json(); } catch {}
         if (j && j.sensitive > 0) { n = j.sensitive; continue; }
       }
-      if (!r || !r.ok) { st('share failed' + await errText(r), false); return false; }
-      return true;
+      if (!r || !r.ok) { st('share failed' + await errText(r), false); return null; }
+      try { return (await r.json()) || {}; } catch { return {}; }
     }
   }
   async function knowPick(kind, name, md) {
@@ -10643,7 +10643,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
       const r = await mutate(api + '/unshare-file?' + knowQ(h.t) + '&' + who);
       ok = r && r.ok;
       if (!ok) st('share failed' + await errText(r), false);
-    } else ok = await knowGrant(h, who, md);
+    } else ok = !!(await knowGrant(h, who, md));
     if (ok) await knowLoad(h);
     return ok;
   }
@@ -10653,14 +10653,16 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     if (!h) { st('open a memory first', false); return; }
     if (!shp) { st('enter a ship', false); return; }
     setGranting(true);
-    let ok = false;
+    let j = null;
     try {
-      ok = await knowGrant(h, 'ship=' + encodeURIComponent(shp), md);
+      j = await knowGrant(h, 'ship=' + encodeURIComponent(shp), md);
     } finally {
       setGranting(false);
     }
-    $('shres').textContent = ok ? shp + ' can now ' + md + ' ' + h.t.key : '';
-    if (ok) { await knowLoad(h); loadPerms(); }
+    $('shres').textContent = j ? shp + ' can now ' + md + ' ' + h.t.key +
+      (j.notified ? ', notified.' : j.folder ? ', and they are told of the folder.'
+        : ', queued to notify when reachable; the grant holds.') : '';
+    if (j) { await knowLoad(h); loadPerms(); }
   }
   $('aclopen').onclick = () => aclOpen();
   clickAction('share-private', 'Make private', 'Right pane › Page');
@@ -14325,6 +14327,14 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
       refreshCommentBadge();
     }, 300);
   };
+  let notifyTimer = null;
+  const inboxOpen = () => toolShown === 'inbox' || !!($('cmwrap') && !$('cmwrap').hidden);
+  const notifyBumped = () => {
+    refreshInboxBadge(true);
+    if (!inboxOpen()) return;
+    clearTimeout(notifyTimer);
+    notifyTimer = setTimeout(() => { if (inboxOpen()) cmLoad(); }, 300);
+  };
   let lastRev = '';
   try { lastRev = localStorage.latBeaconRev || ''; } catch {}
   const noteRev = (rev) => {
@@ -14395,7 +14405,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
               const sr = /"rev"\s*:\s*"?(\d+)/.exec(data);
               if (sr) sharesRevs.add(sr[1]);
               if (name.slice(0, 3) !== 'old') sharesBumped(data);
-              else if (was) loadShared();
+              else if (was || (data && data !== '0')) loadShared(true);
               continue;
             }
             if (name.slice(-8) === ' /notify') {
@@ -14404,7 +14414,11 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
               lastNotify = data;
               const nr = /"rev"\s*:\s*"?(\d+)/.exec(data);
               if (nr) sharesRevs.add(nr[1]);
-              if (name.slice(0, 3) !== 'old' || was) refreshInboxBadge(true);
+              if (name.slice(0, 3) !== 'old' || was) notifyBumped();
+              else if (data && data !== '0') {
+                refreshInboxBadge();
+                if (inboxOpen()) cmLoad();
+              }
               continue;
             }
             if (name.slice(-7) === ' /folds') {
@@ -14414,7 +14428,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
               const fr = /"rev"\s*:\s*"?(\d+)/.exec(data);
               if (fr) sharesRevs.add(fr[1]);
               if (name.slice(0, 3) !== 'old') foldsBumped(data);
-              else if (was) loadFolds();
+              else if (was || (data && data !== '0')) loadFolds(true);
               continue;
             }
             if (name.slice(-5) !== ' /rev') {

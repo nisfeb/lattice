@@ -1414,9 +1414,9 @@ enum Op {
     Posted(String, String, String),
     /// A comment went to another ship's page: the address, the text, and how the host answered.
     SentRemote(String, String, SentOutcome),
-    /// A ship was let in to a page (edit or read, and whether it was told),
+    /// A ship was let in to a page or folder (edit or read, and notification/folder status),
     /// or put out again.
-    Granted(String, String, bool, bool),
+    Granted(String, String, bool, api::Granted),
     Ungranted(String, String),
     /// A group was written or deleted: what to say about it.
     Grouped(String),
@@ -1448,6 +1448,7 @@ struct KAsk {
 
 enum KDone {
     Granted(api::Holder, bool),
+    GrantedStatus(api::Holder, bool, api::Granted),
     Ungranted(api::Holder),
     /// The ship counts other sensitive memories than were confirmed: the new count to confirm.
     Sens(KAsk),
@@ -3946,7 +3947,7 @@ fn confirm(s: &mut App) {
         let say = format!("{} may now edit {}", a.ship, a.name);
         match s.conn.clone() {
             Some(c) => s.op_req.request((c, a), move |(c, a)| match c.ask_answer(&a.ship, &a.path, true, sens)? {
-                api::KnowGrant::Done => Ok(Op::Asked(say)),
+                api::KnowGrant::Done(_) => Ok(Op::Asked(say)),
                 api::KnowGrant::Sens(n) => Ok(Op::AskConfirmSens(a, n)),
             }),
             None => {
@@ -4879,10 +4880,10 @@ fn applied(s: &mut App, op: Op) {
             load_history(s);
             return;
         }
-        Op::Granted(n, ship, edit, told) => {
+        Op::Granted(n, ship, edit, g) => {
             // the message names its page: the open one may have changed since
             let can = if edit { "edit" } else { "read" };
-            s.note = format!("{ship} can now {can} {n}{}", if told { "" } else { ", and was not reached to be told" });
+            s.note = format!("{ship} can now {can} {n}{}", grant_note_suffix(g, true));
             load_groups(s);
             return;
         }
@@ -5167,6 +5168,10 @@ fn applied(s: &mut App, op: Op) {
             let here = s.kshare.as_ref().is_some_and(|k| k.key == key && k.dir == dir);
             match done {
                 KDone::Granted(who, edit) => s.note = format!("{} can now {} {key}", who.name(), if edit { "edit" } else { "read" }),
+                KDone::GrantedStatus(who, edit, g) => {
+                    let is_ship = matches!(who, api::Holder::Ship(_));
+                    s.note = format!("{} can now {} {key}{}", who.name(), if edit { "edit" } else { "read" }, grant_note_suffix(g, is_ship));
+                }
                 KDone::Ungranted(who) => s.note = format!("{} no longer reads {key}", who.name()),
                 // the ship counts other sensitive memories than were shown: the owner is asked once more, with the new count
                 KDone::Sens(ask) => {
@@ -14921,6 +14926,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
         if let Some(c) = s.conn.clone().filter(|_| w.inbox) {
             s.waiting_req.request(c, |c| c.waiting());
+            if s.inbox {
+                load_comments(s);
+            }
         }
         if down && s.next_sync > clock + SYNC_EVERY {
             // nothing is listening: the ship is asked again as it was before there was a stream
@@ -24660,7 +24668,7 @@ fn access_view(s: &App, k: &Kit) -> El {
                     .gap(2.0)
                     .grow(1.0)
                     .min_w(0.0)
-                    .child(text(g.name.clone()).font(k.ty.ui_medium).color(c.text_base).truncate())
+                    .child(text(g.name.clone()).help(g.name.clone()).font(k.ty.ui_medium).color(c.text_base).truncate())
                     .child(text(format!("{ship_summary} \u{b7} {grant_summary}")).font(k.ty.small).color(c.text_muted)),
             )
             .child(Button::new("Members").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
@@ -24888,7 +24896,7 @@ fn access_view(s: &App, k: &Kit) -> El {
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(text(who.clone()).font(k.ty.mono).color(c.text_base).grow(1.0).min_w(0.0).truncate())
+                .child(text(who.clone()).help(who.clone()).font(k.ty.mono).color(c.text_base).grow(1.0).min_w(0.0).truncate())
                 .child(Button::new("Unban").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
                     let Some(c) = s.conn.clone() else { return };
                     s.op_req.request((c, w.clone()), |(c, who)| {
@@ -24925,7 +24933,7 @@ fn access_view(s: &App, k: &Kit) -> El {
                 let say = if approve { format!("{} may now edit {}", a.ship, a.name) } else { format!("declined {}'s request for {}", a.ship, a.name) };
                 match s.conn.clone() {
                     Some(c) => s.op_req.request((c, a), move |(c, a)| match c.ask_answer(&a.ship, &a.path, approve, 0)? {
-                        api::KnowGrant::Done => Ok(Op::Asked(say)),
+                        api::KnowGrant::Done(_) => Ok(Op::Asked(say)),
                         api::KnowGrant::Sens(n) => Ok(Op::AskConfirmSens(a, n)),
                     }),
                     None => {
@@ -25080,7 +25088,8 @@ fn know_send(s: &mut App, who: api::Holder, edit: bool, sens: u32, again: bool) 
     s.granting = true;
     s.op_req.request((c, key, dir, who), move |(c, key, dir, who)| {
         Ok(match c.know_grant(&key, dir, &who, edit, sens)? {
-            api::KnowGrant::Done => Op::Know(key, dir, KDone::Granted(who, edit)),
+            api::KnowGrant::Done(Some(g)) => Op::Know(key, dir, KDone::GrantedStatus(who, edit, g)),
+            api::KnowGrant::Done(None) => Op::Know(key, dir, KDone::Granted(who, edit)),
             // a second miss is an error to show, not a loop
             api::KnowGrant::Sens(_) if again => return Err("409: the sensitive memories under it changed again. Try once more".into()),
             api::KnowGrant::Sens(n) => Op::Know(key, dir, KDone::Sens(KAsk { who, edit, sens: n, again: true })),
@@ -25179,7 +25188,7 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
                     .gap(1.0)
                     .grow(1.0)
                     .min_w(0.0)
-                    .child(text(who.name().to_owned()).font(k.ty.mono).color(c.text_base).truncate().min_w(0.0))
+                    .child(text(who.name().to_owned()).help(who.name().to_owned()).font(k.ty.mono).color(c.text_base).truncate().min_w(0.0))
                     .child(text(summary).font(k.ty.small).color(c.text_muted).wrap_anywhere().min_w(0.0)),
             )
             .child(Button::new(if edit { "Make read" } else { "Make edit" }).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| know_grant(s, flip.clone(), !edit)).build(k).key(format!("holder-mode-{}", who.name())))
@@ -25197,7 +25206,7 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
                     .gap(1.0)
                     .grow(1.0)
                     .min_w(0.0)
-                    .child(text(name.to_owned()).font(k.ty.mono).color(c.text_base).truncate().min_w(0.0))
+                    .child(text(name.to_owned()).help(name.to_owned()).font(k.ty.mono).color(c.text_base).truncate().min_w(0.0))
                     .child(text(summary).font(k.ty.small).color(c.text_muted).wrap_anywhere().min_w(0.0)),
             )
     };
@@ -25265,7 +25274,7 @@ fn know_share_body(s: &App, ks: &KShare, k: &Kit) -> El {
         }
     }
     for g in s.groups.iter().filter(|g| g.name != "public" && g.ship.is_none() && !g.name.contains('/') && !holds(&g.name)) {
-        let mut name_col = col().gap(1.0).grow(1.0).min_w(0.0).child(text(g.name.clone()).font(k.ty.ui).color(c.text_base).truncate().min_w(0.0));
+        let mut name_col = col().gap(1.0).grow(1.0).min_w(0.0).child(text(g.name.clone()).help(g.name.clone()).font(k.ty.ui).color(c.text_base).truncate().min_w(0.0));
         if let Some(inh) = best_inh(inh_groups, &g.name) {
             name_col = name_col.child(text(know_access_label(None, Some(inh))).key(format!("grp-inherited-{}", g.name)).font(k.ty.small).color(c.text_muted).wrap_anywhere().min_w(0.0));
         }
@@ -25306,6 +25315,19 @@ fn know_grant_typed(s: &mut App, edit: bool) {
     }
 }
 
+/// Notification suffix appended to a grant status note.
+fn grant_note_suffix(g: api::Granted, is_ship: bool) -> &'static str {
+    if g.notified {
+        ""
+    } else if g.folder {
+        ", and they will be told of the folder"
+    } else if is_ship {
+        ", queued to notify when reachable (the grant holds)"
+    } else {
+        ""
+    }
+}
+
 /// Lets the ship typed in the share dialog read or edit the page or folder.
 fn grant(s: &mut App, edit: bool) {
     let (Some(c), Some((name, _))) = (s.conn.clone(), share_target(s)) else {
@@ -25320,8 +25342,8 @@ fn grant(s: &mut App, edit: bool) {
     s.grant_to = TextEdit::new("");
     s.granting = true;
     s.op_req.request((c, p.name.clone(), ship), move |(c, n, ship)| {
-        let told = c.grant(&n, &ship, edit)?;
-        Ok(Op::Granted(n, ship, edit, told))
+        let g = c.grant(&n, &ship, edit)?;
+        Ok(Op::Granted(n, ship, edit, g))
     });
 }
 
@@ -25535,7 +25557,7 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
                     .gap(1.0)
                     .grow(1.0)
                     .min_w(0.0)
-                    .child(text(r.ship.clone()).font(k.ty.mono).color(c.text_base).truncate().min_w(0.0))
+                    .child(text(r.ship.clone()).help(r.ship.clone()).font(k.ty.mono).color(c.text_base).truncate().min_w(0.0))
                     .child(text(how).key(format!("reader-access-{}", r.ship)).font(k.ty.small).color(c.text_muted).wrap_anywhere().min_w(0.0)),
             );
         // a folder's grant is taken back on the folder, not here; Remove acts on the direct grant
@@ -25591,7 +25613,7 @@ fn share_body(s: &App, k: &Kit) -> Option<(String, El)> {
                 .gap(1.0)
                 .grow(1.0)
                 .min_w(0.0)
-                .child(text(g.name.clone()).font(k.ty.ui).color(c.text_base).truncate().min_w(0.0));
+                .child(text(g.name.clone()).help(g.name.clone()).font(k.ty.ui).color(c.text_base).truncate().min_w(0.0));
             if let Some((lvl, dir)) = inherited {
                 let via_label = match lvl {
                     Level::Edit => format!("Can edit through folder {dir}"),
@@ -34625,12 +34647,12 @@ mod tests {
         let mut s = sample("welcome");
         s.groups = vec![Group { name: "team".into(), ships: vec!["~nec".into()], peek: vec!["/x/page/a/code".into()], make: vec![], ..Group::default() }];
         // a list that does not read keeps the field open and says why
-        s.group_edit = Some(("team".into(), TextEdit::new("~nec Bad")));
+        s.group_edit = Some(("team".into(), TextEdit::new("~nec bad!")));
         save_ships(&mut s);
-        assert_eq!(s.note, "Bad is not a ship's name");
-        assert!(matches!(&s.group_edit, Some((n, t)) if n == "team" && t.text == "~nec Bad"));
-        // one that reads closes it (with no ship to write to here, nothing more happens)
-        s.group_edit = Some(("team".into(), TextEdit::new("~nec ~wes")));
+        assert_eq!(s.note, "bad! is not a ship's name");
+        assert!(matches!(&s.group_edit, Some((n, t)) if n == "team" && t.text == "~nec bad!"));
+        // one that reads (including uppercase comet names) closes it (with no ship to write to here, nothing more happens)
+        s.group_edit = Some(("team".into(), TextEdit::new("~NEC ~FOPPEL-FITDYN-DOZNUX-FITHUT--SOMDUR-FAMDEV-FORPET-DAPLYD")));
         save_ships(&mut s);
         assert!(s.group_edit.is_none());
         // a group that went away meanwhile is not written
@@ -41220,7 +41242,10 @@ mod tests {
         let upgraded_k = sb_k.remote.as_ref().unwrap();
         assert_eq!(upgraded_k.mode, "edit");
         assert_eq!(upgraded_k.path, "/apps/lattice/know/vault/team/guide/entry");
-        assert!(sb_k.remote_req.is_pending(), "rev == 0 published -> edit upgrade must trigger browse refresh");
+        assert!(
+            sb_k.remote_req.is_pending() || sb_k.remote_req.take().is_some(),
+            "rev == 0 published -> edit upgrade must trigger browse refresh"
+        );
 
         // Browser-opened (`mode == "published"`) folder-shared Page resolves `<base>/page/<name>/code`.
         let mut sb_p = sample("welcome");
@@ -41551,6 +41576,34 @@ mod tests {
         assert!(hels.iter().any(|e| e.key.as_deref() == Some("rev-3-writer") && e.text.as_deref() == Some("~nec \u{b7} remote save")));
         assert!(hels.iter().any(|e| e.key.as_deref() == Some("rev-2-writer") && e.text.as_deref() == Some("claude-laptop (agent) \u{b7} conflict save")));
         assert!(!hels.iter().any(|e| e.key.as_deref() == Some("rev-1-writer")), "legacy rev without attribution stays clean");
+    }
+
+    #[test]
+    fn grant_status_messages_distinguish_folder_and_queued_delivery() {
+        let mut s = sample("welcome");
+        // Page grant: notified
+        applied(&mut s, Op::Granted("notes/a".into(), "~nec".into(), false, api::Granted { notified: true, folder: false }));
+        assert_eq!(s.note, "~nec can now read notes/a");
+        // Folder grant: tells user they will be told of the folder (not an offline error)
+        applied(&mut s, Op::Granted("notes".into(), "~nec".into(), true, api::Granted { notified: false, folder: true }));
+        assert_eq!(s.note, "~nec can now edit notes, and they will be told of the folder");
+        // Page grant when recipient unreachable: queued notification, grant holds
+        applied(&mut s, Op::Granted("notes/a".into(), "~nec".into(), false, api::Granted { notified: false, folder: false }));
+        assert_eq!(s.note, "~nec can now read notes/a, queued to notify when reachable (the grant holds)");
+
+        // Memory grant: notified, folder, unreachable ship, group, and minimal fallback
+        let ship = api::Holder::Ship("~nec".into());
+        let grp = api::Holder::Group("crew".into());
+        applied(&mut s, Op::Know("/mem/a".into(), false, KDone::GrantedStatus(ship.clone(), false, api::Granted { notified: true, folder: false })));
+        assert_eq!(s.note, "~nec can now read /mem/a");
+        applied(&mut s, Op::Know("/mem".into(), true, KDone::GrantedStatus(ship.clone(), true, api::Granted { notified: false, folder: true })));
+        assert_eq!(s.note, "~nec can now edit /mem, and they will be told of the folder");
+        applied(&mut s, Op::Know("/mem/a".into(), false, KDone::GrantedStatus(ship.clone(), false, api::Granted { notified: false, folder: false })));
+        assert_eq!(s.note, "~nec can now read /mem/a, queued to notify when reachable (the grant holds)");
+        applied(&mut s, Op::Know("/mem/a".into(), false, KDone::GrantedStatus(grp, false, api::Granted { notified: false, folder: false })));
+        assert_eq!(s.note, "crew can now read /mem/a");
+        applied(&mut s, Op::Know("/mem/a".into(), false, KDone::Granted(ship, true)));
+        assert_eq!(s.note, "~nec can now edit /mem/a");
     }
 
     #[test]
@@ -41968,8 +42021,18 @@ mod tests {
         drain_save(&mut smem);
 
         // 6. Published folder FODT with live Conn triggers browse refresh and blocks page_changes while pending.
+        let hold_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hold_addr = hold_listener.local_addr().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let hold_thread = std::thread::spawn(move || {
+            if let Ok((stream, _)) = hold_listener.accept() {
+                let _ = release_rx.recv();
+                drop(stream);
+            }
+        });
         let mut sf_live = init();
-        sf_live.conn = Some(conn);
+        sf_live.marks = Some(Vec::new());
+        sf_live.conn = Some(Conn { url: format!("http://{hold_addr}"), cookie: "urbauth-~zod=test".into() });
         sf_live.shared = vec![Shared {
             host: "~nec".into(),
             path: "/apps/shell/desks/lattice.desk/desk/data/lattice.lattice_app/page/team/dir-index".into(),
@@ -41983,6 +42046,9 @@ mod tests {
         );
         assert!(sf_live.remote_req.is_pending(), "published upgrade with live conn must trigger rev refresh");
         assert!(!page_changes(&sf_live), "page_changes must wait while remote rev refresh is pending");
+        let _ = release_tx.send(());
+        let _ = hold_thread.join();
+        drop(conn);
 
         let logged = log.lock().unwrap();
         assert!(logged.iter().any(|(h, b)| h.starts_with("POST /apps/lattice/remote-save") && b.contains("- [x] todo")), "remote md task toggle must hit /remote-save");
