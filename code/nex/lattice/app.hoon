@@ -788,7 +788,7 @@
           ::  nor for reading the inbox or non-mutating reins bridge ops
           ?:  ?&  =([/lattice %eval-action] p.sage)
                   =/  ea=eval-action:le  !<(eval-action:le q.sage)
-                  ?|  ?=(?(%notify-read %reins-sheets-set %reins-sheet-sync %reins-sheet-unwatch %reins-outbox-ack) -.ea)
+                  ?|  ?=(?(%notify-read %reins-sheets-set %reins-sheet-sync %reins-sheet-unwatch) -.ea)
                       ?&  ?=(%reins-sheet-batch -.ea)
                           !(lien items.ea |=(it=sheet-intent:lrs ?=(?(%create-sheet %patch-sheet) -.it)))
                       ==
@@ -10786,8 +10786,6 @@
     (apply-reins-sheet-unwatch root seen.act sid.act page.act)
       %reins-sheet-batch
     (apply-reins-sheet-batch root now seen.act items.act)
-      %reins-outbox-ack
-    (apply-reins-outbox-ack root sent.act)
       %dname
     ::  the display name sits beside a page's %code or a folder's flags, as
     ::  a %name grub. '' clears it: the name typed at a rename was a valid
@@ -30338,11 +30336,7 @@
   =/  raw=*  (sang-noun:tarball sang.vw)
   =/  cur=(unit watch-state:lrs)  (mole |.(;;(watch-state:lrs raw)))
   ?^  cur  (pure:m u.cur)
-  ::  migrate legacy 2-tuple [seen watches] without wiping watches
-  =/  old=(unit [seen=@uv watches=(map path @t)])
-    (mole |.(;;([seen=@uv watches=(map path @t)] raw)))
-  ?^  old  (pure:m [seen.u.old watches.u.old ~])
-  %-  (say 2 ~[leaf+"lattice: reins-sheets state unreadable; resetting"])
+  %-  (say 2 ~[leaf+"lattice: reins-sheets state unreadable; resetting (archive/recreate affected Reins sheets or restore /reins-sheets owned map)"])
   (pure:m *watch-state:lrs)
 ++  write-reins-sheets
   |=  [root=@ud ws=watch-state:lrs]
@@ -30377,15 +30371,11 @@
   ^-  form:m
   ;<  ob=outbox:lrs  bind:m  (read-reins-outbox root)
   ;<  sent=@ud  bind:m  (read-reins-sent root)
+  ;<  ~  bind:m
+    ?.  (gth sent seq.ob)  (pure:m ~)
+    (write-reins-sent root 0)
+  =?  sent  (gth sent seq.ob)  0
   (put-file (rf root / %'reins-outbox') [/ %noun] (outbox-push-pruned:lrs ob sent jon))
-++  apply-reins-outbox-ack
-  |=  [root=@ud sent=@ud]
-  =/  m  (fiber:fiber:nexus ,~)
-  ^-  form:m
-  ;<  ob=outbox:lrs  bind:m  (read-reins-outbox root)
-  =/  pr=outbox:lrs  (outbox-prune:lrs ob sent)
-  ?:  =(items.pr items.ob)  (pure:m ~)
-  (put-file (rf root / %'reins-outbox') [/ %noun] pr)
 ::  +reins-on-page-saved: called from +write-page-inner on any EXTERNAL
 ::  save (owner HTTP, lattice-fs, Ames collaborator %peer-page-save, batch)
 ::  to a `/boards/<slug>` page. Never fires on internal bridge writes.
@@ -30458,15 +30448,17 @@
     (push-reins-outbox root (en-bridge-error:lrs sid 'sheet path is under a link'))
   =/  xml=@t  (make-board-fods:lrs name headers)
   =/  src=@t  (wrap-content %fods xml)
-  ::  trust=| (do not cull active edit locks), notify-reins=| (no echo loop)
-  ;<  ~  bind:m  (write-page-inner root u.px src | |)
+  ::  Persist ownership and watch BEFORE writing the page so an interrupted
+  ::  create never leaves an orphaned un-owned page on disk.
+  ;<  ~  bind:m
+    %-  write-reins-sheets
+    [root ns (~(put by watches.ws) u.px sid) (~(put by owned.ws) page sid)]
+  ::  trust=& (owner-created board, not peer-written), notify-reins=| (no echo loop)
+  ;<  ~  bind:m  (write-page-inner root u.px src & |)
   ;<  ph=[rev=@ud src=(unit @t)]  bind:m  (page-head u.px)
   ;<  ~  bind:m  (note-writer up u.px rev.ph 'reins' 'create')
   ;<  pen=(unit [pub-pending:lp pub-trying:lp])  bind:m
     (pub-mark root now u.px src)
-  ;<  ~  bind:m
-    %-  write-reins-sheets
-    [root ns (~(put by watches.ws) u.px sid) (~(put by owned.ws) page sid)]
   ;<  ~  bind:m  (push-reins-outbox root (en-bridge-created:lrs sid page rev.ph))
   ;<  ~  bind:m  (yield-event root now pen u.px /writer/yield)
   ;<  ~  bind:m  (prune-page u.px)
@@ -30530,8 +30522,10 @@
     (push-reins-outbox root (en-bridge-patched:lrs sid rev.pc))
   ;<  up=@ud  bind:m  nexus-up
   =/  nsrc=@t  (wrap-content %fods p.pr)
-  ::  trust=| (do not cull active edit locks), notify-reins=| (no echo loop)
-  ;<  ~  bind:m  (write-page-inner root u.px nsrc | |)
+  ;<  pw=?  bind:m  (peer-written u.px)
+  ::  trust=!pw (preserve peer-written edit lock without sandboxing owner boards),
+  ::  notify-reins=| (no echo loop)
+  ;<  ~  bind:m  (write-page-inner root u.px nsrc !pw |)
   ;<  ph=[rev=@ud src=(unit @t)]  bind:m  (page-head u.px)
   ;<  ~  bind:m  (note-writer up u.px rev.ph 'reins' 'reins-patch')
   ;<  pen=(unit [pub-pending:lp pub-trying:lp])  bind:m
@@ -30633,18 +30627,17 @@
   =/  m  (fiber:fiber:nexus ,@ud)
   ^-  form:m
   ;<  ob=outbox:lrs  bind:m  (read-reins-outbox root)
+  ;<  sent=@ud  bind:m
+    ?.  (gth sent seq.ob)  (pure:m sent)
+    ;<  ~  bind:m  (write-reins-sent root 0)
+    (pure:m 0)
   =/  todo=(list [id=@ud jon=json])  (outbox-since:lrs ob sent)
-  =/  orig=@ud  sent
-  ;<  ns=@ud  bind:m
-    |-  ^-  form:m
-    ?~  todo  (pure:m sent)
-    ;<  ok=?  bind:m  (reins-poke-json our jon.i.todo)
-    ?.  ok  (pure:m sent)
-    ;<  ~  bind:m  (write-reins-sent root id.i.todo)
-    $(todo t.todo, sent id.i.todo)
-  ?.  (gth ns orig)  (pure:m ns)
-  ;<  ~  bind:m  (poke-eval [%reins-outbox-ack ns])
-  (pure:m ns)
+  |-  ^-  form:m
+  ?~  todo  (pure:m sent)
+  ;<  ok=?  bind:m  (reins-poke-json our jon.i.todo)
+  ?.  ok  (pure:m sent)
+  ;<  ~  bind:m  (write-reins-sent root id.i.todo)
+  $(todo t.todo, sent id.i.todo)
 ++  reins-handle-data
   |=  [our=@p last=(unit *)]
   =/  m  (fiber:fiber:nexus ,(unit *))

@@ -357,7 +357,11 @@
   ::  pruning delivered items removes id <= sent while preserving seq
   =/  pr=outbox:rs  (outbox-prune:rs ob 2)
   =/  pp=outbox:rs  (outbox-push-pruned:rs ob 2 s+'d')
-  ::  verify batch > 64 entries does not evict unsent replies, and cap holds
+  ::  clamping sent > seq.ob (e.g. after outbox reset) preserves all items
+  =/  cl-pr=outbox:rs  (outbox-prune:rs ob 99)
+  =/  cl-pp=outbox:rs  (outbox-push-pruned:rs ob 99 s+'e')
+  =/  cl-sn  (outbox-since:rs ob 99)
+  ::  verify cap > 64 and pushing past outbox-cap retains newest outbox-cap entries
   =/  n=@ud  (add 20 outbox-cap:rs)
   =/  big=outbox:rs  *outbox:rs
   =/  i=@ud  0
@@ -372,6 +376,10 @@
     (expect-eq !>(~[[3 s+'c']]) !>(items.pr))
     (expect-eq !>(4) !>(seq.pp))
     (expect-eq !>(~[[3 s+'c'] [4 s+'d']]) !>((outbox-since:rs pp 2)))
+    (expect-eq !>(items.ob) !>(items.cl-pr))
+    (expect-eq !>(4) !>(seq.cl-pp))
+    (expect-eq !>(4) !>((lent items.cl-pp)))
+    (expect-eq !>(~[[1 s+'a'] [2 s+'b'] [3 s+'c']]) !>(cl-sn))
     (expect-eq !>(n) !>(seq.big))
     (yes (gth outbox-cap:rs 64))
     (expect-eq !>(outbox-cap:rs) !>((lent items.big)))
@@ -528,13 +536,10 @@
   =/  p-oob
     (patch-board-fods:rs cov-xml ~[[99 (~(gas by *(map @t @t)) ~[['ID' 'K-3333']])]])
   ;:  weld
-    (yes ?=(%| -.p-cov-id))
-    (yes (has "cannot write ID cell:" (trip ?:(?=(%| -.p-cov-id) p.p-cov-id ''))))
+    (expect-eq !>([%| 'cannot write ID cell at row 2: target cell is covered or merged']) !>(p-cov-id))
     (yes ?=(%& -.p-cov-notes))
-    (yes ?=(%| -.p-noid))
-    (yes (has "cannot write ID cell:" (trip ?:(?=(%| -.p-noid) p.p-noid ''))))
-    (yes ?=(%| -.p-oob))
-    (yes (has "cannot write ID cell:" (trip ?:(?=(%| -.p-oob) p.p-oob ''))))
+    (expect-eq !>([%| 'cannot write ID cell at row 2: missing ID column']) !>(p-noid))
+    (expect-eq !>([%| 'cannot write ID cell at row 99: target row not found']) !>(p-oob))
   ==
 ++  test-entity-heavy-attribute-linear-scan
   ::  M1 regression: 500 entities inside a single formula attribute must scan
@@ -661,18 +666,18 @@
   =/  raw-w=(map path @t)  (snapshot-to-watches:rs snaps)
   =/  owned=(map @t @t)
     %-  ~(gas by *(map @t @t))
-    ~[['boards/live' '0v1.a'] ['boards/archived-owned' '0v9.z']]
+    ~[['boards/live' '0v1.a'] ['boards/broken' '0v3.c'] ['boards/archived-owned' '0v9.z']]
   =/  filt=(map path @t)  (filter-owned-watches:rs owned raw-w)
   =/  ws=watch-state:rs  [0v0 filt owned]
   ;:  weld
-    ::  snapshot-to-watches excludes creating, error, archived
-    (expect-eq !>(2) !>(~(wyt by raw-w)))
+    ::  snapshot-to-watches drops only archived (keeping active and error)
+    (expect-eq !>(4) !>(~(wyt by raw-w)))
     (yes (~(has by raw-w) /boards/live))
-    (no (~(has by raw-w) /boards/pending))
-    (no (~(has by raw-w) /boards/broken))
+    (yes (~(has by raw-w) /boards/pending))
+    (yes (~(has by raw-w) /boards/broken))
     (no (~(has by raw-w) /boards/old))
-    ::  filter-owned-watches refuses to adopt pre-existing unowned page
-    (expect-eq !>((~(gas by *(map path @t)) ~[[/boards/live '0v1.a']])) !>(filt))
+    ::  filter-owned-watches keeps owned active + error, refuses unowned/uncreated
+    (expect-eq !>((~(gas by *(map path @t)) ~[[/boards/live '0v1.a'] [/boards/broken '0v3.c']])) !>(filt))
     ::  is-owned-board & is-guarded-board (C3 agent-key guard)
     (expect-eq !>(`'0v1.a') !>((is-owned-board:rs ws /boards/live)))
     (expect-eq !>(`'0v9.z') !>((is-owned-board:rs ws /boards/archived-owned)))

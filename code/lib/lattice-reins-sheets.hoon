@@ -97,8 +97,9 @@
   =/  k=(unit @t)  (board-path-cord pax)
   &(?=(^ k) =(`sid (~(get by owned) u.k)))
 ::  +snapshot-to-watches: derive watched map from `sheets-snapshot`,
-::  keeping only `active` entries with valid `boards/<slug>` paths
-::  (excluding `creating`, `error`, and `archived`).
+::  dropping only `archived` entries (keeping `active` and `error` so an
+::  owner fixing a header pushes immediately; unowned/uncreated pages are
+::  filtered out by `filter-owned-watches`).
 ++  snapshot-to-watches
   |=  items=(list sheet-snap-item)
   ^-  (map path @t)
@@ -106,15 +107,17 @@
   |-  ^-  (map path @t)
   ?~  items  m
   =*  it  i.items
-  ?.  =('active' status.it)  $(items t.items)
+  ?:  =('archived' status.it)  $(items t.items)
   =/  pax=(unit path)  (parse-board-path page.it)
   ?~  pax  $(items t.items)
   ?:  =('' id.it)  $(items t.items)
   $(items t.items, m (~(put by m) u.pax id.it))
-::  +outbox-prune: drop all entries with id <= `sent`
+::  +outbox-prune: drop all entries with id <= `sent` (clamping `sent` to 0
+::  if it exceeds `seq.ob`, e.g. after an outbox reset)
 ++  outbox-prune
   |=  [ob=outbox sent=@ud]
   ^-  outbox
+  =?  sent  (gth sent seq.ob)  0
   :-  seq.ob
   (skim items.ob |=([id=@ud *] (gth id sent)))
 ::  +outbox-push: append one outbound `%json` poke, capping retained history
@@ -129,10 +132,12 @@
   |=  [ob=outbox sent=@ud jon=json]
   ^-  outbox
   (outbox-push (outbox-prune ob sent) jon)
-::  +outbox-since: items with id > `last`, oldest first (ascending id)
+::  +outbox-since: items with id > `last`, oldest first (ascending id),
+::  clamping `last` to 0 if it exceeds `seq.ob`
 ++  outbox-since
   |=  [ob=outbox last=@ud]
   ^-  (list [id=@ud jon=json])
+  =?  last  (gth last seq.ob)  0
   %-  flop
   %+  skim  items.ob
   |=([id=@ud *] (gth id last))

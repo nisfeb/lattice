@@ -804,10 +804,8 @@
   =/  c-spc=(unit @ud)  (~(get by hm) 'spec')
   =/  c-pri=(unit @ud)  (~(get by hm) 'priority')
   =/  c-nts=(unit @ud)  (~(get by hm) 'notes')
-  =/  want-list=(list @ud)
+  =/  wl=(list @ud)
     (murn `(list (unit @ud))`~[c-id c-rdy c-sts c-prj c-ttl c-spc c-pri c-nts] same)
-  ?~  want-list  [%| 'missing required header: ID']
-  =/  wl=(list @ud)  want-list
   =/  want=(set @ud)  (silt wl)
   =/  lim=@ud  (roll wl max)
   =/  get-v
@@ -1177,7 +1175,7 @@
 ::  every untouched cell byte-for-byte and patching only target cols in `pm`.
 ::  Refuses with an error if the target ID cell is covered/merged.
 ++  patch-one-row
-  |=  [raw=@t re=row-elem pm=(map @ud @t) has-cx=? id-col=(unit @ud)]
+  |=  [raw=@t re=row-elem rnum=@ud pm=(map @ud @t) has-cx=? id-col=(unit @ud)]
   ^-  (each @t @t)
   =/  ra=(list attr)  (set-rep-attr a.re 'table:number-rows-repeated' 1)
   =/  ces=(list cell-elem)  (extract-cell-elems inner.re)
@@ -1219,7 +1217,7 @@
       (emit-elem-rep raw tag 'table:number-columns-repeated' a.ce empty.ce oe.ce cs.ce (sub end cur))
     ^$(ces t.ces, col end, targs (skip targs |=([c=@ud *] (lth c end))), acc acc)
   ?:  &(cov.ce =(id-col `c.i.ir))
-    [%| 'cannot write ID cell: target cell is covered or merged']
+    [%| (crip :(weld "cannot write ID cell at row " (a-co:co rnum) ": target cell is covered or merged"))]
   =?  acc  (gth c.i.ir cur)
     :_  acc
     (emit-elem-rep raw tag 'table:number-columns-repeated' a.ce empty.ce oe.ce cs.ce (sub c.i.ir cur))
@@ -1276,7 +1274,7 @@
       =/  ci=(unit @ud)  (~(get by hm) cn)
       ?~  ci
         ?:  =('id' cn)
-          [%| 'cannot write ID cell: missing ID column']
+          [%| (crip :(weld "cannot write ID cell at row " (a-co:co row.rp) ": missing ID column"))]
         $(cs t.cs)
       $(cs t.cs, prev (~(put by prev) u.ci +.i.cs))
     ?:  ?=(%| -.upd)  upd
@@ -1302,11 +1300,14 @@
     |-  ^-  (each (list [sp=span txt=@t]) @t)
     ?~  res
       ::  If any unvisited target row requested writing ID, fail explicitly
-      ?:  ?&  ?=(^ id-col)
-              %+  lien  rem
-              |=([* pm=(map @ud @t)] (~(has by pm) u.id-col))
-          ==
-        [%| 'cannot write ID cell: target row not found']
+      =/  miss-id=(unit @ud)
+        ?~  id-col  ~
+        |-  ^-  (unit @ud)
+        ?~  rem  ~
+        ?:  (~(has by pm.i.rem) u.id-col)  `r.i.rem
+        $(rem t.rem)
+      ?^  miss-id
+        [%| (crip :(weld "cannot write ID cell at row " (a-co:co u.miss-id) ": target row not found"))]
       [%& (flop reps)]
     ?~  rem  [%& (flop reps)]
     =*  re  i.res
@@ -1337,7 +1338,7 @@
       =?  parts  (gth r.i.hs cur)
         :_  parts
         (emit-elem-rep f 'table:table-row' 'table:number-rows-repeated' a.re empty.re oe.re cs.re (sub r.i.hs cur))
-      =/  pr=(each @t @t)  (patch-one-row f re pm.i.hs has-cx id-col)
+      =/  pr=(each @t @t)  (patch-one-row f re r.i.hs pm.i.hs has-cx id-col)
       ?:  ?=(%| -.pr)  pr
       $(hs t.hs, cur +(r.i.hs), parts [p.pr parts])
     ?:  ?=(%| -.rep-txt)  rep-txt
