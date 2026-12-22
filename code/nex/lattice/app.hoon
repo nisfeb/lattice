@@ -21164,7 +21164,7 @@
   =/  s=@t  (~(gut by cfg) 'site' '')
   ?:  |(=('' s) !(http-url-ok:lpw s))  ""
   =/  t=tape  (trip s)
-  ?~(t "" ?:(=('/' (rear t)) (snip t) t))
+  ?~(t "" ?:(=('/' (rear t)) (snip `tape`t) t))
 ++  paywall-client-key
   |=  req=inbound-request:eyre
   ^-  @t
@@ -28444,7 +28444,7 @@
       =/  wu=@t
         ?.  &(?=(%clearweb sm) !=('' site))  ''
         =/  st=tape  (trip site)
-        =/  clean=tape  ?~(st "" ?:(=('/' (rear st)) (snip st) st))
+        =/  clean=tape  ?~(st "" ?:(=('/' (rear st)) (snip `tape`st) st))
         (crip "{clean}/apps/lattice/c/{(pax-str inner)}")
       =/  ttl=@t  (page-title-of body (crip (pax-str inner)))
       (pure:q [%md (pub-stub:lpw ttl pw body wu)])
