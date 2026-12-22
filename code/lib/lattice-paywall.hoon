@@ -44,14 +44,16 @@
   ==
 ::  caps and limits
 ::
-++  pending-total-max  400
-++  pending-max       100
-++  pending-page-max  20
-++  pending-window    ~h1
-++  pending-ttl       ~d7
-++  max-sats          2.100.000.000
-++  max-cents         10.000.000
-++  max-teaser        600
+++  pending-total-max    400
+++  pending-max          100
+++  pending-page-max     20
+++  pending-window       ~h1
+++  pending-reserve-ttl  ~m5
+++  pending-closed-ttl   ~d1
+++  pending-ttl          ~d7
+++  max-sats             2.100.000.000
+++  max-cents            10.000.000
+++  max-teaser           600
 ::  +active: whether a page paywall actually gates access.
 ::
 ++  active
@@ -124,15 +126,30 @@
     sats-total   ?:(?=(%sats currency) (add sats-total.rec amount) sats-total.rec)
     cents-total  ?:(?=(%usd currency) (add cents-total.rec amount) cents-total.rec)
   ==
-::  +can-checkout: check total retained pending cap plus site-wide and
+::  +pending-live: whether a pending record is still within its retention TTL.
+::  - Unfilled reservations (inv='') expire after 5 minutes (mid-HTTP crash).
+::  - Closed records (settled=&: unlocked or expired/invalid) expire after 24h.
+::  - Unsettled live invoices stay for 7 days for slow on-chain confirmations.
+::
+++  pending-live
+  |=  [p=pending-pay now=@da]
+  ^-  ?
+  =/  ttl=@dr
+    ?:  =('' inv.p)  pending-reserve-ttl
+    ?:  settled.p    pending-closed-ttl
+    pending-ttl
+  (gth (add at.p ttl) now)
+::  +can-checkout: check unexpired total pending cap plus site-wide and
 ::  per-page in-flight caps (unsettled pendings younger than 1 hour).
 ::
 ++  can-checkout
   |=  [live=(list pending-pay) pax=path now=@da]
   ^-  ?
-  ?:  (gte (lent live) pending-total-max)  |
+  =/  kept=(list pending-pay)
+    (skim live |=(p=pending-pay (pending-live p now)))
+  ?:  (gte (lent kept) pending-total-max)  |
   =/  in-flight=(list pending-pay)
-    %+  skim  live
+    %+  skim  kept
     |=(p=pending-pay &(!settled.p (gth (add at.p pending-window) now)))
   ?:  (gte (lent in-flight) pending-max)  |
   =/  for-page=@ud

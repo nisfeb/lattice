@@ -55,19 +55,30 @@
   ==
 ++  test-checkout-caps
   =/  now=@da  ~2026.12.21..12.00.00
-  =/  fresh=pending-pay:lpw  [/posts/a 0v1 'i1' 0v2 5.000 %sats (sub now ~m10) |]
-  =/  settled-p=pending-pay:lpw  [/posts/a 0v1 'i2' 0v3 5.000 %sats (sub now ~m10) &]
-  =/  stale-p=pending-pay:lpw  [/posts/a 0v1 'i3' 0v4 5.000 %sats (sub now ~h2) |]
-  =/  page-full=(list pending-pay:lpw)  (reap pending-page-max:lpw fresh)
+  =/  fresh=pending-pay:lpw       [/posts/a 0v1 'i1' 0v2 5.000 %sats (sub now ~m10) |]
+  =/  settled-p=pending-pay:lpw   [/posts/a 0v1 'i2' 0v3 5.000 %sats (sub now ~m10) &]
+  =/  stale-p=pending-pay:lpw     [/posts/a 0v1 'i3' 0v4 5.000 %sats (sub now ~h2) |]
+  =/  old-open=pending-pay:lpw    [/posts/a 0v1 'i4' 0v5 5.000 %sats (sub now ~d8) |]
+  =/  old-closed=pending-pay:lpw  [/posts/a 0v1 'i5' 0v6 5.000 %sats (sub now ~d2) &]
+  =/  old-res=pending-pay:lpw     [/posts/a 0v1 '' 0v7 5.000 %sats (sub now ~m10) |]
+  =/  page-full=(list pending-pay:lpw)   (reap pending-page-max:lpw fresh)
   =/  total-full=(list pending-pay:lpw)  (reap pending-total-max:lpw settled-p)
   ;:  weld
+    (expect !>((pending-live:lpw fresh now)))
+    (expect !>((pending-live:lpw settled-p now)))
+    (expect !>(!(pending-live:lpw old-open now)))
+    (expect !>(!(pending-live:lpw old-closed now)))
+    (expect !>(!(pending-live:lpw old-res now)))
     (expect !>((can-checkout:lpw (reap pending-page-max:lpw settled-p) /posts/a now)))
     (expect !>((can-checkout:lpw (reap pending-page-max:lpw stale-p) /posts/a now)))
     (expect !>(!(can-checkout:lpw page-full /posts/a now)))
     ::  per-page cap on /posts/a does not block /posts/b
     (expect !>((can-checkout:lpw page-full /posts/b now)))
-    ::  total retained cap strictly bounds pending storage/scan even for settled records
+    ::  total retained cap bounds live records, never deadlocking on expired records
     (expect !>(!(can-checkout:lpw total-full /posts/b now)))
+    (expect !>((can-checkout:lpw (reap pending-total-max:lpw old-open) /posts/a now)))
+    (expect !>((can-checkout:lpw (reap pending-total-max:lpw old-closed) /posts/a now)))
+    (expect !>((can-checkout:lpw (reap pending-total-max:lpw old-res) /posts/a now)))
   ==
 ++  test-safe-teaser-strips-media-and-html
   =/  body=@t

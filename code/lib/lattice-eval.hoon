@@ -211,9 +211,10 @@
       [%acl-move-grants sk=share-kind:ls from=path to=(unit path) own=?]
       [%acl-move-share sk=share-kind:ls from=path to=path pre=holds:ls]
       ::  Bitcoin paywall mutations serialized through the writer:
-      ::  per-page paywall config, pending checkout creation/pruning, and
-      ::  idempotent unlock recording.
+      ::  per-page paywall config, atomic checkout slot reservation, pending
+      ::  invoice recording/cleanup, and idempotent unlock recording.
       [%paywall-set pax=path cfg=paywall-cfg:lpw]
+      [%paywall-reserve tok=@ta pen=pending-pay:lpw]
       [%paywall-pending tok=@ta pen=pending-pay:lpw]
       [%paywall-pending-drop tok=@ta]
       [%paywall-unlock pax=path pid=@uv code=@uv amount=@ud cur=currency:lpw tok=(unit @ta)]

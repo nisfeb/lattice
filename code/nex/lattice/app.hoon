@@ -10793,27 +10793,43 @@
       ?.  =(0v0 pid.old)  (pure:(fiber:fiber:nexus ,@uv) pid.old)
       ;<  eny=@uvJ  bind:(fiber:fiber:nexus ,@uv)  get-entropy:io
       (pure:(fiber:fiber:nexus ,@uv) (end [3 16] (shax (jam [%pwid eny now pax.act]))))
-    =/  next=paywall-cfg:lpw  cfg.act(pid pid)
-    ::  Keep stored price/teaser when disabled so toggling off and back on
-    ::  preserves the creator's settings; +active gates all access checks.
+    ::  Keep stored price/currency/teaser when disabling with blank defaults
+    ::  so toggling off and back on preserves the creator's settings; +active
+    ::  gates all access checks.
+    =/  next=paywall-cfg:lpw
+      ?:  &(!enabled.cfg.act =(0 amount.cfg.act) =('' teaser.cfg.act))
+        old(enabled |, pid pid)
+      cfg.act(pid pid)
     ;<  ~  bind:m  (put-file (rf up pdir %paywall) [/ %noun] [%1 next])
     ;<  ~  bind:m  (send-public-how root)
     ;<  mode=share-mode:le  bind:m  (read-share pdir)
     ?:  ?=(%private mode)  (pure:m ~)
     (apply-share root now pax.act mode |)
-      %paywall-pending
-    ::  +serve-paywall-checkout enforces +can-checkout before calling BTCPay.
-    ::  Once BTCPay has minted an invoice, always persist the pending record
-    ::  so a buyer can never pay an invoice whose session was dropped.
+      %paywall-reserve
+    ::  Atomically prune expired pending records, enforce +can-checkout inside
+    ::  the single writer, and reserve a slot (inv='') BEFORE calling BTCPay.
     ;<  ~  bind:m  (ensure-dirs up / /paywall/pending)
     ;<  ~  bind:m  (prune-paywall-pending up now)
+    ;<  live=(list [tok=@ta p=pending-pay:lpw])  bind:m  (list-paywall-pending up)
+    ?.  (can-checkout:lpw (turn live tail) pax.pen.act now)
+      (pure:m ~)
+    (put-file (rf up /paywall/pending tok.act) [/ %noun] [%1 pen.act])
+      %paywall-pending
+    ::  Record the minted BTCPay invoice id onto an already-reserved slot
+    ::  unconditionally so a paid invoice is never orphaned.
+    ;<  ~  bind:m  (ensure-dirs up / /paywall/pending)
     (put-file (rf up /paywall/pending tok.act) [/ %noun] [%1 pen.act])
       %paywall-pending-drop
-    ::  Mark expired/invalid invoices closed so they immediately release the
-    ::  1-hour in-flight checkout cap while staying around for the 7-day TTL
-    ::  in case a late payment is later marked Settled in BTCPay.
+    ::  Cull an unfilled reservation (inv='', BTCPay failed before minting);
+    ::  otherwise mark an expired/invalid invoice closed (settled=&) so it
+    ::  releases the 1-hour in-flight cap immediately while remaining available
+    ::  for 24 hours (pending-closed-ttl) in case of a late settlement.
     ;<  pen=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up tok.act)
-    ?:  |(?=(~ pen) settled.u.pen)  (pure:m ~)
+    ?~  pen  (pure:m ~)
+    ?:  =('' inv.u.pen)
+      ;<  *  bind:m  (cull-soft:io (rf up /paywall/pending tok.act))
+      (pure:m ~)
+    ?:  settled.u.pen  (pure:m ~)
     (put-file (rf up /paywall/pending tok.act) [/ %noun] [%1 u.pen(settled &)])
       %paywall-unlock
     ;<  ~  bind:m  (ensure-dirs up / /paywall/unlocks)
@@ -21073,7 +21089,7 @@
   ;<  all=(list [tok=@ta p=pending-pay:lpw])  bind:m  (list-paywall-pending up)
   |-  ^-  form:m
   ?~  all  (pure:m ~)
-  ?:  (gth (add at.p.i.all pending-ttl:lpw) now)
+  ?:  (pending-live:lpw p.i.all now)
     $(all t.all)
   ;<  *  bind:m  (cull-soft:io (rf up /paywall/pending tok.i.all))
   $(all t.all)
@@ -21189,15 +21205,20 @@
   ?.  (takes-bitcoin:lpw cfg)
     (send-err eyre-id 503 'bitcoin paywall is not configured')
   ;<  now=@da  bind:m  bowl-now
-  ;<  live=(list [tok=@ta p=pending-pay:lpw])  bind:m  (list-paywall-pending up)
-  ?.  (can-checkout:lpw (turn live tail) pax now)
-    (send-err eyre-id 429 'too many checkouts in flight; try again shortly')
-  ;<  eny=@uvJ  bind:m  get-entropy:io
-  =/  tok=@ta  (crip :(weld "t-" (hex-16:lpw (end [3 8] (shax (jam [%tok eny now])))) (hex-16:lpw (end [3 8] (shax (jam [%tok2 eny]))))))
-  =/  code=@uv  (end [3 16] (shax (jam [%code eny now pax])))
   =/  site=tape  (paywall-site-url cfg)
   ?:  =(~ site)
     (send-err eyre-id 503 'bitcoin paywall public site URL is not configured')
+  ;<  eny=@uvJ  bind:m  get-entropy:io
+  =/  tok=@ta  (crip :(weld "t-" (hex-16:lpw (end [3 8] (shax (jam [%tok eny now])))) (hex-16:lpw (end [3 8] (shax (jam [%tok2 eny]))))))
+  =/  code=@uv  (end [3 16] (shax (jam [%code eny now pax])))
+  ::  Atomically reserve a checkout slot in the writer BEFORE calling BTCPay
+  ::  so concurrent requests cannot bypass per-page, hourly, or total caps.
+  =/  res=pending-pay:lpw  [pax pid.pw '' code amount.pw currency.pw now |]
+  ;<  ~  bind:m  (poke-eval [%paywall-reserve tok res])
+  ;<  ~  bind:m  writer-drain
+  ;<  reserved=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up tok)
+  ?~  reserved
+    (send-err eyre-id 429 'too many checkouts in flight; try again shortly')
   =/  redir=@t  (crip "{site}/apps/lattice/paywall/return?tok={(trip tok)}")
   =/  btcpay-req=request:http
     %:  invoice-request:lbp
@@ -21211,17 +21232,21 @@
       redir
     ==
   ;<  resp=(unit [code=@ud body=@t])  bind:m  (btcpay-http btcpay-req)
-  ?~  resp  (send-err eyre-id 502 'could not reach BTCPay Server')
+  ?~  resp
+    ;<  ~  bind:m  (poke-eval [%paywall-pending-drop tok])
+    (send-err eyre-id 502 'could not reach BTCPay Server')
   ?.  &((gte code.u.resp 200) (lth code.u.resp 300))
+    ;<  ~  bind:m  (poke-eval [%paywall-pending-drop tok])
     (send-err eyre-id 502 'BTCPay Server refused the invoice')
   =/  inv  (read-invoice:lbp body.u.resp)
-  ?:  |(?=(~ inv) =('' link.u.inv) !(http-url-ok:lpw link.u.inv))
+  ?:  |(?=(~ inv) =('' id.u.inv) =('' link.u.inv) !(http-url-ok:lpw link.u.inv))
+    ;<  ~  bind:m  (poke-eval [%paywall-pending-drop tok])
     (send-err eyre-id 502 'BTCPay Server returned an invalid invoice')
-  =/  pen=pending-pay:lpw  [pax pid.pw id.u.inv code amount.pw currency.pw now |]
+  =/  pen=pending-pay:lpw  res(inv id.u.inv)
   ;<  ~  bind:m  (poke-eval [%paywall-pending tok pen])
   ;<  ~  bind:m  writer-drain
   ;<  saved=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up tok)
-  ?~  saved
+  ?.  &(?=(^ saved) =(id.u.inv inv.u.saved))
     (send-err eyre-id 503 'could not record checkout; try again')
   (send-see-other eyre-id (trip link.u.inv))
 ++  serve-paywall-return
@@ -21233,7 +21258,7 @@
   ?.  &(!=('' tok) ((sane %ta) tok))
     (send-err eyre-id 400 'missing checkout token')
   ;<  pen=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up `@ta`tok)
-  ?~  pen
+  ?:  |(?=(~ pen) =('' inv.u.pen))
     %+  send-html-private  eyre-id
     %:  paywall-html-shell  "Checkout expired"
       "<h1>Checkout expired</h1><p class=\"pw-teaser\">This checkout session expired. Go back to the post to start a fresh payment, or enter your unlock code if you already paid.</p>"
