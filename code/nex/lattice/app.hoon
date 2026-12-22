@@ -5965,10 +5965,11 @@
     ?.  ex  (send-err eyre-id 404 'no such page')
     =/  parsed=(unit paywall-cfg:lpw)  (parse-cfg-json:lpw (req-body req))
     ?~  parsed  (send-err eyre-id 400 'invalid paywall settings (amount must be positive when enabled)')
-    ;<  old-pw=paywall-cfg:lpw  bind:m  (read-page-paywall up pax)
     ;<  ~  bind:m  (poke-eval [%paywall-set pax u.parsed])
-    ;<  rec=unlock-rec:lpw  bind:m  (read-paywall-unlocks up pid.old-pw pax)
-    (send-json eyre-id (cfg-to-json:lpw u.parsed count.rec))
+    ;<  ~  bind:m  writer-drain
+    ;<  saved-pw=paywall-cfg:lpw  bind:m  (read-page-paywall up pax)
+    ;<  rec=unlock-rec:lpw  bind:m  (read-paywall-unlocks up pid.saved-pw pax)
+    (send-json eyre-id (cfg-to-json:lpw saved-pw count.rec))
       ::  commons mirror status for the settings page: is the %obelisk
       ::  desk's agent running, and is the mirror enabled.
       [%'GET' %obelisk-status]
@@ -10801,15 +10802,19 @@
     ?:  ?=(%private mode)  (pure:m ~)
     (apply-share root now pax.act mode |)
       %paywall-pending
+    ::  +serve-paywall-checkout enforces +can-checkout before calling BTCPay.
+    ::  Once BTCPay has minted an invoice, always persist the pending record
+    ::  so a buyer can never pay an invoice whose session was dropped.
     ;<  ~  bind:m  (ensure-dirs up / /paywall/pending)
     ;<  ~  bind:m  (prune-paywall-pending up now)
-    ;<  live=(list [tok=@ta p=pending-pay:lpw])  bind:m  (list-paywall-pending up)
-    ?.  (can-checkout:lpw (turn live tail) pax.pen.act now)
-      (pure:m ~)
     (put-file (rf up /paywall/pending tok.act) [/ %noun] [%1 pen.act])
       %paywall-pending-drop
-    ;<  *  bind:m  (cull-soft:io (rf up /paywall/pending tok.act))
-    (pure:m ~)
+    ::  Mark expired/invalid invoices closed so they immediately release the
+    ::  1-hour in-flight checkout cap while staying around for the 7-day TTL
+    ::  in case a late payment is later marked Settled in BTCPay.
+    ;<  pen=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up tok.act)
+    ?:  |(?=(~ pen) settled.u.pen)  (pure:m ~)
+    (put-file (rf up /paywall/pending tok.act) [/ %noun] [%1 u.pen(settled &)])
       %paywall-unlock
     ;<  ~  bind:m  (ensure-dirs up / /paywall/unlocks)
     =/  pkey=@ta  (pid-key:lpw pid.act pax.act)
@@ -21214,6 +21219,10 @@
     (send-err eyre-id 502 'BTCPay Server returned an invalid invoice')
   =/  pen=pending-pay:lpw  [pax pid.pw id.u.inv code amount.pw currency.pw now |]
   ;<  ~  bind:m  (poke-eval [%paywall-pending tok pen])
+  ;<  ~  bind:m  writer-drain
+  ;<  saved=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up tok)
+  ?~  saved
+    (send-err eyre-id 503 'could not record checkout; try again')
   (send-see-other eyre-id (trip link.u.inv))
 ++  serve-paywall-return
   |=  [eyre-id=@ta req=inbound-request:eyre args=(map @t @t)]
@@ -21265,6 +21274,7 @@
           =((crip (pax-str pax.u.pen)) page.u.inv)
       ==
     ;<  ~  bind:m  (poke-eval [%paywall-unlock pax.u.pen pid.u.pen code.u.pen amount.u.pen currency.u.pen ``@ta`tok])
+    ;<  ~  bind:m  writer-drain
     (send-paywall-unlocked eyre-id pid.u.pen pax.u.pen code.u.pen cfg req page-url)
   ?:  &(?=(^ inv) |(=('Expired' status.u.inv) =('Invalid' status.u.inv)))
     %+  send-html-private  eyre-id
