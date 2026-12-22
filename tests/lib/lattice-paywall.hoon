@@ -59,12 +59,15 @@
   =/  settled-p=pending-pay:lpw  [/posts/a 0v1 'i2' 0v3 5.000 %sats (sub now ~m10) &]
   =/  stale-p=pending-pay:lpw  [/posts/a 0v1 'i3' 0v4 5.000 %sats (sub now ~h2) |]
   =/  page-full=(list pending-pay:lpw)  (reap pending-page-max:lpw fresh)
+  =/  total-full=(list pending-pay:lpw)  (reap pending-total-max:lpw settled-p)
   ;:  weld
     (expect !>((can-checkout:lpw (reap pending-page-max:lpw settled-p) /posts/a now)))
     (expect !>((can-checkout:lpw (reap pending-page-max:lpw stale-p) /posts/a now)))
     (expect !>(!(can-checkout:lpw page-full /posts/a now)))
     ::  per-page cap on /posts/a does not block /posts/b
     (expect !>((can-checkout:lpw page-full /posts/b now)))
+    ::  total retained cap strictly bounds pending storage/scan even for settled records
+    (expect !>(!(can-checkout:lpw total-full /posts/b now)))
   ==
 ++  test-safe-teaser-strips-media-and-html
   =/  body=@t
@@ -144,8 +147,12 @@
   ::  clear_bitcoin wipes BTCPay fields
   =/  r4  (merge-config:lpw p.r2 '{"clear_bitcoin":true,"site_url":"https://ship.ex"}')
   ?.  ?=(%& -.r4)  (expect !>(|))
+  ::  missing site_url must not be marked ready (prevents Host-header redirects)
+  =/  r-nosite  (merge-config:lpw ~ '{"btcpay_url":"https://btc.ex","btcpay_store":"st1","btcpay_key":"secret1","site_url":""}')
+  ?.  ?=(%& -.r-nosite)  (expect !>(|))
   ;:  weld
     (expect !>((takes-bitcoin:lpw p.r2)))
+    (expect !>(!(takes-bitcoin:lpw p.r-nosite)))
     (expect-eq !>('secret1') !>((~(gut by p.r2) 'btcpay-key' '')))
     (expect-eq !>('wh1') !>((~(gut by p.r2) 'btcpay-hook' '')))
     (expect-eq !>('') !>((~(gut by p.r-swap) 'btcpay-key' '')))

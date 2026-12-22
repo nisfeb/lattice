@@ -44,6 +44,7 @@
   ==
 ::  caps and limits
 ::
+++  pending-total-max  400
 ++  pending-max       100
 ++  pending-page-max  20
 ++  pending-window    ~h1
@@ -123,12 +124,13 @@
     sats-total   ?:(?=(%sats currency) (add sats-total.rec amount) sats-total.rec)
     cents-total  ?:(?=(%usd currency) (add cents-total.rec amount) cents-total.rec)
   ==
-::  +can-checkout: check site-wide and per-page in-flight caps, counting only
-::  unsettled pendings younger than pending-window (1 hour).
+::  +can-checkout: check total retained pending cap plus site-wide and
+::  per-page in-flight caps (unsettled pendings younger than 1 hour).
 ::
 ++  can-checkout
   |=  [live=(list pending-pay) pax=path now=@da]
   ^-  ?
+  ?:  (gte (lent live) pending-total-max)  |
   =/  in-flight=(list pending-pay)
     %+  skim  live
     |=(p=pending-pay &(!settled.p (gth (add at.p pending-window) now)))
@@ -213,14 +215,18 @@
     =/  pair=tape  ?:((lth rest 10) ['0' (a-co:co rest)] (a-co:co rest))
     :(weld "$" whole "." pair)
   ==
-::  +takes-bitcoin: whether /paywall/config has enough fields to create invoices.
+::  +takes-bitcoin: whether /paywall/config has enough fields (including an
+::  explicit public site URL so checkout never trusts a request Host header).
 ::
 ++  takes-bitcoin
   |=  cfg=(map @t @t)
   ^-  ?
+  =/  site=@t  (~(gut by cfg) 'site' '')
   ?&  !=('' (~(gut by cfg) 'btcpay-url' ''))
       !=('' (~(gut by cfg) 'btcpay-store' ''))
       !=('' (~(gut by cfg) 'btcpay-key' ''))
+      !=('' site)
+      (http-url-ok site)
   ==
 ::  +http-url-ok: check that a non-empty URL starts with http:// or https://
 ::  and contains no whitespace or control characters.

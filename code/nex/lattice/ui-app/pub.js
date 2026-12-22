@@ -4187,15 +4187,18 @@ function renderModalHtml() {
   }
   if (m.kind === 'paywall-settings') {
     const ps = state.paywallSettings;
-    const baseSite = (ps.site_url || location.origin || '').replace(/\/+$/, '');
+    const defaultSite = ps.site_url || (typeof location !== 'undefined' && /^https?:\/\//i.test(location.origin || '') ? location.origin : '');
+    const baseSite = defaultSite.replace(/\/+$/, '');
     const webhookFull = `${baseSite}${ps.webhook_path || '/apps/lattice/hooks/btcpay'}`;
     const isHttpWarn = typeof location !== 'undefined' && location.protocol === 'http:' && !/^(localhost|127\.0\.0\.1)$/i.test(location.hostname || '');
+    const btcpayHttpWarn = /^http:\/\//i.test(ps.btcpay_url || '') && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(ps.btcpay_url || '');
     return `
       <div class="pub-modal-bg" data-close-modal="1">
         <form class="pub-modal pub-modal-wide" id="paywall-settings-form" role="dialog" aria-modal="true" aria-labelledby="modal-ttl">
           <h3 id="modal-ttl">&#8383; Bitcoin Paywall (BTCPay Server)</h3>
           <p class="pub-muted pub-small">Connect your BTCPay Server store to gate posts, podcasts, and videos behind a single Bitcoin or Lightning payment. Secrets are stored privately on your ship and never sent back.</p>
           ${isHttpWarn ? `<div class="pub-banner err">Warning: this page is served over plain HTTP. Prefer HTTPS before submitting API secrets.</div>` : ''}
+          ${btcpayHttpWarn ? `<div class="pub-banner err">Warning: your BTCPay URL uses plain HTTP for a non-local host. Use HTTPS so your API key is not sent in cleartext.</div>` : ''}
           ${m.error ? `<div class="pub-banner err">${escHtml(m.error)}</div>` : ''}
           <label class="pub-field">
             <span>BTCPay Server URL</span>
@@ -4214,8 +4217,8 @@ function renderModalHtml() {
             <input id="pw-btcpay-hook" type="password" placeholder="${ps.hook_set ? '••••••••••••' : 'BTCPay webhook secret'}" autocomplete="off">
           </label>
           <label class="pub-field">
-            <span>Public Ship URL (optional)</span>
-            <input id="pw-site-url" type="url" value="${escAttr(ps.site_url)}" placeholder="${escAttr(location.origin)}" autocomplete="off">
+            <span>Public Ship URL (required for checkout redirect)</span>
+            <input id="pw-site-url" type="url" value="${escAttr(defaultSite)}" placeholder="${escAttr(location.origin)}" autocomplete="off" required>
           </label>
           <div class="pub-webhook-hint">
             <span class="pub-muted pub-small">Webhook URL: <code>${escHtml(webhookFull)}</code></span>
@@ -4343,8 +4346,8 @@ function renderModalHost() {
         renderModalHost();
         return;
       }
-      if (siteUrl && !/^https?:\/\//i.test(siteUrl)) {
-        modalRef.error = 'Public Ship URL must start with https:// or http://.';
+      if (!siteUrl || !/^https?:\/\//i.test(siteUrl)) {
+        modalRef.error = 'Public Ship URL is required and must start with https:// or http://.';
         renderModalHost();
         return;
       }

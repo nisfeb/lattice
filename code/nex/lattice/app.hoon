@@ -21098,14 +21098,12 @@
     ?~(full-file.u.r '' q.data.u.full-file.u.r)
   ==
 ++  paywall-site-url
-  |=  [cfg=(map @t @t) req=inbound-request:eyre]
+  |=  cfg=(map @t @t)
   ^-  tape
   =/  s=@t  (~(gut by cfg) 'site' '')
-  ?:  !=('' s)
-    =/  t=tape  (trip s)
-    ?~(t "" ?:(=('/' (rear t)) (snip t) t))
-  =/  host=tape  (trip (fall (get-header:http 'host' header-list.request.req) 'localhost'))
-  "{?:(secure.req "https" "http")}://{host}"
+  ?:  |(=('' s) !(http-url-ok:lpw s))  ""
+  =/  t=tape  (trip s)
+  ?~(t "" ?:(=('/' (rear t)) (snip t) t))
 ++  paywall-cookie-hdr
   |=  [pid=@uv pax=path code=@uv cfg=(map @t @t) req=inbound-request:eyre]
   ^-  @t
@@ -21197,7 +21195,9 @@
   ;<  eny=@uvJ  bind:m  get-entropy:io
   =/  tok=@ta  (crip :(weld "t-" (hex-16:lpw (end [3 8] (shax (jam [%tok eny now])))) (hex-16:lpw (end [3 8] (shax (jam [%tok2 eny]))))))
   =/  code=@uv  (end [3 16] (shax (jam [%code eny now pax])))
-  =/  site=tape  (paywall-site-url cfg req)
+  =/  site=tape  (paywall-site-url cfg)
+  ?:  =(~ site)
+    (send-err eyre-id 503 'bitcoin paywall public site URL is not configured')
   =/  redir=@t  (crip "{site}/apps/lattice/paywall/return?tok={(trip tok)}")
   =/  btcpay-req=request:http
     %:  invoice-request:lbp
@@ -21370,16 +21370,23 @@
   ?.  &(?=(^ inv) !=('' tok.u.inv) ((sane %ta) tok.u.inv))
     (send-ok eyre-id)
   ;<  pen=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up `@ta`tok.u.inv)
-  ?.  ?&  ?=(^ pen)
+  ?:  (settled:lbp status.u.inv)
+    ?.  ?&  ?=(^ pen)
+            =(inv.u.pen id.u.inv)
+            =((crip (pax-str pax.u.pen)) page.u.inv)
+        ==
+      ~&  [%lattice-paywall-orphan id.u.inv tok.u.inv page.u.inv]
+      (send-err eyre-id 409 'pending checkout not found for settled invoice')
+    ;<  ~  bind:m  (poke-eval [%paywall-unlock pax.u.pen pid.u.pen code.u.pen amount.u.pen currency.u.pen ``@ta`tok.u.inv])
+    ;<  ~  bind:m  writer-drain
+    (send-ok eyre-id)
+  ?:  ?&  ?=(^ pen)
           =(inv.u.pen id.u.inv)
           =((crip (pax-str pax.u.pen)) page.u.inv)
+          |(=('Expired' status.u.inv) =('Invalid' status.u.inv))
       ==
-    (send-ok eyre-id)
-  ?:  (settled:lbp status.u.inv)
-    ;<  ~  bind:m  (poke-eval [%paywall-unlock pax.u.pen pid.u.pen code.u.pen amount.u.pen currency.u.pen ``@ta`tok.u.inv])
-    (send-ok eyre-id)
-  ?:  |(=('Expired' status.u.inv) =('Invalid' status.u.inv))
     ;<  ~  bind:m  (poke-eval [%paywall-pending-drop `@ta`tok.u.inv])
+    ;<  ~  bind:m  writer-drain
     (send-ok eyre-id)
   (send-ok eyre-id)
 ::  +forum-doc: assemble a whole forum page from the lib's BODY manx. The

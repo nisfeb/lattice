@@ -128,8 +128,9 @@
       %sats  'BTC'
       %usd   'USD'
     ==
-  ::  Use a non-secret orderId derived by HMAC so the bearer tok never
-  ::  appears on BTCPay receipt pages or merchant order summaries.
+  ::  Use an HMAC-derived orderId for buyer-facing receipts and order summaries;
+  ::  metadata.tok stays internal to the merchant's BTCPay invoice record for
+  ::  server-side webhook reconciliation.
   =/  oid=@t  (crip (scag 16 (trip (hex-of (hmac-sha256 'lattice-order' tok)))))
   =/  meta=json
     %-  pairs:enjs:format
