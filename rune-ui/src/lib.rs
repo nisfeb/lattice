@@ -26491,6 +26491,7 @@ fn ribbon_go(s: &mut App, go: ribbon::Go, tx: &mut Tx) {
                 tx.focus_when_shown(FIELD, false);
             }
         }
+        Go::Browser => go_browser(s),
         Go::Forum => go_forum(s),
         Go::Inbox => go_inbox(s),
         Go::Conflicts => go_conflicts(s),
@@ -26512,6 +26513,7 @@ fn ribbon_go(s: &mut App, go: ribbon::Go, tx: &mut Tx) {
 /// over its leading corner (a Mac's traffic lights).
 fn ribbon_view(s: &App, k: &Kit, top: f32) -> El {
     let items = ribbon::items(ribbon::Showing {
+        shared: s.shared_open,
         show_forum: s.prefs.show_forum,
         forum: s.forum.is_some(),
         inbox: s.inbox,

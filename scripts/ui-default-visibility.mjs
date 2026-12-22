@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Fast local unit tests for default new-user UI visibility:
 // - Knowledge tab is hidden by default until enabled or opened directly
-// - Browser button is removed from the ribbon and home landing page
+// - Browser is in the ribbon, and the home page has no Browser card
 // - Orrery controls stay hidden when unconfigured/unused and settings avoid
 //   unconditional Orrery copy
 import { readFileSync } from 'fs';
@@ -236,12 +236,12 @@ check('loadTree, loadKnow, and knowBumped wire server memory presence into setKn
   && knowSrc.includes('setKnowPopulated(knowKeys.length > 0)')
   && syncSrc.includes("'/know-status'") && syncSrc.includes('setKnowPopulated(d.has_know)'));
 
-// 3. Dead Browser button is removed from ribbon and home page; Today's page replaces Today's brief
+// 3. The ribbon's Browser opens a browser tab; Today's page replaces Today's brief
 check('Ribbon Forum button is gated on forumShown and synced on boot',
   toolsSrc.includes("ribbonAdd({ id: 'forum', icon: 'forum', name: 'Forum', run: () => toolOpen('forum'), when: forumShown })")
   && toolsSrc.includes('syncForumBtn()'));
-check('Browser button is removed from the web ribbon while browseIn stays for bookmarks/links',
-  !/ribbonAdd\(\{\s*id:\s*'browser'/.test(toolsSrc) && /const browseIn\s*=/.test(toolsSrc));
+check('the web ribbon has Browser, which opens a browser tab (browseIn)',
+  /ribbonAdd\(\{\s*id:\s*'browser'[^\n]*\n\s*await browseIn\(\);/.test(toolsSrc));
 check('Ribbon and mobile bar use Today\'s page instead of Today\'s brief',
   toolsSrc.includes('name: "Today\'s page"') && mobarSrc.includes('"Today\'s page"')
   && !toolsSrc.includes("Today's brief") && !mobarSrc.includes("Today's brief"));

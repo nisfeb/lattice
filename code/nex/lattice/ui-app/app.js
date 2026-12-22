@@ -3878,6 +3878,11 @@ const AI_H = '0v4nva6.37u8h.0veqk.hl2jo.9bjh9';
   let paletteOpen = () => {};
 
   ribbonAdd({ id: 'brief', icon: 'cal', name: "Today's page", run: (ev) => openBrief(ev) });
+  ribbonAdd({ id: 'browser', icon: 'globe', name: 'Browser', run: async () => {
+    await browseIn();
+    const i = focusG && focusG.fhead && focusG.fhead.querySelector('.fhin');
+    if (i) i.focus();
+  } });
   ribbonAdd({ id: 'forum', icon: 'forum', name: 'Forum', run: () => toolOpen('forum'), when: forumShown });
   syncForumBtn();
   ribbonAdd({ id: 'inbox', icon: 'inbox', name: 'Inbox', run: () => toolOpen('inbox') });
