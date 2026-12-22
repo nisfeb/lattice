@@ -1489,7 +1489,7 @@
           }
         }
 
-        isSensDoc = !!(sendIncludeDoc && ctx.hasDoc && (resolvedSens || ctx.ship));
+        isSensDoc = !!(sendIncludeDoc && ctx.hasDoc && (resolvedSens || ctx.ship || approvedSensitiveKeys[curDocKey]));
 
         if (isSensDoc && !approvedSensitiveKeys[curDocKey]) {
           var approvedForKey = curDocKey;

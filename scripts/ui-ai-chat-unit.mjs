@@ -990,9 +990,10 @@ check('95a-ai.js checks unknown page sensitivity live and fails closed',
   aiHookSrc.includes('sensitiveUnknown: sensUnknown')
   && aiHookSrc.includes('/page-sensitive?name=')
   && aiHookSrc.includes('checkSensitive: aiCheckSensitive'));
-check('ai.js awaits checkSensitive when sensitiveUnknown and flags streams ending without done',
+check('ai.js awaits checkSensitive when sensitiveUnknown, keeps approved sensitivity sticky, and flags streams ending without done',
   aiSrc.includes('ctx.sensitiveUnknown')
   && aiSrc.includes('host.checkSensitive')
+  && aiSrc.includes('approvedSensitiveKeys[curDocKey]')
   && aiSrc.includes('The assistant stream ended early before completion.'));
 check('no browser-native alert/confirm/prompt dialogs in AI chat files',
   !/\b(?:alert|confirm|prompt)\s*\(/.test(aiSrc) && !/\b(?:alert|confirm|prompt)\s*\(/.test(aiHookSrc));

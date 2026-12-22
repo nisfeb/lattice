@@ -14,7 +14,7 @@ const PDF_H = '0vsfmrl.oc0ab.tuss5.vl8kv.smcmm';
 // and skills.js's (95s-skills.js)
 const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
 // and ai.js's (95a-ai.js)
-const AI_H = '0v1.cs4lc.1gglv.tt16t.0n3ch.h7g38';
+const AI_H = '0v3.9idqs.dngt6.77hfp.pvjbp.6rta2';
 
 // ── src/00-framed.js ──────────────────────────────────────────────────────
   if (window.top !== window) {
