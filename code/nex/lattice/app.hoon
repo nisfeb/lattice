@@ -5964,7 +5964,7 @@
     ;<  ex=?  bind:m  (peek-exists:fio (rf up (weld /page pax) %code))
     ?.  ex  (send-err eyre-id 404 'no such page')
     =/  parsed=(unit paywall-cfg:lpw)  (parse-cfg-json:lpw (req-body req))
-    ?~  parsed  (send-err eyre-id 400 'invalid paywall settings (amount must be positive when enabled)')
+    ?~  parsed  (send-err eyre-id 400 'invalid paywall settings (check amount range and teaser length <= 600 bytes)')
     ;<  ~  bind:m  (poke-eval [%paywall-set pax u.parsed])
     ;<  ~  bind:m  writer-drain
     ;<  saved-pw=paywall-cfg:lpw  bind:m  (read-page-paywall up pax)
@@ -10806,11 +10806,21 @@
     ?:  ?=(%private mode)  (pure:m ~)
     (apply-share root now pax.act mode |)
       %paywall-reserve
-    ::  Atomically prune expired pending records, enforce +can-checkout inside
-    ::  the single writer, and reserve a slot (inv='') BEFORE calling BTCPay.
+    ::  Atomically prune expired pending records, evict oldest closed or
+    ::  >2h-old abandoned checkouts if at pending-total-max, enforce
+    ::  +can-checkout inside the single writer, and reserve a slot (inv='')
+    ::  BEFORE calling BTCPay.
     ;<  ~  bind:m  (ensure-dirs up / /paywall/pending)
     ;<  ~  bind:m  (prune-paywall-pending up now)
     ;<  live=(list [tok=@ta p=pending-pay:lpw])  bind:m  (list-paywall-pending up)
+    =/  evict=(list @ta)  (evict-candidates:lpw live now)
+    ;<  ~  bind:m
+      |-  ^-  form:m
+      ?~  evict  (pure:m ~)
+      ;<  *  bind:m  (cull-soft:io (rf up /paywall/pending i.evict))
+      $(evict t.evict)
+    ;<  live=(list [tok=@ta p=pending-pay:lpw])  bind:m
+      ?~(evict (pure:(fiber:fiber:nexus ,(list [tok=@ta p=pending-pay:lpw])) live) (list-paywall-pending up))
     ?.  (can-checkout:lpw (turn live tail) who.pen.act now)
       (pure:m ~)
     (put-file (rf up /paywall/pending tok.act) [/ %noun] [%1 pen.act])
@@ -21204,7 +21214,9 @@
 ++  parse-form-map
   |=  body=@t
   ^-  (map @t @t)
-  (malt args:(parse-url:http-utils (crip (weld "/?" (trip body)))))
+  %+  fall
+    (mole |.((malt args:(parse-url:http-utils (crip (weld "/?" (trip body)))))))
+  ~
 ++  serve-paywall-checkout
   |=  [eyre-id=@ta req=inbound-request:eyre args=(map @t @t)]
   =/  m  (fiber:fiber:nexus ,~)
@@ -21335,6 +21347,7 @@
     ;<  ~  bind:m  writer-drain
     (send-paywall-unlocked eyre-id pid.u.pen pax.u.pen code.u.pen cfg req page-url)
   ?:  &(?=(^ inv) |(=('Expired' status.u.inv) =('Invalid' status.u.inv)))
+    ;<  ~  bind:m  (poke-eval [%paywall-pending-drop `@ta`tok])
     %+  send-html-private  eyre-id
     %:  paywall-html-shell  "Invoice expired"
       "<h1>Invoice expired</h1><p class=\"pw-teaser\">This Bitcoin invoice (<code>{(esc (trip inv.u.pen))}</code>) expired before payment settled. If you paid late, keep that invoice ID and contact the creator.</p><a class=\"pw-btn\" href=\"{(esc page-url)}\">Back to post</a>"
@@ -21433,7 +21446,7 @@
             =(inv.u.pen id.u.inv)
             =((crip (pax-str pax.u.pen)) page.u.inv)
         ==
-      ~&  [%lattice-paywall-orphan id.u.inv tok.u.inv page.u.inv]
+      ~&  [%lattice-paywall-orphan id.u.inv page.u.inv]
       (send-err eyre-id 409 'pending checkout not found for settled invoice')
     ;<  ~  bind:m  (poke-eval [%paywall-unlock pax.u.pen pid.u.pen code.u.pen amount.u.pen currency.u.pen ``@ta`tok.u.inv])
     ;<  ~  bind:m  writer-drain

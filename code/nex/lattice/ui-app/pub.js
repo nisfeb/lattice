@@ -3021,6 +3021,10 @@ function syncFromHash() {
       if (params.get('record') === '1') {
         state.recorder.open = true;
         ensureS3Status();
+        if (history && history.replaceState) {
+          history.replaceState(null, '', '#write');
+          currentHash = '#write';
+        }
       }
       render();
     }
@@ -4190,8 +4194,6 @@ function renderModalHtml() {
     const d = m.draft || {};
     const curBtcpayUrl = d.btcpay_url != null ? d.btcpay_url : ps.btcpay_url;
     const curStore = d.btcpay_store != null ? d.btcpay_store : ps.btcpay_store;
-    const curKey = d.btcpay_key != null ? d.btcpay_key : '';
-    const curHook = d.btcpay_hook != null ? d.btcpay_hook : '';
     const defaultSite = d.site_url != null
       ? d.site_url
       : (ps.site_url || (typeof location !== 'undefined' && /^https?:\/\//i.test(location.origin || '') ? location.origin : ''));
@@ -4217,11 +4219,11 @@ function renderModalHtml() {
           </label>
           <label class="pub-field">
             <span>API Key ${ps.key_set ? '(saved; leave blank to keep unless changing BTCPay URL)' : '(create &amp; view invoices)'}</span>
-            <input id="pw-btcpay-key" type="password" value="${escAttr(curKey)}" placeholder="${ps.key_set ? '••••••••••••' : 'BTCPay Greenfield API key'}" autocomplete="off">
+            <input id="pw-btcpay-key" type="password" placeholder="${ps.key_set ? '••••••••••••' : 'BTCPay Greenfield API key'}" autocomplete="off">
           </label>
           <label class="pub-field">
             <span>Webhook Secret ${ps.hook_set ? '(saved; leave blank to keep unless changing BTCPay URL)' : '(optional; return URL also verifies)'}</span>
-            <input id="pw-btcpay-hook" type="password" value="${escAttr(curHook)}" placeholder="${ps.hook_set ? '••••••••••••' : 'BTCPay webhook secret'}" autocomplete="off">
+            <input id="pw-btcpay-hook" type="password" placeholder="${ps.hook_set ? '••••••••••••' : 'BTCPay webhook secret'}" autocomplete="off">
           </label>
           <label class="pub-field">
             <span>Public Ship URL (required for checkout redirect)</span>
@@ -4354,8 +4356,6 @@ function renderModalHost() {
       modalRef.draft = {
         btcpay_url: btcpayUrl,
         btcpay_store: btcpayStore,
-        btcpay_key: btcpayKey,
-        btcpay_hook: btcpayHook,
         site_url: siteUrl,
       };
       if (btcpayUrl && !/^https?:\/\//i.test(btcpayUrl)) {

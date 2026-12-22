@@ -47,16 +47,19 @@
   ==
 ::  caps and limits
 ::
-++  pending-total-max    400
-++  pending-client-max   10
-++  pending-window       ~h1
+++  pending-total-max     400
+++  pending-burst-max     60
+++  pending-burst-window  ~m5
+++  pending-client-max    10
+++  pending-window        ~h1
 ++  pending-reuse-window  ~m45
-++  pending-reserve-ttl  ~m5
-++  pending-closed-ttl   ~d1
-++  pending-ttl          ~d7
-++  max-sats             2.100.000.000
-++  max-cents            10.000.000
-++  max-teaser           600
+++  pending-evict-age     ~h2
+++  pending-reserve-ttl   ~m5
+++  pending-closed-ttl    ~d7
+++  pending-ttl           ~d2
+++  max-sats              2.100.000.000
+++  max-cents             10.000.000
+++  max-teaser            600
 ::  +active: whether a page paywall actually gates access.
 ::
 ++  active
@@ -140,8 +143,10 @@
   ==
 ::  +pending-live: whether a pending record is still within its retention TTL.
 ::  - Unfilled reservations (inv='') expire after 5 minutes (mid-HTTP crash).
-::  - Closed records (settled=&: unlocked or expired/invalid) expire after 24h.
-::  - Unsettled live invoices stay for 7 days for slow on-chain confirmations.
+::  - Closed records (settled=&, anchored to close/settle time) stay up to 7d
+::    (evicted oldest-first if pending-total-max is reached) so slow on-chain
+::    buyers can still claim via /paywall/return.
+::  - Unsettled live invoices stay for 48 hours for slow on-chain confirmations.
 ::
 ++  pending-live
   |=  [p=pending-pay now=@da]
@@ -151,9 +156,32 @@
     ?:  settled.p    pending-closed-ttl
     pending-ttl
   (gth (add at.p ttl) now)
-::  +can-checkout: enforce unexpired total pending storage bound plus per-client
-::  in-flight cap (unsettled pendings for the same client key within 1 hour)
-::  so one anonymous caller cannot lock out legitimate buyers on a page or site.
+::  +evict-candidates: when live pending count reaches pending-total-max,
+::  return oldest tokens eligible for eviction (closed records, or unsettled
+::  invoices older than pending-evict-age = 2h, well past BTCPay's 60m expiry)
+::  so abandoned checkouts never lock out new buyers while keeping disk <= 400.
+::
+++  evict-candidates
+  |=  [live=(list [tok=@ta p=pending-pay]) now=@da]
+  ^-  (list @ta)
+  =/  n=@ud  (lent live)
+  ?:  (lth n pending-total-max)  ~
+  =/  need=@ud  +((sub n pending-total-max))
+  =/  elig=(list [tok=@ta p=pending-pay])
+    %+  skim  live
+    |=  [tok=@ta p=pending-pay]
+    ?|  settled.p
+        &(!=('' inv.p) (lte (add at.p pending-evict-age) now))
+    ==
+  =/  ordered=(list [tok=@ta p=pending-pay])
+    %+  sort  elig
+    |=  [a=[tok=@ta p=pending-pay] b=[tok=@ta p=pending-pay]]
+    (lth at.p.a at.p.b)
+  (turn (scag need ordered) head)
+::  +can-checkout: enforce short-window global burst cap (60 / 5 min, which
+::  protects BTCPay even behind loopback proxies and recovers in 5 min),
+::  per-client hourly cap (10 / 1h for non-loopback IPs), and storage bound
+::  (checked after pruning and evicting old/closed records).
 ::
 ++  can-checkout
   |=  [live=(list pending-pay) who=@t now=@da]
@@ -161,6 +189,11 @@
   =/  kept=(list pending-pay)
     (skim live |=(p=pending-pay (pending-live p now)))
   ?:  (gte (lent kept) pending-total-max)  |
+  =/  burst=@ud
+    %-  lent
+    %+  skim  kept
+    |=(p=pending-pay &(!settled.p (gth (add at.p pending-burst-window) now)))
+  ?:  (gte burst pending-burst-max)  |
   ?:  =('' who)  &
   =/  for-client=@ud
     %-  lent
@@ -297,7 +330,10 @@
   ^-  ?
   =/  t=tape  (trip u)
   ?:  =(~ t)  &
-  ?.  |(=("https://" (cass (scag 8 t))) =("http://" (cass (scag 7 t))))  |
+  ?.  ?|  &(=("https://" (cass (scag 8 t))) (gth (lent t) 8))
+          &(=("http://" (cass (scag 7 t))) (gth (lent t) 7))
+      ==
+    |
   %+  levy  t
   |=(c=@tD &((gth c 32) (lth c 127)))
 ::  +has-url-word: detect markdown/HTML embeds, links, protocol-relative URLs,
