@@ -175,6 +175,23 @@
     ?:  |(?=(~ id) ?=(~ pg))  ~
     `[%unwatch-sheet u.id u.pg]
   ~
+::  +de-sheet-intents: decode a single `/sheets` intent OR a `batch`
+::  envelope (`{"type":"batch","items":[...]}`) into an ordered list of
+::  intents (handles multi-sheet sync/patch waves in one Gall event).
+++  de-sheet-intents
+  |=  j=json
+  ^-  (list sheet-intent)
+  =/  om  (j-obj j)
+  ?~  om  ~
+  =/  ty  (j-str u.om 'type')
+  ?~  ty  ~
+  ?:  =('batch' u.ty)
+    =/  ij  (~(get by u.om) 'items')
+    ?~  ij  ~
+    ?.  ?=([%a *] u.ij)  ~
+    (murn p.u.ij de-sheet-intent)
+  =/  one=(unit sheet-intent)  (de-sheet-intent j)
+  ?~(one ~ ~[u.one])
 ::  +en-board-row: encode one parsed `board-row` as JSON
 ++  en-board-row
   |=  r=board-row

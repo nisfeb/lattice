@@ -410,4 +410,27 @@
     (expect-eq !>('Parked') !>(status:(snag 0 p.rr)))
     (expect-eq !>('') !>(notes:(snag 0 p.rr)))
   ==
+++  test-decode-sheet-batch
+  =/  j-batch=json
+    %-  need  %-  de:json:html
+    '{"type":"batch","at":1700000000099,"items":[{"type":"sync-request","sheetId":"0v1.aaa","page":"boards/alpha"},{"type":"patch-sheet","sheetId":"0v2.bbb","page":"boards/beta","baseRev":4,"patches":[{"row":2,"cells":{"Status":"Done"}}]},{"type":"unwatch-sheet","sheetId":"0v3.ccc","page":"boards/gamma"}]}'
+  =/  j-single=json
+    %-  need  %-  de:json:html
+    '{"type":"sync-request","at":1700000000100,"sheetId":"0v1.aaa","page":"boards/alpha"}'
+  =/  j-empty=json
+    %-  need  %-  de:json:html
+    '{"type":"batch","at":1700000000101,"items":[]}'
+  =/  b=(list sheet-intent:rs)  (de-sheet-intents:rs j-batch)
+  =/  s=(list sheet-intent:rs)  (de-sheet-intents:rs j-single)
+  =/  e=(list sheet-intent:rs)  (de-sheet-intents:rs j-empty)
+  =/  p1=sheet-intent:rs  (snag 1 b)
+  ;:  weld
+    (expect-eq !>(3) !>((lent b)))
+    (expect-eq !>(`sheet-intent:rs`[%sync-request '0v1.aaa' 'boards/alpha']) !>((snag 0 b)))
+    (expect-eq !>(%patch-sheet) !>(-.p1))
+    (expect-eq !>(`sheet-intent:rs`[%unwatch-sheet '0v3.ccc' 'boards/gamma']) !>((snag 2 b)))
+    (expect-eq !>(1) !>((lent s)))
+    (expect-eq !>(`sheet-intent:rs`[%sync-request '0v1.aaa' 'boards/alpha']) !>((snag 0 s)))
+    (expect-eq !>(~) !>(e))
+  ==
 --

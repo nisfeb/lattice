@@ -784,7 +784,12 @@
           ?:  =([/lattice %key-action] p.sage)  (pure:m ~)
           ::  nor for reading the inbox or non-mutating reins bridge ops
           ?:  ?&  =([/lattice %eval-action] p.sage)
-                  ?=(?(%notify-read %reins-sheets-set %reins-sheet-sync %reins-sheet-unwatch) (head !<(eval-action:le q.sage)))
+                  =/  ea=eval-action:le  !<(eval-action:le q.sage)
+                  ?|  ?=(?(%notify-read %reins-sheets-set %reins-sheet-sync %reins-sheet-unwatch) -.ea)
+                      ?&  ?=(%reins-sheet-batch -.ea)
+                          !(lien items.ea |=(it=sheet-intent:lrs ?=(?(%create-sheet %patch-sheet) -.it)))
+                      ==
+                  ==
               ==
             (pure:m ~)
           ?:  =([/lattice %fold-action] p.sage)  (pure:m ~)
@@ -10748,6 +10753,8 @@
     (apply-reins-sheet-sync root seen.act sid.act page.act)
       %reins-sheet-unwatch
     (apply-reins-sheet-unwatch root seen.act sid.act page.act)
+      %reins-sheet-batch
+    (apply-reins-sheet-batch root now seen.act items.act)
       %dname
     ::  the display name sits beside a page's %code or a folder's flags, as
     ::  a %name grub. '' clears it: the name typed at a rename was a valid
@@ -11608,6 +11615,16 @@
   ^-  form:m
   ?.  =([/lattice %eval-action] p.sage)  (pure:m |)
   =/  act=eval-action:le  !<(eval-action:le q.sage)
+  ?:  ?=(%reins-sheet-batch -.act)
+    ;<  pen=pub-pending:lp  bind:m  (read-pub-pending root)
+    %-  pure:m
+    %+  lien  items.act
+    |=  it=sheet-intent:lrs
+    ?.  ?=(?(%create-sheet %patch-sheet) -.it)  |
+    =/  px=(unit path)  (parse-board-path:lrs page.it)
+    ?~  px  |
+    =/  w=(unit pub-wait:lp)  (~(get by pen) (spat u.px))
+    &(?=(^ w) |(dirty.u.w (gte sent.u.w now)))
   ?:  ?=(?(%reins-sheet-create %reins-sheet-patch) -.act)
     =/  px=(unit path)  (parse-board-path:lrs page.act)
     ?~  px  (pure:m |)
@@ -30317,25 +30334,28 @@
   ^-  form:m
   ;<  ws=watch-state:lrs  bind:m  (read-reins-sheets root)
   ?:  &(!=(0v0 seen) =(seen seen.ws))  (pure:m ~)
-  (write-reins-sheets root [seen watches])
+  =/  ns=@uv  ?:(=(0v0 seen) seen.ws seen)
+  (write-reins-sheets root [ns watches])
 ++  apply-reins-sheet-unwatch
   |=  [root=@ud seen=@uv sid=@t page=@t]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  ws=watch-state:lrs  bind:m  (read-reins-sheets root)
   ?:  &(!=(0v0 seen) =(seen seen.ws))  (pure:m ~)
+  =/  ns=@uv  ?:(=(0v0 seen) seen.ws seen)
   =/  px=(unit path)  (parse-board-path:lrs page)
   =/  nw=(map path @t)
     ?~  px  watches.ws
     (~(del by watches.ws) u.px)
-  (write-reins-sheets root [seen nw])
+  (write-reins-sheets root [ns nw])
 ++  apply-reins-sheet-create
   |=  [root=@ud now=@da seen=@uv sid=@t page=@t name=@t headers=(list @t)]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  ws=watch-state:lrs  bind:m  (read-reins-sheets root)
   ?:  &(!=(0v0 seen) =(seen seen.ws))  (pure:m ~)
-  ;<  ~  bind:m  (write-reins-sheets root ws(seen seen))
+  =/  ns=@uv  ?:(=(0v0 seen) seen.ws seen)
+  ;<  ~  bind:m  (write-reins-sheets root ws(seen ns))
   =/  px=(unit path)  (parse-board-path:lrs page)
   ?~  px
     (push-reins-outbox root (en-bridge-error:lrs sid 'invalid board path: must be boards/<slug>'))
@@ -30357,7 +30377,7 @@
   ;<  ~  bind:m  (note-writer up u.px rev.ph 'reins' 'create')
   ;<  pen=(unit [pub-pending:lp pub-trying:lp])  bind:m
     (pub-mark root now u.px src)
-  ;<  ~  bind:m  (write-reins-sheets root [seen (~(put by watches.ws) u.px sid)])
+  ;<  ~  bind:m  (write-reins-sheets root [ns (~(put by watches.ws) u.px sid)])
   ;<  ~  bind:m  (push-reins-outbox root (en-bridge-created:lrs sid page rev.ph))
   ;<  ~  bind:m  (yield-event root now pen u.px /writer/yield)
   ;<  ~  bind:m  (prune-page u.px)
@@ -30368,11 +30388,12 @@
   ^-  form:m
   ;<  ws=watch-state:lrs  bind:m  (read-reins-sheets root)
   ?:  &(!=(0v0 seen) =(seen seen.ws))  (pure:m ~)
+  =/  ns=@uv  ?:(=(0v0 seen) seen.ws seen)
   =/  px=(unit path)  (parse-board-path:lrs page)
   ?~  px
-    ;<  ~  bind:m  (write-reins-sheets root ws(seen seen))
+    ;<  ~  bind:m  (write-reins-sheets root ws(seen ns))
     (push-reins-outbox root (en-bridge-error:lrs sid 'invalid board path'))
-  ;<  ~  bind:m  (write-reins-sheets root [seen (~(put by watches.ws) u.px sid)])
+  ;<  ~  bind:m  (write-reins-sheets root [ns (~(put by watches.ws) u.px sid)])
   ;<  pc=[rev=@ud src=(unit @t)]  bind:m  (page-head u.px)
   ?~  src.pc
     (push-reins-outbox root (en-bridge-error:lrs sid 'sheet page not found'))
@@ -30389,7 +30410,8 @@
   ^-  form:m
   ;<  ws=watch-state:lrs  bind:m  (read-reins-sheets root)
   ?:  &(!=(0v0 seen) =(seen seen.ws))  (pure:m ~)
-  ;<  ~  bind:m  (write-reins-sheets root ws(seen seen))
+  =/  ns=@uv  ?:(=(0v0 seen) seen.ws seen)
+  ;<  ~  bind:m  (write-reins-sheets root ws(seen ns))
   =/  px=(unit path)  (parse-board-path:lrs page)
   ?~  px
     (push-reins-outbox root (en-bridge-error:lrs sid 'invalid board path'))
@@ -30422,6 +30444,26 @@
   ;<  ~  bind:m  (push-reins-outbox root (en-bridge-patched:lrs sid rev.ph))
   ;<  ~  bind:m  (yield-event root now pen u.px /writer/yield)
   (prune-page u.px)
+++  apply-reins-sheet-batch
+  |=  [root=@ud now=@da seen=@uv items=(list sheet-intent:lrs)]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  ws=watch-state:lrs  bind:m  (read-reins-sheets root)
+  ?:  &(!=(0v0 seen) =(seen seen.ws))  (pure:m ~)
+  =/  ns=@uv  ?:(=(0v0 seen) seen.ws seen)
+  ;<  ~  bind:m  (write-reins-sheets root ws(seen ns))
+  |-  ^-  form:m
+  ?~  items  (pure:m ~)
+  =*  it  i.items
+  ;<  ~  bind:m
+    ?-  -.it
+      %sheets-snapshot  (apply-reins-sheets-set root 0v0 (snapshot-to-watches:lrs sheets.it))
+      %create-sheet     (apply-reins-sheet-create root now 0v0 id.it page.it name.it headers.it)
+      %patch-sheet      (apply-reins-sheet-patch root now 0v0 id.it page.it base.it patches.it)
+      %sync-request     (apply-reins-sheet-sync root 0v0 id.it page.it)
+      %unwatch-sheet    (apply-reins-sheet-unwatch root 0v0 id.it page.it)
+    ==
+  $(items t.items)
 ::
 ::  ── /reins-sheets.sig watcher fiber ─────────────────────────────────
 ::
@@ -30506,15 +30548,17 @@
   ?~  got  (pure:m last)
   ?:  =(`raw.u.got last)  (pure:m last)
   =/  seen=@uv  (sham raw.u.got)
-  =/  in=(unit sheet-intent:lrs)  (de-sheet-intent:lrs jon.u.got)
-  ?~  in  (pure:m `raw.u.got)
+  =/  ins=(list sheet-intent:lrs)  (de-sheet-intents:lrs jon.u.got)
+  ?~  ins  (pure:m `raw.u.got)
   =/  act=eval-action:le
-    ?-  -.u.in
-      %sheets-snapshot  [%reins-sheets-set seen (snapshot-to-watches:lrs sheets.u.in)]
-      %create-sheet     [%reins-sheet-create seen id.u.in page.u.in name.u.in headers.u.in]
-      %patch-sheet      [%reins-sheet-patch seen id.u.in page.u.in base.u.in patches.u.in]
-      %sync-request     [%reins-sheet-sync seen id.u.in page.u.in]
-      %unwatch-sheet    [%reins-sheet-unwatch seen id.u.in page.u.in]
+    ?^  t.ins
+      [%reins-sheet-batch seen ins]
+    ?-  -.i.ins
+      %sheets-snapshot  [%reins-sheets-set seen (snapshot-to-watches:lrs sheets.i.ins)]
+      %create-sheet     [%reins-sheet-create seen id.i.ins page.i.ins name.i.ins headers.i.ins]
+      %patch-sheet      [%reins-sheet-patch seen id.i.ins page.i.ins base.i.ins patches.i.ins]
+      %sync-request     [%reins-sheet-sync seen id.i.ins page.i.ins]
+      %unwatch-sheet    [%reins-sheet-unwatch seen id.i.ins page.i.ins]
     ==
   ;<  ~  bind:m  (poke-eval act)
   ;<  ~  bind:m  writer-drain

@@ -218,5 +218,6 @@
       [%reins-sheet-patch seen=@uv sid=@t page=@t base=@ud patches=(list row-patch:lrs)]
       [%reins-sheet-sync seen=@uv sid=@t page=@t]
       [%reins-sheet-unwatch seen=@uv sid=@t page=@t]
+      [%reins-sheet-batch seen=@uv items=(list sheet-intent:lrs)]
   ==
 --
