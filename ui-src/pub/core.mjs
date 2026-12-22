@@ -835,8 +835,97 @@ export function searchCatalog({
   };
 }
 
+export const PAYWALL_MAX_SATS = 2100000000;
+export const PAYWALL_MAX_CENTS = 10000000;
+export const PAYWALL_MAX_TEASER = 600;
+
+export function normalizePaywall(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return { enabled: false, amount: 0, currency: 'sats', teaser: '', unlocks: 0 };
+  }
+  const currency = raw.currency === 'usd' ? 'usd' : 'sats';
+  const amtNum = Number(raw.amount);
+  const amount = Number.isFinite(amtNum) && amtNum > 0 ? Math.floor(amtNum) : 0;
+  const enabled = Boolean(raw.enabled) && amount > 0;
+  const teaser = String(raw.teaser || '').trim().slice(0, PAYWALL_MAX_TEASER);
+  const unlocks = Number.isFinite(Number(raw.unlocks)) && Number(raw.unlocks) > 0
+    ? Math.floor(Number(raw.unlocks))
+    : 0;
+  return { enabled, amount, currency, teaser, unlocks };
+}
+
+export function formatPaywallPrice(pw) {
+  if (!pw || !pw.amount) return '';
+  if (pw.currency === 'usd') {
+    const dollars = Math.floor(pw.amount / 100);
+    const cents = String(pw.amount % 100).padStart(2, '0');
+    return `$${dollars.toLocaleString('en-US')}.${cents}`;
+  }
+  return `${Math.floor(pw.amount).toLocaleString('en-US')} sats`;
+}
+
+export function parsePaywallAmountInput(raw, currency) {
+  let s = String(raw || '').trim();
+  if (!s) return 0;
+  if (currency === 'usd') {
+    if (s.startsWith('$')) s = s.slice(1).trim();
+    if (!/^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?$/.test(s)) return NaN;
+    const clean = s.replace(/,/g, '');
+    const [whole, frac = ''] = clean.split('.');
+    return Number(whole) * 100 + Number(frac.padEnd(2, '0'));
+  }
+  if (!/^(?:\d{1,3}(?:,\d{3})+|\d+)$/.test(s)) return NaN;
+  return Number(s.replace(/,/g, ''));
+}
+
+export function formatPaywallAmountInput(amount, currency) {
+  const n = Math.floor(Number(amount) || 0);
+  if (n <= 0) return '';
+  if (currency === 'usd') {
+    return `${Math.floor(n / 100)}.${String(n % 100).padStart(2, '0')}`;
+  }
+  return String(n);
+}
+
+function utf8ByteLength(s) {
+  const str = String(s || '');
+  if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(str).length;
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const cp = str.codePointAt(i);
+    if (cp > 0xffff) i++;
+    bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+  }
+  return bytes;
+}
+
+export function validatePaywallDraft({ enabled, amount, currency, teaser }) {
+  const cur = currency === 'usd' ? 'usd' : 'sats';
+  const ts = String(teaser || '').trim();
+  if (utf8ByteLength(ts) > PAYWALL_MAX_TEASER) {
+    return { ok: false, error: `Paywall teaser must be ${PAYWALL_MAX_TEASER} UTF-8 bytes or fewer.` };
+  }
+  if (!enabled) {
+    return { ok: true, config: { enabled: false, amount: 0, currency: cur, teaser: ts } };
+  }
+  if (!Number.isInteger(amount) || amount <= 0) {
+    return { ok: false, error: cur === 'usd' ? 'Enter a valid USD price (e.g. 5.00).' : 'Enter a positive price in sats (e.g. 5000).' };
+  }
+  const cap = cur === 'usd' ? PAYWALL_MAX_CENTS : PAYWALL_MAX_SATS;
+  if (amount > cap) {
+    return { ok: false, error: 'Paywall price exceeds the maximum allowed amount.' };
+  }
+  return { ok: true, config: { enabled: true, amount, currency: cur, teaser: ts } };
+}
+
+function paywallChanged(next, prev) {
+  const a = normalizePaywall(next);
+  const b = normalizePaywall(prev);
+  return a.enabled !== b.enabled || a.amount !== b.amount || a.currency !== b.currency || a.teaser !== b.teaser;
+}
+
 // 1-click publish workflow: save page body, apply visibility share mode, and
-// update comments only when creating a post or when the setting changed.
+// update comments and Bitcoin paywall when creating a post or when changed.
 // On partial failure after savePage succeeds, attaches savedPath and savedRev
 // to the thrown error so the caller updates composer state and avoids duplicates.
 export async function publishPostWorkflow(apiClient, opts) {
@@ -844,6 +933,13 @@ export async function publishPostWorkflow(apiClient, opts) {
   const body = String(opts.body || '').trim();
   if (!title) throw new Error('Add a title before publishing.');
   if (!body) throw new Error('Write something in your post before publishing.');
+
+  let pwConfig = null;
+  if (opts.paywall && typeof opts.paywall === 'object') {
+    const pv = validatePaywallDraft(opts.paywall);
+    if (!pv.ok) throw new Error(pv.error);
+    pwConfig = pv.config;
+  }
 
   let basePath = '';
   if (opts.isNew) {
@@ -867,7 +963,32 @@ export async function publishPostWorkflow(apiClient, opts) {
   const visibility = ['clearweb', 'shared', 'private'].includes(opts.visibility)
     ? opts.visibility
     : 'private';
+  const prevVis = ['clearweb', 'shared', 'private'].includes(opts.initialVisibility)
+    ? opts.initialVisibility
+    : (opts.isNew ? 'private' : visibility);
+  const prevPw = normalizePaywall(opts.initialPaywall);
   const pageType = opts.type === 'gmi' ? 'gmi' : 'md';
+
+  // When editing an existing already-published post to newly enable a paywall,
+  // arm the paywall BEFORE saving the new paid body so the paid content is
+  // never momentarily exposed unprotected if save succeeds or setPaywall fails.
+  const preArmPaywall = Boolean(
+    !opts.isNew &&
+    pwConfig &&
+    pwConfig.enabled &&
+    !prevPw.enabled &&
+    prevVis !== 'private' &&
+    apiClient.setPaywall,
+  );
+  if (preArmPaywall) {
+    const preRes = await apiClient.setPaywall({ name: basePath, paywall: pwConfig }).catch((e) => ({
+      ok: false,
+      error: String(e && e.message ? e.message : e),
+    }));
+    if (!preRes || !preRes.ok) {
+      throw new Error(`Could not enable Bitcoin paywall before saving: ${(preRes && preRes.error) || 'request failed'}`);
+    }
+  }
 
   let finalPath = basePath;
   let saveResult = null;
@@ -911,6 +1032,42 @@ export async function publishPostWorkflow(apiClient, opts) {
 
   const savedRev = saveResult && typeof saveResult.rev === 'number' ? saveResult.rev : 0;
 
+  // Apply paywall BEFORE setShare so a newly-created or newly-published
+  // paywalled post never exposes unpaid content into /pub/vault or /c/.
+  let paywallWarning = '';
+  let paywallSynced = preArmPaywall;
+  const movingToPublic = prevVis === 'private' && visibility !== 'private';
+  const shouldSetPaywall = Boolean(
+    !preArmPaywall &&
+    pwConfig &&
+    apiClient.setPaywall &&
+    ((opts.isNew && pwConfig.enabled) || (pwConfig.enabled && movingToPublic) || paywallChanged(pwConfig, prevPw)),
+  );
+  if (shouldSetPaywall) {
+    const pwRes = await apiClient.setPaywall({ name: finalPath, paywall: pwConfig }).catch((e) => ({
+      ok: false,
+      error: String(e && e.message ? e.message : e),
+    }));
+    if (pwRes && pwRes.ok) {
+      paywallSynced = true;
+    } else {
+      paywallWarning = (pwRes && pwRes.error) || 'Could not update Bitcoin paywall setting.';
+    }
+  }
+
+  // Fail closed whenever an enabled paywall fails to apply, regardless of
+  // visibility, so neither this publish nor a later publish can go live free.
+  if (paywallWarning && pwConfig && pwConfig.enabled) {
+    const msg = opts.isNew
+      ? `Post saved as draft, but Bitcoin paywall failed: ${paywallWarning}`
+      : `Post body saved, but Bitcoin paywall failed: ${paywallWarning}`;
+    const err = new Error(msg);
+    err.saved = true;
+    err.savedPath = finalPath;
+    err.savedRev = savedRev;
+    throw err;
+  }
+
   const shareRes = await apiClient.setShare({ name: finalPath, mode: visibility });
   if (!shareRes.ok) {
     const err = new Error(shareRes.error || `Post saved, but visibility update failed (${shareRes.status})`);
@@ -942,6 +1099,9 @@ export async function publishPostWorkflow(apiClient, opts) {
     visibility,
     rev: savedRev,
     markdown: md,
+    paywall: paywallWarning ? null : (pwConfig ? normalizePaywall(pwConfig) : null),
+    paywallSynced,
+    paywallWarning,
     commentsWarning,
     links: buildShareLinks({
       origin: opts.origin || '',

@@ -53,6 +53,8 @@
 /<  lfl  /lib/lattice-floor.hoon
 /<  lrn  /lib/lattice-rune.hoon
 /<  ld   /lib/lattice-discover.hoon
+/<  lbp  /lib/lattice-btcpay.hoon
+/<  lpw  /lib/lattice-paywall.hoon
 ::  imports resolve relative to THIS file's dir (/nex/lattice), not /nex.
 ::  guestbook writes `guestbook/icon.svg` only because its source sits AT /nex.
 /<  icon  icon.svg
@@ -319,6 +321,12 @@
         ::  /maps/token: the Mapbox token (POST /map-token). %stay: absent
         ::  reads as no token (+map-token). Uncovered, a reload dropped it.
             [%stay %& [/maps %token]]
+        ::  /paywall: Bitcoin paywall settings (BTCPay URL, store, secrets),
+        ::  ephemeral pending checkouts, and per-page hashed unlock codes.
+        ::  Outside /pub and /page, and refused to every agent key.
+            [%fall %& [/paywall %config] [[/ %noun] [%1 *(map @t @t)]]]
+            [%fall %| /paywall/pending empty-dir:loader]
+            [%fall %| /paywall/unlocks empty-dir:loader]
         ::  /pub/thread/<page>/list: a published page's public comments
         ::  (+put-pub-thread), and /pub/threads the pages that have one.
         ::  Rebuilt at every writer start from /comments, so a reload loses
@@ -2891,7 +2899,20 @@
   ::  clearweb-tagged page's DATA, read-only: no tree nav, no code, no
   ::  sibling grubs, no command form. Everything else requires the owner.
   ?:  &(?=([%c ^] suffix) =(%'GET' method.request.req))
-    (serve-clearweb eyre-id t.suffix authenticated.req args)
+    =/  ck=@t  (fall (get-header:http 'cookie' header-list.request.req) '')
+    (serve-clearweb eyre-id t.suffix authenticated.req args ck)
+  ::  Bitcoin paywall public routes: start BTCPay checkout, verify return
+  ::  redirect, redeem a saved unlock code, and receive BTCPay webhooks.
+  ::  None of these trust client input for payment status; every unlock is
+  ::  verified directly against BTCPay or hashed unlock records.
+  ?:  &(?=([%paywall %checkout ~] suffix) =(%'POST' method.request.req))
+    (serve-paywall-checkout eyre-id req args)
+  ?:  &(?=([%paywall %return ~] suffix) =(%'GET' method.request.req))
+    (serve-paywall-return eyre-id req args)
+  ?:  &(?=([%paywall %redeem ~] suffix) =(%'POST' method.request.req))
+    (serve-paywall-redeem eyre-id req (req-body req))
+  ?:  &(?=([%hooks %btcpay ~] suffix) =(%'POST' method.request.req))
+    (serve-btcpay-hook eyre-id req)
   ::  public forum boards: GET /forum/<board>[/<post>], read-only, the same
   ::  anonymous surface as /c/. A private board 404s (+serve-forum-public).
   ::  An authenticated GET (the owner's cookie; `authenticated` IS the owner
@@ -2910,7 +2931,8 @@
   ::  with poke budget 0 so a submission can never start a poke chain. The
   ::  gate is +serve-form; nothing else public can write.
   ?:  &(?=([%f ^] suffix) =(%'POST' method.request.req))
-    (serve-form eyre-id t.suffix (req-body req))
+    =/  ck=@t  (fall (get-header:http 'cookie' header-list.request.req) '')
+    (serve-form eyre-id t.suffix (req-body req) authenticated.req ck)
   ::  PWA assets: also unauthenticated. Browsers fetch the manifest and the
   ::  apple-touch-icon WITHOUT credentials (only Chrome honors
   ::  crossorigin=use-credentials, iOS never sends cookies for icons). Behind
@@ -5918,6 +5940,43 @@
     ?.  (token-ok t)  (send-err eyre-id 400 'that does not look like a Mapbox token')
     ;<  ~  bind:m  (put-file (rf up /maps %token) [/ %noun] t)
     (send-ok eyre-id)
+  ::  Bitcoin paywall settings (BTCPay Server): owner-only, never reachable
+  ::  by agent keys, secrets never returned on read.
+      [%'GET' %'paywall-settings']
+    ?^  key  (send-err eyre-id 403 'outside this key\'s scope')
+    ;<  cfg=(map @t @t)  bind:m  (read-paywall-config up)
+    (send-json eyre-id (config-status-json:lpw cfg))
+      [%'POST' %'paywall-settings']
+    ?^  key  (send-err eyre-id 403 'outside this key\'s scope')
+    ;<  old=(map @t @t)  bind:m  (read-paywall-config up)
+    =/  res=(each (map @t @t) @t)  (merge-config:lpw old (req-body req))
+    ?:  ?=(%| -.res)  (send-err eyre-id 400 p.res)
+    ;<  ~  bind:m  (put-file (rf up /paywall %config) [/ %noun] [%1 p.res])
+    (send-json eyre-id (config-status-json:lpw p.res))
+      [%'GET' %'page-paywall']
+    ?^  key  (send-err eyre-id 403 'outside this key\'s scope')
+    =/  name=(unit @t)  (~(get by args) 'name')
+    ?~  name  (send-err eyre-id 400 'missing name')
+    ?.  (valid-name u.name)  (send-err eyre-id 400 'bad name')
+    =/  pax=path  (pax-of u.name)
+    ;<  pw=paywall-cfg:lpw  bind:m  (read-page-paywall up pax)
+    ;<  rec=unlock-rec:lpw  bind:m  (read-paywall-unlocks up pid.pw pax)
+    (send-json eyre-id (cfg-to-json:lpw pw count.rec))
+      [%'POST' %'page-paywall']
+    ?^  key  (send-err eyre-id 403 'outside this key\'s scope')
+    =/  name=(unit @t)  (~(get by args) 'name')
+    ?~  name  (send-err eyre-id 400 'missing name')
+    ?.  (valid-name u.name)  (send-err eyre-id 400 'bad name')
+    =/  pax=path  (pax-of u.name)
+    ;<  ex=?  bind:m  (peek-exists:fio (rf up (weld /page pax) %code))
+    ?.  ex  (send-err eyre-id 404 'no such page')
+    =/  parsed=(unit paywall-cfg:lpw)  (parse-cfg-json:lpw (req-body req))
+    ?~  parsed  (send-err eyre-id 400 'invalid paywall settings (check amount range and teaser length <= 600 bytes)')
+    ;<  ~  bind:m  (poke-eval [%paywall-set pax u.parsed])
+    ;<  ~  bind:m  writer-drain
+    ;<  saved-pw=paywall-cfg:lpw  bind:m  (read-page-paywall up pax)
+    ;<  rec=unlock-rec:lpw  bind:m  (read-paywall-unlocks up pid.saved-pw pax)
+    (send-json eyre-id (cfg-to-json:lpw saved-pw count.rec))
       ::  commons mirror status for the settings page: is the %obelisk
       ::  desk's agent running, and is the mirror enabled.
       [%'GET' %obelisk-status]
@@ -10734,6 +10793,84 @@
     (move-grants-in sk.act from.act to.act own.act)
       %acl-move-share
     (move-grants-share sk.act from.act to.act pre.act |)
+      %paywall-set
+    =/  pdir=path  (weld /page pax.act)
+    ;<  ex=?  bind:m  (peek-exists:fio (rf up pdir %code))
+    ?.  ex  (pure:m ~)
+    ;<  old=paywall-cfg:lpw  bind:m  (read-page-paywall up pax.act)
+    ;<  pid=@uv  bind:m
+      ?.  =(0v0 pid.old)  (pure:(fiber:fiber:nexus ,@uv) pid.old)
+      ;<  eny=@uvJ  bind:(fiber:fiber:nexus ,@uv)  get-entropy:io
+      (pure:(fiber:fiber:nexus ,@uv) (end [3 16] (shax (jam [%pwid eny now pax.act]))))
+    ::  Keep stored price/currency (and teaser when blank) when disabling
+    ::  with amount=0 so toggling off and back on preserves the creator's
+    ::  settings; +active gates all access checks.
+    =/  next=paywall-cfg:lpw
+      ?:  &(!enabled.cfg.act =(0 amount.cfg.act))
+        old(enabled |, pid pid, teaser ?:(=(~ (trip teaser.cfg.act)) teaser.old teaser.cfg.act))
+      cfg.act(pid pid)
+    ;<  ~  bind:m  (put-file (rf up pdir %paywall) [/ %noun] [%1 next])
+    ;<  ~  bind:m  (send-public-how root)
+    ;<  mode=share-mode:le  bind:m  (read-share pdir)
+    ?:  ?=(%private mode)  (pure:m ~)
+    (apply-share root now pax.act mode |)
+      %paywall-reserve
+    ::  Atomically prune expired pending records, evict oldest closed or
+    ::  >65m-old abandoned checkouts if at pending-total-max, enforce
+    ::  +can-checkout inside the single writer, and reserve a slot (inv='')
+    ::  BEFORE calling BTCPay.
+    ;<  ~  bind:m  (ensure-dirs up / /paywall/pending)
+    ;<  ~  bind:m  (prune-paywall-pending up now)
+    ;<  live=(list [tok=@ta p=pending-pay:lpw])  bind:m  (list-paywall-pending up)
+    =/  evict=(list @ta)  (evict-candidates:lpw live now)
+    ;<  ~  bind:m
+      |-  ^-  form:m
+      ?~  evict  (pure:m ~)
+      ;<  *  bind:m  (cull-soft:io (rf up /paywall/pending i.evict))
+      $(evict t.evict)
+    ;<  live=(list [tok=@ta p=pending-pay:lpw])  bind:m
+      ?~(evict (pure:(fiber:fiber:nexus ,(list [tok=@ta p=pending-pay:lpw])) live) (list-paywall-pending up))
+    ?.  (can-checkout:lpw (turn live tail) who.pen.act now)
+      (pure:m ~)
+    (put-file (rf up /paywall/pending tok.act) [/ %noun] [%1 pen.act])
+      %paywall-pending
+    ::  Record the minted BTCPay invoice id onto an already-reserved slot
+    ::  unconditionally so a paid invoice is never orphaned.
+    ;<  ~  bind:m  (ensure-dirs up / /paywall/pending)
+    (put-file (rf up /paywall/pending tok.act) [/ %noun] [%1 pen.act])
+      %paywall-pending-paid
+    ::  Mark an unconfirmed Processing payment paid=& and refresh at=now so
+    ::  +evict-candidates never evicts it and it gets a full 48h to confirm.
+    ;<  pen=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up tok.act)
+    ?:  |(?=(~ pen) paid.u.pen settled.u.pen)  (pure:m ~)
+    (put-file (rf up /paywall/pending tok.act) [/ %noun] [%1 u.pen(paid &, at now)])
+      %paywall-pending-drop
+    ::  Cull an unfilled reservation (inv='', BTCPay failed before minting);
+    ::  otherwise mark an expired/invalid invoice closed (settled=&, at=now)
+    ::  so it releases in-flight capacity immediately and becomes evictable
+    ::  while remaining retained up to pending-closed-ttl (7d) for late settles.
+    ;<  pen=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up tok.act)
+    ?~  pen  (pure:m ~)
+    ?:  =('' inv.u.pen)
+      ;<  *  bind:m  (cull-soft:io (rf up /paywall/pending tok.act))
+      (pure:m ~)
+    ?:  settled.u.pen  (pure:m ~)
+    (put-file (rf up /paywall/pending tok.act) [/ %noun] [%1 u.pen(settled &, at now)])
+      %paywall-unlock
+    ;<  ~  bind:m  (ensure-dirs up / /paywall/unlocks)
+    =/  pkey=@ta  (pid-key:lpw pid.act pax.act)
+    ;<  rec=unlock-rec:lpw  bind:m  (read-paywall-unlocks up pid.act pax.act)
+    =/  next=unlock-rec:lpw  (record-unlock:lpw rec code.act amount.act cur.act)
+    ;<  ~  bind:m
+      ?:  =(next rec)  (pure:m ~)
+      (put-file (rf up /paywall/unlocks pkey) [/ %noun] [%1 next])
+    ::  Mark the pending checkout settled and anchor at=now so the buyer gets
+    ::  up to pending-closed-ttl (7d from settlement, evictable only at 400)
+    ::  to visit /paywall/return and claim their cookie and unlock code.
+    ?~  tok.act  (pure:m ~)
+    ;<  pen=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up u.tok.act)
+    ?:  |(?=(~ pen) &(settled.u.pen paid.u.pen))  (pure:m ~)
+    (put-file (rf up /paywall/pending u.tok.act) [/ %noun] [%1 u.pen(paid &, settled &, at now)])
       %dname
     ::  the display name sits beside a page's %code or a folder's flags, as
     ::  a %name grub. '' clears it: the name typed at a rename was a valid
@@ -12408,7 +12545,7 @@
 ++  page-own-grubs
   ^-  (list @ta)
   :~  %code  %data  %cmd  %deps  %err  %seen  %show  %writers  %moved
-      %share  %'share-via'  %'grant-via'  %'own-grants'
+      %share  %'share-via'  %'grant-via'  %'own-grants'  %paywall
       %'forms-cfg'  %'forms-use'  %'fodt.cache'  %'render.json'
   ==
 ::  +know-own-grubs: the grubs in a memory's key dir that are the memory's
@@ -12428,6 +12565,7 @@
       [%forms-on [/lattice %comment-flag]]
       [%forms-cfg [/lattice %eval-data]]
       [%forms-use [/lattice %eval-data]]
+      [%paywall [/ %noun]]
   ==
 ::  +carry-state: %carry-state. Each carried grub of the pages and folders
 ::  at or under /page/<from> is written at the same place under /page/<to>
@@ -14610,6 +14748,9 @@
   =/  shr=share-mode:le  (fils-share fils)
   =/  share-row=(list [@t json])
     ?:(?=(%private shr) ~ ~[['share' s+shr]])
+  =/  pw=paywall-cfg:lpw  (fils-paywall fils)
+  =/  pw-row=(list [@t json])
+    ?.((active:lpw pw) ~ ~[['paywall' (cfg-to-json:lpw pw 0)]])
   =/  tail=(list [@t json])
     :~  ['size' (numb:enjs:format bsize)]
         ['rev' (numb:enjs:format ud.cs)]
@@ -14617,7 +14758,7 @@
     ==
   :_  kids
   :-  rel
-  (pairs:enjs:format :(weld drow srow head body-row share-row tail))
+  (pairs:enjs:format :(weld drow srow head body-row share-row pw-row tail))
 ::  +dname-row: the `dname` field of a tree node, from the %name grub in the
 ::  same ball as its %code (or, for a folder, its flags). Absent -> no field:
 ::  the client shows the path segment, and a valid name is never stored twice.
@@ -14743,6 +14884,12 @@
   ::  whether other ships may comment here: the nearest flag at or above the
   ::  page, the same walk the comment inbox applies (+comments-on)
   ;<  con=?  bind:m  (comments-on pax)
+  ;<  pw=paywall-cfg:lpw  bind:m  (read-page-paywall up pax)
+  ;<  pw-rec=unlock-rec:lpw  bind:m
+    ?.  (active:lpw pw)  (pure:(fiber:fiber:nexus ,unlock-rec:lpw) *unlock-rec:lpw)
+    (read-paywall-unlocks up pid.pw pax)
+  =/  pw-row=(list [@t json])
+    ?.((active:lpw pw) ~ ~[['paywall' (cfg-to-json:lpw pw count.pw-rec)]])
   =/  src=@t  (fall (mole |.(;;(@t (sang-noun:tarball sang.cn)))) '')
   =/  un=(unit [builder=@tas body=@t])  (unwrap-content src)
   =/  gen=?  =((make-folder-index pax) src)
@@ -14777,6 +14924,7 @@
         ['comments' b+con]
     ==
   %+  weld  html-row
+  %+  weld  pw-row
   ^-  (list [@t json])
   ?~(via ~ ~[['via' s+(crip (pax-str u.via))]])
 ::  +fs-err-text: a page's latest evaluator error ('' = clean or no such page).
@@ -20754,7 +20902,7 @@
 ::  is a redirect back to the page so a plain <form> works with no JS.
 ::
 ++  serve-form
-  |=  [eyre-id=@ta pax=path body=@t]
+  |=  [eyre-id=@ta pax=path body=@t authed=? cookie=@t]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
@@ -20763,6 +20911,15 @@
   =/  pdir=path  (weld /page pax)
   ;<  mode=share-mode:le  bind:m  (read-share pdir)
   ?.  ?=(%clearweb mode)  (send-err eyre-id 404 'not found')
+  ;<  pw=paywall-cfg:lpw  bind:m  (read-page-paywall up pax)
+  =/  qf  (fiber:fiber:nexus ,?)
+  ;<  pw-ok=?  bind:m
+    ?:  |(!(active:lpw pw) authed)  (pure:qf &)
+    =/  ck-code=(unit @uv)  (cookie-code:lpw cookie pid.pw pax)
+    ?~  ck-code  (pure:qf |)
+    ;<  rec=unlock-rec:lpw  bind:qf  (read-paywall-unlocks up pid.pw pax)
+    (pure:qf (is-unlocked:lpw rec u.ck-code))
+  ?.  pw-ok  (send-err eyre-id 403 'paywall active')
   ;<  on=?  bind:m  (forms-on pax)
   ?.  on  (send-err eyre-id 403 'forms not enabled')
   ;<  ex=?  bind:m  (peek-exists:fio (rf up pdir %code))
@@ -20795,7 +20952,7 @@
 ::  never leak existence. No SSE (an anon keep would 403 anyway).
 ::
 ++  serve-clearweb
-  |=  [eyre-id=@ta pax=path authed=? args=(map @t @t)]
+  |=  [eyre-id=@ta pax=path authed=? args=(map @t @t) cookie=@t]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
@@ -20816,6 +20973,24 @@
   ?:  !(~(has by fils) %code)
     (serve-clearweb-dir eyre-id pax authed (~(gut by args) 'sort' ''))
   ?.  ?=(%clearweb (fils-share fils))  (send-err eyre-id 404 'not found')
+  ::  Bitcoin paywall gate: when active, anonymous readers must hold a
+  ::  valid unlock cookie for this page; otherwise serve the teaser +
+  ::  Bitcoin checkout page without leaking paid text or media URLs.
+  =/  pw=paywall-cfg:lpw  (fils-paywall fils)
+  =/  pw-on=?  (active:lpw pw)
+  =/  q  (fiber:fiber:nexus ,?)
+  ;<  pw-open=?  bind:m
+    ?:  |(!pw-on authed)  (pure:q &)
+    =/  ck-code=(unit @uv)  (cookie-code:lpw cookie pid.pw pax)
+    ?~  ck-code  (pure:q |)
+    ;<  rec=unlock-rec:lpw  bind:q  (read-paywall-unlocks up pid.pw pax)
+    (pure:q (is-unlocked:lpw rec u.ck-code))
+  ?.  pw-open
+    =/  raw-body=@t
+      =/  dt  (~(get by fils) %data)
+      ?~  dt  ''
+      (fall (mole |.(;;(@t (sang-noun:tarball sang.u.dt)))) '')
+    (serve-paywall-gate up eyre-id pax pw raw-body)
   =/  vmode=view-mode:pg
     =/  sw  (~(get by fils) %show)
     ?~  sw  %text
@@ -20867,8 +21042,488 @@
   ;<  eg=?  bind:m
     ?.  ?=(%html vmode)  (pure:(fiber:fiber:nexus ,?) |)
     (peer-written pax)
-  ?:  eg  (send-sandboxed eyre-id 'text/html' doc)
-  (send-html eyre-id doc)
+  ?:  eg
+    ?:(pw-on (send-sandboxed-private eyre-id 'text/html' doc) (send-sandboxed eyre-id 'text/html' doc))
+  ?:(pw-on (send-html-private eyre-id doc) (send-html eyre-id doc))
+::  ==  Bitcoin paywall (BTCPay Server)
+::
+++  send-html-private
+  |=  [eyre-id=@ta htm=@t]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  %+  send-simple:srv  eyre-id
+  :-  :-  200
+      :~  ['content-type' 'text/html; charset=utf-8']
+          ['cache-control' 'private, no-store']
+          ['vary' 'Cookie']
+          ['referrer-policy' 'no-referrer']
+      ==
+  `(as-octs:mimes:html htm)
+++  send-sandboxed-private
+  |=  [eyre-id=@ta ct=@t body=@t]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  %+  send-simple:srv  eyre-id
+  :-  :-  200
+      :~  ['content-type' ct]
+          ['cache-control' 'private, no-store']
+          ['vary' 'Cookie']
+          ['content-security-policy' sandbox-csp]
+      ==
+  `(as-octs:mimes:html body)
+++  fils-paywall
+  |=  fils=(map @ta [=sang:tarball gain=? bang=(unit tang)])
+  ^-  paywall-cfg:lpw
+  =/  pv  (~(get by fils) %paywall)
+  ?~  pv  *paywall-cfg:lpw
+  =/  g  (mole |.(;;([%1 paywall-cfg:lpw] (sang-noun:tarball sang.u.pv))))
+  ::  Fail closed when a %paywall file exists yet fails to parse: amount > max-sats
+  ::  keeps +active=& (gating reads) while making +sane-cfg=| (blocking checkout).
+  ?~(g [& +(max-sats:lpw) %sats '' 0v0] +.u.g)
+++  read-page-paywall
+  |=  [up=@ud pax=path]
+  =/  m  (fiber:fiber:nexus ,paywall-cfg:lpw)
+  ^-  form:m
+  ;<  v=view:nexus  bind:m  (peek:fio (rf up (weld /page pax) %paywall) ~)
+  ?.  ?=([%file *] v)  (pure:m *paywall-cfg:lpw)
+  =/  g  (mole |.(;;([%1 paywall-cfg:lpw] (sang-noun:tarball sang.v))))
+  ::  Fail closed on corrupt %paywall (active=&, sane-cfg=|).
+  (pure:m ?~(g [& +(max-sats:lpw) %sats '' 0v0] +.u.g))
+++  read-paywall-config
+  |=  up=@ud
+  =/  m  (fiber:fiber:nexus ,(map @t @t))
+  ^-  form:m
+  ;<  v=view:nexus  bind:m  (peek:fio (rf up /paywall %config) ~)
+  ?.  ?=([%file *] v)  (pure:m ~)
+  =/  g  (mole |.(;;([%1 (map @t @t)] (sang-noun:tarball sang.v))))
+  (pure:m ?~(g ~ +.u.g))
+++  read-paywall-unlocks
+  |=  [up=@ud pid=@uv pax=path]
+  =/  m  (fiber:fiber:nexus ,unlock-rec:lpw)
+  ^-  form:m
+  =/  pkey=@ta  (pid-key:lpw pid pax)
+  ;<  v=view:nexus  bind:m  (peek:fio (rf up /paywall/unlocks pkey) ~)
+  ?.  ?=([%file *] v)  (pure:m *unlock-rec:lpw)
+  =/  g  (mole |.(;;([%1 unlock-rec:lpw] (sang-noun:tarball sang.v))))
+  (pure:m ?~(g *unlock-rec:lpw +.u.g))
+++  read-paywall-pending
+  |=  [up=@ud tok=@ta]
+  =/  m  (fiber:fiber:nexus ,(unit pending-pay:lpw))
+  ^-  form:m
+  ;<  v=view:nexus  bind:m  (peek:fio (rf up /paywall/pending tok) ~)
+  ?.  ?=([%file *] v)  (pure:m ~)
+  =/  g  (mole |.(;;([%1 pending-pay:lpw] (sang-noun:tarball sang.v))))
+  (pure:m ?~(g ~ `+.u.g))
+++  list-paywall-pending
+  |=  up=@ud
+  =/  m  (fiber:fiber:nexus ,(list [tok=@ta p=pending-pay:lpw]))
+  ^-  form:m
+  ;<  v=view:nexus  bind:m  (peek:fio (rv up /paywall/pending) ~)
+  ?.  ?=([%ball *] v)  (pure:m ~)
+  ?~  fil.ball.v  (pure:m ~)
+  %-  pure:m
+  %+  murn  ~(tap by contents.u.fil.ball.v)
+  |=  [tok=@ta =sang:tarball *]
+  ^-  (unit [tok=@ta p=pending-pay:lpw])
+  =/  g  (mole |.(;;([%1 pending-pay:lpw] (sang-noun:tarball sang))))
+  ?~(g ~ `[tok +.u.g])
+++  prune-paywall-pending
+  |=  [up=@ud now=@da]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  all=(list [tok=@ta p=pending-pay:lpw])  bind:m  (list-paywall-pending up)
+  |-  ^-  form:m
+  ?~  all  (pure:m ~)
+  ?:  (pending-live:lpw p.i.all now)
+    $(all t.all)
+  ;<  *  bind:m  (cull-soft:io (rf up /paywall/pending tok.i.all))
+  $(all t.all)
+++  btcpay-http
+  |=  req=request:http
+  =/  m  (fiber:fiber:nexus ,(unit [code=@ud body=@t]))
+  ^-  form:m
+  ;<  ok=?  bind:m
+    (soft-poke /btcpay &+&+[/sys/iris %'main.iris-state'] [[/ %iris-request] req])
+  ?.  ok  (pure:m ~)
+  %-  (deadline ,[code=@ud body=@t])
+  :-  ~s30
+  |=  input:fiber:nexus
+  :+  ~  q.state
+  ?+  in  [%skip ~]
+      ~  [%wait ~]
+      [~ %poke * *]
+    ?.  =([/ %http-response] p.sage.u.in)  [%skip ~]
+    =/  r  (mole |.(!<(client-response:iris q.sage.u.in)))
+    ?.  ?=([~ %finished *] r)  [%wait ~]
+    :+  %done  status-code.response-header.u.r
+    ?~(full-file.u.r '' q.data.u.full-file.u.r)
+  ==
+++  paywall-site-url
+  |=  cfg=(map @t @t)
+  ^-  tape
+  =/  s=@t  (~(gut by cfg) 'site' '')
+  ?:  |(=('' s) !(http-url-ok:lpw s))  ""
+  =/  t=tape  (trip s)
+  ?~(t "" ?:(=('/' (rear t)) (snip t) t))
+++  paywall-client-key
+  |=  req=inbound-request:eyre
+  ^-  @t
+  ::  Skip per-client throttling for loopback addresses (reverse proxy / local
+  ::  dev) so proxied buyers do not share a single client bucket.
+  ?-  -.address.req
+    %ipv4  ?:(=(.127.0.0.1 +.address.req) '' (crip (hex-16:lpw (shax (jam address.req)))))
+    %ipv6  ?:(=(1 +.address.req) '' (crip (hex-16:lpw (shax (jam address.req)))))
+  ==
+++  paywall-checkout-cookie-hdr
+  |=  [pid=@uv pax=path tok=@ta cfg=(map @t @t) req=inbound-request:eyre]
+  ^-  @t
+  =/  site=tape  (trip (~(gut by cfg) 'site' ''))
+  =/  is-https=?  |(secure.req =("https://" (cass (scag 8 site))))
+  %-  crip
+  ;:  weld
+    (trip (checkout-cookie-name:lpw pid pax))  "="  (trip tok)
+    "; Path=/apps/lattice/paywall; Max-Age=604800; HttpOnly; SameSite=Lax"
+    ?:(is-https "; Secure" "")
+  ==
+++  paywall-cookie-hdr
+  |=  [pid=@uv pax=path code=@uv cfg=(map @t @t) req=inbound-request:eyre]
+  ^-  @t
+  =/  site=tape  (trip (~(gut by cfg) 'site' ''))
+  =/  is-https=?  |(secure.req =("https://" (cass (scag 8 site))))
+  %-  crip
+  ;:  weld
+    (trip (cookie-name:lpw pid pax))  "="  (trip (scot %uv code))
+    "; Path=/apps/lattice; Max-Age=31536000; HttpOnly; SameSite=Lax"
+    ?:(is-https "; Secure" "")
+  ==
+++  paywall-html-shell
+  |=  [title=tape body=tape extra-head=tape]
+  ^-  @t
+  %-  crip
+  ;:  weld
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+    "<title>"  (esc title)  "</title>"
+    extra-head
+    %-  trip
+    '<style>:root{color-scheme:light dark;--bg:#fafafa;--text:#18181b;--muted:#666870;--border:#d8dae0;--surface:#fff;--accent:#4a7c59;--btc:#f7931a}@media(prefers-color-scheme:dark){:root{--bg:#161618;--text:#ececee;--muted:#9fa1ab;--border:#32343b;--surface:#1e1f23;--accent:#68b684}}body{margin:0;padding:24px 16px;background:var(--bg);color:var(--text);font:16px/1.6 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif}.pw-card{max-width:560px;margin:40px auto;padding:28px;border:1px solid var(--border);border-radius:16px;background:var(--surface)}.pw-pill{display:inline-flex;align-items:center;gap:6px;font-size:.82rem;font-weight:700;padding:3px 10px;border-radius:999px;background:rgba(247,147,26,.14);color:var(--btc);margin-bottom:12px}h1{margin:0 0 10px;font-family:Georgia,serif;font-size:1.75rem;line-height:1.2}.pw-teaser{margin:0 0 20px;color:var(--muted)}.pw-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:11px 20px;border-radius:999px;border:0;background:var(--btc);color:#fff;font:600 1rem/1.2 inherit;cursor:pointer;text-decoration:none}.pw-btn:hover{filter:brightness(1.06)}.pw-btn.sec{background:transparent;color:var(--text);border:1px solid var(--border)}.pw-code{display:block;padding:10px 12px;border-radius:8px;border:1px solid var(--border);font:0.9rem/1.4 ui-monospace,monospace;word-break:break-all;margin:10px 0}details{margin-top:20px;padding-top:16px;border-top:1px solid var(--border)}summary{cursor:pointer;color:var(--muted);font-size:.9rem}input[type=text]{width:100%;box-sizing:border-box;padding:9px 12px;margin:10px 0;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font:0.95rem ui-monospace,monospace}.pw-note{font-size:.86rem;color:var(--muted);margin-top:14px}</style>'
+    "</head><body><main class=\"pw-card\">"
+    body
+    "</main></body></html>"
+  ==
+++  serve-paywall-gate
+  |=  [up=@ud eyre-id=@ta pax=path pw=paywall-cfg:lpw raw-body=@t]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  cfg=(map @t @t)  bind:m  (read-paywall-config up)
+  =/  ready=?  (takes-bitcoin:lpw cfg)
+  =/  pstr=tape  (pax-str pax)
+  =/  title=tape  (trip (page-title-of raw-body (crip pstr)))
+  =/  teaser=tape  (trip (safe-teaser:lpw pw raw-body))
+  =/  price=tape  (format-price:lpw amount.pw currency.pw)
+  =/  pay-action=tape
+    ?.  ready
+      "<p class=\"pw-note\">Bitcoin checkout is not yet configured on this server. Check back soon.</p>"
+    ;:  weld
+      "<form method=\"post\" action=\"/apps/lattice/paywall/checkout\">"
+      "<input type=\"hidden\" name=\"page\" value=\""  (esc pstr)  "\">"
+      "<button type=\"submit\" class=\"pw-btn\">&#8383; Unlock for "  (esc price)  "</button>"
+      "</form>"
+      "<p class=\"pw-note\">Pay with Bitcoin on-chain or Lightning via BTCPay Server. Unlocks immediately once settled.</p>"
+    ==
+  =/  inner=tape
+    ;:  weld
+      "<div class=\"pw-pill\">&#8383; Bitcoin Paywall &middot; "  (esc price)  "</div>"
+      "<h1>"  (esc title)  "</h1>"
+      ?:(=(~ teaser) "" :(weld "<p class=\"pw-teaser\">" (esc teaser) "</p>"))
+      pay-action
+      "<details><summary>Already paid? Enter your unlock code</summary>"
+      "<form method=\"post\" action=\"/apps/lattice/paywall/redeem\">"
+      "<input type=\"hidden\" name=\"page\" value=\""  (esc pstr)  "\">"
+      "<input type=\"text\" name=\"code\" required placeholder=\"0v...\" autocomplete=\"off\">"
+      "<button type=\"submit\" class=\"pw-btn sec\">Unlock</button>"
+      "</form></details>"
+    ==
+  (send-html-private eyre-id (paywall-html-shell title inner ""))
+++  parse-form-map
+  |=  body=@t
+  ^-  (map @t @t)
+  %+  fall
+    (mole |.((malt args:(parse-url:http-utils (crip (weld "/?" (trip body)))))))
+  ~
+++  serve-paywall-checkout
+  |=  [eyre-id=@ta req=inbound-request:eyre args=(map @t @t)]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  =/  form=(map @t @t)  (parse-form-map (req-body req))
+  =/  name=@t  (~(gut by form) 'page' (~(gut by args) 'page' ''))
+  ?.  &(!=('' name) (valid-name name))
+    (send-err eyre-id 404 'not found')
+  =/  pax=path  (pax-of name)
+  =/  pdir=path  (weld /page pax)
+  ;<  ex=?  bind:m  (peek-exists:fio (rf up pdir %code))
+  ?.  ex  (send-err eyre-id 404 'not found')
+  ;<  mode=share-mode:le  bind:m  (read-share pdir)
+  ?.  ?=(%clearweb mode)  (send-err eyre-id 404 'not found')
+  ;<  pw=paywall-cfg:lpw  bind:m  (read-page-paywall up pax)
+  ?.  (active:lpw pw)  (send-err eyre-id 404 'not found')
+  ?.  (sane-cfg:lpw pw)  (send-err eyre-id 503 'paywall configuration error')
+  ;<  cfg=(map @t @t)  bind:m  (read-paywall-config up)
+  ?.  (takes-bitcoin:lpw cfg)
+    (send-err eyre-id 503 'bitcoin paywall is not configured')
+  ;<  now=@da  bind:m  bowl-now
+  =/  site=tape  (paywall-site-url cfg)
+  ?:  =(~ site)
+    (send-err eyre-id 503 'bitcoin paywall public site URL is not configured')
+  ::  Check this browser's existing checkout cookie for the same page:
+  ::  1) If already settled & unlocked (e.g. webhook settled after buyer closed
+  ::     the tab), redirect to /paywall/return to deliver cookie + unlock code
+  ::     without asking them to pay twice.
+  ::  2) If still open and reusable, redirect to the existing BTCPay invoice.
+  =/  ck-hdr=@t  (fall (get-header:http 'cookie' header-list.request.req) '')
+  =/  prev-tok=(unit @ta)  (checkout-cookie-tok:lpw ck-hdr pid.pw pax)
+  ;<  prev-pen=(unit pending-pay:lpw)  bind:m
+    ?~  prev-tok  (pure:(fiber:fiber:nexus ,(unit pending-pay:lpw)) ~)
+    (read-paywall-pending up u.prev-tok)
+  ;<  prev-unlocked=?  bind:m
+    =/  n  (fiber:fiber:nexus ,?)
+    ?.  &(?=(^ prev-tok) ?=(^ prev-pen) settled.u.prev-pen =(pid.pw pid.u.prev-pen))
+      (pure:n |)
+    ;<  rec=unlock-rec:lpw  bind:n  (read-paywall-unlocks up pid.pw pax)
+    (pure:n (is-unlocked:lpw rec code.u.prev-pen))
+  ?:  &(?=(^ prev-tok) prev-unlocked)
+    (send-see-other eyre-id (weld "/apps/lattice/paywall/return?tok=" (trip u.prev-tok)))
+  ?:  &(?=(^ prev-tok) ?=(^ prev-pen) paid.u.prev-pen !settled.u.prev-pen =(pid.pw pid.u.prev-pen))
+    (send-see-other eyre-id (weld "/apps/lattice/paywall/return?tok=" (trip u.prev-tok)))
+  ?:  &(?=(^ prev-pen) (reusable-pending:lpw u.prev-pen pid.pw pax amount.pw currency.pw now))
+    (send-see-other eyre-id (trip link.u.prev-pen))
+  ;<  eny=@uvJ  bind:m  get-entropy:io
+  =/  tok=@ta  (crip :(weld "t-" (hex-16:lpw (end [3 8] (shax (jam [%tok eny now])))) (hex-16:lpw (end [3 8] (shax (jam [%tok2 eny]))))))
+  =/  code=@uv  (end [3 16] (shax (jam [%code eny now pax])))
+  =/  who=@t  (paywall-client-key req)
+  ::  Atomically reserve a checkout slot in the writer BEFORE calling BTCPay
+  ::  so concurrent requests cannot bypass per-client or total storage caps.
+  =/  res=pending-pay:lpw  [pax pid.pw '' '' who code amount.pw currency.pw now | |]
+  ;<  ~  bind:m  (poke-eval [%paywall-reserve tok res])
+  ;<  ~  bind:m  writer-drain
+  ;<  reserved=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up tok)
+  ?~  reserved
+    (send-err eyre-id 429 'too many checkouts in flight; try again shortly')
+  =/  redir=@t  (crip "{site}/apps/lattice/paywall/return?tok={(trip tok)}")
+  =/  btcpay-req=request:http
+    %:  invoice-request:lbp
+      (~(got by cfg) 'btcpay-url')
+      (~(got by cfg) 'btcpay-store')
+      (~(got by cfg) 'btcpay-key')
+      (crip (pax-str pax))
+      tok
+      amount.pw
+      currency.pw
+      redir
+    ==
+  ;<  resp=(unit [code=@ud body=@t])  bind:m  (btcpay-http btcpay-req)
+  ?~  resp
+    ;<  ~  bind:m  (poke-eval [%paywall-pending-drop tok])
+    (send-err eyre-id 502 'could not reach BTCPay Server')
+  ?.  &((gte code.u.resp 200) (lth code.u.resp 300))
+    ;<  ~  bind:m  (poke-eval [%paywall-pending-drop tok])
+    (send-err eyre-id 502 'BTCPay Server refused the invoice')
+  =/  inv  (read-invoice:lbp body.u.resp)
+  ?:  |(?=(~ inv) =('' id.u.inv) =('' link.u.inv) !(http-url-ok:lpw link.u.inv))
+    ;<  ~  bind:m  (poke-eval [%paywall-pending-drop tok])
+    (send-err eyre-id 502 'BTCPay Server returned an invalid invoice')
+  =/  pen=pending-pay:lpw  res(inv id.u.inv, link link.u.inv)
+  ;<  ~  bind:m  (poke-eval [%paywall-pending tok pen])
+  ;<  ~  bind:m  writer-drain
+  ;<  saved=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up tok)
+  ?.  &(?=(^ saved) =(id.u.inv inv.u.saved))
+    (send-err eyre-id 503 'could not record checkout; try again')
+  =/  ck-set=@t  (paywall-checkout-cookie-hdr pid.pw pax tok cfg req)
+  %+  send-simple:srv  eyre-id
+  [[303 ~[['location' link.u.inv] ['cache-control' 'private, no-store'] ['set-cookie' ck-set]]] ~]
+++  serve-paywall-return
+  |=  [eyre-id=@ta req=inbound-request:eyre args=(map @t @t)]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  =/  tok=@t  (~(gut by args) 'tok' '')
+  ?.  &(!=('' tok) ((sane %ta) tok))
+    (send-err eyre-id 400 'missing checkout token')
+  ;<  pen=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up `@ta`tok)
+  ?:  |(?=(~ pen) =('' inv.u.pen))
+    %+  send-html-private  eyre-id
+    %:  paywall-html-shell  "Checkout expired"
+      "<h1>Checkout expired</h1><p class=\"pw-teaser\">This checkout session expired. Go back to the post to start a fresh payment, or enter your unlock code if you already paid.</p>"
+      ""
+    ==
+  =/  page-url=tape  (weld "/apps/lattice/c/" (pax-str pax.u.pen))
+  ;<  cfg=(map @t @t)  bind:m  (read-paywall-config up)
+  ;<  rec=unlock-rec:lpw  bind:m  (read-paywall-unlocks up pid.u.pen pax.u.pen)
+  ?:  (is-unlocked:lpw rec code.u.pen)
+    (send-paywall-unlocked eyre-id pid.u.pen pax.u.pen code.u.pen cfg req page-url)
+  ?.  (takes-bitcoin:lpw cfg)
+    (send-err eyre-id 503 'bitcoin paywall is not configured')
+  =/  get-req=request:http
+    %:  invoice-get-request:lbp
+      (~(got by cfg) 'btcpay-url')
+      (~(got by cfg) 'btcpay-store')
+      (~(got by cfg) 'btcpay-key')
+      inv.u.pen
+    ==
+  ;<  resp=(unit [code=@ud body=@t])  bind:m  (btcpay-http get-req)
+  ?~  resp
+    %+  send-html-private  eyre-id
+    %:  paywall-html-shell  "Checking payment..."
+      "<h1>Checking payment...</h1><p class=\"pw-teaser\">Could not reach BTCPay Server right now. This page will retry automatically.</p><a class=\"pw-btn sec\" href=\"/apps/lattice/paywall/return?tok={(esc (trip tok))}\">Check again</a>"
+      "<meta http-equiv=\"refresh\" content=\"5\">"
+    ==
+  ?.  &((gte code.u.resp 200) (lth code.u.resp 300))
+    %+  send-html-private  eyre-id
+    %:  paywall-html-shell  "Could not verify invoice"
+      "<h1>Verification error</h1><p class=\"pw-teaser\">BTCPay Server returned HTTP {(a-co:co code.u.resp)} for invoice <code>{(esc (trip inv.u.pen))}</code>. Try again shortly or contact the creator with that invoice ID if you already paid.</p><a class=\"pw-btn sec\" href=\"{(esc page-url)}\">Back to post</a>"
+      ""
+    ==
+  =/  inv  (read-invoice:lbp body.u.resp)
+  ?:  ?&  ?=(^ inv)
+          (settled:lbp status.u.inv)
+          =(inv.u.pen id.u.inv)
+          =(tok tok.u.inv)
+          =((crip (pax-str pax.u.pen)) page.u.inv)
+      ==
+    ;<  ~  bind:m  (poke-eval [%paywall-unlock pax.u.pen pid.u.pen code.u.pen amount.u.pen currency.u.pen ``@ta`tok])
+    ;<  ~  bind:m  writer-drain
+    (send-paywall-unlocked eyre-id pid.u.pen pax.u.pen code.u.pen cfg req page-url)
+  ?:  &(?=(^ inv) |(=('Expired' status.u.inv) =('Invalid' status.u.inv)))
+    ;<  ~  bind:m  (poke-eval [%paywall-pending-drop `@ta`tok])
+    %+  send-html-private  eyre-id
+    %:  paywall-html-shell  "Invoice expired"
+      "<h1>Invoice expired</h1><p class=\"pw-teaser\">This Bitcoin invoice (<code>{(esc (trip inv.u.pen))}</code>) expired before payment settled. If you paid late, keep that invoice ID and contact the creator.</p><a class=\"pw-btn\" href=\"{(esc page-url)}\">Back to post</a>"
+      ""
+    ==
+  ?:  &(?=(^ inv) (processing:lbp status.u.inv) =(inv.u.pen id.u.inv) =(tok tok.u.inv))
+    ;<  ~  bind:m  (poke-eval [%paywall-pending-paid `@ta`tok])
+    %+  send-html-private  eyre-id
+    %:  paywall-html-shell  "Waiting for Bitcoin confirmation"
+      "<h1>Payment received, awaiting confirmation...</h1><p class=\"pw-teaser\">Your Bitcoin transaction has been seen by BTCPay Server and is waiting for confirmation. You can safely close this tab and return later from this browser.</p><a class=\"pw-btn sec\" href=\"/apps/lattice/paywall/return?tok={(esc (trip tok))}\">Refresh status</a>"
+      "<meta http-equiv=\"refresh\" content=\"10\">"
+    ==
+  %+  send-html-private  eyre-id
+  %:  paywall-html-shell  "Waiting for Bitcoin confirmation"
+    "<h1>Waiting for confirmation...</h1><p class=\"pw-teaser\">Your payment is being confirmed on BTCPay Server. Lightning payments usually settle in seconds; on-chain payments settle after confirmation.</p><a class=\"pw-btn sec\" href=\"/apps/lattice/paywall/return?tok={(esc (trip tok))}\">Refresh status</a>"
+    "<meta http-equiv=\"refresh\" content=\"5\">"
+  ==
+++  send-paywall-unlocked
+  |=  [eyre-id=@ta pid=@uv pax=path code=@uv cfg=(map @t @t) req=inbound-request:eyre page-url=tape]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  =/  ck=@t  (paywall-cookie-hdr pid pax code cfg req)
+  =/  htm=@t
+    %:  paywall-html-shell  "Unlocked!"
+      ;:  weld
+        "<div class=\"pw-pill\">&#10003; Payment confirmed</div>"
+        "<h1>Content unlocked</h1>"
+        "<p class=\"pw-teaser\">Your browser now holds an unlock cookie for this post. Save this unlock code if you want to open it on another device:</p>"
+        "<code class=\"pw-code\">"  (esc (trip (scot %uv code)))  "</code>"
+        "<a class=\"pw-btn\" href=\""  (esc page-url)  "\">Open Post &#8594;</a>"
+      ==
+      ""
+    ==
+  %+  send-simple:srv  eyre-id
+  :-  :-  200
+      :~  ['content-type' 'text/html; charset=utf-8']
+          ['cache-control' 'private, no-store']
+          ['vary' 'Cookie']
+          ['referrer-policy' 'no-referrer']
+          ['set-cookie' ck]
+      ==
+  `(as-octs:mimes:html htm)
+++  serve-paywall-redeem
+  |=  [eyre-id=@ta req=inbound-request:eyre body=@t]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  =/  form=(map @t @t)  (parse-form-map body)
+  =/  name=@t  (~(gut by form) 'page' '')
+  ?.  &(!=('' name) (valid-name name))
+    (send-err eyre-id 404 'not found')
+  =/  pax=path  (pax-of name)
+  =/  page-url=tape  (weld "/apps/lattice/c/" (pax-str pax))
+  ;<  ex=?  bind:m  (peek-exists:fio (rf up (weld /page pax) %code))
+  ?.  ex  (send-err eyre-id 404 'not found')
+  ;<  mode=share-mode:le  bind:m  (read-share (weld /page pax))
+  ?.  ?=(%clearweb mode)  (send-err eyre-id 404 'not found')
+  ;<  pw=paywall-cfg:lpw  bind:m  (read-page-paywall up pax)
+  ;<  cfg=(map @t @t)  bind:m  (read-paywall-config up)
+  =/  code=(unit @uv)  (parse-code:lpw (~(gut by form) 'code' ''))
+  ;<  rec=unlock-rec:lpw  bind:m  (read-paywall-unlocks up pid.pw pax)
+  ?:  &(?=(^ code) (is-unlocked:lpw rec u.code))
+    %+  send-simple:srv  eyre-id
+    [[303 ~[['location' (crip page-url)] ['cache-control' 'private, no-store'] ['set-cookie' (paywall-cookie-hdr pid.pw pax u.code cfg req)]]] ~]
+  %+  send-html-private  eyre-id
+  %:  paywall-html-shell  "Invalid unlock code"
+    "<h1>Invalid unlock code</h1><p class=\"pw-teaser\">That unlock code was not recognized for this post. Check that you copied the entire <code>0v...</code> code.</p><a class=\"pw-btn sec\" href=\"{(esc page-url)}\">Back to post</a>"
+    ""
+  ==
+++  serve-btcpay-hook
+  |=  [eyre-id=@ta req=inbound-request:eyre]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  cfg=(map @t @t)  bind:m  (read-paywall-config up)
+  =/  hook-sec=@t  (~(gut by cfg) 'btcpay-hook' '')
+  =/  sig=@t  (fall (get-header:http 'btcpay-sig' header-list.request.req) '')
+  =/  body=@t  (req-body req)
+  ::  fail closed when webhook secret is unset or signature does not match
+  ?.  (verify-sig:lbp hook-sec sig body)
+    (send-err eyre-id 401 'invalid webhook signature')
+  =/  ev  (event-of:lbp body)
+  ?~  ev  (send-ok eyre-id)
+  =/  is-settle=?  =('InvoiceSettled' type.u.ev)
+  =/  is-proc=?    |(=('InvoiceProcessing' type.u.ev) =('InvoiceReceivedPayment' type.u.ev))
+  =/  is-dead=?    |(=('InvoiceExpired' type.u.ev) =('InvoiceInvalid' type.u.ev))
+  ?.  |(is-settle is-proc is-dead)  (send-ok eyre-id)
+  ?.  (takes-bitcoin:lpw cfg)  (send-ok eyre-id)
+  =/  get-req=request:http
+    %:  invoice-get-request:lbp
+      (~(got by cfg) 'btcpay-url')
+      (~(got by cfg) 'btcpay-store')
+      (~(got by cfg) 'btcpay-key')
+      id.u.ev
+    ==
+  ;<  resp=(unit [code=@ud body=@t])  bind:m  (btcpay-http get-req)
+  ?~  resp  (send-ok eyre-id)
+  ?.  &((gte code.u.resp 200) (lth code.u.resp 300))  (send-ok eyre-id)
+  =/  inv  (read-invoice:lbp body.u.resp)
+  ?.  &(?=(^ inv) !=('' tok.u.inv) ((sane %ta) tok.u.inv))
+    (send-ok eyre-id)
+  ;<  pen=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up `@ta`tok.u.inv)
+  ?:  (settled:lbp status.u.inv)
+    ?.  ?&  ?=(^ pen)
+            =(inv.u.pen id.u.inv)
+            =((crip (pax-str pax.u.pen)) page.u.inv)
+        ==
+      (send-err eyre-id 409 'pending checkout not found for settled invoice')
+    ;<  ~  bind:m  (poke-eval [%paywall-unlock pax.u.pen pid.u.pen code.u.pen amount.u.pen currency.u.pen ``@ta`tok.u.inv])
+    ;<  ~  bind:m  writer-drain
+    (send-ok eyre-id)
+  ?:  ?&  ?=(^ pen)
+          =(inv.u.pen id.u.inv)
+          =((crip (pax-str pax.u.pen)) page.u.inv)
+          (processing:lbp status.u.inv)
+      ==
+    ;<  ~  bind:m  (poke-eval [%paywall-pending-paid `@ta`tok.u.inv])
+    ;<  ~  bind:m  writer-drain
+    (send-ok eyre-id)
+  ?:  ?&  ?=(^ pen)
+          =(inv.u.pen id.u.inv)
+          =((crip (pax-str pax.u.pen)) page.u.inv)
+          |(=('Expired' status.u.inv) =('Invalid' status.u.inv))
+      ==
+    ;<  ~  bind:m  (poke-eval [%paywall-pending-drop `@ta`tok.u.inv])
+    ;<  ~  bind:m  writer-drain
+    (send-ok eyre-id)
+  (send-ok eyre-id)
 ::  +forum-doc: assemble a whole forum page from the lib's BODY manx. The
 ::  body carries no chrome; here it gets the themed head (+pwa-head's first-
 ::  paint theme line + deferred theme.js + manifest/icons/metas, the forum-css
@@ -24557,8 +25212,11 @@
     %-  zing
     %+  turn  ~(tap by dir.b)
     |=([nom=@ta kb=ball:tarball] (shared-rels kb (snoc rel nom)))
+  ::  Withhold raw /page/<rel>/data from /public for paywalled pages so
+  ::  peers cannot bypass the /pub/vault teaser stub by peeking /data directly.
   ?.  (~(has by fils) %code)  kids
   ?:  ?=(%private (fils-share fils))  kids
+  ?:  (active:lpw (fils-paywall fils))  kids
   [rel kids]
 ::  +ball-fils: the grubs of the dir at `rel` under a peeked ball, ~ when
 ::  there is none. Pure: a walk holding the ball reads a page from it
@@ -27778,6 +28436,18 @@
   ::  page's render cache (+fodt-of-page).
   =/  q  (fiber:fiber:nexus ,[view-mode:pg @t])
   ;<  pb=[mode=view-mode:pg body=@t]  bind:m
+    ;<  pw=paywall-cfg:lpw  bind:q  (read-page-paywall up inner)
+    ?:  (active:lpw pw)
+      ;<  sm=share-mode:le  bind:q  (read-share (weld /page inner))
+      ;<  pcfg=(map @t @t)  bind:q  (read-paywall-config up)
+      =/  site=@t  (~(gut by pcfg) 'site' '')
+      =/  wu=@t
+        ?.  &(?=(%clearweb sm) !=('' site))  ''
+        =/  st=tape  (trip site)
+        =/  clean=tape  ?~(st "" ?:(=('/' (rear st)) (snip st) st))
+        (crip "{clean}/apps/lattice/c/{(pax-str inner)}")
+      =/  ttl=@t  (page-title-of body (crip (pax-str inner)))
+      (pure:q [%md (pub-stub:lpw ttl pw body wu)])
     ;<  md=view-mode:pg  bind:q
       ?^  vm  (pure:(fiber:fiber:nexus ,view-mode:pg) u.vm)
       (publish-mode inner)
