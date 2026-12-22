@@ -42018,8 +42018,18 @@ mod tests {
         drain_save(&mut smem);
 
         // 6. Published folder FODT with live Conn triggers browse refresh and blocks page_changes while pending.
+        let hold_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hold_addr = hold_listener.local_addr().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let hold_thread = std::thread::spawn(move || {
+            if let Ok((stream, _)) = hold_listener.accept() {
+                let _ = release_rx.recv();
+                drop(stream);
+            }
+        });
         let mut sf_live = init();
-        sf_live.conn = Some(conn);
+        sf_live.marks = Some(Vec::new());
+        sf_live.conn = Some(Conn { url: format!("http://{hold_addr}"), cookie: "urbauth-~zod=test".into() });
         sf_live.shared = vec![Shared {
             host: "~nec".into(),
             path: "/apps/shell/desks/lattice.desk/desk/data/lattice.lattice_app/page/team/dir-index".into(),
@@ -42033,6 +42043,9 @@ mod tests {
         );
         assert!(sf_live.remote_req.is_pending(), "published upgrade with live conn must trigger rev refresh");
         assert!(!page_changes(&sf_live), "page_changes must wait while remote rev refresh is pending");
+        let _ = release_tx.send(());
+        let _ = hold_thread.join();
+        drop(conn);
 
         let logged = log.lock().unwrap();
         assert!(logged.iter().any(|(h, b)| h.starts_with("POST /apps/lattice/remote-save") && b.contains("- [x] todo")), "remote md task toggle must hit /remote-save");
