@@ -326,4 +326,75 @@
     (expect-eq !>(note-hits-cap:ln) !>(~(wyt by hits.gcap)))
     (expect-eq !>(2) !>((lent (overflow:ln many))))
   ==
+::  self-comment suppression: our own page comments never notify; other
+::  ships' comments always do
+++  test-comment-notify-ok
+  =/  m1=@p  `@p`(add (bex 32) nec)
+  ;:  weld
+    (expect-eq !>(%.n) !>((comment-notify-ok:ln our our)))
+    (expect-eq !>(%.y) !>((comment-notify-ok:ln our pla)))
+    (expect-eq !>(%.y) !>((comment-notify-ok:ln our nec)))
+    (expect-eq !>(%.y) !>((comment-notify-ok:ln our com)))
+    (expect-eq !>(%.y) !>((comment-notify-ok:ln our m1)))
+  ==
+::  +self-comment identifies only comment/reply items authored by our ship
+::  and leaves other-ship comments, remote host replies, and non-comment
+::  activity untouched
+++  test-self-comment
+  =/  self-cm  (make:ln %comment t1 our our 'notes/a' 0 '' 'note to self')
+  =/  peer-cm  (make:ln %comment t1 pla our 'notes/a' 0 '' 'nice post')
+  =/  self-rp  (make:ln %reply t1 our our 'main' 1 'T' 'own reply')
+  =/  peer-rp  (make:ln %reply t1 nec our 'main' 1 'T' 'peer reply')
+  =/  self-rm  (make:ln %remote t1 our nec 'main' 1 'T' 'echoed self')
+  =/  host-rm  (make:ln %remote t1 nec nec 'main' 1 'T' 'host reply')
+  =/  share-it  (make:ln %share t1 pla pla '/apps/x/page/a/code' 0 'a' 'shared')
+  =/  ask-it  (make:ln %ask t1 pla our '/apps/x/page/a/code' 0 'a' 'edit please')
+  =/  fold-it  (folder-item:ln t1 pla /docs 2)
+  ;:  weld
+    (expect-eq !>(%.y) !>((self-comment:ln our self-cm)))
+    (expect-eq !>(%.n) !>((self-comment:ln our peer-cm)))
+    (expect-eq !>(%.y) !>((self-comment:ln our self-rp)))
+    (expect-eq !>(%.n) !>((self-comment:ln our peer-rp)))
+    (expect-eq !>(%.y) !>((self-comment:ln our self-rm)))
+    (expect-eq !>(%.n) !>((self-comment:ln our host-rm)))
+    (expect-eq !>(%.n) !>((self-comment:ln our share-it)))
+    (expect-eq !>(%.n) !>((self-comment:ln our ask-it)))
+    (expect-eq !>(%.n) !>((self-comment:ln our fold-it)))
+  ==
+::  +drop-self-comments strips self-comment/self-reply rows while keeping
+::  other-ship notifications and accurate unread counts
+++  test-drop-self-comments
+  =/  s0=seen:ln  [%1 *@da ~]
+  =/  self-cm  (row (make:ln %comment t1 our our 'notes/a' 0 '' 'my note'))
+  =/  self-rp  (row (make:ln %reply t2 our our 'main' 1 'T' 'my reply'))
+  =/  self-rm  (row (make:ln %remote t2 our nec 'main' 1 'T' 'my remote'))
+  =/  peer-cm  (row (make:ln %comment t2 pla our 'notes/a' 0 '' 'peer note'))
+  =/  host-rm  (row (make:ln %remote t3 nec nec 'main' 1 'T' 'host reply'))
+  =/  share-it  (row (make:ln %share t3 pla pla '/apps/x/page/a/code' 0 'a' 'shared'))
+  =/  only-self=(list [id=@ta i=item:ln])  ~[self-cm self-rp self-rm]
+  =/  mixed=(list [id=@ta i=item:ln])
+    ~[self-cm peer-cm self-rp host-rm self-rm share-it]
+  =/  kept=(list [id=@ta i=item:ln])  (drop-self-comments:ln our mixed)
+  ;:  weld
+    (expect-eq !>(~) !>((drop-self-comments:ln our only-self)))
+    (expect-eq !>(0) !>((unread:ln s0 (drop-self-comments:ln our only-self))))
+    (expect-eq !>(~[peer-cm host-rm share-it]) !>(kept))
+    (expect-eq !>(3) !>((unread:ln s0 kept)))
+  ==
+::  +self-comment-ids returns legacy self items for purging alongside +overflow
+::  without counting them against valid other-ship items
+++  test-self-comment-ids-and-overflow
+  =/  s1  (row (make:ln %comment t1 our our 'notes/a' 0 '' 'legacy self'))
+  =/  s2  (row (make:ln %reply t2 our our 'main' 1 'T' 'legacy reply'))
+  =/  p1  (row (make:ln %comment t2 pla our 'notes/a' 0 '' 'peer note'))
+  =/  p2  (row (make:ln %comment t3 nec our 'notes/a' 0 '' 'other peer'))
+  =/  raw=(list [id=@ta i=item:ln])  ~[s1 p1 s2 p2]
+  =/  stale=(list @ta)  (self-comment-ids:ln our raw)
+  =/  kept=(list [id=@ta i=item:ln])  (drop-self-comments:ln our raw)
+  =/  gone=(list @ta)  (weld stale (overflow:ln kept))
+  ;:  weld
+    (expect-eq !>(~[id.s1 id.s2]) !>(stale))
+    (expect-eq !>(~[id.s1 id.s2]) !>(gone))
+    (expect-eq !>(~[p1 p2]) !>(kept))
+  ==
 --

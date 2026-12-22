@@ -5267,8 +5267,12 @@
     ::  cap before sending, so a peer never has to defend against our client
     =/  body=@t
       ?:((gth (met 3 body) max-body:lc) (end [3 max-body:lc] body) body)
-    ;<  base=(unit path)  bind:m  (peer-base-cached u.shp)
     ;<  told=?  bind:m
+      =/  n  (fiber:fiber:nexus ,?)
+      ?:  =(u.shp our)
+        ;<  ~  bind:n  (poke-comment [(pax-of u.page) body])
+        (pure:n &)
+      ;<  base=(unit path)  bind:n  (peer-base-cached u.shp)
       %^  remote-load-poke-wait  u.shp
         :-  [/comment-notice %& (fall base desk-base:lu) %'comments.sig']
         [%poke [/lattice %comment-action] `comment-action:lc`[(pax-of u.page) body]]
@@ -10158,6 +10162,8 @@
   =/  rn=(unit reply-note:ln)  (mole |.(;;(reply-note:ln payload)))
   ?^  rn
     ?:  (is-comet:fr host)  (pure:m ~)
+    ;<  our=@p  bind:m  bowl-our
+    ?:  =(who.u.rn our)  (pure:m ~)
     ?.  ?&  !=(%$ board.u.rn)
             (lte (met 3 board.u.rn) board-cap:ln)
             ((sane %tas) board.u.rn)
@@ -10907,22 +10913,21 @@
   ;<  ~  bind:m
     ?:  =(author our)  (put-pub-thread up page.act)
     (poke-eval [%pub-thread page.act])
-  ::  another ship's comment is activity for the owner. It came through
-  ::  /comments.sig, not the writer, so it bumps /rev itself.
+  ::  another ship's comment is activity for the owner (it came through
+  ::  /comments.sig, not the writer, so it bumps /rev itself) and stamps
+  ::  /beacon/comments so the badge can ask "anything new?" for one grub
+  ::  read instead of scanning every body under /comments. Deletes leave
+  ::  the stamp alone: they cannot create anything new, and the badge
+  ::  reads it as a change detector, not a count.
+  ::  Our own comments on our own pages are stored and published normally
+  ::  through the writer (which bumps /rev on its own), and deliberately
+  ::  skip activity filing, /beacon/notify, and /beacon/comments so self
+  ::  comments never trigger inbox notifications or badge wakeups.
+  ?.  (comment-notify-ok:ln our author)  (pure:m ~)
   ;<  ~  bind:m
-    ?:  =(author our)  (pure:m ~)
-    ;<  ~  bind:m
-      %+  notify-add  now
-      (make:ln %comment now author our (crip (pax-str page.act)) 0 '' body)
-    (bump-beacon %rev now)
-  ::  stamp /beacon/comments so the badge can ask "anything new?" for the
-  ::  price of ONE grub read. Without it the only answer was the full inbox
-  ::  — every comment body under /comments materialized and sorted, ~6s of
-  ::  the pier's serial time — refetched on a clock whether or not anything
-  ::  had arrived. Both arrival paths (owner route, remote notice) land
-  ::  here, so this stamp cannot miss a comment. Deletes leave it alone:
-  ::  they cannot create anything new, and the badge reads the stamp as a
-  ::  CHANGE detector, not a count.
+    %+  notify-add  now
+    (make:ln %comment now author our (crip (pax-str page.act)) 0 '' body)
+  ;<  ~  bind:m  (bump-beacon %rev now)
   ;<  *  bind:m  (beacon-put root %comments now)
   (pure:m ~)
 ::  +comet-mode-at: `page`'s comet mode, by the nearest comet-mode grub at
@@ -10963,25 +10968,30 @@
   ;<  up=@ud  bind:m  nexus-up
   %^  put-file  (rf up /beacon %notify)  [/ %json]
   (pairs:enjs:format ~[['t' s+(scot %da now)] ['rev' (numb:enjs:format `@ud`now)]])
-::  +notify-add: file one activity item, cull past the cap, stamp the
-::  beacon. A caller outside the writer bumps /rev after it.
+::  +notify-add: file one activity item, purge any legacy self-comment
+::  grubs, cull past the cap, and stamp the beacon. A caller outside the
+::  writer bumps /rev after it.
 ++  notify-add
   |=  [now=@da i=item:ln]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
+  ;<  our=@p  bind:m  bowl-our
+  ?:  (self-comment:ln our i)  (pure:m ~)
   ;<  up=@ud  bind:m  nexus-up
   ;<  ~  bind:m  (ensure-dirs up /notify /items)
   ;<  ~  bind:m  (put-file (rf up /notify/items (item-id:ln i)) [/ %noun] i)
-  ;<  items=(list [id=@ta i=item:ln])  bind:m  notify-items
-  =/  gone=(list @ta)  (overflow:ln items)
+  ;<  raw=(list [id=@ta i=item:ln])  bind:m  notify-items-raw
+  =/  stale=(list @ta)  (self-comment-ids:ln our raw)
+  =/  kept=(list [id=@ta i=item:ln])  (drop-self-comments:ln our raw)
+  =/  gone=(list @ta)  (weld stale (overflow:ln kept))
   ;<  ~  bind:m
     |-  ^-  form:m
     ?~  gone  (pure:m ~)
     ;<  *  bind:m  (cull-soft:io (rf up /notify/items i.gone))
     $(gone t.gone)
   (notify-stamp now)
-::  +notify-items: the stored activity items, by id, in no order
-++  notify-items
+::  +notify-items-raw: every stored activity item under /notify/items
+++  notify-items-raw
   =/  m  (fiber:fiber:nexus ,(list [id=@ta i=item:ln]))
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
@@ -10994,6 +11004,14 @@
   ^-  (unit [id=@ta i=item:ln])
   =/  i  (mole |.(;;(item:ln (sang-noun:tarball sang))))
   ?~(i ~ `[id u.i])
+::  +notify-items: the stored activity items, by id, in no order, with
+::  any legacy self-comment or self-reply items excluded
+++  notify-items
+  =/  m  (fiber:fiber:nexus ,(list [id=@ta i=item:ln]))
+  ^-  form:m
+  ;<  our=@p  bind:m  bowl-our
+  ;<  raw=(list [id=@ta i=item:ln])  bind:m  notify-items-raw
+  (pure:m (drop-self-comments:ln our raw))
 ::  +notify-seen: the activity read state, nothing read when never written
 ++  notify-seen
   =/  m  (fiber:fiber:nexus ,seen:ln)
@@ -17892,6 +17910,8 @@
   ?.  =([/lattice %comment-action] p.sage)  (pure:m ~)
   =/  na=(unit comment-action:lc)  (mole |.(;;(comment-action:lc q.q.sage)))
   ?~  na  (pure:m ~)
+  ;<  our=@p  bind:m  bowl-our
+  ?:  =(u.src our)  (poke-comment u.na)
   ;<  bans=banned:ls  bind:m  read-banned
   ?:  (is-banned:ls bans u.src)  (pure:m ~)
   (apply-comment root u.src now u.na)

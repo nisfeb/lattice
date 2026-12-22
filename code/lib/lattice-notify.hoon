@@ -70,6 +70,41 @@
   |=  i=item
   ^-  @ta
   (scot %uv (sham i))
+::  +comment-notify-ok: should a comment by `author` on `our`'s page
+::  create an activity item and stamp /beacon/comments? Never for our own
+::  ship (exact @p match, matching +reply-targets); yes for every other
+::  ship.
+++  comment-notify-ok
+  |=  [our=@p author=@p]
+  ^-  ?
+  !=(author our)
+::  +self-comment: is `i` a self-generated comment or reply notification
+::  authored by `our`? Such items are never filed, shown, or counted as
+::  unread. Other kinds (%folder, %share, %reshare, %unshare, %ask,
+::  %asked) and activity from other ships are unaffected.
+++  self-comment
+  |=  [our=@p i=item]
+  ^-  ?
+  ?&  ?=(?(%comment %reply %remote) kind.i)
+      =(who.i our)
+  ==
+::  +drop-self-comments: drop any stored self-comment or self-reply
+::  notifications authored by `our` so legacy or stray items never show
+::  in Activity or count as unread.
+++  drop-self-comments
+  |=  [our=@p items=(list [id=@ta i=item])]
+  ^-  (list [id=@ta i=item])
+  (skip items |=([@ta i=item] (self-comment our i)))
+::  +self-comment-ids: ids of any stored self-comment or self-reply items
+::  authored by `our`, so write paths can purge legacy grubs off disk
+::  alongside +overflow.
+++  self-comment-ids
+  |=  [our=@p items=(list [id=@ta i=item])]
+  ^-  (list @ta)
+  %+  murn  items
+  |=  [id=@ta i=item]
+  ^-  (unit @ta)
+  ?.((self-comment our i) ~ `id)
 ::  +is-read: whether an item counts as read
 ++  is-read
   |=  [s=seen id=@ta i=item]
