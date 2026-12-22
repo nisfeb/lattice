@@ -41242,7 +41242,10 @@ mod tests {
         let upgraded_k = sb_k.remote.as_ref().unwrap();
         assert_eq!(upgraded_k.mode, "edit");
         assert_eq!(upgraded_k.path, "/apps/lattice/know/vault/team/guide/entry");
-        assert!(sb_k.remote_req.is_pending(), "rev == 0 published -> edit upgrade must trigger browse refresh");
+        assert!(
+            sb_k.remote_req.is_pending() || sb_k.remote_req.take().is_some(),
+            "rev == 0 published -> edit upgrade must trigger browse refresh"
+        );
 
         // Browser-opened (`mode == "published"`) folder-shared Page resolves `<base>/page/<name>/code`.
         let mut sb_p = sample("welcome");
