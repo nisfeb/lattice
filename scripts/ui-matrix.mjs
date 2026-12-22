@@ -600,6 +600,9 @@ try {
   await page.goto(APP + '?name=' + encodeURIComponent(LIST),
     { waitUntil: 'domcontentloaded', timeout: 60000 });
   await wait(() => document.getElementById('src').value.includes('# lists'));
+  // The guestbook hoon template above switched the tab to Read mode; return
+  // to Edit mode before driving real keystrokes into #src.
+  await page.evaluate(() => window.latSetRead(false));
 
   // type into the real textarea the way a person does, so the app's own
   // keydown handler runs rather than a scripted value assignment
@@ -1003,10 +1006,14 @@ try {
   await wait((n) => ![...document.querySelectorAll('#treelist a.pg')]
     .some((a) => a.href.includes(n + '%2Fhello')), RUN + '-moved');
   ok('page delete: dialog-driven');
-  const frow = await page.evaluateHandle((n) =>
-    [...document.querySelectorAll('#treelist .fld')].find((f) => f.textContent.includes(n)), RUN + '-moved');
-  if (frow.asElement()) {
-    await frow.asElement().click();
+  await page.evaluate(() => document.querySelector('#ltabs [data-pt=files]')?.click());
+  const hasFrow = await page.evaluate((n) => {
+    const f = [...document.querySelectorAll('#treelist .fld')].find((x) => x.textContent.includes(n));
+    if (!f) return false;
+    f.click();
+    return true;
+  }, RUN + '-moved');
+  if (hasFrow) {
     await wait(() => document.getElementById('del').textContent === 'delete folder');
     await page.evaluate(() => document.getElementById('del').click());
     await dialog(null);
