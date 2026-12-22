@@ -1815,6 +1815,7 @@ function hasActiveRecordingState() {
   return state.recorder.status === 'starting'
     || state.recorder.status === 'recording'
     || state.recorder.status === 'paused'
+    || state.recorder.status === 'stopping'
     || state.recorder.status === 'uploading'
     || Boolean(state.recorder.blob);
 }
@@ -2167,11 +2168,14 @@ function togglePausePodcastRecording() {
 }
 
 function stopPodcastRecording() {
-  if (!activeMediaRecorder || activeMediaRecorder.state === 'inactive') return;
+  if (!activeMediaRecorder || activeMediaRecorder.state === 'inactive' || state.recorder.status === 'stopping') return;
   if (state.recorder.status === 'recording') {
     recAccumMs += Date.now() - recStartedMs;
+    recStartedMs = Date.now();
   }
   state.recorder.elapsedSec = Math.max(1, Math.floor(recAccumMs / 1000));
+  state.recorder.status = 'stopping';
+  stopAudioMeter();
   try { activeMediaRecorder.stop(); } catch {}
 }
 

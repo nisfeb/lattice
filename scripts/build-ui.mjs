@@ -95,6 +95,17 @@ const pubCore = stripExports(readFileSync(pubCorePath, 'utf8'));
 const pubApp = stripExports(readFileSync(pubAppPath, 'utf8'))
   .replace(/^import\s+\{[\s\S]*?\}\s+from\s+['"]\.\/(?:core|s3)\.mjs['"];?\s*\n?/gm, '')
   .trimEnd();
+const seenTopNames = new Map();
+for (const [modName, src] of [['s3.mjs', pubS3], ['core.mjs', pubCore], ['app.mjs', pubApp]]) {
+  for (const m of src.matchAll(/^(?:async\s+)?(?:function|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)/gm)) {
+    const id = m[1];
+    if (seenTopNames.has(id)) {
+      console.error(`build-ui: duplicate top-level identifier "${id}" in ${seenTopNames.get(id)} and ${modName}`);
+      process.exit(1);
+    }
+    seenTopNames.set(id, modName);
+  }
+}
 const pubBundle =
   '/* BUILT FILE — do not edit. Source: ui-src/pub/, build: scripts/build-ui.mjs */\n'
   + '(function () {\n\'use strict\';\n\n'

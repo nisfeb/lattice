@@ -21109,7 +21109,7 @@
   %-  crip
   ;:  weld
     (trip (cookie-name:lpw pid pax))  "="  (trip (scot %uv code))
-    "; Path=/apps/lattice/c; Max-Age=31536000; HttpOnly; SameSite=Lax"
+    "; Path=/apps/lattice; Max-Age=31536000; HttpOnly; SameSite=Lax"
     ?:(is-https "; Secure" "")
   ==
 ++  paywall-html-shell
