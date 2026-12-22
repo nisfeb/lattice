@@ -10830,11 +10830,11 @@
     ;<  ~  bind:m  (ensure-dirs up / /paywall/pending)
     (put-file (rf up /paywall/pending tok.act) [/ %noun] [%1 pen.act])
       %paywall-pending-paid
-    ::  Mark an unconfirmed Processing payment paid=& so +evict-candidates
-    ::  never evicts it before pending-ttl (48h) while waiting for confirmations.
+    ::  Mark an unconfirmed Processing payment paid=& and refresh at=now so
+    ::  +evict-candidates never evicts it and it gets a full 48h to confirm.
     ;<  pen=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up tok.act)
     ?:  |(?=(~ pen) paid.u.pen settled.u.pen)  (pure:m ~)
-    (put-file (rf up /paywall/pending tok.act) [/ %noun] [%1 u.pen(paid &)])
+    (put-file (rf up /paywall/pending tok.act) [/ %noun] [%1 u.pen(paid &, at now)])
       %paywall-pending-drop
     ::  Cull an unfilled reservation (inv='', BTCPay failed before minting);
     ::  otherwise mark an expired/invalid invoice closed (settled=&, at=now)
@@ -10860,8 +10860,8 @@
     ::  to visit /paywall/return and claim their cookie and unlock code.
     ?~  tok.act  (pure:m ~)
     ;<  pen=(unit pending-pay:lpw)  bind:m  (read-paywall-pending up u.tok.act)
-    ?:  |(?=(~ pen) settled.u.pen)  (pure:m ~)
-    (put-file (rf up /paywall/pending u.tok.act) [/ %noun] [%1 u.pen(settled &, at now)])
+    ?:  |(?=(~ pen) &(settled.u.pen paid.u.pen))  (pure:m ~)
+    (put-file (rf up /paywall/pending u.tok.act) [/ %noun] [%1 u.pen(paid &, settled &, at now)])
       %dname
     ::  the display name sits beside a page's %code or a folder's flags, as
     ::  a %name grub. '' clears it: the name typed at a rename was a valid
@@ -21032,6 +21032,7 @@
       :~  ['content-type' 'text/html; charset=utf-8']
           ['cache-control' 'private, no-store']
           ['vary' 'Cookie']
+          ['referrer-policy' 'no-referrer']
       ==
   `(as-octs:mimes:html htm)
 ++  send-sandboxed-private
@@ -21269,6 +21270,8 @@
     (pure:n (is-unlocked:lpw rec code.u.prev-pen))
   ?:  &(?=(^ prev-tok) prev-unlocked)
     (send-see-other eyre-id (weld "/apps/lattice/paywall/return?tok=" (trip u.prev-tok)))
+  ?:  &(?=(^ prev-tok) ?=(^ prev-pen) paid.u.prev-pen !settled.u.prev-pen =(pid.pw pid.u.prev-pen))
+    (send-see-other eyre-id (weld "/apps/lattice/paywall/return?tok=" (trip u.prev-tok)))
   ?:  &(?=(^ prev-pen) (reusable-pending:lpw u.prev-pen pid.pw pax amount.pw currency.pw now))
     (send-see-other eyre-id (trip link.u.prev-pen))
   ;<  eny=@uvJ  bind:m  get-entropy:io
@@ -21407,6 +21410,7 @@
       :~  ['content-type' 'text/html; charset=utf-8']
           ['cache-control' 'private, no-store']
           ['vary' 'Cookie']
+          ['referrer-policy' 'no-referrer']
           ['set-cookie' ck]
       ==
   `(as-octs:mimes:html htm)

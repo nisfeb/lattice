@@ -61,6 +61,7 @@
 ++  pending-window        ~h1
 ++  pending-reuse-window  ~m45
 ++  pending-evict-age     ~m65
+++  pending-claim-grace   ~d1
 ++  pending-reserve-ttl   ~m5
 ++  pending-closed-ttl    ~d7
 ++  pending-ttl           ~d2
@@ -164,11 +165,12 @@
     pending-ttl
   (gth (add at.p ttl) now)
 ::  +evict-candidates: when live pending count reaches pending-total-max,
-::  return oldest tokens eligible for eviction: first closed records
-::  (settled=&, whose permanent unlock hash is already in /paywall/unlocks),
-::  then unpaid (!paid) invoices older than pending-evict-age (65m, past
-::  BTCPay's 60m expiry). Paid-but-unconfirmed (paid=&) Processing invoices
-::  are NEVER evicted before pending-ttl (48h).
+::  return oldest tokens eligible for eviction in strict safety order:
+::  1) expired/invalid closed records (settled=&, paid=|),
+::  2) abandoned unpaid invoices (!settled, !paid, older than 65m),
+::  3) paid settled records (settled=&, paid=&) ONLY past a 24h claim grace.
+::  Paid-but-unconfirmed Processing invoices (!settled, paid=&) are NEVER
+::  evicted before pending-ttl (48h).
 ::
 ++  evict-candidates
   |=  [live=(list [tok=@ta p=pending-pay]) now=@da]
@@ -179,15 +181,21 @@
   =/  by-age
     |=  [a=[tok=@ta p=pending-pay] b=[tok=@ta p=pending-pay]]
     (lth at.p.a at.p.b)
-  =/  closed=(list [tok=@ta p=pending-pay])
-    (sort (skim live |=([@ta p=pending-pay] settled.p)) by-age)
+  =/  expired=(list [tok=@ta p=pending-pay])
+    (sort (skim live |=([@ta p=pending-pay] &(settled.p !paid.p))) by-age)
   =/  abandoned=(list [tok=@ta p=pending-pay])
     %+  sort
       %+  skim  live
       |=  [@ta p=pending-pay]
       &(!settled.p !paid.p !=('' inv.p) (lte (add at.p pending-evict-age) now))
     by-age
-  (turn (scag need (weld closed abandoned)) head)
+  =/  old-paid=(list [tok=@ta p=pending-pay])
+    %+  sort
+      %+  skim  live
+      |=  [@ta p=pending-pay]
+      &(settled.p paid.p (lte (add at.p pending-claim-grace) now))
+    by-age
+  (turn (scag need :(weld expired abandoned old-paid)) head)
 ::  +can-checkout: enforce short-window global burst cap (30 / 5 min, which
 ::  protects BTCPay even behind loopback proxies and stays below the 400-slot
 ::  eviction threshold over 65m), per-client hourly cap (10 / 1h for non-loopback

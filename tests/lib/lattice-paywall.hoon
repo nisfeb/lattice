@@ -58,6 +58,7 @@
   =/  lnk=@t   'https://btc.ex/i/1'
   =/  fresh=pending-pay:lpw       [/posts/a 0v1 'i1' lnk 'cli1' 0v2 5.000 %sats (sub now ~m2) | |]
   =/  settled-p=pending-pay:lpw   [/posts/a 0v1 'i2' lnk 'cli1' 0v3 5.000 %sats (sub now ~m10) & &]
+  =/  expired-p=pending-pay:lpw   [/posts/a 0v1 'i9' lnk 'cli1' 0v9 5.000 %sats (sub now ~m10) | &]
   =/  stale-p=pending-pay:lpw     [/posts/a 0v1 'i3' lnk 'cli1' 0v4 5.000 %sats (sub now ~h3) | |]
   =/  proc-p=pending-pay:lpw      [/posts/a 0v1 'i6' lnk 'cli1' 0v8 5.000 %sats (sub now ~h3) & |]
   =/  old-open=pending-pay:lpw    [/posts/a 0v1 'i4' lnk 'cli1' 0v5 5.000 %sats (sub now ~d3) | |]
@@ -67,9 +68,9 @@
   =/  burst-full=(list pending-pay:lpw)  (reap pending-burst-max:lpw fresh(who 'other'))
   =/  total-full=(list pending-pay:lpw)  (reap pending-total-max:lpw settled-p)
   =/  ev-list=(list [tok=@ta p=pending-pay:lpw])
-    [[%t-oldest stale-p(at (sub now ~h4))] [%t-proc proc-p(at (sub now ~h6))] (reap (sub pending-total-max:lpw 2) [%t-new fresh])]
-  =/  ev-closed-first=(list [tok=@ta p=pending-pay:lpw])
-    [[%t-closed settled-p] [%t-oldest stale-p(at (sub now ~h4))] (reap (sub pending-total-max:lpw 2) [%t-new fresh])]
+    [[%t-oldest stale-p(at (sub now ~h4))] [%t-proc proc-p(at (sub now ~h6))] [%t-paid settled-p] (reap (sub pending-total-max:lpw 3) [%t-new fresh])]
+  =/  ev-expired-first=(list [tok=@ta p=pending-pay:lpw])
+    [[%t-exp expired-p] [%t-oldest stale-p(at (sub now ~h4))] [%t-paid settled-p] (reap (sub pending-total-max:lpw 3) [%t-new fresh])]
   =/  ck-name=@t  (checkout-cookie-name:lpw 0v1 /posts/a)
   =/  ck-hdr=@t   (rap 3 ck-name '=t-abc123; other=1' ~)
   ;:  weld
@@ -92,10 +93,11 @@
     (expect !>((can-checkout:lpw (reap pending-total-max:lpw old-open) 'cli1' now)))
     (expect !>((can-checkout:lpw (reap pending-total-max:lpw old-closed) 'cli1' now)))
     (expect !>((can-checkout:lpw (reap pending-total-max:lpw old-res) 'cli1' now)))
-    ::  eviction prioritizes closed records first, then oldest unpaid >65m records,
-    ::  and NEVER evicts paid-but-unconfirmed Processing invoices (paid=&)
+    ::  eviction prioritizes expired (!paid) first, then abandoned unpaid (>65m),
+    ::  protects fresh paid unlocks (<24h claim grace) and Processing invoices
     (expect-eq !>(`(list @ta)`~[%t-oldest]) !>((evict-candidates:lpw ev-list now)))
-    (expect-eq !>(`(list @ta)`~[%t-closed]) !>((evict-candidates:lpw ev-closed-first now)))
+    (expect-eq !>(`(list @ta)`~[%t-exp]) !>((evict-candidates:lpw ev-expired-first now)))
+    (expect-eq !>(`(list @ta)`~) !>((evict-candidates:lpw (reap pending-total-max:lpw [%t-paid settled-p]) now)))
     (expect-eq !>(`(list @ta)`~) !>((evict-candidates:lpw (reap pending-total-max:lpw [%t-proc proc-p]) now)))
     ::  checkout cookie parsing and same-browser open invoice reuse
     (expect-eq !>(`(unit @ta)`[~ %t-abc123]) !>((checkout-cookie-tok:lpw ck-hdr 0v1 /posts/a)))
