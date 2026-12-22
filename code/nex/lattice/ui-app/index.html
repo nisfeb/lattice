@@ -1187,6 +1187,25 @@ body.has-gtb > .ws { flex: 1 1 0; height: auto; min-height: 0; }
   .dlgbtns button { padding: 4px 11px; font-size: .85rem; border-radius: 5px; }
 }
 
+/* floating AI chat trigger (95a-ai.js, ui-app/ai.js) */
+.aichat-fab { position: fixed; right: 22px; bottom: 38px; z-index: 43;
+  display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 12px;
+  border: 1px solid var(--border); border-radius: 999px;
+  background: var(--pane); color: var(--text); font: inherit; font-size: .82rem; font-weight: 600;
+  cursor: pointer; box-shadow: 0 4px 16px color-mix(in srgb, var(--text) 16%, transparent);
+  transition: border-color .12s, background .12s, transform .12s; }
+.aichat-fab .ic { width: 15px; height: 15px; color: var(--green); }
+.aichat-fab:hover { border-color: var(--green);
+  background: color-mix(in srgb, var(--green) 10%, var(--pane)); }
+.aichat-fab:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+.aichat-fab.is-open { right: calc(min(400px, calc(100vw - 12px)) + 12px);
+  border-color: var(--green); background: color-mix(in srgb, var(--green) 14%, var(--pane)); }
+@media (max-width: 820px) {
+  .aichat-fab { right: 12px; bottom: calc(62px + env(safe-area-inset-bottom));
+    height: 40px; padding: 0 12px; }
+  .aichat-fab.is-open { display: none; }
+}
+
 </style>
 <!-- the same served icon the reader uses (and the service worker caches),
      so the tab icon has one source: +icon-svg in app.hoon -->

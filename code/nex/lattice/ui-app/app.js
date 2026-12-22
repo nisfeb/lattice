@@ -13,6 +13,8 @@ const SCAD_H = '0v2.jvmp9.sc5oq.dmbr0.9kj45.4b8p0';
 const PDF_H = '0vsfmrl.oc0ab.tuss5.vl8kv.smcmm';
 // and skills.js's (95s-skills.js)
 const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
+// and ai.js's (95a-ai.js)
+const AI_H = '0v4nva6.37u8h.0veqk.hl2jo.9bjh9';
 
 // ── src/00-framed.js ──────────────────────────────────────────────────────
   if (window.top !== window) {
@@ -856,6 +858,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     updir: ['0 0 24 24', 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 16v-6M9 13l3-3 3 3', 'stroke'],
     trash: ['0 0 24 24', 'M4 7h16M10 11v6M14 11v6M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-12M9 7V4h6v3', 'stroke'],
     tidy: ['0 0 24 24', 'M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8zM19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z', 'stroke'],
+    ai: ['0 0 24 24', 'M12 3l2.1 6.1L20 11.2l-5.9 2.1L12 19.4l-2.1-6.1L4 11.2l5.9-2.1zM19 3v3M17.5 4.5h3M5 18v2M4 19h2', 'stroke'],
     sort: ['0 0 24 24', 'M7 4v16M3 16l4 4 4-4M17 20V4M13 8l4-4 4 4', 'stroke'],
     fold: ['0 0 24 24', 'M7 15l5 5 5-5M7 9l5-5 5 5', 'stroke'],
     out: ['0 0 24 24', 'M7 17L17 7M8 7h9v9', 'stroke'],
@@ -3062,6 +3065,7 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
     p.title = v && !tool
       ? (shown !== v ? shown + ' (' + v + ')' : shown) + ' · ' + docTypeLabel(pkind.value)
       : '';
+    if (typeof aiContextChanged === 'function') aiContextChanged();
   }
   pname.addEventListener('input', paintPath);
   pkind.addEventListener('change', paintPath);
@@ -14962,6 +14966,156 @@ const SKILLS_H = '0v1.odpvm.jimpq.7kd3f.gus5t.agtuh';
   clickAction('knew', 'New memory', 'Knowledge toolbar', undefined, knowShown);
   clickAction('ktidy', 'Tidy memories', 'Knowledge toolbar', undefined, knowShown);
   clickAction('ktrash', 'Memory trash', 'Knowledge toolbar', undefined, knowShown);
+
+// ── src/95a-ai.js ─────────────────────────────────────────────────────────
+  var aiLoad = null, aiCtrl = null, aiMountP = null, aiTimer = 0;
+
+  const aiFab = document.createElement('button');
+  aiFab.type = 'button';
+  aiFab.id = 'aichat-fab';
+  aiFab.className = 'aichat-fab';
+  aiFab.dataset.action = 'aichat';
+  aiFab.setAttribute('aria-controls', 'aichat-panel');
+  aiFab.setAttribute('aria-expanded', 'false');
+  aiFab.title = 'AI chat (Ctrl+Shift+A)';
+  aiFab.setAttribute('aria-label', 'AI chat (Ctrl+Shift+A)');
+  aiFab.innerHTML = ico('ai') + '<span class="aichat-fab-lbl">AI</span>';
+  document.body.append(aiFab);
+
+  function aiReady() {
+    if (window.LatAi) return Promise.resolve(window.LatAi);
+    return aiLoad || (aiLoad = new Promise((ok, no) => {
+      const s = document.createElement('script');
+      const fail = () => { aiLoad = null; s.remove(); no(); };
+      s.src = '/apps/lattice/app/ai.js?h=' + AI_H;
+      s.onload = () => (window.LatAi ? ok(window.LatAi) : fail());
+      s.onerror = fail;
+      document.head.append(s);
+    }));
+  }
+
+  function aiDocContext(opts) {
+    const tabId = activeTab && activeTab.id ? String(activeTab.id) : '';
+    if (!docFront())
+      return { hasDoc: false, mode: 'tool', tabId, path: '', title: activeTab ? TAB_KINDS[activeTab.kind].label(activeTab) : '', kind: '', content: '', rawContent: '', editable: false, editableReason: 'Switch to a document tab to apply edits' };
+    if (curFolder !== null)
+      return { hasDoc: false, mode: 'folder', tabId, path: curFolder, title: displayPath(curFolder), kind: 'folder', content: '', rawContent: '', editable: false, editableReason: 'Open a document rather than a folder to apply edits' };
+    if (grubLoading)
+      return { hasDoc: false, mode: 'grub', tabId, path: grubPath || '', title: grubPath || '', kind: '', content: '', rawContent: '', editable: false, editableReason: 'Document is still loading' };
+    const kind = curKind || pkind.value || 'md';
+    const rich = richHere();
+    const visualRich = !!rich && !writerSourceOn() && (rich === 'fodt' || rich === 'fods');
+    if (opts && opts.sync && wrLive()) { try { writerSync(); } catch {} }
+    const raw = src ? src.value : '';
+    let content = raw;
+    if (visualRich) {
+      const lib = richLib(rich);
+      if (lib && lib.extract && typeof lib.extract.text === 'function') {
+        try { content = lib.extract.text(raw) || ''; } catch { content = ''; }
+      } else {
+        content = raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      }
+    }
+    const isKnow = mode === 'know', isGrub = !!grubPath;
+    const path = isGrub ? grubPath : (current || (pname.value || '').trim() || '');
+    const title = isGrub ? grubLabel(grubPath, grubShip)
+      : isKnow ? (path || 'Untitled memory')
+      : (path ? displayLeaf(path) : ('Untitled ' + docType(kind).name.split(' / ')[0]));
+    let editable = true, editableReason = '';
+    if (viewingRev !== null) { editable = false; editableReason = 'Viewing a historical revision (read-only)'; }
+    else if (src && src.readOnly) { editable = false; editableReason = grubShip ? 'Shared document is read-only' : 'Document is read-only'; }
+    else if (visualRich) { editable = false; editableReason = 'Visual ' + RICH[rich].ed + ' documents cannot be overwritten directly. Copy the edit or switch to XML source.'; }
+    else if (rich === 'geojson' && current === 'orrery/map' && keptKnown.get(current) !== false) { editable = false; editableReason = 'Orrery-managed map is read-only'; }
+    let selection = null;
+    if (editable && !visualRich && src && typeof src.selectionStart === 'number' && typeof src.selectionEnd === 'number') {
+      const a = Math.min(src.selectionStart, src.selectionEnd), b = Math.max(src.selectionStart, src.selectionEnd);
+      if (b > a) selection = { start: a, end: b, text: raw.slice(a, b) };
+    }
+    const sensitive = !!(current && sensKnown.get(current) === true)
+      || (isKnow && typeof knowFront === 'function' && knowFront(raw).meta.some(([k, v]) => k === 'sensitive' && /^(true|yes|1)$/i.test(v)));
+    return {
+      hasDoc: true, mode: isGrub ? 'grub' : isKnow ? 'know' : 'page', tabId,
+      path, title, kind, kindLabel: docTypeLabel(kind), content, rawContent: raw,
+      selection, editable, editableReason, isRich: visualRich, sensitive,
+      revision: isRev(curRev) ? curRev : null, ship: grubShip || null,
+    };
+  }
+
+  function aiApplyEdit(proposedText, opts = {}) {
+    const ctx = aiDocContext({ sync: true });
+    if (!ctx.hasDoc || !ctx.editable) return { ok: false, error: ctx.editableReason || 'Document is read-only' };
+    const util = window.LatAi && window.LatAi._util;
+    if (!util || typeof util.applyTextEdit !== 'function') return { ok: false, error: 'AI editor helper unavailable' };
+    const sel = opts.selection || (src ? { start: src.selectionStart || 0, end: src.selectionEnd || 0 } : null);
+    const out = util.applyTextEdit(src.value, proposedText, opts.mode || 'replace', sel);
+    if (out.text === src.value) return { ok: true, text: out.text };
+    let fired = false;
+    const onIn = () => { fired = true; };
+    src.addEventListener('input', onIn, { once: true });
+    const applied = srcExec(() => {
+      src.setSelectionRange(0, src.value.length);
+      return document.execCommand(out.text ? 'insertText' : 'delete', false, out.text);
+    });
+    src.removeEventListener('input', onIn);
+    if (!applied || src.value !== out.text) { src.value = out.text; edited(); }
+    else if (!fired) edited();
+    try { src.setSelectionRange(out.selStart, out.selEnd); } catch {}
+    if (activeTab && activeTab.read) showPreview();
+    st(grubPath ? 'applied AI edit, Ctrl+S to save' : 'applied AI edit');
+    return { ok: true, text: src.value };
+  }
+
+  function aiContextChanged() {
+    if (!aiCtrl) return;
+    clearTimeout(aiTimer);
+    aiTimer = setTimeout(() => { if (aiCtrl) aiCtrl.notifyContext(); }, 80);
+  }
+
+  function aiEnsureMounted() {
+    if (aiCtrl) return Promise.resolve(aiCtrl);
+    if (!aiMountP) {
+      aiFab.disabled = true;
+      aiMountP = aiReady().then((lib) => {
+        if (!aiCtrl) {
+          aiCtrl = lib.mount({
+            getContext: aiDocContext, applyEdit: aiApplyEdit, askConfirm, st,
+            onOpenChange: (open) => {
+              aiFab.classList.toggle('is-open', !!open);
+              aiFab.setAttribute('aria-expanded', open ? 'true' : 'false');
+            },
+            focusTrigger: () => { if (aiFab.isConnected) aiFab.focus(); },
+          });
+        }
+        return aiCtrl;
+      }).catch((err) => {
+        aiMountP = null;
+        throw err;
+      }).finally(() => {
+        aiFab.disabled = false;
+      });
+    }
+    return aiMountP;
+  }
+
+  async function aiToggle(force) {
+    let ctrl;
+    try { ctrl = await aiEnsureMounted(); }
+    catch { st('ai.js did not load', false); return; }
+    if (force === true) ctrl.open();
+    else if (force === false) ctrl.close();
+    else ctrl.toggle();
+  }
+
+  aiFab.onclick = () => aiToggle();
+  action({ id: 'aichat', name: 'Toggle AI chat', home: 'Floating button', keys: 'Ctrl+Shift+A', run: () => aiToggle() });
+  src.addEventListener('input', aiContextChanged);
+  document.addEventListener('selectionchange', () => { if (document.activeElement === src) aiContextChanged(); });
+  window.addEventListener('keydown', (e) => {
+    if (e && (e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && typeof e.key === 'string' && e.key.toLowerCase() === 'a') {
+      e.preventDefault(); e.stopPropagation(); aiToggle();
+    }
+  }, true);
+  window.latAi = { toggle: aiToggle, getContext: aiDocContext };
 
 // ── src/95s-skills.js ─────────────────────────────────────────────────────
   const skWrap = document.createElement('div');
