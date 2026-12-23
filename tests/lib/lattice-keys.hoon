@@ -39,11 +39,18 @@
 ++  test-may
   =/  rw  (row [%write [%all %read] [%off ~] | ~ %none])
   =/  ro  (row [%read [%all %none] [%all ~] | ~ %none])
+  =/  pw  (row [%none [%all %write] [%off ~] | ~ %none])
   ;:  weld
     (expect-eq !>(&) !>((may rw 'POST' /know-save)))
     (expect-eq !>(&) !>((may rw 'POST' /know-save-batch)))
     (expect-eq !>(&) !>((may rw 'GET' /page-source)))
     (expect-eq !>(|) !>((may rw 'POST' /page-save)))
+    (expect-eq !>(|) !>((may rw 'POST' /page-patch)))
+    (expect-eq !>(|) !>((may rw 'POST' /page-move)))
+    (expect-eq !>(|) !>((may rw 'POST' /page-del)))
+    (expect-eq !>(&) !>((may pw 'POST' /page-patch)))
+    (expect-eq !>(&) !>((may pw 'POST' /page-move)))
+    (expect-eq !>(|) !>((may pw 'POST' /page-del)))
     (expect-eq !>(|) !>((may rw 'GET' /fetch)))
     (expect-eq !>(&) !>((may ro 'GET' /know-recall)))
     (expect-eq !>(|) !>((may ro 'POST' /know-save)))

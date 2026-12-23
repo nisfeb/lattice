@@ -267,6 +267,8 @@
     [%'GET' %page-tree]       `[%pages %read]
     [%'POST' %page-save]      `[%pages %write]
     [%'POST' %page-save-batch]  `[%pages %write]
+    [%'POST' %page-patch]     `[%pages %write]
+    [%'POST' %page-move]      `[%pages %write]
     [%'GET' %fetch]           `[%web %read]
     [%'GET' %'urb-read']      `[%web %read]
     [%'GET' %browse]          `[%web %read]

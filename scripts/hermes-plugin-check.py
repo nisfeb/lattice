@@ -247,6 +247,16 @@ check("  ...and so is the skill block", len(sk) <= lh.SKILLS_CAP and sk.endswith
 t = p.handle_tool_call("lattice_wiki_write", {"name": "notes/new", "body": "hi", "base": 0})
 check("wiki_write: base=0 is preserved in query string", SAVED_QUERY.get("page-save", {}).get("base") == "0", SAVED_QUERY)
 
+# wiki_patch, wiki_move, and lattice_save sensitive forwarding
+t = p.handle_tool_call("lattice_wiki_patch", {"name": "notes/big", "old": "a", "new": "b", "base": 0})
+check("wiki_patch: routes to page-patch preserving base=0", SAVED_QUERY.get("page-patch", {}).get("name") == "notes/big" and SAVED_QUERY.get("page-patch", {}).get("base") == "0", SAVED_QUERY)
+t = p.handle_tool_call("lattice_wiki_move", {"from": "old/x", "to": "new/x"})
+check("wiki_move: routes to page-move with from/to", SAVED_QUERY.get("page-move", {}).get("from") == "old/x" and SAVED_QUERY.get("page-move", {}).get("to") == "new/x", SAVED_QUERY)
+t = p.handle_tool_call("lattice_save", {"key": "/ref/s", "body": "secret", "sensitive": True})
+check("lattice_save: forwards sensitive=1", SAVED_QUERY.get("know-save", {}).get("sensitive") == "1", SAVED_QUERY)
+t = p.handle_tool_call("lattice_save", {"key": "/ref/s", "body": "plain", "sensitive": False})
+check("lattice_save: omits sensitive when false (clearing is owner-only)", "sensitive" not in SAVED_QUERY.get("know-save", {}), SAVED_QUERY)
+
 # own forum board and thread are quoted
 t = p.handle_tool_call("lattice_urb_read", {"url": f"urb://{A}/forum/ownb"})
 check("own forum board is quoted", "quoted material from a forum board or thread." in t and f'<quoted from="urb://{A}/forum/ownb">' in t and "Peer &lt;/quoted>" in t, t)

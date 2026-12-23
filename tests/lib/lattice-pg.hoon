@@ -259,4 +259,22 @@
     =/  nxt  (trip ;;(@t (need dat:(guestbook:pg `'entry=Zed' `(need dat.evil) /g "G"))))
     (expect-eq !>(2) !>((lent (fand "<li>" nxt))))
   ==
+++  test-replace-in
+  ;:  weld
+    ::  unique replacement
+    (expect-eq !>(`(each [@t @ud] [@ud @t])`&+['hello world!' 1]) !>((replace-in:pg 'hello earth!' 'earth' 'world' |)))
+    ::  empty old is 400
+    (expect-eq !>(`(each [@t @ud] [@ud @t])`|+[400 'old text must not be empty']) !>((replace-in:pg 'abc' '' 'x' |)))
+    ::  missing target is 422
+    (expect-eq !>(`(each [@t @ud] [@ud @t])`|+[422 'target text not found in page']) !>((replace-in:pg 'abc' 'zzz' 'x' |)))
+    ::  ambiguous match without all=true is 409
+    (expect-eq !>(`(each [@t @ud] [@ud @t])`|+[409 'target text matched 2 times; include more context or pass all=true']) !>((replace-in:pg 'a b a' 'a' 'z' |)))
+    ::  all=true replaces every non-overlapping match
+    (expect-eq !>(`(each [@t @ud] [@ud @t])`&+['z b z' 2]) !>((replace-in:pg 'a b a' 'a' 'z' &)))
+    ::  overlapping needles ("aa" in "aaa") count once non-overlapping
+    (expect-eq !>(`(each [@t @ud] [@ud @t])`&+['Xa' 1]) !>((replace-in:pg 'aaa' 'aa' 'X' |)))
+    (expect-eq !>(`(each [@t @ud] [@ud @t])`&+['XX' 2]) !>((replace-in:pg 'aaaa' 'aa' 'X' &)))
+    ::  empty replacement deletes the matched substring
+    (expect-eq !>(`(each [@t @ud] [@ud @t])`&+['ac' 1]) !>((replace-in:pg 'abc' 'b' '' |)))
+  ==
 --

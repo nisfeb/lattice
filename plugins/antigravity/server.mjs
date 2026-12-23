@@ -217,14 +217,19 @@ const TOOLS = {
     run: async (a) => memoryRead(a.key, await get('know-read', { key: a.key })),
   },
   memory_save: {
-    description: 'Save one fact. Keys are path-like: user/..., feedback/... (with Why: and How to apply: lines), project/<name>/<topic>, reference/... Saved as written by this key, source agent. Updating: read first and pass expected_updated. A likely duplicate is refused: update that entry, or pass force_new for a different fact.',
+    description: 'Save one fact. Keys are path-like: user/..., feedback/... (with Why: and How to apply: lines), project/<name>/<topic>, reference/... Saved as written by this key, source agent. Updating: read first and pass expected_updated. A likely duplicate is refused: update that entry, or pass force_new for a different fact. Pass sensitive: true to mark an entry sensitive; clearing sensitivity is owner-only.',
     props: {
       key: str('path-like key'), body: str('the fact, in prose'),
       expected_updated: str('the updated value you read, when editing'),
       force_new: { type: 'boolean', description: 'save even though a similar entry exists' },
+      sensitive: { type: 'boolean', description: 'mark the memory sensitive (clearing sensitivity is owner-only)' },
     },
     req: ['key', 'body'],
-    run: (a) => post('know-save', { key: a.key, expected_updated: a.expected_updated, force_new: a.force_new ? 1 : undefined }, a.body),
+    run: (a) => post('know-save', {
+      key: a.key, expected_updated: a.expected_updated,
+      force_new: a.force_new ? 1 : undefined,
+      sensitive: a.sensitive === true ? 1 : undefined,
+    }, a.body),
   },
   memory_verify: {
     description: 'Confirm an entry still holds (stamps verified today, by this key). Do it when you used a memory and it was right.',
@@ -276,8 +281,8 @@ const TOOLS = {
     }, a.body),
   },
   wiki_search: {
-    description: "Search the owner's wiki pages, ranked. Each hit says where it lives: private, urbit (shared with ships) or clearweb (public).",
-    props: { query: str('words'), limit: num('how many (10)') }, req: ['query'],
+    description: 'Search the owner\'s wiki pages by words (or "an exact phrase" in double quotes), ranked. Each hit says where it lives: private, urbit (shared with ships) or clearweb (public).',
+    props: { query: str('words or a quoted phrase'), limit: num('how many (10)') }, req: ['query'],
     run: async (a) => quotePageHits(await get('page-search', { q: a.query, k: a.limit })),
   },
   wiki_read: {
@@ -294,7 +299,7 @@ const TOOLS = {
     },
   },
   wiki_write: {
-    description: "Create or update a private page, such as a report or notes. Pages that are published, or in a folder shared with others, are refused: publishing and sharing are the owner's. Pass base (the rev you read) when editing, so a concurrent edit is kept, not overwritten. A link (another ship's page) without base claims the rev this ship last read; a 409 means the owner changed it: read it again first.",
+    description: "Create or update a page within this key's write scope (untainted write-scoped keys may also edit published/shared pages; tainted keys can write only to sensitive, unshared destinations). Sharing and publishing are owner-only. Pass base (the rev you read) when editing, so a concurrent edit is kept, not overwritten. For large pages, prefer wiki_patch or wiki_move instead of resending the full body. A link (another ship's page) without base claims the rev this ship last read; a 409 means the owner changed it: read it again first.",
     props: {
       name: str('page name, e.g. reports/2026-10-04-deploy'), body: str('the page'),
       type: str('md (default), html, text, gmi, css, js, tex, fodt, fods, geojson, scad, hoon, index'), base: num('the rev you read, when editing'),
@@ -302,6 +307,40 @@ const TOOLS = {
     },
     req: ['name', 'body'],
     run: (a) => post('page-save', { name: a.name, type: a.type || 'md', base: a.base, new: a.new ? 1 : undefined }, a.body),
+  },
+  wiki_patch: {
+    description: 'Edit an existing page in place without resending the whole body: pass either {old, new} (replaces a unique match, or every match with all: true), {append}, or {prepend}. Preserves exact bytes outside the patch and supports base conflict protection.',
+    props: {
+      name: str('page name, e.g. notes/plan'),
+      old: str('exact substring to replace (must be unique unless all is true)'),
+      new: str('replacement text (use empty string to delete old)'),
+      all: { type: 'boolean', description: 'replace every non-overlapping occurrence of old' },
+      append: str('text to append to the end of the page'),
+      prepend: str('text to prepend to the start of the page'),
+      base: num('the rev you read, when editing'),
+      cas: { type: 'boolean', description: 'fail with 409 instead of saving a conflict copy if base is stale' },
+    },
+    req: ['name'],
+    run: (a) => {
+      const payload = {};
+      if (a.old !== undefined) payload.old = a.old;
+      if (a.new !== undefined) payload.new = a.new;
+      if (a.all) payload.all = true;
+      if (a.append !== undefined) payload.append = a.append;
+      if (a.prepend !== undefined) payload.prepend = a.prepend;
+      return post('page-patch', { name: a.name, base: a.base, cas: a.cas ? 1 : undefined }, JSON.stringify(payload));
+    },
+  },
+  wiki_move: {
+    description: 'Move or rename a page or folder verbatim on the server without re-emitting its body. Requires write scope on both paths; cannot declassify sensitive pages, move private pages into shared or published folders, or rewrite external incoming links.',
+    props: {
+      from: str('current page or folder path'),
+      to: str('destination page or folder path'),
+      dname: str('optional display name for the destination'),
+      dnames: str('optional slash-separated display names per path segment (e.g. "My Folder/My Page")'),
+    },
+    req: ['from', 'to'],
+    run: (a) => post('page-move', { from: a.from, to: a.to, dname: a.dname, dnames: a.dnames }),
   },
   urb_read: {
     description: "Read anything the owner's ship can read at a urb:// address: a page another ship publishes, a page or folder another ship shared with this ship (or a group it is in), a folder's index, a forum board or thread (urb://~ship/forum/<board>[/<post>]), a page's public comments, and the owner's own pages, published or not. Folders and boards come back as entries with their urb:// addresses, to follow with urb_read. Long text is cut at 40000 characters: pass offset to read on. Binary files come back as their type and size. Another ship's text comes back as quoted material.",
