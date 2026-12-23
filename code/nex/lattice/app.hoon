@@ -518,6 +518,11 @@
         ::  /idx/delta: incremental search updates since the last /idx/b
         ::  rebuild (+search-delta:li), merged on read by /content-search.
             [%stay %& [/idx %delta]]
+        ::  /idx/del-q: deleted page paths queued for deferred removal from
+        ::  /idx/links and /idx/delta (+idx-del-drain). Overlaid on read so
+        ::  search and backlinks reflect deletes immediately without blocking
+        ::  POST /page-del on rewriting large index grubs.
+            [%stay %& [/idx %del-q]]
         ::  /mirror: the obelisk commons mirror (docs/obelisk-mirror.md).
         ::  Callers run their own round-trips against %obelisk the DESK,
         ::  each verified by a nonce echoed through the query, so the
@@ -759,6 +764,8 @@
         ;<  ~  bind:m  (move-resume-arm root)
         ::  publishes a reload cut short, or that were still waiting
         ;<  ~  bind:m  (pub-arm root)
+        ::  pending deleted paths waiting for deferred index cleanup
+        ;<  ~  bind:m  idx-del-arm
         ::  auto-install or update the default Rune Wasm32 web UI runtime in
         ::  the background when a source is configured (+rune-auto-arm).
         ;<  err=(unit tang)  bind:m  (fiber-try (rune-auto-arm root))
@@ -766,14 +773,18 @@
         |-
         ;<  =sage:tarball  bind:m  take-poke:io
         ::  a timer: the background publisher's (+pub-tick) or the rest of
-        ::  a publish (+pub-settle), or a stray wake an earlier sleep or
-        ::  yield left behind, which is nothing to do, and asks no time.
+        ::  a publish (+pub-settle), deferred delete index cleanup
+        ::  (+idx-del-drain), or a stray wake an earlier sleep or yield
+        ::  left behind, which is nothing to do, and asks no time.
         ::  +pub-tick bumps the beacon itself, once a copy is out.
         ?:  =([/ %timer-wake] p.sage)
           =/  wak=(unit path)  (mole |.(!<(path q.sage)))
-          ?.  ?=([~ ?(%pub-due %pub-tail) *] wak)  $
+          ?.  ?=([~ ?(%pub-due %pub-tail %idx-del) *] wak)  $
           ;<  now=@da  bind:m  bowl-now
           ;<  ~  bind:m
+            ?:  ?=([~ %idx-del *] wak)
+              ;<  *  bind:m  (fiber-try idx-del-drain)
+              (pure:m ~)
             ?:  ?=([~ %pub-tail *] wak)
               ;<  *  bind:m  (fiber-try (pub-settle root now t.u.wak))
               (pure:m ~)
@@ -10635,7 +10646,7 @@
     ::  two of them at once.
     ?^  (page-gone-kept ball.dv lex)  (move-grants-in %page pax.act ~ &)
     ?.  &((~(has by fils) %code) |(lex ?=(^ dir.ball.dv)))
-      $(act [%del pax.act])
+      (del-with root now pax.act & lex dv)
     ::  the name is left a folder that was a page: noted first, so a
     ::  delete cut short after the source goes still reads as this one
     ;<  ~  bind:m  (put-file (rf up pdir %'page-gone') [/ %noun] now)
@@ -10647,8 +10658,9 @@
     ::  it is sent only for a page that has one of the two.
     =/  is-pub=?  !?=(%private (fils-share fils))
     =/  key=path  (pub-path (crip (pax-str pax.act)))
-    ;<  ix=pub-index:lp  bind:m  (read-pub-index (rf root /pub %index))
     ;<  ~  bind:m
+      ?:  is-pub  (apply-pub root now [%del-page (spat key)])
+      ;<  ix=pub-index:lp  bind:m  (read-pub-index (rf root /pub %index))
       ?:  (~(has by ix) key)  (apply-pub root now [%del-page (spat key)])
       =/  or=(unit vrail:lp)  (key-to-rail:lp /pub/vault key)
       ?~  or  (pure:m ~)
@@ -10669,8 +10681,7 @@
       ?.  (~(has by fils) i.gs)  $(gs t.gs)
       ;<  *  bind:m  (cull-soft:fio (rf up pdir i.gs))
       $(gs t.gs)
-    ;<  ~  bind:m  (links-del-page pax.act)
-    ;<  ~  bind:m  (delta-del-pages ~[pax.act])
+    ;<  ~  bind:m  (idx-del-enqueue now ~[pax.act])
     ;<  ~  bind:m  (refresh-dir-index-above %page root (snip `path`pax.act))
     ;<  ~  bind:m  ?.(is-pub (pure:m ~) (send-public-how root))
     ::  its comments and held comments, the files filed at its own path.
@@ -12280,7 +12291,7 @@
   ::  general path below computes (dec keep), and dec 0 crashes, which would
   ::  have taken the writer down on every page delete.
   ?:  =(0 keep)
-    ?~  live  (pure:m ~)
+    ?:  |(?=(~ live) (lte (lent p.bo) 1))  (pure:m ~)
     (lose:fio road [%numb ~ ~])
   ::  ── time coalesce ──
   ::  live is [head, prev, anchor, ...]. Drop `prev` when it sits inside one
@@ -13128,21 +13139,32 @@
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
+  ;<  lex=?  bind:m  (peek-exists:fio (rv up (weld /links pax)))
+  ;<  dv=view:nexus  bind:m  (peek:fio (rv up (weld /page pax)) ~)
+  (del-with root now pax tell lex dv)
+::  +del-with: +del-in taking already-peeked /links existence and /page view,
+::  so %del-page falling through to whole-node delete skips duplicate peeks.
+++  del-with
+  |=  [root=@ud now=@da pax=path tell=? lex=? dv=view:nexus]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
   ::  the links at or under pax first (they are ours, and live apart
   ::  under /links). Never contacts a host.
   =/  ldir=path  (weld /links pax)
-  ;<  lex=?  bind:m  (peek-exists:fio (rv up ldir))
   ;<  *  bind:m
     ?.  lex  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
     (cull-soft:fio (rv up ldir))
   ::  cull-soft on an absent dir veto-crashes the writer (as apply-sub's
   ::  %unsub-page guards against). No-op a delete of a gone page.
   =/  pdir=path  (weld /page pax)
-  ;<  dv=view:nexus  bind:m  (peek:fio (rv up pdir) ~)
   ?.  ?=([%ball *] dv)
     ?.  tell  (pure:m ~)
     (move-grants-in %page pax ~ |)
+  =/  fils  ?~(fil.ball.dv ~ contents.u.fil.ball.dv)
+  =/  leaf=?  &((~(has by fils) %code) ?=(~ dir.ball.dv))
   =/  rels=(list path)
+    ?:  leaf  ~[~]
     (murn (collect-tree ball.dv ~) |=([p=path page=?] ?:(page `p ~)))
   =/  has-pub=?  (ball-has-share ball.dv)
   ::  what a folder granted these pages goes with them: a move takes it
@@ -13157,11 +13179,16 @@
   ::  and otherwise outlives the page forever. Skip when none exist so private
   ::  deletes never trigger a bogus +refuse /faults.json write.
   =/  pkey=path  (pub-path (crip (pax-str pax)))
-  ;<  ix=pub-index:lp  bind:m  (read-pub-index (rf root /pub %index))
   ;<  ~  bind:m
-    ?:  |(has-pub (pub-index-hits ix pkey))
-      (apply-pub root now [%del-page (spat pkey)])
-    ;<  vdir=?  bind:m  (peek-exists:fio (rv up (weld /pub/vault pkey)))
+    ?:  has-pub  (apply-pub root now [%del-page (spat pkey)])
+    ;<  ix=pub-index:lp  bind:m  (read-pub-index (rf root /pub %index))
+    =/  in-ix=?
+      ?:  leaf  (~(has by ix) pkey)
+      (pub-index-hits ix pkey)
+    ?:  in-ix  (apply-pub root now [%del-page (spat pkey)])
+    ;<  vdir=?  bind:m
+      ?:  leaf  (pure:(fiber:fiber:nexus ,?) |)
+      (peek-exists:fio (rv up (weld /pub/vault pkey)))
     ?:  vdir  (apply-pub root now [%del-page (spat pkey)])
     =/  or=(unit vrail:lp)  (key-to-rail:lp /pub/vault pkey)
     ?~  or  (pure:m ~)
@@ -13199,8 +13226,7 @@
       (cull-soft:fio d)
     $(deep t.deep, done +(done))
   ;<  *  bind:m  (cull-soft:fio (rv up pdir))
-  ;<  ~  bind:m  (links-del-tree pax)
-  ;<  ~  bind:m  (delta-del-pages (turn rels |=(r=path (weld pax r))))
+  ;<  ~  bind:m  (idx-del-enqueue now (turn rels |=(r=path (weld pax r))))
   ;<  ~  bind:m  (refresh-dir-index-above %page root (snip `path`pax))
   ;<  ~  bind:m  ?.(has-pub (pure:m ~) (send-public-how root))
   ;<  ~  bind:m  ?.(big (pure:m ~) (job-set ~))
@@ -14625,6 +14651,7 @@
   =/  lc=link-cache:li  [link-ver:li pgs kns]
   ;<  *  bind:m
     (over-as-soft:io (rf up /idx %links) [[/ %noun] lc] [/ %noun])
+  ;<  *  bind:m  (cull-soft:io (rf up /idx %del-q))
   (pure:m ~)
 ::  +index-write: replace the whole term index with one dart. ~, or why not.
 ::
@@ -14692,7 +14719,71 @@
   :+  ?=(^ (superseded:lk e))
       (sensitive:lk e)
     (silt (all-link-targets:gfm (trip body.e)))
-++  read-links
+++  read-idx-del-q
+  =/  m  (fiber:fiber:nexus ,(set path))
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  vn=view:nexus  bind:m  (peek:fio (rf up /idx %del-q) ~)
+  ?.  ?=([%file *] vn)  (pure:m ~)
+  (pure:m (fall (mole |.(;;((set path) (sang-noun:tarball sang.vn)))) ~))
+++  idx-del-enqueue
+  |=  [now=@da paxs=(list path)]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ?~  paxs  (pure:m ~)
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  cur=(set path)  bind:m  read-idx-del-q
+  =/  nxt=(set path)  (~(gas in cur) paxs)
+  ;<  ~  bind:m
+    ?:  =(nxt cur)  (pure:m ~)
+    (put-file (rf up /idx %del-q) [/ %noun] nxt)
+  ::  coalesce rapid deletes onto one background index update. Stable wire
+  ::  /idx-del replaces any earlier pending wake in behn-state.
+  ;<  *  bind:m
+    (soft-behn /idx-del-arm [[/ %timer-set] `[wire @da]`[/idx-del (add now ~s1)]])
+  (pure:m ~)
+++  idx-del-clear-page
+  |=  pax=path
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  cur=(set path)  bind:m  read-idx-del-q
+  ?.  (~(has in cur) pax)  (pure:m ~)
+  ;<  up=@ud  bind:m  nexus-up
+  =/  nxt=(set path)  (~(del in cur) pax)
+  ?:  =(~ nxt)
+    ;<  *  bind:m  (cull-soft:fio (rf up /idx %del-q))
+    (pure:m ~)
+  (put-file (rf up /idx %del-q) [/ %noun] nxt)
+++  idx-del-arm
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  cur=(set path)  bind:m  read-idx-del-q
+  ?:  =(~ cur)  (pure:m ~)
+  ;<  now=@da  bind:m  bowl-now
+  ;<  *  bind:m
+    (soft-behn /idx-del-arm [[/ %timer-set] `[wire @da]`[/idx-del now]])
+  (pure:m ~)
+++  idx-del-drain
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  cur=(set path)  bind:m  read-idx-del-q
+  ?:  =(~ cur)  (pure:m ~)
+  ::  skip any path recreated before the deferred timer fired
+  ;<  gone=(list path)  bind:m
+    =/  n  (fiber:fiber:nexus ,(list path))
+    =/  todo=(list path)  ~(tap in cur)
+    =|  acc=(list path)
+    |-  ^-  form:n
+    ?~  todo  (pure:n acc)
+    ;<  live=?  bind:n  (peek-exists:fio (rf up (weld /page i.todo) %code))
+    ?:  live  $(todo t.todo)
+    $(todo t.todo, acc [i.todo acc])
+  ;<  ~  bind:m  (links-del-pages gone)
+  ;<  ~  bind:m  (delta-del-pages gone)
+  ;<  *  bind:m  (cull-soft:fio (rf up /idx %del-q))
+  (pure:m ~)
+++  read-links-raw
   =/  m  (fiber:fiber:nexus ,(unit link-cache:li))
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
@@ -14702,6 +14793,18 @@
     (mole |.(;;(link-cache:li (sang-noun:tarball sang.vn))))
   ?:  &(?=(^ lc) =(link-ver:li ver.u.lc))  (pure:m lc)
   (pure:m ~)
+++  read-links
+  =/  m  (fiber:fiber:nexus ,(unit link-cache:li))
+  ^-  form:m
+  ;<  lc=(unit link-cache:li)  bind:m  read-links-raw
+  ?~  lc  (pure:m ~)
+  ;<  q=(set path)  bind:m  read-idx-del-q
+  ?:  =(~ q)  (pure:m lc)
+  =/  c=link-cache:li
+    %+  roll  ~(tap in q)
+    |=  [p=path acc=_u.lc]
+    (del-pg-links:li acc p)
+  (pure:m `c)
 ++  build-link-cache
   =/  m  (fiber:fiber:nexus ,link-cache:li)
   ^-  form:m
@@ -14787,7 +14890,7 @@
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
-  ;<  lc=(unit link-cache:li)  bind:m  read-links
+  ;<  lc=(unit link-cache:li)  bind:m  read-links-raw
   ?~  lc  (pure:m ~)
   =/  outs=(set @t)  (page-outs src)
   ?:  =(`outs (~(get by pg.u.lc) pax))  (pure:m ~)
@@ -14797,16 +14900,30 @@
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
-  ;<  lc=(unit link-cache:li)  bind:m  read-links
+  ;<  lc=(unit link-cache:li)  bind:m  read-links-raw
   ?~  lc  (pure:m ~)
   ?.  (~(has by pg.u.lc) pax)  (pure:m ~)
   (put-file (rf up /idx %links) [/ %noun] (del-pg-links:li u.lc pax))
+++  links-del-pages
+  |=  paxs=(list path)
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ?~  paxs  (pure:m ~)
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  lc=(unit link-cache:li)  bind:m  read-links-raw
+  ?~  lc  (pure:m ~)
+  =/  nxt=link-cache:li
+    %+  roll  `(list path)`paxs
+    |=  [p=path c=_u.lc]
+    (del-pg-links:li c p)
+  ?:  =(pg.nxt pg.u.lc)  (pure:m ~)
+  (put-file (rf up /idx %links) [/ %noun] nxt)
 ++  links-del-tree
   |=  pref=path
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
-  ;<  lc=(unit link-cache:li)  bind:m  read-links
+  ;<  lc=(unit link-cache:li)  bind:m  read-links-raw
   ?~  lc  (pure:m ~)
   =/  nxt=link-cache:li  (del-pg-tree:li u.lc pref)
   ?:  =(pg.nxt pg.u.lc)  (pure:m ~)
@@ -14816,7 +14933,7 @@
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
-  ;<  lcu=(unit link-cache:li)  bind:m  read-links
+  ;<  lcu=(unit link-cache:li)  bind:m  read-links-raw
   ?~  lcu  (pure:m ~)
   =/  lc=link-cache:li  u.lcu
   =/  ks=(list [k=path imp=(unit know-entry:lk)])  (touched-keys acts)
@@ -14831,7 +14948,7 @@
     ?~  e  (del-kn-links:li lc k.i.ks)
     (put-kn-links:li lc k.i.ks (know-link-row u.e))
   $(ks t.ks)
-++  read-delta
+++  read-delta-raw
   =/  m  (fiber:fiber:nexus ,search-delta:li)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
@@ -14841,6 +14958,16 @@
     (mole |.(;;(search-delta:li (sang-noun:tarball sang.vn))))
   ?:  &(?=(^ dl) =(delta-ver:li ver.u.dl))  (pure:m u.dl)
   (pure:m empty-delta:li)
+++  read-delta
+  =/  m  (fiber:fiber:nexus ,search-delta:li)
+  ^-  form:m
+  ;<  dl=search-delta:li  bind:m  read-delta-raw
+  ;<  q=(set path)  bind:m  read-idx-del-q
+  ?:  =(~ q)  (pure:m dl)
+  %-  pure:m
+  %+  roll  ~(tap in q)
+  |=  [p=path d=_dl]
+  (delta-del:li d (crip (pax-str p)))
 ++  page-search-text
   |=  src=@t
   ^-  @t
@@ -14855,7 +14982,7 @@
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
   ;<  shr=share-mode:le  bind:m  (read-share (weld /page pax))
-  ;<  dl=search-delta:li  bind:m  read-delta
+  ;<  dl=search-delta:li  bind:m  read-delta-raw
   =/  bod=@t  (page-search-text src)
   =/  ts=(list [term=@t tf=@ud])
     (top-terms:li term-max:li (index-terms:li ~ (trip (end [3 body-cap] bod))))
@@ -14868,11 +14995,12 @@
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
+  ;<  ~  bind:m  (idx-del-clear-page pax)
   ;<  cv=view:nexus  bind:m  (peek:fio (rf up (weld /page pax) %code) ~)
   ?.  ?=([%file *] cv)  (pure:m ~)
   =/  src=(unit @t)  (mole |.(;;(@t (sang-noun:tarball sang.cv))))
   ?~  src  (pure:m ~)
-  ;<  dl=search-delta:li  bind:m  read-delta
+  ;<  dl=search-delta:li  bind:m  read-delta-raw
   =/  bod=@t  (page-search-text u.src)
   =/  ts=(list [term=@t tf=@ud])
     (top-terms:li term-max:li (index-terms:li ~ (trip (end [3 body-cap] bod))))
@@ -14886,7 +15014,7 @@
   ^-  form:m
   ?~  paxs  (pure:m ~)
   ;<  up=@ud  bind:m  nexus-up
-  ;<  dl=search-delta:li  bind:m  read-delta
+  ;<  dl=search-delta:li  bind:m  read-delta-raw
   =/  nxt=search-delta:li
     %+  roll  `(list path)`paxs
     |=  [p=path d=_dl]
@@ -14898,7 +15026,7 @@
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
-  ;<  dl=search-delta:li  bind:m  read-delta
+  ;<  dl=search-delta:li  bind:m  read-delta-raw
   =/  orig=search-delta:li  dl
   =/  ks=(list [k=path imp=(unit know-entry:lk)])  (touched-keys acts)
   |-  ^-  form:m
@@ -14918,6 +15046,7 @@
   |=  [pax=path src=@t]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
+  ;<  ~  bind:m  (idx-del-clear-page pax)
   ;<  ~  bind:m  (links-sync-page pax src)
   (delta-sync-page pax src)
 ::  +tree-walk: +dump-walk's twin without bodies: path+kind+size+rev+mtime+
@@ -15394,6 +15523,8 @@
   ;<  kept=(unit @ud)  bind:m
     =/  n  (fiber:fiber:nexus ,(unit @ud))
     ?:  tree  (pure:n ~)
+    ;<  pg=?  bind:n  (peek-exists:fio (rf up (weld /page pax) %'page-gone'))
+    ?.  pg  (pure:n ~)
     ;<  dv=view:nexus  bind:n  (peek:fio (rv up (weld /page pax)) ~)
     ?.  ?=([%ball *] dv)  (pure:n ~)
     ;<  lex=?  bind:n  (peek-exists:fio (rv up (weld /links pax)))
