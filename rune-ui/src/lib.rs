@@ -1932,7 +1932,7 @@ struct PendingDelete {
     vias: Vec<(String, String)>,
     links: Vec<(String, api::LinkTo)>,
     tree_revs: Vec<(String, u64)>,
-    open: Option<(Page, bool, bool)>,
+    open: Option<Page>,
     folder: Option<String>,
 }
 
@@ -5095,9 +5095,7 @@ fn begin_optimistic_delete(s: &mut App, name: &str, memory: bool, was_page: bool
         }
     }
     if s.open.as_ref().is_some_and(|p| gone.contains(&p.name)) {
-        if let Some(p) = s.open.take() {
-            pd.open = Some((p, s.editing, s.capture));
-        }
+        pd.open = s.open.take();
         (s.editing, s.capture) = (false, false);
         if s.want.as_deref().is_some_and(|w| gone.iter().any(|g| g == w)) {
             s.want = None;
@@ -5140,51 +5138,78 @@ fn finish_optimistic_delete(s: &mut App, id: u64, name: &str, memory: bool, was_
 fn rollback_optimistic_delete(s: &mut App, id: u64) -> Option<bool> {
     let pos = s.pending_deletes.iter().position(|pd| pd.id == id)?;
     let pd = s.pending_deletes.remove(pos);
+    // Do not resurrect paths still covered by another in-flight delete (e.g. a later folder delete).
+    let still_deleting_page = |pending: &[PendingDelete], path: &str| {
+        pending.iter().any(|other| {
+            other.memory == pd.memory && if other.memory || other.was_page { other.name == path } else { is_under(path, &other.name) }
+        })
+    };
+    let still_deleting_dir = |pending: &[PendingDelete], path: &str| {
+        !pd.memory && pending.iter().any(|other| !other.memory && !other.was_page && is_under(path, &other.name))
+    };
     let flipped = s.memory != pd.memory;
     if flipped {
         flip_quiet(s);
     }
     for n in pd.names {
-        if !s.names.contains(&n) {
+        if !still_deleting_page(&s.pending_deletes, &n) && !s.names.contains(&n) {
             s.names.push(n);
         }
     }
     for (k, p) in pd.cache {
-        s.cache.entry(k).or_insert(p);
+        if !still_deleting_page(&s.pending_deletes, &k) {
+            s.cache.entry(k).or_insert(p);
+        }
     }
     if pd.memory {
         for (k, m) in pd.know_meta {
-            s.know_meta.entry(k).or_insert(m);
+            if !still_deleting_page(&s.pending_deletes, &k) {
+                s.know_meta.entry(k).or_insert(m);
+            }
         }
     } else {
         for d in pd.dirs {
-            if !s.dirs.contains(&d) {
+            if !still_deleting_dir(&s.pending_deletes, &d) && !s.dirs.contains(&d) {
                 s.dirs.push(d);
             }
         }
         for (k, v) in pd.dnames {
-            s.dnames.entry(k).or_insert(v);
+            if !still_deleting_page(&s.pending_deletes, &k) && !still_deleting_dir(&s.pending_deletes, &k) {
+                s.dnames.entry(k).or_insert(v);
+            }
         }
         for (k, v) in pd.shares {
-            s.shares.entry(k).or_insert(v);
+            if !still_deleting_page(&s.pending_deletes, &k) {
+                s.shares.entry(k).or_insert(v);
+            }
         }
         for (k, v) in pd.dshares {
-            s.dshares.entry(k).or_insert(v);
+            if !still_deleting_dir(&s.pending_deletes, &k) {
+                s.dshares.entry(k).or_insert(v);
+            }
         }
         for (k, v) in pd.vias {
-            s.vias.entry(k).or_insert(v);
+            if !still_deleting_page(&s.pending_deletes, &k) {
+                s.vias.entry(k).or_insert(v);
+            }
         }
         for (k, v) in pd.links {
-            s.links.entry(k).or_insert(v);
+            if !still_deleting_page(&s.pending_deletes, &k) {
+                s.links.entry(k).or_insert(v);
+            }
         }
         for (k, v) in pd.tree_revs {
-            s.tree_revs.entry(k).or_insert(v);
+            if !still_deleting_page(&s.pending_deletes, &k) {
+                s.tree_revs.entry(k).or_insert(v);
+            }
         }
     }
     if !flipped && s.open.is_none() && s.folder.is_none() {
-        if let Some((p, editing, capture)) = pd.open {
-            (s.open, s.editing, s.capture) = (Some(p), editing, capture);
-        } else if let Some(f) = pd.folder {
+        // Restore open page in read mode (`editing = false`) so an editor buffer modified
+        // for another page while the delete was in flight can never be autosaved into it.
+        if let Some(p) = pd.open.filter(|p| !still_deleting_page(&s.pending_deletes, &p.name)) {
+            (s.open, s.editing, s.capture) = (Some(p), false, false);
+        } else if let Some(f) = pd.folder.filter(|f| !still_deleting_dir(&s.pending_deletes, f)) {
             s.folder = Some(f);
         }
     }
@@ -41830,7 +41855,7 @@ mod tests {
         assert!(s.open.is_none() && !s.editing);
         assert_eq!(s.note, "deleted");
         assert_eq!(s.pending_deletes.len(), 1);
-        // Roll back on failure restores page, metadata, sidebar row, and open editor state.
+        // Roll back on failure restores page, metadata, sidebar row, and reopens in read mode (never restoring editing=true over a potentially changed editor buffer).
         assert_eq!(rollback_optimistic_delete(&mut s, id), Some(false));
         assert!(s.pending_deletes.is_empty());
         assert!(s.names.contains(&"welcome".to_owned()));
@@ -41838,7 +41863,18 @@ mod tests {
         assert_eq!(s.dnames.get("welcome").map(String::as_str), Some("Welcome Page"));
         assert_eq!(s.shares.get("welcome").map(String::as_str), Some("shared"));
         assert_eq!(s.tree_revs.get("welcome"), Some(&7));
-        assert!(s.open.as_ref().is_some_and(|p| p.name == "welcome") && s.editing);
+        assert!(s.open.as_ref().is_some_and(|p| p.name == "welcome") && !s.editing);
+
+        // Overlapping delete: page dir/a fails while enclosing folder dir is still pending delete; dir/a must not be resurrected.
+        let mut s = sample("welcome");
+        s.names.push("dir/a".into());
+        s.dirs.push("dir".into());
+        let id_child = begin_optimistic_delete(&mut s, "dir/a", false, true);
+        let id_parent = begin_optimistic_delete(&mut s, "dir", false, false);
+        assert_eq!(rollback_optimistic_delete(&mut s, id_child), Some(false));
+        assert!(!s.names.contains(&"dir/a".to_owned()), "child must stay hidden while parent folder delete is pending");
+        finish_optimistic_delete(&mut s, id_parent, "dir", false, false);
+        assert!(s.pending_deletes.is_empty());
 
         // Optimistic folder delete removes folder + children, and concurrent delete rollback only restores the failed one.
         let mut s = sample("welcome");

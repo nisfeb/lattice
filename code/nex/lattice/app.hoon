@@ -10659,13 +10659,13 @@
     =/  is-pub=?  !?=(%private (fils-share fils))
     =/  key=path  (pub-path (crip (pax-str pax.act)))
     ;<  ~  bind:m
-      ?:  is-pub  (apply-pub root now [%del-page (spat key)])
-      ;<  ix=pub-index:lp  bind:m  (read-pub-index (rf root /pub %index))
-      ?:  (~(has by ix) key)  (apply-pub root now [%del-page (spat key)])
       =/  or=(unit vrail:lp)  (key-to-rail:lp /pub/vault key)
-      ?~  or  (pure:m ~)
-      ;<  vx=?  bind:m  (peek-exists:fio (rf up pax.u.or nom.u.or))
-      ?.  vx  (pure:m ~)
+      ;<  vx=?  bind:m
+        ?~  or  (pure:(fiber:fiber:nexus ,?) |)
+        (peek-exists:fio (rf up pax.u.or nom.u.or))
+      ?:  vx  (apply-pub root now [%del-page (spat key)])
+      ;<  ix=pub-index:lp  bind:m  (read-pub-index (rf root /pub %index))
+      ?.  (~(has by ix) key)  (pure:m ~)
       (apply-pub root now [%del-page (spat key)])
     ::  every stored revision, as %del drops them: none is left for the
     ::  next page made at this name
@@ -13174,26 +13174,26 @@
   ::  noted, and a reload mid-way finishes it as the writer starts
   =/  big=?  (gth (lent rels) 1)
   ;<  ~  bind:m  ?.(big (pure:m ~) (job-set `[%del pax]))
+  ::  queue index cleanup before culls so a mid-folder crash never strands
+  ::  already-culled pages in /idx/links or /idx/delta (+idx-del-drain skips
+  ::  any path still live if a page is recreated).
+  ;<  ~  bind:m  (idx-del-enqueue now (turn rels |=(r=path (weld pax r))))
   ::  unpublish FIRST when published, indexed, or present in /pub/vault: the
   ::  vault copy at urb://<name> (and its /pub/index entry) is world-readable
   ::  and otherwise outlives the page forever. Skip when none exist so private
   ::  deletes never trigger a bogus +refuse /faults.json write.
   =/  pkey=path  (pub-path (crip (pax-str pax)))
   ;<  ~  bind:m
-    ?:  has-pub  (apply-pub root now [%del-page (spat pkey)])
-    ;<  ix=pub-index:lp  bind:m  (read-pub-index (rf root /pub %index))
-    =/  in-ix=?
-      ?:  leaf  (~(has by ix) pkey)
-      (pub-index-hits ix pkey)
-    ?:  in-ix  (apply-pub root now [%del-page (spat pkey)])
-    ;<  vdir=?  bind:m
-      ?:  leaf  (pure:(fiber:fiber:nexus ,?) |)
-      (peek-exists:fio (rv up (weld /pub/vault pkey)))
-    ?:  vdir  (apply-pub root now [%del-page (spat pkey)])
     =/  or=(unit vrail:lp)  (key-to-rail:lp /pub/vault pkey)
-    ?~  or  (pure:m ~)
-    ;<  vx=?  bind:m  (peek-exists:fio (rf up pax.u.or nom.u.or))
-    ?.  vx  (pure:m ~)
+    ;<  vx=?  bind:m
+      ?~  or  (pure:(fiber:fiber:nexus ,?) |)
+      (peek-exists:fio (rf up pax.u.or nom.u.or))
+    ?:  vx  (apply-pub root now [%del-page (spat pkey)])
+    ;<  ix=pub-index:lp  bind:m  (read-pub-index (rf root /pub %index))
+    ?:  (pub-index-hits ix pkey)
+      (apply-pub root now [%del-page (spat pkey)])
+    ;<  vdir=?  bind:m  (peek-exists:fio (rv up (weld /pub/vault pkey)))
+    ?.  vdir  (pure:m ~)
     (apply-pub root now [%del-page (spat pkey)])
   ::  cull tombs the CURRENT revision but leaves every stored %firm one.
   ::  Drop them first, for every page under the deleted path.
@@ -13226,7 +13226,6 @@
       (cull-soft:fio d)
     $(deep t.deep, done +(done))
   ;<  *  bind:m  (cull-soft:fio (rv up pdir))
-  ;<  ~  bind:m  (idx-del-enqueue now (turn rels |=(r=path (weld pax r))))
   ;<  ~  bind:m  (refresh-dir-index-above %page root (snip `path`pax))
   ;<  ~  bind:m  ?.(has-pub (pure:m ~) (send-public-how root))
   ;<  ~  bind:m  ?.(big (pure:m ~) (job-set ~))
@@ -14737,8 +14736,9 @@
   ;<  ~  bind:m
     ?:  =(nxt cur)  (pure:m ~)
     (put-file (rf up /idx %del-q) [/ %noun] nxt)
-  ::  coalesce rapid deletes onto one background index update. Stable wire
-  ::  /idx-del replaces any earlier pending wake in behn-state.
+  ::  arm on empty -> non-empty so rapid deletes coalesce onto one 1s batch
+  ::  without starving the timer indefinitely under continuous deletes.
+  ?.  =(~ cur)  (pure:m ~)
   ;<  *  bind:m
     (soft-behn /idx-del-arm [[/ %timer-set] `[wire @da]`[/idx-del (add now ~s1)]])
   (pure:m ~)
@@ -14774,11 +14774,13 @@
     =/  n  (fiber:fiber:nexus ,(list path))
     =/  todo=(list path)  ~(tap in cur)
     =|  acc=(list path)
+    =|  done=@ud
     |-  ^-  form:n
     ?~  todo  (pure:n acc)
+    ;<  ~  bind:n  (tree-yield done 16)
     ;<  live=?  bind:n  (peek-exists:fio (rf up (weld /page i.todo) %code))
-    ?:  live  $(todo t.todo)
-    $(todo t.todo, acc [i.todo acc])
+    ?:  live  $(todo t.todo, done +(done))
+    $(todo t.todo, acc [i.todo acc], done +(done))
   ;<  ~  bind:m  (links-del-pages gone)
   ;<  ~  bind:m  (delta-del-pages gone)
   ;<  *  bind:m  (cull-soft:fio (rf up /idx %del-q))
@@ -14895,15 +14897,6 @@
   =/  outs=(set @t)  (page-outs src)
   ?:  =(`outs (~(get by pg.u.lc) pax))  (pure:m ~)
   (put-file (rf up /idx %links) [/ %noun] (put-pg-links:li u.lc pax outs))
-++  links-del-page
-  |=  pax=path
-  =/  m  (fiber:fiber:nexus ,~)
-  ^-  form:m
-  ;<  up=@ud  bind:m  nexus-up
-  ;<  lc=(unit link-cache:li)  bind:m  read-links-raw
-  ?~  lc  (pure:m ~)
-  ?.  (~(has by pg.u.lc) pax)  (pure:m ~)
-  (put-file (rf up /idx %links) [/ %noun] (del-pg-links:li u.lc pax))
 ++  links-del-pages
   |=  paxs=(list path)
   =/  m  (fiber:fiber:nexus ,~)
@@ -14916,16 +14909,6 @@
     %+  roll  `(list path)`paxs
     |=  [p=path c=_u.lc]
     (del-pg-links:li c p)
-  ?:  =(pg.nxt pg.u.lc)  (pure:m ~)
-  (put-file (rf up /idx %links) [/ %noun] nxt)
-++  links-del-tree
-  |=  pref=path
-  =/  m  (fiber:fiber:nexus ,~)
-  ^-  form:m
-  ;<  up=@ud  bind:m  nexus-up
-  ;<  lc=(unit link-cache:li)  bind:m  read-links-raw
-  ?~  lc  (pure:m ~)
-  =/  nxt=link-cache:li  (del-pg-tree:li u.lc pref)
   ?:  =(pg.nxt pg.u.lc)  (pure:m ~)
   (put-file (rf up /idx %links) [/ %noun] nxt)
 ++  links-sync-know
@@ -19703,7 +19686,7 @@
     ::  So is the rest of a publish (+pub-settle): eaten, its page's index
     ::  row and old vault revisions would wait for its next publish.
     ?:  ?&  =([/ %timer-wake] p.sage.u.in)
-            ?=  [~ ?(%pub-due %pub-tail %pub-try) *]
+            ?=  [~ ?(%pub-due %pub-tail %pub-try %idx-del) *]
             (mole |.(!<(path q.sage.u.in)))
         ==
       [%skip ~]
