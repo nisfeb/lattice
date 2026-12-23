@@ -799,7 +799,7 @@
           ::  nor for reading the inbox or non-mutating reins bridge ops
           ?:  ?&  =([/lattice %eval-action] p.sage)
                   =/  ea=eval-action:le  !<(eval-action:le q.sage)
-                  ?|  ?=(?(%notify-read %reins-sheets-set %reins-sheet-sync %reins-sheet-unwatch) -.ea)
+                  ?|  ?=(?(%notify-read %move-make %carry-state %reins-sheets-set %reins-sheet-sync %reins-sheet-unwatch) -.ea)
                       ?&  ?=(%reins-sheet-batch -.ea)
                           !(lien items.ea |=(it=sheet-intent:lrs ?=(?(%create-sheet %patch-sheet) -.it)))
                       ==
@@ -4865,27 +4865,19 @@
       :~  ['moved' (numb:enjs:format 0)]
           ['rewritten' (pairs:enjs:format ~[['pages' (numb:enjs:format 0)] ['memories' (numb:enjs:format 0)]])]
       ==
-    ;<  r=(each @ud [code=@ud msg=@t])  bind:m  (fs-move u.from u.to)
+    =/  dacts=(list [pax=path name=@t])  (dname-pairs-of args (pax-of u.to))
+    ;<  r=(each [moved=@ud pruned=(list path) rpg=@ud rkn=@ud] [code=@ud msg=@t])  bind:m
+      (fs-move-ex u.from u.to dacts & &)
     ?:  ?=(%| -.r)  (send-err eyre-id code.p.r msg.p.r)
-    ::  ?dname= / ?dnames=: the display names for the NEW path ('' on dname
-    ::  clears the one the move carried over, because the typed name was
-    ::  valid as it stands; dnames names the folders the move made)
-    ;<  ~  bind:m  (poke-dnames args (pax-of u.to))
-    ::  the folders above the source that this move emptied, when it put
-    ::  the whole path under a new one, go with it (+prune-husks)
-    ;<  gone=(list path)  bind:m  (prune-husks (pax-of u.from) (pax-of u.to))
-    ::  atomically rewrite incoming wikilinks and internal links across
-    ::  prose pages and live memories, updating backlinks cleanly
-    ;<  [rpg=@ud rkn=@ud]  bind:m  (rewrite-moved-links (pax-of u.from) (pax-of u.to))
     ::  and the moved page's rev where it landed (0 for a folder): an
     ::  editor showing it saves from that rev now, not the source's
     ;<  ph=[rev=@ud src=(unit @t)]  bind:m  (page-head (pax-of u.to))
     %+  send-json  eyre-id
     %-  pairs:enjs:format
-    :~  ['moved' (numb:enjs:format p.r)]
+    :~  ['moved' (numb:enjs:format moved.p.r)]
         ['rev' (numb:enjs:format rev.ph)]
-        ['pruned' a+(turn gone |=(g=path s+(crip (pax-str g))))]
-        ['rewritten' (pairs:enjs:format ~[['pages' (numb:enjs:format rpg)] ['memories' (numb:enjs:format rkn)]])]
+        ['pruned' a+(turn pruned.p.r |=(g=path s+(crip (pax-str g))))]
+        ['rewritten' (pairs:enjs:format ~[['pages' (numb:enjs:format rpg.p.r)] ['memories' (numb:enjs:format rkn.p.r)]])]
     ==
       ::  the commons query bridge (docs/obelisk-mirror.md section 6): raw
       ::  urQL in the body, the desk's result as JSON out. Owner-gated by
@@ -9101,23 +9093,17 @@
 ::  optional usergroup read, and failing closed there would lock and
 ::  sandbox every page on it for good.
 ::
-++  granted-via
-  |=  [name=path mak=?]
-  =/  m  (fiber:fiber:nexus ,?)
-  ^-  form:m
-  ;<  sb=path  bind:m  self-base
+++  granted-via-ball
+  |=  [sb=path ug=ball:tarball name=path mak=?]
+  ^-  ?
   ::  the page at every place this instance may live. A road on any of
   ::  them counts, so a wrong guess about where we are cannot answer |.
   =/  pgs=(list path)
     %+  turn  ~(tap in (~(gas in *(set path)) [sb peer-bases:lu]))
     |=(b=path (weld b (weld /page name)))
-  ;<  ub=path  bind:m  ug-dir
-  ;<  vw=(unit view:nexus)  bind:m  (peek-soft:fio [%& %| ub] ~)
-  ?.  ?=([~ %ball *] vw)  (pure:m |)
-  %-  pure:m
   ::  every group, nested ones too, and file roads as well as dir roads:
   ::  grubbery honours both (+grant-covers:ls)
-  %+  lien  (all-groups / ball.u.vw)
+  %+  lien  (all-groups / ug)
   |=  [rel=path gb=ball:tarball]
   =/  fils  ?~(fil.gb ~ contents.u.fil.gb)
   =/  hw  (~(get by fils) %'how.weir')
@@ -9127,6 +9113,14 @@
   %+  lien  ~(tap in ?:(mak make.u.w peek.u.w))
   |=  r=road:tarball
   (lien pgs |=(pg=path (grant-covers:ls r pg mak)))
+++  granted-via
+  |=  [name=path mak=?]
+  =/  m  (fiber:fiber:nexus ,?)
+  ^-  form:m
+  ;<  sb=path  bind:m  self-base
+  ;<  vw=(unit view:nexus)  bind:m  (peek-soft:fio [%& %| (weld sb /ug)] ~)
+  ?.  ?=([~ %ball *] vw)  (pure:m |)
+  (pure:m (granted-via-ball sb ball.u.vw name mak))
 ::  +apply-action: the writer's action dispatch, split out of the take-poke loop
 ::  so every mutation runs through one place (and is followed by a +bump-beacon).
 ::
@@ -9570,7 +9564,7 @@
   ;<  up=@ud  bind:m  nexus-up
   ;<  now=@da  bind:m  bowl-now
   =/  until=@da  (add now ~m8)
-  ;<  =wire  bind:m  (nonce:io /tree-wait)
+  =/  =wire  /fio/drain/(scot %da until)
   ;<  ~  bind:m
     (send-dart:io [%node wire (rf up / %'main.sig') [%poke [/ %noun] ~]])
   ;<  ~  bind:m  (send-wait-dated until)
@@ -10505,6 +10499,8 @@
     ::  the new place since the first copy. A page that holds the note
     ::  of this same text was copied already, and is left as it is now.
     ::  A source that changed since has another hash, and is copied.
+    ::  Skips +yield-event and +prune-page: the move request is waiting
+    ::  for this copy to finish, and +carry-hist writes attribution next.
     =/  pdir=path  (weld /page pax.act)
     =/  mr=road:tarball  (rf up pdir %moved)
     ;<  there=?  bind:m  (peek-exists:fio (rf up pdir %code))
@@ -10513,10 +10509,20 @@
       ?.  ?=([%file *] mv)  ~
       (mole |.(;;([path @uv] (sang-noun:tarball sang.mv))))
     ?:  &(there =(was `[from.act had.act]))  (pure:m ~)
+    ;<  ~  bind:m  (write-page root pax.act src.act !marked.act)
     ;<  ~  bind:m
-      %^  apply-eval  root  now
-      ?:(marked.act [%make-marked pax.act src.act] [%make pax.act src.act])
+      ?.  there  (pure:m ~)
+      ;<  ph=[rev=@ud src=(unit @t)]  bind:m  (page-head pax.act)
+      (note-writer up pax.act rev.ph 'owner' 'save')
+    ;<  *  bind:m  (pub-mark root now pax.act src.act)
+    ;<  ~  bind:m  ?:(there (pure:m ~) (grant-new %page root pax.act))
     (put-file mr [/ %noun] [from.act had.act])
+      %move-single
+    (move-single-in root now from.act to.act dacts.act prune.act rid.act)
+      %move-finish
+    %:  move-finish-in  root  now  from.act  to.act  seen.act
+      gdirs.act  pre.act  dacts.act  prune.act  rid.act
+    ==
       %make-marked
     ;<  pc=[rev=@ud src=(unit @t)]  bind:m  (page-head pax.act)
     =/  old=?  ?=(^ src.pc)
@@ -10616,8 +10622,6 @@
     ::  grubs go (+page-own-grubs), which leaves the name a folder,
     ::  noted as one a page left (`page-gone`, +page-gone-kept).
     =/  pdir=path  (weld /page pax.act)
-    ;<  ex=?  bind:m  (peek-exists:fio (rv up pdir))
-    ?.  ex  $(act [%del pax.act])
     ;<  dv=view:nexus  bind:m  (peek:fio (rv up pdir) ~)
     ?.  ?=([%ball *] dv)  $(act [%del pax.act])
     ;<  lex=?  bind:m  (peek-exists:fio (rv up (weld /links pax.act)))
@@ -10637,51 +10641,54 @@
     ::  its published copy too. An unpublish of a key with no copy and
     ::  no row is read as a folder's, and takes every page under it, so
     ::  it is sent only for a page that has one of the two.
+    =/  is-pub=?  !?=(%private (fils-share fils))
     =/  key=path  (pub-path (crip (pax-str pax.act)))
-    =/  or=(unit vrail:lp)  (key-to-rail:lp /pub/vault key)
-    ;<  vx=?  bind:m
-      ?~  or  (pure:(fiber:fiber:nexus ,?) |)
-      (peek-exists:fio (rf up pax.u.or nom.u.or))
     ;<  ix=pub-index:lp  bind:m  (read-pub-index (rf root /pub %index))
     ;<  ~  bind:m
-      ?.  |(vx (~(has by ix) key))  (pure:m ~)
+      ?:  (~(has by ix) key)  (apply-pub root now [%del-page (spat key)])
+      ?.  is-pub  (pure:m ~)
+      =/  or=(unit vrail:lp)  (key-to-rail:lp /pub/vault key)
+      ?~  or  (pure:m ~)
+      ;<  vx=?  bind:m  (peek-exists:fio (rf up pax.u.or nom.u.or))
+      ?.  vx  (pure:m ~)
       (apply-pub root now [%del-page (spat key)])
     ::  every stored revision, as %del drops them: none is left for the
     ::  next page made at this name
     ;<  ~  bind:m  (prune-hist (rf up pdir %code) 0 ~s0)
-    ;<  ~  bind:m  (prune-hist (rf up pdir %data) 0 ~s0)
-    ::  each grub is checked first: a cull of an absent one veto-crashes
-    ::  the writer
+    ;<  ~  bind:m
+      ?.  (~(has by fils) %data)  (pure:m ~)
+      (prune-hist (rf up pdir %data) 0 ~s0)
+    ::  only cull the page-own grubs that actually exist in `fils`
     ;<  ~  bind:m
       =/  gs=(list @ta)  page-own-grubs
       |-  ^-  form:m
       ?~  gs  (pure:m ~)
-      ;<  gx=?  bind:m  (peek-exists:fio (rf up pdir i.gs))
-      ?.  gx  $(gs t.gs)
-      ;<  *  bind:m  (cull-soft:io (rf up pdir i.gs))
+      ?.  (~(has by fils) i.gs)  $(gs t.gs)
+      ;<  *  bind:m  (cull-soft:fio (rf up pdir i.gs))
       $(gs t.gs)
     ;<  ~  bind:m  (links-del-page pax.act)
     ;<  ~  bind:m  (delta-del-pages ~[pax.act])
     ;<  ~  bind:m  (refresh-dir-index-above %page root (snip `path`pax.act))
-    ;<  ~  bind:m  (send-public-how root)
+    ;<  ~  bind:m  ?.(is-pub (pure:m ~) (send-public-how root))
     ::  its comments and held comments, the files filed at its own path.
     ::  The folders beside them are those of the pages under it.
-    =/  cds=(list path)  ~[(weld /comments pax.act) (weld /comments-held pax.act)]
-    |-  ^-  form:m
-    ?~  cds  (pure:m ~)
-    ;<  cex=?  bind:m  (peek-exists:fio (rv up i.cds))
-    ?.  cex  $(cds t.cds)
-    ;<  cv=view:nexus  bind:m  (peek:fio (rv up i.cds) ~)
-    =/  ids=(list @ta)
-      ?.  ?=([%ball *] cv)  ~
-      ?~  fil.ball.cv  ~
-      ~(tap in ~(key by contents.u.fil.ball.cv))
     ;<  ~  bind:m
+      =/  cds=(list path)  ~[(weld /comments pax.act) (weld /comments-held pax.act)]
       |-  ^-  form:m
-      ?~  ids  (pure:m ~)
-      ;<  *  bind:m  (cull-soft:io (rf up i.cds i.ids))
-      $(ids t.ids)
-    $(cds t.cds)
+      ?~  cds  (pure:m ~)
+      ;<  cv=view:nexus  bind:m  (peek:fio (rv up i.cds) ~)
+      =/  ids=(list @ta)
+        ?.  ?=([%ball *] cv)  ~
+        ?~  fil.ball.cv  ~
+        ~(tap in ~(key by contents.u.fil.ball.cv))
+      ;<  ~  bind:m
+        |-  ^-  form:m
+        ?~  ids  (pure:m ~)
+        ;<  *  bind:m  (cull-soft:fio (rf up i.cds i.ids))
+        $(ids t.ids)
+      $(cds t.cds)
+    ::  drop any direct grants on this page's own grubs in the same writer step
+    (move-grants-in %page pax.act ~ &)
       %carry-state
     (carry-state from.act to.act)
       %carry
@@ -10948,11 +10955,13 @@
     ::  a %name grub. '' clears it: the name typed at a rename was a valid
     ::  segment, which is its own display name, so nothing is stored.
     =/  fdir=path  (weld /page pax.act)
+    ?:  =('' name.act)
+      ;<  nx=?  bind:m  (peek-exists:fio (rf up fdir %name))
+      ?.  nx  (pure:m ~)
+      ;<  *  bind:m  (cull-soft:fio (rf up fdir %name))
+      (pure:m ~)
     ;<  ex=?  bind:m  (peek-exists:fio (rv up fdir))
     ?.  ex  (pure:m ~)
-    ?:  =('' name.act)
-      ;<  *  bind:m  (cull-soft:io (rf up fdir %name))
-      (pure:m ~)
     (put-file (rf up fdir %name) [/ %json] `json`s+name.act)
       %comments
     ::  set the comments on/off flag at pax (a page or folder). The nearest flag
@@ -12469,34 +12478,192 @@
     ;<  ~  bind:m  (ensure-dirs up /[base.dst] (weld rel.dst i.rels))
     (put-file (rf root ddir %code) [/lattice %page] newcode)
   $(rels t.rels)
+::  +ball-has-carried: whether any node in `b` holds a grub in +carried-grubs.
+++  ball-has-carried
+  |=  b=ball:tarball
+  ^-  ?
+  =/  fils  ?~(fil.b ~ contents.u.fil.b)
+  ?:  (lien carried-grubs |=([nom=@ta *] (~(has by fils) nom)))  &
+  %+  lien  ~(val by dir.b)
+  |=(kb=ball:tarball (ball-has-carried kb))
+::  +lock-in-ball: whether a peeked /lock/<from> ball holds a %lock at `rel`.
+++  lock-in-ball
+  |=  [lb=(unit ball:tarball) rel=path]
+  ^-  ?
+  ?~  lb  |
+  (~(has by (ball-fils u.lb rel)) %lock)
+::  +apply-dname-pairs: apply display-name pairs inside the writer, skipping
+::  empty clears when no %name grub exists.
+++  apply-dname-pairs
+  |=  [up=@ud pairs=(list [pax=path name=@t])]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  |-  ^-  form:m
+  ?~  pairs  (pure:m ~)
+  =/  fdir=path  (weld /page pax.i.pairs)
+  ?:  =('' name.i.pairs)
+    ;<  nx=?  bind:m  (peek-exists:fio (rf up fdir %name))
+    ;<  *  bind:m
+      ?.  nx  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
+      (cull-soft:fio (rf up fdir %name))
+    $(pairs t.pairs)
+  ;<  ex=?  bind:m  (peek-exists:fio (rv up fdir))
+  ;<  ~  bind:m
+    ?.  ex  (pure:m ~)
+    (put-file (rf up fdir %name) [/ %json] `json`s+name.i.pairs)
+  $(pairs t.pairs)
+::  +carry-state-fils: copy any carried grubs present in `pf` to /page/<to>.
+++  carry-state-fils
+  |=  [up=@ud to=path pf=(map @ta [=sang:tarball gain=? bang=(unit tang)])]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  =/  got=(list [nom=@ta =blot:tarball sang=sang:tarball gain=?])
+    %+  murn  carried-grubs
+    |=  [nom=@ta =blot:tarball]
+    ^-  (unit [nom=@ta =blot:tarball sang=sang:tarball gain=?])
+    =/  g  (~(get by pf) nom)
+    ?~  g  ~
+    `[nom blot sang.u.g gain.u.g]
+  ?~  got  (pure:m ~)
+  =/  ddir=path  (weld /page to)
+  ;<  ~  bind:m  (ensure-dirs up /page to)
+  =/  gs=(list [nom=@ta =blot:tarball sang=sang:tarball gain=?])  got
+  |-  ^-  form:m
+  ?~  gs  (pure:m ~)
+  =/  r=road:tarball  (rf up ddir nom.i.gs)
+  ;<  ex=?  bind:m  (peek-exists:fio r)
+  ?:  ex  $(gs t.gs)
+  =/  bk=bask:tarball  [blot.i.gs (sang-noun:tarball sang.i.gs)]
+  ;<  ~  bind:m  ?:(gain.i.gs (over-gained:fio r bk) (over:fio r bk))
+  $(gs t.gs)
+::  +move-single-in: atomic single-page move in one writer transaction.
+++  move-single-in
+  |=  [root=@ud now=@da from=path to=path dacts=(list [pax=path name=@t]) prune=? rid=(unit @ta)]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  dv=view:nexus  bind:m  (peek:fio (rv up (weld /page from)) ~)
+  ?.  ?=([%ball *] dv)  (pure:m ~)
+  =/  pf  (ball-fils ball.dv ~)
+  ?.  (~(has by pf) %code)  (pure:m ~)
+  =/  code=@t  (fils-code pf)
+  =/  own=(unit share-mode:le)  (fils-own-share pf)
+  =/  dn=(unit @t)  (fils-dname pf)
+  =/  owng=(list [g=@t md=@t])  ~(tap by (fils-own pf))
+  ;<  sb=path  bind:m  self-base
+  ;<  vw=(unit view:nexus)  bind:m  (peek-soft:fio [%& %| (weld sb /ug)] ~)
+  =/  ug=(unit ball:tarball)  ?:(?=([~ %ball *] vw) `ball.u.vw ~)
+  ;<  pre=holds:ls  bind:m
+    ?~  ug  (pure:(fiber:fiber:nexus ,holds:ls) ~)
+    (holds-raw-in sb u.ug `(weld sb (weld /page from)))
+  ;<  lc=link-cache:li  bind:m  current-links
+  =/  mem-keys=(set @t)
+    (silt (turn ~(tap in ~(key by kn.lc)) |=(k=path (crip (pax-str k)))))
+  =/  newcode=@t  (move-code code from to mem-keys)
+  ;<  rs=?  bind:m  (page-sensitive from)
+  ;<  ~  bind:m  ?.(rs (pure:m ~) (apply-eval root now [%page-sensitive to &]))
+  ;<  ~  bind:m  (carry-state-fils up to pf)
+  ;<  lx=?  bind:m  (peek-exists:fio (lock-road up from))
+  =/  pw=?  |(lx ?~(ug | (granted-via-ball sb u.ug from &)))
+  ;<  ~  bind:m  (write-page root to newcode !pw)
+  ;<  *  bind:m  (pub-mark root now to newcode)
+  ;<  ~  bind:m  (grant-new %page root to)
+  ;<  ~  bind:m
+    ?~  dn  (pure:m ~)
+    ?:  (lien dacts |=([p=path *] =(p to)))  (pure:m ~)
+    (put-file (rf up (weld /page to) %name) [/ %json] `json`s+u.dn)
+  ;<  ~  bind:m
+    ?~  own  (pure:m ~)
+    (apply-eval root now [%share to u.own])
+  ;<  ~  bind:m
+    |-  ^-  form:m
+    ?~  owng  (pure:m ~)
+    ;<  ~  bind:m  (apply-eval root now [%grant-own to g.i.owng md.i.owng])
+    $(owng t.owng)
+  ;<  ~  bind:m  (carry-page-hist from to)
+  ;<  ~  bind:m  (carry-comments now from to)
+  ;<  ~  bind:m  (del-in root now from |)
+  ;<  ~  bind:m  (move-grants-share %page from to pre |)
+  ;<  ~  bind:m  (apply-dname-pairs up dacts)
+  ;<  ~  bind:m  (record-move-at now from to)
+  ;<  ~  bind:m
+    ?.  &(prune ?=(^ (move-husks:ls from to)))  (pure:m ~)
+    (prune-husks-in root now from to)
+  ?~  rid  (pure:m ~)
+  (rewrite-links-in root now u.rid from to)
+::  +move-finish-in: multi-page move finalization in one writer transaction.
+++  move-finish-in
+  |=  $:  root=@ud  now=@da  from=path  to=path  seen=(map path @uv)
+          gdirs=(list path)  pre=holds:ls  dacts=(list [pax=path name=@t])
+          prune=?  rid=(unit @ta)
+      ==
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  up=@ud  bind:m  nexus-up
+  ;<  ~  bind:m  (del-from root now from to seen)
+  ;<  ~  bind:m  (carry-hist from to)
+  ;<  ~  bind:m  (carry-comments now from to)
+  ;<  ~  bind:m
+    =/  gs=(list path)  gdirs
+    |-  ^-  form:m
+    ?~  gs  (pure:m ~)
+    ;<  ~  bind:m  (write-dir-index %page root (weld to i.gs))
+    $(gs t.gs)
+  ;<  ~  bind:m  (del-in root now from |)
+  ;<  ~  bind:m  (move-grants-share %page from to pre |)
+  ;<  ~  bind:m  (apply-dname-pairs up dacts)
+  ;<  ~  bind:m  (record-move-at now from to)
+  ;<  ~  bind:m
+    ?.  &(prune ?=(^ (move-husks:ls from to)))  (pure:m ~)
+    (prune-husks-in root now from to)
+  ?~  rid  (pure:m ~)
+  (rewrite-links-in root now u.rid from to)
+::  +read-pruned-husks: read which candidate husks above `pf` were pruned.
+++  read-pruned-husks
+  |=  [up=@ud pf=path pt=path]
+  =/  m  (fiber:fiber:nexus ,(list path))
+  ^-  form:m
+  =/  todo=(list path)  (move-husks:ls pf pt)
+  =|  done=(list path)
+  |-  ^-  form:m
+  ?~  todo  (pure:m (flop done))
+  ;<  ex=?  bind:m  (peek-exists:fio (rv up (weld /page i.todo)))
+  ?:  ex  (pure:m (flop done))
+  $(todo t.todo, done [i.todo done])
+::  +read-rewrite-res: read and cull /move-rewrite/<rid> if written, else [0 0].
+++  read-rewrite-res
+  |=  [up=@ud rid=@ta]
+  =/  m  (fiber:fiber:nexus ,[pages=@ud memories=@ud])
+  ^-  form:m
+  =/  rr=road:tarball  (rf up /move-rewrite rid)
+  ;<  v=view:nexus  bind:m  (peek:fio rr ~)
+  ?.  ?=([%file *] v)  (pure:m [0 0])
+  ;<  *  bind:m  (cull-soft:fio rr)
+  (pure:m (fall (mole |.(;;([@ud @ud] (sang-noun:tarball sang.v)))) [0 0]))
 ::  +move-pages: move a page or a whole folder subtree under /page from src to
-::  dst. Copies each page's code (share mode carried over, wikilink
-::  self-references rewritten like template instantiation rewrites its root)
-::  and each link grub as it is, with each page's state, history and
-::  comments (%carry-state, %carry), then deletes the source. Runs in a REQUEST fiber with one writer poke per
-::  action. The same reasoning as +instantiate-template: a batch make in one
-::  writer transaction arms dep-keeps that never establish. Returns ~ when
-::  nothing exists at src. `count is the number of pages and links moved (0 =
-::  an empty folder, still a successful move).
-::
+::  dst. Thin wrapper over +move-pages-in for callers without dname/husk/link
+::  options (such as +move-resume).
 ++  move-pages
   |=  [from=path to=path]
   =/  m  (fiber:fiber:nexus ,(unit @ud))
+  ^-  form:m
+  ;<  now=@da  bind:m  bowl-now
+  ;<  res=(unit [moved=@ud pruned=(list path) rpg=@ud rkn=@ud])  bind:m
+    (move-pages-in from to now & ~ | |)
+  (pure:m (bind res |=(r=[moved=@ud pruned=(list path) rpg=@ud rkn=@ud] moved.r)))
+::  +move-pages-in: fast single-page atomic move (%move-single) or multi-page
+::  move with per-page %move-make followed by one atomic %move-finish.
+++  move-pages-in
+  |=  $:  from=path  to=path  now=@da  resuming=?
+          dacts=(list [pax=path name=@t])  prune=?  rewrite=?
+      ==
+  =/  m  (fiber:fiber:nexus ,(unit [moved=@ud pruned=(list path) rpg=@ud rkn=@ud]))
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
   =/  sdir=path  (weld /page from)
   ;<  dv=view:nexus  bind:m  (peek:fio (rv up sdir) ~)
   ;<  lv=view:nexus  bind:m  (peek:fio (rv up (weld /links from)) ~)
   ?.  |(?=([%ball *] dv) ?=([%ball *] lv))  (pure:m ~)
-  ::  capture pre-move raw holds under `from` before any page copies or
-  ::  revocations mutate weirs, so recipients get accurate move notices
-  ;<  pre=holds:ls  bind:m  (raw-holds-under %page from)
-  ;<  lc=link-cache:li  bind:m  current-links
-  =/  mem-keys=(set @t)
-    (silt (turn ~(tap in ~(key by kn.lc)) |=(k=path (crip (pax-str k)))))
-  ::  the deep peek holds every page's code, share and name already: each
-  ::  is read from this ball, not peeked again per page. The links at or
-  ::  under `from` (they live under /links) go in at their paths.
   =/  bl=ball:tarball
     =/  pb=ball:tarball  ?:(?=([%ball *] dv) ball.dv *ball:tarball)
     ?.  ?=([%ball *] lv)  pb
@@ -12508,32 +12675,11 @@
     (sort (murn all |=([pax=path page=?] ?:(|(page (isl pax)) ~ `pax))) aor)
   =/  rels=(list path)
     (sort (murn all |=([pax=path page=?] ?:(page `pax ~))) aor)
-  ::  structure first, parents before children, preserves empty subfolders.
-  ::  Display names of the root and every subfolder ride along after the
-  ::  mkdirs (pages carry theirs in the per-page loop below).
-  =/  dacts=(list eval-action:le)  (dname-acts bl to [`path`~ dirs])
-  ::  sensitivity goes with what moves, and lands before any content: the
-  ::  root as it reads where it was (its own mark or a folder's above it),
-  ::  and each page and folder under it by its own mark. The %del below
-  ::  culls the old marks, so a move used to leave the content unmarked.
-  ;<  rs=?  bind:m  (page-sensitive from)
-  =/  own=(list path)
-    %+  murn  all
-    |=([pax=path *] ?.((~(has by (ball-fils bl pax)) %sensitive) ~ `pax))
-  =/  sacts=(list eval-action:le)
-    ::  not a link root's: its mark would make a /page dir beside it
-    %+  turn  (weld ?:(&(rs !(isl ~)) ~[`path`~] ~) own)
-    |=(p=path `eval-action:le`[%page-sensitive (weld to p) &])
-  ::  links (+collect-tree lists them as folders) carry their link grub
-  ::  over whole, the root too when it is one. Nothing in one is rewritten:
-  ::  it names another ship's page.
   =/  lacts=(list eval-action:le)
     %+  murn  ^-((list path) [~ (turn all head)])
     |=  p=path
     ^-  (unit eval-action:le)
     (bind (fils-link (ball-fils bl p)) |=(l=link:ll [%link-new (weld to p) l]))
-  ::  a folder's share setting goes with it, before its pages land, so
-  ::  they take it there (+inherit-new)
   =/  ducts=(list eval-action:le)
     %+  murn  ^-((list path) [~ (turn all head)])
     |=  p=path
@@ -12541,10 +12687,53 @@
     =/  d=share-mode:le  (fils-dshare (ball-fils bl p))
     ?:  ?=(%private d)  ~
     `[%share-dir (weld to p) d]
-  ::  and its ship grants, so pages landing there are granted again
   =/  gdirs=(list path)
     %+  murn  ^-((list path) [~ (turn all head)])
     |=(p=path ?:(=(~ (fils-grants (ball-fils bl p))) ~ `p))
+  =/  rid=(unit @ta)
+    ?.  rewrite  ~
+    `(scot %uv (sham [from to now]))
+  ::  Fast path: a single plain page moves atomically inside one writer poke
+  ::  with one +writer-sync, one /beacon/rev bump, and no /move-job churn.
+  ?:  ?&  !resuming
+          !(isl ~)
+          =(~ dirs)
+          =(~[`path`~] rels)
+          =(~ lacts)
+          =(~ ducts)
+          =(~ gdirs)
+      ==
+    ;<  ~  bind:m  (poke-eval [%move-single from to dacts prune rid])
+    ;<  ~  bind:m  writer-sync
+    ;<  gone=(list path)  bind:m
+      ?.  &(prune ?=(^ (move-husks:ls from to)))  (pure:(fiber:fiber:nexus ,(list path)) ~)
+      (read-pruned-husks up from to)
+    ;<  [rpg=@ud rkn=@ud]  bind:m
+      ?~  rid  (pure:(fiber:fiber:nexus ,[@ud @ud]) [0 0])
+      (read-rewrite-res up u.rid)
+    (pure:m `[1 gone rpg rkn])
+  ::  Multi-page / folder / link / resumed move: guard with /move-job so
+  ::  concurrent saves into the source are refused and reloads finish it.
+  ;<  ~  bind:m  (move-job-set `[from to now])
+  ;<  sb=path  bind:m  self-base
+  ;<  ugv=(unit view:nexus)  bind:m  (peek-soft:fio [%& %| (weld sb /ug)] ~)
+  =/  ug=(unit ball:tarball)  ?:(?=([~ %ball *] ugv) `ball.u.ugv ~)
+  ;<  pre=holds:ls  bind:m
+    ?~  ug  (pure:(fiber:fiber:nexus ,holds:ls) ~)
+    (holds-raw-in sb u.ug `(weld sb (weld /page from)))
+  ;<  lkv=view:nexus  bind:m  (peek:fio (rv up (weld /lock from)) ~)
+  =/  lb=(unit ball:tarball)  ?:(?=([%ball *] lkv) `ball.lkv ~)
+  ;<  lc=link-cache:li  bind:m  current-links
+  =/  mem-keys=(set @t)
+    (silt (turn ~(tap in ~(key by kn.lc)) |=(k=path (crip (pax-str k)))))
+  =/  dacts-sub=(list eval-action:le)  (dname-acts bl to [`path`~ dirs])
+  ;<  rs=?  bind:m  (page-sensitive from)
+  =/  own=(list path)
+    %+  murn  all
+    |=([pax=path *] ?.((~(has by (ball-fils bl pax)) %sensitive) ~ `pax))
+  =/  sacts=(list eval-action:le)
+    %+  turn  (weld ?:(&(rs !(isl ~)) ~[`path`~] ~) own)
+    |=(p=path `eval-action:le`[%page-sensitive (weld to p) &])
   =/  gacts=(list eval-action:le)
     %-  zing
     %+  turn  gdirs
@@ -12557,77 +12746,60 @@
       sacts
       ^-  (list eval-action:le)
       =/  mk  (turn dirs |=(p=path `eval-action:le`[%mkdir (weld to p)]))
-      ::  a single plain page creates its dir atomically inside %move-make (+write-page),
-      ::  so skipping a bare [%mkdir to] ahead of it avoids leaving a stray empty folder
-      ::  if the move is interrupted or observed mid-flight (keep [%mkdir to] if folder
-      ::  shares or grants ride along before %move-make)
       ?:(|((isl ~) &(=(~ dirs) =(~[`path`~] rels) =(~ ducts) =(~ gacts))) mk [[%mkdir to] mk])
       lacts
-      dacts
+      dacts-sub
       ducts
       gacts
-      ^-  (list eval-action:le)  ~[[%carry-state from to]]
+      ^-  (list eval-action:le)
+      ?:((ball-has-carried bl) ~[[%carry-state from to]] ~)
     ==
   =/  count=@ud  (lent lacts)
-  ::  `late`: the catch-up pass has run (below)
   =/  late=?  |
   |-  ^-  form:m
   ?^  todo
     ;<  ~  bind:m  (poke-eval i.todo)
     $(todo t.todo)
   ?~  rels
-    ::  a save that passed +move-guard just before /move-job was set can
-    ::  land after the peek above, and the %del would take it with the
-    ::  source. So the source is read once more, and any page it now
-    ::  holds differently is copied again before anything is deleted.
     ;<  cu=[pages=(list path) bl=ball:tarball]  bind:m
       ?:  late  (pure:(fiber:fiber:nexus ,[(list path) ball:tarball]) [~ bl])
       (move-catch-up sdir bl)
     ?^  pages.cu  $(rels pages.cu, bl bl.cu, late &)
-    ;<  ~  bind:m  (poke-eval [%carry from to])
-    ::  ensure moved shared folders have a dir-index at the destination
-    ::  even when empty (no %move-make ran +grant-new on them)
-    ;<  ~  bind:m
-      =/  mm  (fiber:fiber:nexus ,~)
-      =/  gs=(list path)  gdirs
-      |-  ^-  form:mm
-      ?~  gs  (pure:mm ~)
-      ;<  ~  bind:mm  (poke-eval [%dir-index (weld to i.gs)])
-      $(gs t.gs)
-    ::  and once more in the writer itself, just before the delete
-    ::  (+del-from): past +move-job-ttl a save into the source is no longer
-    ::  refused, and one landing after the catch-up above went with it
     =/  seen=(map path @uv)
       %-  ~(gas by *(map path @uv))
       %+  murn  (collect-tree bl ~)
       |=  [pax=path page=?]
       ?.  page  ~
       `[pax (sham (fils-code (ball-fils bl pax)))]
-    ;<  ~  bind:m  (poke-eval [%del-from from to seen])
-    ;<  ~  bind:m  (record-move from to)
-    ;<  ~  bind:m  (poke-eval [%acl-move-share %page from to pre])
-    ;<  ~  bind:m  writer-drain
-    (pure:m `count)
+    ;<  ~  bind:m
+      %-  poke-eval
+      [%move-finish from to seen gdirs pre dacts prune rid]
+    ;<  job=(unit [from=path to=path at=@da])  bind:m  move-job-at
+    ;<  ~  bind:m
+      ?.  =(job `[from to now])  (pure:(fiber:fiber:nexus ,~) ~)
+      (move-job-set ~)
+    ;<  gone=(list path)  bind:m
+      ?.  &(prune ?=(^ (move-husks:ls from to)))  (pure:(fiber:fiber:nexus ,(list path)) ~)
+      (read-pruned-husks up from to)
+    ;<  [rpg=@ud rkn=@ud]  bind:m
+      ?~  rid  (pure:(fiber:fiber:nexus ,[@ud @ud]) [0 0])
+      (read-rewrite-res up u.rid)
+    (pure:m `[count gone rpg rkn])
   =/  pf  (ball-fils bl i.rels)
   =/  code=@t  (fils-code pf)
-  ::  only the page's own setting goes with it: one taken from a folder
-  ::  is taken again, or not, where it lands (+inherit-new)
   =/  own=(unit share-mode:le)  (fils-own-share pf)
   =/  dn=(unit @t)  (fils-dname pf)
   =/  dst=path  (weld to i.rels)
   =/  newcode=@t  (move-code code from to mem-keys)
-  ::  a peer-written page stays marked where it lands (+make-page-as)
-  ;<  pw=?  bind:m  (peer-written (weld from i.rels))
+  =/  pw=?
+    |((lock-in-ball lb i.rels) ?~(ug | (granted-via-ball sb u.ug (weld from i.rels) &)))
   =/  acts=(list eval-action:le)
-    ::  unless a run of this move has copied this text there already
-    ::  (%move-make): the same move asked again runs beside the first
     :-  [%move-make dst newcode pw from (sham code)]
     %+  weld
       ^-  (list eval-action:le)  ?~(dn ~ [%dname dst u.dn]~)
     %+  weld
       ^-  (list eval-action:le)
       ?~(own ~ [%share dst u.own]~)
-    ::  and its own grants, as +move-grants-in moves their roads
     %+  turn  ~(tap by (fils-own pf))
     |=([g=@t md=@t] `eval-action:le`[%grant-own dst g md])
   $(todo acts, rels t.rels, count ?:(late count +(count)))
@@ -12738,10 +12910,10 @@
   ?:  ?=(%| -.sb)  (pure:m ~)
   ;<  db=(each (list [=cass:clay tags=(set @t) tomb=?]) tang)  bind:m  (born:fio dst)
   ?:  ?=(%| -.db)  (pure:m ~)
-  ::  each side's own revisions only (+hist-floor): what an earlier page
-  ::  at either name left is neither carried nor taken for a carry
-  ;<  sf=(unit @ud)  bind:m  (hist-floor src)
-  ;<  df=(unit @ud)  bind:m  (hist-floor dst)
+  ::  each side's own revisions only (+hist-floor), read from one /hist-floors peek
+  ;<  fl=(map path @ud)  bind:m  read-floors
+  =/  sf=(unit @ud)  =/(fk (floor-key src) ?~(fk ~ (~(get by fl) u.fk)))
+  =/  df=(unit @ud)  =/(fk (floor-key dst) ?~(fk ~ (~(get by fl) u.fk)))
   =/  dlive
     (skip p.db |=([c=cass:clay * tomb=?] |(tomb !(in-life:lfl df ud.c))))
   ?:  (lien dlive |=([c=cass:clay t=(set @t) *] !=(da.c (rev-at:lk da.c t))))
@@ -12758,13 +12930,13 @@
   ::  even a 1-revision page carries its writer attribution to the moved rev
   ?:  ?=([* ~] slive)
     =/  hm=(unit rev-meta:lk)  (~(get by swr) ud.c.i.slive)
-    ;<  hr=(unit @ud)  bind:m  (file-rev-now dst)
-    ?~  hr  (pure:m ~)
+    =/  dlist=(list [=cass:clay tags=(set @t) tomb=?])  dlive
+    =/  hr=@ud  (roll dlist |=([[c=cass:clay *] a=@ud] (max a ud.c)))
     =/  rm=rev-meta:lk  (fall hm ['owner' 'move'])
-    (note-writer up to-pax u.hr who.rm op.rm)
+    (note-writer up to-pax hr who.rm op.rm)
   ?.  ?=([* * *] slive)  (pure:m ~)
   ;<  pe=(each (list [c=cass:clay s=sage:tarball]) tang)  bind:m
-    (peep:io src [%numb ~ ~])
+    (peep:fio src [%numb ~ ~])
   ?:  ?=(%| -.pe)  (pure:m ~)
   =/  bodies=(map @ud @t)
     %-  malt
@@ -12783,7 +12955,7 @@
   |-  ^-  form:m
   ?~  olds
     ;<  ~  bind:m  (over-gained:fio dst [/lattice %page] u.hb)
-    ;<  ~  bind:m  (tag:io dst ~ (sy ~[(rev-tag:lk (rev-at:lk da.c.stop t.stop))]))
+    ;<  ~  bind:m  (tag:fio dst ~ (sy ~[(rev-tag:lk (rev-at:lk da.c.stop t.stop))]))
     ;<  hr=(unit @ud)  bind:m  (file-rev-now dst)
     =/  hm=rev-meta:lk  (fall (~(get by swr) ud.c.stop) ['owner' 'move'])
     =?  dwr  ?=(^ hr)  (put-writer:lk dwr u.hr who.hm op.hm)
@@ -12794,7 +12966,7 @@
   =/  b=(unit @t)  (~(get by bodies) ud.c.i.olds)
   ?~  b  $(olds t.olds)
   ;<  ~  bind:m  (over-gained:fio dst [/lattice %page] u.b)
-  ;<  ~  bind:m  (tag:io dst ~ (sy ~[(rev-tag:lk (rev-at:lk da.c.i.olds t.i.olds))]))
+  ;<  ~  bind:m  (tag:fio dst ~ (sy ~[(rev-tag:lk (rev-at:lk da.c.i.olds t.i.olds))]))
   ;<  nr=(unit @ud)  bind:m  (file-rev-now dst)
   =/  om=(unit rev-meta:lk)  (~(get by swr) ud.c.i.olds)
   =/  ndwr=(map @ud rev-meta:lk)
@@ -12815,8 +12987,8 @@
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
-  ;<  ~  bind:m  (copy-filed up /comments from to)
-  ;<  ~  bind:m  (copy-filed up /comments-held from to)
+  ;<  had-c=?  bind:m  (copy-filed up /comments from to)
+  ;<  *  bind:m  (copy-filed up /comments-held from to)
   ;<  our=@p  bind:m  bowl-our
   ;<  items=(list [id=@ta i=item:ln])  bind:m  notify-items
   =/  moved  (move-items:ln items our (crip (pax-str from)) (crip (pax-str to)))
@@ -12826,8 +12998,8 @@
     ;<  ~  bind:m  (put-file (rf up /notify/items id.i.moved) [/ %noun] i.i.moved)
     $(moved t.moved)
   ;<  ~  bind:m  ?~(moved (pure:m ~) (notify-stamp now))
-  ::  each page's public thread at its new name. The old name's goes with
-  ::  its unpublish in the %del.
+  ::  each page's public thread at its new name, only if comments were copied.
+  ?.  had-c  (pure:m ~)
   ;<  cv=view:nexus  bind:m  (peek:fio (rv up (weld /comments to)) ~)
   ?.  ?=([%ball *] cv)  (pure:m ~)
   =/  pgs=(list path)  (filed-dirs ball.cv ~)
@@ -12847,29 +13019,33 @@
   ?:  =(~ contents.u.fil.b)  kids
   [rel kids]
 ::  +copy-filed: every comment under base/<from> (/comments or
-::  /comments-held) filed again at the same place under base/<to>
+::  /comments-held) filed again at the same place under base/<to>.
+::  Returns & if at least one directory of comments existed and was copied.
 ++  copy-filed
   |=  [up=@ud base=path from=path to=path]
-  =/  m  (fiber:fiber:nexus ,~)
+  =/  m  (fiber:fiber:nexus ,?)
   ^-  form:m
   ;<  cv=view:nexus  bind:m  (peek:fio (rv up (weld base from)) ~)
-  ?.  ?=([%ball *] cv)  (pure:m ~)
+  ?.  ?=([%ball *] cv)  (pure:m |)
   =/  dirs=(list path)  (filed-dirs ball.cv ~)
+  ?~  dirs  (pure:m |)
+  =/  ds=(list path)  dirs
   |-  ^-  form:m
-  ?~  dirs  (pure:m ~)
-  =/  fils  (ball-fils ball.cv i.dirs)
-  =/  ddir=path  :(weld base to i.dirs)
-  ;<  ~  bind:m  (ensure-dirs up base (weld to i.dirs))
+  ?~  ds  (pure:m &)
+  =/  fils  (ball-fils ball.cv i.ds)
+  =/  ddir=path  :(weld base to i.ds)
+  ;<  ~  bind:m  (ensure-dirs up base (weld to i.ds))
   ;<  ~  bind:m
+    =/  nm  (fiber:fiber:nexus ,~)
     =/  fs=(list [id=@ta =sang:tarball])
       (turn ~(tap by fils) |=([id=@ta =sang:tarball *] [id sang]))
-    |-  ^-  form:m
-    ?~  fs  (pure:m ~)
+    |-  ^-  form:nm
+    ?~  fs  (pure:nm ~)
     =/  c=(unit comment:lc)  (mole |.(;;(comment:lc (sang-noun:tarball sang.i.fs))))
     ?~  c  $(fs t.fs)
-    ;<  ~  bind:m  (put-file (rf up ddir id.i.fs) [/lattice %comment] u.c)
+    ;<  ~  bind:nm  (put-file (rf up ddir id.i.fs) [/lattice %comment] u.c)
     $(fs t.fs)
-  $(dirs t.dirs)
+  $(ds t.ds)
 ::  +del-from: %del-from's catch-up, in the writer. Each page under
 ::  /page/<from> whose code is not what the move copied (a save that
 ::  landed after the move read it) is copied to `to` as the move copies
@@ -12901,6 +13077,25 @@
   ;<  ~  bind:m
     (apply-eval root now ?:(pw [%make-marked dst newcode] [%make dst newcode]))
   $(late t.late)
+::  +ball-has-share: whether any page at or under `b` carries a non-private
+::  %share grub. Pure; used to skip +send-public-how and +apply-pub when
+::  deleting or moving strictly private pages.
+++  ball-has-share
+  |=  b=ball:tarball
+  ^-  ?
+  =/  fils  ?~(fil.b ~ contents.u.fil.b)
+  ?:  &((~(has by fils) %code) !?=(%private (fils-share fils)))  &
+  %+  lien  ~(val by dir.b)
+  |=(kb=ball:tarball (ball-has-share kb))
+::  +pub-index-hits: whether /pub/index holds `key` or any page under `key`'s
+::  folder prefix `(snip key)`.
+++  pub-index-hits
+  |=  [ix=pub-index:lp key=path]
+  ^-  ?
+  ?:  (~(has by ix) key)  &
+  =/  pre=path  (snip key)
+  %+  lien  ~(tap in ~(key by ix))
+  |=(k=path =(pre (scag (lent pre) k)))
 ::  +del-in: writer body of %del (tell=&) and %del-from's source removal
 ::  (tell=|). When tell is |, +revoke-folder-grants-in updates weirs without
 ::  sending premature %del notices, because %acl-move-share sends the exact
@@ -12916,33 +13111,33 @@
   ;<  lex=?  bind:m  (peek-exists:fio (rv up ldir))
   ;<  *  bind:m
     ?.  lex  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
-    (cull-soft:io (rv up ldir))
+    (cull-soft:fio (rv up ldir))
   ::  cull-soft on an absent dir veto-crashes the writer (as apply-sub's
-  ::  %unsub-page guards against). No-op a delete of a gone page. Also
-  ::  drop the data road from the public weir so a deleted page leaves no
-  ::  dangling grant.
+  ::  %unsub-page guards against). No-op a delete of a gone page.
   =/  pdir=path  (weld /page pax)
-  ;<  ex=?  bind:m  (peek-exists:fio (rv up pdir))
-  ?.  ex  (pure:m ~)
-  ::  the pages under pax, before anything is touched: unpublishing
-  ::  leaves /page as it is
   ;<  dv=view:nexus  bind:m  (peek:fio (rv up pdir) ~)
+  ?.  ?=([%ball *] dv)
+    ?.  tell  (pure:m ~)
+    (move-grants-in %page pax ~ |)
   =/  rels=(list path)
-    ?.  ?=([%ball *] dv)  ~[/]
     (murn (collect-tree ball.dv ~) |=([p=path page=?] ?:(page `p ~)))
+  =/  has-pub=?  (ball-has-share ball.dv)
   ::  what a folder granted these pages goes with them: a move takes it
   ::  out of the old folder, and their own grants follow (+move-grants-share)
-  ;<  ~  bind:m
-    ?.  ?=([%ball *] dv)  (pure:m ~)
-    (revoke-folder-grants-in %page pax ball.dv tell)
+  ;<  ~  bind:m  (revoke-folder-grants-in %page pax ball.dv tell)
   ::  a folder's delete yields between pages (+tree-yield), so it is
   ::  noted, and a reload mid-way finishes it as the writer starts
   =/  big=?  (gth (lent rels) 1)
   ;<  ~  bind:m  ?.(big (pure:m ~) (job-set `[%del pax]))
-  ::  unpublish FIRST: the vault copy at urb://<name> (and its /pub/index
-  ::  entry) is world-readable and otherwise outlives the page forever.
+  ::  unpublish FIRST when published or shared: the vault copy at urb://<name>
+  ::  (and its /pub/index entry) is world-readable and otherwise outlives the
+  ::  page forever. Skip on private pages with no /pub/index rows so deletes
+  ::  never trigger a bogus +refuse /faults.json write.
+  =/  pkey=path  (pub-path (crip (pax-str pax)))
+  ;<  ix=pub-index:lp  bind:m  (read-pub-index (rf root /pub %index))
   ;<  ~  bind:m
-    (apply-pub root now [%del-page (spat (pub-path (crip (pax-str pax))))])
+    ?.  |(has-pub (pub-index-hits ix pkey))  (pure:m ~)
+    (apply-pub root now [%del-page (spat pkey)])
   ::  cull tombs the CURRENT revision but leaves every stored %firm one.
   ::  Drop them first, for every page under the deleted path.
   ;<  ~  bind:m
@@ -12952,7 +13147,9 @@
     ;<  ~  bind:m  (tree-yield done 2)
     =/  d=path  (weld pdir i.rels)
     ;<  ~  bind:m  (prune-hist (rf up d %code) 0 ~s0)
-    ;<  ~  bind:m  (prune-hist (rf up d %data) 0 ~s0)
+    ;<  ~  bind:m
+      ?.  (~(has by (ball-fils ball.dv i.rels)) %data)  (pure:m ~)
+      (prune-hist (rf up d %data) 0 ~s0)
     $(rels t.rels, done +(done))
   ::  a folder's pages go one at a time, deepest first, so each cull is
   ::  one page's grubs and the ship is answered in between.
@@ -12969,24 +13166,26 @@
     ;<  dx=?  bind:m  (peek-exists:fio d)
     ;<  *  bind:m
       ?.  dx  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
-      (cull-soft:io d)
+      (cull-soft:fio d)
     $(deep t.deep, done +(done))
-  ;<  *  bind:m  (cull-soft:io (rv up pdir))
+  ;<  *  bind:m  (cull-soft:fio (rv up pdir))
   ;<  ~  bind:m  (links-del-tree pax)
   ;<  ~  bind:m  (delta-del-pages (turn rels |=(r=path (weld pax r))))
   ;<  ~  bind:m  (refresh-dir-index-above %page root (snip `path`pax))
-  ;<  ~  bind:m  (send-public-how root)
+  ;<  ~  bind:m  ?.(has-pub (pure:m ~) (send-public-how root))
   ;<  ~  bind:m  ?.(big (pure:m ~) (job-set ~))
   =/  cdir=path  (weld /comments pax)
   ;<  cex=?  bind:m  (peek-exists:fio (rv up cdir))
   ;<  *  bind:m
     ?.  cex  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
-    (cull-soft:io (rv up cdir))
+    (cull-soft:fio (rv up cdir))
   =/  hdir=path  (weld /comments-held pax)
   ;<  hex=?  bind:m  (peek-exists:fio (rv up hdir))
-  ?.  hex  (pure:m ~)
-  ;<  *  bind:m  (cull-soft:io (rv up hdir))
-  (pure:m ~)
+  ;<  *  bind:m
+    ?.  hex  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
+    (cull-soft:fio (rv up hdir))
+  ?.  tell  (pure:m ~)
+  (move-grants-in %page pax ~ |)
 ::  +move-catch-up: the pages under `sdir` (a move's source, /page/<from>)
 ::  whose code is not what `bl` read, and the ball they are in now
 ++  move-catch-up
@@ -13017,6 +13216,11 @@
   ^-  form:m
   ;<  clock=(unit @da)  bind:m  soft-now
   ?~  clock  (pure:m ~)
+  (record-move-at u.clock from to)
+++  record-move-at
+  |=  [now=@da from=path to=path]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
   ;<  log=json  bind:m  (json-at moves-road)
   =/  old=(list json)
     =/  ms=(unit json)  (~(get by (rise-omap log)) 'moves')
@@ -13026,10 +13230,10 @@
     %-  pairs:enjs:format
     :~  ['from' s+(crip (pax-str from))]
         ['to' s+(crip (pax-str to))]
-        ['at_ms' (numb:enjs:format (rise-da-ms u.clock))]
+        ['at_ms' (numb:enjs:format (rise-da-ms now))]
     ==
   ;<  *  bind:m
-    %^  over-as-soft:io  moves-road
+    %^  over-as-soft:fio  moves-road
       :-  [/ %json]
       (pairs:enjs:format ~[['moves' a+(scag 100 `(list json)`[row old])]])
     [/ %json]
@@ -13661,7 +13865,7 @@
 ++  tree-jobs
   |=  act=eval-action:le
   ^-  ?
-  ?=(?(%share-tree %share-dir %del %del-page %del-from %pub-regrow %unpub) -.act)
+  ?=(?(%share-tree %share-dir %del %del-page %del-from %move-finish %pub-regrow %unpub) -.act)
 ::  +job-resume: as the writer starts, run again the whole-tree action a
 ::  reload cut short. Each such action (%share-tree, %del, %pub-regrow,
 ::  %unpub) is idempotent, so finishing it is running it. One the writer
@@ -13820,6 +14024,8 @@
       %gain  `wire.in
       %born  `wire.in
       %pack  `wire.in
+      %peep  `wire.in
+      %held  `wire.in
     ==
   ?=([~ %fio *] w)
 ::  +defer-at: when +defer-drain's timer is set for. Past, so it wakes at
@@ -14891,23 +15097,27 @@
 ::  non-empty entries write, so a folder that already had a name keeps it
 ::  when something is made inside it under the plain slug. Entries past
 ::  the path's length are ignored.
-++  dname-acts-of
+++  dname-pairs-of
   |=  [args=(map @t @t) pax=path]
-  ^-  (list eval-action:le)
-  =/  leaf=(list eval-action:le)
+  ^-  (list [pax=path name=@t])
+  =/  leaf=(list [pax=path name=@t])
     =/  dn=(unit @t)  (~(get by args) 'dname')
     ?~  dn  ~
-    [%dname pax u.dn]~
+    [pax u.dn]~
   =/  ds=(unit @t)  (~(get by args) 'dnames')
   ?~  ds  leaf
   =/  segs=(list @t)  (split-fas u.ds)
   =/  i=@ud  1
-  |-  ^-  (list eval-action:le)
+  |-  ^-  (list [pax=path name=@t])
   ?~  segs  leaf
   ?:  (gth i (lent pax))  leaf
   =/  rest  $(segs t.segs, i +(i))
   ?:  =('' i.segs)  rest
-  [[%dname (scag i pax) i.segs] rest]
+  [[(scag i pax) i.segs] rest]
+++  dname-acts-of
+  |=  [args=(map @t @t) pax=path]
+  ^-  (list eval-action:le)
+  (turn (dname-pairs-of args pax) |=(p=[pax=path name=@t] [%dname pax.p name.p]))
 ::  +key-dname-args: a keyed save's args with only the display names the
 ::  key may write. Each folder ?dnames= would name must pass what a save
 ::  there passes (+dname-ok:ky): the route checked the leaf alone, and
@@ -15146,8 +15356,6 @@
   ;<  kept=(unit @ud)  bind:m
     =/  n  (fiber:fiber:nexus ,(unit @ud))
     ?:  tree  (pure:n ~)
-    ;<  ex=?  bind:n  (peek-exists:fio (rv up (weld /page pax)))
-    ?.  ex  (pure:n ~)
     ;<  dv=view:nexus  bind:n  (peek:fio (rv up (weld /page pax)) ~)
     ?.  ?=([%ball *] dv)  (pure:n ~)
     ;<  lex=?  bind:n  (peek-exists:fio (rv up (weld /links pax)))
@@ -15161,12 +15369,9 @@
       (a-co:co u.kept)  ?:(=(1 u.kept) " page" " pages")
       " under it stay. To delete the folder and all of them, send tree=1 with the delete"
     ==
+  ::  grants are dropped inside %del / %del-page in the same writer step,
+  ::  and +poke-eval already drains tree-jobs (%del / %del-page).
   ;<  ~  bind:m  (poke-eval ?:(tree [%del pax] [%del-page pax]))
-  ::  a name still there is a page that left what was under it: the
-  ::  grants on that page's own grubs go, and the rest stay
-  ;<  left=?  bind:m  (peek-exists:fio (rv up (weld /page pax)))
-  ;<  ~  bind:m  (poke-eval [%acl-move-grants %page pax ~ left])
-  ;<  ~  bind:m  writer-drain
   (pure:m ~)
 ::  +page-gone-kept: how many pages are under a name whose page was
 ::  deleted on its own (`page-gone`, written by %del-page), while that
@@ -15191,12 +15396,12 @@
   ?:  |(=('1' u.v) =('true' u.v))  `&
   ?:  |(=('0' u.v) =('false' u.v))  `|
   ~
-::  +fs-move: move/rename a page or a folder subtree (POST /page-move + lick
-::  %page-move), answering how many pages moved. Display names are the HTTP
-::  route's own (?dname= / ?dnames=).
-++  fs-move
-  |=  [from=@t to=@t]
-  =/  m  (fiber:fiber:nexus ,(each @ud [code=@ud msg=@t]))
+::  +fs-move-ex: move/rename a page or folder subtree, optionally applying
+::  display names, pruning empty source husks, and rewriting incoming links
+::  in the same writer finalization step.
+++  fs-move-ex
+  |=  [from=@t to=@t dacts=(list [pax=path name=@t]) prune=? rewrite=?]
+  =/  m  (fiber:fiber:nexus ,(each [moved=@ud pruned=(list path) rpg=@ud rkn=@ud] [code=@ud msg=@t]))
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
   ?.  &((valid-name from) (valid-name to))  (pure:m |+[400 'bad name'])
@@ -15205,33 +15410,34 @@
   =/  pt=path  (pax-of to)
   ?:  &((gth (lent pt) (lent pf)) =(pf `path`(scag (lent pf) `path`pt)))
     (pure:m |+[400 'cannot move under itself'])
-  ::  the same move, left part way (a reload ended its request, which
-  ::  then answered 503): its destination is its own half-made copy, so
-  ::  it is finished, never refused as a clobber. Every step of
-  ::  +move-pages lands the same way twice, and the source goes last.
-  ::  Only while the note is fresh (+move-resumes:ls): an old one is a
-  ::  leftover, and the move is checked as a new one.
   ;<  job=(unit [from=path to=path at=@da])  bind:m  move-job-at
   ;<  now=@da  bind:m  bowl-now
   ?:  (move-resumes:ls job pf pt now move-job-ttl)
-    ;<  n=(unit @ud)  bind:m  (move-run pf pt)
-    (pure:m &+(fall n 0))
-  ::  never clobber: a collision replaced the destination silently (and
-  ::  prune-hist's coalesce window could make it unrecoverable). /know-move
-  ::  has refused this from the start; pages get the same 409.
+    ;<  r=(unit [moved=@ud pruned=(list path) rpg=@ud rkn=@ud])  bind:m
+      (move-pages-in pf pt now & dacts prune rewrite)
+    (pure:m &+(fall r [0 ~ 0 0]))
+  ::  never clobber: a page dir or folder at /page/<pt>, or a link at /links/<pt>
   =/  dbase=path  (weld /page pt)
-  ;<  dpg=?  bind:m  (peek-exists:fio (rf up dbase %code))
-  ?:  dpg  (pure:m |+[409 'destination exists'])
-  ::  a folder, or a link (under /links)
   ;<  ddr=?  bind:m  (peek-exists:fio (rv up dbase))
   ?:  ddr  (pure:m |+[409 'destination exists'])
   ;<  dlk=?  bind:m  (peek-exists:fio (link-road up pt))
   ?:  dlk  (pure:m |+[409 'destination exists'])
   ;<  la=(unit path)  bind:m  (link-above pt)
   ?^  la  (pure:m |+[409 (link-above-msg u.la)])
-  ;<  n=(unit @ud)  bind:m  (move-run pf pt)
-  ?~  n  (pure:m |+[404 'no such page or folder'])
-  (pure:m &+u.n)
+  ;<  r=(unit [moved=@ud pruned=(list path) rpg=@ud rkn=@ud])  bind:m
+    (move-pages-in pf pt now | dacts prune rewrite)
+  ?~  r  (pure:m |+[404 'no such page or folder'])
+  (pure:m &+u.r)
+::  +fs-move: move/rename a page or a folder subtree, answering how many
+::  pages moved. Thin wrapper over +fs-move-ex.
+++  fs-move
+  |=  [from=@t to=@t]
+  =/  m  (fiber:fiber:nexus ,(each @ud [code=@ud msg=@t]))
+  ^-  form:m
+  ;<  r=(each [moved=@ud pruned=(list path) rpg=@ud rkn=@ud] [code=@ud msg=@t])  bind:m
+    (fs-move-ex from to ~ | |)
+  ?:  ?=(%| -.r)  (pure:m |+p.r)
+  (pure:m &+moved.p.r)
 ::  +prune-husks: after a move that put a whole path under a new one
 ::  (+move-husks:ls), delete each folder above the source that it left an
 ::  empty shell, from the deepest up, stopping at the first that still
@@ -15248,14 +15454,12 @@
   ?:  =(~ todo)  (pure:m ~)
   ;<  up=@ud  bind:m  nexus-up
   ;<  ~  bind:m  (poke-eval [%prune-husks pf pt])
-  ;<  ~  bind:m  writer-drain
+  ;<  ~  bind:m  writer-sync
   =|  done=(list path)
   |-  ^-  form:m
   ?~  todo  (pure:m (flop done))
   ;<  ex=?  bind:m  (peek-exists:fio (rv up (weld /page i.todo)))
   ?:  ex  (pure:m (flop done))
-  ;<  ~  bind:m  (poke-eval [%acl-move-grants %page i.todo ~ |])
-  ;<  ~  bind:m  writer-drain
   $(todo t.todo, done [i.todo done])
 ::  +prune-husks-in: %prune-husks, in the writer: +prune-husks's check
 ::  and delete of each folder, as one step
@@ -15290,18 +15494,7 @@
 ::  finish it, and what +move-guard refuses saves into its source by.
 ++  move-run
   |=  [pf=path pt=path]
-  =/  m  (fiber:fiber:nexus ,(unit @ud))
-  ^-  form:m
-  ;<  now=@da  bind:m  bowl-now
-  ;<  ~  bind:m  (move-job-set `[pf pt now])
-  ;<  n=(unit @ud)  bind:m  (move-pages pf pt)
-  ::  cleared only while it is still this move's: a second move that
-  ::  started meanwhile keeps its note (and its guard)
-  ;<  job=(unit [from=path to=path at=@da])  bind:m  move-job-at
-  ;<  ~  bind:m
-    ?.  =(job `[pf pt now])  (pure:(fiber:fiber:nexus ,~) ~)
-    (move-job-set ~)
-  (pure:m n)
+  (move-pages pf pt)
 ::  +fs-op: the shared request dispatcher. `path`'s last segment selects the op.
 ::  `query` is "k=v&k=v" (raw, page names are @ta so need no url-decode). Returns
 ::  [status body], for the lick port to spit, and for the HTTP routes to send.
@@ -15357,15 +15550,15 @@
     =/  to=(unit @t)    (~(get by q) 'to')
     ?~  from  (pure:m [400 'missing from'])
     ?~  to    (pure:m [400 'missing to'])
-    ;<  r=(each @ud [code=@ud msg=@t])  bind:m  (fs-move u.from u.to)
+    ;<  r=(each [moved=@ud pruned=(list ^path) rpg=@ud rkn=@ud] [code=@ud msg=@t])  bind:m
+      (fs-move-ex u.from u.to ~ | &)
     ?:  ?=(%| -.r)  (pure:m p.r)
-    ;<  [rpg=@ud rkn=@ud]  bind:m  (rewrite-moved-links (pax-of u.from) (pax-of u.to))
     %-  pure:m
     :-  200
     %-  en:json:html
     %-  pairs:enjs:format
-    :~  ['moved' (numb:enjs:format p.r)]
-        ['rewritten' (pairs:enjs:format ~[['pages' (numb:enjs:format rpg)] ['memories' (numb:enjs:format rkn)]])]
+    :~  ['moved' (numb:enjs:format moved.p.r)]
+        ['rewritten' (pairs:enjs:format ~[['pages' (numb:enjs:format rpg.p.r)] ['memories' (numb:enjs:format rkn.p.r)]])]
     ==
   ==
 ::  +prose-link-builders: page builders whose body is prose where incoming
@@ -15378,15 +15571,11 @@
   =/  m  (fiber:fiber:nexus ,[pages=@ud memories=@ud])
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
-  ;<  nw=wire  bind:m  (nonce:io /mw)
-  =/  rid=@ta  (rear nw)
+  ;<  now=@da  bind:m  bowl-now
+  =/  rid=@ta  (scot %uv (sham [from to now]))
   ;<  ~  bind:m  (poke-eval [%rewrite-links rid from to])
-  ;<  ~  bind:m  writer-drain
-  =/  rr=road:tarball  (rf up /move-rewrite rid)
-  ;<  v=view:nexus  bind:m  (peek:fio rr ~)
-  ;<  *  bind:m  (cull-soft:io rr)
-  ?.  ?=([%file *] v)  (pure:m [0 0])
-  (pure:m (fall (mole |.(;;([@ud @ud] (sang-noun:tarball sang.v)))) [0 0]))
+  ;<  ~  bind:m  writer-sync
+  (read-rewrite-res up rid)
 ::  +link-matches-prefix: true if normalized link target `tgt` equals `fstr`
 ::  or sits under `fsl` (`from/`).
 ++  link-matches-prefix
@@ -15475,6 +15664,7 @@
     ;<  ~  bind:m  (terms-sync root kacts)
     ;<  ~  bind:m  (links-sync-know kacts)
     (delta-sync-know kacts)
+  ?:  &(=(0 pg-cnt) =(0 kn-cnt))  (pure:m ~)
   (put-file (rf up /move-rewrite rid) [/ %noun] [pg-cnt kn-cnt])
 ::  +sweep-dir: delete every direct file inside `dir` at fiber startup so
 ::  ephemeral request/response markers never leak across crashes or reloads.
@@ -17181,62 +17371,44 @@
 ::  folder, so a road on that folder, or on anything in it, stays. Soft:
 ::  a refused usergroup road leaves the grants as they were, and the move
 ::  or delete stands.
-::  +move-grants-rewrite: rewrite every usergroup weir road on `from` (or
-::  under it when own is |) to `to`, or drop it when `to` is ~. Also keeps
-::  /code-named.json aligned for page moves and deletes.
-++  move-grants-rewrite
-  |=  [sk=share-kind:ls from=path to=(unit path) own=?]
+::  +road-under-grant: whether a weir road targets `old` (or anything under it
+::  when `own` is |). Pure helper shared by +weirs-hit-under and
+::  +move-grants-rewrite-with.
+++  road-under-grant
+  |=  [sk=share-kind:ls old=path own=? r=road:tarball]
+  ^-  ?
+  =/  n=@ud  (lent old)
+  ?+  r  |
+    [%& %| *]  &(!own =(old (scag n p.p.r)))
+      [%& %& *]
+    ?.  own  =(old (scag n path.p.p.r))
+    &(=(old path.p.p.r) (lien ?-(sk %page page-own-grubs, %know know-own-grubs) |=(g=@ta =(g name.p.p.r))))
+  ==
+::  +weirs-hit-under: pure check of whether any group weir in `ug` carries a
+::  road matching `from`. Lets deletes skip +holds-now twice when no group
+::  holds anything at or under `from`.
+++  weirs-hit-under
+  |=  [sb=path sk=share-kind:ls from=path own=? ug=ball:tarball]
+  ^-  ?
+  =/  old=path  (weld sb (weld (kind-root:ls sk) from))
+  %+  lien  (all-groups / ug)
+  |=  [rel=path gb=ball:tarball]
+  =/  fils  ?~(fil.gb ~ contents.u.fil.gb)
+  =/  hw  (~(get by fils) %'how.weir')
+  ?~  hw  |
+  =/  w=(unit weir:nexus)
+    (mole |.(;;(weir:nexus (sang-noun:tarball sang.u.hw))))
+  ?~  w  |
+  ?|  (lien ~(tap in make.u.w) |=(r=road:tarball (road-under-grant sk old own r)))
+      (lien ~(tap in peek.u.w) |=(r=road:tarball (road-under-grant sk old own r)))
+  ==
+::  +prune-code-named: update /code-named.json after a page move or delete.
+++  prune-code-named
+  |=  [sb=path from=path to=(unit path) own=?]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
-  ;<  sb=path  bind:m  self-base
-  =/  old=path  (weld sb (weld (kind-root:ls sk) from))
+  =/  old=path  (weld sb (weld (kind-root:ls %page) from))
   =/  n=@ud  (lent old)
-  ::  dir roads and file roads alike (a page grant is a file road on its
-  ::  code grub, +share-file)
-  ::  with `own`, the page's own grubs only (+page-own-grubs): its dir is
-  ::  a folder now, and the roads on the folder's grubs (its index) stay
-  =/  under
-    |=  r=road:tarball
-    ?+  r  |
-      [%& %| *]  &(!own =(old (scag n p.p.r)))
-        [%& %& *]
-      ?.  own  =(old (scag n path.p.p.r))
-      &(=(old path.p.p.r) (lien ?-(sk %page page-own-grubs, %know know-own-grubs) |=(g=@ta =(g name.p.p.r))))
-    ==
-  =/  re
-    |=  rs=(set road:tarball)
-    ^-  (set road:tarball)
-    ?~  to  (~(gas in *(set road:tarball)) (skip ~(tap in rs) under))
-    =/  new=path  (weld sb (weld (kind-root:ls sk) u.to))
-    %-  ~(run in rs)
-    |=  r=road:tarball
-    ?.  (under r)  r
-    ?+  r  r
-      [%& %| *]  [%& %| (weld new (slag n p.p.r))]
-      [%& %& *]  [%& %& (weld new (slag n path.p.p.r)) name.p.p.r]
-    ==
-  ::  one SOFT deep read of every group. The usergroup read is optional
-  ::  (weir.json), and this runs on every move and delete: a hard peek
-  ::  there would park each one on an install that refused it.
-  ;<  ub=path  bind:m  ug-dir
-  ;<  vw=(unit view:nexus)  bind:m  (peek-soft:io [%& %| ub] ~)
-  ;<  ~  bind:m
-    ?.  ?=([~ %ball *] vw)  (pure:m ~)
-    =/  gs=(list [rel=path gb=ball:tarball])  (all-groups / ball.u.vw)
-    |-  ^-  form:m
-    ?~  gs  (pure:m ~)
-    =/  fils  ?~(fil.gb.i.gs ~ contents.u.fil.gb.i.gs)
-    =/  hw  (~(get by fils) %'how.weir')
-    =/  w=(unit weir:nexus)
-      ?~  hw  ~
-      (mole |.(;;(weir:nexus (sang-noun:tarball sang.u.hw))))
-    ?~  w  $(gs t.gs)
-    =/  nw=weir:nexus  [(re make.u.w) poke.u.w (re peek.u.w)]
-    ?:  =(nw u.w)  $(gs t.gs)
-    ;<  *  bind:m
-      (ug-over [%& %& (weld ub rel.i.gs) %'how.weir'] [[/ %weir] nw])
-    $(gs t.gs)
-  ?.  ?=(%page sk)  (pure:m ~)
   ;<  cns=(map @t (set path))  bind:m  read-code-named
   =/  cl=(list [g=@t ps=(set path)])  ~(tap by cns)
   |-  ^-  form:m
@@ -17247,7 +17419,7 @@
     =(old (scag n p))
   =/  nps=(set path)
     ?~  to  (~(gas in *(set path)) (skip ~(tap in ps.i.cl) hit))
-    =/  new=path  (weld sb (weld (kind-root:ls sk) u.to))
+    =/  new=path  (weld sb (weld (kind-root:ls %page) u.to))
     %-  ~(run in ps.i.cl)
     |=  p=path
     ?.  (hit p)  p
@@ -17255,8 +17427,74 @@
   ?:  =(nps ps.i.cl)  $(cl t.cl)
   ;<  ~  bind:m  (put-code-named g.i.cl nps)
   $(cl t.cl)
+::  +move-grants-rewrite-with: rewrite matching usergroup weirs using an
+::  already-peeked `sb` and `ug` ball, returning whether any weir changed.
+++  move-grants-rewrite-with
+  |=  [sb=path sk=share-kind:ls from=path to=(unit path) own=? ug=(unit ball:tarball)]
+  =/  m  (fiber:fiber:nexus ,?)
+  ^-  form:m
+  =/  old=path  (weld sb (weld (kind-root:ls sk) from))
+  =/  n=@ud  (lent old)
+  =/  ub=path  (weld sb /ug)
+  =/  re
+    |=  rs=(set road:tarball)
+    ^-  (set road:tarball)
+    ?~  to
+      %-  ~(gas in *(set road:tarball))
+      (skip ~(tap in rs) |=(r=road:tarball (road-under-grant sk old own r)))
+    =/  new=path  (weld sb (weld (kind-root:ls sk) u.to))
+    %-  ~(run in rs)
+    |=  r=road:tarball
+    ?.  (road-under-grant sk old own r)  r
+    ?+  r  r
+      [%& %| *]  [%& %| (weld new (slag n p.p.r))]
+      [%& %& *]  [%& %& (weld new (slag n path.p.p.r)) name.p.p.r]
+    ==
+  ;<  changed=?  bind:m
+    =/  cm  (fiber:fiber:nexus ,?)
+    ?~  ug  (pure:cm |)
+    =/  gs=(list [rel=path gb=ball:tarball])  (all-groups / u.ug)
+    =|  chg=?
+    |-  ^-  form:cm
+    ?~  gs  (pure:cm chg)
+    =/  fils  ?~(fil.gb.i.gs ~ contents.u.fil.gb.i.gs)
+    =/  hw  (~(get by fils) %'how.weir')
+    =/  w=(unit weir:nexus)
+      ?~  hw  ~
+      (mole |.(;;(weir:nexus (sang-noun:tarball sang.u.hw))))
+    ?~  w  $(gs t.gs)
+    =/  nw=weir:nexus  [(re make.u.w) poke.u.w (re peek.u.w)]
+    ?:  =(nw u.w)  $(gs t.gs)
+    ;<  *  bind:cm
+      (ug-over [%& %& (weld ub rel.i.gs) %'how.weir'] [[/ %weir] nw])
+    $(gs t.gs, chg &)
+  ;<  ~  bind:m
+    ?.  ?=(%page sk)  (pure:(fiber:fiber:nexus ,~) ~)
+    (prune-code-named sb from to own)
+  (pure:m changed)
+::  +move-grants-rewrite-ex: peek `sb` and `ug` once, rewrite matching weirs,
+::  and return whether any weir changed along with the peeked `sb` and `ug`.
+++  move-grants-rewrite-ex
+  |=  [sk=share-kind:ls from=path to=(unit path) own=?]
+  =/  m  (fiber:fiber:nexus ,[changed=? sb=path ug=(unit ball:tarball)])
+  ^-  form:m
+  ;<  sb=path  bind:m  self-base
+  ;<  vw=(unit view:nexus)  bind:m  (peek-soft:fio [%& %| (weld sb /ug)] ~)
+  =/  ug=(unit ball:tarball)  ?:(?=([~ %ball *] vw) `ball.u.vw ~)
+  ;<  changed=?  bind:m  (move-grants-rewrite-with sb sk from to own ug)
+  (pure:m [changed sb ug])
+::  +move-grants-rewrite: rewrite every usergroup weir road on `from` (or
+::  under it when own is |) to `to`, or drop it when `to` is ~. Also keeps
+::  /code-named.json aligned for page moves and deletes.
+++  move-grants-rewrite
+  |=  [sk=share-kind:ls from=path to=(unit path) own=?]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  *  bind:m  (move-grants-rewrite-ex sk from to own)
+  (pure:m ~)
 ::  +move-grants-in: grants follow a page or drop on delete, notifying
-::  recipients of any resulting revoke or move.
+::  recipients of any resulting revoke or move. When deleting and no group
+::  weir references `from`, skips +holds-now completely.
 ++  move-grants-in
   |=  [sk=share-kind:ls from=path to=(unit path) own=?]
   =/  m  (fiber:fiber:nexus ,~)
@@ -17264,23 +17502,39 @@
   ?^  to
     ;<  pre=holds:ls  bind:m  (raw-holds-under sk from)
     (move-grants-share sk from u.to pre own)
-  ;<  h0=holds:ls  bind:m  holds-now
-  ;<  ~  bind:m  (move-grants-rewrite sk from ~ own)
+  ;<  sb=path  bind:m  self-base
+  ;<  vw=(unit view:nexus)  bind:m  (peek-soft:fio [%& %| (weld sb /ug)] ~)
+  ?.  ?=([~ %ball *] vw)
+    ?.  ?=(%page sk)  (pure:m ~)
+    (prune-code-named sb from ~ own)
+  ?.  (weirs-hit-under sb sk from own ball.u.vw)
+    ?.  ?=(%page sk)  (pure:m ~)
+    (prune-code-named sb from ~ own)
+  ;<  h0=holds:ls  bind:m  (holds-now-in sb ball.u.vw)
+  ;<  *  bind:m  (move-grants-rewrite-with sb sk from ~ own `ball.u.vw)
   ;<  h1=holds:ls  bind:m  holds-now
   (tell-holds-do h0 h1)
 ::  +move-grants-share: move grants from `from` to `to` and notify every
 ::  recipient using pre-move raw holds `pre` captured before page copies
-::  and source deletion mutated weirs.
+::  and source deletion mutated weirs. Reuses the peeked `ug` ball when no
+::  weirs changed and skips +holds-now when neither `from` nor `to` has holds.
 ++  move-grants-share
   |=  [sk=share-kind:ls from=path to=path pre=holds:ls own=?]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
-  ;<  ~  bind:m  (move-grants-rewrite sk from `to own)
-  ;<  sb=path  bind:m  self-base
+  ;<  [changed=? sb=path ug=(unit ball:tarball)]  bind:m
+    (move-grants-rewrite-ex sk from `to own)
   =/  old-pre=path  (weld sb (weld (kind-root:ls sk) from))
   =/  new-pre=path  (weld sb (weld (kind-root:ls sk) to))
-  ;<  post=holds:ls  bind:m  (raw-holds-under sk to)
-  ;<  h1=holds:ls  bind:m  holds-now
+  ;<  post=holds:ls  bind:m
+    ?:  changed  (raw-holds-under sk to)
+    ?~  ug  (pure:(fiber:fiber:nexus ,holds:ls) ~)
+    (holds-raw-in sb u.ug `new-pre)
+  ?:  &(=(~ pre) =(~ post))  (pure:m ~)
+  ;<  h1=holds:ls  bind:m
+    ?:  changed  holds-now
+    ?~  ug  (pure:(fiber:fiber:nexus ,holds:ls) ~)
+    (holds-now-in sb u.ug)
   =/  res  (holds-moves:ls pre post h1 old-pre new-pre)
   (share-move-tell-do mov.res add.res del.res)
 ::  +ug-refused: the answer when lattice may not write usergroups.
@@ -26795,10 +27049,14 @@
   |=  [sk=share-kind:ls pax=path bl=ball:tarball tell=?]
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
-  ;<  sb=path  bind:m  self-base
   =/  rels=(list path)
     :-  `path`~
     (murn (collect-tree-of sk bl ~) |=([p=path page=?] ?:(page `p ~)))
+  ::  fast path: if no node in `bl` carries a `grant-via` grub, skip self-base
+  ::  and the grant-revocation loop completely.
+  ?.  (lien rels |=(r=path ?=(^ (fils-vias sk (ball-fils bl r) ~))))
+    (pure:m ~)
+  ;<  sb=path  bind:m  self-base
   ;<  dels=(list [g=@t p=path])  bind:m
     =/  dm  (fiber:fiber:nexus ,(list [g=@t p=path]))
     =|  acc=(list [g=@t p=path])
@@ -27489,25 +27747,48 @@
     (pure:m ~)
   ;<  ~  bind:m  (sleep-draining u.w)
   $(tries +(tries))
-::  +holds-raw-all: like +holds-now, without +holds-trim: every ship's full
-::  raw map of granted paths and folder indexes.
-++  holds-raw-all
+::  +holds-raw-in: compute raw holds from an already-peeked `sb` and `ug` ball.
+::  When `scope` is set (`pref`), only inspects memory keys, directory roads,
+::  and dir-index roads that can produce paths strictly under `pref`, matching
+::  `(holds-under:ls holds-raw-all pref)` without scanning unrelated shares.
+++  holds-raw-in
+  |=  [sb=path ug=ball:tarball scope=(unit path)]
   =/  m  (fiber:fiber:nexus ,holds:ls)
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
-  ;<  sb=path  bind:m  self-base
-  ;<  ub=path  bind:m  ug-dir
-  ;<  vw=(unit view:nexus)  bind:m  (peek-soft:io [%& %| ub] ~)
-  ?.  ?=([~ %ball *] vw)  (pure:m ~)
   =/  ours  |=(p=path ?=(^ (kind-rel:ls sb p)))
-  =/  gs=(list [g=@t who=(set @p) w=weir:nexus])  (ug-groups ball.u.vw)
+  =/  in-scope
+    |=  p=path
+    ^-  ?
+    ?~  scope  &
+    =/  pn=@ud  (lent u.scope)
+    &((gte (lent p) pn) =(u.scope (scag pn p)))
+  =/  overlaps
+    |=  p=path
+    ^-  ?
+    ?~  scope  &
+    ?:  (in-scope p)  &
+    =/  ln=@ud  (lent p)
+    &((lth ln (lent u.scope)) =(p (scag ln u.scope)))
+  =/  target-of
+    |=  d=path
+    ^-  path
+    ?~  scope  d
+    ?:  (in-scope d)  d
+    u.scope
+  =/  gs=(list [g=@t who=(set @p) w=weir:nexus])  (ug-groups ug)
   =/  keys=(list path)
     %~  tap  in
     %-  ~(gas in *(set path))
     %-  zing
     %+  turn  gs
     |=  [* * w=weir:nexus]
-    (murn ~(tap in peek.w) |=(r=road:tarball (entry-key sb r)))
+    %+  murn  ~(tap in peek.w)
+    |=  r=road:tarball
+    =/  k=(unit path)  (entry-key sb r)
+    ?~  k  ~
+    ?.  (in-scope (weld sb (weld (kind-root:ls %know) u.k)))  ~
+    k
   =|  kown=(map path (map @t @t))
   =|  kfold=(map path (map @t @t))
   =|  done=@ud
@@ -27527,6 +27808,7 @@
     =/  k=(unit path)  (entry-key sb r)
     ?~  k  ~
     ?.  ?=([%& %& *] r)  ~
+    ?.  (in-scope path.p.p.r)  ~
     =/  own=@t  (~(gut by (~(gut by kown) u.k ~)) g '')
     =/  fold=@t  (~(gut by (~(gut by kfold) u.k ~)) g '')
     ?.  =('edit' (mode-max:ls own fold))  ~
@@ -27538,7 +27820,9 @@
     %+  turn  gs
     |=  [* * w=weir:nexus]
     %+  murn  ~(tap in (~(uni in peek.w) make.w))
-    |=(r=road:tarball ?.(&(?=([%& %| *] r) (ours p.p.r)) ~ `p.p.r))
+    |=  r=road:tarball
+    ?.  &(?=([%& %| *] r) (ours p.p.r) (overlaps p.p.r))  ~
+    `(target-of p.p.r)
   =|  under=(map path (list path))
   |-  ^-  form:m
   ?^  dirs
@@ -27559,6 +27843,7 @@
     =/  kr  (kind-rel:ls sb path.p.p.r)
     ?~  kr  ~
     ?~  rel.u.kr  ~
+    ?.  (in-scope path.p.p.r)  ~
     `path.p.p.r
   =/  ixs=(list path)
     %~  tap  in
@@ -27583,6 +27868,7 @@
       =/  kr  (kind-rel:ls sb p.p.r)
       ?~  kr  ~
       ?~  rel.u.kr  ~
+      ?.  (in-scope p.p.r)  ~
       `[(snoc p.p.r %'dir-index') ?:((~(has in make.w) r) 'edit' 'read')]
     %+  murn  ~(tap in peek.w)
     |=  r=road:tarball
@@ -27600,26 +27886,49 @@
     |=  r=road:tarball
     ^-  (list path)
     ?+  r  ~
-      [%& %| *]  (~(gut by under) p.p.r ~)
+        [%& %| *]
+      ?.  (overlaps p.p.r)  ~
+      (~(gut by under) (target-of p.p.r) ~)
         [%& %& *]
+      ?.  (in-scope path.p.p.r)  ~
       =/  kr  (kind-rel:ls sb path.p.p.r)
       ?~  kr  ~
       ?.  =((kind-leaf:ls sk.u.kr) name.p.p.r)  ~
       ~[(snoc path.p.p.r (kind-leaf:ls sk.u.kr))]
     ==
+  =/  raw=holds:ls
+    %-  raw-holds-of:ls
+    %+  turn  gs
+    |=  [g=@t who=(set @p) w=weir:nexus]
+    [who (pages peek.w) (~(uni in (pages make.w)) (know-edit g w)) (whole g w)]
   %-  pure:m
-  %-  raw-holds-of:ls
-  %+  turn  gs
-  |=  [g=@t who=(set @p) w=weir:nexus]
-  [who (pages peek.w) (~(uni in (pages make.w)) (know-edit g w)) (whole g w)]
+  ?~  scope  raw
+  (holds-under:ls raw u.scope)
+::  +holds-raw-all: like +holds-now, without +holds-trim: every ship's full
+::  raw map of granted paths and folder indexes.
+++  holds-raw-all
+  =/  m  (fiber:fiber:nexus ,holds:ls)
+  ^-  form:m
+  ;<  sb=path  bind:m  self-base
+  ;<  vw=(unit view:nexus)  bind:m  (peek-soft:fio [%& %| (weld sb /ug)] ~)
+  ?.  ?=([~ %ball *] vw)  (pure:m ~)
+  (holds-raw-in sb ball.u.vw ~)
+::  +holds-now-in: trimmed holds from an already-peeked `sb` and `ug` ball.
+++  holds-now-in
+  |=  [sb=path ug=ball:tarball]
+  =/  m  (fiber:fiber:nexus ,holds:ls)
+  ^-  form:m
+  ;<  raw=holds:ls  bind:m  (holds-raw-in sb ug ~)
+  (pure:m (~(run by raw) holds-trim:ls))
 ::  +raw-holds-under: every ship's raw holds strictly under `sk`'s `rel`.
 ++  raw-holds-under
   |=  [sk=share-kind:ls rel=path]
   =/  m  (fiber:fiber:nexus ,holds:ls)
   ^-  form:m
   ;<  sb=path  bind:m  self-base
-  ;<  raw=holds:ls  bind:m  holds-raw-all
-  (pure:m (holds-under:ls raw (weld sb (weld (kind-root:ls sk) rel))))
+  ;<  vw=(unit view:nexus)  bind:m  (peek-soft:fio [%& %| (weld sb /ug)] ~)
+  ?.  ?=([~ %ball *] vw)  (pure:m ~)
+  (holds-raw-in sb ball.u.vw `(weld sb (weld (kind-root:ls sk) rel)))
 ::  +holds-now: which ship reads which of our pages and folders
 ::  (+holds:ls), from every group (+all-groups), as a page road, a folder
 ::  road or a folder's index road.
@@ -29931,6 +30240,69 @@
       ?.  =(wire wire.u.in)  [%skip ~]
       ?~  err.u.in  [%done ~]
       [%fail %cull-failed >road< u.err.u.in]
+    ==
+  ++  cull-soft
+    |=  =road:tarball
+    =/  m  (fiber:fiber:nexus ,(unit tang))
+    ^-  form:m
+    =/  =wire  (fw %cull-soft road)
+    ;<  ~  bind:m  (send-dart:io %node wire road %cull ~)
+    |=  input:fiber:nexus
+    :+  ~  q.state
+    ?+  in  [%skip ~]
+        ~  [%wait ~]
+        [~ %veto %node *]
+      ?.(=(wire wire.dart.u.in) [%skip ~] [%done `(veto-error:io dart.u.in)])
+        [~ %gone * *]
+      ?.  =(wire wire.u.in)  [%skip ~]
+      [%done err.u.in]
+    ==
+  ++  over-as-soft
+    |=  [=road:tarball =bask:tarball =blot:tarball]
+    =/  m  (fiber:fiber:nexus ,(unit tang))
+    ^-  form:m
+    =/  =wire  (fw %over-as-soft road bask blot)
+    ;<  ~  bind:m  (send-dart:io %node wire road %make %.y %.n |+[bask `blot])
+    |=  input:fiber:nexus
+    :+  ~  q.state
+    ?+  in  [%skip ~]
+        ~  [%wait ~]
+        [~ %veto %node *]
+      ?.(=(wire wire.dart.u.in) [%skip ~] [%done `(veto-error:io dart.u.in)])
+        [~ %made * *]
+      ?.  =(wire wire.u.in)  [%skip ~]
+      [%done err.u.in]
+    ==
+  ++  tag
+    |=  [=road:tarball cas=(unit case:nexus) tags=(set @t)]
+    =/  m  (fiber:fiber:nexus ,~)
+    ^-  form:m
+    =/  =wire  (fw %tag road cas tags)
+    ;<  ~  bind:m  (send-dart:io %node wire road %tags cas tags)
+    |=  input:fiber:nexus
+    :+  ~  q.state
+    ?+  in  [%skip ~]
+        ~  [%wait ~]
+        [~ %veto *]  [%fail (veto-error:io dart.u.in)]
+        [~ %held * *]
+      ?.  =(wire wire.u.in)  [%skip ~]
+      ?~  err.u.in  [%done ~]
+      [%fail %held-failed u.err.u.in]
+    ==
+  ++  peep
+    |=  [=road:tarball =find:nexus]
+    =/  m  (fiber:fiber:nexus ,(each (list [=cass:clay =sage:tarball]) tang))
+    ^-  form:m
+    =/  =wire  (fw %peep road find)
+    ;<  ~  bind:m  (send-dart:io %node wire road %peep find)
+    |=  input:fiber:nexus
+    :+  ~  q.state
+    ?+  in  [%skip ~]
+        ~  [%wait ~]
+        [~ %veto *]  [%fail (veto-error:io dart.u.in)]
+        [~ %peep * *]
+      ?.  =(wire wire.u.in)  [%skip ~]
+      [%done res.u.in]
     ==
   --
 ::  +put-file: create-or-overwrite a grub (over = %make force=%.y).

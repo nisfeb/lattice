@@ -1373,7 +1373,7 @@ enum Op {
     Linked(String, String),
     Unlinked(String),
     Created(String, Vec<(String, String)>),
-    Renamed(String, String, Vec<(String, String)>, Vec<String>),
+    Renamed(String, String, Vec<(String, String)>, Vec<String>, Option<u64>),
     /// A move timed out waiting for the ship's answer: keep `(from, to)` so the next tree reload
     /// remaps open pages, tabs, folders, and waiting saves if the move landed on the ship.
     MoveTimedOut(String, String),
@@ -2219,6 +2219,8 @@ struct ShipSession {
     /// The deletes and moves made with the ship away, waiting in the order they were made.
     ops: Vec<api::QueuedOp>,
     next_sync: f64,
+    /// Suppress beacon tree/know refetch echo until this app-clock timestamp after a local delete/rename.
+    op_echo_until: f64,
     page_req: Latest<Result<Page, String>>,
     save_req: Latest<Result<Page, String>>,
     /// The read of a moved page's revision, when the tree has not said it in time (`poll`).
@@ -2632,6 +2634,7 @@ impl Default for ShipSession {
             drain_req: inturn::InTurn::default(),
             ops: Vec::new(),
             next_sync: 0.0,
+            op_echo_until: 0.0,
             page_req: Latest::default(),
             save_req: Latest::default(),
             rev_req: Latest::default(),
@@ -4560,7 +4563,7 @@ fn confirm(s: &mut App) {
         Prompt::NewFolder(_) if s.memory => return,
         Prompt::NewFolder(_) if rn.name.is_empty() => return,
         Prompt::NewFolder(_) => Op::FolderMade(rn.name.clone(), shown),
-        Prompt::Rename(from, _) if rn.name != from || (!s.memory && !same_dnames(&s.dnames, &from, &rn)) => Op::Renamed(from, rn.name.clone(), shown, Vec::new()),
+        Prompt::Rename(from, _) if rn.name != from || (!s.memory && !same_dnames(&s.dnames, &from, &rn)) => Op::Renamed(from, rn.name.clone(), shown, Vec::new(), None),
         Prompt::Delete(name) => Op::Deleted(name),
         _ => return,
     };
@@ -4585,7 +4588,7 @@ fn confirm(s: &mut App) {
         let kept = change_waiting(s, |ops, saves| match (&op, &made) {
             (_, Some(made)) => api::enqueue_named(saves, made, None, true, 0, rn.dname.clone(), rn.dnames.clone()),
             (Op::FolderMade(n, _), _) => api::enqueue_op(ops, saves, api::QueuedOp::NewFolder { path: n.clone(), dname: rn.dname.clone(), dnames: rn.dnames.clone() }),
-            (Op::Renamed(a, b, _, _), _) => api::enqueue_op(ops, saves, api::QueuedOp::Move { from: a.clone(), to: b.clone(), dname: rn.dname.clone(), dnames: rn.dnames.clone() }),
+            (Op::Renamed(a, b, _, _, _), _) => api::enqueue_op(ops, saves, api::QueuedOp::Move { from: a.clone(), to: b.clone(), dname: rn.dname.clone(), dnames: rn.dnames.clone() }),
             (Op::Deleted(n), _) => api::enqueue_op(ops, saves, if page { api::QueuedOp::DelPage(n.clone()) } else { api::QueuedOp::Del(n.clone()) }),
             _ => unreachable!("matched above"),
         });
@@ -4604,18 +4607,18 @@ fn confirm(s: &mut App) {
     let page = matches!(&op, Op::Deleted(n) if s.names.contains(n));
     match s.conn.clone() {
         Some(c) => {
-            if let Op::Renamed(a, b, _, _) = &op {
+            if let Op::Renamed(a, b, _, _, _) = &op {
                 s.note = format!("moving {a} to {b}\u{2026}");
             }
             s.op_req.request((c, op), move |(c, op)| {
                 match &op {
                     Op::Created(n, _) if memory => c.know_save(&format!("/{n}"), &format!("{}\n", n.rsplit('/').next().unwrap_or(n)))?,
                     Op::Deleted(n) if memory => c.know_delete(&format!("/{n}"))?,
-                    Op::Renamed(a, b, _, _) if memory => c.know_move(&format!("/{a}"), &format!("/{b}"))?,
+                    Op::Renamed(a, b, _, _, _) if memory => c.know_move(&format!("/{a}"), &format!("/{b}"))?,
                     Op::Created(..) => c.create_as(&rn)?,
                     Op::FolderMade(..) => c.folder_new(&rn)?,
-                    Op::Renamed(a, b, shown, _) => match c.rename_as(a, &rn) {
-                        Ok(pruned) => return Ok(Op::Renamed(a.clone(), b.clone(), shown.clone(), pruned)),
+                    Op::Renamed(a, b, shown, _, _) => match c.rename_as_rev(a, &rn) {
+                        Ok((pruned, rev)) => return Ok(Op::Renamed(a.clone(), b.clone(), shown.clone(), pruned, rev)),
                         Err(e) if api::timed_out(&e) => return Ok(Op::MoveTimedOut(a.clone(), b.clone())),
                         Err(e) => return Err(e),
                     },
@@ -4666,7 +4669,7 @@ fn is_under(name: &str, path: &str) -> bool {
 }
 
 /// Remaps trails, tabs, folder view, and open page after a rename/move from `a` to `b`.
-fn remap_moved_views(s: &mut App, a: &str, b: &str, was_folder: bool) {
+fn remap_moved_views(s: &mut App, a: &str, b: &str, was_folder: bool, moved_rev: Option<u64>) {
     let moved = |name: &str| is_under(name, a).then(|| format!("{b}{}", &name[a.len()..]));
     let sess = &mut s.session;
     for name in sess.trail.iter_mut().chain(sess.tabs.iter_mut().flat_map(|t| t.trail.iter_mut())).chain(sess.tgroups.iter_mut().flat_map(|g| g.tabs.iter_mut()).flat_map(|t| t.trail.iter_mut())) {
@@ -4682,9 +4685,14 @@ fn remap_moved_views(s: &mut App, a: &str, b: &str, was_folder: bool) {
         Some(new) if s.editing => {
             if let Some(p) = &mut s.open {
                 p.name = new.clone();
+                if new == b {
+                    if let Some(r) = moved_rev {
+                        p.rev = r;
+                    }
+                }
             }
-            // its revision on the ship is no longer the one this edit began from: saves wait for the next read of the tree to say what it is. With the ship away there is no read to wait for, and a memory has no revision to hold to
-            if s.conn.is_some() && !s.memory {
+            // its revision on the ship is no longer the one this edit began from: saves wait for the next read of the tree to say what it is unless /page-move already gave the new rev
+            if s.conn.is_some() && !s.memory && !(new == b && moved_rev.is_some()) {
                 if s.offline.is_none() {
                     (s.moved_wait, s.moved_at) = (Some(new), 0.0);
                 } else if let Some(p) = &mut s.open {
@@ -4719,7 +4727,7 @@ fn reconcile_timed_out_moves(s: &mut App) {
                 let _ = change_waiting(s, |_, saves| api::enqueue_op(&mut Vec::new(), saves, goes));
             }
             let was_folder = !s.names.contains(&b);
-            remap_moved_views(s, &a, &b, was_folder);
+            remap_moved_views(s, &a, &b, was_folder, None);
             s.note = format!("moved {a} to {b}");
         } else {
             still.push((a, b));
@@ -4734,7 +4742,7 @@ fn applied(s: &mut App, op: Op) {
     if s.conn.is_some() && !s.memory {
         let waits = |at: &str| s.queue.keys().any(|k| api::queued_know(k).is_none() && is_under(k, at));
         let goes = match &op {
-            Op::Renamed(a, b, _, _) if a != b && waits(a) => Some(api::QueuedOp::Move { from: a.clone(), to: b.clone(), dname: String::new(), dnames: String::new() }),
+            Op::Renamed(a, b, _, _, _) if a != b && waits(a) => Some(api::QueuedOp::Move { from: a.clone(), to: b.clone(), dname: String::new(), dnames: String::new() }),
             // a page goes alone, and the saves of the pages under it still wait: the ship keeps those pages (`+page-del-run`). A folder takes all in it
             Op::Deleted(n) if s.names.contains(n) => s.queue.contains_key(n).then(|| api::QueuedOp::DelPage(n.clone())),
             Op::Deleted(n) if waits(n) => Some(api::QueuedOp::Del(n.clone())),
@@ -4771,16 +4779,16 @@ fn applied(s: &mut App, op: Op) {
             open_page(s, &n);
             s.note = "created".into();
         }
-        Op::Renamed(a, b, shown, pruned) => {
+        Op::Renamed(a, b, shown, pruned, rev) => {
             // a page, or a folder and every page and empty subfolder under it
             let was_folder = !s.names.contains(&a);
             for old in under(&s.names, &a) {
                 let new = format!("{b}{}", &old[a.len()..]);
                 if let Some(mut p) = s.cache.remove(&old) {
                     p.name = new.clone();
-                    // the ship makes the moved page anew from the revisions it keeps, so its revision there is not the one it had: held as none until it is read, or a newer answer would be let go as an older one
+                    // the ship makes the moved page anew from the revisions it keeps, so use the returned rev when available instead of forcing a tree refetch
                     if s.conn.is_some() && !s.memory {
-                        p.rev = 0;
+                        p.rev = if new == b { rev.unwrap_or(0) } else { 0 };
                     }
                     s.cache.insert(new.clone(), p);
                 }
@@ -4827,8 +4835,12 @@ fn applied(s: &mut App, op: Op) {
                 }
             }
             s.timed_out_moves.retain(|(f, t)| !(f == &a && t == &b));
-            remap_moved_views(s, &a, &b, was_folder);
+            remap_moved_views(s, &a, &b, was_folder, rev);
             s.note = "renamed".into();
+            if !was_folder && (rev.is_some() || s.memory) && s.moved_wait.is_none() {
+                redraw_tree(s, false);
+                return;
+            }
         }
         Op::MoveTimedOut(a, b) => {
             if a != b && !s.memory && !s.timed_out_moves.iter().any(|(f, t)| f == &a && t == &b) {
@@ -5213,11 +5225,16 @@ fn applied(s: &mut App, op: Op) {
                     s.know_meta.remove(old);
                 } else {
                     s.dnames.remove(old);
+                    s.shares.remove(old);
+                    s.vias.remove(old);
                 }
             }
             if !s.memory && !was_page {
                 s.dirs.retain(|d| !is_under(d, &n));
                 s.dnames.retain(|k, _| !is_under(k, &n));
+                s.shares.retain(|k, _| !is_under(k, &n));
+                s.dshares.retain(|k, _| !is_under(k, &n));
+                s.vias.retain(|k, _| !is_under(k, &n));
             }
             // only the page or folder that went is closed: an edit of another page is not touched
             if s.open.as_ref().is_some_and(|p| gone.contains(&p.name)) {
@@ -5227,6 +5244,8 @@ fn applied(s: &mut App, op: Op) {
                 s.folder = None;
             }
             s.note = "deleted".into();
+            redraw_tree(s, false);
+            return;
         }
     }
     refresh_tree(s);
@@ -5260,18 +5279,16 @@ fn redraw_tree(s: &mut App, all: bool) {
     }
 }
 
-/// Shows the tree as it now stands: read again from the ship, or built
-/// from the names on sample pages.
+/// Shows the tree as it now stands: redraw immediately from local state, then
+/// read again from the ship when online.
 fn refresh_tree(s: &mut App) {
+    let none_yet = s.files.is_empty();
+    redraw_tree(s, none_yet);
     if s.conn.is_some() && s.memory {
         load_know(s);
     } else if s.conn.is_some() && s.offline.is_none() {
         load_tree(s);
     } else {
-        // no ship to ask, or none that answers: the tree is drawn again from what is here.
-        // Every folder is opened only when there was no tree yet: after that they are the reader's
-        let none_yet = s.files.is_empty();
-        redraw_tree(s, none_yet);
         // sample pages have no tree to wait for: what was just made is shown now
         if let Some(name) = s.land.take() {
             land_on(s, &name);
@@ -14910,12 +14927,12 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             }
         }
         let w = s.beacon_state.take(ev);
-        if w.tree {
+        if w.tree && !s.op_req.is_pending() && clock >= s.op_echo_until {
             // a moment later, so changes that come together are read once
             s.next_sync = clock + 0.3;
             tx.wake_after(std::time::Duration::from_millis(300));
         }
-        if w.know {
+        if w.know && !s.op_req.is_pending() && clock >= s.op_echo_until {
             load_know(s);
         }
         if w.shared {
@@ -14938,7 +14955,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     // a window nobody is at asks the ship nothing by the clock (`sync_idle`)
     // unless something waits to be sent: that is work asked for, and the read is what sends it
-    if s.conn.is_some() && clock >= s.next_sync && (!s.global.away || !s.queue.is_empty() || !s.ops.is_empty()) {
+    if s.conn.is_some() && !s.op_req.is_pending() && clock >= s.next_sync && (!s.global.away || !s.queue.is_empty() || !s.ops.is_empty()) {
         if s.next_sync > 0.0 {
             load_tree(s);
         }
@@ -16166,7 +16183,17 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         s.granting = false;
         changed = true;
         match r {
-            Ok(op) => applied(s, op),
+            Ok(op) => {
+                let suppress_echo = matches!(&op, Op::Deleted(_) | Op::Renamed(_, _, _, _, Some(_)))
+                    || (s.memory && matches!(&op, Op::Renamed(..)));
+                applied(s, op);
+                if suppress_echo {
+                    s.op_echo_until = clock + 1.5;
+                    if s.next_sync > 0.0 && s.next_sync < s.op_echo_until {
+                        s.next_sync = clock + SYNC_EVERY;
+                    }
+                }
+            }
             // uploads, sharing, grants and the rest are not put by: a grant that seems to work and is refused an hour later is a surprise nobody wants
             Err(e) => {
                 not_done(s, &e);
@@ -36995,6 +37022,7 @@ mod tests {
                 "dest/note".into(),
                 Vec::new(),
                 vec!["old/sub".into(), "old".into(), "dest".into(), "keep".into()],
+                Some(2),
             ),
         );
         assert!(s.names.contains(&"dest/note".to_owned()));
@@ -38066,12 +38094,25 @@ mod tests {
         // 2. Deleting a display-named page or folder offline prunes s.dnames and s.dirs (no ghost folders).
         let mut s = sample("welcome");
         s.dnames.insert("welcome".into(), "Welcome Page".into());
+        s.shares.insert("welcome".into(), "shared".into());
         s.dirs.push("empty-dir".into());
         s.dnames.insert("empty-dir".into(), "Empty Dir".into());
         applied(&mut s, Op::Deleted("welcome".into()));
         assert!(!s.dnames.contains_key("welcome"));
+        assert!(!s.shares.contains_key("welcome"));
+        assert!(!s.files.contains("welcome"), "deleted page leaves sidebar tree immediately");
         applied(&mut s, Op::Deleted("empty-dir".into()));
         assert!(!s.dirs.contains(&"empty-dir".to_owned()) && !s.dnames.contains_key("empty-dir"));
+
+        // 2b. Single-page rename while editing keeps returned rev without waiting for a tree refetch.
+        let mut s = sample("welcome");
+        s.conn = Some(api::Conn { url: "http://127.0.0.1:9".into(), cookie: "urbauth-~zod=abc".into() });
+        s.editing = true;
+        applied(&mut s, Op::Renamed("welcome".into(), "welcome-2".into(), Vec::new(), Vec::new(), Some(5)));
+        assert_eq!(s.open.as_ref().map(|p| (p.name.as_str(), p.rev)), Some(("welcome-2", 5)));
+        assert!(s.moved_wait.is_none(), "returned rev skips moved_wait");
+        assert!(!s.tree_req.is_pending(), "single-page rename with rev does not force load_tree");
+        assert!(s.files.contains("welcome-2"), "renamed page appears in sidebar tree immediately");
 
         // 3. Closing an inactive background tab does not force exiting Edit mode on the active tab.
         let mut s = sample("welcome");

@@ -98,10 +98,12 @@
         [%acl-move-share %page /a /b ~]
         [%acl-share-item %r9 %know 'g' 'read' /a 2]
         [%acl-unshare-item %r10 %know 'g' & /a]
+        [%move-single /a /b ~[[/b 'B']] & `%'r11']
+        [%move-finish /a /b ~ ~ ~ ~ & ~]
     ==
   ;:  weld
     (expect-eq !>(cmd) !>(cmd2))
     (expect-eq !>(sm) !>(sm2))
-    (expect-eq !>(12) !>((lent acts)))
+    (expect-eq !>(14) !>((lent acts)))
   ==
 --

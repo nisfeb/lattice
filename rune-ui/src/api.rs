@@ -3746,13 +3746,13 @@ pub fn lapsed(error: &str) -> bool {
     error.starts_with("401") || error.starts_with("403") || (error.starts_with("30") && error.contains("/~/login"))
 }
 
-/// Parses the optional `pruned` folder list returned by `POST /page-move`.
-/// Returns an empty list for empty or non-JSON answers from older ships.
-pub fn parse_pruned(raw: &str) -> Vec<String> {
+/// Parses the optional `pruned` folder list and destination `rev` returned by `POST /page-move`.
+/// Returns an empty list and `None` rev for empty or non-JSON answers from older ships.
+pub fn parse_move_result(raw: &str) -> (Vec<String>, Option<u64>) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
-    v["pruned"]
+    let pruned = v["pruned"]
         .as_array()
         .map(|arr| {
             arr.iter()
@@ -3761,7 +3761,15 @@ pub fn parse_pruned(raw: &str) -> Vec<String> {
                 .filter(|s| !s.is_empty())
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let rev = v["rev"].as_u64().filter(|&r| r > 0);
+    (pruned, rev)
+}
+
+/// Parses the optional `pruned` folder list returned by `POST /page-move`.
+/// Returns an empty list for empty or non-JSON answers from older ships.
+pub fn parse_pruned(raw: &str) -> Vec<String> {
+    parse_move_result(raw).0
 }
 
 /// Comet comment policy reported by a peer for one of its published pages.
@@ -7457,8 +7465,13 @@ impl Conn {
     /// so this waits up to 10 minutes instead of the 30-second default.
     /// Returns any empty source folders the ship pruned (`pruned` in `/page-move`'s JSON).
     pub fn rename_as(&self, from: &str, rn: &RealName) -> Result<Vec<String>, String> {
+        self.rename_as_rev(from, rn).map(|(pruned, _)| pruned)
+    }
+
+    /// Moves a page or folder to `rn.name` and returns `(pruned, rev)` from `/page-move`'s JSON.
+    pub fn rename_as_rev(&self, from: &str, rn: &RealName) -> Result<(Vec<String>, Option<u64>), String> {
         let q = if rn.dname.is_empty() { format!("&dname={}", rn.query()) } else { rn.query() };
-        self.call_in(600, "POST", &format!("page-move?from={}&to={}{q}", enc(from), enc(&rn.name)), Some("")).map(|raw| parse_pruned(&raw))
+        self.call_in(600, "POST", &format!("page-move?from={}&to={}{q}", enc(from), enc(&rn.name)), Some("")).map(|raw| parse_move_result(&raw))
     }
 
     /// Deletes a page alone: the pages under it stay (`+page-del-run`, a page-del with no `tree`).
@@ -8355,6 +8368,9 @@ mod tests {
         assert!(!timed_out("SOCKS proxy: timed out connecting after 5000ms"));
         assert!(!timed_out("504: gateway timeout"));
         assert!(!timed_out("connection refused"));
+        assert_eq!(parse_move_result(r#"{"moved":1,"rev":4,"pruned":["/old/sub","old"]}"#), (vec!["old/sub".to_owned(), "old".to_owned()], Some(4)));
+        assert_eq!(parse_move_result(r#"{"moved":3,"rev":0,"pruned":[]}"#), (Vec::new(), None));
+        assert_eq!(parse_move_result("not json"), (Vec::new(), None));
     }
 
     #[test]

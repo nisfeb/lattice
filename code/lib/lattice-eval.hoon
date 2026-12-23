@@ -53,6 +53,15 @@
       ::  when pax holds a page that an earlier run of the same move
       ::  copied from that same text.
       [%move-make pax=path src=@t marked=? from=path had=@uv]
+      ::  atomic single-page move in one writer transaction: copy state,
+      ::  write page, carry history and comments, delete source, move grants,
+      ::  apply display names, record move, optional husk prune and link rewrite.
+      [%move-single from=path to=path dacts=(list [pax=path name=@t]) prune=? rid=(unit @ta)]
+      ::  a multi-page move's final step in one writer transaction: late-save
+      ::  catch-up (+del-from), carry history and comments, folder dir-indexes,
+      ::  source delete, share grant move, display names, record move, optional
+      ::  husk prune and incoming-link rewrite.
+      [%move-finish from=path to=path seen=(map path @uv) gdirs=(list path) pre=holds:ls dacts=(list [pax=path name=@t]) prune=? rid=(unit @ta)]
       ::  +make-by with no base, for a page that must not exist yet (a
       ::  create-only save). Checked here in the writer, so of two
       ::  creates of one name the second leaves the first as it is.
