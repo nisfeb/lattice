@@ -38168,7 +38168,7 @@ mod tests {
         applied(&mut s, Op::Renamed("welcome".into(), "welcome-2".into(), Vec::new(), Vec::new(), Some(5)));
         assert_eq!(s.open.as_ref().map(|p| (p.name.as_str(), p.rev)), Some(("welcome-2", 5)));
         assert!(s.moved_wait.is_none(), "returned rev skips moved_wait");
-        assert!(!s.tree_req.is_pending(), "single-page rename with rev does not force load_tree");
+        assert!(s.tree_behind.is_none(), "single-page rename with rev does not force load_tree");
         assert!(s.files.contains("welcome-2"), "renamed page appears in sidebar tree immediately");
 
         // 2c. Rename with rewritten body (rev = None) or sub-pages still refreshes tree.
@@ -38177,13 +38177,13 @@ mod tests {
         s.editing = true;
         applied(&mut s, Op::Renamed("welcome".into(), "welcome-rewritten".into(), Vec::new(), Vec::new(), None));
         assert_eq!(s.moved_wait.as_deref(), Some("welcome-rewritten"), "rewritten body waits for tree rev");
-        assert!(s.tree_req.is_pending(), "rewritten body triggers load_tree");
+        assert!(s.tree_behind.is_some(), "rewritten body triggers load_tree");
 
         let mut s = sample("welcome");
         s.conn = Some(api::Conn { url: "http://127.0.0.1:9".into(), cookie: "urbauth-~zod=abc".into() });
         s.names.push("welcome/child".into());
         applied(&mut s, Op::Renamed("welcome".into(), "welcome-parent".into(), Vec::new(), Vec::new(), Some(5)));
-        assert!(s.tree_req.is_pending(), "page with children still refreshes tree for child revs");
+        assert!(s.tree_behind.is_some(), "page with children still refreshes tree for child revs");
 
         // 3. Closing an inactive background tab does not force exiting Edit mode on the active tab.
         let mut s = sample("welcome");
