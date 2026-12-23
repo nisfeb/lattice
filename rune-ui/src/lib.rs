@@ -46,6 +46,7 @@ mod pdf;
 mod pins;
 mod ribbon;
 mod scrub;
+mod seek;
 mod rpane;
 mod scad;
 mod scadrun;
@@ -2409,9 +2410,8 @@ struct ShipSession {
     names: Vec<String>,
     /// The folders among the pages, those with no page in them too: the tree shows them all.
     dirs: Vec<String>,
-    /// The quick switcher: its query while open, and the row the arrows are on.
-    jump: Option<TextEdit>,
-    jump_at: usize,
+    /// The search box, while it is open.
+    seek: Option<seek::Seek>,
     /// The left pane's Search or Bookmarks tab, showing over whichever half of the tree is.
     over: Option<Over>,
     /// What is typed into it.
@@ -2563,7 +2563,6 @@ struct ShipSession {
     /// Active Inbox filter tab.
     inbox_filter: InboxFilter,
     /// The command palette, when open: what is typed and the row chosen.
-    palette: Option<TextEdit>,
     /// New from a template: the ship's templates, the dialog when open
     /// (the one chosen and the name typed), and what to show once the
     /// tree has what the template made.
@@ -2575,7 +2574,6 @@ struct ShipSession {
     /// link being typed starts when its offers were dismissed.
     ac_at: usize,
     ac_off: Option<usize>,
-    palette_at: usize,
     tree_req: Latest<Result<Dump, String>>,
     /// The last dump's token, and when the next one is due (app clock).
     since: String,
@@ -2919,8 +2917,7 @@ impl Default for ShipSession {
             cache: HashMap::new(),
             note: String::new(),
             names: Vec::new(),
-            jump: None,
-            jump_at: 0,
+            seek: None,
             dirs: Vec::new(),
             over: None,
             squery: TextEdit::new(""),
@@ -3010,14 +3007,12 @@ impl Default for ShipSession {
             mark_menu: None,
             search_filter: SearchFilter::All,
             inbox_filter: InboxFilter::All,
-            palette: None,
             templates: Vec::new(),
             templates_req: Latest::default(),
             tmpl: None,
             land: None,
             ac_at: 0,
             ac_off: None,
-            palette_at: 0,
             tree_req: Latest::default(),
             since: String::new(),
             offline: None,
@@ -4183,6 +4178,7 @@ fn take_knows(s: &mut App, knows: Vec<Know>) {
     s.cache = knows.iter().map(|k| (name(k), Page { name: name(k), body: k.body.clone(), kind: "md".into(), rev: 0 })).collect();
     let nodes = s.names.iter().map(|p| Node { path: p.clone(), page: true, kind: "md".into(), rev: 0, body: None, ..Node::default() }).collect();
     s.files = files_of(nodes, &s.files, s.prefs.sort_desc, |d| kept_open(if s.memory { &s.prefs.know_turned } else { &s.prefs.pages_turned }, s.memory, d));
+    seek::refresh(s);
     if s.over == Some(Over::Search) {
         run_search(s);
     }
@@ -5952,6 +5948,7 @@ fn redraw_tree(s: &mut App) {
     }
     let shut = shared_shut(s);
     s.files = files_of(nodes, &s.files, s.prefs.sort_desc, |d| kept_open(if s.memory { &s.prefs.know_turned } else { &s.prefs.pages_turned }, s.memory, d));
+    seek::refresh(s);
     if s.over == Some(Over::Search) {
         run_search(s);
     }
@@ -7517,8 +7514,7 @@ fn writer_key(s: &mut App, ev: &KeyEvent) -> bool {
 /// in tables and lists.
 fn writer_key_with(s: &mut App, ev: &KeyEvent, _tx: Option<&mut Tx>) -> bool {
     let writer_focused = s.writer.as_ref().is_some_and(|v| v.focused_edit().is_some());
-    let over = s.palette.is_some()
-        || s.jump.is_some()
+    let over = s.seek.is_some()
         || s.prompt.is_some()
         || (s.find.is_some() && !writer_focused)
         || s.settings.is_some()
@@ -9919,8 +9915,7 @@ fn shift_picked(s: &mut App, rows: bool, off: usize, n: i64) {
 
 /// Handles spreadsheet grid keyboard navigation, shortcuts, and direct typing-to-edit.
 fn sheet_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let over = s.palette.is_some()
-        || s.jump.is_some()
+    let over = s.seek.is_some()
         || s.prompt.is_some()
         || s.find.is_some()
         || s.settings.is_some()
@@ -18057,6 +18052,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 s.files = files_of(nodes, &s.files, s.prefs.sort_desc, |d| kept_open(&s.prefs.pages_turned, false, d));
                 graft_shared(s, &shut);
     graft_following(s, &shut);
+                seek::refresh(s);
                 if s.over == Some(Over::Search) {
                     run_search(s);
                 }
@@ -18911,231 +18907,10 @@ fn matches_named<'a>(names: &'a [String], dnames: &HashMap<String, String>, quer
     hits.into_iter().take(10).map(|h| h.1).collect()
 }
 
-/// The switcher's rows: pages whose name answers the query, then pages
-/// whose text holds it, each with the line it was found on.
-fn found(s: &App, query: &str) -> Vec<(String, Option<String>)> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        // nothing typed: the pages opened last, newest first, without the one in front
-        let open = s.open.as_ref().map(|p| p.name.as_str());
-        return s.prefs.recent.iter().filter(|n| Some(n.as_str()) != open && s.names.contains(n)).map(|n| (n.clone(), None)).collect();
-    }
-    let mut rows: Vec<(String, Option<String>)> = if s.memory { matches(&s.names, query) } else { matches_named(&s.names, &s.dnames, query) }
-        .into_iter()
-        .take(8)
-        .map(|n| (n.to_owned(), None))
-        .collect();
-    if q.chars().count() >= 3 {
-        let mut names: Vec<&String> = s.cache.keys().collect();
-        names.sort();
-        for name in names {
-            if rows.len() >= 14 {
-                break;
-            }
-            if rows.iter().any(|r| r.0 == *name) {
-                continue;
-            }
-            if let Some(line) = s.cache[name].body.lines().find(|l| l.to_lowercase().contains(&q)) {
-                let line = line.trim();
-                let cut = line.char_indices().nth(90).map_or(line.len(), |(i, _)| i);
-                rows.push((name.clone(), Some(line[..cut].to_owned())));
-            }
-        }
-    }
-    rows
-}
-
-/// The page the switcher offers to make: what is typed, as a path, when
-/// no page has exactly that name.
-fn creatable(s: &App, query: &str) -> Option<String> {
-    let rn = api::real_name(query.trim())?;
-    (!s.names.contains(&rn.name)).then_some(rn.name)
-}
-
-/// Makes the page typed into the switcher, as New page would.
-fn jump_create(s: &mut App) {
-    let Some(q) = s.jump.take() else { return };
-    s.prompt = Some(Prompt::New(TextEdit::new(q.text.trim())));
-    confirm(s);
-}
-
+/// Opens a page or a memory of the half showing, with its row in the tree brought into view.
 fn jump_to(s: &mut App, name: &str, tx: &mut Tx) {
-    s.jump = None;
     s.files.reveal(name, tx);
     open_page(s, name);
-}
-
-fn switcher(s: &App, k: &Kit, layer: &mut Vec<El>) {
-    let Some(q) = &s.jump else { return };
-    let mobile = is_mobile_width(s.global.viewport_w);
-    let hits = found(s, &q.text);
-    let field = TextInput::new(q)
-        .placeholder("Jump to a page, search their text, or name a new one")
-        .leading_icon(&head::SEARCH)
-        .on_edit(|s: &mut App| s.jump.as_mut().expect("the switcher is open"))
-        .on_change(|s: &mut App, _| s.jump_at = 0)
-        .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
-            let Some(q) = &s.jump else { return false };
-            let hits = found(s, &q.text);
-            // the Create row is one more row, after the pages found
-            let make = creatable(s, &q.text).is_some();
-            let last = (hits.len() + usize::from(make)).saturating_sub(1);
-            match ev.key {
-                Key::Down => {
-                    s.jump_at = (s.jump_at + 1).min(last);
-                    if let Some((name, _)) = hits.get(s.jump_at) {
-                        tx.scroll_into_view(format!("jump:{name}"));
-                    } else if make {
-                        tx.scroll_into_view("jump-create");
-                    }
-                }
-                Key::Up => {
-                    s.jump_at = s.jump_at.saturating_sub(1);
-                    if let Some((name, _)) = hits.get(s.jump_at) {
-                        tx.scroll_into_view(format!("jump:{name}"));
-                    }
-                }
-                // Ctrl-Return opens the page chosen in a new tab
-                Key::Enter if ev.mods.cmd => {
-                    if let Some(name) = hits.get(s.jump_at).map(|n| n.0.clone()) {
-                        s.jump = None;
-                        s.files.reveal(&name, tx);
-                        open_in_tab(s, &name);
-                    }
-                }
-                // Shift-Return makes the typed name whatever was found
-                Key::Enter if make && (ev.mods.shift || s.jump_at >= hits.len()) => jump_create(s),
-                Key::Enter => {
-                    if let Some(name) = hits.get(s.jump_at).map(|n| n.0.clone()) {
-                        jump_to(s, &name, tx);
-                    }
-                }
-                Key::Escape => {
-                    s.jump = None;
-                }
-                _ => return false,
-            }
-            true
-        })
-        .build(k)
-        .w_full();
-    let mut rows = col().key("jump-rows").w_full().gap(2.0);
-    for (i, (name, line)) in hits.iter().enumerate() {
-        // a memory goes by its whole key
-        let shown = if s.memory { names::Shown { title: name.clone(), folder: String::new() } } else { page_shown_as(s, name) };
-        let kind = s.files.get(name.as_str()).and_then(|n| n.data.as_ref()).map_or("md", |d| d.kind.as_str());
-        let (ic, ic_col) = if s.memory { (&head::KNOW, k.c.text_accent) } else { head::kind_icon_color(kind) };
-        let pick = name.clone();
-        let mut r = row()
-            .key(format!("jump:{name}"))
-            .w_full()
-            .min_w(0.0)
-            .h(if mobile { 44.0 } else { 30.0 })
-            .px(10.0)
-            .gap(8.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .on_press_tx(move |s: &mut App, tx| jump_to(s, &pick, tx))
-            .on_middle_press({
-                let pick = name.clone();
-                move |s: &mut App, tx| {
-                    s.jump = None;
-                    s.files.reveal(&pick, tx);
-                    open_in_tab(s, &pick);
-                }
-            })
-            .child(rune::icon(ic, 14.0).color(ic_col).a11y_hidden())
-            .child(name_cells(&shown, k.ty.ui, k.c.text_base, mobile, k));
-        if let Some(line) = line {
-            r = r.child(text(line.clone()).font(k.ty.small).color(k.c.text_muted).truncate().grow(1.0).min_w(0.0));
-        }
-        if i == s.jump_at {
-            r = r.fill(sel_tint(k)).border(1.0, sel_border(k));
-        } else {
-            r = r.border(1.0, rune::Color::TRANSPARENT).hover(k.c.hover);
-        }
-        rows = rows.child(r);
-    }
-    let make = creatable(s, &q.text);
-    if hits.is_empty() && make.is_none() {
-        rows = rows.child(text(if q.text.trim().is_empty() { "Pages you open will list here" } else { "No page matches" }).font(k.ty.ui).color(k.c.text_muted).px(6.0).py(4.0));
-    }
-    let footer_create = make.map(|name| {
-        let mut r = row()
-            .key("jump-create")
-            .role("button")
-            .label(format!("Create {name}"))
-            .w_full()
-            .min_w(0.0)
-            .h(if mobile { 38.0 } else { 32.0 })
-            .px(10.0)
-            .gap(8.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .cursor(rune::Cursor::Pointer)
-            .on_press(jump_create)
-            .child(rune::icon(&head::PLUS, 14.0).color(k.c.text_accent).a11y_hidden())
-            .child(text(format!("Create \"{name}\"")).font(k.ty.ui_medium).color(k.c.text_accent).truncate().grow(1.0).min_w(0.0));
-        if !mobile {
-            r = r.child(text("Shift-Return").font(k.ty.small).color(k.c.text_faint));
-        }
-        if s.jump_at >= hits.len() {
-            r = r.fill(sel_tint(k)).border(1.0, sel_border(k));
-        } else {
-            r = r.border(1.0, rune::Color::TRANSPARENT).hover(k.c.hover);
-        }
-        col().w_full().gap(6.0).child(Divider::horizontal().build(k)).child(r)
-    });
-    let body = col()
-        .w_full()
-        .gap(8.0)
-        .child(field.key("jump-q"))
-        .child(col().w_full().max_h(if mobile { 260.0 } else { 320.0 }).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
-        .children(footer_create);
-    if mobile {
-        layer.push(
-            el()
-                .key("jump-scrim")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .fill(rune::Color::BLACK.alpha(0.45))
-                .on_press(|s: &mut App| s.jump = None),
-        );
-        layer.push(
-            col()
-                .key("jump")
-                .pin(Some(12.0), Some(16.0), Some(12.0), None)
-                .padding(14.0)
-                .gap(10.0)
-                .radius(k.radius.lg)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_base)
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .child(text("Jump to a page").font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(
-                            IconButton::new(&head::X)
-                                .control_size(ControlSize::Small)
-                                .variant(IconButtonVariant::GhostMuted)
-                                .help("Close")
-                                .on_press(|s: &mut App| s.jump = None)
-                                .build(k)
-                                .key("jump-close"),
-                        ),
-                )
-                .child(body),
-        );
-    } else {
-        Dialog::new("jump", "Jump to a page")
-            .open(true)
-            .width(520.0)
-            .fit()
-            .on_close(|s: &mut App| s.jump = None)
-            .child(body.px(16.0).pb(16.0))
-            .build(k, layer);
-    }
 }
 
 /// What to say after an upload: how many pages, and the first few files left out.
@@ -21173,8 +20948,7 @@ fn browse_to(s: &mut App, to: Option<String>, tx: &mut Tx) {
             }
         }
         browse::Target::Search(q) => {
-            s.squery = TextEdit::new(q.as_str());
-            open_search(s);
+            seek::open(s, seek::Scope::All, &q);
         }
     }
 }
@@ -24636,7 +24410,7 @@ fn commands(s: &App, query: &str) -> Vec<(&'static str, &'static str)> {
 
 /// Runs a command and notes it as the one run last.
 fn run_command(s: &mut App, id: &str, tx: &mut Tx) {
-    s.palette = None;
+    s.seek = None;
     if !usable(s, id) {
         return;
     }
@@ -24684,13 +24458,8 @@ fn run_command(s: &mut App, id: &str, tx: &mut Tx) {
                 tx.focus_when_shown(FIELD, false);
             }
         }
-        "open" => {
-            let mut q = TextEdit::new("");
-            q.focused = true;
-            s.jump = Some(q);
-            s.jump_at = 0;
-        }
-        "search" => open_search(s),
+        "open" => seek::open(s, seek::here(s), ""),
+        "search" => seek::open(s, seek::Scope::All, ""),
         "edit" => {
             start_edit(s);
             tx.instant();
@@ -24838,123 +24607,6 @@ fn command_shortcut(id: &str) -> Option<&'static str> {
         "reload" => Some("Ctrl+R"),
         "delete" => Some("Del"),
         _ => None,
-    }
-}
-
-fn palette_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
-    let Some(q) = &s.palette else { return };
-    let mobile = is_mobile_width(s.global.viewport_w);
-    let hits = commands(s, &q.text);
-    let field = TextInput::new(q)
-        .placeholder("Run a command")
-        .leading_icon(&head::SEARCH)
-        .on_edit(|s: &mut App| s.palette.as_mut().expect("the palette is open"))
-        .on_change(|s: &mut App, _| s.palette_at = 0)
-        .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
-            let Some(q) = &s.palette else { return false };
-            let hits = commands(s, &q.text);
-            match ev.key {
-                Key::Down => {
-                    s.palette_at = (s.palette_at + 1).min(hits.len().saturating_sub(1));
-                    if let Some(&(id, _)) = hits.get(s.palette_at) {
-                        tx.scroll_into_view(format!("cmd:{id}"));
-                    }
-                }
-                Key::Up => {
-                    s.palette_at = s.palette_at.saturating_sub(1);
-                    if let Some(&(id, _)) = hits.get(s.palette_at) {
-                        tx.scroll_into_view(format!("cmd:{id}"));
-                    }
-                }
-                Key::Enter => {
-                    if let Some(&(id, _)) = hits.get(s.palette_at) {
-                        run_command(s, id, tx);
-                    }
-                }
-                Key::Escape => {
-                    s.palette = None;
-                }
-                _ => return false,
-            }
-            true
-        })
-        .build(k)
-        .w_full();
-    let mut rows = col().key("palette-rows").w_full().gap(2.0);
-    for (i, &(id, label)) in hits.iter().enumerate() {
-        let mut r = row()
-            .key(format!("cmd:{id}"))
-            .w_full()
-            .h(if mobile { 36.0 } else { 30.0 })
-            .px(10.0)
-            .gap(8.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .on_press_tx(move |s: &mut App, tx| run_command(s, id, tx))
-            .child(text(label).font(k.ty.ui).color(k.c.text_base).grow(1.0).min_w(0.0).truncate());
-        if !mobile
-            && let Some(keys) = command_shortcut(id)
-        {
-            r = r.child(text(keys).font(k.ty.small).color(k.c.text_muted));
-        }
-        if i == s.palette_at {
-            r = r.fill(sel_tint(k)).border(1.0, sel_border(k));
-        } else {
-            r = r.border(1.0, rune::Color::TRANSPARENT).hover(k.c.hover);
-        }
-        rows = rows.child(r);
-    }
-    if hits.is_empty() {
-        rows = rows.child(text("No command matches").font(k.ty.ui).color(k.c.text_muted).px(6.0).py(4.0));
-    }
-    let body = col()
-        .w_full()
-        .gap(8.0)
-        .child(field.key("palette-q"))
-        .child(col().w_full().max_h(if mobile { 280.0 } else { 420.0 }).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k));
-    if mobile {
-        layer.push(
-            el()
-                .key("palette-scrim")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .fill(rune::Color::BLACK.alpha(0.45))
-                .on_press(|s: &mut App| s.palette = None),
-        );
-        layer.push(
-            col()
-                .key("palette")
-                .pin(Some(12.0), Some(16.0), Some(12.0), None)
-                .padding(14.0)
-                .gap(10.0)
-                .radius(k.radius.lg)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_base)
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .child(text("Commands").font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(
-                            IconButton::new(&head::X)
-                                .control_size(ControlSize::Small)
-                                .variant(IconButtonVariant::GhostMuted)
-                                .help("Close")
-                                .on_press(|s: &mut App| s.palette = None)
-                                .build(k)
-                                .key("palette-close"),
-                        ),
-                )
-                .child(body),
-        );
-    } else {
-        Dialog::new("palette", "Commands")
-            .open(true)
-            .width(460.0)
-            .fit()
-            .on_close(|s: &mut App| s.palette = None)
-            .child(body.px(16.0).pb(16.0))
-            .build(k, layer);
     }
 }
 
@@ -28904,60 +28556,58 @@ fn ask_delete(s: &mut App) {
     }
 }
 
-/// Searches what is held for what is typed in the Search tab: every
-/// page's text and every memory's, whichever half is showing.
-fn run_search(s: &mut App) {
-    let sess = &mut s.session;
-    sess.search_at = None;
-    sess.shits.clear();
-    (sess.sfound, sess.sskipped) = (0, 0);
-    let Some(q) = search::query(&sess.squery.text) else { return };
-    let (pages, names, knows) = if sess.memory { (&sess.other.2, &sess.other.1, &sess.cache) } else { (&sess.cache, &sess.names, &sess.other.2) };
-    let filter = sess.search_filter;
-    let mut out = Vec::new();
+/// Looks for `q`, in small letters, in what is held: every page's text and every memory's, whichever half is
+/// showing. Also how many pages were not looked through, their text not being held.
+fn gather(s: &App, q: &str, filter: SearchFilter) -> (Vec<search::Hit>, usize) {
+    let (pages, names, knows) = if s.memory { (&s.other.2, &s.other.1, &s.cache) } else { (&s.cache, &s.names, &s.other.2) };
+    let (mut out, mut skipped) = (Vec::new(), 0);
     if filter != SearchFilter::Memories {
         for name in names {
             match pages.get(name) {
                 Some(p) => {
-                    let dpath = display_path(&sess.dnames, name);
-                    out.extend(search::hit_named(name, &dpath, &search::text_of(&p.kind, &p.body), &q, search::scope(sess.shares.get(name).map(String::as_str)), false));
+                    let dpath = display_path(&s.dnames, name);
+                    out.extend(search::hit_named(name, &dpath, &search::text_of(&p.kind, &p.body), q, search::scope(s.shares.get(name).map(String::as_str)), false));
                 }
                 // its text was not carried: said, so no result is not read as no match
-                None => sess.sskipped += 1,
+                None => skipped += 1,
             }
         }
     }
     if filter != SearchFilter::Pages {
         for (name, p) in knows {
-            out.extend(search::hit(name, &p.body, &q, "knowledge", true));
+            out.extend(search::hit(name, &p.body, q, "knowledge", true));
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if filter != SearchFilter::Memories && s.global.search_all_ships && s.session.ships.len() > 1 {
-        let cur_url = s.session.conn.as_ref().map(|c| c.url.as_str()).unwrap_or("");
-        for acct in &s.session.ships {
-            if acct.url == cur_url {
-                continue;
-            }
+    if filter != SearchFilter::Memories && s.global.search_all_ships && s.ships.len() > 1 {
+        let cur_url = s.conn.as_ref().map_or("", |c| c.url.as_str());
+        for acct in s.ships.iter().filter(|a| a.url != cur_url) {
             let label = if acct.label.is_empty() { acct.ship.clone() } else { acct.label.clone() };
-            for n in api::Conn::kept_nodes_for(&acct.url, &acct.ship) {
-                if !n.page {
-                    continue;
-                }
+            for n in api::Conn::kept_nodes_for(&acct.url, &acct.ship).into_iter().filter(|n| n.page) {
                 match n.body.as_deref() {
                     Some(body) => {
-                        if let Some(mut h) = search::hit(&n.path, &search::text_of(&n.kind, body), &q, search::scope((!n.share.is_empty()).then_some(n.share.as_str())), false) {
+                        if let Some(mut h) = search::hit(&n.path, &search::text_of(&n.kind, body), q, search::scope((!n.share.is_empty()).then_some(n.share.as_str())), false) {
                             h.ship = Some((label.clone(), acct.url.clone()));
                             out.push(h);
                         }
                     }
-                    None => s.session.sskipped += 1,
+                    None => skipped += 1,
                 }
             }
         }
     }
+    (out, skipped)
+}
+
+/// Searches again for what is typed in the Search tab.
+fn run_search(s: &mut App) {
+    s.search_at = None;
+    s.shits.clear();
+    (s.sfound, s.sskipped) = (0, 0);
+    let Some(q) = search::query(&s.squery.text) else { return };
+    let (mut out, skipped) = gather(s, &q, s.search_filter);
     search::sort(&mut out);
-    s.sfound = out.len();
+    (s.sfound, s.sskipped) = (out.len(), skipped);
     out.truncate(search::MOST);
     s.shits = out;
 }
@@ -29253,31 +28903,41 @@ fn marks_view(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
 /// The results stay where they are for the next one.
 fn open_hit(s: &mut App, i: usize, tab: bool) {
     let Some(h) = s.shits.get(i).cloned() else { return };
+    if go_hit(s, &h, tab) {
+        s.search_at = Some(i);
+    }
+}
+
+/// Goes to a page or a memory that was found, on whichever half or ship it is. False when what is being edited keeps the window.
+fn go_hit(s: &mut App, h: &search::Hit, tab: bool) -> bool {
     if !leave_edit(s) {
-        return;
+        return false;
     }
     s.global.mobile_drawer = None;
-    s.search_at = Some(i);
     if let Some((_, url)) = &h.ship
         && s.conn.as_ref().is_none_or(|c| &c.url != url)
     {
-        let key = h.key.clone();
-        if !switch_ship(s, url) {
-            return;
+        if switch_ship(s, url) {
+            s.land = Some(h.key.clone());
+            open_page(s, &h.key);
         }
-        s.land = Some(key.clone());
-        open_page(s, &key);
-        return;
+        return true;
     }
-    if h.know != s.memory {
+    let there = h.know == s.memory;
+    if !there {
         flip(s);
     }
-    if tab && !h.know {
+    // turning to the memories shows one in a tab of its own already
+    if tab && (there || !h.know) {
         open_in_tab(s, &h.key);
     } else {
         open_page(s, &h.key);
     }
+    true
 }
+
+/// How high the bar along the bottom of a phone is.
+const MOB_BAR_H: f32 = 54.0;
 
 /// Clears the Search query and resets all search results.
 fn clear_search(s: &mut App) {
@@ -29295,6 +28955,12 @@ fn hit_shown(s: &App, h: &search::Hit) -> names::Shown {
         return page_shown_as(s, &h.key);
     }
     names::shown(if h.dpath.is_empty() { &h.key } else { &h.dpath }, &HashMap::new(), None, names::this_year())
+}
+
+/// The mark of a page others can read: `urbit`, or `clearweb`.
+fn share_tag(scope: &str, k: &Kit) -> El {
+    let web = scope == "clearweb";
+    text(if web { "On the web" } else { "Shared" }).font(k.ty.text_xsmall_medium).color(if web { k.c.warning.fg } else { k.c.text_accent }).px(4.0).radius(k.radius.sm).fill(k.c.layer_02)
 }
 
 /// The Search tab: the field, how many were found, and the results.
@@ -29435,8 +29101,8 @@ fn search_view(s: &App, k: &Kit) -> El {
                     .gap(6.0)
                     .center_y()
                     .children(h.ship.as_ref().map(|(label, _)| text(label.clone()).help(label.clone()).font(k.ty.text_xsmall_medium).color(k.c.text_accent).px(4.0).radius(k.radius.sm).fill(k.c.layer_02).truncate().max_w(90.0).min_w(0.0)))
-                    // who reads it: a private page and a public one must not look alike in a list
-                    .child(text(h.scope).font(k.ty.text_xsmall_medium).color(if h.scope == "clearweb" { k.c.warning.icon } else if h.scope == "urbit" { k.c.text_accent } else { k.c.text_muted }).px(4.0).radius(k.radius.sm).fill(k.c.layer_02))
+                    // a page others can read says so, and one only the reader can says nothing
+                    .children((h.scope == "clearweb" || h.scope == "urbit").then(|| share_tag(h.scope, k)))
                     .child(name_cells(&hit_shown(s, h), k.ty.small_medium, k.c.text_base, mobile, k)),
             );
         if !h.snip.is_empty() {
@@ -29499,11 +29165,7 @@ fn ribbon_go(s: &mut App, go: ribbon::Go, tx: &mut Tx) {
         Go::Inbox => go_inbox(s),
         Go::Conflicts => go_conflicts(s),
         Go::Access => go_access(s),
-        Go::Commands => {
-            let mut q = TextEdit::new("");
-            q.focused = true;
-            (s.palette, s.palette_at) = (Some(q), 0);
-        }
+        Go::Commands => seek::open(s, seek::Scope::Commands, ""),
         Go::Settings => {
             go_settings(s);
             tx.instant();
@@ -29678,7 +29340,9 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
             b = b.shortcut(keys);
         }
         halves = halves.child(b.on_press(move |s: &mut App| match what {
-            head::Half::Search => open_search(s),
+            // what was kept here is shown again, and with nothing kept there is the search itself
+            head::Half::Search if !s.squery.text.trim().is_empty() => open_search(s),
+            head::Half::Search => seek::open(s, seek::Scope::All, ""),
             head::Half::Marks => open_marks(s),
             // the half that is showing does nothing when pressed, but for leaving the search or the bookmarks
             _ => {
@@ -30272,7 +29936,7 @@ fn typed_sum(s: &App) -> u64 {
     };
     add(&s.edit);
     add(&s.comment);
-    for e in [&s.find, &s.jump, &s.palette].into_iter().flatten() {
+    for e in s.find.iter().chain(s.seek.as_ref().map(|b| &b.q)) {
         add(e);
     }
     if let Some(f) = &s.forum {
@@ -35114,11 +34778,7 @@ fn home_view(s: &App, k: &Kit) -> El {
         .flex_wrap()
         .child(action_card("home-new", &head::PLUS, if s.memory { "New memory" } else { "New page" }, "Ctrl+N").on_press_tx(|s: &mut App, tx| run_command(s, "new", tx)))
         .child(action_card("home-today", &ribbon::CAL, "Today's journal", "Daily note").on_press_tx(|s: &mut App, tx| ribbon_go(s, ribbon::Go::Today, tx)))
-        .child(action_card("home-jump", &head::SEARCH, "Jump to page", "Ctrl+O").on_press(|s: &mut App| {
-            let mut q = TextEdit::new("");
-            q.focused = true;
-            (s.jump, s.jump_at) = (Some(q), 0);
-        }))
+        .child(action_card("home-jump", &head::SEARCH, "Jump to page", "Ctrl+O").on_press(|s: &mut App| seek::open(s, seek::here(s), "")))
         .child(action_card("home-capture", &head::MD, "Capture", "To inbox").on_press_tx(|s: &mut App, tx| run_command(s, "capture", tx)));
 
     let mut out = col().key("home-view").w_full().max_w(640.0).min_w(0.0).padding(pad).gap(18.0).child(head).child(quick);
@@ -36058,10 +35718,7 @@ fn focused_edit_state(s: &App) -> primary::FocusedEdit<'_> {
     if let Some(found) = s.title_edit.as_ref().and_then(|te| check(23, &te.input)) {
         return found;
     }
-    if let Some(found) = s.jump.as_ref().and_then(|e| check(20, e)) {
-        return found;
-    }
-    if let Some(found) = s.palette.as_ref().and_then(|e| check(21, e)) {
+    if let Some(found) = s.seek.as_ref().and_then(|b| check(20, &b.q)) {
         return found;
     }
     if let Some(found) = s.tmpl.as_ref().and_then(|(_, e)| check(22, e)) {
@@ -36849,7 +36506,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 .role("navigation")
                 .label("Bottom bar")
                 .w_full()
-                .h(54.0)
+                .h(MOB_BAR_H)
                 .px(4.0)
                 .gap(2.0)
                 .center_y()
@@ -36863,12 +36520,12 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                         }),
                 )
                 .child(
-                    mob_tab("mob-search", &head::SEARCH, "Search", s.jump.is_some(), 0)
+                    mob_tab("mob-search", &head::SEARCH, "Search", s.seek.is_some(), 0)
                         .on_press(|s: &mut App| {
-                            s.global.mobile_drawer = None;
-                            let mut q = TextEdit::new("");
-                            q.focused = true;
-                            (s.jump, s.jump_at) = (Some(q), 0);
+                            // pressed again it goes back to what was under it
+                            if s.seek.take().is_none() {
+                                seek::open(s, seek::Scope::All, "");
+                            }
                         }),
                 )
                 .child(
@@ -37003,9 +36660,8 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         // the kit's deep background goes behind the ribbon and status bar to match SplitView seamlessly
         row().w_full().h_full().min_h(0.0).fill(ground).child(ribbon_view(s, &k, titlebar_band)).child(col().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(el().w_full().grow(1.0).min_h(0.0).child(split_shell)).child(status_bar(s, &k, busy)))
     };
-    // Build modals after drawers so prompts, switcher, palette, share, and ships always render on top.
-    switcher(s, &k, &mut layer);
-    palette_view(s, &k, &mut layer);
+    // Build modals after drawers so prompts, search, share, and ships always render on top.
+    seek::view(s, &k, titlebar_band, &mut layer);
     template_view(s, &k, &mut layer);
     prompt_view(s, &k, &mut layer);
     ships_view(s, &k, &mut layer);
@@ -37118,7 +36774,7 @@ fn chord(s: &App, ev: &KeyEvent) -> Option<Chord> {
     if ev.key == Key::Delete && m == rune::Mods::default() {
         let in_sheet_cell = !s.editing && s.sheet.as_ref().is_some_and(|v| v.cursor.is_some());
         let in_map_picked = !s.editing && s.map.as_ref().is_some_and(|m| m.picked.is_some());
-        return (!in_sheet_cell && !in_map_picked && usable(s, "delete") && !s.editing && !saving(s) && s.open.is_some() && s.prompt.is_none() && s.palette.is_none() && s.jump.is_none()).then_some(Chord::Delete);
+        return (!in_sheet_cell && !in_map_picked && usable(s, "delete") && !s.editing && !saving(s) && s.open.is_some() && s.prompt.is_none() && s.seek.is_none()).then_some(Chord::Delete);
     }
     if m.alt {
         let capture_key = ev.is_command('n')
@@ -37216,7 +36872,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.merge_pick.is_some() {
         return false;
     }
-    let modal_open = s.palette.is_some() || s.jump.is_some() || s.ships_open || s.sharing || s.kshare.is_some() || s.tmpl.is_some();
+    let modal_open = s.seek.is_some() || s.ships_open || s.sharing || s.kshare.is_some() || s.tmpl.is_some();
     let view_menu_open = s.sheet.as_ref().is_some_and(|v| v.tab_menu || v.export_menu)
         || s.map.as_ref().is_some_and(|m| m.legend_open || m.tools_menu);
     let popup_open = modal_open || s.find.is_some() || s.tree_menu.is_some() || s.link_menu.is_some() || s.tab_menu.is_some() || s.mark_menu.is_some() || view_menu_open;
@@ -37243,15 +36899,8 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         || s.grub.as_ref().is_some_and(|g| g.edit.focused)
         || s.skills.as_ref().and_then(|sk| sk.cur.as_ref()).is_some_and(|cur| cur.editor.focused)
         || s.title_edit.as_ref().is_some_and(|t| t.input.focused);
-    if ev.key == Key::Escape && plain && is_mobile_width(s.global.viewport_w) {
-        if s.jump.is_some() {
-            s.jump = None;
-            return true;
-        }
-        if s.palette.is_some() {
-            s.palette = None;
-            return true;
-        }
+    if ev.key == Key::Escape && plain && is_mobile_width(s.global.viewport_w) && s.seek.take().is_some() {
+        return true;
     }
     if modal_open {
         // Let the open dialog handle Escape/Enter/typing without firing global shortcuts behind it.
@@ -37267,22 +36916,14 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if c == Chord::Delete && (over || input_focused) {
             return false;
         }
-        let ask = |s: &mut App, jump: bool, tx: &mut Tx| {
-            s.edit.focused = false;
-            let mut q = TextEdit::new("");
-            q.focused = true;
-            if jump {
-                (s.jump, s.jump_at) = (Some(q), 0);
-                tx.focus_when_shown("jump-q", false);
-            } else {
-                (s.palette, s.palette_at) = (Some(q), 0);
-                tx.focus_when_shown("palette-q", false);
-            }
+        let ask = |s: &mut App, scope: seek::Scope, tx: &mut Tx| {
+            seek::open(s, scope, "");
+            tx.focus_when_shown("jump-q", false);
         };
         match c {
-            Chord::Palette => ask(s, false, tx),
-            Chord::Jump => ask(s, true, tx),
-            Chord::Search => open_search(s),
+            Chord::Palette => ask(s, seek::Scope::Commands, tx),
+            Chord::Jump => ask(s, seek::here(s), tx),
+            Chord::Search => ask(s, seek::Scope::All, tx),
             Chord::Settings => {
                 go_settings(s);
                 tx.instant();
@@ -37542,9 +37183,7 @@ pub fn run() {
         }), ("jump", |s| {
             browse_sample(s);
             open_page(s, "welcome");
-            let mut q = TextEdit::new("no");
-            q.focused = true;
-            s.jump = Some(q);
+            seek::open(s, seek::Scope::Pages, "no");
         }), ("rich", |s| {
             browse_sample(s);
             open_page(s, "welcome");
@@ -38618,7 +38257,7 @@ mod tests {
         s.rich = false;
         save(&mut s);
         assert_eq!(s.cache["feedback/short-answers"].body, "Keep answers very short.\n");
-        assert_eq!(found(&s, "native client")[0].0, "project/lattice/rune");
+        assert_eq!(seek::rows(&s, "native client", seek::Scope::Memories).0[0].key(), "jump-know:project/lattice/rune");
         // a list read from the ship while pages show lands on the memory half
         flip(&mut s);
         assert_eq!((s.memory, s.names.len()), (false, pages));
@@ -38888,21 +38527,21 @@ mod tests {
         }
         // newest first, each once, without the one in front, and none that is gone
         s.prefs.recent.push("deleted/long-ago".into());
-        let names: Vec<String> = found(&s, "  ").into_iter().map(|r| r.0).collect();
-        assert_eq!(names, ["notes/today", "welcome", "budget"]);
+        let names: Vec<String> = seek::rows(&s, "  ", seek::Scope::Pages).0.iter().map(seek::Row::key).collect();
+        assert_eq!(names, ["jump:notes/today", "jump:welcome", "jump:budget"]);
         for i in 0..20 {
             s.prefs.opened(&format!("p{i}"));
         }
         assert_eq!(s.prefs.recent.len(), 10);
         // a name no page has can be made, an exact one cannot, and a typed name becomes a path
-        assert_eq!(creatable(&s, "budget"), None);
-        assert_eq!(creatable(&s, "budge").as_deref(), Some("budge"));
-        assert_eq!(creatable(&s, " Plans/Next Week ").as_deref(), api::real_name("Plans/Next Week").map(|r| r.name).as_deref());
-        assert_eq!(creatable(&s, "   "), None);
+        assert_eq!(seek::creatable(&s, "budget", false), None);
+        assert_eq!(seek::creatable(&s, "budge", false).as_deref(), Some("budge"));
+        assert_eq!(seek::creatable(&s, " Plans/Next Week ", false).as_deref(), api::real_name("Plans/Next Week").map(|r| r.name).as_deref());
+        assert_eq!(seek::creatable(&s, "   ", false), None);
         let pages = s.names.len();
-        s.jump = Some(TextEdit::new("plans/next"));
-        jump_create(&mut s);
-        assert!(s.jump.is_none() && s.names.len() == pages + 1);
+        seek::open(&mut s, seek::Scope::Pages, "plans/next");
+        seek::make(&mut s);
+        assert!(s.seek.is_none() && s.names.len() == pages + 1);
         assert_eq!(s.open.as_ref().map(|p| p.name.as_str()), Some("plans/next"));
     }
 
@@ -39906,13 +39545,15 @@ mod tests {
     #[test]
     fn the_switcher_also_finds_pages_by_their_text() {
         let s = sample("welcome");
-        // "mermaid" is in no name, and in the text of one page
-        assert_eq!(found(&s, "mermaid"), [("notes/ideas/maps".to_owned(), Some("```mermaid".to_owned()))]);
+        let of = |q: &str| seek::rows(&s, q, seek::Scope::Pages).0;
+        let keys = |q: &str| of(q).iter().map(seek::Row::key).collect::<Vec<_>>();
+        // "mermaid" is in no name, and in the text of one page, and can still be made
+        assert_eq!(keys("mermaid"), ["jump:notes/ideas/maps", "jump-create"]);
+        assert!(matches!(&of("mermaid")[0], seek::Row::Hit(h) if h.snip.contains("```mermaid")));
         // a name match comes first and is not listed twice
-        let rows = found(&s, "today");
-        assert_eq!(rows[0], ("notes/today".to_owned(), None));
-        assert_eq!(rows.iter().filter(|r| r.0 == "notes/today").count(), 1);
-        assert!(found(&s, "zq").is_empty(), "two letters search names only");
+        assert_eq!(keys("today")[0], "jump:notes/today");
+        assert_eq!(keys("today").iter().filter(|r| *r == "jump:notes/today").count(), 1);
+        assert_eq!(keys("zq"), ["jump-create"]);
     }
 
     #[test]
@@ -41611,10 +41252,10 @@ mod tests {
         go_settings(&mut s);
         let esc = KeyEvent { key: Key::Escape, mods: rune::Mods::default() };
         let mut tx = Tx::default();
-        s.palette = Some(TextEdit::new(""));
+        seek::open(&mut s, seek::Scope::Commands, "");
         assert!(!on_key(&mut s, &esc, &mut tx), "Escape must not close Settings while a popup is open");
         assert!(s.settings.is_some());
-        s.palette = None;
+        s.seek = None;
         assert!(on_key(&mut s, &esc, &mut tx), "Escape must close Settings when no popup is open");
         assert!(s.settings.is_none());
     }
@@ -41862,7 +41503,7 @@ mod tests {
         assert_eq!(s.edit.text, "see [[personal-work]]");
 
         // Switcher and search find pages by display name.
-        assert!(found(&s, "personal work").iter().any(|(n, _)| n == "personal-work"));
+        assert!(seek::rows(&s, "personal work", seek::Scope::Pages).0.iter().any(|r| r.key() == "jump:personal-work"));
         s.squery = TextEdit::new("personal work");
         run_search(&mut s);
         assert!(s.shits.iter().any(|h| h.key == "personal-work" && h.dpath == "personal work"));
@@ -47041,7 +46682,7 @@ mod tests {
         // 3. Mobile Switcher & Palette anchor near top (y < 40) so on-screen keyboards never cover results.
         let mut sj = sample("welcome");
         sj.global.viewport_w = 390.0;
-        sj.jump = Some(TextEdit::new("new-page"));
+        seek::open(&mut sj, seek::Scope::All, "new-page");
         let mut rt_j = rune::Runtime::new(sj, view, (390.0, 844.0), rune::Env::default());
         rt_j.frame(0.2);
         let jr = rt_j.elements().iter().find(|e| e.key.as_deref() == Some("jump")).map(|e| e.rect).expect("jump rect");
