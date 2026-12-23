@@ -148,6 +148,10 @@ struct MapView {
     redo: Vec<String>,
     /// Body last written by this view, so `sync_map` keeps undo/redo across own saves.
     last_saved: Option<String>,
+    /// Whether the collapsible mobile legend popover is open.
+    legend_open: bool,
+    /// Whether the mobile map tools overflow menu is open.
+    tools_menu: bool,
 }
 
 /// An OpenSCAD part on screen: the page it is of, its triangles, where
@@ -686,6 +690,10 @@ struct SheetView {
     last_click: Option<(usize, usize, u64)>,
     /// Measured vertical viewport height for PageUp/PageDown stepping.
     viewport_h: std::rc::Rc<std::cell::Cell<f32>>,
+    /// Whether the active sheet tab overflow menu (Rename / Delete) is open.
+    tab_menu: bool,
+    /// Whether the Export (.ods / .csv) dropdown menu is open.
+    export_menu: bool,
 }
 
 /// A Writer document (`fodt`) on screen: parsed ODF model, active block editor, and undo/redo history.
@@ -5881,6 +5889,8 @@ fn sync_map(s: &mut App) {
             undo,
             redo,
             last_saved,
+            legend_open: false,
+            tools_menu: false,
         }
     });
 }
@@ -7890,6 +7900,8 @@ fn sync_sheet(s: &mut App) {
         col_drag: None,
         last_click: None,
         viewport_h,
+        tab_menu: false,
+        export_menu: false,
     });
     if repick && !active_edit {
         if let Some((r, c)) = cursor {
@@ -8052,6 +8064,8 @@ fn switch_sheet_tab(s: &mut App, idx: usize) {
         return;
     }
     if let Some(v) = &mut s.session.sheet {
+        v.tab_menu = false;
+        v.export_menu = false;
         let clamped = idx.min(v.sheets.len().saturating_sub(1));
         if v.at != clamped {
             v.at = clamped;
@@ -9601,8 +9615,9 @@ fn save_body(s: &mut App, p: Page, body: String) {
     }
 }
 
-fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
+fn sheet_view(v: &SheetView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &k.c;
+    let mobile = is_mobile_width(s.global.viewport_w);
     let sh = &v.sheets[v.at];
     let may = sheet_editable(s);
     let (rows_n, cols_n) = sheet_grid_dims(v, may);
@@ -9928,58 +9943,149 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
         .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| sheet_key(s, ev, tx))
         .child(col().w(total_w).h_full().min_h(0.0).child(header).child(body_viewport));
 
-    let mut tabs = row().key("sheet-tabs").w_full().gap(4.0).center_y().flex_wrap();
+    let mut tab_strip = row().gap(4.0).center_y();
     for (i, sh_item) in v.sheets.iter().enumerate() {
-        tabs = tabs.child(
-            Button::new(if sh_item.name.is_empty() { format!("Sheet {}", i + 1) } else { sh_item.name.clone() })
-                .control_size(ControlSize::Small)
-                .variant(if i == v.at { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
-                .on_press(move |s: &mut App| switch_sheet_tab(s, i))
-                .build(k)
-                .key(format!("sheet-{i}")),
-        );
-    }
-    if may {
-        let cur_idx = v.at;
-        let cur_name = sh.name.clone();
-        tabs = tabs
-            .child(Button::new("+").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Add a sheet").on_press(add_sheet).build(k).key("sheet-add"))
-            .child(
-                Button::new("Rename")
-                    .control_size(ControlSize::Small)
-                    .variant(ButtonVariant::Ghost)
-                    .help("Rename active sheet")
-                    .on_press(move |s: &mut App| {
-                        let mut t = TextEdit::new(cur_name.as_str());
-                        t.focused = true;
-                        s.prompt = Some(Prompt::RenameSheet(cur_idx, t));
-                    })
-                    .build(k)
-                    .key("sheet-rename"),
-            );
-        if v.sheets.len() > 1 {
-            tabs = tabs.child(
-                Button::new("Delete sheet")
-                    .control_size(ControlSize::Small)
-                    .variant(ButtonVariant::Ghost)
-                    .help("Delete active sheet")
-                    .on_press(delete_active_sheet)
-                    .build(k)
-                    .key("sheet-delete"),
+        let active = i == v.at;
+        let lbl = if sh_item.name.is_empty() { format!("Sheet {}", i + 1) } else { sh_item.name.clone() };
+        if active && may {
+            let cur_idx = v.at;
+            let cur_name = sh.name.clone();
+            let can_del = v.sheets.len() > 1;
+            let tab_trigger = row()
+                .key(format!("sheet-{i}"))
+                .role("button")
+                .label(format!("{lbl} (sheet options)"))
+                .help("Active sheet. Press for Rename or Delete")
+                .expanded(v.tab_menu)
+                .h(26.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(sel_tint(k))
+                .border(1.0, sel_border(k))
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut App| {
+                    if let Some(v) = &mut s.session.sheet {
+                        v.tab_menu = !v.tab_menu;
+                        if v.tab_menu {
+                            v.export_menu = false;
+                        }
+                    }
+                })
+                .child(text(lbl).font(k.ty.small_medium).color(c.text_accent))
+                .child(rune::icon(&head::DOWN, 11.0).color(c.text_accent).a11y_hidden());
+            let mut m = Menu::new("sheet-tab-menu")
+                .trigger(tab_trigger)
+                .open(v.tab_menu)
+                .on_close(|s: &mut App| {
+                    if let Some(v) = &mut s.session.sheet {
+                        v.tab_menu = false;
+                    }
+                })
+                .item(MenuItem::new("Rename sheet").on_select(move |s: &mut App| {
+                    if let Some(v) = &mut s.session.sheet {
+                        v.tab_menu = false;
+                    }
+                    let mut t = TextEdit::new(cur_name.as_str());
+                    t.focused = true;
+                    s.prompt = Some(Prompt::RenameSheet(cur_idx, t));
+                }));
+            if can_del {
+                m = m.item(MenuItem::new("Delete sheet").danger(true).on_select(|s: &mut App| {
+                    if let Some(v) = &mut s.session.sheet {
+                        v.tab_menu = false;
+                    }
+                    delete_active_sheet(s);
+                }));
+            }
+            tab_strip = tab_strip.child(m.build(k, layer));
+        } else {
+            tab_strip = tab_strip.child(
+                seg_pill(lbl, active, k)
+                    .on_press(move |s: &mut App| switch_sheet_tab(s, i))
+                    .key(format!("sheet-{i}")),
             );
         }
     }
-    tabs = tabs.child(text(format!("{} rows, {} cols", sh.rows.len(), sh.width())).font(k.ty.small).color(c.text_muted).pl(8.0));
+    if may {
+        tab_strip = tab_strip.child(
+            Button::new("+")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .help("Add a sheet")
+                .on_press(add_sheet)
+                .build(k)
+                .key("sheet-add"),
+        );
+    }
+    let export_trigger = row()
+        .key("sheet-export-menu")
+        .role("button")
+        .label("Export spreadsheet")
+        .help("Export spreadsheet as .ods or .csv")
+        .expanded(v.export_menu)
+        .h(26.0)
+        .px(8.0)
+        .gap(4.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .hover(c.hover)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(|s: &mut App| {
+            if let Some(v) = &mut s.session.sheet {
+                v.export_menu = !v.export_menu;
+                if v.export_menu {
+                    v.tab_menu = false;
+                }
+            }
+        })
+        .child(text("Export").font(k.ty.small_medium).color(c.text_base))
+        .child(rune::icon(&head::DOWN, 11.0).color(c.text_muted).a11y_hidden());
+    let export_menu = Menu::new("sheet-export-dd")
+        .trigger(export_trigger)
+        .open(v.export_menu)
+        .on_close(|s: &mut App| {
+            if let Some(v) = &mut s.session.sheet {
+                v.export_menu = false;
+            }
+        })
+        .item(MenuItem::new("Export .ods (LibreOffice)").on_select_tx(|s: &mut App, tx| {
+            if let Some(v) = &mut s.session.sheet {
+                v.export_menu = false;
+            }
+            ask_ods(s, tx);
+        }))
+        .item(MenuItem::new("Export .csv (active sheet)").on_select_tx(|s: &mut App, tx| {
+            if let Some(v) = &mut s.session.sheet {
+                v.export_menu = false;
+            }
+            ask_csv(s, tx);
+        }));
+    let mut tabs = row()
+        .key("sheet-tabs")
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(el().grow(1.0).min_w(0.0).scroll_x().child(tab_strip));
+    if !mobile {
+        tabs = tabs.child(text(format!("{} \u{d7} {}", sh.rows.len(), sh.width())).font(k.ty.small).color(c.text_muted));
+    }
     if !v.stale.is_empty() {
         let n = v.stale.len();
-        tabs = tabs.child(text(format!("{n} formula{} not worked out here: {} the value {} had", if n == 1 { "" } else { "s" }, if n == 1 { "it keeps" } else { "they keep" }, if n == 1 { "it" } else { "they" })).key("sheet-stale").font(k.ty.small).color(c.danger.icon).pl(8.0));
+        tabs = tabs.child(
+            text(format!("{n} formula err{}", if n == 1 { "" } else { "s" }))
+                .key("sheet-stale")
+                .help(format!("{n} formula{} not worked out here", if n == 1 { "" } else { "s" }))
+                .font(k.ty.small)
+                .color(c.danger.icon),
+        );
     }
-    tabs = tabs
-        .child(el().grow(1.0))
-        .child(Button::new("Export .ods").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Export this spreadsheet as .ods for LibreOffice").on_press_tx(ask_ods).build(k).key("sheet-export-ods"))
-        .child(Button::new("Export .csv").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Export the active sheet as .csv").on_press_tx(ask_csv).build(k).key("sheet-export-csv"));
+    tabs = tabs.child(export_menu.build(k, layer));
 
-    let mut page = col().key("sheet").w_full().h_full().min_h(0.0).padding(12.0).gap(8.0);
+    let mut page = col().key("sheet").w_full().h_full().min_h(0.0).padding(if mobile { 8.0 } else { 12.0 }).gap(8.0);
     if let Some(why) = v.readonly_why {
         page = page.child(
             row()
@@ -9993,36 +10099,54 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
         );
     }
 
-    // Formula bar (shown read-only when locked so users can inspect formulas)
+    // Formula bar: bordered cell-address badge + fx label + full-width input
     let addr = match sel {
         Some((r1, c1, r2, c2)) if (r1, c1) != (r2, c2) => format!("{}{}:{}{}", sheet::column_name(c1), r1 + 1, sheet::column_name(c2), r2 + 1),
         Some((r, col, _, _)) => format!("{}{}", sheet::column_name(col), r + 1),
-        None => String::new(),
+        None => "--".into(),
     };
+    let cell_badge = row()
+        .key("cell-name")
+        .min_w(46.0)
+        .h(28.0)
+        .px(8.0)
+        .center()
+        .radius(k.radius.sm)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(text(addr).font(k.ty.mono).color(if sel.is_some() { c.text_base } else { c.text_muted }));
     let entry = TextInput::new(&v.entry)
         .disabled(!may)
         .placeholder(if !may {
             "Read-only spreadsheet"
         } else if v.cursor.is_some() {
-            "Type text, a number, true or false, or a formula starting with =. Enter saves it"
+            "Value or =formula (Enter to save)"
         } else {
-            "Press a cell to change it (Shift+click for a range)"
+            "Select a cell or type =formula"
         })
         .on_edit(|s: &mut App| &mut s.sheet.as_mut().expect("a sheet is showing").entry)
         .on_submit(|s: &mut App, tx: &mut Tx| commit_cell_move(s, 1, 0, Some(tx)))
         .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| sheet_entry_key(s, ev, tx))
         .build(k)
         .grow(1.0)
+        .min_w(0.0)
         .key("cell-entry");
-    page = page.child(row().key("cell-bar").w_full().gap(8.0).center_y().child(text(addr).key("cell-name").font(k.ty.ui_medium).color(c.text_muted).min_w(56.0)).child(entry));
+    page = page.child(
+        row()
+            .key("cell-bar")
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(cell_badge)
+            .child(text("fx").key("cell-fx").font(k.ty.mono).color(c.text_muted))
+            .child(entry),
+    );
 
     if may {
         let mut tools = row()
             .key("cell-tools")
-            .w_full()
             .gap(4.0)
             .center_y()
-            .flex_wrap()
             .child(
                 Button::new("Undo")
                     .control_size(ControlSize::Small)
@@ -10074,6 +10198,9 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
                     .build(k)
                     .key("sheet-paste"),
             );
+        if !mobile {
+            tools = tools.w_full().flex_wrap();
+        }
 
         if let (Some((r, col_i)), Some((book, styles))) = (v.cursor, &v.looks) {
             let (sel_rows, sel_cols) = sel.map_or((1, 1), |(r1, c1, r2, c2)| (r2 - r1 + 1, c2 - c1 + 1));
@@ -10082,7 +10209,10 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
             let kind = styles.kind(&style);
             let plain = !styles.formatted(&style);
             let b = |key: &str, label: &str, on: bool, help: &str, change: calc::Fmt| {
-                Button::new(label).control_size(ControlSize::Small).variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).help(help).on_press(move |s: &mut App| format_picked(s, change.clone())).build(k).key(key.to_owned())
+                seg_pill(label, on, k)
+                    .help(help.to_owned())
+                    .on_press(move |s: &mut App| format_picked(s, change.clone()))
+                    .key(key.to_owned())
             };
             let shift = |key: &str, label: String, help: &str, rows: bool, off: usize, n: i64| {
                 Button::new(label).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help(help).on_press(move |s: &mut App| shift_picked(s, rows, off, n)).build(k).key(key.to_owned())
@@ -10105,7 +10235,11 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
                 .child(b("fmt-money", "$", kind == Some("currency"), "Money. Press again for no format", number("currency", kind == Some("currency"))))
                 .child(b("fmt-date", "Date", kind == Some("date"), "A date. Press again for no format", number("date", kind == Some("date"))))
                 .child(b("fmt-time", "Time", kind == Some("time"), "A time of day. Press again for no format", number("time", kind == Some("time"))));
-            page = page.child(tools);
+            page = page.child(if mobile {
+                el().key("sheet-tools-scroll").w_full().min_w(0.0).scroll_x().child(tools)
+            } else {
+                tools
+            });
 
             let (r_above, r_below, r_del) = if sel_rows > 1 {
                 (format!("{sel_rows} rows above"), format!("+ {sel_rows} rows"), format!("\u{2212} {sel_rows} rows"))
@@ -10117,22 +10251,24 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
             } else {
                 ("Col left".into(), "+ col".into(), "\u{2212} col".into())
             };
-            page = page.child(
-                row()
-                    .key("cell-shift")
-                    .w_full()
-                    .gap(4.0)
-                    .center_y()
-                    .child(shift("row-above", r_above, "Put row(s) in above the selection", true, 0, 1))
-                    .child(shift("row-below", r_below, "Put row(s) in below the selection", true, 1, 1))
-                    .child(shift("row-del", r_del, "Take the selected row(s) out", true, 0, -1))
-                    .child(Divider::vertical().build(k))
-                    .child(shift("col-left", c_left, "Put column(s) in left of the selection", false, 0, 1))
-                    .child(shift("col-right", c_right, "Put column(s) in right of the selection", false, 1, 1))
-                    .child(shift("col-del", c_del, "Take the selected column(s) out", false, 0, -1)),
-            );
+            let shift_bar = row()
+                .key("cell-shift")
+                .gap(4.0)
+                .center_y()
+                .child(shift("row-above", r_above, "Put row(s) in above the selection", true, 0, 1))
+                .child(shift("row-below", r_below, "Put row(s) in below the selection", true, 1, 1))
+                .child(shift("row-del", r_del, "Take the selected row(s) out", true, 0, -1))
+                .child(Divider::vertical().build(k))
+                .child(shift("col-left", c_left, "Put column(s) in left of the selection", false, 0, 1))
+                .child(shift("col-right", c_right, "Put column(s) in right of the selection", false, 1, 1))
+                .child(shift("col-del", c_del, "Take the selected column(s) out", false, 0, -1));
+            page = page.child(el().key("sheet-shift-scroll").w_full().min_w(0.0).scroll_x().child(shift_bar));
         } else {
-            page = page.child(tools);
+            page = page.child(if mobile {
+                el().key("sheet-tools-scroll").w_full().min_w(0.0).scroll_x().child(tools)
+            } else {
+                tools
+            });
         }
     }
     page.child(grid).child(tabs)
@@ -10185,9 +10321,10 @@ fn cull_map_dots<T: Copy>(items: &[(T, map::P)], cam: &map::Camera, w: f32, h: f
         .collect()
 }
 
-fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
+fn map_view(m: &MapView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &k.c;
     let (w, h) = m.size;
+    let mobile = is_mobile_width(s.global.viewport_w) || (w > 1.0 && w < 560.0);
     let ink = c.text_accent;
     let now = now_secs();
     let to = |p: map::P| m.cam.project(p, w, h);
@@ -10321,6 +10458,7 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
         .on_drag(|s: &mut App, d, _| {
             let (mut put, mut props) = (None, serde_json::json!({}));
             let (may, mut moved, mut finish_now) = (map_changes(s), None, false);
+            let mob = is_mobile_width(s.global.viewport_w);
             let now = now_secs();
             if let Some(m) = &mut s.map {
                 // a press that hardly moved is a press, whatever it was on
@@ -10380,6 +10518,13 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
                     Phase::Up if d.dx.hypot(d.dy) < 5.0 => {
                         m.cam = m.grab;
                         m.picked = map::hit(m.feats.iter().enumerate().filter(|(_, f)| map_visible(m, f, now)), &m.cam, m.size.0, m.size.1, d.x, d.y);
+                        if m.picked.is_some() {
+                            m.legend_open = false;
+                            m.tools_menu = false;
+                            if mob || m.size.0 < 560.0 {
+                                m.list_open = false;
+                            }
+                        }
                     }
                     _ => m.cam = map::Camera::dragged(m.grab, d.dx, d.dy),
                 }
@@ -10504,6 +10649,7 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
         } else {
             dot = dot.on_drag(move |s: &mut App, d, _| {
                 let may = map_changes(s);
+                let mob = is_mobile_width(s.global.viewport_w);
                 let mut pan_tiles = false;
                 let mut do_shift = None;
                 if let Some(m) = &mut s.map {
@@ -10533,6 +10679,13 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
                             } else if d.dx.hypot(d.dy) < 5.0 {
                                 m.cam = m.grab;
                                 m.picked = if m.picked == Some(i) { None } else { Some(i) };
+                                if m.picked.is_some() {
+                                    m.legend_open = false;
+                                    m.tools_menu = false;
+                                    if mob || m.size.0 < 560.0 {
+                                        m.list_open = false;
+                                    }
+                                }
                             } else {
                                 m.cam = map::Camera::dragged(m.grab, d.dx, d.dy);
                                 pan_tiles = true;
@@ -10580,17 +10733,35 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
             }));
         }
     }
-    // the picked point's details
+    // the picked point's details: floating top-left card on desktop, clean bottom sheet on mobile
     if let Some(f) = m.picked.and_then(|i| m.feats.get(i)) {
-        let mut card = col().key("map-detail").absolute(12.0, 12.0).w(290.0).padding(12.0).gap(6.0).radius(k.radius.md).fill(c.layer_01).border(1.0, c.border_weak);
         let what = match f.geoms.first() {
             Some(map::Geom::Line(_)) => "A line",
             Some(map::Geom::Area(_)) => "An area",
             _ => "A point",
         };
-        card = card.child(text(if f.name.is_empty() { what.to_owned() } else { f.name.clone() }).font(k.ty.ui_medium).color(c.text_base));
+        let header_row = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .justify_between()
+            .child(text(if f.name.is_empty() { what.to_owned() } else { f.name.clone() }).font(k.ty.ui_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0))
+            .child(
+                IconButton::new(&head::X)
+                    .control_size(ControlSize::Small)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .help("Close details")
+                    .on_press(|s: &mut App| {
+                        if let Some(m) = &mut s.map {
+                            m.picked = None;
+                        }
+                    })
+                    .build(k)
+                    .key("feature-close"),
+            );
+        let mut inner = col().w_full().gap(6.0);
         if let Some([lon, lat]) = map::feature_coord(f) {
-            card = card.child(
+            inner = inner.child(
                 text(format!("{what}  {}", map::format_coord_mgrs(lon, lat)))
                     .key("feature-coord")
                     .font(k.ty.mono)
@@ -10600,7 +10771,7 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
             );
         }
         if !f.note.is_empty() {
-            card = card.child(
+            inner = inner.child(
                 Markdown::new(md::shallow(&f.note).into_owned())
                     .selectable(true)
                     .on_link_tx(follow)
@@ -10612,9 +10783,9 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
         // orrery's body id shows as its link, not as a loose property
         let orrery = prop("orrery").and_then(map::orrery_link);
         for (key, v) in f.props.iter().filter(|(key, _)| key != "name" && key != "note" && !(key == "orrery" && orrery.is_some())).take(8) {
-            card = card.child(row().gap(6.0).child(text(key.clone()).font(k.ty.small).color(c.text_faint)).child(text(v.clone()).font(k.ty.small).color(c.text_base).truncate().grow(1.0).min_w(0.0)));
+            inner = inner.child(row().gap(6.0).child(text(key.clone()).font(k.ty.small).color(c.text_faint)).child(text(v.clone()).font(k.ty.small).color(c.text_base).truncate().grow(1.0).min_w(0.0)));
         }
-        let mut leads = row().key("map-leads").gap(6.0);
+        let mut leads = row().key("map-leads").gap(6.0).flex_wrap();
         if let Some(path) = orrery {
             leads = leads.child(Button::new("Open in orrery").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("This feature's body, in orrery on the ship").on_press_tx(move |s: &mut App, tx| {
                 // orrery is another app on the ship: it opens in the browser
@@ -10644,7 +10815,7 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
             None => {}
         }
         if orrery_or_source(f) {
-            card = card.child(leads);
+            inner = inner.child(leads);
         }
         if map_changes(s) {
             let at = f.at;
@@ -10663,7 +10834,7 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
             for ink in map::KIND_COLORS {
                 inks = inks.child(el().key(format!("colour:{ink}")).size(16.0, 16.0).radius(8.0).fill(rune::color::hex(ink).unwrap_or(c.text_accent)).label(format!("Colour {ink}")).on_press(set("color", Some(ink))));
             }
-            card = card
+            inner = inner
                 .child(icons.child(small("No icon").on_press(set("icon", None)).build(k).key("icon:none")))
                 .child(
                     inks.flex_wrap()
@@ -10671,8 +10842,8 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
                         .child(small("Custom").help("Enter any #rrggbb colour").on_press(move |s: &mut App| ask_feature_at(s, at, 6)).build(k).key("colour:custom")),
                 )
                 .child(
-                    row().gap(6.0)
-                        .child(Button::new("Edit").control_size(ControlSize::Small).help("Its name, kind and note").on_press(move |s: &mut App| ask_feature(s, at)).build(k).key("feature-edit"))
+                    row().w_full().gap(6.0).justify_between()
+                        .child(Button::new("Edit").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).help("Its name, kind and note").on_press(move |s: &mut App| ask_feature(s, at)).build(k).key("feature-edit"))
                         .child(Button::new("Delete").control_size(ControlSize::Small).variant(ButtonVariant::Danger).on_press(move |s: &mut App| {
                             if write_map(s, |body| map::remove(body, at))
                                 && let Some(m) = &mut s.map {
@@ -10692,150 +10863,277 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
                 };
                 icons = icons.child(b.key(format!("pin:{name}")));
             }
-            card = card
+            inner = inner
                 .child(text("Its pin, kept on this computer. Orrery keeps this map, so the choice is not written to it.").font(k.ty.small).color(c.text_faint).wrap())
                 .child(icons.child(small("Kind's pin").on_press(move |s: &mut App| set_pin(s, &id, None)).build(k).key("pin:none")));
         }
+        let card = if mobile {
+            let inner_max_h = (h * 0.42).clamp(140.0, 260.0);
+            col()
+                .key("map-detail")
+                .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                .padding(12.0)
+                .gap(8.0)
+                .fill(c.layer_01)
+                .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+                .child(row().w_full().justify_center().child(el().w(34.0).h(4.0).radius(2.0).fill(c.border_strong)))
+                .child(header_row)
+                .child(col().w_full().max_h(inner_max_h).child(inner).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
+        } else {
+            let inner_max_h = (h - 140.0).clamp(140.0, 480.0);
+            col()
+                .key("map-detail")
+                .absolute(12.0, 12.0)
+                .w(290.0)
+                .padding(12.0)
+                .gap(8.0)
+                .radius(k.radius.md)
+                .fill(c.layer_01)
+                .border(1.0, c.border_weak)
+                .child(header_row)
+                .child(col().w_full().max_h(inner_max_h).child(inner).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
+        };
         view = view.child(card);
     }
-    // right-side overlays: legend + optional searchable feature list & age filter
+    // right-side overlays: legend (collapsible Layers pill on mobile) + optional searchable feature list & age filter
     let kinds = map::kinds(&m.feats);
+    let layer_count = kinds.len().min(MAP_KINDS) + m.under.len();
     let show_legend = kinds.len() > 1 || kinds.iter().any(|(kind, _)| !kind.is_empty()) || !m.under.is_empty();
-    if show_legend || m.list_open {
-        let mut right = col().key("map-right").absolute((w - 252.0).max(12.0), 12.0).w(240.0).gap(8.0);
-        if show_legend {
-            let mut legend = col().key("map-legend").w_full().padding(6.0).gap(2.0).radius(k.radius.md).fill(c.layer_01).border(1.0, c.border_weak);
-            for (kind, n) in kinds.into_iter().take(MAP_KINDS) {
-                let off = m.hidden.contains(&kind);
-                let swatch = if kind.is_empty() { "#2e86c1" } else { map::kind_color(&kind) };
-                let label = format!("{} ({n})", if kind.is_empty() { "no kind" } else { &kind });
-                legend = legend.child(
-                    row().key(format!("kind:{kind}"))
-                        .h(24.0)
-                        .px(6.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(k.radius.sm)
-                        .label(format!("{label}, {}", if off { "hidden" } else { "shown" }))
-                        .on_press(move |s: &mut App| {
-                            if let Some(m) = &mut s.map {
-                                if !m.hidden.remove(&kind) {
-                                    m.hidden.insert(kind.clone());
+    let build_legend = || {
+        let mut legend = col().key("map-legend").w_full().padding(8.0).gap(2.0).radius(k.radius.md).fill(c.layer_01).border(1.0, c.border_weak);
+        if mobile {
+            legend = legend.child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .pb(4.0)
+                    .child(text("Layers").font(k.ty.small_medium).color(c.text_base))
+                    .child(
+                        IconButton::new(&head::X)
+                            .control_size(ControlSize::Small)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .help("Close layers")
+                            .on_press(|s: &mut App| {
+                                if let Some(m) = &mut s.map {
+                                    m.legend_open = false;
                                 }
-                                // a hidden feature is not left picked
-                                if m.picked.and_then(|i| m.feats.get(i)).is_some_and(|f| m.hidden.contains(&f.kind)) {
-                                    m.picked = None;
-                                }
+                            })
+                            .build(k)
+                            .key("map-layers-close"),
+                    ),
+            );
+        }
+        for (kind, n) in kinds.iter().take(MAP_KINDS) {
+            let kind = kind.clone();
+            let off = m.hidden.contains(&kind);
+            let swatch = if kind.is_empty() { "#2e86c1" } else { map::kind_color(&kind) };
+            let label = format!("{} ({n})", if kind.is_empty() { "no kind" } else { &kind });
+            legend = legend.child(
+                row().key(format!("kind:{kind}"))
+                    .h(26.0)
+                    .px(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .hover(c.hover)
+                    .label(format!("{label}, {}", if off { "hidden" } else { "shown" }))
+                    .on_press(move |s: &mut App| {
+                        if let Some(m) = &mut s.map {
+                            if !m.hidden.remove(&kind) {
+                                m.hidden.insert(kind.clone());
                             }
-                        })
-                        .child(el().size(10.0, 10.0).radius(5.0).fill(rune::color::hex(swatch).unwrap_or(ink).alpha(if off { 0.3 } else { 1.0 })))
-                        .child(text(label).font(k.ty.small).color(if off { c.text_faint } else { c.text_base }).truncate().grow(1.0).min_w(0.0)),
-                );
+                            // a hidden feature is not left picked
+                            if m.picked.and_then(|i| m.feats.get(i)).is_some_and(|f| m.hidden.contains(&f.kind)) {
+                                m.picked = None;
+                            }
+                        }
+                    })
+                    .child(el().size(10.0, 10.0).radius(5.0).fill(rune::color::hex(swatch).unwrap_or(ink).alpha(if off { 0.3 } else { 1.0 })))
+                    .child(text(label).font(k.ty.small).color(if off { c.text_faint } else { c.text_base }).truncate().grow(1.0).min_w(0.0)),
+            );
+        }
+        for (name, feats) in &m.under {
+            let say = feats.as_ref().map_or(format!("Layer {name} could not be read."), |f| format!("Layer: {name} ({})", f.len()));
+            legend = legend.child(text(say).font(k.ty.small).color(c.text_muted).wrap());
+        }
+        legend
+    };
+    let build_list_panel = || {
+        let mut panel = col().key("map-feature-list").w_full().padding(8.0).gap(6.0).radius(k.radius.md).fill(c.layer_01).border(1.0, c.border_weak);
+        panel = panel.child(
+            row().w_full().justify_between().center_y()
+                .child(text("Features").font(k.ty.small_medium).color(c.text_base))
+                .child(Button::new("Close").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| {
+                    if let Some(m) = &mut s.map {
+                        m.list_open = false;
+                    }
+                }).build(k).key("map-list-close")),
+        );
+        let mut ages = row().key("map-age-filter").w_full().gap(4.0).flex_wrap();
+        for (label, secs, key) in [
+            ("All", None, "age:all"),
+            ("24h", Some(86_400), "age:24h"),
+            ("7d", Some(7 * 86_400), "age:7d"),
+            ("30d", Some(30 * 86_400), "age:30d"),
+            ("1y", Some(365 * 86_400), "age:1y"),
+        ] {
+            ages = ages.child(
+                Button::new(label)
+                    .control_size(ControlSize::Small)
+                    .variant(if m.age == secs { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                    .on_press(move |s: &mut App| {
+                        let now = now_secs();
+                        if let Some(m) = &mut s.map {
+                            m.age = secs;
+                            if m.picked.and_then(|i| m.feats.get(i)).is_some_and(|f| !map_visible(m, f, now)) {
+                                m.picked = None;
+                            }
+                        }
+                    })
+                    .build(k)
+                    .key(key),
+            );
+        }
+        panel = panel.child(ages);
+        panel = panel.child(
+            TextInput::new(&m.list_query)
+                .placeholder("Filter features...")
+                .on_edit(|s: &mut App| &mut s.map.as_mut().expect("map is open").list_query)
+                .build(k)
+                .w_full()
+                .key("map-list-query"),
+        );
+        let q = m.list_query.text.trim().to_lowercase();
+        let mut rows = col().w_full().gap(2.0);
+        let mut listed = 0usize;
+        for (i, f) in m.feats.iter().enumerate() {
+            if !map_visible(m, f, now) {
+                continue;
             }
-            for (name, feats) in &m.under {
-                let say = feats.as_ref().map_or(format!("Layer {name} could not be read."), |f| format!("Layer: {name} ({})", f.len()));
-                legend = legend.child(text(say).font(k.ty.small).color(c.text_muted).wrap());
+            if !q.is_empty()
+                && !f.name.to_lowercase().contains(&q)
+                && !f.kind.to_lowercase().contains(&q)
+                && !f.note.to_lowercase().contains(&q)
+            {
+                continue;
             }
-            right = right.child(legend);
+            listed += 1;
+            if listed > 200 {
+                break;
+            }
+            let on = m.picked == Some(i);
+            let title = if f.name.is_empty() { format!("Feature {}", i + 1) } else { f.name.clone() };
+            rows = rows.child(
+                row().key(format!("map-item:{i}"))
+                    .w_full()
+                    .h(26.0)
+                    .px(6.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .fill(if on { c.layer_02 } else { rune::Color::TRANSPARENT })
+                    .on_press(move |s: &mut App| {
+                        let mob = is_mobile_width(s.global.viewport_w);
+                        if let Some(m) = &mut s.map
+                            && let Some(f) = m.feats.get(i) {
+                                m.picked = Some(i);
+                                m.legend_open = false;
+                                if mob || m.size.0 < 560.0 {
+                                    m.list_open = false;
+                                }
+                                m.cam = map::Camera::fit(std::slice::from_ref(f), m.size.0, m.size.1);
+                            }
+                        sync_tiles(s);
+                    })
+                    .child(el().size(8.0, 8.0).radius(4.0).fill(rune::color::hex(&f.color).unwrap_or(ink)))
+                    .child(text(title).font(k.ty.small).color(c.text_base).truncate().grow(1.0).min_w(0.0))
+                    .children((!f.kind.is_empty()).then(|| text(f.kind.clone()).font(k.ty.small).color(c.text_faint))),
+            );
+        }
+        if listed == 0 {
+            rows = rows.child(text("No matching features").font(k.ty.small).color(c.text_faint).padding(4.0));
+        }
+        panel.child(col().w_full().max_h((h - 240.0).clamp(100.0, 260.0)).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
+    };
+
+    if mobile {
+        if show_legend {
+            let layers_pill = row()
+                .key("map-layers-toggle")
+                .role("button")
+                .label(format!("Layers ({layer_count})"))
+                .pin(None, Some(10.0), Some(10.0), None)
+                .h(32.0)
+                .px(10.0)
+                .gap(4.0)
+                .center_y()
+                .radius(999.0)
+                .fill(if m.legend_open { sel_tint(k) } else { c.layer_01.alpha(0.95) })
+                .border(1.0, if m.legend_open { sel_border(k) } else { c.border_base })
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut App| {
+                    if let Some(m) = &mut s.map {
+                        m.legend_open = !m.legend_open;
+                        if m.legend_open {
+                            m.list_open = false;
+                            m.tools_menu = false;
+                            m.picked = None;
+                        }
+                    }
+                })
+                .child(text(format!("Layers ({layer_count})")).font(k.ty.small_medium).color(if m.legend_open { c.text_accent } else { c.text_base }));
+            view = view.child(layers_pill);
+        }
+        if show_legend && m.legend_open {
+            view = view.child(
+                col()
+                    .key("map-right")
+                    .pin(None, Some(48.0), Some(10.0), None)
+                    .w((w - 20.0).min(240.0))
+                    .child(build_legend()),
+            );
+        } else if m.list_open {
+            view = view.child(
+                col()
+                    .key("map-right")
+                    .pin(Some(10.0), Some(48.0), Some(10.0), None)
+                    .child(build_list_panel()),
+            );
+        }
+    } else if show_legend || m.list_open {
+        let mut right_inner = col().w_full().gap(8.0);
+        if show_legend {
+            right_inner = right_inner.child(build_legend());
         }
         if m.list_open {
-            let mut panel = col().key("map-feature-list").w_full().padding(8.0).gap(6.0).radius(k.radius.md).fill(c.layer_01).border(1.0, c.border_weak);
-            panel = panel.child(
-                row().w_full().justify_between().center_y()
-                    .child(text("Features").font(k.ty.small_medium).color(c.text_base))
-                    .child(Button::new("Close").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| {
-                        if let Some(m) = &mut s.map {
-                            m.list_open = false;
-                        }
-                    }).build(k).key("map-list-close")),
-            );
-            let mut ages = row().key("map-age-filter").w_full().gap(4.0).flex_wrap();
-            for (label, secs, key) in [
-                ("All", None, "age:all"),
-                ("24h", Some(86_400), "age:24h"),
-                ("7d", Some(7 * 86_400), "age:7d"),
-                ("30d", Some(30 * 86_400), "age:30d"),
-                ("1y", Some(365 * 86_400), "age:1y"),
-            ] {
-                ages = ages.child(
-                    Button::new(label)
-                        .control_size(ControlSize::Small)
-                        .variant(if m.age == secs { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
-                        .on_press(move |s: &mut App| {
-                            let now = now_secs();
-                            if let Some(m) = &mut s.map {
-                                m.age = secs;
-                                if m.picked.and_then(|i| m.feats.get(i)).is_some_and(|f| !map_visible(m, f, now)) {
-                                    m.picked = None;
-                                }
-                            }
-                        })
-                        .build(k)
-                        .key(key),
-                );
-            }
-            panel = panel.child(ages);
-            panel = panel.child(
-                TextInput::new(&m.list_query)
-                    .placeholder("Filter features...")
-                    .on_edit(|s: &mut App| &mut s.map.as_mut().expect("map is open").list_query)
-                    .build(k)
-                    .w_full()
-                    .key("map-list-query"),
-            );
-            let q = m.list_query.text.trim().to_lowercase();
-            let mut rows = col().w_full().gap(2.0);
-            let mut listed = 0usize;
-            for (i, f) in m.feats.iter().enumerate() {
-                if !map_visible(m, f, now) {
-                    continue;
-                }
-                if !q.is_empty()
-                    && !f.name.to_lowercase().contains(&q)
-                    && !f.kind.to_lowercase().contains(&q)
-                    && !f.note.to_lowercase().contains(&q)
-                {
-                    continue;
-                }
-                listed += 1;
-                if listed > 200 {
-                    break;
-                }
-                let on = m.picked == Some(i);
-                let title = if f.name.is_empty() { format!("Feature {}", i + 1) } else { f.name.clone() };
-                rows = rows.child(
-                    row().key(format!("map-item:{i}"))
-                        .w_full()
-                        .h(26.0)
-                        .px(6.0)
-                        .gap(6.0)
-                        .center_y()
-                        .radius(k.radius.sm)
-                        .fill(if on { c.layer_02 } else { rune::Color::TRANSPARENT })
-                        .on_press(move |s: &mut App| {
-                            if let Some(m) = &mut s.map
-                                && let Some(f) = m.feats.get(i) {
-                                    m.picked = Some(i);
-                                    m.cam = map::Camera::fit(std::slice::from_ref(f), m.size.0, m.size.1);
-                                }
-                            sync_tiles(s);
-                        })
-                        .child(el().size(8.0, 8.0).radius(4.0).fill(rune::color::hex(&f.color).unwrap_or(ink)))
-                        .child(text(title).font(k.ty.small).color(c.text_base).truncate().grow(1.0).min_w(0.0))
-                        .children((!f.kind.is_empty()).then(|| text(f.kind.clone()).font(k.ty.small).color(c.text_faint))),
-                );
-            }
-            if listed == 0 {
-                rows = rows.child(text("No matching features").font(k.ty.small).color(c.text_faint).padding(4.0));
-            }
-            panel = panel.child(col().w_full().max_h((h - 240.0).clamp(100.0, 300.0)).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k));
-            right = right.child(panel);
+            right_inner = right_inner.child(build_list_panel());
         }
-        view = view.child(right);
+        // Keep desktop right overlays bounded above the bottom-right zoom pill and bottom toolbar.
+        let right_max_h = (h - 204.0).max(120.0);
+        view = view.child(
+            col()
+                .key("map-right")
+                .pin(None, Some(12.0), Some(12.0), None)
+                .w(240.0)
+                .max_h(right_max_h)
+                .child(right_inner)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll_bar(k),
+        );
     }
-    let zoom = |key: &str, label: &str, f: f64| {
-        Button::new(label)
-            .control_size(ControlSize::Small)
+
+    let zoom_btn = |key: &str, label: &str, f: f64| {
+        row()
+            .key(key.to_owned())
+            .role("button")
+            .label(if f == 0.0 { "Fit map".to_owned() } else if f > 1.0 { "Zoom in".to_owned() } else { "Zoom out".to_owned() })
+            .w(32.0)
+            .h(30.0)
+            .center()
+            .radius(k.radius.sm)
+            .hover(c.hover)
+            .cursor(rune::Cursor::Pointer)
             .on_press(move |s: &mut App| {
                 if let Some(m) = &mut s.map {
                     let (w, h) = m.size;
@@ -10843,9 +11141,27 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
                 }
                 sync_tiles(s);
             })
-            .build(k)
-            .key(key.to_owned())
+            .child(text(label.to_owned()).font(k.ty.small_medium).color(c.text_base))
     };
+    // Floating vertical Zoom pill on the right edge (clear of bottom sheet / legend popovers on mobile).
+    let show_zoom = !mobile || (m.picked.is_none() && !m.legend_open && !m.list_open);
+    if show_zoom {
+        let mob_top = if show_legend { 54.0 } else { 12.0 };
+        let zoom_pill = col()
+            .key("map-zoom")
+            .pin(None, if mobile { Some(mob_top) } else { None }, Some(12.0), if mobile { None } else { Some(64.0) })
+            .padding(2.0)
+            .gap(2.0)
+            .radius(k.radius.md)
+            .fill(c.layer_01.alpha(0.94))
+            .border(1.0, c.border_base)
+            .child(zoom_btn("zoom-in", "+", 2.0))
+            .child(Divider::horizontal().build(k))
+            .child(zoom_btn("zoom-out", "\u{2212}", 0.5))
+            .child(Divider::horizontal().build(k))
+            .child(zoom_btn("zoom-fit", "Fit", 0.0));
+        view = view.child(zoom_pill);
+    }
     // what the ground is: the base map with whom it is owed to, or why there is none
     let ground = match (&s.tiles_off, tiled) {
         (Some(why), _) if s.conn.is_some() => format!("   no base map: {why}"),
@@ -10853,84 +11169,212 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
         _ => String::new(),
     };
     let showing = m.feats.iter().filter(|f| map_visible(m, f, now)).count();
-    let count = text(if showing == m.feats.len() { format!("{showing} shapes{ground}") } else { format!("{showing} of {} shapes{ground}", m.feats.len()) }).font(k.ty.small).color(c.text_muted);
-    let mut draw = Vec::new();
-    if map_changes(s) {
+    let count_str = if showing == m.feats.len() { format!("{showing} shapes{ground}") } else { format!("{showing} of {} shapes{ground}", m.feats.len()) };
+    let editable = map_changes(s);
+
+    // Build shared Tools overflow menu (secondary actions stay off the bottom bar so it never wraps or collides).
+    let build_tools_menu = |layer: &mut Vec<El>, include_features: bool| {
+        let tools_trigger = row()
+            .key("map-tools-menu")
+            .role("button")
+            .label("Map tools")
+            .expanded(m.tools_menu)
+            .h(26.0)
+            .px(8.0)
+            .gap(4.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .fill(c.layer_02)
+            .border(1.0, c.border_base)
+            .hover(c.hover)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut App| {
+                if let Some(m) = &mut s.map {
+                    m.tools_menu = !m.tools_menu;
+                    if m.tools_menu {
+                        m.legend_open = false;
+                    }
+                }
+            })
+            .child(text("Tools").font(k.ty.small_medium).color(c.text_base))
+            .child(rune::icon(&head::DOWN, 11.0).color(c.text_muted).a11y_hidden());
+        let mut tmenu = Menu::new("map-tools-dd")
+            .trigger(tools_trigger)
+            .open(m.tools_menu)
+            .on_close(|s: &mut App| {
+                if let Some(m) = &mut s.map {
+                    m.tools_menu = false;
+                }
+            });
+        if include_features {
+            tmenu = tmenu.item(MenuItem::new("Features & age filter").on_select(|s: &mut App| {
+                if let Some(m) = &mut s.map {
+                    m.tools_menu = false;
+                    m.legend_open = false;
+                    m.list_open = !m.list_open;
+                }
+            }));
+        }
+        let base_lbl = if editable { format!("Base map: {} (switch)", m.style) } else { format!("Base map: {}", m.style) };
+        tmenu = tmenu.item(MenuItem::new(base_lbl).disabled(!editable).on_select(|s: &mut App| {
+            if let Some(m) = &mut s.map {
+                m.tools_menu = false;
+            }
+            next_base(s);
+        }));
+        if editable {
+            if mobile {
+                tmenu = tmenu
+                    .separator()
+                    .item(MenuItem::new("Undo").disabled(m.undo.is_empty()).on_select(|s: &mut App| {
+                        if let Some(m) = &mut s.map {
+                            m.tools_menu = false;
+                        }
+                        map_undo(s);
+                    }))
+                    .item(MenuItem::new("Redo").disabled(m.redo.is_empty()).on_select(|s: &mut App| {
+                        if let Some(m) = &mut s.map {
+                            m.tools_menu = false;
+                        }
+                        map_redo(s);
+                    }));
+            }
+            tmenu = tmenu.separator().item(MenuItem::new("Import GPX / KML / GeoJSON").on_select_tx(|s: &mut App, tx| {
+                if let Some(m) = &mut s.map {
+                    m.tools_menu = false;
+                }
+                ask_map_import(s, tx);
+            }));
+        }
+        tmenu = tmenu
+            .separator()
+            .item(MenuItem::new("Export GPX").on_select_tx(|s: &mut App, tx| {
+                if let Some(m) = &mut s.map {
+                    m.tools_menu = false;
+                }
+                ask_gpx(s, tx);
+            }))
+            .item(MenuItem::new("Export GeoJSON").on_select_tx(|s: &mut App, tx| {
+                if let Some(m) = &mut s.map {
+                    m.tools_menu = false;
+                }
+                ask_geojson(s, tx);
+            }));
+        if s.conn.is_some() {
+            tmenu = tmenu.item(MenuItem::new("Refresh tiles").on_select(|s: &mut App| {
+                if let Some(m) = &mut s.map {
+                    m.tools_menu = false;
+                }
+                refresh_tiles(s);
+            }));
+        }
+        if s.conn.is_some() && s.tile_status.as_ref().is_some_and(|t| !t.token) {
+            tmenu = tmenu.item(MenuItem::new("Set Mapbox token").on_select(|s: &mut App| {
+                if let Some(m) = &mut s.map {
+                    m.tools_menu = false;
+                }
+                ask_token(s);
+            }));
+        }
+        tmenu.build(k, layer)
+    };
+
+    if mobile {
+        // Hide bottom draw bar while the feature detail bottom sheet is up so controls never overlap.
+        if m.picked.is_none() {
+            let mut draw_row = row().gap(4.0).center_y();
+            if editable {
+                for (tool, label, key, help) in [
+                    (map::Draw::Point, "Point", "map-point", "Put a point where the map is pressed next"),
+                    (map::Draw::Line, "Line", "map-line", "Draw a line"),
+                    (map::Draw::Area, "Area", "map-area", "Draw an area"),
+                    (map::Draw::Ring, "Ring", "map-ring", "Draw a ring"),
+                ] {
+                    draw_row = draw_row.child(
+                        seg_pill(label, m.tool == Some(tool), k)
+                            .help(help)
+                            .on_press(move |s: &mut App| {
+                                if let Some(m) = &mut s.map {
+                                    m.tool = Some(tool).filter(|t| m.tool != Some(*t));
+                                    m.verts.clear();
+                                    m.hover = None;
+                                    m.last_click = None;
+                                }
+                            })
+                            .key(key),
+                    );
+                }
+                if !m.verts.is_empty() && m.tool != Some(map::Draw::Ring) {
+                    draw_row = draw_row.child(Button::new("Done").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(finish_shape).build(k).key("map-done"));
+                }
+            } else {
+                draw_row = draw_row.child(text(count_str).font(k.ty.small).color(c.text_muted));
+            }
+            view = view.child(
+                row()
+                    .key("map-tools")
+                    .pin(Some(10.0), None, Some(10.0), Some(10.0))
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(k.radius.md)
+                    .fill(c.layer_01.alpha(0.95))
+                    .border(1.0, c.border_base)
+                    .child(el().grow(1.0).min_w(0.0).scroll_x().child(draw_row))
+                    .child(build_tools_menu(layer, true)),
+            );
+        }
+        return view;
+    }
+
+    // Desktop single-row floating bottom bar: Draw + Undo/Redo + Features + Tools menu + count (never wraps into zoom/coords)
+    let mut draw_row = row().gap(4.0).center_y();
+    if editable {
         for (tool, label, key, help) in [
             (map::Draw::Point, "Point", "map-point", "Put a point where the map is pressed next. Press again to stop"),
             (map::Draw::Line, "Line", "map-line", "Draw a line: press for each corner, then Enter, double-click or Done"),
             (map::Draw::Area, "Area", "map-area", "Draw an area: press for each corner, then Enter, double-click or Done"),
             (map::Draw::Ring, "Ring", "map-ring", "Draw a ring: press its centre, then its edge"),
         ] {
-            draw.push(Button::new(label).control_size(ControlSize::Small).variant(if m.tool == Some(tool) { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).help(help).on_press(move |s: &mut App| {
-                if let Some(m) = &mut s.map {
-                    // another tool, or the same one again to stop: what was being drawn is dropped
-                    m.tool = Some(tool).filter(|t| m.tool != Some(*t));
-                    m.verts.clear();
-                    m.hover = None;
-                    m.last_click = None;
-                }
-            }).build(k).key(key));
+            draw_row = draw_row.child(
+                seg_pill(label, m.tool == Some(tool), k)
+                    .help(help)
+                    .on_press(move |s: &mut App| {
+                        if let Some(m) = &mut s.map {
+                            m.tool = Some(tool).filter(|t| m.tool != Some(*t));
+                            m.verts.clear();
+                            m.hover = None;
+                            m.last_click = None;
+                        }
+                    })
+                    .key(key),
+            );
         }
         if !m.verts.is_empty() && m.tool != Some(map::Draw::Ring) {
-            draw.push(Button::new("Done").control_size(ControlSize::Small).help("Finish the shape (Enter)").on_press(finish_shape).build(k).key("map-done"));
+            draw_row = draw_row.child(Button::new("Done").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).help("Finish the shape (Enter)").on_press(finish_shape).build(k).key("map-done"));
         }
+        draw_row = draw_row
+            .child(Divider::vertical().build(k))
+            .child(Button::new("Undo").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(m.undo.is_empty()).help("Undo last map edit (Ctrl+Z)").on_press(map_undo).build(k).key("map-undo"))
+            .child(Button::new("Redo").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(m.redo.is_empty()).help("Redo map edit (Ctrl+Y)").on_press(map_redo).build(k).key("map-redo"));
     }
-    if map_changes(s) {
-        draw.push(
-            Button::new("Undo")
-                .control_size(ControlSize::Small)
-                .variant(ButtonVariant::Ghost)
-                .disabled(m.undo.is_empty())
-                .help("Undo last map edit (Ctrl+Z)")
-                .on_press(map_undo)
-                .build(k)
-                .key("map-undo"),
-        );
-        draw.push(
-            Button::new("Redo")
-                .control_size(ControlSize::Small)
-                .variant(ButtonVariant::Ghost)
-                .disabled(m.redo.is_empty())
-                .help("Redo map edit (Ctrl+Y)")
-                .on_press(map_redo)
-                .build(k)
-                .key("map-redo"),
-        );
-        draw.push(Button::new("Import").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Add the features of a GPX, KML or GeoJSON file").on_press_tx(ask_map_import).build(k).key("map-import"));
-    }
-    draw.push(Button::new("GPX").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Download this map as GPX").on_press_tx(ask_gpx).build(k).key("map-gpx"));
-    draw.push(Button::new("GeoJSON").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Download this map as GeoJSON").on_press_tx(ask_geojson).build(k).key("map-geojson"));
-    draw.push(
-        Button::new("Features")
-            .control_size(ControlSize::Small)
-            .variant(if m.list_open || m.age.is_some() { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+    draw_row = draw_row.child(
+        seg_pill("Features", m.list_open || m.age.is_some(), k)
             .help("Search features and filter by age")
             .on_press(|s: &mut App| {
                 if let Some(m) = &mut s.map {
                     m.list_open = !m.list_open;
                 }
             })
-            .build(k)
             .key("map-list-toggle"),
     );
-    let base = Button::new(format!("Base: {}", m.style)).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("The next base map: streets, outdoors, satellite, dark. It is kept in the page").on_press(next_base).build(k).key("map-base");
-    let refresh = s.conn.is_some().then(|| {
-        Button::new("Refresh tiles")
-            .control_size(ControlSize::Small)
-            .variant(ButtonVariant::Ghost)
-            .help("Clear tile errors and reload visible map tiles")
-            .on_press(refresh_tiles)
-            .build(k)
-            .key("map-tiles-refresh")
-    });
-    let token = (s.conn.is_some() && s.tile_status.as_ref().is_some_and(|t| !t.token)).then(|| Button::new("Set Mapbox token").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(ask_token).build(k).key("map-token"));
     if let Some([lon, lat]) = m.cursor_ll {
         let hud = map::format_coord_mgrs(lon, lat);
         view = view.child(
             row()
                 .key("map-coords")
-                .absolute((w - 280.0).max(12.0), (h - 72.0).max(12.0))
+                .pin(None, None, Some(56.0), Some(64.0))
                 .px(8.0)
                 .py(3.0)
                 .radius(k.radius.sm)
@@ -10940,7 +11384,21 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
                 .inert(),
         );
     }
-    view.child(row().key("map-tools").absolute(12.0, h - 40.0).gap(6.0).center_y().flex_wrap().child(zoom("zoom-in", "+", 2.0)).child(zoom("zoom-out", "−", 0.5)).child(zoom("zoom-fit", "Fit", 0.0)).children(draw).child(base).children(refresh).children(token).child(count))
+    view.child(
+        row()
+            .key("map-tools")
+            .pin(Some(12.0), None, Some(12.0), Some(12.0))
+            .px(8.0)
+            .py(5.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.md)
+            .fill(c.layer_01.alpha(0.94))
+            .border(1.0, c.border_weak)
+            .child(el().min_w(0.0).shrink().scroll_x().child(draw_row))
+            .child(build_tools_menu(layer, false))
+            .child(text(count_str).font(k.ty.small).color(c.text_muted).truncate().grow(1.0).min_w(0.0)),
+    )
 }
 
 /// Whether a wiki link's target is a page not written yet: no page and
@@ -13702,6 +14160,14 @@ fn start_edit(s: &mut App) {
     }
     s.old = None;
     s.title_edit = None;
+    if let Some(v) = &mut s.session.sheet {
+        v.tab_menu = false;
+        v.export_menu = false;
+    }
+    if let Some(m) = &mut s.session.map {
+        m.legend_open = false;
+        m.tools_menu = false;
+    }
     if kept_by_orrery(s) {
         s.note = "orrery keeps this map, so it is read-only here. Draw on orrery/map-notes".into();
         return;
@@ -33289,13 +33755,13 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         return panes;
     }
     if let Some(v) = s.sheet.as_ref().filter(|v| v.name == p.name && v.rev == p.rev) {
-        return sheet_view(v, s, k);
+        return sheet_view(v, s, k, layer);
     }
     if let Some(v) = s.writer.as_ref().filter(|v| v.name == p.name && v.rev == p.rev) {
         return writer_view(v, s, k, layer);
     }
     if let Some(m) = s.map.as_ref().filter(|m| m.name == p.name && m.rev == p.rev) {
-        return map_view(m, s, k);
+        return map_view(m, s, k, layer);
     }
     #[cfg(not(target_arch = "wasm32"))]
     if web_page(s).is_some_and(|w| w.name == p.name && w.rev == p.rev) {
@@ -35047,7 +35513,9 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     let modal_open = s.palette.is_some() || s.jump.is_some() || s.ships_open || s.sharing || s.kshare.is_some() || s.tmpl.is_some();
-    let popup_open = modal_open || s.find.is_some() || s.tree_menu.is_some() || s.link_menu.is_some() || s.tab_menu.is_some() || s.mark_menu.is_some();
+    let view_menu_open = s.sheet.as_ref().is_some_and(|v| v.tab_menu || v.export_menu)
+        || s.map.as_ref().is_some_and(|m| m.legend_open || m.tools_menu);
+    let popup_open = modal_open || s.find.is_some() || s.tree_menu.is_some() || s.link_menu.is_some() || s.tab_menu.is_some() || s.mark_menu.is_some() || view_menu_open;
     let over = popup_open || s.settings.is_some() || s.grub.is_some() || s.skills.is_some();
     let input_focused = s.query.focused
         || s.squery.focused
@@ -35149,6 +35617,20 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.key == Key::Escape && plain && s.mark_menu.is_some() {
         s.mark_menu = None;
+        return true;
+    }
+    if ev.key == Key::Escape && plain && s.sheet.as_ref().is_some_and(|v| v.tab_menu || v.export_menu) {
+        if let Some(v) = &mut s.session.sheet {
+            v.tab_menu = false;
+            v.export_menu = false;
+        }
+        return true;
+    }
+    if ev.key == Key::Escape && plain && s.map.as_ref().is_some_and(|m| m.legend_open || m.tools_menu) {
+        if let Some(m) = &mut s.session.map {
+            m.legend_open = false;
+            m.tools_menu = false;
+        }
         return true;
     }
     if ev.key == Key::Escape && plain && s.global.mobile_drawer.is_some() {
@@ -40507,7 +40989,8 @@ mod tests {
             m.tool = Some(map::Draw::Point);
         }
         let k = Kit::neutral(true);
-        let _ = map_view(s.map.as_ref().unwrap(), &s, &k);
+        let mut layer = Vec::new();
+        let _ = map_view(s.map.as_ref().unwrap(), &s, &k, &mut layer);
     }
 
     #[test]
@@ -44177,6 +44660,94 @@ mod tests {
         rt_sm.frame(0.4);
         assert!(has_key(&rt_sm, "settings-mob-back"));
         assert!(has_key(&rt_sm, "read-fonts"));
+    }
+
+    #[test]
+    fn part_e_spreadsheet_and_mobile_map_non_overlap() {
+        let has_key = |rt: &rune::Runtime<App>, k: &str| rt.elements().iter().any(|e| e.key.as_deref() == Some(k));
+
+        // 1. Spreadsheet: formula bar has bordered cell badge + fx label + Export menu, no cluttered footer buttons,
+        // and mobile toolbars scroll horizontally inside 390px.
+        let mut sh = sample("welcome");
+        let fods = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+  office:mimetype="application/vnd.oasis.opendocument.spreadsheet">
+  <office:body><office:spreadsheet>
+    <table:table table:name="Budget">
+      <table:table-row><table:table-cell office:value-type="string"><text:p>Item</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="42"><text:p>42</text:p></table:table-cell></table:table-row>
+    </table:table>
+  </office:spreadsheet></office:body>
+</office:document>"#;
+        let sp = Page { name: "budget".into(), body: fods.into(), kind: "fods".into(), rev: 1 };
+        sh.names.push(sp.name.clone());
+        sh.cache.insert(sp.name.clone(), sp.clone());
+        sh.open = Some(sp);
+        sync_sheet(&mut sh);
+        sh.global.viewport_w = 390.0;
+        let mut rt_sh = rune::Runtime::new(sh, view, (390.0, 844.0), rune::Env::default());
+        rt_sh.frame(0.2);
+        assert!(has_key(&rt_sh, "cell-name"));
+        assert!(has_key(&rt_sh, "cell-fx"));
+        assert!(has_key(&rt_sh, "sheet-export-menu"));
+        assert!(has_key(&rt_sh, "sheet-tools-scroll"));
+        let ts = rt_sh.elements().iter().find(|e| e.key.as_deref() == Some("sheet-tools-scroll")).map(|e| e.rect).expect("sheet-tools-scroll");
+        assert!(ts[0] + ts[2] <= 390.5, "mobile sheet tools overflowed 390px: {ts:?}");
+
+        // 2. Map on mobile (390x844): Layers pill sits top-right, selected feature card renders as bottom sheet
+        // with ZERO overlap against Layers pill, and unselected map-tools stays inside viewport bounds.
+        let geo = r#"{"type":"FeatureCollection","features":[
+            {"type":"Feature","geometry":{"type":"Point","coordinates":[-73.985,40.748]},"properties":{"name":"Alpha","kind":"poi","note":"Main point"}},
+            {"type":"Feature","geometry":{"type":"Point","coordinates":[-73.975,40.758]},"properties":{"name":"Beta","kind":"camp","note":"Camp site"}}
+        ]}"#;
+        let mut mp = sample("welcome");
+        let map_page = Page { name: "trail".into(), body: geo.into(), kind: "geojson".into(), rev: 1 };
+        mp.names.push(map_page.name.clone());
+        mp.cache.insert(map_page.name.clone(), map_page.clone());
+        mp.open = Some(map_page);
+        sync_map(&mut mp);
+        mp.global.viewport_w = 390.0;
+        let mut rt_m = rune::Runtime::new(mp, view, (390.0, 844.0), rune::Env::default());
+        rt_m.frame(0.2);
+        rt_m.frame(0.4); // settle fitted size
+        assert!(has_key(&rt_m, "map-layers-toggle"), "mobile map must collapse legend into Layers pill");
+        assert!(!has_key(&rt_m, "map-legend"), "mobile map legend should start collapsed");
+        assert!(has_key(&rt_m, "map-zoom"), "floating vertical zoom pill should render");
+        assert!(has_key(&rt_m, "map-tools-menu"), "mobile map tools menu should render");
+        let map_r = rt_m.elements().iter().find(|e| e.key.as_deref() == Some("map")).map(|e| e.rect).expect("map rect");
+        let tools_r = rt_m.elements().iter().find(|e| e.key.as_deref() == Some("map-tools")).map(|e| e.rect).expect("map-tools rect");
+        assert!(tools_r[1] + tools_r[3] <= map_r[1] + map_r[3] + 1.0, "mobile map-tools clipped below map: tools={tools_r:?} map={map_r:?}");
+
+        // Select a feature on mobile: bottom sheet must NOT overlap Layers pill!
+        rt_m.update(|s, _| {
+            s.map.as_mut().unwrap().picked = Some(0);
+        });
+        rt_m.frame(0.8);
+        assert!(has_key(&rt_m, "map-detail"));
+        assert!(has_key(&rt_m, "feature-close"));
+        let layers_r = rt_m.elements().iter().find(|e| e.key.as_deref() == Some("map-layers-toggle")).map(|e| e.rect).expect("layers rect");
+        let detail_r = rt_m.elements().iter().find(|e| e.key.as_deref() == Some("map-detail")).map(|e| e.rect).expect("detail rect");
+        assert!(detail_r[1] >= layers_r[1] + layers_r[3], "mobile feature bottom sheet overlapped Layers pill: layers={layers_r:?} detail={detail_r:?}");
+
+        // 3. Desktop map (1280x800) with list_open = true: map-right, map-zoom, and map-tools never collide!
+        let mut md = sample("welcome");
+        let map_p2 = Page { name: "trail".into(), body: geo.into(), kind: "geojson".into(), rev: 1 };
+        md.names.push(map_p2.name.clone());
+        md.cache.insert(map_p2.name.clone(), map_p2.clone());
+        md.open = Some(map_p2);
+        sync_map(&mut md);
+        md.global.viewport_w = 1280.0;
+        md.inspector.set_open(true);
+        md.map.as_mut().unwrap().list_open = true;
+        let mut rt_md = rune::Runtime::new(md, view, (1280.0, 800.0), rune::Env::default());
+        rt_md.frame(0.2);
+        rt_md.frame(0.6);
+        let mr = rt_md.elements().iter().find(|e| e.key.as_deref() == Some("map-right")).map(|e| e.rect).expect("map-right");
+        let mz = rt_md.elements().iter().find(|e| e.key.as_deref() == Some("map-zoom")).map(|e| e.rect).expect("map-zoom");
+        let mt = rt_md.elements().iter().find(|e| e.key.as_deref() == Some("map-tools")).map(|e| e.rect).expect("map-tools");
+        assert!(mr[1] + mr[3] <= mz[1] + 1.0, "desktop map-right overlapped map-zoom: mr={mr:?} mz={mz:?}");
+        assert!(mz[1] + mz[3] <= mt[1] + 1.0, "desktop map-zoom overlapped map-tools: mz={mz:?} mt={mt:?}");
     }
 }
 
