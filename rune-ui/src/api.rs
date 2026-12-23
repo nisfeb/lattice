@@ -4592,6 +4592,12 @@ pub struct Prefs {
     /// The bookmark folders folded away in the left pane.
     #[serde(default)]
     pub marks_folded: Vec<String>,
+    /// The folders of the pages' tree that stand other than they start: a folder of pages folded, or a shared folder opened.
+    #[serde(default)]
+    pub pages_turned: std::collections::BTreeSet<String>,
+    /// The same for the memories' tree, whose folders start folded.
+    #[serde(default)]
+    pub know_turned: std::collections::BTreeSet<String>,
     /// What the ship last said of themes, so the first frame is drawn in them.
     #[serde(default)]
     pub worn: crate::theme::Worn,
@@ -4665,6 +4671,8 @@ impl Default for Prefs {
             right_tab: String::new(),
             rail_expanded: false,
             marks_folded: Vec::new(),
+            pages_turned: std::collections::BTreeSet::new(),
+            know_turned: std::collections::BTreeSet::new(),
             worn: crate::theme::Worn::default(),
             html_plain: false,
             pins: std::collections::BTreeMap::new(),
