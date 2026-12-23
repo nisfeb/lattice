@@ -706,22 +706,189 @@ struct SheetView {
     export_menu: bool,
 }
 
-/// A Writer document (`fodt`) on screen: parsed ODF model, active block editor, and undo/redo history.
+/// One snapshot in the Writer undo/redo history, keeping cursor path and caret offset.
+#[derive(Clone)]
+struct WriterSnap {
+    doc: writer::Doc,
+    cursor: Option<writer::BlockPath>,
+    caret: usize,
+}
+
+/// Pending inline marks toggled at a collapsed caret before the user types.
+#[derive(Clone, Debug)]
+struct PendingMarks {
+    path: writer::BlockPath,
+    caret: usize,
+    marks: writer::Marks,
+}
+
+/// A Writer document (`fodt`) on screen: parsed ODF model, per-block live inline
+/// editors, coalesced undo/redo history, and debounced background save state.
 struct WriterView {
     name: String,
     rev: u64,
     doc: writer::Doc,
     cursor: Option<writer::BlockPath>,
-    entry: TextEdit,
-    entry_was: String,
-    undo: Vec<writer::Doc>,
-    redo: Vec<writer::Doc>,
+    /// Live in-place `TextEdit` for each editable block in `doc`.
+    edits: HashMap<writer::BlockPath, TextEdit>,
+    /// Fallback `TextEdit` returned if an unmounting block's `on_edit` runs after deletion.
+    orphan: TextEdit,
+    /// Pending typing marks toggled at a collapsed caret.
+    pending_marks: Option<PendingMarks>,
+    undo: Vec<WriterSnap>,
+    redo: Vec<WriterSnap>,
+    /// Coalesces rapid typing in one block into one undo group `(path, epoch_secs)`.
+    typing_group: Option<(writer::BlockPath, f64)>,
+    /// True when `doc` has live local edits not yet serialized and sent to `save_body`.
+    dirty: bool,
+    /// UI clock when the current unsaved typing stretch started (`0.0` = clean).
+    dirty_since: f64,
+    /// UI clock deadline (`poll`) when a debounced save should flush (`0.0` = arm on next poll).
+    save_at: f64,
+    /// Pauses automatic debounced saves after a refused save (e.g. 409) until the user acts.
+    save_paused: bool,
     last_saved: Option<String>,
     links: Vec<String>,
     pstyle_open: bool,
     cstyle_open: bool,
     /// Measured canvas width for scaling the page sheet and margins on narrow panes.
     viewport_w: std::rc::Rc<std::cell::Cell<f32>>,
+}
+
+const WRITER_SAVE_DEBOUNCE: f64 = 0.75;
+const WRITER_SAVE_MAX_WAIT: f64 = 5.0;
+
+impl WriterView {
+    fn active_path(&self) -> Option<writer::BlockPath> {
+        debug_assert!(self.edits.values().filter(|e| e.focused).count() <= 1);
+        self.edits
+            .iter()
+            .find_map(|(p, e)| e.focused.then(|| p.clone()))
+            .or_else(|| self.cursor.clone())
+    }
+
+    fn focused_edit(&self) -> Option<&TextEdit> {
+        debug_assert!(self.edits.values().filter(|e| e.focused).count() <= 1);
+        self.edits.values().find(|e| e.focused)
+    }
+
+    fn active_edit(&self) -> Option<&TextEdit> {
+        let p = self.active_path()?;
+        self.edits.get(&p)
+    }
+
+    #[cfg(test)]
+    fn active_edit_mut(&mut self) -> Option<&mut TextEdit> {
+        let p = self.active_path()?;
+        self.edits.get_mut(&p)
+    }
+
+    fn active_range(&self) -> (usize, usize) {
+        self.active_edit().map_or((0, 0), TextEdit::range)
+    }
+
+    fn clamp_pos(txt: &str, mut pos: usize) -> usize {
+        pos = pos.min(txt.len());
+        while pos > 0 && !txt.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        pos
+    }
+
+    /// Synchronizes `self.edits` with every editable block in `self.doc`, preserving
+    /// selection/focus where requested and guaranteeing at most one focused block.
+    fn rebuild_edits(&mut self, focus_path: Option<&writer::BlockPath>, sel: Option<(usize, usize)>, focused: bool) {
+        let paths = self.doc.editable_paths();
+        let keep: std::collections::HashSet<&writer::BlockPath> = paths.iter().collect();
+        self.edits.retain(|p, _| keep.contains(p));
+        for p in &paths {
+            let txt = match self.doc.block_at(p) {
+                Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) => writer::inlines_text(inlines),
+                _ => String::new(),
+            };
+            let is_target = focus_path == Some(p);
+            let e = self.edits.entry(p.clone()).or_insert_with(|| TextEdit::new(txt.as_str()));
+            if e.text != txt {
+                let (old_a, old_f) = (e.anchor, e.focus);
+                *e = TextEdit::new(txt.as_str());
+                e.set_selection(Self::clamp_pos(&txt, old_a), Self::clamp_pos(&txt, old_f));
+            }
+            if is_target {
+                if let Some((a, b)) = sel {
+                    e.set_selection(Self::clamp_pos(&e.text, a), Self::clamp_pos(&e.text, b));
+                }
+                e.focused = focused;
+            } else {
+                e.focused = false;
+            }
+        }
+        if let Some(fp) = focus_path {
+            self.cursor = self.doc.block_at(fp).is_some().then(|| fp.clone());
+        } else if self.cursor.as_ref().is_none_or(|c| self.doc.block_at(c).is_none()) {
+            self.cursor = self.doc.first_editable_path();
+        }
+    }
+
+    fn focus_block(&mut self, path: writer::BlockPath, sel: (usize, usize), focused: bool) {
+        let Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) = self.doc.block_at(&path) else {
+            return;
+        };
+        let txt = writer::inlines_text(inlines);
+        for (p, e) in &mut self.edits {
+            if p != &path {
+                e.focused = false;
+            }
+        }
+        let e = self.edits.entry(path.clone()).or_insert_with(|| TextEdit::new(txt.as_str()));
+        if e.text != txt {
+            *e = TextEdit::new(txt.as_str());
+        }
+        e.set_selection(Self::clamp_pos(&e.text, sel.0), Self::clamp_pos(&e.text, sel.1));
+        e.focused = focused;
+        if self.cursor.as_ref() != Some(&path) {
+            self.typing_group = None;
+        }
+        self.pending_marks = None;
+        self.cursor = Some(path);
+    }
+
+    fn has_unsynced_edit(&self) -> Option<(writer::BlockPath, String)> {
+        if let Some(p) = self.active_path()
+            && let Some(e) = self.edits.get(&p)
+            && let Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) = self.doc.block_at(&p)
+            && writer::inlines_text(inlines) != e.text
+        {
+            return Some((p, e.text.clone()));
+        }
+        for (p, e) in &self.edits {
+            if let Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) = self.doc.block_at(p)
+                && writer::inlines_text(inlines) != e.text
+            {
+                return Some((p.clone(), e.text.clone()));
+            }
+        }
+        None
+    }
+
+    fn effective_pending(&self, path: &writer::BlockPath, caret: usize) -> Option<&writer::Marks> {
+        self.pending_marks.as_ref().filter(|pm| pm.path == *path && pm.caret == caret).map(|pm| &pm.marks)
+    }
+
+    fn active_fmt(&self) -> writer::ActiveFmt {
+        let Some(path) = self.active_path() else { return writer::ActiveFmt::default() };
+        let (a, b) = self.active_range();
+        if a == b
+            && let Some(pm) = self.effective_pending(&path, a)
+        {
+            return writer::ActiveFmt {
+                strong: pm.strong.is_some(),
+                em: pm.em.is_some(),
+                underline: pm.underline.is_some(),
+                strike: pm.strike.is_some(),
+            };
+        }
+        self.doc.active_inline_fmt(&path, a, b)
+    }
 }
 
 /// Inline document title editor active in the tab header.
@@ -2081,6 +2248,8 @@ struct ShipSession {
     /// The open page as a spreadsheet, when it is one.
     sheet: Option<SheetView>,
     writer: Option<WriterView>,
+    /// Fallback `TextEdit` returned if a Writer block's `on_edit` runs after the document closed.
+    writer_orphan: TextEdit,
     /// The open page as a map, when it is one.
     map: Option<MapView>,
     /// The pages visited, oldest first, and where in them the window is.
@@ -2620,6 +2789,7 @@ impl Default for ShipSession {
 
             sheet: None,
             writer: None,
+            writer_orphan: TextEdit::new(""),
             map: None,
             trail: Vec::new(),
             trail_at: 0,
@@ -4503,7 +4673,7 @@ fn confirm(s: &mut App) {
         let has_cursor_link = s
             .writer
             .as_ref()
-            .and_then(|v| v.cursor.as_ref().and_then(|path| v.doc.link_range_at(path, range.0)))
+            .and_then(|v| v.active_path().and_then(|path| v.doc.link_range_at(&path, range.0)))
             .is_some();
         if href.is_none() && range.0 == range.1 && !has_cursor_link {
             s.note = "select text or place cursor on a link first".into();
@@ -6468,106 +6638,250 @@ fn sync_writer(s: &mut App) {
         return;
     }
     let old = sess.writer.take().filter(|v| v.name == p.name);
+    // When our own background save lands, keep our live in-memory document, edits, caret,
+    // focus, dirty flag, and undo/redo history untouched so typing never jumps or drops.
+    if old.as_ref().is_some_and(|v| v.last_saved.as_deref() == Some(p.body.as_str())) {
+        let mut v = old.unwrap();
+        v.rev = p.rev;
+        sess.writer = Some(v);
+        return;
+    }
     let Ok(doc) = guarded(|| writer::parse_fodt(&p.body)) else {
         sess.writer = None;
         return;
     };
-    let same_as_saved = old.as_ref().is_some_and(|v| v.last_saved.as_deref() == Some(p.body.as_str()));
-    let (cursor, undo, redo, last_saved, saved_entry, viewport_w) = match old {
-        Some(v) if same_as_saved => {
-            let next_cur = v.cursor.clone().filter(|path| doc.block_at(path).is_some());
-            let keep = (next_cur == v.cursor).then_some((v.entry, v.entry_was));
-            (next_cur, v.undo, v.redo, v.last_saved, keep, v.viewport_w)
-        }
-        Some(v) => (v.cursor.filter(|path| doc.block_at(path).is_some()), Vec::new(), Vec::new(), None, None, v.viewport_w),
-        None => (None, Vec::new(), Vec::new(), None, None, std::rc::Rc::new(std::cell::Cell::new(0.0))),
+    let (prev_cur, viewport_w) = match old {
+        Some(v) => (v.active_path().filter(|path| doc.block_at(path).is_some()), v.viewport_w),
+        None => (None, std::rc::Rc::new(std::cell::Cell::new(0.0))),
     };
-    let entry_was = cursor
-        .as_ref()
-        .and_then(|path| doc.block_at(path))
-        .map(|b| match b {
-            writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. } => writer::inlines_text(inlines),
-            _ => String::new(),
-        })
-        .unwrap_or_default();
-    let entry = match saved_entry {
-        Some((old_entry, old_was)) if old_was == entry_was => old_entry,
-        _ => TextEdit::new(entry_was.as_str()),
-    };
+    let cursor = prev_cur.or_else(|| doc.first_editable_path());
     let links = writer::fodt_links(&p.body);
-    sess.writer = Some(WriterView {
+    let mut view = WriterView {
         name: p.name.clone(),
         rev: p.rev,
         doc,
         cursor,
-        entry,
-        entry_was,
-        undo,
-        redo,
-        last_saved,
+        edits: HashMap::new(),
+        orphan: TextEdit::new(""),
+        pending_marks: None,
+        undo: Vec::new(),
+        redo: Vec::new(),
+        typing_group: None,
+        dirty: false,
+        dirty_since: 0.0,
+        save_at: 0.0,
+        save_paused: false,
+        last_saved: None,
         links,
         pstyle_open: false,
         cstyle_open: false,
         viewport_w,
-    });
+    };
+    view.rebuild_edits(None, None, false);
+    sess.writer = Some(view);
 }
 
 fn writer_editable(s: &App) -> bool {
     page_changes(s) && s.writer.as_ref().is_some_and(|v| !v.doc.tracking)
 }
 
-/// Picks a text block in the open Writer document to edit in the bar/editor.
+/// Syncs `v.cursor` from whichever block currently holds input focus.
+fn writer_sync_cursor(s: &mut App) {
+    if let Some(v) = &mut s.session.writer
+        && let Some(p) = v.edits.iter().find_map(|(p, e)| e.focused.then(|| p.clone()))
+    {
+        if v.cursor.as_ref() != Some(&p) {
+            v.pending_marks = None;
+            v.typing_group = None;
+        }
+        v.cursor = Some(p);
+    }
+}
+
+/// Picks and focuses a text block in-place in the open Writer document.
+#[cfg(test)]
 fn writer_pick(s: &mut App, path: writer::BlockPath) {
     if !writer_editable(s) {
         return;
     }
-    // Commit any pending text edit on the previously selected block first.
-    if s.writer.as_ref().is_some_and(|v| v.cursor.as_ref() != Some(&path) && v.entry.text != v.entry_was) {
+    if s.writer.as_ref().is_some_and(|v| v.cursor.as_ref() != Some(&path) && (v.dirty || v.has_unsynced_edit().is_some())) {
         writer_commit(s);
     }
     let Some(v) = &mut s.session.writer else { return };
-    let txt = match v.doc.block_at(&path) {
+    v.focus_block(path, (0, 0), true);
+}
+
+/// Focuses the last editable block at the end of its text (when clicking blank page space).
+fn writer_focus_end(s: &mut App) {
+    if !writer_editable(s) {
+        return;
+    }
+    let Some(v) = &mut s.session.writer else { return };
+    let Some(path) = v.doc.last_editable_path() else { return };
+    let end = match v.doc.block_at(&path) {
+        Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) => writer::inlines_text(inlines).len(),
+        _ => 0,
+    };
+    v.focus_block(path, (end, end), true);
+}
+
+/// Returns a mutable reference to the live in-place `TextEdit` for `path`, updating
+/// `v.cursor` whenever Rune focuses that block. Never panics if the block or doc unmounted.
+fn writer_edit_access<'a>(s: &'a mut App, path: &writer::BlockPath) -> &'a mut TextEdit {
+    let Some(v) = &mut s.session.writer else {
+        return &mut s.session.writer_orphan;
+    };
+    if v.edits.get(path).is_some_and(|e| e.focused) && v.cursor.as_ref() != Some(path) {
+        v.cursor = Some(path.clone());
+        v.pending_marks = None;
+        v.typing_group = None;
+    }
+    v.edits.get_mut(path).unwrap_or(&mut v.orphan)
+}
+
+fn writer_now_secs() -> f64 {
+    api::since_epoch().map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Applies live typing changes in `path` directly into `v.doc` on every keystroke,
+/// coalesces rapid typing into undo groups, and arms a debounced background save.
+fn writer_on_text_change(s: &mut App, path: &writer::BlockPath, tx: &mut Tx) {
+    if !writer_editable(s) {
+        return;
+    }
+    let Some(v) = &mut s.session.writer else { return };
+    let Some(e) = v.edits.get(path) else { return };
+    let new_text = e.text.clone();
+    let (_, new_caret) = e.range();
+    let old_text = match v.doc.block_at(path) {
         Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) => writer::inlines_text(inlines),
         _ => return,
     };
-    v.cursor = Some(path);
-    v.entry_was = txt.clone();
-    v.entry = TextEdit::new(txt.as_str());
-    v.entry.focused = true;
+    if old_text == new_text {
+        return;
+    }
+    v.cursor = Some(path.clone());
+    let now = writer_now_secs();
+    let diff = new_text.len().abs_diff(old_text.len());
+    let start_group = match &v.typing_group {
+        None => true,
+        Some((gp, ts)) => gp != path || (now > 0.0 && *ts > 0.0 && now - *ts > 1.0) || diff > 4,
+    };
+    if start_group {
+        let old_caret = new_caret.saturating_sub(new_text.len().saturating_sub(old_text.len())).min(old_text.len());
+        v.undo.push(WriterSnap { doc: v.doc.clone(), cursor: Some(path.clone()), caret: old_caret });
+        if v.undo.len() > 64 {
+            v.undo.remove(0);
+        }
+        v.redo.clear();
+    }
+    v.typing_group = Some((path.clone(), now));
+
+    // Apply pending marks only when typing extended text at the exact caret where the mark was toggled.
+    let grew = new_text.len() > old_text.len();
+    let inserted = new_text.len().saturating_sub(old_text.len());
+    let expected_prev = new_caret.checked_sub(inserted);
+    let override_marks = v
+        .pending_marks
+        .as_ref()
+        .filter(|pm| grew && pm.path == *path && expected_prev == Some(pm.caret))
+        .map(|pm| pm.marks.clone());
+    let _ = v.doc.set_block_text_with_marks(path, &new_text, override_marks.as_ref());
+    // If XML sanitization stripped invalid control characters, resync the TextEdit so e.text == doc text.
+    let stored = match v.doc.block_at(path) {
+        Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) => writer::inlines_text(inlines),
+        _ => new_text.clone(),
+    };
+    let final_caret = if stored != new_text {
+        let c = WriterView::clamp_pos(&stored, new_caret);
+        if let Some(ed) = v.edits.get_mut(path) {
+            let was_focused = ed.focused;
+            *ed = TextEdit::new(stored.as_str());
+            ed.set_selection(c, c);
+            ed.focused = was_focused;
+        }
+        c
+    } else {
+        new_caret
+    };
+    if override_marks.is_some() {
+        if let Some(pm) = &mut v.pending_marks
+            && pm.path == *path
+        {
+            pm.caret = final_caret;
+        }
+    } else {
+        v.pending_marks = None;
+    }
+    v.dirty = true;
+    v.save_paused = false;
+    v.save_at = 0.0;
+    tx.wake_after(std::time::Duration::from_millis(20));
+}
+
+/// Handles clipboard paste inside a live Writer block: rich HTML and multi-paragraph
+/// plain text go through `doc.paste_rich`; single-line plain text falls through to Rune.
+fn writer_on_paste(s: &mut App, path: &writer::BlockPath, content: &rune::ClipboardContent) -> bool {
+    if !writer_editable(s) {
+        return false;
+    }
+    if let Some(v) = &mut s.session.writer {
+        v.cursor = Some(path.clone());
+    }
+    if let Some(html) = content.html().filter(|h| !h.trim().is_empty())
+        && writer_paste_text(s, html)
+    {
+        return true;
+    }
+    let plain = content.text();
+    (plain.contains('\n') || plain.contains('\r')) && writer_paste_text(s, plain)
 }
 
 /// Applies a mutation to the active Writer document, saves via minimal-diff
 /// `writer::serialize_fodt`, and pushes the previous snapshot onto the undo stack.
 fn writer_mutate(s: &mut App, f: impl FnOnce(&mut writer::Doc, Option<&writer::BlockPath>) -> (bool, Option<writer::BlockPath>)) {
+    writer_mutate_caret(s, |doc, cur| {
+        let (changed, next_cur) = f(doc, cur);
+        (changed, next_cur, None)
+    });
+}
+
+/// Like `writer_mutate`, with an optional explicit caret byte offset in the resulting block.
+fn writer_mutate_caret(
+    s: &mut App,
+    f: impl FnOnce(&mut writer::Doc, Option<&writer::BlockPath>) -> (bool, Option<writer::BlockPath>, Option<usize>),
+) {
     let Some(p) = s.open.clone().filter(|p| p.kind == "fodt") else { return };
     if !writer_editable(s) {
         s.note = "this document is read-only here".into();
         return;
     }
+    writer_sync_cursor(s);
     let Some(v) = &mut s.session.writer else { return };
     if v.name != p.name {
         return;
     }
+    let cur = v.active_path();
+    let (old_anchor, old_focus) = v.active_edit().map_or((0, 0), |e| (e.anchor, e.focus));
+    let unsynced = v.has_unsynced_edit();
+    let was_dirty = v.dirty;
     let mut next = v.doc.clone();
-    let cur = v.cursor.clone();
     let cur_for_step = cur.clone();
-    let pending = cur
-        .as_ref()
-        .filter(|_| v.entry.text != v.entry_was)
-        .map(|p| (p.clone(), v.entry.text.clone()));
     let step = guarded(move || {
         let mut text_changed = false;
-        if let Some((ref pp, ref typed)) = pending {
+        if let Some((ref pp, ref typed)) = unsynced {
             text_changed = next.set_block_text(pp, typed);
         }
-        let (changed, next_cursor) = f(&mut next, cur_for_step.as_ref());
-        if !text_changed && !changed {
+        let after_text = next.clone();
+        let (changed, next_cursor, next_caret) = f(&mut next, cur_for_step.as_ref());
+        if !text_changed && !changed && !was_dirty {
             return Ok(None);
         }
-        let xml = writer::serialize_fodt(&next)?;
-        Ok(Some((next, next_cursor, xml)))
+        let final_doc = if changed { next } else { after_text };
+        let xml = writer::serialize_fodt(&final_doc)?;
+        Ok(Some((final_doc, next_cursor, next_caret, xml, text_changed || changed)))
     });
-    let (next, next_cursor, body) = match step {
+    let (next, next_cursor, next_caret, body, mutated) = match step {
         Ok(Some(res)) => res,
         Ok(None) => return,
         Err(why) => {
@@ -6575,41 +6889,33 @@ fn writer_mutate(s: &mut App, f: impl FnOnce(&mut writer::Doc, Option<&writer::B
             return;
         }
     };
-    let prev = std::mem::replace(&mut v.doc, next);
-    v.undo.push(prev);
-    if v.undo.len() > 64 {
-        v.undo.remove(0);
+    if mutated {
+        let prev = std::mem::replace(&mut v.doc, next);
+        v.undo.push(WriterSnap { doc: prev, cursor: cur.clone(), caret: old_focus });
+        if v.undo.len() > 64 {
+            v.undo.remove(0);
+        }
+        v.redo.clear();
+    } else {
+        v.doc = next;
     }
-    v.redo.clear();
-    let old_anchor = v.entry.anchor;
-    let old_focus = v.entry.focus;
+    v.typing_group = None;
+    v.pending_marks = None;
+    v.dirty = false;
+    v.dirty_since = 0.0;
+    v.save_at = 0.0;
+    v.save_paused = false;
     let same_cursor = match &next_cursor {
         None => true,
         Some(nc) => cur.as_ref() == Some(nc),
     };
-    if let Some(nc) = next_cursor {
-        v.cursor = Some(nc);
-    }
-    if let Some(path) = v.cursor.clone()
-        && let Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) = v.doc.block_at(&path) {
-            let txt = writer::inlines_text(inlines);
-            v.entry_was = txt.clone();
-            v.entry = TextEdit::new(txt.as_str());
-            // Keep the current text selection intact across chained formatting shortcuts (e.g. Ctrl+B then Ctrl+I).
-            if same_cursor {
-                let clamp = |mut pos: usize| {
-                    pos = pos.min(txt.len());
-                    while pos > 0 && !txt.is_char_boundary(pos) {
-                        pos -= 1;
-                    }
-                    pos
-                };
-                v.entry.set_selection(clamp(old_anchor), clamp(old_focus));
-            } else {
-                v.entry.set_selection(0, 0);
-            }
-            v.entry.focused = true;
-        }
+    let target_path = next_cursor.or(cur);
+    let target_sel = match next_caret {
+        Some(pos) => Some((pos, pos)),
+        None if same_cursor => Some((old_anchor, old_focus)),
+        None => Some((0, 0)),
+    };
+    v.rebuild_edits(target_path.as_ref(), target_sel, true);
     if body != p.body {
         v.links = writer::fodt_links(&body);
         v.last_saved = Some(body.clone());
@@ -6624,16 +6930,102 @@ fn writer_apply(s: &mut App, f: impl FnOnce(&mut writer::Doc, &writer::BlockPath
     });
 }
 
-fn writer_commit(s: &mut App) {
-    let Some(path) = s.writer.as_ref().and_then(|v| (v.entry.text != v.entry_was).then(|| v.cursor.clone()).flatten()) else { return };
-    writer_mutate(s, |_, _| (false, Some(path)));
+/// Toggles an inline format (`Bold`, `Italic`, `Underline`, `Strike`).
+/// When text is selected, toggles the mark on that range and preserves selection.
+/// When the caret is collapsed, toggles pending typing marks so subsequent typing carries it.
+fn writer_toggle_fmt(s: &mut App, fmt: writer::InlineFmt) {
+    if !writer_editable(s) {
+        return;
+    }
+    writer_sync_cursor(s);
+    let Some((path, a, b)) = s.writer.as_ref().and_then(|v| {
+        let p = v.active_path()?;
+        let (a, b) = v.active_range();
+        Some((p, a, b))
+    }) else {
+        return;
+    };
+    if a < b {
+        writer_apply(s, move |doc, p| doc.toggle_inline_fmt(p, a, b, fmt));
+    } else if let Some(v) = &mut s.session.writer {
+        let mut marks = v
+            .effective_pending(&path, a)
+            .cloned()
+            .unwrap_or_else(|| v.doc.marks_at(&path, a));
+        marks.toggle_fmt(fmt);
+        v.pending_marks = Some(PendingMarks { path, caret: a, marks });
+    }
 }
 
-/// Flushes any uncommitted active-block Writer text edit before export, page switch, or leaving mode.
+/// Serializes and saves any dirty or unsynced live Writer edits immediately.
+fn writer_commit(s: &mut App) {
+    let needs = s
+        .writer
+        .as_ref()
+        .is_some_and(|v| v.dirty || v.has_unsynced_edit().is_some());
+    if !needs {
+        return;
+    }
+    let Some(p) = s.open.clone().filter(|p| p.kind == "fodt") else { return };
+    if !writer_editable(s) {
+        return;
+    }
+    let Some(v) = &mut s.session.writer else { return };
+    if v.name != p.name {
+        return;
+    }
+    let unsynced = v.has_unsynced_edit();
+    if let Some((ref pp, ref typed)) = unsynced {
+        let prev = v.doc.clone();
+        let caret = v.edits.get(pp).map_or(0, |e| e.focus);
+        if v.doc.set_block_text(pp, typed) {
+            v.undo.push(WriterSnap { doc: prev, cursor: Some(pp.clone()), caret });
+            if v.undo.len() > 64 {
+                v.undo.remove(0);
+            }
+            v.redo.clear();
+        }
+        // Resync TextEdit if XML sanitization stripped invalid control characters.
+        if let Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) = v.doc.block_at(pp) {
+            let stored = writer::inlines_text(inlines);
+            if stored != *typed
+                && let Some(ed) = v.edits.get_mut(pp)
+            {
+                let was_focused = ed.focused;
+                let c = WriterView::clamp_pos(&stored, caret);
+                *ed = TextEdit::new(stored.as_str());
+                ed.set_selection(c, c);
+                ed.focused = was_focused;
+            }
+        }
+    }
+    let body = match guarded(|| writer::serialize_fodt(&v.doc)) {
+        Ok(xml) => xml,
+        Err(why) => {
+            s.note = why;
+            return;
+        }
+    };
+    v.dirty = false;
+    v.dirty_since = 0.0;
+    v.save_at = 0.0;
+    v.save_paused = false;
+    v.typing_group = None;
+    if body != p.body {
+        v.links = writer::fodt_links(&body);
+        v.last_saved = Some(body.clone());
+        save_body(s, p, body);
+    }
+}
+
+/// Flushes any dirty live Writer edits before export, page switch, Source mode, or Ctrl+S.
 fn flush_writer_edit(s: &mut App) -> bool {
-    if !s.editing && s.writer.as_ref().is_some_and(|v| v.cursor.is_some() && v.entry.text != v.entry_was) && writer_editable(s) {
+    if !s.editing
+        && s.writer.as_ref().is_some_and(|v| v.dirty || v.has_unsynced_edit().is_some())
+        && writer_editable(s)
+    {
         writer_commit(s);
-        return s.writer.as_ref().is_none_or(|v| v.entry.text == v.entry_was);
+        return s.writer.as_ref().is_none_or(|v| !v.dirty && v.has_unsynced_edit().is_none());
     }
     true
 }
@@ -6643,27 +7035,27 @@ fn writer_undo(s: &mut App) {
     if !writer_editable(s) {
         return;
     }
+    writer_sync_cursor(s);
     let Some(v) = &mut s.session.writer else { return };
-    if v.entry.text != v.entry_was
-        && let Some(path) = v.cursor.clone() {
-            let typed = v.entry.text.clone();
-            let mut typed_doc = v.doc.clone();
-            match guarded(move || {
-                typed_doc.set_block_text(&path, &typed);
-                Ok(typed_doc)
-            }) {
-                Ok(d) => v.redo.push(d),
-                Err(why) => {
-                    s.note = why;
-                    return;
-                }
+    if let Some((pp, typed)) = v.has_unsynced_edit() {
+        let mut typed_doc = v.doc.clone();
+        let caret = v.edits.get(&pp).map_or(0, |e| e.focus);
+        let pp_for_step = pp.clone();
+        match guarded(move || {
+            typed_doc.set_block_text(&pp_for_step, &typed);
+            Ok(typed_doc)
+        }) {
+            Ok(d) => v.redo.push(WriterSnap { doc: d, cursor: Some(pp.clone()), caret }),
+            Err(why) => {
+                s.note = why;
+                return;
             }
-            v.entry = TextEdit::new(v.entry_was.as_str());
-            v.entry.focused = true;
-            return;
         }
+        v.rebuild_edits(Some(&pp), None, true);
+        return;
+    }
     let Some(prev) = v.undo.pop() else { return };
-    let body = match guarded(|| writer::serialize_fodt(&prev)) {
+    let body = match guarded(|| writer::serialize_fodt(&prev.doc)) {
         Ok(xml) => xml,
         Err(why) => {
             v.undo.push(prev);
@@ -6671,17 +7063,18 @@ fn writer_undo(s: &mut App) {
             return;
         }
     };
-    let cur = std::mem::replace(&mut v.doc, prev);
-    v.redo.push(cur);
-    if let Some(path) = v.cursor.clone() {
-        if let Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) = v.doc.block_at(&path) {
-            let txt = writer::inlines_text(inlines);
-            v.entry_was = txt.clone();
-            v.entry = TextEdit::new(txt.as_str());
-        } else {
-            v.cursor = None;
-        }
-    }
+    let cur_path = v.active_path();
+    let cur_caret = v.active_edit().map_or(0, |e| e.focus);
+    let cur_doc = std::mem::replace(&mut v.doc, prev.doc);
+    v.redo.push(WriterSnap { doc: cur_doc, cursor: cur_path, caret: cur_caret });
+    v.typing_group = None;
+    v.pending_marks = None;
+    v.dirty = false;
+    v.dirty_since = 0.0;
+    v.save_at = 0.0;
+    v.save_paused = false;
+    let target = prev.cursor.filter(|path| v.doc.block_at(path).is_some()).or_else(|| v.doc.first_editable_path());
+    v.rebuild_edits(target.as_ref(), Some((prev.caret, prev.caret)), true);
     if body != p.body {
         v.links = writer::fodt_links(&body);
         v.last_saved = Some(body.clone());
@@ -6694,9 +7087,10 @@ fn writer_redo(s: &mut App) {
     if !writer_editable(s) {
         return;
     }
+    writer_sync_cursor(s);
     let Some(v) = &mut s.session.writer else { return };
     let Some(next) = v.redo.pop() else { return };
-    let body = match guarded(|| writer::serialize_fodt(&next)) {
+    let body = match guarded(|| writer::serialize_fodt(&next.doc)) {
         Ok(xml) => xml,
         Err(why) => {
             v.redo.push(next);
@@ -6704,31 +7098,18 @@ fn writer_redo(s: &mut App) {
             return;
         }
     };
-    let mut cur = std::mem::replace(&mut v.doc, next);
-    if v.entry.text != v.entry_was {
-        if let Some(path) = v.cursor.clone() {
-            let typed = v.entry.text.clone();
-            if let Ok(d) = guarded(move || {
-                cur.set_block_text(&path, &typed);
-                Ok(cur)
-            }) {
-                v.undo.push(d);
-            }
-        } else {
-            v.undo.push(cur);
-        }
-    } else {
-        v.undo.push(cur);
-    }
-    if let Some(path) = v.cursor.clone() {
-        if let Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) = v.doc.block_at(&path) {
-            let txt = writer::inlines_text(inlines);
-            v.entry_was = txt.clone();
-            v.entry = TextEdit::new(txt.as_str());
-        } else {
-            v.cursor = None;
-        }
-    }
+    let cur_path = v.active_path();
+    let cur_caret = v.active_edit().map_or(0, |e| e.focus);
+    let cur_doc = std::mem::replace(&mut v.doc, next.doc);
+    v.undo.push(WriterSnap { doc: cur_doc, cursor: cur_path, caret: cur_caret });
+    v.typing_group = None;
+    v.pending_marks = None;
+    v.dirty = false;
+    v.dirty_since = 0.0;
+    v.save_at = 0.0;
+    v.save_paused = false;
+    let target = next.cursor.filter(|path| v.doc.block_at(path).is_some()).or_else(|| v.doc.first_editable_path());
+    v.rebuild_edits(target.as_ref(), Some((next.caret, next.caret)), true);
     if body != p.body {
         v.links = writer::fodt_links(&body);
         v.last_saved = Some(body.clone());
@@ -6737,30 +7118,28 @@ fn writer_redo(s: &mut App) {
 }
 
 /// Pastes plain multi-line text or rich HTML into the active Writer block,
-/// splitting multi-paragraph content into separate paragraphs.
-fn writer_paste_text(s: &mut App, raw: &str) {
+/// splitting multi-paragraph content into separate paragraphs. Returns true if pasted.
+fn writer_paste_text(s: &mut App, raw: &str) -> bool {
     if raw.is_empty() || !writer_editable(s) {
-        return;
+        return false;
     }
-    let Some((from, to)) = s.writer.as_ref().filter(|v| v.cursor.is_some()).map(|v| v.entry.range()) else {
-        return;
+    writer_sync_cursor(s);
+    let Some((from, to)) = s.writer.as_ref().filter(|v| v.active_path().is_some()).map(|v| v.active_range()) else {
+        return false;
     };
-    let mut final_caret = None;
     let raw_owned = raw.to_owned();
-    writer_mutate(s, |doc, cur| {
-        let Some(path) = cur else { return (false, None) };
+    let mut did = false;
+    writer_mutate_caret(s, |doc, cur| {
+        let Some(path) = cur else { return (false, None, None) };
         match doc.paste_rich(path, from, to, &raw_owned) {
             Some((next_path, caret)) => {
-                final_caret = Some(caret);
-                (true, Some(next_path))
+                did = true;
+                (true, Some(next_path), Some(caret))
             }
-            None => (false, None),
+            None => (false, None, None),
         }
     });
-    if let (Some(caret), Some(v)) = (final_caret, &mut s.session.writer) {
-        let pos = caret.min(v.entry.text.len());
-        v.entry.set_selection(pos, pos);
-    }
+    did
 }
 
 #[cfg(test)]
@@ -6768,15 +7147,18 @@ fn writer_key(s: &mut App, ev: &KeyEvent) -> bool {
     writer_key_with(s, ev, None)
 }
 
-/// Handles Writer keyboard shortcuts (`ui-src/writer/keys.js`):
-/// Ctrl+B/I/U, Ctrl+Shift+X, Ctrl+0..6 (body/headings), Ctrl+Z / Ctrl+Y,
-/// Enter (split paragraph; Shift+Enter inserts soft line break),
-/// Tab / Shift+Tab inside list items (indent/outdent), and Ctrl+V multi-paragraph/rich paste.
-fn writer_key_with(s: &mut App, ev: &KeyEvent, tx: Option<&mut Tx>) -> bool {
+/// Handles live Writer keyboard shortcuts and cross-block editing:
+/// Ctrl+S (flush save), Ctrl+B/I/U, Ctrl+Shift+X, Ctrl+0..6 (body/headings),
+/// Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z, Enter (split paragraph / exit empty list item),
+/// Shift+Enter (soft line break), Backspace at 0 (merge backward / lift list item),
+/// Delete at end (merge forward), Left/Right/Up/Down across blocks, and Tab/Shift+Tab
+/// in tables and lists.
+fn writer_key_with(s: &mut App, ev: &KeyEvent, _tx: Option<&mut Tx>) -> bool {
+    let writer_focused = s.writer.as_ref().is_some_and(|v| v.focused_edit().is_some());
     let over = s.palette.is_some()
         || s.jump.is_some()
         || s.prompt.is_some()
-        || s.find.is_some()
+        || (s.find.is_some() && !writer_focused)
         || s.settings.is_some()
         || s.grub.is_some()
         || s.skills.is_some()
@@ -6794,6 +7176,7 @@ fn writer_key_with(s: &mut App, ev: &KeyEvent, tx: Option<&mut Tx>) -> bool {
         || s.grant_to.focused
         || s.accent_hex.focused
         || s.marks_q.focused
+        || s.find.as_ref().is_some_and(|f| f.focused)
         || s.title_edit.as_ref().is_some_and(|t| t.input.focused);
     if over || other_input_focused || s.editing || s.old.is_some() || page_hidden(s) {
         return false;
@@ -6803,19 +7186,18 @@ fn writer_key_with(s: &mut App, ev: &KeyEvent, tx: Option<&mut Tx>) -> bool {
     if p.kind != "fodt" || v.name != p.name || v.rev != p.rev {
         return false;
     }
-    // Check editability excluding `saving(s)` so an in-flight save takes Writer shortcuts
-    // with a note instead of silently dropping them.
-    if !usable(s, "delete") || v.doc.tracking {
+    if !usable(s, "edit") || v.doc.tracking {
         return false;
+    }
+    if ev.is_command('s') && !ev.mods.shift && !ev.mods.alt {
+        if v.dirty || v.has_unsynced_edit().is_some() {
+            flush_writer_edit(s);
+        }
+        return true;
     }
     let is_redo = (ev.is_command('z') && ev.mods.shift && !ev.mods.alt) || (ev.is_command('y') && !ev.mods.shift && !ev.mods.alt);
     let is_undo = ev.is_command('z') && !ev.mods.shift && !ev.mods.alt;
     if is_redo || is_undo {
-        // While the block text bar has unsaved edits (or redo history of its own), let
-        // TextArea undo/redo in small steps instead of throwing away the whole typed text.
-        if v.entry.text != v.entry_was || (is_redo && v.entry.focused && v.entry.history_len().1 > 0) {
-            return false;
-        }
         if saving(s) && !waits_behind(s) {
             s.note = "wait a moment: saving the last change".into();
             return true;
@@ -6827,52 +7209,145 @@ fn writer_key_with(s: &mut App, ev: &KeyEvent, tx: Option<&mut Tx>) -> bool {
         }
         return true;
     }
-    if v.cursor.is_none() {
+    let Some(cur_path) = v.active_path() else {
         return false;
-    }
-    // Plain Enter splits the active paragraph/item at the cursor; Shift+Enter inserts a soft line break in TextArea.
-    if ev.key == Key::Enter && !ev.mods.shift && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && v.entry.focused {
+    };
+    let focused = v.focused_edit().is_some();
+    let (sel_a, sel_b) = v.active_range();
+    let text_len = v.active_edit().map_or(0, |e| e.text.len());
+    let no_mods = !ev.mods.shift && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt;
+
+    // Plain Enter splits the active paragraph/item at the caret (deleting any selection first,
+    // or exiting an empty list item); Shift+Enter defers to Rune's text_input for a soft break (`\n`).
+    if ev.key == Key::Enter && no_mods && focused {
         if saving(s) && !waits_behind(s) {
             s.note = "wait a moment: saving the last change".into();
             return true;
         }
-        let (_, caret) = v.entry.range();
-        writer_mutate(s, |doc, cur| {
-            let Some(path) = cur else { return (false, None) };
-            match doc.split_block(path, caret) {
-                Some(np) => (true, Some(np)),
-                None => (false, None),
+        writer_mutate_caret(s, |doc, cur| {
+            let Some(path) = cur else { return (false, None, None) };
+            if sel_a < sel_b
+                && let Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) = doc.block_at(path)
+            {
+                let cur_txt = writer::inlines_text(inlines);
+                let a = WriterView::clamp_pos(&cur_txt, sel_a);
+                let b = WriterView::clamp_pos(&cur_txt, sel_b);
+                if a < b {
+                    let mut trimmed = String::with_capacity(cur_txt.len() - (b - a));
+                    trimmed.push_str(&cur_txt[..a]);
+                    trimmed.push_str(&cur_txt[b..]);
+                    let _ = doc.set_block_text(path, &trimmed);
+                }
+            }
+            match doc.split_block(path, sel_a) {
+                Some(np) => (true, Some(np), Some(0)),
+                None => (false, None, None),
             }
         });
         return true;
     }
+    // Backspace at offset 0 merges with the previous block, lifts a list item, or un-heads H1..H6.
+    if ev.key == Key::Backspace && no_mods && focused && sel_a == 0 && sel_b == 0 {
+        if saving(s) && !waits_behind(s) {
+            s.note = "wait a moment: saving the last change".into();
+            return true;
+        }
+        let mut did = false;
+        writer_mutate_caret(s, |doc, cur| {
+            let Some(path) = cur else { return (false, None, None) };
+            match doc.merge_with_prev(path) {
+                Some((np, join)) => {
+                    did = true;
+                    (true, Some(np), Some(join))
+                }
+                None => (false, None, None),
+            }
+        });
+        return did;
+    }
+    // Delete at the end of a block merges the next sibling block into this one.
+    if ev.key == Key::Delete && no_mods && focused && sel_a == text_len && sel_b == text_len {
+        if saving(s) && !waits_behind(s) {
+            s.note = "wait a moment: saving the last change".into();
+            return true;
+        }
+        let mut did = false;
+        writer_mutate_caret(s, |doc, cur| {
+            let Some(path) = cur else { return (false, None, None) };
+            match doc.merge_with_next(path) {
+                Some((np, join)) => {
+                    did = true;
+                    (true, Some(np), Some(join))
+                }
+                None => (false, None, None),
+            }
+        });
+        return did;
+    }
+    // Cross-block arrow navigation at the start/end edges of a block.
+    if focused && no_mods && sel_a == sel_b {
+        if matches!(ev.key, Key::Left | Key::Up) && sel_a == 0
+            && let Some(prev) = v.doc.prev_editable_path(&cur_path)
+        {
+            let end = match v.doc.block_at(&prev) {
+                Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) => writer::inlines_text(inlines).len(),
+                _ => 0,
+            };
+            if let Some(w) = &mut s.session.writer {
+                w.focus_block(prev, (end, end), true);
+            }
+            return true;
+        }
+        if matches!(ev.key, Key::Right | Key::Down) && sel_a == text_len
+            && let Some(next) = v.doc.next_editable_path(&cur_path)
+        {
+            if let Some(w) = &mut s.session.writer {
+                w.focus_block(next, (0, 0), true);
+            }
+            return true;
+        }
+    }
+    // Tab / Shift+Tab inside a table navigates cells (adding a row at the last cell on forward Tab).
+    if ev.key == Key::Tab && focused && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && matches!(cur_path, writer::BlockPath::TableCell { .. }) {
+        let rev = ev.mods.shift;
+        if let Some(next_cell) = v.doc.next_table_cell(&cur_path, rev) {
+            let len = match v.doc.block_at(&next_cell) {
+                Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) => writer::inlines_text(inlines).len(),
+                _ => 0,
+            };
+            if let Some(w) = &mut s.session.writer {
+                w.focus_block(next_cell, (0, len), true);
+            }
+            return true;
+        } else if !rev {
+            if saving(s) && !waits_behind(s) {
+                s.note = "wait a moment: saving the last change".into();
+                return true;
+            }
+            writer_mutate_caret(s, |doc, cur| {
+                let Some(writer::BlockPath::TableCell { path, row, .. }) = cur else { return (false, None, None) };
+                match doc.table_add_row(writer::top_index(path), *row) {
+                    Some(np) => (true, Some(np), Some(0)),
+                    None => (false, None, None),
+                }
+            });
+            return true;
+        }
+    }
     // Tab / Shift+Tab inside a list item indents or outdents the list item.
-    if ev.key == Key::Tab && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && matches!(v.cursor.as_ref(), Some(writer::BlockPath::ListItem { .. })) {
+    if ev.key == Key::Tab && focused && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && matches!(cur_path, writer::BlockPath::ListItem { .. }) {
         if saving(s) && !waits_behind(s) {
             s.note = "wait a moment: saving the last change".into();
             return true;
         }
         let outdent = ev.mods.shift;
-        writer_mutate(s, |doc, cur| {
-            let Some(path) = cur else { return (false, None) };
+        writer_mutate_caret(s, |doc, cur| {
+            let Some(path) = cur else { return (false, None, None) };
             let next = if outdent { doc.outdent_list_item(path) } else { doc.indent_list_item(path) };
             match next {
-                Some(np) => (true, Some(np)),
-                None => (false, None),
+                Some(np) => (true, Some(np), Some(sel_b)),
+                None => (false, None, None),
             }
-        });
-        return true;
-    }
-    // Ctrl+V / Cmd+V reads clipboard for multi-paragraph / rich HTML paste.
-    if ev.is_command('v') && !ev.mods.alt && v.entry.focused {
-        let Some(tx) = tx else { return false };
-        if saving(s) && !waits_behind(s) {
-            s.note = "wait a moment: saving the last change".into();
-            return true;
-        }
-        tx.read_clipboard(|s: &mut App, content, _| {
-            let txt = content.text().to_owned();
-            writer_paste_text(s, &txt);
         });
         return true;
     }
@@ -6892,8 +7367,7 @@ fn writer_key_with(s: &mut App, ev: &KeyEvent, tx: Option<&mut Tx>) -> bool {
             s.note = "wait a moment: saving the last change".into();
             return true;
         }
-        let range = s.writer.as_ref().map(|v| v.entry.range()).unwrap_or((0, 0));
-        writer_apply(s, move |doc, path| doc.toggle_inline_fmt(path, range.0, range.1, fmt));
+        writer_toggle_fmt(s, fmt);
         return true;
     }
     if !ev.mods.shift {
@@ -6925,13 +7399,53 @@ fn writer_key_with(s: &mut App, ev: &KeyEvent, tx: Option<&mut Tx>) -> bool {
     false
 }
 
-/// Renders styled inline runs of a Writer block into a Rune rich-text element,
-/// plus clickable link chips for any safe `<text:a>` links inside the block.
-fn writer_inlines_el(doc: &writer::Doc, inlines: &[writer::Inline], base_font: rune::TextStyle, find: Option<(&str, bool)>, k: &Kit, key: String) -> El {
+fn writer_rel_lum(c: rune::Color) -> f32 {
+    let lin = |x: f32| if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+fn writer_contrast_ratio(a: rune::Color, b: rune::Color) -> f32 {
+    let la = writer_rel_lum(a);
+    let lb = writer_rel_lum(b);
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Ensures an explicit ODT foreground color has enough WCAG contrast against `bg` (for example,
+/// black `#000000` exported by LibreOffice falls back to legible ink in dark mode).
+fn writer_legible_color(fg: rune::Color, bg: rune::Color) -> Option<rune::Color> {
+    (writer_contrast_ratio(fg, bg) >= 3.0).then_some(fg)
+}
+
+/// Picks readable ink over `bg`: `preferred` if legible, else `fallback` if legible,
+/// else dark `#111111` or white `#ffffff`, whichever has higher contrast against `bg`.
+fn writer_contrast_ink(preferred: Option<rune::Color>, fallback: rune::Color, bg: rune::Color) -> rune::Color {
+    if let Some(fg) = preferred.and_then(|fg| writer_legible_color(fg, bg)) {
+        return fg;
+    }
+    if writer_legible_color(fallback, bg).is_some() {
+        return fallback;
+    }
+    let dark = rune::Color { r: 0.067, g: 0.067, b: 0.067, a: 1.0 };
+    let light = rune::Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+    if writer_contrast_ratio(dark, bg) >= writer_contrast_ratio(light, bg) { dark } else { light }
+}
+
+type WriterInlinesDeco = (String, Vec<Span>, Vec<(usize, usize, Option<rune::Color>)>, Vec<(String, String)>, Vec<String>);
+
+/// Extracts plain text, inline formatting spans, strikethroughs, links, and opaque
+/// placeholders from a Writer block's inline runs for both live editing and read-only view.
+fn writer_inlines_decorations(
+    doc: &writer::Doc,
+    inlines: &[writer::Inline],
+    block_look: &writer::BlockLook,
+    sheet_bg: rune::Color,
+    find: Option<(&str, bool)>,
+    k: &Kit,
+) -> WriterInlinesDeco {
     let c = &k.c;
     let mut full = String::new();
     let mut spans: Vec<Span> = Vec::new();
-    let mut strikes: Vec<(usize, usize)> = Vec::new();
+    let mut strikes: Vec<(usize, usize, Option<rune::Color>)> = Vec::new();
     let mut links: Vec<(String, String)> = Vec::new();
     let mut placeholders: Vec<String> = Vec::new();
     for inl in inlines {
@@ -6943,6 +7457,75 @@ fn writer_inlines_el(doc: &writer::Doc, inlines: &[writer::Inline], base_font: r
                 if end > start {
                     let mut sp = Span::new(start, end);
                     let mut touched = false;
+                    let mut run_bg = sheet_bg;
+                    let mut has_run_bg = false;
+                    let mut run_fg: Option<rune::Color> = None;
+                    let mut run_strike = block_look.strike;
+                    if block_look.underline {
+                        sp = sp.underline(c.text_base);
+                        touched = true;
+                    }
+                    if let Some(cs) = &marks.char_style {
+                        let resolved = doc.styles.resolve("text", Some(cs), "style:text-properties");
+                        if resolved.get("fo:font-weight").is_some_and(|w| matches!(w.as_str(), "bold" | "600" | "700" | "800" | "900")) {
+                            sp = sp.weight(700.0);
+                            touched = true;
+                        }
+                        if resolved.get("fo:font-style").is_some_and(|s| matches!(s.as_str(), "italic" | "oblique")) {
+                            sp = sp.italic();
+                            touched = true;
+                        }
+                        if resolved.get("style:text-underline-style").is_some_and(|u| u != "none" && !u.is_empty()) {
+                            sp = sp.underline(c.text_base);
+                            touched = true;
+                        }
+                        if resolved.get("style:text-line-through-style").is_some_and(|s| s != "none" && !s.is_empty()) {
+                            run_strike = true;
+                        }
+                        if let Some(bg) = resolved.get("fo:background-color").and_then(|v| rune::color::hex(v)) {
+                            sp = sp.bg(bg, 1.5);
+                            run_bg = bg;
+                            has_run_bg = true;
+                            touched = true;
+                        }
+                        if let Some(hex) = resolved.get("fo:color").and_then(|v| rune::color::hex(v)) {
+                            run_fg = Some(hex);
+                        }
+                        if let Some(sz) = resolved.get("fo:font-size").and_then(|v| writer::len_px(Some(v))) {
+                            sp = sp.size(sz.clamp(10.0, 48.0));
+                            touched = true;
+                        }
+                        if resolved.get("fo:font-family").is_some_and(|f| writer::is_mono_family(f)) {
+                            sp = sp.mono();
+                            touched = true;
+                        }
+                    }
+                    if let Some(ss) = &marks.span_style {
+                        if let Some(bg) = ss.rest.iter().find(|(k, _)| k == "fo:background-color").and_then(|(_, v)| rune::color::hex(v)) {
+                            sp = sp.bg(bg, 1.5);
+                            run_bg = bg;
+                            has_run_bg = true;
+                            touched = true;
+                        }
+                        if let Some(hex) = ss.rest.iter().find(|(k, _)| k == "fo:color").and_then(|(_, v)| rune::color::hex(v)) {
+                            run_fg = Some(hex);
+                        }
+                        if let Some(sz) = ss.rest.iter().find(|(k, _)| k == "fo:font-size").and_then(|(_, v)| writer::len_px(Some(v))) {
+                            sp = sp.size(sz.clamp(10.0, 48.0));
+                            touched = true;
+                        }
+                        if ss.rest.iter().any(|(k, v)| k == "fo:font-family" && writer::is_mono_family(v)) {
+                            sp = sp.mono();
+                            touched = true;
+                        }
+                    }
+                    if has_run_bg {
+                        sp = sp.color(writer_contrast_ink(run_fg, c.text_base, run_bg));
+                        touched = true;
+                    } else if let Some(leg) = run_fg.and_then(|hex| writer_legible_color(hex, run_bg)) {
+                        sp = sp.color(leg);
+                        touched = true;
+                    }
                     if marks.strong.is_some() {
                         sp = sp.weight(700.0);
                         touched = true;
@@ -6955,39 +7538,20 @@ fn writer_inlines_el(doc: &writer::Doc, inlines: &[writer::Inline], base_font: r
                         sp = sp.underline(c.text_base);
                         touched = true;
                     }
-                    if let Some(lm) = &marks.link {
-                        if writer::safe_href(&lm.href) {
-                            sp = sp.color(c.text_accent).underline(c.text_accent);
-                            touched = true;
-                            if !links.iter().any(|(_, h)| h == &lm.href) {
-                                links.push((text.trim().to_owned(), lm.href.clone()));
-                            }
-                        }
-                    } else if let Some(ss) = &marks.span_style {
-                        if let Some(hex) = ss.rest.iter().find(|(k, _)| k == "fo:color").and_then(|(_, v)| rune::color::hex(v)) {
-                            sp = sp.color(hex);
-                            touched = true;
-                        }
-                        if let Some(bg) = ss.rest.iter().find(|(k, _)| k == "fo:background-color").and_then(|(_, v)| rune::color::hex(v)) {
-                            sp = sp.bg(bg, 1.0);
-                            touched = true;
-                        }
-                    } else if let Some(cs) = &marks.char_style {
-                        let resolved = doc.styles.resolve("text", Some(cs), "style:text-properties");
-                        if resolved.get("fo:font-weight").is_some_and(|w| matches!(w.as_str(), "bold" | "600" | "700" | "800" | "900")) {
-                            sp = sp.weight(700.0);
-                            touched = true;
-                        }
-                        if resolved.get("fo:font-style").is_some_and(|s| matches!(s.as_str(), "italic" | "oblique")) {
-                            sp = sp.italic();
-                            touched = true;
+                    if let Some(lm) = &marks.link
+                        && writer::safe_href(&lm.href)
+                    {
+                        sp = sp.color(c.text_accent).underline(c.text_accent);
+                        touched = true;
+                        if !links.iter().any(|(_, h)| h == &lm.href) {
+                            links.push((text.trim().to_owned(), lm.href.clone()));
                         }
                     }
                     if touched {
                         spans.push(sp);
                     }
-                    if marks.strike.is_some() {
-                        strikes.push((start, end));
+                    if marks.strike.is_some() || run_strike {
+                        strikes.push((start, end, None));
                     }
                 }
             }
@@ -7004,40 +7568,148 @@ fn writer_inlines_el(doc: &writer::Doc, inlines: &[writer::Inline], base_font: r
             }
         }
     }
-    let mut el = if full.is_empty() && placeholders.is_empty() {
-        text(" ").font(base_font).color(c.text_faint)
+    if let Some((q, current)) = find.filter(|(q, _)| !q.is_empty()) {
+        let alpha = if current { 0.55 } else { 0.22 };
+        for r in rune_kit::search::Fold::default().find(&full, q) {
+            spans.push(Span::new(r.start, r.end).bg(c.text_accent.alpha(alpha), 1.0));
+        }
+    }
+    (full, spans, strikes, links, placeholders)
+}
+
+fn writer_placeholders_el(placeholders: Vec<String>, k: &Kit, key: &str) -> El {
+    let c = &k.c;
+    let mut badge_row = row().gap(6.0).flex_wrap();
+    for (pi, ph) in placeholders.into_iter().enumerate() {
+        badge_row = badge_row.child(
+            row()
+                .key(format!("{key}-ph-{pi}"))
+                .px(8.0)
+                .py(3.0)
+                .radius(k.radius.sm)
+                .fill(c.layer_02)
+                .border(1.0, c.border_weak)
+                .child(text(ph).font(k.ty.small).color(c.text_muted).wrap()),
+        );
+    }
+    badge_row
+}
+
+/// Resolves a Writer block's `TextStyle`, foreground ink, and optional background fill
+/// from its ODF style and heading level.
+fn writer_block_face(
+    doc: &writer::Doc,
+    style: Option<&str>,
+    heading_level: Option<u8>,
+    quote: bool,
+    k: &Kit,
+) -> (writer::BlockLook, rune::TextStyle, rune::Color, Option<rune::Color>) {
+    let c = &k.c;
+    let base_px = k.ty.body.size;
+    let look = doc.styles.block_look(style, base_px);
+    let default_size = match heading_level {
+        Some(1) => 26.0,
+        Some(2) => 21.0,
+        Some(3) => 17.0,
+        Some(4) => 15.0,
+        Some(5) => 14.0,
+        Some(_) => 13.5,
+        None => base_px,
+    };
+    let size = look.font_size.unwrap_or(default_size);
+    let weight = if look.bold {
+        700.0
+    } else if heading_level.is_some() {
+        650.0
+    } else {
+        k.ty.body.weight
+    };
+    let default_lh = if heading_level.is_some() {
+        (size * 1.3).round()
+    } else if (size - base_px).abs() > 0.5 {
+        (size * 1.5).round()
+    } else {
+        k.ty.body.line_height
+    };
+    let line_height = look.line_height.unwrap_or(default_lh);
+    let family = if look.mono { rune::Family::Mono } else { k.ty.body.family };
+    let face = rune::TextStyle { size, weight, family, line_height, italic: look.italic || quote, ..k.ty.body };
+    let block_bg = look.bg.as_deref().and_then(rune::color::hex);
+    let surface = block_bg.unwrap_or(c.bg_base);
+    let fallback_ink = if quote { c.text_muted } else { c.text_base };
+    let ink = writer_contrast_ink(look.color.as_deref().and_then(rune::color::hex), fallback_ink, surface);
+    (look, face, ink, block_bg)
+}
+
+/// Renders a Writer block's text either as a live borderless in-place `text_input`
+/// (when editable) or as selectable rich text with link chips (when read-only).
+#[allow(clippy::too_many_arguments)]
+fn writer_inlines_el(
+    v: &WriterView,
+    path: &writer::BlockPath,
+    inlines: &[writer::Inline],
+    look: &writer::BlockLook,
+    face: rune::TextStyle,
+    ink: rune::Color,
+    surface_bg: rune::Color,
+    editable: bool,
+    show_placeholder: bool,
+    a11y_label: String,
+    find: Option<(&str, bool)>,
+    k: &Kit,
+    key: String,
+) -> El {
+    let c = &k.c;
+    let (full, spans, strikes, links, placeholders) = writer_inlines_decorations(&v.doc, inlines, look, surface_bg, find, k);
+    let apply_align = |mut e: El| -> El {
+        match look.align.as_deref() {
+            Some("center") => e = e.align(rune::Align::Center),
+            Some("right") => e = e.align(rune::Align::End),
+            Some("justify") => e = e.justify(),
+            _ => {}
+        }
+        e
+    };
+    let mut el = if editable {
+        let fallback_edit;
+        let edit_ref = match v.edits.get(path) {
+            Some(e) => e,
+            None => {
+                fallback_edit = TextEdit::new(full.as_str());
+                &fallback_edit
+            }
+        };
+        let p_edit = path.clone();
+        let p_chg = path.clone();
+        let p_paste = path.clone();
+        let mut field = rune::text_input(edit_ref, face)
+            .label(a11y_label)
+            .w_full()
+            .color(ink)
+            .caret(ink, selection_of(k))
+            .spans(spans)
+            .strikes(strikes)
+            .on_edit(rune::edit_access(move |s: &mut App| writer_edit_access(s, &p_edit)))
+            .on_input_change(move |s: &mut App, tx: &mut Tx| writer_on_text_change(s, &p_chg, tx))
+            .on_input_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| writer_key_with(s, ev, Some(tx)))
+            .on_input_paste(move |s: &mut App, content: &rune::ClipboardContent, _| writer_on_paste(s, &p_paste, content));
+        if show_placeholder {
+            field = field.placeholder("Start typing\u{2026}", c.text_faint);
+        }
+        apply_align(field)
+    } else if full.is_empty() && placeholders.is_empty() {
+        apply_align(text(" ").font(face).color(c.text_faint).w_full())
     } else if full.is_empty() {
         col().w_full()
     } else {
-        if let Some((q, current)) = find.filter(|(q, _)| !q.is_empty()) {
-            let alpha = if current { 0.55 } else { 0.22 };
-            for r in rune_kit::search::Fold::default().find(&full, q) {
-                spans.push(Span::new(r.start, r.end).bg(c.text_accent.alpha(alpha), 1.0));
-            }
-        }
-        let mut r = rune::rich(full, spans).font(base_font).color(c.text_base).wrap().selectable(true);
-        for (a, b) in strikes {
-            r = r.strike(a, b, None);
-        }
-        r
+        let r = rune::rich(full, spans).font(face).color(ink).w_full().wrap().selectable(true).strikes(strikes);
+        apply_align(r)
     };
     if !placeholders.is_empty() {
-        let mut badge_row = row().gap(6.0).flex_wrap();
-        for (pi, ph) in placeholders.into_iter().enumerate() {
-            badge_row = badge_row.child(
-                row()
-                    .key(format!("{key}-ph-{pi}"))
-                    .px(8.0)
-                    .py(3.0)
-                    .radius(k.radius.sm)
-                    .fill(c.layer_02)
-                    .border(1.0, c.border_weak)
-                    .child(text(ph).font(k.ty.small).color(c.text_muted).wrap()),
-            );
-        }
-        el = col().w_full().gap(4.0).child(el).child(badge_row);
+        el = col().w_full().gap(4.0).child(el).child(writer_placeholders_el(placeholders, k, &key));
     }
-    if !links.is_empty() {
+    // In read-only mode, show clickable link chips below the block so readers can open links directly.
+    if !editable && !links.is_empty() {
         let mut link_row = row().gap(6.0).flex_wrap();
         for (li, (label, href)) in links.into_iter().enumerate() {
             let show = if label.is_empty() { href.clone() } else { format!("\u{2197} {label}") };
@@ -7058,12 +7730,41 @@ fn writer_inlines_el(doc: &writer::Doc, inlines: &[writer::Inline], base_font: r
 }
 
 #[allow(clippy::too_many_arguments)]
-fn writer_blocks_el(v: &WriterView, blocks: &[writer::Block], parent: &dyn Fn(usize) -> writer::BlockPath, editable: bool, outline_at: Option<usize>, find: Option<(&str, Option<&str>)>, heading_idx: &mut usize, depth: usize, k: &Kit, prefix: &str) -> Vec<El> {
+fn writer_blocks_el(
+    v: &WriterView,
+    blocks: &[writer::Block],
+    parent: &dyn Fn(usize) -> writer::BlockPath,
+    editable: bool,
+    outline_at: Option<usize>,
+    find: Option<(&str, Option<&str>)>,
+    heading_idx: &mut usize,
+    depth: usize,
+    k: &Kit,
+    prefix: &str,
+) -> Vec<El> {
     let c = &k.c;
+    let only_empty_idx = if depth == 0 {
+        let mut editable_count = 0usize;
+        let mut empty_idx = None;
+        for (i, b) in blocks.iter().enumerate() {
+            match b {
+                writer::Block::Paragraph { inlines, .. } => {
+                    editable_count += 1;
+                    if writer::inlines_text(inlines).is_empty() {
+                        empty_idx = Some(i);
+                    }
+                }
+                writer::Block::OpaqueBlock { .. } => {}
+                _ => editable_count += 2,
+            }
+        }
+        (editable_count == 1).then_some(empty_idx).flatten()
+    } else {
+        None
+    };
     let mut out = Vec::new();
     for (idx, b) in blocks.iter().enumerate() {
         let path = parent(idx);
-        let picked = v.cursor.as_ref() == Some(&path);
         match b {
             writer::Block::Paragraph { page_break, quote, inlines, style, .. } => {
                 let bkey = format!("{prefix}-pbx-{idx}");
@@ -7076,48 +7777,69 @@ fn writer_blocks_el(v: &WriterView, blocks: &[writer::Block], parent: &dyn Fn(us
                             .w_full()
                             .center_y()
                             .gap(8.0)
-                            .py(4.0)
+                            .py(6.0)
                             .child(Divider::horizontal().build(k).grow(1.0))
                             .child(text("Page break").font(k.ty.small).color(c.text_faint))
                             .child(Divider::horizontal().build(k).grow(1.0)),
                     );
                 }
-                let align = style
-                    .as_deref()
-                    .and_then(|sn| v.doc.styles.resolve("paragraph", Some(sn), "style:paragraph-properties").get("fo:text-align").cloned());
-                let content = writer_inlines_el(&v.doc, inlines, k.ty.body, find_arg, k, format!("{prefix}-p-{idx}"));
-                let mut inner = col().grow(1.0).min_w(0.0).child(content);
-                if align.as_deref() == Some("center") {
-                    inner = inner.items_center();
-                } else if matches!(align.as_deref(), Some("right" | "end")) {
-                    inner = inner.items_end();
-                }
+                let (look, face, ink, block_bg) = writer_block_face(&v.doc, style.as_deref(), None, *quote, k);
+                let surface = block_bg.unwrap_or(c.bg_base);
+                let a11y_label = match &path {
+                    writer::BlockPath::TableCell { row, col, .. } => format!("Table row {} column {}", row + 1, col + 1),
+                    writer::BlockPath::ListItem { item, .. } => format!("List item {}", item + 1),
+                    _ if *quote => "Block quote".into(),
+                    _ => "Paragraph".into(),
+                };
+                let content = writer_inlines_el(
+                    v,
+                    &path,
+                    inlines,
+                    &look,
+                    face,
+                    ink,
+                    surface,
+                    editable,
+                    only_empty_idx == Some(idx),
+                    a11y_label,
+                    find_arg,
+                    k,
+                    format!("{prefix}-p-{idx}"),
+                );
+                let default_mb = if matches!(path, writer::BlockPath::TableCell { .. }) { 0.0 } else { 4.0 };
+                let mt = look.margin_top.unwrap_or(0.0);
+                let mb = look.margin_bottom.unwrap_or(default_mb);
+                let ml = look.margin_left.unwrap_or(0.0);
+                let mr = look.margin_right.unwrap_or(0.0);
                 let mut box_el = if *quote {
                     row()
                         .w_full()
-                        .px(8.0)
-                        .py(4.0)
-                        .gap(10.0)
+                        .pt(mt + 3.0)
+                        .pb(mb + 3.0)
+                        .pl(ml + 12.0)
+                        .pr(mr + 8.0)
+                        .gap(12.0)
                         .radius(k.radius.sm)
-                        .child(col().w(2.0).h_full().fill(c.border_strong))
-                        .child(inner)
+                        .child(col().w(3.0).h_full().fill(c.border_strong))
+                        .child(col().grow(1.0).min_w(0.0).child(content))
                 } else {
-                    col().w_full().px(8.0).py(4.0).radius(k.radius.sm).child(inner)
+                    col()
+                        .w_full()
+                        .pt(mt + 1.0)
+                        .pb(mb + 1.0)
+                        .pl(ml)
+                        .pr(mr)
+                        .radius(k.radius.sm)
+                        .child(content)
                 };
-                if picked && editable {
-                    box_el = box_el.fill(c.layer_01).border(1.0, c.text_accent);
-                } else if find_cur {
+                if find_cur {
                     box_el = box_el.fill(k.selection());
-                } else if editable {
-                    box_el = box_el.hover(c.layer_01);
-                }
-                if editable {
-                    let p2 = path.clone();
-                    box_el = box_el.on_press(move |s: &mut App| writer_pick(s, p2.clone()));
+                } else if let Some(bg) = block_bg {
+                    box_el = box_el.fill(bg).px(6.0);
                 }
                 out.push(box_el.key(bkey));
             }
-            writer::Block::Heading { page_break, level, inlines, .. } => {
+            writer::Block::Heading { page_break, level, inlines, style, quote, .. } => {
                 let hi = *heading_idx;
                 *heading_idx += 1;
                 let bkey = format!("wr-h-{hi}");
@@ -7130,31 +7852,41 @@ fn writer_blocks_el(v: &WriterView, blocks: &[writer::Block], parent: &dyn Fn(us
                             .w_full()
                             .center_y()
                             .gap(8.0)
-                            .py(4.0)
+                            .py(6.0)
                             .child(Divider::horizontal().build(k).grow(1.0))
                             .child(text("Page break").font(k.ty.small).color(c.text_faint))
                             .child(Divider::horizontal().build(k).grow(1.0)),
                     );
                 }
-                let size = match level {
-                    1 => 24.0,
-                    2 => 20.0,
-                    3 => 17.0,
-                    _ => 15.0,
+                let (look, face, ink, block_bg) = writer_block_face(&v.doc, style.as_deref(), Some(*level), *quote, k);
+                let surface = block_bg.unwrap_or(c.bg_base);
+                let content = writer_inlines_el(
+                    v,
+                    &path,
+                    inlines,
+                    &look,
+                    face,
+                    ink,
+                    surface,
+                    editable,
+                    false,
+                    format!("Heading {level}"),
+                    find_arg,
+                    k,
+                    format!("{prefix}-ht-{idx}"),
+                );
+                let default_mt = match level {
+                    1 => 14.0,
+                    2 => 12.0,
+                    _ => 10.0,
                 };
-                let face = rune::TextStyle { size, weight: 650.0, ..k.ty.body };
-                let content = writer_inlines_el(&v.doc, inlines, face, find_arg, k, format!("{prefix}-ht-{idx}"));
-                let mut box_el = col().key(bkey).w_full().px(8.0).pt(10.0).pb(4.0).radius(k.radius.sm).child(content);
+                let mt = look.margin_top.unwrap_or(default_mt);
+                let mb = look.margin_bottom.unwrap_or(4.0);
+                let mut box_el = col().key(bkey).w_full().pt(mt).pb(mb).radius(k.radius.sm).child(content);
                 if outline_at == Some(hi) || find_cur {
                     box_el = box_el.fill(k.selection());
-                } else if picked && editable {
-                    box_el = box_el.fill(c.layer_01).border(1.0, c.text_accent);
-                } else if editable {
-                    box_el = box_el.hover(c.layer_01);
-                }
-                if editable {
-                    let p2 = path.clone();
-                    box_el = box_el.on_press(move |s: &mut App| writer_pick(s, p2.clone()));
+                } else if let Some(bg) = block_bg {
+                    box_el = box_el.fill(bg).px(6.0);
                 }
                 out.push(box_el);
             }
@@ -7164,9 +7896,14 @@ fn writer_blocks_el(v: &WriterView, blocks: &[writer::Block], parent: &dyn Fn(us
                     .find(|(k, _)| k == "text:style-name")
                     .and_then(|(_, val)| v.doc.styles.list_kind(&writer::decode(val)))
                     .unwrap_or("bullet");
-                let mut list_col = col().key(format!("{prefix}-lst-{idx}")).w_full().pl(16.0 * (depth.min(4) as f32 + 1.0)).gap(2.0);
+                let bullet = match depth % 3 {
+                    0 => "\u{2022}",
+                    1 => "\u{25e6}",
+                    _ => "\u{25aa}",
+                };
+                let mut list_col = col().key(format!("{prefix}-lst-{idx}")).w_full().pl(20.0).gap(2.0);
                 for (ii, it) in items.iter().enumerate() {
-                    let marker = if kind == "number" { format!("{}.", ii + 1) } else { "\u{2022}".into() };
+                    let marker = if kind == "number" { format!("{}.", ii + 1) } else { bullet.into() };
                     let lp = path.clone();
                     let kids = writer_blocks_el(
                         v,
@@ -7184,15 +7921,20 @@ fn writer_blocks_el(v: &WriterView, blocks: &[writer::Block], parent: &dyn Fn(us
                         row()
                             .key(format!("{prefix}-lir-{idx}-{ii}"))
                             .w_full()
-                            .gap(6.0)
-                            .child(text(marker).font(k.ty.body).color(c.text_muted).pt(4.0))
+                            .gap(8.0)
+                            .child(text(marker).font(k.ty.body).color(c.text_muted).pt(1.0).min_w(14.0))
                             .child(col().grow(1.0).min_w(0.0).children(kids)),
                     );
                 }
                 out.push(list_col);
             }
             writer::Block::Table { rows, .. } => {
-                let mut tbl = col().key(format!("{prefix}-tbl-{idx}")).w_full().border(1.0, c.border_weak).radius(k.radius.sm);
+                let mut tbl = col()
+                    .key(format!("{prefix}-tbl-{idx}"))
+                    .w_full()
+                    .my(6.0)
+                    .border(1.0, c.border_base)
+                    .radius(k.radius.sm);
                 for (ri, r) in rows.iter().enumerate() {
                     if ri > 0 {
                         tbl = tbl.child(Divider::horizontal().build(k));
@@ -7218,7 +7960,7 @@ fn writer_blocks_el(v: &WriterView, blocks: &[writer::Block], parent: &dyn Fn(us
                             k,
                             &format!("{prefix}-tc-{idx}-{ri}-{ci}"),
                         );
-                        let c_el = col().key(format!("{prefix}-td-{idx}-{ri}-{ci}")).grow(1.0).min_w(0.0).padding(6.0).children(kids);
+                        let c_el = col().key(format!("{prefix}-td-{idx}-{ri}-{ci}")).grow(1.0).min_w(0.0).px(8.0).py(6.0).children(kids);
                         r_el = r_el.child(c_el);
                     }
                     tbl = tbl.child(r_el);
@@ -7262,11 +8004,12 @@ fn writer_blocks_el(v: &WriterView, blocks: &[writer::Block], parent: &dyn Fn(us
     out
 }
 
-/// Native Writer (`fodt`) document viewer and rich block editor.
+/// Native Writer (`fodt`) live WYSIWYG document editor and viewer.
 fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &k.c;
     let editable = writer_editable(s);
-    let active_block = v.cursor.as_ref().and_then(|p| v.doc.block_at(p));
+    let active_path = v.active_path();
+    let active_block = active_path.as_ref().and_then(|p| v.doc.block_at(p));
     let cur_level: Option<u8> = match active_block {
         Some(writer::Block::Heading { level, .. }) => Some(*level),
         _ => None,
@@ -7275,13 +8018,29 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         Some(writer::Block::Paragraph { style, .. } | writer::Block::Heading { style, .. }) => style.as_deref(),
         _ => None,
     };
-    let cur_range = v.entry.range();
-    let cur_char_style = v.cursor.as_ref().and_then(|p| v.doc.char_style_at(p, cur_range.0, cur_range.1));
+    let cur_range = v.active_range();
+    let cur_fmt = v.active_fmt();
+    let cur_char_style = active_path.as_ref().and_then(|p| v.doc.char_style_at(p, cur_range.0, cur_range.1));
+    let cur_link = active_path
+        .as_ref()
+        .and_then(|p| v.doc.link_at(p, cur_range.0, cur_range.1))
+        .filter(|h| writer::safe_href(h));
     let cur_quote = matches!(active_block, Some(writer::Block::Paragraph { quote: true, .. } | writer::Block::Heading { quote: true, .. }));
     let cur_pb = matches!(active_block, Some(writer::Block::Paragraph { page_break: true, .. } | writer::Block::Heading { page_break: true, .. }));
-    let in_table = matches!(v.cursor.as_ref(), Some(writer::BlockPath::TableCell { .. }));
-    let in_list = matches!(v.cursor.as_ref(), Some(writer::BlockPath::ListItem { .. }));
-    let has_cur = v.cursor.is_some();
+    let in_table = matches!(active_path.as_ref(), Some(writer::BlockPath::TableCell { .. }));
+    let in_list = matches!(active_path.as_ref(), Some(writer::BlockPath::ListItem { .. }));
+    let list_kind = match active_path.as_ref() {
+        Some(writer::BlockPath::ListItem { path: lp, .. }) => match v.doc.block_at(lp) {
+            Some(writer::Block::List { xattrs, .. }) => xattrs
+                .iter()
+                .find(|(k, _)| k == "text:style-name")
+                .and_then(|(_, val)| v.doc.styles.list_kind(&writer::decode(val)))
+                .or(Some("bullet")),
+            _ => None,
+        },
+        _ => None,
+    };
+    let has_cur = active_path.is_some();
 
     let mobile = is_mobile_width(s.global.viewport_w);
     let mut bar = row().key("writer-bar").gap(4.0).px(if mobile { 8.0 } else { 12.0 }).py(6.0).center_y();
@@ -7300,12 +8059,14 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             .disabled(!has_cur || p_styles.is_empty())
             .help("Choose paragraph style from the document's named styles")
             .on_press(|s: &mut App| {
+                writer_sync_cursor(s);
                 if let Some(v) = &mut s.writer {
                     v.pstyle_open = !v.pstyle_open;
                     v.cstyle_open = false;
                 }
             })
             .build(k)
+            .preserve_focus_on_press(true)
             .key("wr-style");
         let mut p_menu = Menu::new("wr-pstyle-menu").trigger(p_trigger).open(v.pstyle_open).on_close(|s: &mut App| {
             if let Some(v) = &mut s.writer {
@@ -7340,12 +8101,14 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             .disabled(!has_cur || c_styles.is_empty())
             .help("Apply or clear a named character style on the selection")
             .on_press(|s: &mut App| {
+                writer_sync_cursor(s);
                 if let Some(v) = &mut s.writer {
                     v.cstyle_open = !v.cstyle_open;
                     v.pstyle_open = false;
                 }
             })
             .build(k)
+            .preserve_focus_on_press(true)
             .key("wr-cstyle");
         let mut c_menu = Menu::new("wr-cstyle-menu").trigger(c_trigger).open(v.cstyle_open).on_close(|s: &mut App| {
             if let Some(v) = &mut s.writer {
@@ -7356,7 +8119,7 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             if let Some(v) = &mut s.writer {
                 v.cstyle_open = false;
             }
-            let range = s.writer.as_ref().map(|v| v.entry.range()).unwrap_or((0, 0));
+            let range = s.writer.as_ref().map(|v| v.active_range()).unwrap_or((0, 0));
             writer_apply(s, move |doc, path| doc.set_char_style(path, range.0, range.1, None));
         }));
         for (sname, disp) in &c_styles {
@@ -7366,7 +8129,7 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 if let Some(v) = &mut s.writer {
                     v.cstyle_open = false;
                 }
-                let range = s.writer.as_ref().map(|v| v.entry.range()).unwrap_or((0, 0));
+                let range = s.writer.as_ref().map(|v| v.active_range()).unwrap_or((0, 0));
                 let picked = sname_c.clone();
                 writer_apply(s, move |doc, path| doc.set_char_style(path, range.0, range.1, Some(picked.clone())));
             }));
@@ -7383,7 +8146,8 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .disabled(!has_cur)
                 .help("Cycle heading level (Body, H1 to H6)")
                 .on_press(|s: &mut App| {
-                    let next_lv = match s.writer.as_ref().and_then(|v| v.cursor.as_ref().and_then(|p| v.doc.block_at(p))) {
+                    writer_sync_cursor(s);
+                    let next_lv = match s.writer.as_ref().and_then(|v| v.active_path().and_then(|p| v.doc.block_at(&p))) {
                         Some(writer::Block::Heading { level, .. }) if *level < 6 => Some(level + 1),
                         Some(writer::Block::Heading { .. }) => None,
                         _ => Some(1),
@@ -7397,39 +8161,39 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                     });
                 })
                 .build(k)
+                .preserve_focus_on_press(true)
                 .key("wr-heading"),
         );
-        let fmt_btn = |key: &str, label: &str, help: &str, fmt: writer::InlineFmt| {
+        let fmt_btn = |key: &str, label: &str, help: &str, active: bool, fmt: writer::InlineFmt| {
             Button::new(label)
                 .control_size(ControlSize::Small)
-                .variant(ButtonVariant::Ghost)
+                .variant(if active { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
                 .disabled(!has_cur)
                 .help(help)
-                .on_press(move |s: &mut App| {
-                    let range = s.writer.as_ref().map(|v| v.entry.range()).unwrap_or((0, 0));
-                    writer_apply(s, move |doc, path| doc.toggle_inline_fmt(path, range.0, range.1, fmt));
-                })
+                .on_press(move |s: &mut App| writer_toggle_fmt(s, fmt))
                 .build(k)
+                .preserve_focus_on_press(true)
                 .key(key)
         };
         bar = bar
-            .child(fmt_btn("wr-bold", "B", "Toggle bold on selection or block", writer::InlineFmt::Strong))
-            .child(fmt_btn("wr-italic", "I", "Toggle italic on selection or block", writer::InlineFmt::Em))
-            .child(fmt_btn("wr-under", "U", "Toggle underline on selection or block", writer::InlineFmt::Underline))
-            .child(fmt_btn("wr-strike", "S", "Toggle strikethrough on selection or block", writer::InlineFmt::Strike))
+            .child(fmt_btn("wr-bold", "B", "Toggle bold (Ctrl+B)", cur_fmt.strong, writer::InlineFmt::Strong))
+            .child(fmt_btn("wr-italic", "I", "Toggle italic (Ctrl+I)", cur_fmt.em, writer::InlineFmt::Em))
+            .child(fmt_btn("wr-under", "U", "Toggle underline (Ctrl+U)", cur_fmt.underline, writer::InlineFmt::Underline))
+            .child(fmt_btn("wr-strike", "S", "Toggle strikethrough (Ctrl+Shift+X)", cur_fmt.strike, writer::InlineFmt::Strike))
             .child(
                 Button::new("Link")
                     .control_size(ControlSize::Small)
-                    .variant(ButtonVariant::Ghost)
+                    .variant(if cur_link.is_some() { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
                     .disabled(!has_cur)
                     .help("Set or remove link on selection or link at cursor")
                     .on_press(|s: &mut App| {
+                        writer_sync_cursor(s);
                         let (range, existing) = s
                             .writer
                             .as_ref()
                             .map(|v| {
-                                let r = v.entry.range();
-                                let cur_href = v.cursor.as_ref().and_then(|p| v.doc.link_at(p, r.0, r.1)).unwrap_or_default();
+                                let r = v.active_range();
+                                let cur_href = v.active_path().and_then(|p| v.doc.link_at(&p, r.0, r.1)).unwrap_or_default();
                                 (r, cur_href)
                             })
                             .unwrap_or(((0, 0), String::new()));
@@ -7441,8 +8205,23 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                         s.global.primary.mark_seeded(focused_edit_state(s));
                     })
                     .build(k)
+                    .preserve_focus_on_press(true)
                     .key("wr-link"),
-            )
+            );
+        if let Some(href) = cur_link {
+            let to = href.clone();
+            bar = bar.child(
+                Button::new("\u{2197} Open")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .help(href)
+                    .on_press_tx(move |s: &mut App, tx| follow(s, &to, tx))
+                    .build(k)
+                    .preserve_focus_on_press(true)
+                    .key("wr-link-open"),
+            );
+        }
+        bar = bar
             .child(
                 Button::new("Quote")
                     .control_size(ControlSize::Small)
@@ -7453,12 +8232,13 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                         writer_apply(s, |doc, path| doc.toggle_quote(path));
                     })
                     .build(k)
+                    .preserve_focus_on_press(true)
                     .key("wr-quote"),
             )
             .child(
                 Button::new("List")
                     .control_size(ControlSize::Small)
-                    .variant(if in_list { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                    .variant(if list_kind == Some("bullet") { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
                     .disabled(!has_cur)
                     .help("Toggle bullet list on this block")
                     .on_press(|s: &mut App| {
@@ -7472,12 +8252,13 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                         });
                     })
                     .build(k)
+                    .preserve_focus_on_press(true)
                     .key("wr-bullet"),
             )
             .child(
                 Button::new("1. List")
                     .control_size(ControlSize::Small)
-                    .variant(ButtonVariant::Ghost)
+                    .variant(if list_kind == Some("number") { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
                     .disabled(!has_cur)
                     .help("Toggle numbered list on this block")
                     .on_press(|s: &mut App| {
@@ -7491,6 +8272,7 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                         });
                     })
                     .build(k)
+                    .preserve_focus_on_press(true)
                     .key("wr-number"),
             )
             .child(
@@ -7509,6 +8291,7 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                         });
                     })
                     .build(k)
+                    .preserve_focus_on_press(true)
                     .key("wr-indent"),
             )
             .child(
@@ -7527,6 +8310,7 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                         });
                     })
                     .build(k)
+                    .preserve_focus_on_press(true)
                     .key("wr-outdent"),
             )
             .child(
@@ -7539,6 +8323,7 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                         writer_apply(s, |doc, path| doc.toggle_page_break(path));
                     })
                     .build(k)
+                    .preserve_focus_on_press(true)
                     .key("wr-pb"),
             )
             .child(
@@ -7560,6 +8345,7 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                         });
                     })
                     .build(k)
+                    .preserve_focus_on_press(true)
                     .key("wr-add-p"),
             )
             .child(
@@ -7575,6 +8361,7 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                         });
                     })
                     .build(k)
+                    .preserve_focus_on_press(true)
                     .key("wr-add-tbl"),
             );
         if in_table {
@@ -7594,6 +8381,7 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                             });
                         })
                         .build(k)
+                        .preserve_focus_on_press(true)
                         .key("wr-row-add"),
                 )
                 .child(
@@ -7617,6 +8405,7 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                             });
                         })
                         .build(k)
+                        .preserve_focus_on_press(true)
                         .key("wr-row-del"),
                 )
                 .child(
@@ -7634,6 +8423,7 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                             });
                         })
                         .build(k)
+                        .preserve_focus_on_press(true)
                         .key("wr-col-add"),
                 )
                 .child(
@@ -7654,17 +8444,38 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                             });
                         })
                         .build(k)
+                        .preserve_focus_on_press(true)
                         .key("wr-col-del"),
                 );
         }
         bar = bar
             .child(
+                Button::new("Delete block")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::GhostMuted)
+                    .disabled(!active_path.as_ref().is_some_and(|p| v.doc.can_delete_block(p)))
+                    .help("Remove the current block")
+                    .on_press(|s: &mut App| {
+                        writer_mutate(s, |doc, cur| {
+                            let Some(path) = cur else { return (false, None) };
+                            match doc.delete_block(path) {
+                                Some(next_path) => (true, Some(next_path)),
+                                None => (false, None),
+                            }
+                        });
+                    })
+                    .build(k)
+                    .preserve_focus_on_press(true)
+                    .key("wr-del-blk"),
+            )
+            .child(
                 Button::new("Undo")
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::Ghost)
-                    .disabled(v.undo.is_empty() && v.entry.text == v.entry_was)
+                    .disabled(v.undo.is_empty() && v.has_unsynced_edit().is_none())
                     .on_press(writer_undo)
                     .build(k)
+                    .preserve_focus_on_press(true)
                     .key("wr-undo"),
             )
             .child(
@@ -7674,6 +8485,7 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                     .disabled(v.redo.is_empty())
                     .on_press(writer_redo)
                     .build(k)
+                    .preserve_focus_on_press(true)
                     .key("wr-redo"),
             );
     }
@@ -7739,66 +8551,6 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         );
     }
 
-    let mut editor_bar: Option<El> = None;
-    if editable && v.cursor.is_some() {
-        let dirty = v.entry.text != v.entry_was;
-        editor_bar = Some(
-            col()
-                .key("writer-edit-bar")
-                .w_full()
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .px(12.0)
-                        .py(6.0)
-                        .center_y()
-                        .child(
-                            TextArea::new(&v.entry)
-                                .label("Selected block text")
-                                .placeholder("Type text for the selected block")
-                                .rows(2)
-                                .on_edit(|s: &mut App| &mut s.writer.as_mut().expect("writer open").entry)
-                                .on_key(|s: &mut App, ev: &KeyEvent, tx| writer_key_with(s, ev, Some(tx)))
-                                .build(k)
-                                .grow(1.0)
-                                .key("wr-entry"),
-                        )
-                        .child(
-                            col()
-                                .gap(4.0)
-                                .child(
-                                    Button::new("Apply")
-                                        .control_size(ControlSize::Small)
-                                        .variant(if dirty { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
-                                        .disabled(!dirty)
-                                        .on_press(writer_commit)
-                                        .build(k)
-                                        .key("wr-apply"),
-                                )
-                                .child(
-                                    Button::new("Delete block")
-                                        .control_size(ControlSize::Small)
-                                        .variant(ButtonVariant::GhostMuted)
-                                        .disabled(!v.cursor.as_ref().is_some_and(|p| v.doc.can_delete_block(p)))
-                                        .on_press(|s: &mut App| {
-                                            writer_mutate(s, |doc, cur| {
-                                                let Some(path) = cur else { return (false, None) };
-                                                match doc.delete_block(path) {
-                                                    Some(next_path) => (true, Some(next_path)),
-                                                    None => (false, None),
-                                                }
-                                            });
-                                        })
-                                        .build(k)
-                                        .key("wr-del-blk"),
-                                ),
-                        ),
-                )
-                .child(Divider::horizontal().build(k)),
-        );
-    }
-
     let mut heading_idx = 0usize;
     let wr_find_q = s.find.as_ref().map(|q| q.text.trim()).filter(|q| !q.is_empty());
     let wr_find_cur = wr_find_q.and_then(|_| {
@@ -7811,21 +8563,32 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     // narrow panes to match `ui-src/writer/view.js` (`pageBox` + `fit`).
     let avail = (v.viewport_w.get() - if mobile { 16.0 } else { 32.0 }).max(0.0);
     let pb = writer::page_box(&v.doc.layout).scaled(avail);
-    let sheet = col()
+    let mut sheet = col()
         .key(format!("writer-sheet:{}", v.name))
         .w_full()
         .max_w(pb.width)
         .min_h(pb.height)
         .fill(c.bg_base)
-        .border(1.0, c.border_weak)
+        .border(1.0, c.border_base)
         .radius(k.radius.sm)
         .pt(pb.top)
         .pb(pb.bottom)
         .pl(pb.left)
         .pr(pb.right)
-        .gap(4.0)
+        .gap(2.0)
         .child(notices)
         .children(body_els);
+    if editable {
+        sheet = sheet.child(
+            el()
+                .key("wr-sheet-tail")
+                .w_full()
+                .grow(1.0)
+                .min_h(48.0)
+                .cursor(rune::Cursor::Text)
+                .on_press(writer_focus_end),
+        );
+    }
 
     let vw_cell = v.viewport_w.clone();
     let bar_el = if mobile {
@@ -7840,7 +8603,6 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .min_h(0.0)
         .child(bar_el)
         .child(Divider::horizontal().build(k))
-        .children(editor_bar)
         .child(
             col()
                 .w_full()
@@ -12823,14 +13585,11 @@ fn find_step(s: &mut App, by: isize, tx: &mut Tx) {
         }
         FindIn::Writer => {
             if let Some((path, key)) = writer_matches(s).get(s.find_at).cloned() {
-                if writer_editable(s) && s.writer.as_ref().is_some_and(|v| v.entry.text == v.entry_was)
+                if writer_editable(s)
                     && let Some(v) = &mut s.session.writer
-                        && let Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) = v.doc.block_at(&path) {
-                            let txt = writer::inlines_text(inlines);
-                            v.cursor = Some(path);
-                            v.entry_was = txt.clone();
-                            v.entry = TextEdit::new(txt.as_str());
-                        }
+                {
+                    v.focus_block(path, (0, 0), false);
+                }
                 tx.scroll_into_view(key);
             }
         }
@@ -15688,6 +16447,30 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
         changed |= autosave_tick(s, clock);
     }
+    // Debounce live Writer edits (750 ms after typing pauses, max 5 s during continuous typing)
+    // so background saves never interrupt typing and steady typing still saves periodically.
+    let writer_due = if !s.editing
+        && let Some(v) = &mut s.session.writer
+        && v.dirty
+        && !v.save_paused
+    {
+        if v.dirty_since == 0.0 {
+            v.dirty_since = clock;
+        }
+        let max_at = v.dirty_since + WRITER_SAVE_MAX_WAIT;
+        if v.save_at == 0.0 {
+            v.save_at = (clock + WRITER_SAVE_DEBOUNCE).min(max_at);
+            tx.wake_at(v.save_at);
+            false
+        } else {
+            clock >= v.save_at || clock >= max_at
+        }
+    } else {
+        false
+    };
+    if writer_due && flush_writer_edit(s) {
+        changed = true;
+    }
     // Debounce live -D slider drags (100 ms) in both Read and Edit modes.
     if s.scad_def_dirty {
         if s.scad_def_at == 0.0 {
@@ -17506,7 +18289,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 }
                 s.save_error = Some(friendly_save_error("the save ended with no answer", Some(sh), &s.shared));
             }
-        } else {
+        } else if !preserve_writer_on_save_fail(s, &back) {
             unshow(s, back);
         }
         s.note = "not saved: the save ended with no answer".into();
@@ -17594,9 +18377,11 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 send_rest = sent.is_some();
                 let remote_inline = save_remote.is_some() && !s.editing;
                 if !remote_inline {
-                    unshow(s, back);
-                    if let Some(v) = &mut s.writer {
-                        v.last_saved = None;
+                    if !preserve_writer_on_save_fail(s, &back) {
+                        unshow(s, back);
+                        if let Some(v) = &mut s.writer {
+                            v.last_saved = None;
+                        }
                     }
                 } else if let Some(sh) = save_remote.as_ref() {
                     // Keep the edited body visible and back it up to recovery_drafts so a failed remote inline save never loses work.
@@ -29039,8 +29824,10 @@ fn typed_sum(s: &App) -> u64 {
     if let Some(v) = &s.sheet {
         add(&v.entry);
     }
-    if let Some(v) = &s.writer {
-        add(&v.entry);
+    if let Some(v) = &s.writer
+        && let Some(e) = v.focused_edit().or_else(|| v.active_edit())
+    {
+        add(e);
     }
     if let Some(g) = &s.grub {
         add(&g.edit);
@@ -31375,7 +32162,69 @@ fn unsaved_close_warning(s: &App) -> Option<String> {
             return Some(format!("A save is still in flight for {name}."));
         }
     }
+    if !s.editing
+        && let Some(v) = &s.writer
+        && (v.dirty || v.has_unsynced_edit().is_some())
+    {
+        return Some(format!("You have unsaved edits in Writer document {}.", v.name));
+    }
     None
+}
+
+/// Preserves live Writer edits and undo history when an own-page background save fails,
+/// pauses automatic retries until the user acts, and backs up a recovery draft.
+fn preserve_writer_on_save_fail(s: &mut App, back: &Option<(Page, Page)>) -> bool {
+    let Some((before, shown)) = back else { return false };
+    if s.editing || shown.kind != "fodt" {
+        return false;
+    }
+    let same_writer = s.writer.as_ref().is_some_and(|v| v.name == shown.name);
+    if !same_writer {
+        return false;
+    }
+    let draft_body = s
+        .writer
+        .as_ref()
+        .and_then(|v| guarded(|| writer::serialize_fodt(&v.doc)).ok())
+        .unwrap_or_else(|| shown.body.clone());
+    if let Some(c) = &s.conn
+        && let Some(path) = recovery_draft_path_for(&c.url, None, &shown.name)
+    {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let draft = RecoveryDraft {
+            page: shown.name.clone(),
+            ship_url: c.url.clone(),
+            ship: c.ship().to_owned(),
+            base_rev: Some(before.rev),
+            base_body: Some(before.body.clone()),
+            remote_host: None,
+            remote: None,
+            memory: false,
+            body: draft_body,
+            saved_at: api::since_epoch().map_or(0, |d| d.as_secs()),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&draft) {
+            let _ = api::write_private(&path, &bytes);
+        }
+    }
+    if s.remote.is_none() {
+        s.cache.insert(before.name.clone(), before.clone());
+    }
+    if let Some(o) = &mut s.open
+        && o.name == before.name
+    {
+        o.rev = before.rev;
+    }
+    if let Some(v) = &mut s.session.writer {
+        v.rev = before.rev;
+        v.dirty = true;
+        v.save_paused = true;
+        v.save_at = 0.0;
+        v.last_saved = None;
+    }
+    true
 }
 
 /// Persists a failed remote inline edit into `recovery-drafts/` so the work is never lost.
@@ -34852,7 +35701,7 @@ fn focused_edit_state(s: &App) -> primary::FocusedEdit<'_> {
     {
         return found;
     }
-    if let Some(found) = s.writer.as_ref().and_then(|v| check(31, &v.entry)) {
+    if let Some(found) = s.writer.as_ref().and_then(|v| v.focused_edit().and_then(|e| check(31, e))) {
         return found;
     }
     if let Some(found) = s.sheet.as_ref().and_then(|v| check(32, &v.entry)) {
@@ -36002,7 +36851,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         || s.group_edit.as_ref().is_some_and(|(_, t)| t.focused)
         || s.theme_draft.as_ref().is_some_and(|(_, _, f)| f.iter().any(|t| t.focused))
         || s.sheet.as_ref().is_some_and(|v| v.entry.focused)
-        || s.writer.as_ref().is_some_and(|v| v.entry.focused)
+        || s.writer.as_ref().is_some_and(|v| v.focused_edit().is_some())
         || s.map.as_ref().is_some_and(|m| m.list_query.focused)
         || s.forum.as_ref().is_some_and(|f| f.comment.focused || f.address.focused || f.draft.as_ref().is_some_and(|d| d.iter().any(|e| e.focused)))
         || s.grub.as_ref().is_some_and(|g| g.edit.focused)
@@ -39222,7 +40071,7 @@ mod tests {
         writer_pick(&mut s, p0.clone());
 
         // Type text without hitting Apply, then apply bold to "world" in a single save (rev 1 -> 2).
-        s.writer.as_mut().unwrap().entry = TextEdit::new("Hello world");
+        s.writer.as_mut().unwrap().active_edit_mut().unwrap().text = "Hello world".into();
         writer_apply(&mut s, |doc, path| doc.toggle_inline_fmt(path, 6, 11, writer::InlineFmt::Strong));
         assert_eq!(s.open.as_ref().unwrap().rev, 2, "text + format must land in one save");
         assert!(!s.note.contains("read-only"), "must not refuse as read-only: {}", s.note);
@@ -39232,16 +40081,16 @@ mod tests {
         assert!(inlines.iter().any(|i| matches!(i, writer::Inline::Text { text, marks } if text == "world" && marks.strong.is_some())));
 
         // Type uncommitted text, then Undo: reverts entry without a save and pushes typed snapshot to redo.
-        s.writer.as_mut().unwrap().entry = TextEdit::new("Hello world typo");
+        s.writer.as_mut().unwrap().active_edit_mut().unwrap().text = "Hello world typo".into();
         writer_undo(&mut s);
         assert_eq!(s.open.as_ref().unwrap().rev, 2, "undoing uncommitted typing needs no save");
-        assert_eq!(s.writer.as_ref().unwrap().entry.text, "Hello world");
+        assert_eq!(s.writer.as_ref().unwrap().active_edit().unwrap().text, "Hello world");
         assert_eq!(s.writer.as_ref().unwrap().redo.len(), 1);
 
         // Redo restores the typed snapshot in one save (rev 2 -> 3).
         writer_redo(&mut s);
         assert_eq!(s.open.as_ref().unwrap().rev, 3);
-        assert_eq!(s.writer.as_ref().unwrap().entry.text, "Hello world typo");
+        assert_eq!(s.writer.as_ref().unwrap().active_edit().unwrap().text, "Hello world typo");
     }
 
     #[test]
@@ -39521,6 +40370,8 @@ mod tests {
         // Close find and test Writer keyboard shortcuts (Ctrl+B, Ctrl+2, Ctrl+Z, Ctrl+Shift+Z).
         s.find = None;
         writer_pick(&mut s, p1.clone());
+        let p1_len = s.writer.as_ref().unwrap().active_edit().unwrap().text.len();
+        s.writer.as_mut().unwrap().active_edit_mut().unwrap().set_selection(0, p1_len);
         let cmd = |ch: char, shift: bool| KeyEvent {
             key: Key::Command(ch),
             mods: rune::Mods { cmd: true, ctrl: true, shift, ..rune::Mods::default() },
@@ -39553,15 +40404,15 @@ mod tests {
         assert!(on_key(&mut s, &cmd('z', true), &mut tx));
         assert!(matches!(s.writer.as_ref().unwrap().doc.block_at(&p1), Some(writer::Block::Paragraph { .. })));
 
-        // Dirty block text bar defers Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z to TextArea's own small-step undo/redo.
-        s.writer.as_mut().unwrap().entry.insert(" draft");
-        let dirty_text = s.writer.as_ref().unwrap().entry.text.clone();
-        assert!(!writer_key(&mut s, &cmd('z', false)));
-        assert!(!writer_key(&mut s, &cmd('y', false)));
-        assert!(!writer_key(&mut s, &cmd('z', true)));
-        assert_eq!(s.writer.as_ref().unwrap().entry.text, dirty_text);
-        let was = s.writer.as_ref().unwrap().entry_was.clone();
-        s.writer.as_mut().unwrap().entry = TextEdit::new(was.as_str());
+        // Unified document Ctrl+Z / Ctrl+Y reverts live edits directly in place.
+        let before_draft = s.writer.as_ref().unwrap().active_edit().unwrap().text.clone();
+        s.writer.as_mut().unwrap().active_edit_mut().unwrap().insert(" draft");
+        assert!(writer_key(&mut s, &cmd('z', false)));
+        assert_eq!(s.writer.as_ref().unwrap().active_edit().unwrap().text, before_draft);
+        assert!(writer_key(&mut s, &cmd('y', false)));
+        assert!(s.writer.as_ref().unwrap().active_edit().unwrap().text.contains("draft"));
+        assert!(writer_key(&mut s, &cmd('z', false)));
+        assert_eq!(s.writer.as_ref().unwrap().active_edit().unwrap().text, before_draft);
 
         // While a save is in flight, Writer shortcuts take the key and inform the user instead of dropping silently.
         s.save_for = Some("doc".into());
@@ -41509,7 +42360,7 @@ mod tests {
         sync_writer(&mut s);
         let p0 = s.writer.as_ref().unwrap().doc.first_editable_path().unwrap();
         writer_pick(&mut s, p0.clone());
-        s.writer.as_mut().unwrap().entry.text = "Hello world".into();
+        s.writer.as_mut().unwrap().active_edit_mut().unwrap().text = "Hello world".into();
         writer_commit(&mut s);
 
         // 1. Prompt::WriterLink rejects unsafe schemes and keeps prompt open.
@@ -41520,12 +42371,12 @@ mod tests {
         s.prompt = None;
 
         // 2. Chained Ctrl+B then Ctrl+I preserves selection so both marks apply to "Hello" only.
-        s.writer.as_mut().unwrap().entry.set_selection(0, 5);
+        s.writer.as_mut().unwrap().active_edit_mut().unwrap().set_selection(0, 5);
         let cmd = |ch: char| KeyEvent { key: Key::Command(ch), mods: rune::Mods { ctrl: true, ..Default::default() } };
         assert!(writer_key(&mut s, &cmd('b')));
-        assert_eq!(s.writer.as_ref().unwrap().entry.range(), (0, 5), "Ctrl+B must preserve selection");
+        assert_eq!(s.writer.as_ref().unwrap().active_range(), (0, 5), "Ctrl+B must preserve selection");
         assert!(writer_key(&mut s, &cmd('i')));
-        assert_eq!(s.writer.as_ref().unwrap().entry.range(), (0, 5), "Ctrl+I must preserve selection");
+        assert_eq!(s.writer.as_ref().unwrap().active_range(), (0, 5), "Ctrl+I must preserve selection");
         if let Some(writer::Block::Paragraph { inlines, .. }) = s.writer.as_ref().unwrap().doc.block_at(&p0) {
             assert!(matches!(&inlines[0], writer::Inline::Text { text, marks } if text == "Hello" && marks.strong.is_some() && marks.em.is_some()));
             assert!(matches!(&inlines[1], writer::Inline::Text { text, marks } if text == " world" && marks.strong.is_none() && marks.em.is_none()));
@@ -41534,10 +42385,10 @@ mod tests {
         }
 
         // 3. Uncommitted Writer edits flush before export / entering Source edit mode.
-        s.writer.as_mut().unwrap().entry.text = "Hello updated".into();
+        s.writer.as_mut().unwrap().active_edit_mut().unwrap().text = "Hello updated".into();
         assert!(flush_writer_edit(&mut s));
         assert!(s.open.as_ref().unwrap().body.contains("updated"));
-        s.writer.as_mut().unwrap().entry.text = "Hello before source".into();
+        s.writer.as_mut().unwrap().active_edit_mut().unwrap().text = "Hello before source".into();
         start_edit(&mut s);
         assert!(s.editing);
         assert!(s.edit.text.contains("before source"), "start_edit must flush uncommitted Writer edit");
@@ -41546,7 +42397,7 @@ mod tests {
         // 4. Plain Enter splits paragraph, Shift+Enter returns false for soft line break.
         let init_blocks = s.writer.as_ref().unwrap().doc.blocks.len();
         writer_pick(&mut s, p0.clone());
-        s.writer.as_mut().unwrap().entry.set_selection(5, 5);
+        s.writer.as_mut().unwrap().active_edit_mut().unwrap().set_selection(5, 5);
         let shift_enter = KeyEvent { key: Key::Enter, mods: rune::Mods { shift: true, ..Default::default() } };
         assert!(!writer_key(&mut s, &shift_enter), "Shift+Enter defers to TextArea soft line break");
         let plain_enter = KeyEvent { key: Key::Enter, mods: rune::Mods::default() };
@@ -41561,6 +42412,307 @@ mod tests {
         let k = Kit::neutral(true);
         let mut layer = Vec::new();
         let _ = writer_view(s.writer.as_ref().unwrap(), &s, &k, &mut layer);
+    }
+
+    #[test]
+    fn writer_live_wysiwyg_direct_editing_navigation_marks_and_debounce() {
+        let mut s = sample("welcome");
+        s.cache.insert("live".into(), Page { name: "live".into(), kind: "fodt".into(), body: writer::BLANK_FODT.into(), rev: 1 });
+        s.names.push("live".into());
+        s.open = Some(s.cache["live"].clone());
+        sync_writer(&mut s);
+
+        // 1. Live document renders directly inside the sheet with no detached edit bar or Apply button.
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 900.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let els = rt.elements();
+        assert!(!els.iter().any(|e| e.key.as_deref() == Some("writer-edit-bar")), "detached edit bar must be gone");
+        assert!(!els.iter().any(|e| e.key.as_deref() == Some("wr-entry")), "detached TextArea must be gone");
+        assert!(!els.iter().any(|e| e.key.as_deref() == Some("wr-apply")), "Apply submit button must be gone");
+        let first_field = els
+            .iter()
+            .find(|e| e.key.as_deref().is_some_and(|k| k.starts_with("wr-p-")) && e.role == "textbox")
+            .expect("first paragraph must be a live inline textbox");
+        assert!(els.iter().any(|e| e.key.as_deref() == Some("wr-sheet-tail")), "sheet tail must accept clicks");
+
+        // 2. Click directly on the first paragraph inside the document sheet and type live characters:
+        //    v.doc updates immediately on every keystroke without clicking any Apply button.
+        let p0 = rt.state.writer.as_ref().unwrap().doc.first_editable_path().unwrap();
+        let [fx, fy, fw, fh] = first_field.rect;
+        rt.pointer_move(fx + fw * 0.25, fy + fh * 0.5);
+        rt.pointer_down(fx + fw * 0.25, fy + fh * 0.5);
+        rt.pointer_up(fx + fw * 0.25, fy + fh * 0.5);
+        rt.frame(0.0);
+        assert!(rt.state.writer.as_ref().unwrap().focused_edit().is_some(), "clicking paragraph focuses it directly");
+        for ch in "Hello ".chars() {
+            rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: rune::Mods::default() });
+        }
+        rt.frame(0.0);
+        let doc_text = match rt.state.writer.as_ref().unwrap().doc.block_at(&p0) {
+            Some(writer::Block::Paragraph { inlines, .. }) => writer::inlines_text(inlines),
+            other => panic!("expected paragraph, got {other:?}"),
+        };
+        assert_eq!(doc_text, "Hello ", "typing must update Writer Doc live without any Apply button");
+        assert!(rt.state.writer.as_ref().unwrap().dirty, "live typing marks document dirty for debounced save");
+
+        // 3. Collapsed-caret Ctrl+B toggles bold on and back off so subsequent typing switches style live.
+        let cmd = |ch: char| KeyEvent { key: Key::Command(ch), mods: rune::Mods { ctrl: true, ..Default::default() } };
+        rt.key(cmd('b'));
+        rt.frame(0.0);
+        assert!(rt.state.writer.as_ref().unwrap().active_fmt().strong, "toolbar Bold must show active");
+        for ch in "world".chars() {
+            rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: rune::Mods::default() });
+        }
+        rt.key(cmd('b'));
+        rt.frame(0.0);
+        assert!(!rt.state.writer.as_ref().unwrap().active_fmt().strong, "second Ctrl+B turns bold off");
+        for ch in "!".chars() {
+            rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: rune::Mods::default() });
+        }
+        rt.frame(0.0);
+        let Some(writer::Block::Paragraph { inlines, .. }) = rt.state.writer.as_ref().unwrap().doc.block_at(&p0) else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(writer::inlines_text(inlines), "Hello world!");
+        assert!(inlines.iter().any(|i| matches!(i, writer::Inline::Text { text, marks } if text == "Hello " && marks.strong.is_none())));
+        assert!(inlines.iter().any(|i| matches!(i, writer::Inline::Text { text, marks } if text == "world" && marks.strong.is_some())));
+        assert!(inlines.iter().any(|i| matches!(i, writer::Inline::Text { text, marks } if text == "!" && marks.strong.is_none())));
+
+        // Clicking a toolbar button with preserve_focus_on_press keeps the live block focused.
+        let h_btn = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("wr-heading"))
+            .expect("heading toolbar button");
+        let [hx, hy, hw, hh] = h_btn.rect;
+        rt.pointer_move(hx + hw * 0.5, hy + hh * 0.5);
+        rt.pointer_down(hx + hw * 0.5, hy + hh * 0.5);
+        rt.pointer_up(hx + hw * 0.5, hy + hh * 0.5);
+        rt.frame(0.0);
+        assert!(matches!(rt.state.writer.as_ref().unwrap().doc.block_at(&p0), Some(writer::Block::Heading { level: 1, .. })));
+        assert!(rt.state.writer.as_ref().unwrap().focused_edit().is_some(), "toolbar click must keep document block focused");
+        // Revert heading back to paragraph via Ctrl+0 before continuing paragraph tests.
+        rt.key(cmd('0'));
+        rt.frame(0.0);
+        assert!(matches!(rt.state.writer.as_ref().unwrap().doc.block_at(&p0), Some(writer::Block::Paragraph { .. })));
+
+        // 4. Debounced autosave waits 750 ms then flushes without clobbering cursor or undo stack.
+        let mut s = rt.state;
+        // Re-mark dirty to verify the debounce window after the synchronous toolbar save above.
+        s.writer.as_mut().unwrap().dirty = true;
+        s.writer.as_mut().unwrap().save_at = 0.0;
+        let mut tx = Tx::default();
+        let rev_before = s.open.as_ref().unwrap().rev;
+        poll(&mut s, 10.0, &mut tx);
+        assert_eq!(s.open.as_ref().unwrap().rev, rev_before, "first poll arms debounce timer");
+        poll(&mut s, 10.5, &mut tx);
+        assert_eq!(s.open.as_ref().unwrap().rev, rev_before, "500 ms is within debounce window");
+        poll(&mut s, 10.8, &mut tx);
+        assert!(!s.writer.as_ref().unwrap().dirty, "750 ms debounce clears dirty and flushes");
+        assert!(s.open.as_ref().unwrap().body.contains("fo:font-weight=\"bold\""));
+
+        // 5. Enter splits paragraph; Backspace at offset 0 merges backward; Delete at end merges forward.
+        let base_blocks = s.writer.as_ref().unwrap().doc.blocks.len();
+        let writer::BlockPath::Top(p0_idx) = p0 else { panic!("expected top paragraph") };
+        let p1 = writer::BlockPath::Top(p0_idx + 1);
+        s.writer.as_mut().unwrap().focus_block(p0.clone(), (6, 6), true);
+        let plain = |key: Key| KeyEvent { key, mods: rune::Mods::default() };
+        assert!(writer_key(&mut s, &plain(Key::Enter)));
+        assert_eq!(s.writer.as_ref().unwrap().doc.blocks.len(), base_blocks + 1);
+        assert_eq!(s.writer.as_ref().unwrap().active_path(), Some(p1.clone()));
+        assert_eq!(s.writer.as_ref().unwrap().active_range(), (0, 0));
+
+        // Cross-block arrow navigation: Left at offset 0 of block 1 jumps to end of block 0; Right at end jumps back.
+        assert!(writer_key(&mut s, &plain(Key::Left)));
+        assert_eq!(s.writer.as_ref().unwrap().active_path(), Some(p0.clone()));
+        assert_eq!(s.writer.as_ref().unwrap().active_range(), (6, 6));
+        assert!(writer_key(&mut s, &plain(Key::Right)));
+        assert_eq!(s.writer.as_ref().unwrap().active_path(), Some(p1.clone()));
+        assert_eq!(s.writer.as_ref().unwrap().active_range(), (0, 0));
+
+        // Backspace at offset 0 of block 1 merges it back into block 0 with caret at the join point.
+        assert!(writer_key(&mut s, &plain(Key::Backspace)));
+        assert_eq!(s.writer.as_ref().unwrap().doc.blocks.len(), base_blocks);
+        assert_eq!(s.writer.as_ref().unwrap().active_path(), Some(p0.clone()));
+        assert_eq!(s.writer.as_ref().unwrap().active_range(), (6, 6));
+
+        // Split again, jump to end of block 0, and press Delete to merge block 1 forward.
+        assert!(writer_key(&mut s, &plain(Key::Enter)));
+        assert_eq!(s.writer.as_ref().unwrap().doc.blocks.len(), base_blocks + 1);
+        s.writer.as_mut().unwrap().focus_block(p0.clone(), (6, 6), true);
+        assert!(writer_key(&mut s, &plain(Key::Delete)));
+        assert_eq!(s.writer.as_ref().unwrap().doc.blocks.len(), base_blocks);
+        assert_eq!(s.writer.as_ref().unwrap().active_edit().unwrap().text, "Hello world!");
+
+        // 6. Enter on an empty list item lifts it out of the list.
+        writer_mutate(&mut s, |doc, _| {
+            let _ = doc.toggle_top_list(p0_idx, "bullet").expect("bullet list");
+            let np = doc.add_list_item(p0_idx, 0).expect("second empty item");
+            (true, Some(np))
+        });
+        assert!(matches!(s.writer.as_ref().unwrap().active_path(), Some(writer::BlockPath::ListItem { item: 1, .. })));
+        assert!(writer_key(&mut s, &plain(Key::Enter)), "Enter on empty list item must exit list");
+        assert!(matches!(s.writer.as_ref().unwrap().active_path(), Some(writer::BlockPath::Top(_))));
+
+        // 7. Table Tab / Shift+Tab navigates cells and appends a row on Tab from the last cell.
+        writer_mutate(&mut s, |doc, cur| {
+            let ti = cur.map(writer::top_index).unwrap_or(0);
+            let tp = doc.insert_table_after(ti, 2, 1);
+            (true, Some(tp))
+        });
+        assert!(matches!(s.writer.as_ref().unwrap().active_path(), Some(writer::BlockPath::TableCell { row: 0, col: 0, .. })));
+        assert!(writer_key(&mut s, &plain(Key::Tab)));
+        assert!(matches!(s.writer.as_ref().unwrap().active_path(), Some(writer::BlockPath::TableCell { row: 0, col: 1, .. })));
+        let shift_tab = KeyEvent { key: Key::Tab, mods: rune::Mods { shift: true, ..Default::default() } };
+        assert!(writer_key(&mut s, &shift_tab));
+        assert!(matches!(s.writer.as_ref().unwrap().active_path(), Some(writer::BlockPath::TableCell { row: 0, col: 0, .. })));
+        assert!(writer_key(&mut s, &plain(Key::Tab)));
+        assert!(writer_key(&mut s, &plain(Key::Tab)), "Tab on last cell adds a new row");
+        assert!(matches!(s.writer.as_ref().unwrap().active_path(), Some(writer::BlockPath::TableCell { row: 1, col: 0, .. })));
+
+        // 8. Clicking blank sheet tail focuses the last editable block at its end.
+        writer_focus_end(&mut s);
+        let last = s.writer.as_ref().unwrap().doc.last_editable_path();
+        assert_eq!(s.writer.as_ref().unwrap().active_path(), last);
+
+        // 9. Dark-mode legibility check drops black text on dark surfaces and keeps accent colors.
+        let dark_bg = rune::color::hex("#111214").unwrap();
+        assert!(writer_legible_color(rune::color::hex("#000000").unwrap(), dark_bg).is_none());
+        assert!(writer_legible_color(rune::color::hex("#4ea1ff").unwrap(), dark_bg).is_some());
+    }
+
+    #[test]
+    fn writer_live_review_hardening_tests() {
+        let plain = |key: Key| KeyEvent { key, mods: rune::Mods::default() };
+        let cmd = |ch: char| KeyEvent { key: Key::Command(ch), mods: rune::Mods { ctrl: true, ..Default::default() } };
+
+        // H1: refused own-page save preserves live Writer doc + undo and pauses debounced retries.
+        let mut s = sample("welcome");
+        let before = Page { name: "live".into(), kind: "fodt".into(), body: writer::BLANK_FODT.into(), rev: 1 };
+        s.cache.insert("live".into(), before.clone());
+        s.names.push("live".into());
+        s.open = Some(before.clone());
+        sync_writer(&mut s);
+        let p0 = s.writer.as_ref().unwrap().doc.first_editable_path().unwrap();
+        let mut tx = Tx::default();
+        s.writer.as_mut().unwrap().focus_block(p0.clone(), (0, 0), true);
+        s.writer.as_mut().unwrap().edits.get_mut(&p0).unwrap().text = "Draft text".into();
+        writer_on_text_change(&mut s, &p0, &mut tx);
+        let undo_len = s.writer.as_ref().unwrap().undo.len();
+        let shown = Page { name: "live".into(), kind: "fodt".into(), body: writer::serialize_fodt(&s.writer.as_ref().unwrap().doc).unwrap(), rev: 1 };
+        assert!(preserve_writer_on_save_fail(&mut s, &Some((before.clone(), shown))));
+        assert!(s.writer.as_ref().unwrap().dirty);
+        assert!(s.writer.as_ref().unwrap().save_paused);
+        assert_eq!(s.writer.as_ref().unwrap().undo.len(), undo_len);
+        // sync_writer must not wipe the live doc, and poll must not auto-retry while paused.
+        sync_writer(&mut s);
+        let Some(writer::Block::Paragraph { inlines, .. }) = s.writer.as_ref().unwrap().doc.block_at(&p0) else { panic!("expected paragraph") };
+        assert_eq!(writer::inlines_text(inlines), "Draft text");
+        poll(&mut s, 20.0, &mut tx);
+        poll(&mut s, 30.0, &mut tx);
+        assert!(s.writer.as_ref().unwrap().save_paused, "paused save must not retry on poll");
+
+        // H2: editable shared FODT doc handles Enter via writer_key (splits block), and Find open still allows keys when focused.
+        let mut s = sample("welcome");
+        s.open = Some(Page { name: "shared-doc".into(), kind: "fodt".into(), body: writer::BLANK_FODT.into(), rev: 1 });
+        s.remote = Some(Shared { host: "~nec".into(), path: "/apps/lattice/page/shared-doc/code".into(), mode: "edit".into(), ..Shared::default() });
+        sync_writer(&mut s);
+        let sp0 = s.writer.as_ref().unwrap().doc.first_editable_path().unwrap();
+        s.writer.as_mut().unwrap().focus_block(sp0.clone(), (0, 0), true);
+        s.writer.as_mut().unwrap().edits.get_mut(&sp0).unwrap().text = "OneTwo".into();
+        s.writer.as_mut().unwrap().edits.get_mut(&sp0).unwrap().set_selection(3, 3);
+        let before_n = s.writer.as_ref().unwrap().doc.blocks.len();
+        assert!(writer_key(&mut s, &plain(Key::Enter)), "editable shared doc must handle Enter");
+        assert_eq!(s.writer.as_ref().unwrap().doc.blocks.len(), before_n + 1);
+        s.find = Some(TextEdit::new(""));
+        assert!(writer_key(&mut s, &plain(Key::Enter)), "focused Writer block still handles keys with Find open");
+
+        // M1: control character stripped by XML sanitizer resyncs TextEdit so flush_writer_edit succeeds.
+        let mut s = sample("welcome");
+        s.cache.insert("ctrl".into(), Page { name: "ctrl".into(), kind: "fodt".into(), body: writer::BLANK_FODT.into(), rev: 1 });
+        s.names.push("ctrl".into());
+        s.open = Some(s.cache["ctrl"].clone());
+        sync_writer(&mut s);
+        let cp0 = s.writer.as_ref().unwrap().doc.first_editable_path().unwrap();
+        s.writer.as_mut().unwrap().focus_block(cp0.clone(), (0, 0), true);
+        s.writer.as_mut().unwrap().edits.get_mut(&cp0).unwrap().text = "ab\x0ccd".into();
+        s.writer.as_mut().unwrap().edits.get_mut(&cp0).unwrap().set_selection(5, 5);
+        writer_on_text_change(&mut s, &cp0, &mut tx);
+        assert_eq!(s.writer.as_ref().unwrap().edits.get(&cp0).unwrap().text, "abcd");
+        assert!(s.writer.as_ref().unwrap().has_unsynced_edit().is_none());
+        assert!(flush_writer_edit(&mut s), "flushing after control-char paste must not wedge");
+
+        // M2: unfocused Shift+Tab on a list item does not outdent it.
+        let writer::BlockPath::Top(ci) = cp0 else { panic!("expected top") };
+        writer_mutate(&mut s, |doc, _| {
+            let np = doc.toggle_top_list(ci, "bullet").unwrap();
+            (true, Some(np))
+        });
+        for e in s.writer.as_mut().unwrap().edits.values_mut() {
+            e.focused = false;
+        }
+        let shift_tab = KeyEvent { key: Key::Tab, mods: rune::Mods { shift: true, ..Default::default() } };
+        assert!(!writer_key(&mut s, &shift_tab), "unfocused Shift+Tab must not mutate list");
+
+        // M3: pending bold toggled at offset 4 does NOT apply after caret moves to offset 0.
+        let mut s = sample("welcome");
+        s.cache.insert("pm".into(), Page { name: "pm".into(), kind: "fodt".into(), body: writer::BLANK_FODT.into(), rev: 1 });
+        s.names.push("pm".into());
+        s.open = Some(s.cache["pm"].clone());
+        sync_writer(&mut s);
+        let mp0 = s.writer.as_ref().unwrap().doc.first_editable_path().unwrap();
+        s.writer.as_mut().unwrap().focus_block(mp0.clone(), (0, 0), true);
+        s.writer.as_mut().unwrap().edits.get_mut(&mp0).unwrap().text = "abcd".into();
+        s.writer.as_mut().unwrap().edits.get_mut(&mp0).unwrap().set_selection(4, 4);
+        writer_on_text_change(&mut s, &mp0, &mut tx);
+        assert!(writer_key(&mut s, &cmd('b')));
+        // Move caret to 0 and insert "X" there.
+        s.writer.as_mut().unwrap().edits.get_mut(&mp0).unwrap().text = "Xabcd".into();
+        s.writer.as_mut().unwrap().edits.get_mut(&mp0).unwrap().set_selection(1, 1);
+        writer_on_text_change(&mut s, &mp0, &mut tx);
+        let Some(writer::Block::Paragraph { inlines, .. }) = s.writer.as_ref().unwrap().doc.block_at(&mp0) else { panic!("expected paragraph") };
+        assert!(inlines.iter().all(|i| !matches!(i, writer::Inline::Text { marks, .. } if marks.strong.is_some())), "moved caret must clear stale pending marks");
+
+        // M4: light shading in dark mode gets dark legible ink via writer_contrast_ink.
+        let light_fill = rune::color::hex("#eeeeee").unwrap();
+        let dark_mode_text = rune::color::hex("#e8eaed").unwrap();
+        let chosen = writer_contrast_ink(None, dark_mode_text, light_fill);
+        assert!(writer_contrast_ratio(chosen, light_fill) >= 4.5, "shaded light block in dark mode must get dark ink");
+
+        // M5: merge_with_prev on sole paragraph after OpaqueBlock returns None and keeps paragraph.
+        let mut doc = writer::parse_fodt(writer::BLANK_FODT).unwrap();
+        doc.blocks.insert(0, writer::Block::OpaqueBlock { src: None, name: "text:p".into(), label: "x".into(), raw: "<draw:frame/>".into() });
+        let sole = doc.first_editable_path().unwrap();
+        let count_before = doc.blocks.len();
+        assert!(doc.merge_with_prev(&sole).is_none());
+        assert_eq!(doc.blocks.len(), count_before, "failed merge_with_prev must not delete sole paragraph");
+
+        // M6: continuous typing still flushes after WRITER_SAVE_MAX_WAIT (5s).
+        s.writer.as_mut().unwrap().dirty = true;
+        s.writer.as_mut().unwrap().dirty_since = 0.0;
+        s.writer.as_mut().unwrap().save_at = 0.0;
+        poll(&mut s, 100.0, &mut tx);
+        for step in 1..=7 {
+            s.writer.as_mut().unwrap().save_at = 0.0;
+            poll(&mut s, 100.0 + step as f64 * 0.6, &mut tx);
+        }
+        poll(&mut s, 105.1, &mut tx);
+        assert!(!s.writer.as_ref().unwrap().dirty, "continuous typing must flush at max-wait cap");
+
+        // L1: Enter with selection deletes selected range before splitting.
+        s.writer.as_mut().unwrap().focus_block(mp0.clone(), (1, 4), true);
+        assert!(writer_key(&mut s, &plain(Key::Enter)));
+        let Some(writer::Block::Paragraph { inlines, .. }) = s.writer.as_ref().unwrap().doc.block_at(&mp0) else { panic!("expected paragraph") };
+        assert_eq!(writer::inlines_text(inlines), "X");
+        let writer::BlockPath::Top(mi) = mp0 else { panic!("expected top") };
+        let Some(writer::Block::Paragraph { inlines: right, .. }) = s.writer.as_ref().unwrap().doc.block_at(&writer::BlockPath::Top(mi + 1)) else { panic!("expected second paragraph") };
+        assert_eq!(writer::inlines_text(right), "d");
+
+        // L5: monospace family detection rejects Arial Unicode MS and Monotype Corsiva.
+        assert!(!writer::is_mono_family("Arial Unicode MS"));
+        assert!(!writer::is_mono_family("Monotype Corsiva"));
+        assert!(writer::is_mono_family("JetBrains Mono"));
+        assert!(writer::is_mono_family("'Courier New', monospace"));
     }
 
     #[test]
