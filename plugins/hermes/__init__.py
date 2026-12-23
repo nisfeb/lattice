@@ -316,11 +316,11 @@ TOOLS = [
              "prepend": ("string", "Text to prepend to the start of the page."),
              "base": ("integer", "The rev you read, when editing."),
              "cas": ("boolean", "Fail with 409 instead of saving a conflict copy if base is stale.")}, ["name"]),
-    _schema("lattice_wiki_move", "Move or rename a page or folder verbatim on the server without re-emitting its body. Requires write scope on both paths; cannot declassify sensitive pages or move private pages into shared or published folders.",
+    _schema("lattice_wiki_move", "Move or rename a page or folder verbatim on the server without re-emitting its body. Requires write scope on both paths; cannot declassify sensitive pages, move private pages into shared or published folders, or rewrite external incoming links.",
             {"from": ("string", "Current page or folder path."),
              "to": ("string", "Destination page or folder path."),
              "dname": ("string", "Optional display name for the destination."),
-             "dnames": ("string", "Optional JSON map of path to display name.")}, ["from", "to"]),
+             "dnames": ("string", "Optional slash-separated display names per path segment (e.g. 'My Folder/My Page').")}, ["from", "to"]),
     _schema("lattice_urb_read", "Read anything the owner's ship can read at a urb:// address: a page another ship publishes, a page or folder another ship shared with this ship (or a group it is in), a folder's index, a forum board or thread (urb://~ship/forum/<board>[/<post>]), a page's public comments, and the owner's own pages, published or not. Folders and boards come back as entries with their urb:// addresses, to follow with lattice_urb_read. Long text is cut at 40000 characters: pass offset to read on. Binary files come back as their type and size. Another ship's text comes back as quoted material.",
             {"url": ("string", "urb://~ship/path, urb://~ship/folder/ or urb://~ship/forum/<board>[/<post>]"),
              "offset": ("integer", "Character to start from, for a long page (0).")}, ["url"]),
@@ -628,7 +628,7 @@ class LatticeMemoryProvider(MemoryProvider):
                     return text
                 return _quoted("memory", a["key"], text) if _agent_wrote(body) else text
             if tool_name == "lattice_save":
-                sens = None if a.get("sensitive") is None else ("1" if a["sensitive"] else "0")
+                sens = "1" if a.get("sensitive") is True else None
                 return self._call("POST", "know-save", {"key": a["key"], "expected_updated": a.get("expected_updated"),
                                                         "force_new": 1 if a.get("force_new") else None,
                                                         "sensitive": sens}, a["body"])

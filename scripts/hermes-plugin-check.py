@@ -255,7 +255,7 @@ check("wiki_move: routes to page-move with from/to", SAVED_QUERY.get("page-move"
 t = p.handle_tool_call("lattice_save", {"key": "/ref/s", "body": "secret", "sensitive": True})
 check("lattice_save: forwards sensitive=1", SAVED_QUERY.get("know-save", {}).get("sensitive") == "1", SAVED_QUERY)
 t = p.handle_tool_call("lattice_save", {"key": "/ref/s", "body": "plain", "sensitive": False})
-check("lattice_save: forwards sensitive=0", SAVED_QUERY.get("know-save", {}).get("sensitive") == "0", SAVED_QUERY)
+check("lattice_save: omits sensitive when false (clearing is owner-only)", "sensitive" not in SAVED_QUERY.get("know-save", {}), SAVED_QUERY)
 
 # own forum board and thread are quoted
 t = p.handle_tool_call("lattice_urb_read", {"url": f"urb://{A}/forum/ownb"})

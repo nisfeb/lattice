@@ -4644,6 +4644,9 @@
     ?:  &(has-rep |(?=(~ old) ?=(~ new)))
       (send-err eyre-id 400 'replace patch requires both old and new strings')
     ::  agent-key security gates matching POST /page-save
+    ;<  args=(map @t @t)  bind:m
+      ?~  key  (pure:(fiber:fiber:nexus ,(map @t @t)) args)
+      (key-dname-args u.key rnow args pax)
     ;<  kerr=(unit [code=@ud msg=@t])  bind:m
       =/  n  (fiber:fiber:nexus ,(unit [code=@ud msg=@t]))
       ?~  key  (pure:n ~)
@@ -4652,7 +4655,7 @@
       ;<  rb=?  bind:n  (is-reins-guarded-board up pax)
       ?:  rb  (pure:n `[403 'reins board pages cannot be written by agent keys'])
       ;<  wf=(unit rich)  bind:n  (fodt-at pax)
-      ?^  wf  (pure:n `[403 (fodt-key-msg u.wf)])
+      ?^  wf  (pure:n `[403 'rich document pages cannot be patched; use wiki_write'])
       ;<  ps=?  bind:n  (page-sensitive pax)
       ?:  &(ps !sensitive.scope.u.key)
         (pure:n `[403 'that page is sensitive: a cleared key is required'])
@@ -4682,11 +4685,13 @@
       (send-err eyre-id code.p.patched msg.p.patched)
     ?:  (gth (met 3 out.p.patched) body-cap)
       (send-err eyre-id 413 'patched page body exceeds maximum size')
-    ::  if caller omitted base, pin to the rev we just read so a racing write
-    ::  preserves the conflict instead of being silently overwritten
+    ::  if caller omitted a valid numeric base, pin to the rev we just read
+    ::  with cas=1 so a racing write fails with 409 instead of being shunted
+    ::  into conflicts/ and overwritten on the live page
+    =/  has-base=?  ?=(^ (rush (~(gut by args) 'base' '') dim:ag))
     =/  pargs=(map @t @t)
-      ?:  (~(has by args) 'base')  args
-      (~(put by args) 'base' (crip (num-tape:pg rev.pc)))
+      ?:  has-base  args
+      (~(put by (~(put by args) 'base' (crip (num-tape:pg rev.pc)))) 'cas' '1')
     =/  wid=@t  ?~(key (save-wid args) (key-wid u.key))
     %:  handle-page-save-body  eyre-id  pargs  wid  ptype  out.p.patched
       :~  ['replacements' (numb:enjs:format cnt.p.patched)]
@@ -4709,78 +4714,8 @@
     ;<  warm=?  bind:m
       ?~  qts  (pure:(fiber:fiber:nexus ,?) |)
       (peek-exists:fio (rf up /idx/b (name-of:li i.qts)))
-    ;<  pages=(list [rel=path body=@t shr=share-mode:le])  bind:m
+    =/  full-scan
       =/  n  (fiber:fiber:nexus ,(list [rel=path body=@t shr=share-mode:le]))
-      ?:  warm
-        ;<  dl=search-delta:li  bind:n  read-delta
-        ;<  counts=(map path [hits=@ud tf=@ud])  bind:n
-          =/  cm  (fiber:fiber:nexus ,(map path [hits=@ud tf=@ud]))
-          =/  todo=(list @t)  qts
-          =|  acc=(map path [hits=@ud tf=@ud])
-          |-  ^-  form:cm
-          ?~  todo  (pure:cm acc)
-          ;<  rows=(list [scope=@t key=@t tf=@ud])  bind:cm
-            (index-look-with dl i.todo)
-          =.  acc
-            %+  roll  rows
-            |=  [[scope=@t pk=@t tf=@ud] m=_acc]
-            ?:  =('knowledge' scope)  m
-            =/  upx=(unit path)  (raw-name-pax pk)
-            ?~  upx  m
-            =/  prev=[hits=@ud tf=@ud]  (~(gut by m) u.upx [0 0])
-            (~(put by m) u.upx [+(hits.prev) (add tf.prev tf)])
-          $(todo t.todo)
-        =/  need-hits=@ud  ?~(phrase 1 (lent qts))
-        =/  kept=(list [p=path hits=@ud tf=@ud])
-          %+  skim  ~(tap by counts)
-          |=([p=path hits=@ud tf=@ud] (gte hits need-hits))
-        ::  also include pages whose path matches a query term (index keys
-        ::  body terms only, not path segments)
-        ;<  lc=(unit link-cache:li)  bind:n  read-links
-        =/  path-hits=(list path)
-          ?~  lc  ~
-          %+  skim  ~(tap in ~(key by pg.u.lc))
-          |=  p=path
-          =/  ps=tape  (cass (pax-str p))
-          ?^  phrase  ?=(^ (find u.phrase ps))
-          (lien qts |=(t=@t ?=(^ (find (trip t) ps))))
-        =/  merged=(map path [hits=@ud tf=@ud])
-          %+  roll  path-hits
-          |=  [p=path m=(map path [hits=@ud tf=@ud])]
-          =/  prev=[hits=@ud tf=@ud]  (~(gut by m) p [0 0])
-          (~(put by m) p [(add hits.prev (lent qts)) (add tf.prev 10)])
-        =.  merged
-          %+  roll  kept
-          |=  [[p=path hits=@ud tf=@ud] m=_merged]
-          =/  prev=[hits=@ud tf=@ud]  (~(gut by m) p [0 0])
-          (~(put by m) p [(max hits hits.prev) (max tf tf.prev)])
-        =/  scoped=(list [p=path hits=@ud tf=@ud])
-          %+  skim  ~(tap by merged)
-          |=  [p=path *]
-          ?~  key  &
-          (may-path:ky u.key %local p %read)
-        =/  ranked-cands=(list [p=path hits=@ud tf=@ud])
-          %+  sort  scoped
-          |=  [a=[p=path hits=@ud tf=@ud] b=[p=path hits=@ud tf=@ud]]
-          ?.  =(hits.a hits.b)  (gth hits.a hits.b)
-          (gth tf.a tf.b)
-        =/  cap=@ud  ?~(phrase (max (mul k 4) 40) (max (mul k 6) 80))
-        =/  todo=(list path)  (turn (scag cap ranked-cands) head)
-        =|  out=(list [rel=path body=@t shr=share-mode:le])
-        |-  ^-  form:n
-        ?~  todo  (pure:n (flop out))
-        ;<  skip-sens=?  bind:n
-          ?~  key  (pure:(fiber:fiber:nexus ,?) |)
-          ?:  sensitive.scope.u.key  (pure:(fiber:fiber:nexus ,?) |)
-          (page-sensitive i.todo)
-        ?:  skip-sens  $(todo t.todo)
-        ;<  cv=view:nexus  bind:n  (peek:fio (rf up (weld /page i.todo) %code) ~)
-        ?.  ?=([%file *] cv)  $(todo t.todo)
-        =/  src=@t  (fall (mole |.(;;(@t (sang-noun:tarball sang.cv)))) '')
-        =/  bod=@t  (page-search-text src)
-        ;<  shr=share-mode:le  bind:n  (read-share (weld /page i.todo))
-        $(todo t.todo, out [[i.todo bod shr] out])
-      ::  fallback when /idx/b has not been built yet or query has no indexable terms
       ;<  sn=view:nexus  bind:n  (peek:fio (rv up /page) ~)
       ;<  all=(list [rel=path body=@t shr=share-mode:le])  bind:n
         ?.  ?=([%ball *] sn)  (pure:n ~)
@@ -4797,12 +4732,98 @@
       ;<  ps=?  bind:n  (page-sensitive rel.i.todo)
       ?:  ps  $(todo t.todo)
       $(todo t.todo, acc [i.todo acc])
-    ::  for quoted phrases, filter to pages that actually contain the phrase
+    ;<  [pages=(list [rel=path body=@t shr=share-mode:le]) idx-hits=(map path [hits=@ud tf=@ud])]  bind:m
+      =/  n  (fiber:fiber:nexus ,[(list [rel=path body=@t shr=share-mode:le]) (map path [hits=@ud tf=@ud])])
+      ?.  warm
+        ;<  ps=(list [rel=path body=@t shr=share-mode:le])  bind:n  full-scan
+        (pure:n [ps ~])
+      ;<  dl=search-delta:li  bind:n  read-delta
+      ;<  counts=(map path [hits=@ud tf=@ud])  bind:n
+        =/  cm  (fiber:fiber:nexus ,(map path [hits=@ud tf=@ud]))
+        =/  todo=(list @t)  qts
+        =|  acc=(map path [hits=@ud tf=@ud])
+        |-  ^-  form:cm
+        ?~  todo  (pure:cm acc)
+        ;<  rows=(list [scope=@t key=@t tf=@ud])  bind:cm
+          (index-look-with dl i.todo)
+        =.  acc
+          %+  roll  rows
+          |=  [[scope=@t pk=@t tf=@ud] m=_acc]
+          ?:  =('knowledge' scope)  m
+          =/  upx=(unit path)  (raw-name-pax pk)
+          ?~  upx  m
+          =/  prev=[hits=@ud tf=@ud]  (~(gut by m) u.upx [0 0])
+          (~(put by m) u.upx [+(hits.prev) (add tf.prev tf)])
+        $(todo t.todo)
+      =/  need-hits=@ud  ?~(phrase 1 (lent qts))
+      =/  kept=(list [p=path hits=@ud tf=@ud])
+        %+  skim  ~(tap by counts)
+        |=([p=path hits=@ud tf=@ud] (gte hits need-hits))
+      ::  also include pages whose path matches a query term (index keys
+      ::  body terms only, not path segments)
+      ;<  lc=(unit link-cache:li)  bind:n  read-links
+      =/  path-hits=(list path)
+        ?~  lc  ~
+        %+  skim  ~(tap in ~(key by pg.u.lc))
+        |=  p=path
+        =/  ps=tape  (cass (pax-str p))
+        ?^  phrase  ?=(^ (find u.phrase ps))
+        (lien qts |=(t=@t ?=(^ (find (trip t) ps))))
+      =/  merged=(map path [hits=@ud tf=@ud])
+        %+  roll  path-hits
+        |=  [p=path m=(map path [hits=@ud tf=@ud])]
+        =/  prev=[hits=@ud tf=@ud]  (~(gut by m) p [0 0])
+        (~(put by m) p [(add hits.prev (lent qts)) (add tf.prev 10)])
+      =.  merged
+        %+  roll  kept
+        |=  [[p=path hits=@ud tf=@ud] m=_merged]
+        =/  prev=[hits=@ud tf=@ud]  (~(gut by m) p [0 0])
+        (~(put by m) p [(max hits hits.prev) (max tf tf.prev)])
+      =/  scoped=(list [p=path hits=@ud tf=@ud])
+        %+  skim  ~(tap by merged)
+        |=  [p=path *]
+        ?~  key  &
+        (may-path:ky u.key %local p %read)
+      =/  ranked-cands=(list [p=path hits=@ud tf=@ud])
+        %+  sort  scoped
+        |=  [a=[p=path hits=@ud tf=@ud] b=[p=path hits=@ud tf=@ud]]
+        ?.  =(hits.a hits.b)  (gth hits.a hits.b)
+        (gth tf.a tf.b)
+      =/  cap=@ud  ?~(phrase (max (mul k 4) 40) (max (mul k 6) 80))
+      ;<  loaded=(list [rel=path body=@t shr=share-mode:le])  bind:n
+        =/  lm  (fiber:fiber:nexus ,(list [rel=path body=@t shr=share-mode:le]))
+        =/  todo=(list path)  (turn ranked-cands head)
+        =|  out=(list [rel=path body=@t shr=share-mode:le])
+        =|  got=@ud
+        |-  ^-  form:lm
+        ?:  |(?=(~ todo) (gte got cap))  (pure:lm (flop out))
+        ;<  skip-sens=?  bind:lm
+          ?~  key  (pure:(fiber:fiber:nexus ,?) |)
+          ?:  sensitive.scope.u.key  (pure:(fiber:fiber:nexus ,?) |)
+          (page-sensitive i.todo)
+        ?:  skip-sens  $(todo t.todo)
+        ;<  cv=view:nexus  bind:lm  (peek:fio (rf up (weld /page i.todo) %code) ~)
+        ?.  ?=([%file *] cv)  $(todo t.todo)
+        =/  src=@t  (fall (mole |.(;;(@t (sang-noun:tarball sang.cv)))) '')
+        =/  bod=@t  (page-search-text src)
+        ;<  shr=share-mode:le  bind:lm  (read-share (weld /page i.todo))
+        $(todo t.todo, out [[i.todo bod shr] out], got +(got))
+      ::  fall back to full scan if the unstemmed index found nothing
+      ::  (e.g. stemmed query "deploy" against "deploying", or corrupt bucket)
+      ?~  loaded
+        ;<  ps=(list [rel=path body=@t shr=share-mode:le])  bind:n  full-scan
+        (pure:n [ps ~])
+      (pure:n [loaded merged])
+    ::  for quoted phrases, check the full candidate body (not just 64 KB)
+    ::  when warm, or up to snippet-cap on full scan so huge non-matching
+    ::  pages never stall Nock
     =/  live=(list [rel=path body=@t shr=share-mode:le])
       ?~  phrase  pages
+      =/  use-full=?  !=(~ idx-hits)
       %+  skim  pages
       |=  [r=path b=@t *]
-      =/  hay=tape  :(weld (cass (pax-str r)) " " (cass (trip (end [3 snippet-cap] b))))
+      =/  hay=tape
+        :(weld (cass (pax-str r)) " " (cass (trip ?:(use-full b (end [3 snippet-cap] b)))))
       ?=(^ (find u.phrase hay))
     =/  by-rel=(map path [body=@t shr=share-mode:le])
       (malt (turn live |=([r=path b=@t s=share-mode:le] [r b s])))
@@ -4814,13 +4835,18 @@
         =|  e=know-entry:lk
         (to-doc:lk r e(body (end [3 page-rank-cap] b)))
       rq
+    ::  keep any phrase-matching page or index-matched page whose matches
+    ::  occurred past the 32 KB BM25 tokenization window
     =/  hs=(list hit:lk)
-      ?~  phrase  ranked
       =/  got=(set path)  (silt (turn ranked |=(h=hit:lk key.h)))
       %+  weld  ranked
       %+  murn  live
       |=  [r=path *]
-      ?:((~(has in got) r) ~ `[1 100 r])
+      ?:  (~(has in got) r)  ~
+      ?^  phrase  `[1 100 r]
+      =/  ih=(unit [hits=@ud tf=@ud])  (~(get by idx-hits) r)
+      ?~  ih  ~
+      `[(max 1 tf.u.ih) (min 100 (div (mul 100 hits.u.ih) (max 1 (lent qts)))) r]
     =/  top=(list hit:lk)  (scag k hs)
     =/  best=@ud  ?~(top 0 strength.i.top)
     ::  a cleared key that sees a sensitive page's snippet is tainted, exactly
@@ -5063,6 +5089,8 @@
         ?~  key  (pure:n ~)
         ?.  (may-path:ky u.key %local pt %write)
           (pure:n `[403 'outside this key\'s scope'])
+        ;<  rbt=?  bind:n  (is-reins-guarded-board up pt)
+        ?:  rbt  (pure:n `[403 'reins board pages cannot be moved by agent keys'])
         ;<  ps=?  bind:n  (page-sensitive pt)
         ?:  &(ps !sensitive.scope.u.key)
           (pure:n `[403 'that page or folder is sensitive: a cleared key is required'])
@@ -5078,8 +5106,9 @@
           ['rewritten' (pairs:enjs:format ~[['pages' (numb:enjs:format 0)] ['memories' (numb:enjs:format 0)]])]
       ==
     ::  agent-key security gates for page/folder moves: write scope on both
-    ::  ends, no Reins board touches, no sensitive declassification, taint
-    ::  isolation, and no moving private pages into shared/published folders.
+    ::  ends, no Reins board touches, no sensitive declassification or hidden
+    ::  sensitive destination writes, taint isolation (including source
+    ::  share/grant checks), and no moving into shared/published folders.
     ;<  kerr=(unit [code=@ud msg=@t])  bind:m
       =/  n  (fiber:fiber:nexus ,(unit [code=@ud msg=@t]))
       ?~  key  (pure:n ~)
@@ -5096,18 +5125,22 @@
         |(src-sens ?:(?=([%ball *] sv) (ball-has-sensitive ball.sv) |))
       ?:  &(any-sens !sensitive.scope.u.key)
         (pure:n `[403 'that page or folder is sensitive: a cleared key is required'])
+      ?:  &(dst-sens !sensitive.scope.u.key)
+        (pure:n `[403 'destination folder is sensitive: a cleared key is required'])
       ?:  &(any-sens !dst-sens)
         (pure:n `[403 'cannot move sensitive content into a non-sensitive folder'])
       ;<  rb-sub=?  bind:n
         =/  bm  (fiber:fiber:nexus ,?)
         ?.  ?=([%ball *] sv)  (pure:bm |)
-        =/  subs=(list path)
-          (murn (collect-tree ball.sv ~) |=([p=path page=?] ?:(page `(weld pf p) ~)))
+        =/  rels=(list path)
+          (murn (collect-tree ball.sv ~) |=([p=path page=?] ?:(page `p ~)))
         |-  ^-  form:bm
-        ?~  subs  (pure:bm |)
-        ;<  g=?  bind:bm  (is-reins-guarded-board up i.subs)
-        ?:  g  (pure:bm &)
-        $(subs t.subs)
+        ?~  rels  (pure:bm |)
+        ;<  gf=?  bind:bm  (is-reins-guarded-board up (weld pf i.rels))
+        ?:  gf  (pure:bm &)
+        ;<  gt=?  bind:bm  (is-reins-guarded-board up (weld pt i.rels))
+        ?:  gt  (pure:bm &)
+        $(rels t.rels)
       ?:  rb-sub  (pure:n `[403 'reins board pages cannot be moved by agent keys'])
       ;<  esc=?  bind:n  (move-escalates-share pf pt)
       ?:  esc
@@ -5119,20 +5152,20 @@
         ?.  ?=([%ball *] sv)  !src-sens
         (ball-has-nonsensitive ball.sv src-sens)
       ?:  has-non  (pure:n `[403 tainted-msg])
+      ;<  src-ok=?  bind:n  (taint-dest-at pf)
+      ?.  src-ok  (pure:n `[403 tainted-shared-msg])
+      ?:  &(?=([%ball *] sv) |((ball-has-share ball.sv) (ball-has-own-grants ball.sv)))
+        (pure:n `[403 tainted-shared-msg])
       ;<  ok=?  bind:n  (taint-dest-at pt)
       ?.  ok  (pure:n `[403 tainted-shared-msg])
       (pure:n ~)
     ?^  kerr  (send-err eyre-id code.u.kerr msg.u.kerr)
     =/  dacts=(list [pax=path name=@t])  (dname-pairs-of args pt)
-    =/  do-rewrite=?
-      ?~  key  &
-      ?&  ?=(%all -.pages.scope.u.key)
-          =(%write lvl.pages.scope.u.key)
-          =(%write memory.scope.u.key)
-          !(tainted:ky u.key rnow)
-      ==
+    ::  only owner moves prune empty folders above `pf` (which may sit outside
+    ::  a scoped key's write paths) or rewrite incoming links across the vault.
+    =/  is-owner=?  ?=(~ key)
     ;<  r=(each [moved=@ud pruned=(list path) rpg=@ud rkn=@ud src=(unit @t)] [code=@ud msg=@t])  bind:m
-      (fs-move-ex u.from u.to dacts & do-rewrite)
+      (fs-move-ex u.from u.to dacts is-owner is-owner)
     ?:  ?=(%| -.r)  (send-err eyre-id code.p.r msg.p.r)
     ::  and the moved page's rev where it landed (0 for a folder): an
     ::  editor showing it saves from that rev now, not the source's.
@@ -13378,15 +13411,26 @@
   ?:  &((~(has by fils) %code) !?=(%private (fils-share fils)))  &
   %+  lien  ~(val by dir.b)
   |=(kb=ball:tarball (ball-has-share kb))
-::  +ball-has-sensitive: whether any node in `b` carries a `%sensitive` flag set to &.
+::  +ball-has-sensitive: whether any node in `b` carries a `%sensitive` flag
+::  set to & (fails closed on malformed markers, matching +item-sensitive).
 ++  ball-has-sensitive
   |=  b=ball:tarball
   ^-  ?
   =/  fils  ?~(fil.b ~ contents.u.fil.b)
   =/  sf  (~(get by fils) %sensitive)
-  ?:  &(?=(^ sf) (fall (mole |.(;;(? (sang-noun:tarball sang.u.sf)))) |))  &
+  ?:  &(?=(^ sf) (fall (mole |.(;;(? (sang-noun:tarball sang.u.sf)))) &))  &
   %+  lien  ~(val by dir.b)
   |=(kb=ball:tarball (ball-has-sensitive kb))
+::  +ball-has-own-grants: whether any node in `b` carries direct `own-grants`,
+::  folder `share-grants`, or a non-private folder `share-dir`.
+++  ball-has-own-grants
+  |=  b=ball:tarball
+  ^-  ?
+  =/  fils  ?~(fil.b ~ contents.u.fil.b)
+  ?:  |(!=(~ (fils-own fils)) !=(~ (fils-grants fils)) !?=(%private (fils-dshare fils)))
+    &
+  %+  lien  ~(val by dir.b)
+  |=(kb=ball:tarball (ball-has-own-grants kb))
 ::  +ball-has-nonsensitive: whether any page (`%code`) in `b` resolves to non-sensitive,
 ::  propagating inherited sensitivity `cur` down the subtree.
 ++  ball-has-nonsensitive

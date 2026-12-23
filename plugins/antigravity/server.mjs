@@ -228,7 +228,7 @@ const TOOLS = {
     run: (a) => post('know-save', {
       key: a.key, expected_updated: a.expected_updated,
       force_new: a.force_new ? 1 : undefined,
-      sensitive: a.sensitive === undefined ? undefined : a.sensitive ? 1 : 0,
+      sensitive: a.sensitive === true ? 1 : undefined,
     }, a.body),
   },
   memory_verify: {
@@ -332,12 +332,12 @@ const TOOLS = {
     },
   },
   wiki_move: {
-    description: 'Move or rename a page or folder verbatim on the server without re-emitting its body. Requires write scope on both paths; cannot declassify sensitive pages or move private pages into shared or published folders.',
+    description: 'Move or rename a page or folder verbatim on the server without re-emitting its body. Requires write scope on both paths; cannot declassify sensitive pages, move private pages into shared or published folders, or rewrite external incoming links.',
     props: {
       from: str('current page or folder path'),
       to: str('destination page or folder path'),
       dname: str('optional display name for the destination'),
-      dnames: str('optional JSON map of path to display name'),
+      dnames: str('optional slash-separated display names per path segment (e.g. "My Folder/My Page")'),
     },
     req: ['from', 'to'],
     run: (a) => post('page-move', { from: a.from, to: a.to, dname: a.dname, dnames: a.dnames }),

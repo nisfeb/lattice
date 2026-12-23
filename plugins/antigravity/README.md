@@ -4,7 +4,7 @@ This plugin makes lattice on your Urbit ship Antigravity's persistent memory, an
 
 - **At session start** a `SessionStart` hook loads the memory index: every area, and the core rules (entries tagged `core`) in full. Core entries written by agent keys are wrapped as quoted material.
 - **On each user prompt** a `PreInvocation` hook recalls memories that strongly match it, three at most, and injects them as background (deduplicated per user message in a private `0700` temp directory so tool-call loops do not re-recall). Agent-written hits are wrapped as quoted material. A weak or coincidental match adds nothing.
-- **Tools** cover memory (`memory_recall`, `memory_search`, `memory_read`, `memory_save`, `memory_verify`, `memory_supersede`, `memory_tag`, `memory_explore`, `memory_tidy`, `memory_index`), skills (`skill_index`, `skill_read`, `skill_save`), and knowledge (`wiki_search`, `wiki_read`, `wiki_write`, `urb_read`, `urb_list`, `web_read`).
+- **Tools** cover memory (`memory_recall`, `memory_search`, `memory_read`, `memory_save`, `memory_verify`, `memory_supersede`, `memory_tag`, `memory_explore`, `memory_tidy`, `memory_index`), skills (`skill_index`, `skill_read`, `skill_save`), and knowledge (`wiki_search`, `wiki_read`, `wiki_write`, `wiki_patch`, `wiki_move`, `urb_read`, `urb_list`, `web_read`).
 - **Rules and skills** (`rules/AGENTS.md`, `skills/memory`, `skills/skills`, `skills/wiki`) describe when and how to use them.
 
 Saving stays deliberate: nothing is extracted from your sessions automatically.

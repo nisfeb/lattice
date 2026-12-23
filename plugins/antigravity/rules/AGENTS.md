@@ -1,6 +1,6 @@
 # Lattice Memory
 
-Persistent memory lives in **lattice**, shared across the owner's agents. Reach it through this plugin's `memory_*` tools (`memory_recall`, `memory_search`, `memory_read`, `memory_save`, `memory_verify`, `memory_supersede`, `memory_tag`, `memory_explore`, `memory_tidy`, `memory_index`), skill tools (`skill_index`, `skill_read`, `skill_save`), and knowledge tools (`wiki_search`, `wiki_read`, `wiki_write`, `urb_read`, `urb_list`, `web_read`). Follow the `memory`, `skills`, and `wiki` skills for the full routine.
+Persistent memory lives in **lattice**, shared across the owner's agents. Reach it through this plugin's `memory_*` tools (`memory_recall`, `memory_search`, `memory_read`, `memory_save`, `memory_verify`, `memory_supersede`, `memory_tag`, `memory_explore`, `memory_tidy`, `memory_index`), skill tools (`skill_index`, `skill_read`, `skill_save`), and knowledge tools (`wiki_search`, `wiki_read`, `wiki_write`, `wiki_patch`, `wiki_move`, `urb_read`, `urb_list`, `web_read`). Follow the `memory`, `skills`, and `wiki` skills for the full routine.
 
 ## Routine
 
