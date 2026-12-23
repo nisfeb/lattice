@@ -1639,6 +1639,10 @@ enum Op {
     /// remaps open pages, tabs, folders, and waiting saves if the move landed on the ship.
     MoveTimedOut(String, String),
     Deleted(String),
+    /// An optimistic delete succeeded on the ship.
+    DeleteDone { id: u64, name: String, memory: bool, was_page: bool },
+    /// An optimistic delete failed on the ship: roll back the snapshot for `id`.
+    DeleteFailed { id: u64, err: String },
     /// A page's share mode was set, or a folder's, or cleared back to folder setting.
     Shared(String, String),
     SharedDir(String, String),
@@ -1912,6 +1916,26 @@ impl Default for AppGlobal {
 }
 
 /// Per-ship session state, cleanly cancelled and replaced on ship switch or sign-out.
+/// Snapshot of local UI state removed ahead of an in-flight delete request so it can be restored if the ship refuses it.
+struct PendingDelete {
+    id: u64,
+    name: String,
+    memory: bool,
+    was_page: bool,
+    names: Vec<String>,
+    cache: Vec<(String, Page)>,
+    know_meta: Vec<(String, (Vec<String>, String))>,
+    dirs: Vec<String>,
+    dnames: Vec<(String, String)>,
+    shares: Vec<(String, String)>,
+    dshares: Vec<(String, String)>,
+    vias: Vec<(String, String)>,
+    links: Vec<(String, api::LinkTo)>,
+    tree_revs: Vec<(String, u64)>,
+    open: Option<Page>,
+    folder: Option<String>,
+}
+
 struct ShipSession {
     conn: Option<Conn>,
     /// Browsing the built-in pages with no ship.
@@ -1941,6 +1965,9 @@ struct ShipSession {
     prompt: Option<Prompt>,
     /// Changes sent to the ship, each answered in its turn: none drops another's answer (`inturn`).
     op_req: inturn::InTurn<Result<Op, String>>,
+    /// Optimistic deletes in flight, keyed by id so each can commit or roll back independently.
+    pending_deletes: Vec<PendingDelete>,
+    next_delete_id: u64,
     /// Moves whose HTTP request hit a client read timeout while the ship may still finish them.
     timed_out_moves: Vec<(String, String)>,
     /// The rendered page beside the source while editing, debounced so held keys do not rebuild it on every repeat.
@@ -2596,6 +2623,8 @@ impl Default for ShipSession {
             login_req: Latest::default(),
             prompt: None,
             op_req: inturn::InTurn::default(),
+            pending_deletes: Vec::new(),
+            next_delete_id: 0,
             timed_out_moves: Vec::new(),
             preview: true,
             preview_text: String::new(),
@@ -3117,6 +3146,7 @@ impl ShipSession {
         self.op_echo_until = 0.0;
         self.op_defer_tree = false;
         self.op_defer_know = false;
+        self.pending_deletes.clear();
         self.cancel_drawings();
     }
 }
@@ -4044,7 +4074,13 @@ fn core_rule(s: &mut App, name: String, keep: bool) {
 /// The memories just read, as the half that shows them.
 fn take_knows(s: &mut App, knows: Vec<Know>) {
     // a memory with a save that waits shows that save
-    let knows = api::knows_with(knows, &s.queue);
+    let mut knows = api::knows_with(knows, &s.queue);
+    // Keep optimistically-deleted memories hidden if a background reload lands before the delete settles.
+    for pd in &s.pending_deletes {
+        if pd.memory {
+            knows.retain(|k| k.key.trim_start_matches('/') != pd.name);
+        }
+    }
     let was = s.memory;
     if !was {
         flip_quiet(s);
@@ -4932,6 +4968,23 @@ fn confirm(s: &mut App) {
     let page = matches!(&op, Op::Deleted(n) if s.names.contains(n));
     match s.conn.clone() {
         Some(c) => {
+            if let Op::Deleted(name) = op {
+                let id = begin_optimistic_delete(s, &name, memory, page);
+                s.op_req.request((c, id, name), move |(c, id, name)| {
+                    let res = if memory {
+                        c.know_delete(&format!("/{name}"))
+                    } else if page {
+                        c.delete(&name)
+                    } else {
+                        c.delete_tree(&name)
+                    };
+                    match res {
+                        Ok(()) => Ok(Op::DeleteDone { id, name, memory, was_page: page }),
+                        Err(err) => Ok(Op::DeleteFailed { id, err }),
+                    }
+                });
+                return;
+            }
             if let Op::Renamed(a, b, _, _, _) = &op {
                 s.note = format!("moving {a} to {b}\u{2026}");
             }
@@ -4951,13 +5004,223 @@ fn confirm(s: &mut App) {
                     Op::Deleted(n) => c.delete_tree(n)?,
                     Op::Shared(n, mode) => c.share(n, mode)?,
                     Op::ShareCleared(n) => c.share_clear(n)?,
-                    Op::KnowVerified(..) | Op::KnowSuperseded(..) | Op::KnowPruned(..) | Op::MoveTimedOut(..) | Op::Cored(..) | Op::Restored(..) | Op::Tagged(..) | Op::Granted(..) | Op::Ungranted(..) | Op::Grouped(..) | Op::SharedDir(..) | Op::Sensed(..) | Op::Commented(..) | Op::Posted(..) | Op::SentRemote(..) | Op::Asked(..) | Op::AskConfirmSens(..) | Op::Templated(..) | Op::Uploaded { .. } | Op::Said(..) | Op::Wrote(..) | Op::SavedView(..) | Op::Tokened(..) | Op::MapIn { .. } | Op::Marks(..) | Op::Linked(..) | Op::Unlinked(..) | Op::Forgot(..) | Op::Know(..) => {}
+                    Op::DeleteDone { .. } | Op::DeleteFailed { .. } | Op::KnowVerified(..) | Op::KnowSuperseded(..) | Op::KnowPruned(..) | Op::MoveTimedOut(..) | Op::Cored(..) | Op::Restored(..) | Op::Tagged(..) | Op::Granted(..) | Op::Ungranted(..) | Op::Grouped(..) | Op::SharedDir(..) | Op::Sensed(..) | Op::Commented(..) | Op::Posted(..) | Op::SentRemote(..) | Op::Asked(..) | Op::AskConfirmSens(..) | Op::Templated(..) | Op::Uploaded { .. } | Op::Said(..) | Op::Wrote(..) | Op::SavedView(..) | Op::Tokened(..) | Op::MapIn { .. } | Op::Marks(..) | Op::Linked(..) | Op::Unlinked(..) | Op::Forgot(..) | Op::Know(..) => {}
                 }
                 Ok(op)
             });
         }
         None => applied(s, op),
     }
+}
+
+/// Applies a delete to the local UI immediately and keeps a rollback snapshot until the ship answers.
+fn begin_optimistic_delete(s: &mut App, name: &str, memory: bool, was_page: bool) -> u64 {
+    s.next_delete_id = s.next_delete_id.wrapping_add(1);
+    let id = s.next_delete_id;
+    let gone = if memory || was_page { vec![name.to_owned()] } else { under(&s.names, name) };
+    let mut pd = PendingDelete {
+        id,
+        name: name.to_owned(),
+        memory,
+        was_page,
+        names: Vec::new(),
+        cache: Vec::new(),
+        know_meta: Vec::new(),
+        dirs: Vec::new(),
+        dnames: Vec::new(),
+        shares: Vec::new(),
+        dshares: Vec::new(),
+        vias: Vec::new(),
+        links: Vec::new(),
+        tree_revs: Vec::new(),
+        open: None,
+        folder: None,
+    };
+    for old in &gone {
+        if s.names.contains(old) {
+            pd.names.push(old.clone());
+            s.names.retain(|x| x != old);
+        }
+        if let Some(p) = s.cache.remove(old) {
+            pd.cache.push((old.clone(), p));
+        }
+        if memory {
+            if let Some(meta) = s.know_meta.remove(old) {
+                pd.know_meta.push((old.clone(), meta));
+            }
+        } else {
+            if let Some(v) = s.dnames.remove(old) {
+                pd.dnames.push((old.clone(), v));
+            }
+            if let Some(v) = s.shares.remove(old) {
+                pd.shares.push((old.clone(), v));
+            }
+            if let Some(v) = s.vias.remove(old) {
+                pd.vias.push((old.clone(), v));
+            }
+            if let Some(v) = s.links.remove(old) {
+                pd.links.push((old.clone(), v));
+            }
+            if let Some(v) = s.tree_revs.remove(old) {
+                pd.tree_revs.push((old.clone(), v));
+            }
+        }
+    }
+    if !memory && !was_page {
+        pd.dirs = s.dirs.iter().filter(|d| is_under(d, name)).cloned().collect();
+        s.dirs.retain(|d| !is_under(d, name));
+        let take_under = |m: &mut HashMap<String, String>, out: &mut Vec<(String, String)>| {
+            let keys: Vec<String> = m.keys().filter(|k| is_under(k, name)).cloned().collect();
+            for k in keys {
+                if let Some(v) = m.remove(&k) {
+                    out.push((k, v));
+                }
+            }
+        };
+        take_under(&mut s.dnames, &mut pd.dnames);
+        take_under(&mut s.shares, &mut pd.shares);
+        take_under(&mut s.dshares, &mut pd.dshares);
+        take_under(&mut s.vias, &mut pd.vias);
+        let lkeys: Vec<String> = s.links.keys().filter(|k| is_under(k, name)).cloned().collect();
+        for k in lkeys {
+            if let Some(v) = s.links.remove(&k) {
+                pd.links.push((k, v));
+            }
+        }
+        let rkeys: Vec<String> = s.tree_revs.keys().filter(|k| is_under(k, name)).cloned().collect();
+        for k in rkeys {
+            if let Some(v) = s.tree_revs.remove(&k) {
+                pd.tree_revs.push((k, v));
+            }
+        }
+    }
+    if s.open.as_ref().is_some_and(|p| gone.contains(&p.name)) {
+        pd.open = s.open.take();
+        (s.editing, s.capture) = (false, false);
+        if s.want.as_deref().is_some_and(|w| gone.iter().any(|g| g == w)) {
+            s.want = None;
+        }
+    }
+    if !memory && s.folder.as_deref().is_some_and(|f| is_under(f, name)) {
+        pd.folder = s.folder.take();
+    }
+    s.note = "deleted".into();
+    redraw_tree(s, false);
+    if memory {
+        refilter(s);
+    }
+    s.pending_deletes.push(pd);
+    id
+}
+
+/// Commits an optimistic delete once the ship confirms it.
+fn finish_optimistic_delete(s: &mut App, id: u64, name: &str, memory: bool, was_page: bool) {
+    s.pending_deletes.retain(|pd| pd.id != id);
+    if s.conn.is_some() && !memory {
+        let waits = |at: &str| s.queue.keys().any(|k| api::queued_know(k).is_none() && is_under(k, at));
+        let goes = if was_page {
+            s.queue.contains_key(name).then(|| api::QueuedOp::DelPage(name.to_owned()))
+        } else if waits(name) {
+            Some(api::QueuedOp::Del(name.to_owned()))
+        } else {
+            None
+        };
+        if let Some(goes) = goes {
+            let _ = change_waiting(s, |_, saves| api::enqueue_op(&mut Vec::new(), saves, goes));
+        }
+    }
+    if memory {
+        load_trash(s);
+    }
+}
+
+/// Restores local state for a failed optimistic delete and returns whether it targeted memories.
+fn rollback_optimistic_delete(s: &mut App, id: u64) -> Option<bool> {
+    let pos = s.pending_deletes.iter().position(|pd| pd.id == id)?;
+    let pd = s.pending_deletes.remove(pos);
+    // Do not resurrect paths still covered by another in-flight delete (e.g. a later folder delete).
+    let still_deleting_page = |pending: &[PendingDelete], path: &str| {
+        pending.iter().any(|other| {
+            other.memory == pd.memory && if other.memory || other.was_page { other.name == path } else { is_under(path, &other.name) }
+        })
+    };
+    let still_deleting_dir = |pending: &[PendingDelete], path: &str| {
+        !pd.memory && pending.iter().any(|other| !other.memory && !other.was_page && is_under(path, &other.name))
+    };
+    let flipped = s.memory != pd.memory;
+    if flipped {
+        flip_quiet(s);
+    }
+    for n in pd.names {
+        if !still_deleting_page(&s.pending_deletes, &n) && !s.names.contains(&n) {
+            s.names.push(n);
+        }
+    }
+    for (k, p) in pd.cache {
+        if !still_deleting_page(&s.pending_deletes, &k) {
+            s.cache.entry(k).or_insert(p);
+        }
+    }
+    if pd.memory {
+        for (k, m) in pd.know_meta {
+            if !still_deleting_page(&s.pending_deletes, &k) {
+                s.know_meta.entry(k).or_insert(m);
+            }
+        }
+    } else {
+        for d in pd.dirs {
+            if !still_deleting_dir(&s.pending_deletes, &d) && !s.dirs.contains(&d) {
+                s.dirs.push(d);
+            }
+        }
+        for (k, v) in pd.dnames {
+            if !still_deleting_page(&s.pending_deletes, &k) && !still_deleting_dir(&s.pending_deletes, &k) {
+                s.dnames.entry(k).or_insert(v);
+            }
+        }
+        for (k, v) in pd.shares {
+            if !still_deleting_page(&s.pending_deletes, &k) {
+                s.shares.entry(k).or_insert(v);
+            }
+        }
+        for (k, v) in pd.dshares {
+            if !still_deleting_dir(&s.pending_deletes, &k) {
+                s.dshares.entry(k).or_insert(v);
+            }
+        }
+        for (k, v) in pd.vias {
+            if !still_deleting_page(&s.pending_deletes, &k) {
+                s.vias.entry(k).or_insert(v);
+            }
+        }
+        for (k, v) in pd.links {
+            if !still_deleting_page(&s.pending_deletes, &k) {
+                s.links.entry(k).or_insert(v);
+            }
+        }
+        for (k, v) in pd.tree_revs {
+            if !still_deleting_page(&s.pending_deletes, &k) {
+                s.tree_revs.entry(k).or_insert(v);
+            }
+        }
+    }
+    if !flipped && s.open.is_none() && s.folder.is_none() {
+        // Restore open page in read mode (`editing = false`) so an editor buffer modified
+        // for another page while the delete was in flight can never be autosaved into it.
+        if let Some(p) = pd.open.filter(|p| !still_deleting_page(&s.pending_deletes, &p.name)) {
+            (s.open, s.editing, s.capture) = (Some(p), false, false);
+        } else if let Some(f) = pd.folder.filter(|f| !still_deleting_dir(&s.pending_deletes, f)) {
+            s.folder = Some(f);
+        }
+    }
+    redraw_tree(s, false);
+    if pd.memory {
+        refilter(s);
+    }
+    if flipped {
+        flip_quiet(s);
+    }
+    Some(pd.memory)
 }
 
 /// The names at `path` or under it: a page's own, or a folder's pages.
@@ -5532,6 +5795,15 @@ fn applied(s: &mut App, op: Op) {
         Op::Ungranted(n, ship) => {
             s.note = format!("{ship} no longer reads {n}");
             load_groups(s);
+            return;
+        }
+        Op::DeleteDone { id, name, memory, was_page } => {
+            finish_optimistic_delete(s, id, &name, memory, was_page);
+            return;
+        }
+        Op::DeleteFailed { id, err } => {
+            rollback_optimistic_delete(s, id);
+            not_done(s, &err);
             return;
         }
         Op::Deleted(n) => {
@@ -17548,6 +17820,16 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     || nodes.iter().filter(|n| !n.page).count() != s.dirs.len()
                     || was_kept;
                 let keep = (s.offline.is_none() && news).then(|| nodes.clone());
+                // Keep optimistically-deleted pages and folders hidden while their delete requests are still in flight.
+                for pd in &s.pending_deletes {
+                    if !pd.memory {
+                        if pd.was_page {
+                            nodes.retain(|n| !(n.page && n.path == pd.name));
+                        } else {
+                            nodes.retain(|n| !is_under(&n.path, &pd.name));
+                        }
+                    }
+                }
                 s.since = since;
                 s.shares = nodes.iter().filter(|n| n.page && !n.share.is_empty()).map(|n| (n.path.clone(), n.share.clone())).collect();
                 s.vias = nodes.iter().filter(|n| n.page && !n.via.is_empty()).map(|n| (n.path.clone(), n.via.clone())).collect();
@@ -17805,6 +18087,25 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         let mut absorb_tree = false;
         let mut absorb_know = false;
         match r {
+            Ok(Op::DeleteDone { id, name, memory, was_page }) => {
+                if memory {
+                    absorb_know = true;
+                } else {
+                    absorb_tree = true;
+                }
+                finish_optimistic_delete(s, id, &name, memory, was_page);
+            }
+            Ok(Op::DeleteFailed { id, err }) => {
+                let mem = rollback_optimistic_delete(s, id);
+                not_done(s, &err);
+                if !api::gone(&err) {
+                    match mem {
+                        Some(true) => load_know(s),
+                        Some(false) if !api::timed_out(&err) || s.memory => load_tree(s),
+                        _ => {}
+                    }
+                }
+            }
             Ok(op) => {
                 let single_page_rename = match &op {
                     Op::Renamed(a, _, _, _, Some(_)) if !s.memory => s.names.contains(a) && under(&s.names, a).len() == 1,
@@ -41541,6 +41842,81 @@ mod tests {
         assert!(!s.files.contains("welcome"), "deleted page leaves sidebar tree immediately");
         applied(&mut s, Op::Deleted("empty-dir".into()));
         assert!(!s.dirs.contains(&"empty-dir".to_owned()) && !s.dnames.contains_key("empty-dir"));
+
+        // 2a. Optimistic delete removes page/folder/memory immediately and rolls back cleanly on server error.
+        let mut s = sample("welcome");
+        s.dnames.insert("welcome".into(), "Welcome Page".into());
+        s.shares.insert("welcome".into(), "shared".into());
+        s.tree_revs.insert("welcome".into(), 7);
+        s.editing = true;
+        let id = begin_optimistic_delete(&mut s, "welcome", false, true);
+        assert!(!s.names.contains(&"welcome".to_owned()));
+        assert!(!s.files.contains("welcome"));
+        assert!(s.open.is_none() && !s.editing);
+        assert_eq!(s.note, "deleted");
+        assert_eq!(s.pending_deletes.len(), 1);
+        // Roll back on failure restores page, metadata, sidebar row, and reopens in read mode (never restoring editing=true over a potentially changed editor buffer).
+        assert_eq!(rollback_optimistic_delete(&mut s, id), Some(false));
+        assert!(s.pending_deletes.is_empty());
+        assert!(s.names.contains(&"welcome".to_owned()));
+        assert!(s.files.contains("welcome"));
+        assert_eq!(s.dnames.get("welcome").map(String::as_str), Some("Welcome Page"));
+        assert_eq!(s.shares.get("welcome").map(String::as_str), Some("shared"));
+        assert_eq!(s.tree_revs.get("welcome"), Some(&7));
+        assert!(s.open.as_ref().is_some_and(|p| p.name == "welcome") && !s.editing);
+
+        // Overlapping delete: page dir/a fails while enclosing folder dir is still pending delete; dir/a must not be resurrected.
+        let mut s = sample("welcome");
+        s.names.push("dir/a".into());
+        s.dirs.push("dir".into());
+        let id_child = begin_optimistic_delete(&mut s, "dir/a", false, true);
+        let id_parent = begin_optimistic_delete(&mut s, "dir", false, false);
+        assert_eq!(rollback_optimistic_delete(&mut s, id_child), Some(false));
+        assert!(!s.names.contains(&"dir/a".to_owned()), "child must stay hidden while parent folder delete is pending");
+        finish_optimistic_delete(&mut s, id_parent, "dir", false, false);
+        assert!(s.pending_deletes.is_empty());
+
+        // Optimistic folder delete removes folder + children, and concurrent delete rollback only restores the failed one.
+        let mut s = sample("welcome");
+        s.names.push("dir/a".into());
+        s.names.push("dir/b".into());
+        s.names.push("keep".into());
+        s.dirs.push("dir".into());
+        s.dnames.insert("dir".into(), "My Dir".into());
+        s.dshares.insert("dir".into(), "shared".into());
+        s.cache.insert("dir/a".into(), Page { name: "dir/a".into(), body: "# a\n".into(), kind: "md".into(), rev: 1 });
+        s.cache.insert("keep".into(), Page { name: "keep".into(), body: "# keep\n".into(), kind: "md".into(), rev: 1 });
+        let id_dir = begin_optimistic_delete(&mut s, "dir", false, false);
+        let id_keep = begin_optimistic_delete(&mut s, "keep", false, true);
+        assert!(!s.names.contains(&"dir/a".to_owned()) && !s.names.contains(&"dir/b".to_owned()));
+        assert!(!s.dirs.contains(&"dir".to_owned()) && !s.names.contains(&"keep".to_owned()));
+        // Folder delete fails while `keep` delete succeeds.
+        assert_eq!(rollback_optimistic_delete(&mut s, id_dir), Some(false));
+        finish_optimistic_delete(&mut s, id_keep, "keep", false, true);
+        assert!(s.names.contains(&"dir/a".to_owned()) && s.names.contains(&"dir/b".to_owned()));
+        assert!(s.dirs.contains(&"dir".to_owned()) && s.dshares.get("dir").map(String::as_str) == Some("shared"));
+        assert!(!s.names.contains(&"keep".to_owned()) && s.pending_deletes.is_empty());
+
+        // Optimistic memory delete stays hidden across background take_knows and rolls back even after switching tabs.
+        let mut s = sample("welcome");
+        flip(&mut s);
+        s.names = vec!["mem/one".into(), "mem/one/child".into()];
+        s.cache.insert("mem/one".into(), Page { name: "mem/one".into(), body: "one\n".into(), kind: "md".into(), rev: 1 });
+        s.know_meta.insert("mem/one".into(), (vec!["t1".into()], "2026-01-01".into()));
+        let id_mem = begin_optimistic_delete(&mut s, "mem/one", true, true);
+        assert!(!s.names.contains(&"mem/one".to_owned()) && s.names.contains(&"mem/one/child".to_owned()));
+        take_knows(&mut s, vec![
+            Know { key: "/mem/one".into(), body: "one\n".into(), tags: vec!["t1".into()], updated: "2026-01-01".into() },
+            Know { key: "/mem/one/child".into(), body: "c\n".into(), tags: Vec::new(), updated: String::new() },
+        ]);
+        assert!(!s.names.contains(&"mem/one".to_owned()), "stale reload must not resurrect in-flight optimistic memory delete");
+        // Switch back to Pages tab before memory delete fails; rollback still restores the Knowledge half cleanly.
+        flip(&mut s);
+        assert!(!s.memory);
+        assert_eq!(rollback_optimistic_delete(&mut s, id_mem), Some(true));
+        flip(&mut s);
+        assert!(s.names.contains(&"mem/one".to_owned()));
+        assert!(s.know_meta.contains_key("mem/one"));
 
         // 2b. Single-page rename while editing keeps returned rev without waiting for a tree refetch.
         let mut s = sample("welcome");
