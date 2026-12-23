@@ -8,7 +8,7 @@
         "source": "git-subdir",
         "url": "nisfeb/lattice",
         "path": "plugins/claude",
-        "sha": "76c1fe00aed251491861768ab371868a543d40b2"
+        "sha": "0d872adabd1ee03c85c5e9e00d23f956a8e2e9a8"
       },
       "description": "Lattice on your Urbit ship as Claude's memory, and your wiki and other ships' pages as its knowledge."
     }
