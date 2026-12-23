@@ -439,7 +439,26 @@ impl PageBox {
     }
 }
 
-fn len_px(v: Option<&str>) -> Option<f32> {
+/// Resolved visual typography and spacing for a Writer block, derived from ODF styles.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BlockLook {
+    pub font_size: Option<f32>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub mono: bool,
+    pub color: Option<String>,
+    pub bg: Option<String>,
+    pub align: Option<String>,
+    pub margin_top: Option<f32>,
+    pub margin_bottom: Option<f32>,
+    pub margin_left: Option<f32>,
+    pub margin_right: Option<f32>,
+    pub line_height: Option<f32>,
+}
+
+pub fn len_px(v: Option<&str>) -> Option<f32> {
     let s = v?.trim();
     let (num, unit) = s
         .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-' && c != '+')
@@ -809,6 +828,90 @@ impl StyleTable {
             .and_then(|s| s.extra.iter().find(|(k, _)| k == "style:default-outline-level"))
             .and_then(|(_, v)| v.parse::<u8>().ok())
             .filter(|&lv| (1..=6).contains(&lv))
+    }
+
+    fn is_mono_font(&self, props: &BTreeMap<String, String>) -> bool {
+        if let Some(name) = props.get("style:font-name")
+            && let Some(decl) = self.fonts.get(name)
+        {
+            if decl.generic.as_deref() == Some("fixed") {
+                return true;
+            }
+            if let Some(fam) = &decl.family {
+                let low = fam.to_ascii_lowercase();
+                if low.contains("mono") || low.contains("courier") || low.contains("consolas") || low.contains("code") {
+                    return true;
+                }
+            }
+        }
+        if let Some(fam) = props.get("fo:font-family") {
+            let low = fam.to_ascii_lowercase();
+            if low.contains("mono") || low.contains("courier") || low.contains("consolas") || low.contains("code") {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Resolves paragraph and text properties for live WYSIWYG rendering in Rune.
+    pub fn block_look(&self, style: Option<&str>, base_px: f32) -> BlockLook {
+        let p = self.resolve("paragraph", style, "style:paragraph-properties");
+        let t = self.resolve("paragraph", style, "style:text-properties");
+        let parse_size = |raw: &str| -> Option<f32> {
+            let s = raw.trim();
+            if let Some(pct) = s.strip_suffix('%') {
+                let n: f32 = pct.trim().parse().ok()?;
+                return (n > 0.0 && n.is_finite()).then_some((base_px * n / 100.0).clamp(10.0, 48.0));
+            }
+            len_px(Some(s)).map(|px| px.clamp(10.0, 48.0))
+        };
+        let font_size = t.get("fo:font-size").and_then(|v| parse_size(v));
+        let eff_size = font_size.unwrap_or(base_px);
+        let bold = t
+            .get("fo:font-weight")
+            .is_some_and(|w| matches!(w.as_str(), "bold" | "600" | "700" | "800" | "900"));
+        let italic = t.get("fo:font-style").is_some_and(|s| matches!(s.as_str(), "italic" | "oblique"));
+        let underline = t.get("style:text-underline-style").is_some_and(|u| u != "none" && !u.is_empty());
+        let strike = t.get("style:text-line-through-style").is_some_and(|s| s != "none" && !s.is_empty());
+        let mono = self.is_mono_font(&t);
+        let color = t.get("fo:color").and_then(|v| css_color(v)).filter(|c| c != "transparent");
+        let bg = p
+            .get("fo:background-color")
+            .or_else(|| t.get("fo:background-color"))
+            .and_then(|v| css_color(v))
+            .filter(|c| c != "transparent");
+        let align = p.get("fo:text-align").and_then(|v| match v.as_str() {
+            "center" => Some("center".into()),
+            "right" | "end" => Some("right".into()),
+            "justify" => Some("justify".into()),
+            "left" | "start" => Some("left".into()),
+            _ => None,
+        });
+        let margin = |k: &str| p.get(k).and_then(|v| len_px(Some(v))).map(|px| px.clamp(0.0, 120.0));
+        let line_height = p.get("fo:line-height").and_then(|raw| {
+            let s = raw.trim();
+            if let Some(pct) = s.strip_suffix('%') {
+                let n: f32 = pct.trim().parse().ok()?;
+                return (n > 50.0 && n.is_finite()).then_some((eff_size * n / 100.0).clamp(eff_size * 1.05, eff_size * 3.0));
+            }
+            len_px(Some(s)).map(|px| px.clamp(eff_size * 1.05, eff_size * 3.0))
+        });
+        BlockLook {
+            font_size,
+            bold,
+            italic,
+            underline,
+            strike,
+            mono,
+            color,
+            bg,
+            align,
+            margin_top: margin("fo:margin-top"),
+            margin_bottom: margin("fo:margin-bottom"),
+            margin_left: margin("fo:margin-left"),
+            margin_right: margin("fo:margin-right"),
+            line_height,
+        }
     }
 
     pub fn page_layout(&self) -> PageLayout {
@@ -3353,11 +3456,43 @@ fn default_fmt_props(fmt: InlineFmt) -> Vec<(String, String)> {
     }
 }
 
+/// Active inline formatting summary at a selection or cursor for toolbar state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActiveFmt {
+    pub strong: bool,
+    pub em: bool,
+    pub underline: bool,
+    pub strike: bool,
+}
+
+impl Marks {
+    pub fn toggle_fmt(&mut self, fmt: InlineFmt) {
+        let slot = match fmt {
+            InlineFmt::Strong => &mut self.strong,
+            InlineFmt::Em => &mut self.em,
+            InlineFmt::Underline => &mut self.underline,
+            InlineFmt::Strike => &mut self.strike,
+        };
+        if slot.is_some() {
+            *slot = None;
+        } else {
+            *slot = Some(default_fmt_props(fmt));
+        }
+    }
+}
+
 /// Apply plain-text edits to an inline run list while preserving marks on
 /// unchanged prefix/suffix, keeping zero-width opaque markers intact, and
 /// cleanly mapping or removing labeled `OpaqueInline` nodes when edited across
 /// so labels are never duplicated or shifted.
+#[cfg(test)]
 pub fn replace_inlines_text(inlines: &mut Vec<Inline>, new_text: &str) {
+    replace_inlines_text_with_marks(inlines, new_text, None);
+}
+
+/// Like `replace_inlines_text`, but applies `override_marks` to newly inserted
+/// characters when the user toggled inline formatting at a collapsed caret.
+pub fn replace_inlines_text_with_marks(inlines: &mut Vec<Inline>, new_text: &str, override_marks: Option<&Marks>) {
     let old_text = inlines_text(inlines);
     if old_text == new_text {
         return;
@@ -3380,15 +3515,16 @@ pub fn replace_inlines_text(inlines: &mut Vec<Inline>, new_text: &str) {
         Inline::Text { marks, .. } => *marks == uniform_marks,
         _ => true,
     });
-    // Fast path when there are no opaque inlines and the entire block shares one mark set.
-    if all_same_marks && !has_opaque {
+    // Fast path when there are no opaque inlines, no pending mark override, and one uniform mark set.
+    if all_same_marks && !has_opaque && (override_marks.is_none() || override_marks == Some(&uniform_marks) || old_text.is_empty()) {
+        let m = if old_text.is_empty() { override_marks.unwrap_or(&uniform_marks) } else { &uniform_marks };
         let mut next = Vec::new();
         for (li, line) in new_text.split('\n').enumerate() {
             if li > 0 {
-                next.push(Inline::HardBreak { src: None, marks: uniform_marks.clone() });
+                next.push(Inline::HardBreak { src: None, marks: m.clone() });
             }
             if !line.is_empty() {
-                next.push(Inline::Text { text: strip_not_xml(line), marks: uniform_marks.clone() });
+                next.push(Inline::Text { text: strip_not_xml(line), marks: m.clone() });
             }
         }
         *inlines = next;
@@ -3505,7 +3641,7 @@ pub fn replace_inlines_text(inlines: &mut Vec<Inline>, new_text: &str) {
                     Parser::push_text(&mut out, text, &marks);
                 } else if off >= old_suf {
                     if !inserted_done {
-                        push_inserted(&mut out, inserted, &carry_marks);
+                        push_inserted(&mut out, inserted, override_marks.unwrap_or(&carry_marks));
                         inserted_done = true;
                     }
                     Parser::push_text(&mut out, text, &marks);
@@ -3515,7 +3651,7 @@ pub fn replace_inlines_text(inlines: &mut Vec<Inline>, new_text: &str) {
                         Parser::push_text(&mut out, text[..pre - off].to_owned(), &marks);
                     }
                     if !inserted_done {
-                        push_inserted(&mut out, inserted, &carry_marks);
+                        push_inserted(&mut out, inserted, override_marks.unwrap_or(&carry_marks));
                         inserted_done = true;
                     }
                     if end > old_suf {
@@ -3528,12 +3664,12 @@ pub fn replace_inlines_text(inlines: &mut Vec<Inline>, new_text: &str) {
                 let end = off + 1;
                 if end <= pre || off >= old_suf {
                     if off >= old_suf && !inserted_done {
-                        push_inserted(&mut out, inserted, &carry_marks);
+                        push_inserted(&mut out, inserted, override_marks.unwrap_or(&carry_marks));
                         inserted_done = true;
                     }
                     out.push(Inline::HardBreak { src, marks });
                 } else if !inserted_done {
-                    push_inserted(&mut out, inserted, &carry_marks);
+                    push_inserted(&mut out, inserted, override_marks.unwrap_or(&carry_marks));
                     inserted_done = true;
                 }
                 off = end;
@@ -3543,7 +3679,7 @@ pub fn replace_inlines_text(inlines: &mut Vec<Inline>, new_text: &str) {
                 if len == 0 {
                     // Zero-width opaque markers (bookmarks, images, annotations) are always preserved.
                     if off >= old_suf && !inserted_done {
-                        push_inserted(&mut out, inserted, &carry_marks);
+                        push_inserted(&mut out, inserted, override_marks.unwrap_or(&carry_marks));
                         inserted_done = true;
                     }
                     out.push(Inline::OpaqueInline { src, raw, name, label, marks });
@@ -3553,13 +3689,13 @@ pub fn replace_inlines_text(inlines: &mut Vec<Inline>, new_text: &str) {
                         out.push(Inline::OpaqueInline { src, raw, name, label, marks });
                     } else if off >= old_suf {
                         if !inserted_done {
-                            push_inserted(&mut out, inserted, &carry_marks);
+                            push_inserted(&mut out, inserted, override_marks.unwrap_or(&carry_marks));
                             inserted_done = true;
                         }
                         out.push(Inline::OpaqueInline { src, raw, name, label, marks });
                     } else if !inserted_done {
                         // Labeled opaque node was edited across or deleted: emit replacement text instead of duplicating it.
-                        push_inserted(&mut out, inserted, &carry_marks);
+                        push_inserted(&mut out, inserted, override_marks.unwrap_or(&carry_marks));
                         inserted_done = true;
                     }
                     off = end;
@@ -3568,7 +3704,7 @@ pub fn replace_inlines_text(inlines: &mut Vec<Inline>, new_text: &str) {
         }
     }
     if !inserted_done {
-        push_inserted(&mut out, inserted, &carry_marks);
+        push_inserted(&mut out, inserted, override_marks.unwrap_or(&carry_marks));
     }
     *inlines = out;
 }
@@ -3631,25 +3767,21 @@ fn clamp_char_boundary(s: &str, mut i: usize) -> usize {
 }
 
 impl Doc {
-    #[cfg(test)]
-    pub fn first_editable_path(&self) -> Option<BlockPath> {
-        fn find(blocks: &[Block], mk: &dyn Fn(usize) -> BlockPath) -> Option<BlockPath> {
+    /// Lists every editable text block path in document reading order.
+    pub fn editable_paths(&self) -> Vec<BlockPath> {
+        fn walk(blocks: &[Block], mk: &dyn Fn(usize) -> BlockPath, out: &mut Vec<BlockPath>) {
             for (i, b) in blocks.iter().enumerate() {
                 match b {
-                    Block::Paragraph { .. } | Block::Heading { .. } => return Some(mk(i)),
+                    Block::Paragraph { .. } | Block::Heading { .. } => out.push(mk(i)),
                     Block::Section { blocks: sub, .. } => {
                         let p = mk(i);
-                        if let Some(found) = find(sub, &move |bi| BlockPath::Section { path: Box::new(p.clone()), block: bi }) {
-                            return Some(found);
-                        }
+                        walk(sub, &move |bi| BlockPath::Section { path: Box::new(p.clone()), block: bi }, out);
                     }
                     Block::List { items, .. } => {
                         let p = mk(i);
                         for (ii, it) in items.iter().enumerate() {
                             let p2 = p.clone();
-                            if let Some(found) = find(&it.blocks, &move |bi| BlockPath::ListItem { path: Box::new(p2.clone()), item: ii, block: bi }) {
-                                return Some(found);
-                            }
+                            walk(&it.blocks, &move |bi| BlockPath::ListItem { path: Box::new(p2.clone()), item: ii, block: bi }, out);
                         }
                     }
                     Block::Table { rows, .. } => {
@@ -3657,18 +3789,54 @@ impl Doc {
                         for (ri, r) in rows.iter().enumerate() {
                             for (ci, cell) in r.cells.iter().enumerate() {
                                 let p2 = p.clone();
-                                if let Some(found) = find(&cell.blocks, &move |bi| BlockPath::TableCell { path: Box::new(p2.clone()), row: ri, col: ci, block: bi }) {
-                                    return Some(found);
-                                }
+                                walk(&cell.blocks, &move |bi| BlockPath::TableCell { path: Box::new(p2.clone()), row: ri, col: ci, block: bi }, out);
                             }
                         }
                     }
                     Block::OpaqueBlock { .. } => {}
                 }
             }
-            None
         }
-        find(&self.blocks, &BlockPath::Top)
+        let mut out = Vec::new();
+        walk(&self.blocks, &BlockPath::Top, &mut out);
+        out
+    }
+
+    pub fn first_editable_path(&self) -> Option<BlockPath> {
+        self.editable_paths().into_iter().next()
+    }
+
+    pub fn last_editable_path(&self) -> Option<BlockPath> {
+        self.editable_paths().into_iter().last()
+    }
+
+    pub fn prev_editable_path(&self, cur: &BlockPath) -> Option<BlockPath> {
+        let all = self.editable_paths();
+        let idx = all.iter().position(|p| p == cur)?;
+        idx.checked_sub(1).and_then(|i| all.into_iter().nth(i))
+    }
+
+    pub fn next_editable_path(&self, cur: &BlockPath) -> Option<BlockPath> {
+        let all = self.editable_paths();
+        let idx = all.iter().position(|p| p == cur)?;
+        all.into_iter().nth(idx + 1)
+    }
+
+    /// Returns the first editable path of the next or previous cell in the enclosing table.
+    pub fn next_table_cell(&self, cur: &BlockPath, reverse: bool) -> Option<BlockPath> {
+        let BlockPath::TableCell { path: tp, row, col, .. } = cur else { return None };
+        let Block::Table { rows, .. } = self.block_at(tp)? else { return None };
+        let mut cells: Vec<(usize, usize)> = Vec::new();
+        for (ri, r) in rows.iter().enumerate() {
+            for ci in 0..r.cells.len() {
+                cells.push((ri, ci));
+            }
+        }
+        let pos = cells.iter().position(|&(r, c)| r == *row && c == *col)?;
+        let next_pos = if reverse { pos.checked_sub(1)? } else { (pos + 1 < cells.len()).then_some(pos + 1)? };
+        let (nr, nc) = cells[next_pos];
+        let cand = BlockPath::TableCell { path: tp.clone(), row: nr, col: nc, block: 0 };
+        self.block_at(&cand).is_some().then_some(cand)
     }
 
     pub fn block_at(&self, path: &BlockPath) -> Option<&Block> {
@@ -3744,6 +3912,10 @@ impl Doc {
     }
 
     pub fn set_block_text(&mut self, path: &BlockPath, text: &str) -> bool {
+        self.set_block_text_with_marks(path, text, None)
+    }
+
+    pub fn set_block_text_with_marks(&mut self, path: &BlockPath, text: &str, override_marks: Option<&Marks>) -> bool {
         match self.block_at(path) {
             Some(Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. }) if inlines_text(inlines) != text => {}
             _ => return false,
@@ -3753,16 +3925,87 @@ impl Doc {
             Block::Paragraph { src, inlines, placeholder, .. } => {
                 *src = None;
                 *placeholder = false;
-                replace_inlines_text(inlines, text);
+                replace_inlines_text_with_marks(inlines, text, override_marks);
                 true
             }
             Block::Heading { src, inlines, .. } => {
                 *src = None;
-                replace_inlines_text(inlines, text);
+                replace_inlines_text_with_marks(inlines, text, override_marks);
                 true
             }
             _ => false,
         }
+    }
+
+    /// Returns the marks of the text run at byte offset `pos` (preferring the character before `pos`).
+    pub fn marks_at(&self, path: &BlockPath, pos: usize) -> Marks {
+        let Some(Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. }) = self.block_at(path) else {
+            return Marks::default();
+        };
+        let mut off = 0usize;
+        let mut fallback: Option<Marks> = None;
+        for inl in inlines {
+            match inl {
+                Inline::Text { text, marks } => {
+                    let end = off + text.len();
+                    if pos > 0 && off < pos && pos <= end {
+                        return marks.clone();
+                    }
+                    if pos == 0 && off == 0 && !text.is_empty() {
+                        return marks.clone();
+                    }
+                    if off <= pos {
+                        fallback = Some(marks.clone());
+                    }
+                    off = end;
+                }
+                Inline::HardBreak { marks, .. } => {
+                    if off <= pos {
+                        fallback = Some(marks.clone());
+                    }
+                    off += 1;
+                }
+                Inline::OpaqueInline { label, .. } => off += label.len(),
+            }
+        }
+        fallback.unwrap_or_default()
+    }
+
+    /// Returns which inline formats are active across `from..to` (or at caret `from` when collapsed).
+    pub fn active_inline_fmt(&self, path: &BlockPath, from: usize, to: usize) -> ActiveFmt {
+        let Some(Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. }) = self.block_at(path) else {
+            return ActiveFmt::default();
+        };
+        if from >= to {
+            let m = self.marks_at(path, from);
+            return ActiveFmt {
+                strong: m.strong.is_some(),
+                em: m.em.is_some(),
+                underline: m.underline.is_some(),
+                strike: m.strike.is_some(),
+            };
+        }
+        let mut saw = false;
+        let mut out = ActiveFmt { strong: true, em: true, underline: true, strike: true };
+        let mut off = 0usize;
+        for inl in inlines {
+            match inl {
+                Inline::Text { text, marks } => {
+                    let end = off + text.len();
+                    if end > from && off < to {
+                        saw = true;
+                        out.strong &= marks.strong.is_some();
+                        out.em &= marks.em.is_some();
+                        out.underline &= marks.underline.is_some();
+                        out.strike &= marks.strike.is_some();
+                    }
+                    off = end;
+                }
+                Inline::HardBreak { .. } => off += 1,
+                Inline::OpaqueInline { label, .. } => off += label.len(),
+            }
+        }
+        if saw { out } else { ActiveFmt::default() }
     }
 
     pub fn toggle_inline_fmt(&mut self, path: &BlockPath, from: usize, to: usize, fmt: InlineFmt) -> bool {
@@ -4264,7 +4507,15 @@ impl Doc {
 
     /// Splits the text block at `path` at `byte_offset` into two sibling blocks
     /// (or two sibling list items when inside a list item's final block).
+    /// Pressing Enter on an empty list item lifts it out of the list.
     pub fn split_block(&mut self, path: &BlockPath, byte_offset: usize) -> Option<BlockPath> {
+        if matches!(path, BlockPath::ListItem { .. })
+            && let Some(Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. }) = self.block_at(path)
+            && inlines_text(inlines).is_empty()
+            && let Some(lifted) = self.outdent_list_item(path)
+        {
+            return Some(lifted);
+        }
         let body_style = self.styles.body_style();
         let (is_heading, style, quote, left_inlines, right_inlines) = match self.block_at(path)? {
             Block::Paragraph { style, quote, inlines, .. } => {
@@ -4449,6 +4700,137 @@ impl Doc {
         };
         let end_path = self.insert_sibling_after(&cur_path, last_blk)?;
         Some((end_path, last_caret))
+    }
+
+    /// Merges the block at `path` backward into its predecessor (Backspace at byte 0).
+    /// Inside a list item's first block, lifts the item out of the list. On a leading
+    /// heading, converts it to a body paragraph. Returns `(new_cursor_path, caret_byte)`.
+    pub fn merge_with_prev(&mut self, path: &BlockPath) -> Option<(BlockPath, usize)> {
+        if let BlockPath::ListItem { block: 0, .. } = path
+            && let Some(lifted) = self.outdent_list_item(path)
+        {
+            return Some((lifted, 0));
+        }
+        if matches!(path, BlockPath::Top(0))
+            && matches!(self.block_at(path), Some(Block::Heading { .. }))
+        {
+            let st = self.styles.body_style();
+            self.set_block_kind(path, None, st);
+            return Some((path.clone(), 0));
+        }
+        let (prev_path, cur_inlines, cur_empty) = match self.block_at(path)? {
+            Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. } => {
+                let prev = match path {
+                    BlockPath::Top(i) if *i > 0 => BlockPath::Top(*i - 1),
+                    BlockPath::ListItem { path: lp, item, block } if *block > 0 => {
+                        BlockPath::ListItem { path: lp.clone(), item: *item, block: *block - 1 }
+                    }
+                    BlockPath::TableCell { path: tp, row, col, block } if *block > 0 => {
+                        BlockPath::TableCell { path: tp.clone(), row: *row, col: *col, block: *block - 1 }
+                    }
+                    BlockPath::Section { path: sp, block } if *block > 0 => {
+                        BlockPath::Section { path: sp.clone(), block: *block - 1 }
+                    }
+                    _ => return None,
+                };
+                (prev, inlines.clone(), inlines_text(inlines).is_empty())
+            }
+            _ => return None,
+        };
+        if matches!(self.block_at(&prev_path), Some(Block::Paragraph { .. } | Block::Heading { .. })) {
+            let join_at = match self.block_at_mut(&prev_path)? {
+                Block::Paragraph { src, inlines, placeholder, .. } => {
+                    *src = None;
+                    *placeholder = false;
+                    let off = inlines_text(inlines).len();
+                    append_inlines(inlines, cur_inlines);
+                    off
+                }
+                Block::Heading { src, inlines, .. } => {
+                    *src = None;
+                    let off = inlines_text(inlines).len();
+                    append_inlines(inlines, cur_inlines);
+                    off
+                }
+                _ => return None,
+            };
+            self.delete_block(path)?;
+            return Some((prev_path, join_at));
+        }
+        if cur_empty {
+            let prev_edit = self.prev_editable_path(path);
+            self.delete_block(path)?;
+            if let Some(pe) = prev_edit {
+                let end = match self.block_at(&pe) {
+                    Some(Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. }) => inlines_text(inlines).len(),
+                    _ => 0,
+                };
+                return Some((pe, end));
+            }
+        }
+        None
+    }
+
+    /// Merges the following sibling text block into `path` (Delete at end of block).
+    /// Returns `(path, join_byte_offset)`.
+    pub fn merge_with_next(&mut self, path: &BlockPath) -> Option<(BlockPath, usize)> {
+        let next_path = match path {
+            BlockPath::Top(i) => BlockPath::Top(*i + 1),
+            BlockPath::ListItem { path: lp, item, block } => {
+                let next_in_item = BlockPath::ListItem { path: lp.clone(), item: *item, block: *block + 1 };
+                if self.block_at(&next_in_item).is_some() {
+                    next_in_item
+                } else {
+                    BlockPath::ListItem { path: lp.clone(), item: *item + 1, block: 0 }
+                }
+            }
+            BlockPath::TableCell { path: tp, row, col, block } => {
+                BlockPath::TableCell { path: tp.clone(), row: *row, col: *col, block: *block + 1 }
+            }
+            BlockPath::Section { path: sp, block } => {
+                BlockPath::Section { path: sp.clone(), block: *block + 1 }
+            }
+        };
+        let next_inlines = match self.block_at(&next_path)? {
+            Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. } => inlines.clone(),
+            _ => return None,
+        };
+        let join_at = match self.block_at_mut(path)? {
+            Block::Paragraph { src, inlines, placeholder, .. } => {
+                *src = None;
+                *placeholder = false;
+                let off = inlines_text(inlines).len();
+                append_inlines(inlines, next_inlines);
+                off
+            }
+            Block::Heading { src, inlines, .. } => {
+                *src = None;
+                let off = inlines_text(inlines).len();
+                append_inlines(inlines, next_inlines);
+                off
+            }
+            _ => return None,
+        };
+        // If merging across adjacent list items, pull any trailing blocks of the next item along.
+        if let (
+            BlockPath::ListItem { path: lp1, item: it1, .. },
+            BlockPath::ListItem { path: lp2, item: it2, block: 0 },
+        ) = (path, &next_path)
+            && lp1 == lp2
+            && *it2 == *it1 + 1
+            && let Some(Block::List { src, items, .. }) = self.block_at_mut(lp1)
+        {
+            *src = None;
+            let removed = items.remove(*it2);
+            let target = &mut items[*it1];
+            target.src = None;
+            for b in removed.blocks.into_iter().skip(1) {
+                target.blocks.push(b);
+            }
+            return Some((path.clone(), join_at));
+        }
+        self.delete_block(&next_path)?;
+        Some((path.clone(), join_at))
     }
 
     pub fn add_list_item(&mut self, list_top: usize, after_item: usize) -> Option<BlockPath> {
