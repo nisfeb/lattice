@@ -680,6 +680,38 @@ pub fn read_styles(src: &str, doc: &XmlEl) -> StyleTable {
     st
 }
 
+/// Returns true when a font-family string names a monospace typeface, avoiding
+/// false positives like "Arial Unicode MS" or "Monotype Corsiva".
+pub fn is_mono_family(fam: &str) -> bool {
+    let low = fam.to_ascii_lowercase();
+    for part in low.split(',') {
+        let f = part.trim().trim_matches(|c| c == '\'' || c == '"');
+        if f.is_empty() || f.contains("monotype") {
+            continue;
+        }
+        if f == "monospace"
+            || f.ends_with(" mono")
+            || f.ends_with("-mono")
+            || f.contains("courier")
+            || f.contains("consolas")
+            || f.contains("menlo")
+            || f.contains("monaco")
+            || f.contains("inconsolata")
+            || f.contains("cascadia")
+            || f.contains("iosevka")
+            || f.contains("fira code")
+            || f.contains("source code")
+            || f.contains("jetbrains")
+            || f.contains("lucida console")
+            || f == "hack"
+            || f == "fixedsys"
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl StyleTable {
     pub fn lookup(&self, family: &str, name: &str) -> Option<&StyleEntry> {
         self.styles.get(&(family.to_owned(), name.to_owned()))
@@ -837,20 +869,13 @@ impl StyleTable {
             if decl.generic.as_deref() == Some("fixed") {
                 return true;
             }
-            if let Some(fam) = &decl.family {
-                let low = fam.to_ascii_lowercase();
-                if low.contains("mono") || low.contains("courier") || low.contains("consolas") || low.contains("code") {
-                    return true;
-                }
-            }
-        }
-        if let Some(fam) = props.get("fo:font-family") {
-            let low = fam.to_ascii_lowercase();
-            if low.contains("mono") || low.contains("courier") || low.contains("consolas") || low.contains("code") {
+            if let Some(fam) = &decl.family
+                && is_mono_family(fam)
+            {
                 return true;
             }
         }
-        false
+        props.get("fo:font-family").is_some_and(|fam| is_mono_family(fam))
     }
 
     /// Resolves paragraph and text properties for live WYSIWYG rendering in Rune.
@@ -3832,11 +3857,55 @@ impl Doc {
                 cells.push((ri, ci));
             }
         }
+        fn first_editable_in(blocks: &[Block], mk: &dyn Fn(usize) -> BlockPath) -> Option<BlockPath> {
+            for (i, b) in blocks.iter().enumerate() {
+                let p = mk(i);
+                match b {
+                    Block::Paragraph { .. } | Block::Heading { .. } => return Some(p),
+                    Block::List { items, .. } => {
+                        for (ii, it) in items.iter().enumerate() {
+                            let lp = p.clone();
+                            if let Some(found) = first_editable_in(&it.blocks, &move |bi| BlockPath::ListItem { path: Box::new(lp.clone()), item: ii, block: bi }) {
+                                return Some(found);
+                            }
+                        }
+                    }
+                    Block::Table { rows, .. } => {
+                        for (ri, r) in rows.iter().enumerate() {
+                            for (ci, c) in r.cells.iter().enumerate() {
+                                let lp = p.clone();
+                                if let Some(found) = first_editable_in(&c.blocks, &move |bi| BlockPath::TableCell { path: Box::new(lp.clone()), row: ri, col: ci, block: bi }) {
+                                    return Some(found);
+                                }
+                            }
+                        }
+                    }
+                    Block::Section { blocks: sb, .. } => {
+                        let lp = p.clone();
+                        if let Some(found) = first_editable_in(sb, &move |bi| BlockPath::Section { path: Box::new(lp.clone()), block: bi }) {
+                            return Some(found);
+                        }
+                    }
+                    Block::OpaqueBlock { .. } => {}
+                }
+            }
+            None
+        }
         let pos = cells.iter().position(|&(r, c)| r == *row && c == *col)?;
-        let next_pos = if reverse { pos.checked_sub(1)? } else { (pos + 1 < cells.len()).then_some(pos + 1)? };
-        let (nr, nc) = cells[next_pos];
-        let cand = BlockPath::TableCell { path: tp.clone(), row: nr, col: nc, block: 0 };
-        self.block_at(&cand).is_some().then_some(cand)
+        let mut idx = pos;
+        loop {
+            idx = if reverse { idx.checked_sub(1)? } else { (idx + 1 < cells.len()).then_some(idx + 1)? };
+            let (nr, nc) = cells[idx];
+            let tp_c = tp.clone();
+            if let Some(found) = first_editable_in(&rows[nr].cells[nc].blocks, &move |bi| BlockPath::TableCell {
+                path: tp_c.clone(),
+                row: nr,
+                col: nc,
+                block: bi,
+            }) {
+                return Some(found);
+            }
+        }
     }
 
     pub fn block_at(&self, path: &BlockPath) -> Option<&Block> {
@@ -4509,7 +4578,9 @@ impl Doc {
     /// (or two sibling list items when inside a list item's final block).
     /// Pressing Enter on an empty list item lifts it out of the list.
     pub fn split_block(&mut self, path: &BlockPath, byte_offset: usize) -> Option<BlockPath> {
-        if matches!(path, BlockPath::ListItem { .. })
+        if let BlockPath::ListItem { path: lp, item, block: 0 } = path
+            && let Some(Block::List { items, .. }) = self.block_at(lp)
+            && items.get(*item).is_some_and(|it| it.blocks.len() == 1)
             && let Some(Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. }) = self.block_at(path)
             && inlines_text(inlines).is_empty()
             && let Some(lifted) = self.outdent_list_item(path)
@@ -4758,15 +4829,13 @@ impl Doc {
             return Some((prev_path, join_at));
         }
         if cur_empty {
-            let prev_edit = self.prev_editable_path(path);
+            let pe = self.prev_editable_path(path)?;
             self.delete_block(path)?;
-            if let Some(pe) = prev_edit {
-                let end = match self.block_at(&pe) {
-                    Some(Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. }) => inlines_text(inlines).len(),
-                    _ => 0,
-                };
-                return Some((pe, end));
-            }
+            let end = match self.block_at(&pe) {
+                Some(Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. }) => inlines_text(inlines).len(),
+                _ => 0,
+            };
+            return Some((pe, end));
         }
         None
     }

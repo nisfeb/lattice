@@ -741,8 +741,12 @@ struct WriterView {
     typing_group: Option<(writer::BlockPath, f64)>,
     /// True when `doc` has live local edits not yet serialized and sent to `save_body`.
     dirty: bool,
+    /// UI clock when the current unsaved typing stretch started (`0.0` = clean).
+    dirty_since: f64,
     /// UI clock deadline (`poll`) when a debounced save should flush (`0.0` = arm on next poll).
     save_at: f64,
+    /// Pauses automatic debounced saves after a refused save (e.g. 409) until the user acts.
+    save_paused: bool,
     last_saved: Option<String>,
     links: Vec<String>,
     pstyle_open: bool,
@@ -752,9 +756,11 @@ struct WriterView {
 }
 
 const WRITER_SAVE_DEBOUNCE: f64 = 0.75;
+const WRITER_SAVE_MAX_WAIT: f64 = 5.0;
 
 impl WriterView {
     fn active_path(&self) -> Option<writer::BlockPath> {
+        debug_assert!(self.edits.values().filter(|e| e.focused).count() <= 1);
         self.edits
             .iter()
             .find_map(|(p, e)| e.focused.then(|| p.clone()))
@@ -762,6 +768,7 @@ impl WriterView {
     }
 
     fn focused_edit(&self) -> Option<&TextEdit> {
+        debug_assert!(self.edits.values().filter(|e| e.focused).count() <= 1);
         self.edits.values().find(|e| e.focused)
     }
 
@@ -846,13 +853,18 @@ impl WriterView {
     }
 
     fn has_unsynced_edit(&self) -> Option<(writer::BlockPath, String)> {
-        let paths = self.doc.editable_paths();
-        for p in paths {
-            if let Some(e) = self.edits.get(&p)
-                && let Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) = self.doc.block_at(&p)
+        if let Some(p) = self.active_path()
+            && let Some(e) = self.edits.get(&p)
+            && let Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) = self.doc.block_at(&p)
+            && writer::inlines_text(inlines) != e.text
+        {
+            return Some((p, e.text.clone()));
+        }
+        for (p, e) in &self.edits {
+            if let Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) = self.doc.block_at(p)
                 && writer::inlines_text(inlines) != e.text
             {
-                return Some((p, e.text.clone()));
+                return Some((p.clone(), e.text.clone()));
             }
         }
         None
@@ -6656,7 +6668,9 @@ fn sync_writer(s: &mut App) {
         redo: Vec::new(),
         typing_group: None,
         dirty: false,
+        dirty_since: 0.0,
         save_at: 0.0,
+        save_paused: false,
         last_saved: None,
         links,
         pstyle_open: false,
@@ -6763,24 +6777,44 @@ fn writer_on_text_change(s: &mut App, path: &writer::BlockPath, tx: &mut Tx) {
     }
     v.typing_group = Some((path.clone(), now));
 
-    // Apply pending marks if the user toggled bold/italic/underline/strike at a collapsed caret and typed.
+    // Apply pending marks only when typing extended text at the exact caret where the mark was toggled.
     let grew = new_text.len() > old_text.len();
+    let inserted = new_text.len().saturating_sub(old_text.len());
+    let expected_prev = new_caret.checked_sub(inserted);
     let override_marks = v
         .pending_marks
         .as_ref()
-        .filter(|pm| grew && pm.path == *path)
+        .filter(|pm| grew && pm.path == *path && expected_prev == Some(pm.caret))
         .map(|pm| pm.marks.clone());
     let _ = v.doc.set_block_text_with_marks(path, &new_text, override_marks.as_ref());
-    if grew {
+    // If XML sanitization stripped invalid control characters, resync the TextEdit so e.text == doc text.
+    let stored = match v.doc.block_at(path) {
+        Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) => writer::inlines_text(inlines),
+        _ => new_text.clone(),
+    };
+    let final_caret = if stored != new_text {
+        let c = WriterView::clamp_pos(&stored, new_caret);
+        if let Some(ed) = v.edits.get_mut(path) {
+            let was_focused = ed.focused;
+            *ed = TextEdit::new(stored.as_str());
+            ed.set_selection(c, c);
+            ed.focused = was_focused;
+        }
+        c
+    } else {
+        new_caret
+    };
+    if override_marks.is_some() {
         if let Some(pm) = &mut v.pending_marks
             && pm.path == *path
         {
-            pm.caret = new_caret;
+            pm.caret = final_caret;
         }
     } else {
         v.pending_marks = None;
     }
     v.dirty = true;
+    v.save_paused = false;
     v.save_at = 0.0;
     tx.wake_after(std::time::Duration::from_millis(20));
 }
@@ -6794,13 +6828,13 @@ fn writer_on_paste(s: &mut App, path: &writer::BlockPath, content: &rune::Clipbo
     if let Some(v) = &mut s.session.writer {
         v.cursor = Some(path.clone());
     }
-    if let Some(html) = content.html().filter(|h| !h.trim().is_empty()) {
-        writer_paste_text(s, html);
+    if let Some(html) = content.html().filter(|h| !h.trim().is_empty())
+        && writer_paste_text(s, html)
+    {
         return true;
     }
     let plain = content.text();
-    if plain.contains('\n') || plain.contains('\r') {
-        writer_paste_text(s, plain);
+    if (plain.contains('\n') || plain.contains('\r')) && writer_paste_text(s, plain) {
         return true;
     }
     false
@@ -6841,12 +6875,14 @@ fn writer_mutate_caret(
         if let Some((ref pp, ref typed)) = unsynced {
             text_changed = next.set_block_text(pp, typed);
         }
+        let after_text = next.clone();
         let (changed, next_cursor, next_caret) = f(&mut next, cur_for_step.as_ref());
         if !text_changed && !changed && !was_dirty {
             return Ok(None);
         }
-        let xml = writer::serialize_fodt(&next)?;
-        Ok(Some((next, next_cursor, next_caret, xml, text_changed || changed)))
+        let final_doc = if changed { next } else { after_text };
+        let xml = writer::serialize_fodt(&final_doc)?;
+        Ok(Some((final_doc, next_cursor, next_caret, xml, text_changed || changed)))
     });
     let (next, next_cursor, next_caret, body, mutated) = match step {
         Ok(Some(res)) => res,
@@ -6869,7 +6905,9 @@ fn writer_mutate_caret(
     v.typing_group = None;
     v.pending_marks = None;
     v.dirty = false;
+    v.dirty_since = 0.0;
     v.save_at = 0.0;
+    v.save_paused = false;
     let same_cursor = match &next_cursor {
         None => true,
         Some(nc) => cur.as_ref() == Some(nc),
@@ -6950,6 +6988,19 @@ fn writer_commit(s: &mut App) {
             }
             v.redo.clear();
         }
+        // Resync TextEdit if XML sanitization stripped invalid control characters.
+        if let Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) = v.doc.block_at(pp) {
+            let stored = writer::inlines_text(inlines);
+            if stored != *typed
+                && let Some(ed) = v.edits.get_mut(pp)
+            {
+                let was_focused = ed.focused;
+                let c = WriterView::clamp_pos(&stored, caret);
+                *ed = TextEdit::new(stored.as_str());
+                ed.set_selection(c, c);
+                ed.focused = was_focused;
+            }
+        }
     }
     let body = match guarded(|| writer::serialize_fodt(&v.doc)) {
         Ok(xml) => xml,
@@ -6959,7 +7010,9 @@ fn writer_commit(s: &mut App) {
         }
     };
     v.dirty = false;
+    v.dirty_since = 0.0;
     v.save_at = 0.0;
+    v.save_paused = false;
     v.typing_group = None;
     if body != p.body {
         v.links = writer::fodt_links(&body);
@@ -7020,7 +7073,9 @@ fn writer_undo(s: &mut App) {
     v.typing_group = None;
     v.pending_marks = None;
     v.dirty = false;
+    v.dirty_since = 0.0;
     v.save_at = 0.0;
+    v.save_paused = false;
     let target = prev.cursor.filter(|path| v.doc.block_at(path).is_some()).or_else(|| v.doc.first_editable_path());
     v.rebuild_edits(target.as_ref(), Some((prev.caret, prev.caret)), true);
     if body != p.body {
@@ -7053,7 +7108,9 @@ fn writer_redo(s: &mut App) {
     v.typing_group = None;
     v.pending_marks = None;
     v.dirty = false;
+    v.dirty_since = 0.0;
     v.save_at = 0.0;
+    v.save_paused = false;
     let target = next.cursor.filter(|path| v.doc.block_at(path).is_some()).or_else(|| v.doc.first_editable_path());
     v.rebuild_edits(target.as_ref(), Some((next.caret, next.caret)), true);
     if body != p.body {
@@ -7064,23 +7121,28 @@ fn writer_redo(s: &mut App) {
 }
 
 /// Pastes plain multi-line text or rich HTML into the active Writer block,
-/// splitting multi-paragraph content into separate paragraphs.
-fn writer_paste_text(s: &mut App, raw: &str) {
+/// splitting multi-paragraph content into separate paragraphs. Returns true if pasted.
+fn writer_paste_text(s: &mut App, raw: &str) -> bool {
     if raw.is_empty() || !writer_editable(s) {
-        return;
+        return false;
     }
     writer_sync_cursor(s);
     let Some((from, to)) = s.writer.as_ref().filter(|v| v.active_path().is_some()).map(|v| v.active_range()) else {
-        return;
+        return false;
     };
     let raw_owned = raw.to_owned();
+    let mut did = false;
     writer_mutate_caret(s, |doc, cur| {
         let Some(path) = cur else { return (false, None, None) };
         match doc.paste_rich(path, from, to, &raw_owned) {
-            Some((next_path, caret)) => (true, Some(next_path), Some(caret)),
+            Some((next_path, caret)) => {
+                did = true;
+                (true, Some(next_path), Some(caret))
+            }
             None => (false, None, None),
         }
     });
+    did
 }
 
 #[cfg(test)]
@@ -7095,10 +7157,11 @@ fn writer_key(s: &mut App, ev: &KeyEvent) -> bool {
 /// Delete at end (merge forward), Left/Right/Up/Down across blocks, and Tab/Shift+Tab
 /// in tables and lists.
 fn writer_key_with(s: &mut App, ev: &KeyEvent, _tx: Option<&mut Tx>) -> bool {
+    let writer_focused = s.writer.as_ref().is_some_and(|v| v.focused_edit().is_some());
     let over = s.palette.is_some()
         || s.jump.is_some()
         || s.prompt.is_some()
-        || s.find.is_some()
+        || (s.find.is_some() && !writer_focused)
         || s.settings.is_some()
         || s.grub.is_some()
         || s.skills.is_some()
@@ -7116,6 +7179,7 @@ fn writer_key_with(s: &mut App, ev: &KeyEvent, _tx: Option<&mut Tx>) -> bool {
         || s.grant_to.focused
         || s.accent_hex.focused
         || s.marks_q.focused
+        || s.find.as_ref().is_some_and(|f| f.focused)
         || s.title_edit.as_ref().is_some_and(|t| t.input.focused);
     if over || other_input_focused || s.editing || s.old.is_some() || page_hidden(s) {
         return false;
@@ -7125,7 +7189,7 @@ fn writer_key_with(s: &mut App, ev: &KeyEvent, _tx: Option<&mut Tx>) -> bool {
     if p.kind != "fodt" || v.name != p.name || v.rev != p.rev {
         return false;
     }
-    if !usable(s, "delete") || v.doc.tracking {
+    if !usable(s, "edit") || v.doc.tracking {
         return false;
     }
     if ev.is_command('s') && !ev.mods.shift && !ev.mods.alt {
@@ -7156,17 +7220,29 @@ fn writer_key_with(s: &mut App, ev: &KeyEvent, _tx: Option<&mut Tx>) -> bool {
     let text_len = v.active_edit().map_or(0, |e| e.text.len());
     let no_mods = !ev.mods.shift && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt;
 
-    // Plain Enter splits the active paragraph/item at the caret (or exits an empty list item);
-    // Shift+Enter defers to Rune's text_input to insert a soft line break (`\n`).
+    // Plain Enter splits the active paragraph/item at the caret (deleting any selection first,
+    // or exiting an empty list item); Shift+Enter defers to Rune's text_input for a soft break (`\n`).
     if ev.key == Key::Enter && no_mods && focused {
         if saving(s) && !waits_behind(s) {
             s.note = "wait a moment: saving the last change".into();
             return true;
         }
-        let caret = sel_b;
         writer_mutate_caret(s, |doc, cur| {
             let Some(path) = cur else { return (false, None, None) };
-            match doc.split_block(path, caret) {
+            if sel_a < sel_b
+                && let Some(writer::Block::Paragraph { inlines, .. } | writer::Block::Heading { inlines, .. }) = doc.block_at(path)
+            {
+                let cur_txt = writer::inlines_text(inlines);
+                let a = WriterView::clamp_pos(&cur_txt, sel_a);
+                let b = WriterView::clamp_pos(&cur_txt, sel_b);
+                if a < b {
+                    let mut trimmed = String::with_capacity(cur_txt.len() - (b - a));
+                    trimmed.push_str(&cur_txt[..a]);
+                    trimmed.push_str(&cur_txt[b..]);
+                    let _ = doc.set_block_text(path, &trimmed);
+                }
+            }
+            match doc.split_block(path, sel_a) {
                 Some(np) => (true, Some(np), Some(0)),
                 None => (false, None, None),
             }
@@ -7235,7 +7311,7 @@ fn writer_key_with(s: &mut App, ev: &KeyEvent, _tx: Option<&mut Tx>) -> bool {
         }
     }
     // Tab / Shift+Tab inside a table navigates cells (adding a row at the last cell on forward Tab).
-    if ev.key == Key::Tab && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && matches!(cur_path, writer::BlockPath::TableCell { .. }) {
+    if ev.key == Key::Tab && focused && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && matches!(cur_path, writer::BlockPath::TableCell { .. }) {
         let rev = ev.mods.shift;
         if let Some(next_cell) = v.doc.next_table_cell(&cur_path, rev) {
             let len = match v.doc.block_at(&next_cell) {
@@ -7262,7 +7338,7 @@ fn writer_key_with(s: &mut App, ev: &KeyEvent, _tx: Option<&mut Tx>) -> bool {
         }
     }
     // Tab / Shift+Tab inside a list item indents or outdents the list item.
-    if ev.key == Key::Tab && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && matches!(cur_path, writer::BlockPath::ListItem { .. }) {
+    if ev.key == Key::Tab && focused && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && matches!(cur_path, writer::BlockPath::ListItem { .. }) {
         if saving(s) && !waits_behind(s) {
             s.note = "wait a moment: saving the last change".into();
             return true;
@@ -7326,13 +7402,35 @@ fn writer_key_with(s: &mut App, ev: &KeyEvent, _tx: Option<&mut Tx>) -> bool {
     false
 }
 
-/// Ensures an explicit ODT foreground color has enough contrast against `bg` (for example,
-/// black `#000000` exported by LibreOffice falls back to the theme's text color in dark mode).
+fn writer_rel_lum(c: rune::Color) -> f32 {
+    let lin = |x: f32| if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+fn writer_contrast_ratio(a: rune::Color, b: rune::Color) -> f32 {
+    let la = writer_rel_lum(a);
+    let lb = writer_rel_lum(b);
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Ensures an explicit ODT foreground color has enough WCAG contrast against `bg` (for example,
+/// black `#000000` exported by LibreOffice falls back to legible ink in dark mode).
 fn writer_legible_color(fg: rune::Color, bg: rune::Color) -> Option<rune::Color> {
-    let lum = |c: rune::Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
-    let l1 = lum(fg).max(lum(bg));
-    let l2 = lum(fg).min(lum(bg));
-    ((l1 + 0.05) / (l2 + 0.05) >= 2.2).then_some(fg)
+    (writer_contrast_ratio(fg, bg) >= 3.0).then_some(fg)
+}
+
+/// Picks readable ink over `bg`: `preferred` if legible, else `fallback` if legible,
+/// else dark `#111111` or white `#ffffff`, whichever has higher contrast against `bg`.
+fn writer_contrast_ink(preferred: Option<rune::Color>, fallback: rune::Color, bg: rune::Color) -> rune::Color {
+    if let Some(fg) = preferred.and_then(|fg| writer_legible_color(fg, bg)) {
+        return fg;
+    }
+    if writer_legible_color(fallback, bg).is_some() {
+        return fallback;
+    }
+    let dark = rune::Color { r: 0.067, g: 0.067, b: 0.067, a: 1.0 };
+    let light = rune::Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+    if writer_contrast_ratio(dark, bg) >= writer_contrast_ratio(light, bg) { dark } else { light }
 }
 
 type WriterInlinesDeco = (String, Vec<Span>, Vec<(usize, usize, Option<rune::Color>)>, Vec<(String, String)>, Vec<String>);
@@ -7363,6 +7461,8 @@ fn writer_inlines_decorations(
                     let mut sp = Span::new(start, end);
                     let mut touched = false;
                     let mut run_bg = sheet_bg;
+                    let mut has_run_bg = false;
+                    let mut run_fg: Option<rune::Color> = None;
                     let mut run_strike = block_look.strike;
                     if block_look.underline {
                         sp = sp.underline(c.text_base);
@@ -7388,22 +7488,17 @@ fn writer_inlines_decorations(
                         if let Some(bg) = resolved.get("fo:background-color").and_then(|v| rune::color::hex(v)) {
                             sp = sp.bg(bg, 1.5);
                             run_bg = bg;
+                            has_run_bg = true;
                             touched = true;
                         }
-                        if let Some(hex) = resolved.get("fo:color").and_then(|v| rune::color::hex(v))
-                            && let Some(leg) = writer_legible_color(hex, run_bg)
-                        {
-                            sp = sp.color(leg);
-                            touched = true;
+                        if let Some(hex) = resolved.get("fo:color").and_then(|v| rune::color::hex(v)) {
+                            run_fg = Some(hex);
                         }
                         if let Some(sz) = resolved.get("fo:font-size").and_then(|v| writer::len_px(Some(v))) {
                             sp = sp.size(sz.clamp(10.0, 48.0));
                             touched = true;
                         }
-                        if resolved.get("fo:font-family").is_some_and(|f| {
-                            let l = f.to_ascii_lowercase();
-                            l.contains("mono") || l.contains("courier") || l.contains("code")
-                        }) {
+                        if resolved.get("fo:font-family").is_some_and(|f| writer::is_mono_family(f)) {
                             sp = sp.mono();
                             touched = true;
                         }
@@ -7412,25 +7507,27 @@ fn writer_inlines_decorations(
                         if let Some(bg) = ss.rest.iter().find(|(k, _)| k == "fo:background-color").and_then(|(_, v)| rune::color::hex(v)) {
                             sp = sp.bg(bg, 1.5);
                             run_bg = bg;
+                            has_run_bg = true;
                             touched = true;
                         }
-                        if let Some(hex) = ss.rest.iter().find(|(k, _)| k == "fo:color").and_then(|(_, v)| rune::color::hex(v))
-                            && let Some(leg) = writer_legible_color(hex, run_bg)
-                        {
-                            sp = sp.color(leg);
-                            touched = true;
+                        if let Some(hex) = ss.rest.iter().find(|(k, _)| k == "fo:color").and_then(|(_, v)| rune::color::hex(v)) {
+                            run_fg = Some(hex);
                         }
                         if let Some(sz) = ss.rest.iter().find(|(k, _)| k == "fo:font-size").and_then(|(_, v)| writer::len_px(Some(v))) {
                             sp = sp.size(sz.clamp(10.0, 48.0));
                             touched = true;
                         }
-                        if ss.rest.iter().any(|(k, v)| k == "fo:font-family" && {
-                            let l = v.to_ascii_lowercase();
-                            l.contains("mono") || l.contains("courier") || l.contains("code")
-                        }) {
+                        if ss.rest.iter().any(|(k, v)| k == "fo:font-family" && writer::is_mono_family(v)) {
                             sp = sp.mono();
                             touched = true;
                         }
+                    }
+                    if has_run_bg {
+                        sp = sp.color(writer_contrast_ink(run_fg, c.text_base, run_bg));
+                        touched = true;
+                    } else if let Some(leg) = run_fg.and_then(|hex| writer_legible_color(hex, run_bg)) {
+                        sp = sp.color(leg);
+                        touched = true;
                     }
                     if marks.strong.is_some() {
                         sp = sp.weight(700.0);
@@ -7542,12 +7639,8 @@ fn writer_block_face(
     let face = rune::TextStyle { size, weight, family, line_height, italic: look.italic || quote, ..k.ty.body };
     let block_bg = look.bg.as_deref().and_then(rune::color::hex);
     let surface = block_bg.unwrap_or(c.bg_base);
-    let ink = look
-        .color
-        .as_deref()
-        .and_then(rune::color::hex)
-        .and_then(|fg| writer_legible_color(fg, surface))
-        .unwrap_or(if quote { c.text_muted } else { c.text_base });
+    let fallback_ink = if quote { c.text_muted } else { c.text_base };
+    let ink = writer_contrast_ink(look.color.as_deref().and_then(rune::color::hex), fallback_ink, surface);
     (look, face, ink, block_bg)
 }
 
@@ -16357,17 +16450,23 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
         changed |= autosave_tick(s, clock);
     }
-    // Debounce live Writer edits (750 ms after typing pauses) so background saves never interrupt typing.
+    // Debounce live Writer edits (750 ms after typing pauses, max 5 s during continuous typing)
+    // so background saves never interrupt typing and steady typing still saves periodically.
     let writer_due = if !s.editing
         && let Some(v) = &mut s.session.writer
         && v.dirty
+        && !v.save_paused
     {
+        if v.dirty_since == 0.0 {
+            v.dirty_since = clock;
+        }
+        let max_at = v.dirty_since + WRITER_SAVE_MAX_WAIT;
         if v.save_at == 0.0 {
-            v.save_at = clock + WRITER_SAVE_DEBOUNCE;
+            v.save_at = (clock + WRITER_SAVE_DEBOUNCE).min(max_at);
             tx.wake_at(v.save_at);
             false
         } else {
-            clock >= v.save_at
+            clock >= v.save_at || clock >= max_at
         }
     } else {
         false
@@ -18193,7 +18292,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 }
                 s.save_error = Some(friendly_save_error("the save ended with no answer", Some(sh), &s.shared));
             }
-        } else {
+        } else if !preserve_writer_on_save_fail(s, &back) {
             unshow(s, back);
         }
         s.note = "not saved: the save ended with no answer".into();
@@ -18281,9 +18380,11 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 send_rest = sent.is_some();
                 let remote_inline = save_remote.is_some() && !s.editing;
                 if !remote_inline {
-                    unshow(s, back);
-                    if let Some(v) = &mut s.writer {
-                        v.last_saved = None;
+                    if !preserve_writer_on_save_fail(s, &back) {
+                        unshow(s, back);
+                        if let Some(v) = &mut s.writer {
+                            v.last_saved = None;
+                        }
                     }
                 } else if let Some(sh) = save_remote.as_ref() {
                     // Keep the edited body visible and back it up to recovery_drafts so a failed remote inline save never loses work.
@@ -32064,7 +32165,69 @@ fn unsaved_close_warning(s: &App) -> Option<String> {
             return Some(format!("A save is still in flight for {name}."));
         }
     }
+    if !s.editing
+        && let Some(v) = &s.writer
+        && (v.dirty || v.has_unsynced_edit().is_some())
+    {
+        return Some(format!("You have unsaved edits in Writer document {}.", v.name));
+    }
     None
+}
+
+/// Preserves live Writer edits and undo history when an own-page background save fails,
+/// pauses automatic retries until the user acts, and backs up a recovery draft.
+fn preserve_writer_on_save_fail(s: &mut App, back: &Option<(Page, Page)>) -> bool {
+    let Some((before, shown)) = back else { return false };
+    if s.editing || shown.kind != "fodt" {
+        return false;
+    }
+    let same_writer = s.writer.as_ref().is_some_and(|v| v.name == shown.name);
+    if !same_writer {
+        return false;
+    }
+    let draft_body = s
+        .writer
+        .as_ref()
+        .and_then(|v| guarded(|| writer::serialize_fodt(&v.doc)).ok())
+        .unwrap_or_else(|| shown.body.clone());
+    if let Some(c) = &s.conn
+        && let Some(path) = recovery_draft_path_for(&c.url, None, &shown.name)
+    {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let draft = RecoveryDraft {
+            page: shown.name.clone(),
+            ship_url: c.url.clone(),
+            ship: c.ship().to_owned(),
+            base_rev: Some(before.rev),
+            base_body: Some(before.body.clone()),
+            remote_host: None,
+            remote: None,
+            memory: false,
+            body: draft_body,
+            saved_at: api::since_epoch().map_or(0, |d| d.as_secs()),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&draft) {
+            let _ = api::write_private(&path, &bytes);
+        }
+    }
+    if s.remote.is_none() {
+        s.cache.insert(before.name.clone(), before.clone());
+    }
+    if let Some(o) = &mut s.open
+        && o.name == before.name
+    {
+        o.rev = before.rev;
+    }
+    if let Some(v) = &mut s.session.writer {
+        v.rev = before.rev;
+        v.dirty = true;
+        v.save_paused = true;
+        v.save_at = 0.0;
+        v.last_saved = None;
+    }
+    true
 }
 
 /// Persists a failed remote inline edit into `recovery-drafts/` so the work is never lost.
@@ -42419,6 +42582,140 @@ mod tests {
         let dark_bg = rune::color::hex("#111214").unwrap();
         assert!(writer_legible_color(rune::color::hex("#000000").unwrap(), dark_bg).is_none());
         assert!(writer_legible_color(rune::color::hex("#4ea1ff").unwrap(), dark_bg).is_some());
+    }
+
+    #[test]
+    fn writer_live_review_hardening_tests() {
+        let plain = |key: Key| KeyEvent { key, mods: rune::Mods::default() };
+        let cmd = |ch: char| KeyEvent { key: Key::Command(ch), mods: rune::Mods { ctrl: true, ..Default::default() } };
+
+        // H1: refused own-page save preserves live Writer doc + undo and pauses debounced retries.
+        let mut s = sample("welcome");
+        let before = Page { name: "live".into(), kind: "fodt".into(), body: writer::BLANK_FODT.into(), rev: 1 };
+        s.cache.insert("live".into(), before.clone());
+        s.names.push("live".into());
+        s.open = Some(before.clone());
+        sync_writer(&mut s);
+        let p0 = s.writer.as_ref().unwrap().doc.first_editable_path().unwrap();
+        let mut tx = Tx::default();
+        s.writer.as_mut().unwrap().focus_block(p0.clone(), (0, 0), true);
+        s.writer.as_mut().unwrap().edits.get_mut(&p0).unwrap().text = "Draft text".into();
+        writer_on_text_change(&mut s, &p0, &mut tx);
+        let undo_len = s.writer.as_ref().unwrap().undo.len();
+        let shown = Page { name: "live".into(), kind: "fodt".into(), body: writer::serialize_fodt(&s.writer.as_ref().unwrap().doc).unwrap(), rev: 1 };
+        assert!(preserve_writer_on_save_fail(&mut s, &Some((before.clone(), shown))));
+        assert!(s.writer.as_ref().unwrap().dirty);
+        assert!(s.writer.as_ref().unwrap().save_paused);
+        assert_eq!(s.writer.as_ref().unwrap().undo.len(), undo_len);
+        // sync_writer must not wipe the live doc, and poll must not auto-retry while paused.
+        sync_writer(&mut s);
+        let Some(writer::Block::Paragraph { inlines, .. }) = s.writer.as_ref().unwrap().doc.block_at(&p0) else { panic!("expected paragraph") };
+        assert_eq!(writer::inlines_text(inlines), "Draft text");
+        poll(&mut s, 20.0, &mut tx);
+        poll(&mut s, 30.0, &mut tx);
+        assert!(s.writer.as_ref().unwrap().save_paused, "paused save must not retry on poll");
+
+        // H2: editable shared FODT doc handles Enter via writer_key (splits block), and Find open still allows keys when focused.
+        let mut s = sample("welcome");
+        s.open = Some(Page { name: "shared-doc".into(), kind: "fodt".into(), body: writer::BLANK_FODT.into(), rev: 1 });
+        s.remote = Some(Shared { host: "~nec".into(), path: "/apps/lattice/page/shared-doc/code".into(), mode: "edit".into(), ..Shared::default() });
+        sync_writer(&mut s);
+        let sp0 = s.writer.as_ref().unwrap().doc.first_editable_path().unwrap();
+        s.writer.as_mut().unwrap().focus_block(sp0.clone(), (0, 0), true);
+        s.writer.as_mut().unwrap().edits.get_mut(&sp0).unwrap().text = "OneTwo".into();
+        s.writer.as_mut().unwrap().edits.get_mut(&sp0).unwrap().set_selection(3, 3);
+        let before_n = s.writer.as_ref().unwrap().doc.blocks.len();
+        assert!(writer_key(&mut s, &plain(Key::Enter)), "editable shared doc must handle Enter");
+        assert_eq!(s.writer.as_ref().unwrap().doc.blocks.len(), before_n + 1);
+        s.find = Some(TextEdit::new(""));
+        assert!(writer_key(&mut s, &plain(Key::Enter)), "focused Writer block still handles keys with Find open");
+
+        // M1: control character stripped by XML sanitizer resyncs TextEdit so flush_writer_edit succeeds.
+        let mut s = sample("welcome");
+        s.cache.insert("ctrl".into(), Page { name: "ctrl".into(), kind: "fodt".into(), body: writer::BLANK_FODT.into(), rev: 1 });
+        s.names.push("ctrl".into());
+        s.open = Some(s.cache["ctrl"].clone());
+        sync_writer(&mut s);
+        let cp0 = s.writer.as_ref().unwrap().doc.first_editable_path().unwrap();
+        s.writer.as_mut().unwrap().focus_block(cp0.clone(), (0, 0), true);
+        s.writer.as_mut().unwrap().edits.get_mut(&cp0).unwrap().text = "ab\x0ccd".into();
+        s.writer.as_mut().unwrap().edits.get_mut(&cp0).unwrap().set_selection(5, 5);
+        writer_on_text_change(&mut s, &cp0, &mut tx);
+        assert_eq!(s.writer.as_ref().unwrap().edits.get(&cp0).unwrap().text, "abcd");
+        assert!(s.writer.as_ref().unwrap().has_unsynced_edit().is_none());
+        assert!(flush_writer_edit(&mut s), "flushing after control-char paste must not wedge");
+
+        // M2: unfocused Shift+Tab on a list item does not outdent it.
+        let writer::BlockPath::Top(ci) = cp0 else { panic!("expected top") };
+        writer_mutate(&mut s, |doc, _| {
+            let np = doc.toggle_top_list(ci, "bullet").unwrap();
+            (true, Some(np))
+        });
+        for e in s.writer.as_mut().unwrap().edits.values_mut() {
+            e.focused = false;
+        }
+        let shift_tab = KeyEvent { key: Key::Tab, mods: rune::Mods { shift: true, ..Default::default() } };
+        assert!(!writer_key(&mut s, &shift_tab), "unfocused Shift+Tab must not mutate list");
+
+        // M3: pending bold toggled at offset 4 does NOT apply after caret moves to offset 0.
+        let mut s = sample("welcome");
+        s.cache.insert("pm".into(), Page { name: "pm".into(), kind: "fodt".into(), body: writer::BLANK_FODT.into(), rev: 1 });
+        s.names.push("pm".into());
+        s.open = Some(s.cache["pm"].clone());
+        sync_writer(&mut s);
+        let mp0 = s.writer.as_ref().unwrap().doc.first_editable_path().unwrap();
+        s.writer.as_mut().unwrap().focus_block(mp0.clone(), (0, 0), true);
+        s.writer.as_mut().unwrap().edits.get_mut(&mp0).unwrap().text = "abcd".into();
+        s.writer.as_mut().unwrap().edits.get_mut(&mp0).unwrap().set_selection(4, 4);
+        writer_on_text_change(&mut s, &mp0, &mut tx);
+        assert!(writer_key(&mut s, &cmd('b')));
+        // Move caret to 0 and insert "X" there.
+        s.writer.as_mut().unwrap().edits.get_mut(&mp0).unwrap().text = "Xabcd".into();
+        s.writer.as_mut().unwrap().edits.get_mut(&mp0).unwrap().set_selection(1, 1);
+        writer_on_text_change(&mut s, &mp0, &mut tx);
+        let Some(writer::Block::Paragraph { inlines, .. }) = s.writer.as_ref().unwrap().doc.block_at(&mp0) else { panic!("expected paragraph") };
+        assert!(inlines.iter().all(|i| !matches!(i, writer::Inline::Text { marks, .. } if marks.strong.is_some())), "moved caret must clear stale pending marks");
+
+        // M4: light shading in dark mode gets dark legible ink via writer_contrast_ink.
+        let light_fill = rune::color::hex("#eeeeee").unwrap();
+        let dark_mode_text = rune::color::hex("#e8eaed").unwrap();
+        let chosen = writer_contrast_ink(None, dark_mode_text, light_fill);
+        assert!(writer_contrast_ratio(chosen, light_fill) >= 4.5, "shaded light block in dark mode must get dark ink");
+
+        // M5: merge_with_prev on sole paragraph after OpaqueBlock returns None and keeps paragraph.
+        let mut doc = writer::parse_fodt(writer::BLANK_FODT).unwrap();
+        doc.blocks.insert(0, writer::Block::OpaqueBlock { src: None, name: "text:p".into(), label: "x".into(), raw: "<draw:frame/>".into() });
+        let sole = doc.first_editable_path().unwrap();
+        let count_before = doc.blocks.len();
+        assert!(doc.merge_with_prev(&sole).is_none());
+        assert_eq!(doc.blocks.len(), count_before, "failed merge_with_prev must not delete sole paragraph");
+
+        // M6: continuous typing still flushes after WRITER_SAVE_MAX_WAIT (5s).
+        s.writer.as_mut().unwrap().dirty = true;
+        s.writer.as_mut().unwrap().dirty_since = 0.0;
+        s.writer.as_mut().unwrap().save_at = 0.0;
+        poll(&mut s, 100.0, &mut tx);
+        for step in 1..=7 {
+            s.writer.as_mut().unwrap().save_at = 0.0;
+            poll(&mut s, 100.0 + step as f64 * 0.6, &mut tx);
+        }
+        poll(&mut s, 105.1, &mut tx);
+        assert!(!s.writer.as_ref().unwrap().dirty, "continuous typing must flush at max-wait cap");
+
+        // L1: Enter with selection deletes selected range before splitting.
+        s.writer.as_mut().unwrap().focus_block(mp0.clone(), (1, 4), true);
+        assert!(writer_key(&mut s, &plain(Key::Enter)));
+        let Some(writer::Block::Paragraph { inlines, .. }) = s.writer.as_ref().unwrap().doc.block_at(&mp0) else { panic!("expected paragraph") };
+        assert_eq!(writer::inlines_text(inlines), "X");
+        let writer::BlockPath::Top(mi) = mp0 else { panic!("expected top") };
+        let Some(writer::Block::Paragraph { inlines: right, .. }) = s.writer.as_ref().unwrap().doc.block_at(&writer::BlockPath::Top(mi + 1)) else { panic!("expected second paragraph") };
+        assert_eq!(writer::inlines_text(right), "d");
+
+        // L5: monospace family detection rejects Arial Unicode MS and Monotype Corsiva.
+        assert!(!writer::is_mono_family("Arial Unicode MS"));
+        assert!(!writer::is_mono_family("Monotype Corsiva"));
+        assert!(writer::is_mono_family("JetBrains Mono"));
+        assert!(writer::is_mono_family("'Courier New', monospace"));
     }
 
     #[test]
