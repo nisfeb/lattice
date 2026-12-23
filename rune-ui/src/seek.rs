@@ -236,7 +236,7 @@ pub fn make(s: &mut App) {
             return;
         }
     }
-    s.prompt = Some(Prompt::New(TextEdit::new(text)));
+    s.prompt = Some(Prompt::New(newpage::NewPage::new(&text, String::new(), "md").into()));
     confirm(s);
 }
 

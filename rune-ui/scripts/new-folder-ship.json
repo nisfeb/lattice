@@ -1,6 +1,5 @@
 {"events": [
-  {"t": 3.0, "type": "tap", "key": "new-doc"},
-  {"t": 3.5, "type": "tap", "key": "new-doc-menu-item12"},
+  {"t": 3.5, "type": "tap", "key": "new-folder"},
   {"t": 4.0, "type": "type", "text": "Ship Plans/Year Two"},
   {"t": 5.0, "type": "key", "name": "Enter"},
   {"t": 14.0, "type": "key", "name": "n", "cmd": true},
