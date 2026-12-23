@@ -25,6 +25,7 @@ mod inturn;
 mod listedit;
 mod local;
 mod mounts;
+mod names;
 mod notify;
 mod funcs;
 mod head;
@@ -1537,7 +1538,7 @@ impl Tab {
     }
 
     /// Display label for a parked tab in a split group's strip.
-    fn label(&self, dnames: &HashMap<String, String>) -> String {
+    fn label(&self, s: &App) -> String {
         match &self.kind {
             TabKind::Explorer(et) => et.view.as_ref().map_or_else(|| "Explorer".to_owned(), explorer::View::title),
             TabKind::Browser(bt) => match bt.open.as_ref() {
@@ -1545,7 +1546,7 @@ impl Tab {
                 None => "Browser".to_owned(),
             },
             TabKind::Know => self.know().map_or_else(|| "Knowledge".to_owned(), |k| k.rsplit('/').next().unwrap_or(k).to_owned()),
-            TabKind::Page => self.page().map_or_else(String::new, |page| dnames.get(page).cloned().unwrap_or_else(|| page.rsplit('/').next().unwrap_or(page).to_owned())),
+            TabKind::Page => self.page().map_or_else(String::new, |page| page_shown_as(s, page).title),
         }
     }
 }
@@ -1568,6 +1569,39 @@ fn display_path(dnames: &HashMap<String, String>, path: &str) -> String {
         out.push_str(dnames.get(&cur).map_or(*seg, String::as_str));
     }
     out
+}
+
+/// What one of this ship's pages is called on the screen, with the folder it is in. For showing only.
+fn page_shown_as(s: &App, path: &str) -> names::Shown {
+    let cache = if s.memory { &s.other.2 } else { &s.cache };
+    let mut shown = names::shown(path, &s.dnames, cache.get(path).map(|p| (p.body.as_str(), p.kind.as_str())), names::this_year());
+    // a page just started has a name the ship has not kept yet
+    if !s.dnames.contains_key(path)
+        && let Some(rn) = s.start_rn.as_ref().filter(|r| r.name == path && !r.dname.is_empty())
+    {
+        shown.title.clone_from(&rn.dname);
+    }
+    shown
+}
+
+/// A name and its folder on a row: side by side, or one under the other on a
+/// phone. When there is no room for both it is the folder that is cut.
+fn name_cells(shown: &names::Shown, size: rune::TextStyle, color: rune::Color, mobile: bool, k: &Kit) -> El {
+    let name = text(shown.title.clone()).font(size).color(color).truncate().min_w(0.0);
+    if shown.folder.is_empty() {
+        return row().grow(1.0).min_w(0.0).center_y().child(name);
+    }
+    let folder = text(shown.folder.clone()).font(k.ty.small).color(k.c.text_muted).truncate().min_w(0.0);
+    if mobile {
+        return col().grow(1.0).min_w(0.0).child(name).child(folder);
+    }
+    // the folder starts from no width at all and takes what the name leaves
+    row().grow(1.0).min_w(0.0).gap(8.0).center_y().child(name).child(folder.w(0.0).grow(1.0).align(rune::Align::End))
+}
+
+/// Whether a folder can stand before a name in `room`. With less than a few letters of room it is left out.
+fn crumb_fits(name: &str, room: f32, style: rune::TextStyle) -> bool {
+    room - rune::text::measure(name, &[], style, None).0 >= 48.0
 }
 
 /// Whether applying `rn` to `path` leaves every segment's display name unchanged.
@@ -1959,6 +1993,8 @@ struct ShipSession {
     url: TextEdit,
     code: TextEdit,
     login_err: String,
+    /// The error whose own words are shown under what was made of it: the status bar's note, or the sign-in's.
+    note_details: String,
     /// The ship answered a read as not signed in: the session lapsed.
     lapsed: bool,
     login_req: Latest<Result<Conn, String>>,
@@ -2619,6 +2655,7 @@ impl Default for ShipSession {
             url,
             code: TextEdit::new("").secure(),
             login_err: String::new(),
+            note_details: String::new(),
             lapsed: false,
             login_req: Latest::default(),
             prompt: None,
@@ -3221,8 +3258,8 @@ fn graft_shared(s: &mut App, was: &[(String, bool)]) {
     if s.memory || s.files.contains(swm::ROOT) || s.shared.is_empty() {
         return;
     }
-    let (list, folds, m) = (&s.session.shared, &s.session.folds, &mut s.session.files);
-    let open = |id: &str, unless: bool| was.iter().find(|(x, _)| x == id).map_or(unless, |(_, o)| *o);
+    let (list, folds, turned, m) = (&s.session.shared, &s.session.folds, &s.session.prefs.pages_turned, &mut s.session.files);
+    let open = |id: &str| was.iter().find(|(x, _)| x == id).map_or_else(|| kept_open(turned, false, id), |(_, o)| *o);
     let node = |name: &str, path: &str, dir: bool| FileNode { name: name.to_owned(), path: path.to_owned(), dir, data: None };
     m.insert(None, swm::ROOT, node(swm::LABEL, swm::ROOT, true));
     for (host, entries) in swm::hosts(list) {
@@ -3239,12 +3276,12 @@ fn graft_shared(s: &mut App, was: &[(String, bool)]) {
                     let label = if sh.know() { p.key.trim_start_matches('/').to_owned() } else { swm::page_label(&p.key, &p.title) };
                     m.insert(Some(id.as_str()), pid.clone(), node(&label, &pid, false));
                 }
-                m.set_expanded(&id, open(&id, false));
+                m.set_expanded(&id, open(&id));
             }
         }
-        m.set_expanded(&hid, open(&hid, true));
+        m.set_expanded(&hid, open(&hid));
     }
-    m.set_expanded(swm::ROOT, open(swm::ROOT, true));
+    m.set_expanded(swm::ROOT, open(swm::ROOT));
 }
 
 /// Puts followed folders at the foot of the pages' tree, after shared with me,
@@ -3253,8 +3290,8 @@ fn graft_following(s: &mut App, was: &[(String, bool)]) {
     if s.memory || s.files.contains(follow::ROOT) || s.following.is_empty() {
         return;
     }
-    let (list, m) = (&s.session.following, &mut s.session.files);
-    let open = |id: &str, unless: bool| was.iter().find(|(x, _)| x == id).map_or(unless, |(_, o)| *o);
+    let (list, turned, m) = (&s.session.following, &s.session.prefs.pages_turned, &mut s.session.files);
+    let open = |id: &str| was.iter().find(|(x, _)| x == id).map_or_else(|| kept_open(turned, false, id), |(_, o)| *o);
     let node = |name: &str, path: &str, dir: bool| FileNode { name: name.to_owned(), path: path.to_owned(), dir, data: None };
     m.insert(None, follow::ROOT, node(follow::LABEL, follow::ROOT, true));
     for f in follow::sorted(list) {
@@ -3264,15 +3301,15 @@ fn graft_following(s: &mut App, was: &[(String, bool)]) {
             let pid = follow::page_id(f, &p.key);
             m.insert(Some(did.as_str()), pid.clone(), node(&follow::page_label(f, p), &pid, false));
         }
-        m.set_expanded(&did, open(&did, false));
+        m.set_expanded(&did, open(&did));
     }
-    m.set_expanded(follow::ROOT, open(follow::ROOT, true));
+    m.set_expanded(follow::ROOT, open(follow::ROOT));
 }
 
 /// Refreshes `s.following` from `s.anon_follows` (used in shipless/anonymous mode).
 fn sync_anon_following(s: &mut App) {
     s.following = s.anon_follows.iter().map(anon::AnonFollow::to_fold).collect();
-    redraw_tree(s, false);
+    redraw_tree(s);
 }
 
 /// Triggers a background engine check of all anonymous followed folders.
@@ -3416,7 +3453,7 @@ fn open_following(s: &mut App, id: &str, new_tab_wanted: bool) {
     let Some(p) = page else { return };
     s.global.mobile_drawer = None;
     if follow::mark_seen_local(&mut s.following, &f.host, &f.path, &p.key) {
-        redraw_tree(s, false);
+        redraw_tree(s);
         if let Some(c) = s.conn.clone() {
             let (host, path, key) = (f.host.clone(), f.path.clone(), p.key.clone());
             spawn(move || drop(c.folder_seen(&host, &path, &key)));
@@ -3460,7 +3497,7 @@ fn follow_set(s: &mut App, host: String, path: String, follow_it: bool) {
     let Some(c) = s.conn.clone() else { return };
     if !follow_it {
         s.following.retain(|x| !(x.host == host && x.path == path));
-        redraw_tree(s, false);
+        redraw_tree(s);
     }
     let label = format!("{host}{path}");
     s.follow_act_req.request((c, host, path, follow_it, label), |(c, host, path, follow_it, label)| {
@@ -3854,12 +3891,51 @@ fn forget_shared(s: &mut App, sh: Shared) {
         }),
         None => {
             s.shared.retain(|x| *x != sh);
-            redraw_tree(s, false);
+            redraw_tree(s);
         }
     }
 }
 
-fn files_of(nodes: Vec<Node>, keep: &Files, desc: bool) -> Files {
+/// Whether a folder of the tree starts open. A folder shared whole, or one
+/// followed, is shut until it is opened, and so is every folder of memories.
+fn starts_open(memory: bool, id: &str) -> bool {
+    let under = |root: &str| id.strip_prefix(root).and_then(|r| r.strip_prefix('/'));
+    !memory && under(follow::ROOT).is_none() && under(swm::ROOT).is_none_or(|r| !r.contains('/'))
+}
+
+/// Whether a folder stands open by what was kept of it.
+fn kept_open(turned: &std::collections::BTreeSet<String>, memory: bool, id: &str) -> bool {
+    starts_open(memory, id) != turned.contains(id)
+}
+
+/// Notes in the preferences which folders were folded or opened, both halves,
+/// and says whether any was. A folder that has no row now keeps what was noted:
+/// a read of the tree can be partial, and a shared one comes later than the pages.
+fn note_folds(s: &mut App) -> bool {
+    fn walk(m: &Files, at: Option<&str>, memory: bool, turned: &mut std::collections::BTreeSet<String>) -> bool {
+        // a filter opens the folders over its matches for as long as it is there
+        if m.is_filtering() {
+            return false;
+        }
+        let mut changed = false;
+        for id in m.children(at).filter(|id| m.has_children(id)) {
+            changed |= if m.is_expanded(id) == starts_open(memory, id) {
+                turned.remove(id)
+            } else if turned.contains(id) {
+                false
+            } else {
+                turned.insert(id.to_owned())
+            };
+            changed |= walk(m, Some(id), memory, turned);
+        }
+        changed
+    }
+    let sess = &mut s.session;
+    let (pages, knows) = if sess.memory { (&sess.other.0, &sess.files) } else { (&sess.files, &sess.other.0) };
+    walk(pages, None, false, &mut sess.prefs.pages_turned) | walk(knows, None, true, &mut sess.prefs.know_turned)
+}
+
+fn files_of(nodes: Vec<Node>, keep: &Files, desc: bool, open_first: impl Fn(&str) -> bool) -> Files {
     let shown: Vec<(String, String)> = nodes.iter().filter(|n| !n.dname.is_empty()).map(|n| (n.path.clone(), n.dname.clone())).collect();
     // a folder with no page in it is a row too
     let dirs: Vec<String> = nodes.iter().filter(|n| !n.page).map(|n| n.path.clone()).collect();
@@ -3868,7 +3944,7 @@ fn files_of(nodes: Vec<Node>, keep: &Files, desc: bool) -> Files {
     let open: Vec<String> = pages
         .iter()
         .flat_map(|n| n.path.match_indices('/').map(|(i, _)| n.path[..i].to_owned()))
-        .filter(|d| keep.is_expanded(d))
+        .filter(|d| if keep.contains(d) { keep.is_expanded(d) } else { open_first(d) })
         .collect();
     let mut m = FileTree::new().build(pages.into_iter().map(|n| (n.path.clone(), n)));
     let mut added = false;
@@ -3914,14 +3990,13 @@ fn browse_sample(s: &mut App) {
         let kind = |b: &str| if b.starts_with('{') { "geojson" } else if b.starts_with("<?xml") { "fods" } else { "md" };
         s.cache = SAMPLE.iter().map(|(p, b)| ((*p).to_owned(), Page { name: (*p).into(), body: (*b).into(), kind: kind(b).into(), rev: 1 })).collect();
         s.names = SAMPLE.iter().map(|(p, _)| (*p).to_owned()).collect();
-        s.files = files_of(sample_nodes(), &Files::default(), s.prefs.sort_desc);
-        s.files.expand_all();
+        s.files = files_of(sample_nodes(), &Files::default(), s.prefs.sort_desc, |_| true);
         s.note = "sample pages, kept only while the window is open".into();
         // a page another ship shared, to open from the list
         s.shared = vec![Shared { host: "~sampel-palnet".into(), path: "/apps/shell/desks/lattice.desk/desk/data/lattice.lattice_app/page/plans/trip/code".into(), mode: "edit".into(), when: "~2026.11.16..18.5.0".into(), ..Shared::default() }];
         // and one shared read-only, whose host can be asked for more
         s.shared.push(Shared { host: "~sampel-palnet".into(), path: "/apps/shell/desks/lattice.desk/desk/data/lattice.lattice_app/page/plans/budget/code".into(), mode: "read".into(), when: "~2026.11.16..8.0.0".into(), ..Shared::default() });
-        redraw_tree(s, true);
+        redraw_tree(s);
         s.held = vec![Comment { page: "welcome".into(), id: "0v1.sample".into(), author: "~doznec-salfun-naptul-habrys--todlux-mosmep-linsub-binzod".into(), when: "~2026.11.17..9.30.0".into(), body: "Held until you say yes.".into() }];
         s.notices = vec![
             Notice { id: "0v1.note".into(), kind: "comment".into(), when: "~2026.11.17..9.31.0".into(), who: "~sampel-palnet".into(), host: "~zod".into(), place: "notes/today".into(), body: "A good day by the sound of it.".into(), ..Notice::default() },
@@ -3933,8 +4008,7 @@ fn browse_sample(s: &mut App) {
         let knows = [("feedback/short-answers", "Keep answers short.\n\n**Why:** long ones are not read.\n"), ("project/lattice/rune", "An experimental native client, drawn with Rune.\n")];
         s.other.1 = knows.iter().map(|(k, _)| (*k).to_owned()).collect();
         s.other.2 = knows.iter().map(|(k, b)| ((*k).to_owned(), Page { name: (*k).into(), body: (*b).into(), kind: "md".into(), rev: 0 })).collect();
-        s.other.0 = files_of(s.other.1.iter().map(|p| Node { path: p.clone(), page: true, kind: "md".into(), rev: 0, body: None, ..Node::default() }).collect(), &Files::default(), s.prefs.sort_desc);
-        s.other.0.expand_all();
+        s.other.0 = files_of(s.other.1.iter().map(|p| Node { path: p.clone(), page: true, kind: "md".into(), rev: 0, body: None, ..Node::default() }).collect(), &Files::default(), s.prefs.sort_desc, |_| true);
         s.know_meta.insert("feedback/short-answers".into(), (vec!["style".into()], "~2026.11.17..9.30.0".into()));
     }
 }
@@ -4090,7 +4164,7 @@ fn take_knows(s: &mut App, knows: Vec<Know>) {
     s.know_meta = knows.iter().map(|k| (name(k), (k.tags.clone(), k.updated.clone()))).collect();
     s.cache = knows.iter().map(|k| (name(k), Page { name: name(k), body: k.body.clone(), kind: "md".into(), rev: 0 })).collect();
     let nodes = s.names.iter().map(|p| Node { path: p.clone(), page: true, kind: "md".into(), rev: 0, body: None, ..Node::default() }).collect();
-    s.files = files_of(nodes, &s.files, s.prefs.sort_desc);
+    s.files = files_of(nodes, &s.files, s.prefs.sort_desc, |d| kept_open(if s.memory { &s.prefs.know_turned } else { &s.prefs.pages_turned }, s.memory, d));
     if s.over == Some(Over::Search) {
         run_search(s);
     }
@@ -5105,7 +5179,7 @@ fn begin_optimistic_delete(s: &mut App, name: &str, memory: bool, was_page: bool
         pd.folder = s.folder.take();
     }
     s.note = "deleted".into();
-    redraw_tree(s, false);
+    redraw_tree(s);
     if memory {
         refilter(s);
     }
@@ -5213,7 +5287,7 @@ fn rollback_optimistic_delete(s: &mut App, id: u64) -> Option<bool> {
             s.folder = Some(f);
         }
     }
-    redraw_tree(s, false);
+    redraw_tree(s);
     if pd.memory {
         refilter(s);
     }
@@ -5426,7 +5500,7 @@ fn applied(s: &mut App, op: Op) {
             remap_moved_views(s, &a, &b, was_folder, rev);
             s.note = "renamed".into();
             if (single_page && rev.is_some() || (!was_folder && s.memory)) && s.moved_wait.is_none() {
-                redraw_tree(s, false);
+                redraw_tree(s);
                 return;
             }
         }
@@ -5634,7 +5708,7 @@ fn applied(s: &mut App, op: Op) {
                 s.names.push(name.clone());
             }
             s.cache.insert(name, page);
-            redraw_tree(s, false);
+            redraw_tree(s);
             s.resync = true;
             return;
         }
@@ -5841,7 +5915,7 @@ fn applied(s: &mut App, op: Op) {
                 s.folder = None;
             }
             s.note = "deleted".into();
-            redraw_tree(s, false);
+            redraw_tree(s);
             return;
         }
     }
@@ -5851,7 +5925,7 @@ fn applied(s: &mut App, op: Op) {
 /// Draws the tree again from what is held here, with no ship asked: the
 /// pages and folders known, and shared with me at its foot. `all` opens
 /// every folder, as a tree first drawn with no ship is. Otherwise each stays as it was.
-fn redraw_tree(s: &mut App, all: bool) {
+fn redraw_tree(s: &mut App) {
     let mut nodes: Vec<Node> = s.names.iter().map(|p| Node { path: p.clone(), page: true, kind: s.cache.get(p).map_or_else(|| "md".into(), |c| c.kind.clone()), rev: 1, dname: s.dnames.get(p).cloned().unwrap_or_default(), ..Node::default() }).collect();
     // the folders that were given a name to show
     nodes.extend(s.dnames.iter().filter(|(p, _)| !s.names.contains(p)).map(|(p, d)| Node { path: p.clone(), dname: d.clone(), ..Node::default() }));
@@ -5859,12 +5933,9 @@ fn redraw_tree(s: &mut App, all: bool) {
         nodes.extend(s.dirs.iter().filter(|d| !s.dnames.contains_key(*d)).map(|d| Node { path: d.clone(), ..Node::default() }));
     }
     let shut = shared_shut(s);
-    s.files = files_of(nodes, &s.files, s.prefs.sort_desc);
+    s.files = files_of(nodes, &s.files, s.prefs.sort_desc, |d| kept_open(if s.memory { &s.prefs.know_turned } else { &s.prefs.pages_turned }, s.memory, d));
     if s.over == Some(Over::Search) {
         run_search(s);
-    }
-    if all {
-        s.files.expand_all();
     }
     graft_shared(s, &shut);
     graft_following(s, &shut);
@@ -5880,7 +5951,7 @@ fn redraw_tree(s: &mut App, all: bool) {
 /// booted, then read again from the ship when online.
 fn refresh_tree(s: &mut App) {
     if !s.files.is_empty() {
-        redraw_tree(s, false);
+        redraw_tree(s);
     }
     if s.conn.is_some() && s.memory {
         load_know(s);
@@ -5888,7 +5959,7 @@ fn refresh_tree(s: &mut App) {
         load_tree(s);
     } else {
         if s.files.is_empty() {
-            redraw_tree(s, true);
+            redraw_tree(s);
         }
         // sample pages have no tree to wait for: what was just made is shown now
         if let Some(name) = s.land.take() {
@@ -6746,7 +6817,7 @@ fn save_view_part(s: &mut App) {
                 s.names.push(out_name.clone());
             }
             s.cache.insert(out_name.clone(), page);
-            redraw_tree(s, false);
+            redraw_tree(s);
             s.note = format!("saved the view as {out_name}");
         }
     }
@@ -14109,14 +14180,13 @@ fn links_view(s: &App, k: &Kit, back: bool) -> El {
     let Some(p) = &s.open else {
         return col().key("links").w_full().padding(12.0).child(text("Open a page to see its links.").font(k.ty.small).color(c.text_muted).wrap());
     };
+    let mobile = is_mobile_width(s.global.viewport_w);
     let line = |name: &str, key: String, ghost: bool, target_kind: Option<bool>| {
         let to = name.to_owned();
-        let shown = if target_kind == Some(true) || (target_kind.is_none() && (s.memory && s.names.iter().any(|m| m == name) || !s.memory && s.other.1.iter().any(|m| m == name))) {
-            name.to_owned()
-        } else {
-            display_path(&s.dnames, name)
-        };
-        let label = if ghost { format!("{shown}  (not written)") } else { shown };
+        let memory = target_kind == Some(true) || (target_kind.is_none() && (s.memory && s.names.iter().any(|m| m == name) || !s.memory && s.other.1.iter().any(|m| m == name)));
+        // a memory goes by its whole key, and what is not written yet by what the link says
+        let shown = if memory || ghost { names::Shown { title: name.to_owned(), folder: String::new() } } else { page_shown_as(s, name.trim_matches('/')) };
+        let label = if ghost { format!("{name}  (not written)") } else { shown.said() };
         row()
             .key(key)
             .role("button")
@@ -14124,7 +14194,7 @@ fn links_view(s: &App, k: &Kit, back: bool) -> El {
             .help_when_truncated(label.clone())
             .w_full()
             .min_w(0.0)
-            .h(26.0)
+            .h(if mobile && !shown.folder.is_empty() { 44.0 } else { 26.0 })
             .px(6.0)
             .center_y()
             .radius(k.radius.sm)
@@ -14138,7 +14208,7 @@ fn links_view(s: &App, k: &Kit, back: bool) -> El {
                     tx.focus_when_shown(FIELD, false);
                 }
             })
-            .child(text(label).font(k.ty.small).color(if ghost { c.text_faint } else { c.text_base }).truncate().grow(1.0).min_w(0.0))
+            .child(if ghost { text(label).font(k.ty.small).color(c.text_faint).truncate().grow(1.0).min_w(0.0) } else { name_cells(&shown, k.ty.small, c.text_base, mobile, k) })
     };
     // one tab for the links that come here and one for those that go out, as on the web
     let list = if back {
@@ -14469,12 +14539,26 @@ fn status_bar(s: &App, k: &Kit, busy: bool) -> El {
     // said even when there is nothing: the bar keeps its height, and the page does not jump as notes come and go
     let raw_said = bar.said.unwrap_or_default();
     let shown_said = status::humanize_note(&raw_said);
-    let mut note_el = text(shown_said.clone()).key("note").font(k.ty.small).color(c.text_muted).truncate().grow(1.0).min_w(0.0);
-    if shown_said != raw_said && !raw_said.is_empty() {
-        note_el = note_el.help(raw_said);
+    let mut note_el = text(shown_said.clone()).key("note").font(k.ty.small).color(c.text_muted).truncate().min_w(0.0);
+    // what the ship or the socket really said is a press away, by mouse, finger or keys
+    let translated = shown_said != raw_said;
+    let open = translated && s.note_details == raw_said;
+    // `grow` starts it from no width, so beside Details, which stands right after it, it keeps its own
+    if !translated {
+        note_el = note_el.grow(1.0);
     }
     out = out.child(note_el);
-    out.children(issue.map(err_badge)).children(job_badge).children(bar.offline.map(|b| badge(b, "offline"))).children(bar.waiting.map(|b| badge(b, "waiting-saves"))).children(paused_badge)
+    if translated {
+        out = out.child(details_toggle(s, k, &raw_said)).child(el().grow(1.0));
+    }
+    let bar_row = out.children(issue.map(err_badge)).children(job_badge).children(bar.offline.map(|b| badge(b, "offline"))).children(bar.waiting.map(|b| badge(b, "waiting-saves"))).children(paused_badge);
+    if !open {
+        return bar_row;
+    }
+    col()
+        .w_full()
+        .child(el().w_full().px(10.0).pb(4.0).child(details_text(k, &raw_said)))
+        .child(bar_row)
 }
 
 /// Memory details panel in the right pane (`rpane::Tab::Page`): author, source, created/verified/updated dates, tags, and sharing.
@@ -16502,6 +16586,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     // a formula was set since the last look: the pages that drew its source build again (`math::version`)
     let mut changed = s.global.math.changed();
     s.map_clock = clock;
+    if note_folds(s) {
+        save_prefs(s);
+    }
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(probe) = api::web::take_session_probe() {
@@ -16993,7 +17080,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             Ok(list) => {
                 s.shared = list;
                 sync_remote_mode(s);
-                redraw_tree(s, false);
+                redraw_tree(s);
                 load_folds(s);
             }
             Err(e) => s.note = format!("shared with me: {e}"),
@@ -17002,13 +17089,13 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if let Some(read) = s.folds_req.take() {
         changed = true;
         s.folds = read.into_iter().collect();
-        redraw_tree(s, false);
+        redraw_tree(s);
     }
     if let Some(r) = s.following_req.take() {
         changed = true;
         if let Ok(list) = r {
             s.following = list;
-            redraw_tree(s, false);
+            redraw_tree(s);
         }
     }
     if let Some(r) = s.follow_act_req.take() {
@@ -17948,14 +18035,11 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 let shut = shared_shut(s);
                 // whether the page in front had a row before this read: one just made or moved has none yet
                 let had = s.open.as_ref().is_some_and(|p| s.files.contains(&p.name));
-                s.files = files_of(nodes, &s.files, s.prefs.sort_desc);
+                s.files = files_of(nodes, &s.files, s.prefs.sort_desc, |d| kept_open(&s.prefs.pages_turned, false, d));
                 graft_shared(s, &shut);
     graft_following(s, &shut);
                 if s.over == Some(Over::Search) {
                     run_search(s);
-                }
-                if first {
-                    s.files.expand_all();
                 }
                 // what was just made is gone to at this read or not at all: kept for a later one, it would pull the window there long after
                 let land = s.land.take();
@@ -17987,7 +18071,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 // only marked: a folder the reader folded stays folded through every read of the tree
                 let sess = &mut s.session;
                 if let Some(p) = sess.open.as_ref().filter(|_| !away) {
-                    if !had {
+                    if !had && !first {
                         sess.files.expand_to(&p.name);
                     }
                     sess.files.select(&p.name);
@@ -18914,8 +18998,8 @@ fn switcher(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .w_full();
     let mut rows = col().key("jump-rows").w_full().gap(2.0);
     for (i, (name, line)) in hits.iter().enumerate() {
-        let shown = if s.memory { name.clone() } else { display_path(&s.dnames, name) };
-        let (dir, leaf) = shown.rsplit_once('/').map_or(("", shown.as_str()), |(d, l)| (d, l));
+        // a memory goes by its whole key
+        let shown = if s.memory { names::Shown { title: name.clone(), folder: String::new() } } else { page_shown_as(s, name) };
         let kind = s.files.get(name.as_str()).and_then(|n| n.data.as_ref()).map_or("md", |d| d.kind.as_str());
         let (ic, ic_col) = if s.memory { (&head::KNOW, k.c.text_accent) } else { head::kind_icon_color(kind) };
         let pick = name.clone();
@@ -18923,7 +19007,7 @@ fn switcher(s: &App, k: &Kit, layer: &mut Vec<El>) {
             .key(format!("jump:{name}"))
             .w_full()
             .min_w(0.0)
-            .h(if mobile { 36.0 } else { 30.0 })
+            .h(if mobile { 44.0 } else { 30.0 })
             .px(10.0)
             .gap(8.0)
             .center_y()
@@ -18938,8 +19022,7 @@ fn switcher(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 }
             })
             .child(rune::icon(ic, 14.0).color(ic_col).a11y_hidden())
-            .child(text(leaf.to_owned()).font(k.ty.ui).color(k.c.text_base).truncate().min_w(0.0).shrink())
-            .child(text(dir.to_owned()).font(k.ty.small).color(k.c.text_faint).truncate().min_w(0.0).shrink());
+            .child(name_cells(&shown, k.ty.ui, k.c.text_base, mobile, k));
         if let Some(line) = line {
             r = r.child(text(line.clone()).font(k.ty.small).color(k.c.text_muted).truncate().grow(1.0).min_w(0.0));
         }
@@ -20117,7 +20200,7 @@ fn split_view(d: usize, s: &App, k: &Kit) -> El {
         _ => drag::<3>,
     };
     let labels: Vec<String> = group.tabs.iter().map(|tab| {
-        let base = tab.label(&s.dnames);
+        let base = tab.label(s);
         if tab.pinned { format!("\u{1f4cc} {base}") } else { base }
     }).collect();
     let ids: Vec<String> = (0..group.tabs.len()).map(|i| format!("g{d}-{i}")).collect();
@@ -20650,6 +20733,15 @@ fn tab_is_dirty(s: &App, i: usize) -> bool {
         })
 }
 
+/// A line of the page menu. The one that copies the page's path shows it.
+fn page_menu_item(s: &App, id: &str, label: &str) -> MenuItem {
+    let item = MenuItem::new(label);
+    match s.open.as_ref().filter(|_| id == "copy-name") {
+        Some(p) => item.description(p.name.clone()),
+        None => item,
+    }
+}
+
 /// What a tab is called: its page/memory's last name, browser page, explorer path, or that it is empty.
 fn tab_label(s: &App, i: usize) -> String {
     let base = if i == s.tab && s.exploring {
@@ -20669,23 +20761,11 @@ fn tab_label(s: &App, i: usize) -> String {
                 None => "Browser".to_owned(),
             },
             TabKind::Know => s.tabs[i].know().map_or_else(|| "Knowledge".to_owned(), |n| n.rsplit('/').next().unwrap_or(n).to_owned()),
-            TabKind::Page => s.tabs[i].page().map_or_else(|| "New tab".to_owned(), |n| {
-                s.dnames
-                    .get(n)
-                    .cloned()
-                    .or_else(|| s.start_rn.as_ref().filter(|r| r.name == n && !r.dname.is_empty()).map(|r| r.dname.clone()))
-                    .unwrap_or_else(|| n.rsplit('/').next().unwrap_or(n).to_owned())
-            }),
+            TabKind::Page => s.tabs[i].page().map_or_else(|| "New tab".to_owned(), |n| page_shown_as(s, n).title),
         }
     } else {
         let name = s.open.as_ref().filter(|_| s.remote.is_none()).map(|p| p.name.as_str());
-        name.map_or("New tab".to_owned(), |n| {
-            s.dnames
-                .get(n)
-                .cloned()
-                .or_else(|| s.start_rn.as_ref().filter(|r| r.name == n && !r.dname.is_empty()).map(|r| r.dname.clone()))
-                .unwrap_or_else(|| n.rsplit('/').next().unwrap_or(n).to_owned())
-        })
+        name.map_or_else(|| "New tab".to_owned(), |n| page_shown_as(s, n).title)
     };
     let mut out = String::new();
     if s.tabs.get(i).is_some_and(|t| t.pinned) {
@@ -23676,7 +23756,7 @@ fn ship_view(s: &App, st: &Settings, k: &Kit) -> El {
                 .child(Button::new("Cancel").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| connect_form(s, false, false)).build(k).key("ship-connect-cancel")),
         );
     if !s.login_err.is_empty() {
-        form = form.child(text(s.login_err.clone()).key("ship-connect-error").font(k.ty.small).color(c.danger.icon).wrap());
+        form = form.child(login_error(s, k, "ship-connect-error"));
     }
     v.child(form)
 }
@@ -24433,7 +24513,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("duplicate", "Duplicate this page"),
     ("send-ship", "Send this page to another ship"),
     ("copy-link", "Copy a link to this page"),
-    ("copy-name", "Copy this page's name"),
+    ("copy-name", "Copy this page's path"),
     ("download", "Download this page as a file"),
     ("export-odt", "Writer: export as .odt"),
     ("export-ods", "Spreadsheet: export as .ods"),
@@ -24663,7 +24743,7 @@ fn run_command(s: &mut App, id: &str, tx: &mut Tx) {
         "copy-name" => {
             if let Some(name) = s.open.as_ref().map(|p| p.name.clone()) {
                 tx.copy(name.clone());
-                s.note = format!("name copied: {name}");
+                s.note = format!("path copied: {name}");
             }
         }
         "map-base" => next_base(s),
@@ -24879,6 +24959,52 @@ fn offers_bar(s: &App, k: &Kit) -> Option<El> {
     Some(bar.child(text("Tab or Enter to complete, arrows to choose, Esc to dismiss").font(k.ty.small).color(c.text_faint).grow(1.0).min_w(0.0).truncate()))
 }
 
+/// The press that shows an error's own words, or puts them away.
+fn details_toggle(s: &App, k: &Kit, raw: &str) -> El {
+    let open = s.note_details == raw;
+    let said = if open { "Hide details" } else { "Details" };
+    let raw = raw.to_owned();
+    text(said)
+        .key("note-details-toggle")
+        .role("button")
+        .label(said)
+        .focusable(true)
+        .font(k.ty.text_xsmall_medium)
+        .color(k.c.text_accent)
+        .px(4.0)
+        .radius(k.radius.sm)
+        .hover(k.c.hover)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut App| s.note_details = if s.note_details == raw { String::new() } else { raw.clone() })
+}
+
+/// An error's own words, to be read and copied.
+fn details_text(k: &Kit, raw: &str) -> El {
+    text(raw.to_owned())
+        .key("note-details")
+        .font(k.ty.mono)
+        .color(k.c.text_muted)
+        .w_full()
+        .px(8.0)
+        .py(6.0)
+        .radius(k.radius.sm)
+        .fill(k.c.layer_02)
+        .wrap_anywhere()
+        .selectable(true)
+}
+
+/// Why the sign-in failed. What the socket said of an address that does not answer is behind Details.
+fn login_error(s: &App, k: &Kit, key: &'static str) -> El {
+    let said = |t: String| text(t).key(key).font(k.ty.small).color(k.c.danger.icon).wrap_anywhere();
+    let Some((url, _)) = s.login_err.split_once(" does not answer: ") else { return said(s.login_err.clone()) };
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(said(format!("{url} does not answer. Check the address, and that your node is running.")))
+        .child(row().child(details_toggle(s, k, &s.login_err)))
+        .children((s.note_details == s.login_err).then(|| details_text(k, &s.login_err)))
+}
+
 fn login_view(s: &App, k: &Kit, inset: f32) -> El {
     let c = &k.c;
     let busy = s.login_req.is_pending();
@@ -24915,7 +25041,7 @@ fn login_view(s: &App, k: &Kit, inset: f32) -> El {
                 .child(text("Run +code in your node's dojo to get your access code.").key("login-code-help").font(k.ty.small).color(c.text_muted).wrap()),
         );
     if !s.login_err.is_empty() {
-        card = card.child(text(s.login_err.clone()).key("login-error").font(k.ty.small).color(c.danger.icon).wrap_anywhere());
+        card = card.child(login_error(s, k, "login-error"));
     }
     let mut go = row().w_full().gap(8.0).center_y().child(Button::new(if busy { "Signing in\u{2026}" } else { "Sign in" }).variant(ButtonVariant::Contrast).disabled(busy).on_press(sign_in).build(k).grow(1.0).key("sign-in"));
     if busy {
@@ -26585,7 +26711,7 @@ fn trunc_button(label: impl Into<String>) -> Button {
 
 /// One comment in 4-part card order: header (sender + timestamp), context subtitle (page),
 /// message body, and bottom action bar (filled primary CTA, red-separated destructive button).
-fn comment_card(m: &Comment, k: &Kit, link: bool, held: bool, busy: bool) -> El {
+fn comment_card(s: &App, m: &Comment, k: &Kit, link: bool, held: bool, busy: bool) -> El {
     let c = &k.c;
     let (page, id, to) = (m.page.clone(), m.id.clone(), m.page.clone());
     let when = Rev::format_when(&m.when);
@@ -26614,7 +26740,7 @@ fn comment_card(m: &Comment, k: &Kit, link: bool, held: bool, busy: bool) -> El 
                 .center_y()
                 .child(text(prefix).font(k.ty.small).color(c.text_muted))
                 .child(
-                    trunc_button(m.page.clone())
+                    trunc_button(page_shown_as(s, &m.page).title)
                         .control_size(ControlSize::Small)
                         .variant(ButtonVariant::Ghost)
                         .on_press(move |s: &mut App| open_comment_page(s, &to))
@@ -26793,7 +26919,8 @@ fn activity_view(s: &App, k: &Kit, unread_only: bool) -> El {
         top = top
             .child(text(n.who.clone()).help(n.who.clone()).font(k.ty.small_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0))
             .child(text(when).font(k.ty.small).color(c.text_faint));
-        let label = n.label();
+        // a comment is on a page of this ship, which goes by its name
+        let label = if let Opens::Page(p) = n.opens() { format!("comment on {}", page_shown_as(s, &p).title) } else { n.label() };
         let mut card = col()
             .key(format!("notice-{}", n.id))
             .w_full()
@@ -26857,7 +26984,7 @@ fn inbox_view(s: &App, k: &Kit) -> El {
 
     let mut list = col().key("inbox-list").w_full().gap(8.0);
     for m in &s.comments {
-        list = list.child(comment_card(m, k, true, false, busy));
+        list = list.child(comment_card(s, m, k, true, false, busy));
     }
     if s.comments.is_empty() {
         list = list.child(text(if s.comments_req.is_pending() || s.inbox_fast_req.is_pending() { "Loading comments\u{2026}" } else { "No comments. They are off until switched on for a page, in its Comments pane." }).font(k.ty.small).color(c.text_muted).wrap_anywhere());
@@ -26867,7 +26994,7 @@ fn inbox_view(s: &App, k: &Kit) -> El {
     if !s.held.is_empty() {
         waiting = waiting.child(text(format!("Held for your yes: {}", s.held.len())).font(k.ty.ui_medium).color(c.text_base));
         for m in &s.held {
-            waiting = waiting.child(comment_card(m, k, true, true, busy));
+            waiting = waiting.child(comment_card(s, m, k, true, true, busy));
         }
     } else if s.inbox_filter == InboxFilter::Review {
         waiting = waiting.child(text("Nothing waiting for your review.").font(k.ty.small).color(c.text_muted));
@@ -26962,7 +27089,7 @@ fn comments_view(s: &App, k: &Kit) -> El {
     let mine: Vec<&Comment> = s.comments.iter().filter(|m| m.page == p.name).collect();
     let mut list = col().key("comment-list").w_full().gap(8.0);
     for m in &mine {
-        list = list.child(comment_card(m, k, false, false, busy));
+        list = list.child(comment_card(s, m, k, false, false, busy));
     }
     if mine.is_empty() {
         list = list.child(text(if s.comments_req.is_pending() { "Reading the comments" } else { "No comments on this page." }).font(k.ty.small).color(c.text_muted));
@@ -26972,7 +27099,7 @@ fn comments_view(s: &App, k: &Kit) -> El {
     if let Some(held) = held {
         let mut waiting = col().key("page-held").w_full().gap(8.0).child(text(format!("Held for your yes: {}", held.len())).font(k.ty.small_medium).color(c.text_base));
         for m in held {
-            waiting = waiting.child(comment_card(m, k, false, true, busy));
+            waiting = waiting.child(comment_card(s, m, k, false, true, busy));
         }
         list = col().w_full().gap(8.0).child(waiting).child(list);
     }
@@ -29129,6 +29256,17 @@ fn clear_search(s: &mut App) {
     run_search(s);
 }
 
+/// What a search result is called. A page of another ship goes by the names that came with it.
+fn hit_shown(s: &App, h: &search::Hit) -> names::Shown {
+    if h.know {
+        return names::Shown { title: h.key.clone(), folder: String::new() };
+    }
+    if h.ship.is_none() {
+        return page_shown_as(s, &h.key);
+    }
+    names::shown(if h.dpath.is_empty() { &h.key } else { &h.dpath }, &HashMap::new(), None, names::this_year())
+}
+
 /// The Search tab: the field, how many were found, and the results.
 fn search_view(s: &App, k: &Kit) -> El {
     let field = TextInput::new(&s.squery)
@@ -29245,13 +29383,14 @@ fn search_view(s: &App, k: &Kit) -> El {
         search::summary(s.sfound, s.sskipped)
     };
     out = out.child(text(said).key("search-sum").font(k.ty.small).color(k.c.text_muted).wrap());
+    let mobile = is_mobile_width(s.global.viewport_w);
     let mut rows = col().key("search-rows").w_full().min_w(0.0).gap(2.0);
     for (i, h) in s.shits.iter().enumerate() {
         let ship_key = h.ship.as_ref().map_or("", |(_, u)| u.as_str());
         let mut r = col()
             .key(format!("{}:{ship_key}:{}", if h.know { "qk" } else { "q" }, h.key))
             .role("button")
-            .label(format!("{}, {}", h.key, h.scope))
+            .label(format!("{}, {}", hit_shown(s, h).said(), h.scope))
             .w_full()
             .min_w(0.0)
             .px(8.0)
@@ -29268,7 +29407,7 @@ fn search_view(s: &App, k: &Kit) -> El {
                     .children(h.ship.as_ref().map(|(label, _)| text(label.clone()).help(label.clone()).font(k.ty.text_xsmall_medium).color(k.c.text_accent).px(4.0).radius(k.radius.sm).fill(k.c.layer_02).truncate().max_w(90.0).min_w(0.0)))
                     // who reads it: a private page and a public one must not look alike in a list
                     .child(text(h.scope).font(k.ty.text_xsmall_medium).color(if h.scope == "clearweb" { k.c.warning.icon } else if h.scope == "urbit" { k.c.text_accent } else { k.c.text_muted }).px(4.0).radius(k.radius.sm).fill(k.c.layer_02))
-                    .child(text(if h.dpath.is_empty() { h.key.clone() } else { h.dpath.clone() }).font(k.ty.small_medium).color(k.c.text_base).truncate().grow(1.0).min_w(0.0)),
+                    .child(name_cells(&hit_shown(s, h), k.ty.small_medium, k.c.text_base, mobile, k)),
             );
         if !h.snip.is_empty() {
             let clean = clean_search_snippet(&h.snip);
@@ -29947,14 +30086,14 @@ fn theme_mode_controls(s: &App, k: &Kit, themed: bool, web: bool) -> El {
     text(if themed {
         "A theme brings its own light or dark."
     } else {
-        "Light, dark, or whatever the system is set to: the button at the foot of the left pane. Kept on this computer."
+        "Light, dark, or whatever the system is set to: the half-filled circle at the foot of the left pane. Kept on this computer."
     })
     .font(k.ty.small)
     .color(c.text_muted)
     .wrap()
 }
 
-/// Desktop-only sidebar footer bar (ship switcher, theme toggle, Sign out / Leave / Close).
+/// Desktop-only sidebar footer bar (ship switcher, theme toggle, and Leave / Close with no ship).
 /// Omitted when running authenticated in the web UI (`wasm32` + `conn`), where Grubbery
 /// provides account chrome and Sign out is non-functional. Guest/sample views keep Leave/Close.
 fn sidebar_footer(s: &App, k: &Kit, web: bool) -> Option<El> {
@@ -29965,13 +30104,14 @@ fn sidebar_footer(s: &App, k: &Kit, web: bool) -> Option<El> {
     let who = s.conn.as_ref().map_or(if s.anon { "anonymous" } else { "sample pages" }.to_owned(), |c| {
         s.ships.iter().find(|x| x.front && !x.label.is_empty()).map_or_else(|| c.ship().to_owned(), |x| format!("{} ({})", x.label, x.ship))
     });
-    let theme = Button::new(match s.prefs.theme.as_str() {
-        "dark" => "Dark",
-        "light" => "Light",
-        _ => "Auto",
+    let theme = IconButton::new(&head::CONTRAST)
+    .control_size(ControlSize::Small)
+    .variant(IconButtonVariant::GhostMuted)
+    .help(match s.prefs.theme.as_str() {
+        "dark" => "Theme: dark. Press for light",
+        "light" => "Theme: light. Press for the system's",
+        _ => "Theme: the system's. Press for dark",
     })
-    .variant(ButtonVariant::GhostMuted)
-    .help("Theme: the system's, dark, or light")
     .on_press(next_theme)
     .build(k)
     .key("theme");
@@ -30020,19 +30160,8 @@ fn sidebar_footer(s: &App, k: &Kit, web: bool) -> Option<El> {
                 row().grow(1.0).min_w(0.0).child(text(who).key("ship").font(k.ty.small_medium).color(k.c.text_muted).truncate())
             })
             .child(theme)
-            .child(
-                Button::new(if s.conn.is_some() {
-                    "Sign out"
-                } else if s.anon {
-                    "Leave"
-                } else {
-                    "Close"
-                })
-                .variant(ButtonVariant::GhostMuted)
-                .on_press(|s: &mut App| if s.conn.is_some() { sign_out_asked(s, false) } else { leave_guest(s) })
-                .build(k)
-                .key("sign-out"),
-            ),
+            // signed in, signing out is in the Ships dialog this pill opens
+            .children(s.conn.is_none().then(|| Button::new(if s.anon { "Leave" } else { "Close" }).variant(ButtonVariant::GhostMuted).on_press(leave_guest).build(k).key("sign-out"))),
     )
 }
 
@@ -32793,6 +32922,9 @@ fn open_incoming_urb(s: &mut App, url: String) {
 /// What is done before the program goes, however it goes: flushes drafts, unmounts
 /// active FUSE folders cleanly, releases edit locks, and closes the reader engine.
 fn closing(s: &mut App) {
+    if note_folds(s) {
+        save_prefs(s);
+    }
     release_edit_lock(s);
     // Persist recovery draft for remote or conflicted edits that `leave_edit` cannot auto-queue.
     if !cfg!(test) {
@@ -35033,7 +35165,7 @@ fn home_view(s: &App, k: &Kit) -> El {
             .cursor(rune::Cursor::Pointer)
             .child(rune::icon(icon, 16.0).color(c.text_accent).a11y_hidden())
             .child(text(title).font(k.ty.ui_medium).color(c.text_base))
-            .child(text(sub).font(k.ty.small).color(c.text_muted))
+            .children((!mobile || !sub.starts_with("Ctrl+")).then(|| text(sub).font(k.ty.small).color(c.text_muted)))
     };
 
     let quick = row()
@@ -35088,15 +35220,15 @@ fn home_view(s: &App, k: &Kit) -> El {
             for (i, name) in recents.into_iter().enumerate() {
                 let kind = s.files.get(&name).and_then(|n| n.data.as_ref()).map(|d| d.kind.as_str()).unwrap_or("md");
                 let (ic, col_ic) = head::kind_icon_color(kind);
-                let shown = display_path(&s.dnames, &name);
+                let shown = page_shown_as(s, &name);
                 let pick = name.clone();
                 list = list.child(
                     row()
                         .key(format!("home-recent-{i}"))
                         .role("button")
-                        .label(shown.clone())
+                        .label(shown.said())
                         .w_full()
-                        .h(32.0)
+                        .h(if mobile { 44.0 } else { 32.0 })
                         .px(8.0)
                         .gap(8.0)
                         .center_y()
@@ -35105,7 +35237,7 @@ fn home_view(s: &App, k: &Kit) -> El {
                         .cursor(rune::Cursor::Pointer)
                         .on_press_tx(move |s: &mut App, tx| jump_to(s, &pick, tx))
                         .child(rune::icon(ic, 14.0).color(col_ic).a11y_hidden())
-                        .child(text(shown).font(k.ty.ui).color(c.text_base).truncate().grow(1.0).min_w(0.0)),
+                        .child(name_cells(&shown, k.ty.ui, c.text_base, mobile, k)),
                 );
             }
             out = out.child(col().w_full().gap(6.0).child(text("Recent pages").font(k.ty.small_medium).color(c.text_muted)).child(list));
@@ -36130,16 +36262,8 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         return login_view(s, &k, cx.titlebar_inset());
     }
     let path = s.open.as_ref().map(|p| p.name.as_str()).or(s.folder.as_deref());
-    // the name it was given when there is one, with its path beside it
-    let named = path.and_then(|p| {
-        if s.memory || s.remote.is_some() {
-            return None;
-        }
-        s.dnames
-            .get(p)
-            .or_else(|| s.start_rn.as_ref().filter(|r| r.name == p && !r.dname.is_empty()).map(|r| &r.dname))
-            .map(|d| format!("{d}  ({p})"))
-    });
+    // its name, and the folder it is in. The path is in the page menu
+    let named = path.filter(|_| !s.memory && s.remote.is_none()).map(|p| page_shown_as(s, p));
     let grub_title = s.grub.as_ref().map(|g| format!("grub: {}", g.path));
     let title = if s.settings.is_some() {
         "Settings"
@@ -36160,7 +36284,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     } else if s.access {
         "Access"
     } else {
-        named.as_deref().or(path).unwrap_or("lattice")
+        named.as_ref().map(|n| n.title.as_str()).or(path).unwrap_or("lattice")
     };
     let busy = s.tree_req.is_pending() || s.page_req.is_pending() || s.save_req.is_pending() || s.drain_req.is_pending() || s.op_req.is_pending() || s.exp_req.is_pending() || s.grub_req.is_pending() || s.grub_save_req.is_pending() || s.skills_req.is_pending();
     let mut layer = Vec::new();
@@ -36349,7 +36473,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         let dots = IconButton::new(&tabhead::DOTS).variant(IconButtonVariant::GhostMuted).help("Page menu").expanded(s.page_menu).on_press(|s: &mut App| s.page_menu ^= true).build(&k).key("page-menu-open");
         let mut menu = Menu::new("page-menu").trigger(dots).open(s.page_menu).on_close(|s: &mut App| s.page_menu = false);
         for &(id, label) in &items {
-            menu = menu.item(MenuItem::new(label).danger(id == "delete").on_select_tx(move |s: &mut App, tx| {
+            menu = menu.item(page_menu_item(s, id, label).danger(id == "delete").on_select_tx(move |s: &mut App, tx| {
                 s.page_menu = false;
                 run_command(s, id, tx);
             }));
@@ -36358,6 +36482,8 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     // Modals are built after mobile drawers below so dialogs always stack above drawers.
     let nav = |key: &str, icon: &'static rune::Icon, name: &str, by: isize, on: bool| IconButton::new(icon).variant(IconButtonVariant::GhostMuted).help(name).disabled(!on).on_press(move |s: &mut App| step(s, by)).build(&k).key(key.to_owned());
+    let is_split = !s.tgroups.is_empty() && !s.memory;
+    let pane_w = if is_split && s.front_rect[2] > 0.0 { s.front_rect[2] } else { s.groups_room.0 };
     let editing_title = page
         && remote.is_none()
         && !s.editing
@@ -36387,33 +36513,45 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             .key("title-edit");
         row().key("title-edit-row").min_w(0.0).grow(1.0).gap(4.0).center_y().children(dir_prefix).child(inp)
     } else if page && remote.is_none() && !s.editing {
-        let title_el = match title.rsplit_once('/') {
-            Some((dir, leaf)) if !s.memory => row()
-                .min_w(0.0)
-                .shrink()
-                .center_y()
-                .child(text(format!("{dir}/")).font(k.ty.small).color(k.c.text_muted).truncate())
-                .child(text(leaf.to_owned()).key("title").font(k.ty.ui_medium).color(k.c.text_base).truncate()),
-            _ => row().min_w(0.0).shrink().center_y().child(text(title.to_owned()).key("title").font(k.ty.ui_medium).color(k.c.text_base).truncate()),
+        let name = text(title.to_owned()).key("title").font(k.ty.ui_medium).color(k.c.text_base).truncate().min_w(0.0);
+        let mut most = None;
+        // what the bar has for the folder and the name: back and forward stand before them, and Edit, Read and the menu after, unless those are on a line of their own
+        let crumb_room = if pane_w <= 0.0 { f32::MAX } else { pane_w - if pane_w < 540.0 { 90.0 } else { 240.0 } };
+        let title_el = match named.as_ref().filter(|n| !n.folder.is_empty()) {
+            Some(n) if mobile => col().min_w(0.0).shrink().child(name).child(text(n.folder.clone()).key("title-folder").font(k.ty.text_xsmall).color(k.c.text_muted).truncate().min_w(0.0)),
+            Some(n) if crumb_fits(title, crumb_room, k.ty.ui_medium) => {
+                // the folder starts from no width and grows to its own at most, so it gives way before the name does
+                let crumb = format!("{} /", n.folder);
+                let wide = rune::text::measure(&crumb, &[], k.ty.small, None).0.ceil() + 1.0;
+                // the button takes the room there is for the two of them, and no more than they need
+                most = Some(wide + 6.0 + rune::text::measure(title, &[], k.ty.ui_medium, None).0.ceil() + 13.0);
+                row().min_w(0.0).shrink().grow(1.0).gap(6.0).center_y().child(text(crumb).key("title-folder").font(k.ty.small).color(k.c.text_muted).truncate().w(0.0).grow(1.0).max_w(wide)).child(name)
+            }
+            _ => row().min_w(0.0).shrink().center_y().child(name),
         };
-        row()
+        let button = row()
             .key("rename")
             .role("button")
-            .label(format!("{title}: rename document"))
+            .label(format!("{}: rename document", named.as_ref().map_or_else(|| title.to_owned(), names::Shown::said)))
             .help("Rename document")
             .min_w(0.0)
             .shrink()
             .px(6.0)
-            .h(24.0)
+            .h(if mobile { 40.0 } else { 24.0 })
             .center_y()
             .radius(k.radius.sm)
             .hover(k.c.hover)
             .on_press(start_title_edit)
-            .child(title_el.help_when_truncated(title.to_owned()))
+            .child(title_el.help_when_truncated(title.to_owned()));
+        match most {
+            Some(most) => button.grow(1.0).max_w(most),
+            None => button,
+        }
     } else {
         // a long name gives way to what stands beside it, cut short with its whole self on hover
         let name = text(title.to_owned()).key("title").font(k.ty.ui_medium).color(k.c.text_base).truncate();
-        row().min_w(0.0).shrink().px(6.0).center_y().child(name.min_w(0.0).shrink().help_when_truncated(title.to_owned()))
+        let whole = named.as_ref().map_or_else(|| title.to_owned(), names::Shown::said);
+        row().min_w(0.0).shrink().px(6.0).center_y().child(name.min_w(0.0).shrink().label(whole.clone()).help(whole))
     };
     let mobile = is_mobile_width(s.global.viewport_w);
     let can_back = s.trail_at > 0;
@@ -36431,10 +36569,8 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             .child(nav("forward", &tabhead::RIGHT, "Forward", 1, s.trail_at + 1 < s.trail.len()))
             .child(name)
     };
-    let is_split = !s.tgroups.is_empty() && !s.memory;
     // under the top bar, the page's own bar: where it has been, its name, and what can be done with it
     // On mobile (non-editing), keep a single calm 48px row with title, Edit action, Inspector icon, and menu.
-    let pane_w = if is_split && s.front_rect[2] > 0.0 { s.front_rect[2] } else { s.groups_room.0 };
     let narrow = !mobile && pane_w > 0.0 && ((s.editing && pane_w < 720.0) || (!s.editing && pane_w < 540.0));
     let head = if mobile && !s.editing {
         let mut mtrail = row().gap(4.0).center_y();
@@ -36514,7 +36650,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             let mut menu = Menu::new("page-menu-mob").trigger(dots).open(s.page_menu).on_close(|s: &mut App| s.page_menu = false);
             for (id, label) in &items {
                 let id = *id;
-                menu = menu.item(MenuItem::new(*label).danger(id == "delete").on_select_tx(move |s: &mut App, tx| {
+                menu = menu.item(page_menu_item(s, id, label).danger(id == "delete").on_select_tx(move |s: &mut App, tx| {
                     s.page_menu = false;
                     run_command(s, id, tx);
                 }));
@@ -39100,7 +39236,7 @@ mod tests {
         next.names.retain(|n| n != "notes/today");
         assert!(restore_tabs(&mut next));
         assert_eq!((next.tabs.len(), next.tab, next.open.as_ref().map(|p| p.name.as_str())), (4, 1, Some("budget")));
-        assert_eq!((tab_label(&next, 0), tab_label(&next, 2), tab_label(&next, 3)), ("welcome".to_owned(), "New tab".to_owned(), "New tab".to_owned()));
+        assert_eq!((tab_label(&next, 0), tab_label(&next, 2), tab_label(&next, 3)), ("lattice, natively".to_owned(), "New tab".to_owned(), "New tab".to_owned()));
         switch_tab(&mut next, 0);
         assert_eq!(next.open.as_ref().map(|p| p.name.as_str()), Some("welcome"));
         // one tab is not worth restoring: the page opened last covers it
@@ -39165,7 +39301,7 @@ mod tests {
         open_page(&mut s, "places");
         split_press(&mut s, false);
         open_page(&mut s, "budget");
-        assert_eq!((front(&s), pages(&s, 1), pages(&s, 2)), (vec!["welcome".to_owned(), "budget".to_owned()], vec!["places".to_owned()], vec!["region".to_owned()]));
+        assert_eq!((front(&s), pages(&s, 1), pages(&s, 2)), (vec!["lattice, natively".to_owned(), "budget".to_owned()], vec!["places".to_owned()], vec!["region".to_owned()]));
         // from one group to another: it goes to the end and is the one shown. A group left with none is gone
         move_group_tab(&mut s, 1, 0, 2, None);
         assert_eq!((s.tgroups.len(), pages(&s, 1), s.tgroups[1].at), (2, vec!["region".to_owned(), "places".to_owned()], 1));
@@ -39174,12 +39310,12 @@ mod tests {
         assert_eq!((pages(&s, 1), s.tgroups[1].at), (vec!["places".to_owned(), "region".to_owned()], 0));
         // to the group in front, let go between its two tabs: it goes there and comes forward
         move_group_tab(&mut s, 1, 1, 0, Some(1));
-        assert_eq!((front(&s), s.tab, s.open.as_ref().map(|p| p.name.clone())), (vec!["welcome".to_owned(), "region".to_owned(), "budget".to_owned()], 1, Some("region".to_owned())));
+        assert_eq!((front(&s), s.tab, s.open.as_ref().map(|p| p.name.clone())), (vec!["lattice, natively".to_owned(), "region".to_owned(), "budget".to_owned()], 1, Some("region".to_owned())));
         assert_eq!(pages(&s, 1), ["places"]);
         // the last tab of the last other group going to the front ends the split
         move_group_tab(&mut s, 1, 0, 0, None);
         assert!(s.tgroups.is_empty());
-        assert_eq!(front(&s), ["welcome", "region", "budget", "places"]);
+        assert_eq!(front(&s), ["lattice, natively", "region", "budget", "places"]);
         // not to where it is
         toggle_split(&mut s);
         move_group_tab(&mut s, 1, 0, 1, None);
@@ -40252,7 +40388,7 @@ mod tests {
     #[test]
     fn browser_and_explorer_tabs_preserve_state_across_switches() {
         let mut s = sample("welcome");
-        assert_eq!((s.tabs.len(), s.tab, tab_label(&s, 0).as_str()), (1, 0, "welcome"));
+        assert_eq!((s.tabs.len(), s.tab, tab_label(&s, 0).as_str()), (1, 0, "lattice, natively"));
         // opening Browser while on a page creates a new Browser tab
         go_browser(&mut s);
         assert_eq!((s.tabs.len(), s.tab), (2, 1));
@@ -40302,7 +40438,7 @@ mod tests {
             new: 1,
             pages: vec![follow::FoldPage { key: "/notes/plan".into(), title: "Plan".into(), new: true }],
         }];
-        redraw_tree(&mut s, false);
+        redraw_tree(&mut s);
         let did = follow::dir_id(&s.following[0]);
         let pid = follow::page_id(&s.following[0], "/notes/plan");
         assert!(s.files.contains(follow::ROOT));
@@ -46394,6 +46530,83 @@ mod tests {
     }
 
     #[test]
+    fn a_folded_folder_stays_folded_over_a_restart() {
+        let page = |p: &str| Node { path: p.into(), page: true, kind: "md".into(), ..Node::default() };
+        let read = |prefs: &api::Prefs, memory: bool, keep: &Files, paths: &[&str]| {
+            files_of(paths.iter().map(|p| page(p)).collect(), keep, false, |d| kept_open(if memory { &prefs.know_turned } else { &prefs.pages_turned }, memory, d))
+        };
+        let mut s = init();
+        s.conn = None;
+        let all = ["garden/beds/plan", "garden/list", "work/one", "top"];
+        s.files = read(&s.prefs, false, &Files::default(), &all);
+        // nothing noted: a file of an older version's preferences opens every folder, and the first look notes nothing
+        assert!(s.files.is_expanded("garden") && s.files.is_expanded("garden/beds") && s.files.is_expanded("work"));
+        assert!(!note_folds(&mut s) && s.prefs.pages_turned.is_empty());
+        s.files.set_expanded("garden", false);
+        assert!(note_folds(&mut s), "a fold is noted");
+        assert!(!note_folds(&mut s), "once");
+
+        // the next run: the preferences come back from the file, and the tree from nothing
+        let prefs: api::Prefs = serde_json::from_str(&serde_json::to_string(&s.prefs).unwrap()).unwrap();
+        let mut s = init();
+        s.conn = None;
+        s.prefs = prefs;
+        assert!(!note_folds(&mut s), "a tree not read yet unnotes nothing");
+        s.files = read(&s.prefs, false, &Files::default(), &all[2..]);
+        assert!(!note_folds(&mut s), "nor does one read in part");
+        s.files = read(&s.prefs, false, &s.files, &all);
+        assert!(!s.files.is_expanded("garden") && s.files.is_expanded("garden/beds") && s.files.is_expanded("work"));
+        // a folder made since is open, and opening the folded one is noted too
+        s.files = read(&s.prefs, false, &s.files, &["garden/list", "new/page", "work/one"]);
+        assert!(s.files.is_expanded("new") && !s.files.is_expanded("garden"));
+        s.files.set_expanded("garden", true);
+        assert!(note_folds(&mut s) && s.prefs.pages_turned.is_empty());
+
+        // memories start folded, and are kept apart from pages of the same name
+        flip(&mut s);
+        s.files = read(&s.prefs, true, &Files::default(), &all);
+        assert!(!s.files.is_expanded("work") && !note_folds(&mut s));
+        s.files.set_expanded("work", true);
+        assert!(note_folds(&mut s));
+        assert!(s.prefs.know_turned.contains("work") && s.prefs.pages_turned.is_empty());
+        assert!(read(&s.prefs, true, &Files::default(), &all).is_expanded("work"));
+        // a tag picked opens and shuts folders by its matches, which nobody asked to keep
+        s.know_tag = Some("core".into());
+        s.know_meta.insert("garden/list".into(), (vec!["core".into()], String::new()));
+        refilter(&mut s);
+        assert!(s.files.is_filtering() && !note_folds(&mut s));
+        flip(&mut s);
+        assert!(!note_folds(&mut s), "nor from the other half");
+
+        // what other ships shared: the ship's folder starts open, a folder shared whole starts shut
+        assert!(starts_open(false, swm::ROOT) && starts_open(false, &swm::host_id("~zod")) && !starts_open(false, " shared/~zod//x/page/a/dir-index"));
+        assert!(starts_open(false, follow::ROOT) && !starts_open(false, " following/~zod/a"));
+    }
+
+    #[test]
+    fn preferences_of_an_older_version_load_whole() {
+        let old = r#"{"last":"diary","theme":"dark","recent":["a","b"],"marks_folded":["x"],"right_tab":"outline","no_autosave":true}"#;
+        let p: api::Prefs = serde_json::from_str(old).unwrap();
+        assert_eq!((p.last.as_str(), p.theme.as_str(), p.recent.len(), p.marks_folded.len(), p.right_tab.as_str(), p.no_autosave), ("diary", "dark", 2, 1, "outline", true));
+        assert!(p.pages_turned.is_empty() && p.know_turned.is_empty());
+    }
+
+    #[test]
+    fn an_error_is_said_plainly_and_its_own_words_are_a_press_away() {
+        let raw = "tree: http://127.0.0.1:1/apps/lattice/page-dump: Connection refused (os error 111)";
+        let drawn = |note: &str, details: &str| {
+            let mut s = sample("welcome");
+            (s.note, s.note_details) = (note.into(), details.into());
+            let keys = keys_drawn(s, |s, _| status_bar(s, &Kit::neutral(true), false));
+            (keys.iter().any(|k| k == "note-details-toggle"), keys.iter().any(|k| k == "note-details"))
+        };
+        assert_eq!(drawn(raw, ""), (true, false));
+        assert_eq!(drawn(raw, raw), (true, true));
+        // another note puts them away
+        assert_eq!(drawn("saved", raw), (false, false));
+    }
+
+    #[test]
     fn header_chrome_sharing_rename_and_web_footer_removal() {
         // 1. Right pane first tab is renamed from Page to Sharing while preserving persisted "page" key.
         assert_eq!(rpane::TABS[0].0, rpane::Tab::Page);
@@ -46410,7 +46623,21 @@ mod tests {
         assert!(sidebar_footer(&sample("welcome"), &k_dark, true).is_some(), "guest/sample web view keeps Leave/Close footer");
         assert!(sidebar_footer(&authed, &k_dark, false).is_some(), "desktop must keep sidebar footer bar");
         let desk_keys = keys_drawn(sample("welcome"), |s, _| sidebar_footer(s, &Kit::neutral(true), false).unwrap());
-        assert!(desk_keys.iter().any(|k| k == "sign-out"), "desktop footer keeps sign-out button");
+        assert!(desk_keys.iter().any(|k| k == "sign-out"), "with no ship the footer keeps Leave or Close");
+        let foot = |s: App| keys_drawn(s, |s, _| sidebar_footer(s, &Kit::neutral(true), false).unwrap());
+        let mut signed = sample("welcome");
+        signed.conn = Some(Conn { url: "https://ship.example".into(), cookie: "urbauth-~zod=abc".into() });
+        let signed_keys = foot(signed);
+        assert!(!signed_keys.iter().any(|k| k == "sign-out") && signed_keys.iter().any(|k| k == "ship-switch"), "signed in, signing out is behind the pill");
+        let mut ships = sample("welcome");
+        ships.conn = Some(Conn { url: "https://ship.example".into(), cookie: "urbauth-~zod=abc".into() });
+        ships.ships_open = true;
+        let dialog = keys_drawn(ships, |s, _| {
+            let mut layer = Vec::new();
+            ships_view(s, &Kit::neutral(true), &mut layer);
+            col().children(layer)
+        });
+        assert!(dialog.iter().any(|k| k == "ship-out"), "the dialog behind the pill signs out");
         assert!(desk_keys.iter().any(|k| k == "theme"), "desktop footer keeps theme button");
         assert!(!signout_usable(true, true), "authenticated web UI must disable non-functional signout palette command");
         assert!(signout_usable(true, false), "guest web UI keeps Leave/Close palette command");

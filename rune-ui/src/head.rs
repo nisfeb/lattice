@@ -110,6 +110,12 @@ pub fn doc_type_label(kind: &str) -> String {
     let d = doc_type(kind);
     format!("{} (.{})", d.name, d.ext)
 }
+/// The theme's button: a circle, half of it filled.
+pub static CONTRAST: Icon = Icon {
+    name: "lat-contrast",
+    view: 24.0,
+    body: r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor"/>"#,
+};
 fill!(SEARCH, "lat-search", "M10.68 11.74a6 6 0 0 1-7.922-8.982 6 6 0 0 1 8.982 7.922l3.04 3.04a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215ZM11.5 7a4.499 4.499 0 1 0-8.997 0A4.499 4.499 0 0 0 11.5 7Z");
 line!(MARK, "lat-mark", "M6 3h12v18l-6-4-6 4z");
 fill!(FOLDER, "lat-folder", "M1.75 1A1.75 1.75 0 0 0 0 2.75v10.5C0 14.216.784 15 1.75 15h12.5A1.75 1.75 0 0 0 16 13.25v-8.5A1.75 1.75 0 0 0 14.25 3H7.5a.25.25 0 0 1-.2-.1l-.9-1.2C6.07 1.26 5.55 1 5 1H1.75Z");

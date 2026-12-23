@@ -54,6 +54,12 @@ pub fn humanize_note(raw: &str) -> String {
             || lower.contains(&format!(": {code}:"))
             || lower.contains(&format!("http {code}"))
     };
+    if let Some(said) = no_answer(&lower) {
+        return said.to_owned();
+    }
+    if has_http("409") && lower.contains("exists") {
+        return "That name is already taken.".to_owned();
+    }
     if has_http("401") {
         return "Session expired. Sign in again.".to_owned();
     }
@@ -65,10 +71,11 @@ pub fn humanize_note(raw: &str) -> String {
     {
         return "Could not open that page (not found).".to_owned();
     }
-    if has_http("404") && json_err.is_some() {
+    let body = after_code(trimmed);
+    if has_http("404") && (json_err.is_some() || body.is_some()) {
         return "Not found on your node.".to_owned();
     }
-    if (has_http("500") || has_http("502") || has_http("503")) && json_err.is_some() {
+    if (has_http("500") || has_http("502") || has_http("503")) && (json_err.is_some() || body.is_some()) {
         return "Your node returned an error. Try again in a moment.".to_owned();
     }
     if let Some(msg) = json_err
@@ -76,7 +83,42 @@ pub fn humanize_note(raw: &str) -> String {
     {
         return format!("Error: {msg}");
     }
-    raw.to_owned()
+    // a refusal in the ship's own words is said without its number
+    match body {
+        Some((_, b)) if b.starts_with('<') => "Your node refused that.".to_owned(),
+        Some(("", b)) => b.to_owned(),
+        Some((lead, b)) => format!("{lead}: {b}"),
+        None => raw.to_owned(),
+    }
+}
+
+/// What to say when a call never got an answer, from the words of the
+/// HTTP client. Only a client's error names an address or a socket.
+fn no_answer(lower: &str) -> Option<&'static str> {
+    let client = lower.starts_with("http://") || lower.starts_with("https://") || lower.contains(": http://") || lower.contains(": https://");
+    if lower.contains("the ship could not be reached") || lower.contains("connection refused") || lower.contains("connection failed") || lower.contains("dns failed") {
+        Some("Your node does not answer. Check that it is running and that you are online.")
+    } else if client && (lower.contains("timed out") || lower.contains("timeout")) {
+        Some("Your node took too long to answer. Try again in a moment.")
+    } else if client && (lower.contains("network error") || lower.contains("os error")) {
+        Some("Your node does not answer. Check that it is running and that you are online.")
+    } else {
+        None
+    }
+}
+
+/// An error's words after its status, and what stands before the status:
+/// `not done: 400: bad name` is `not done` and `bad name`.
+fn after_code(raw: &str) -> Option<(&str, &str)> {
+    let mut at = 0;
+    for part in raw.split(": ").take(3) {
+        // words follow a status: `pages: 412` is a count
+        if part.len() == 3 && part.starts_with(['4', '5']) && part.bytes().all(|b| b.is_ascii_digit()) && raw[at + 3..].starts_with(": ") {
+            return Some((raw[..at].trim_end_matches(": "), raw[at + 5..].trim()));
+        }
+        at += part.len() + 2;
+    }
+    None
 }
 
 /// A compact status-bar badge for a page's compile or parse error.
@@ -154,5 +196,20 @@ mod tests {
         assert_eq!(humanize_note("uploaded 401 pages"), "uploaded 401 pages");
         assert_eq!(humanize_note("replaced 403 occurrences"), "replaced 403 occurrences");
         assert_eq!(humanize_note("saved"), "saved");
+        // a socket's own words, with the address in them, are never what is read
+        let away = "Your node does not answer. Check that it is running and that you are online.";
+        assert_eq!(humanize_note("tree: http://127.0.0.1:1/apps/lattice/page-dump: Connection Failed: Connect error: Connection refused (os error 111)"), away);
+        assert_eq!(humanize_note("inbox: the ship could not be reached"), away);
+        assert_eq!(humanize_note("page: http://ship/x: Network Error: timed out reading response"), "Your node took too long to answer. Try again in a moment.");
+        // a name that is taken, however the ship says so, and a number that is no status
+        assert_eq!(humanize_note("not done: 409: page exists"), "That name is already taken.");
+        assert_eq!(humanize_note("not done: 409: destination exists"), "That name is already taken.");
+        assert_eq!(humanize_note("uploaded 409 pages"), "uploaded 409 pages");
+        assert_eq!(humanize_note("pages: 412"), "pages: 412");
+        assert_eq!(humanize_note("not done: 400: bad name"), "not done: bad name");
+        assert_eq!(humanize_note("not done: 500: no"), "Your node returned an error. Try again in a moment.");
+        assert_eq!(humanize_note("comments: 403: <html>no</html>"), "Permission denied by your node.");
+        assert_eq!(humanize_note("not done: 422: <html>no</html>"), "Your node refused that.");
+        assert_eq!(humanize_note("not done: 409:"), "not done: 409:");
     }
 }
