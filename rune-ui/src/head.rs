@@ -190,6 +190,7 @@ pub struct Tool {
     pub keys: Option<&'static str>,
     pub icon: &'static Icon,
     /// After the gap, at the toolbar's far end: what changes how the tree shows.
+    #[allow(dead_code)]
     pub end: bool,
 }
 
