@@ -12500,6 +12500,7 @@ fn seg_pill(label: impl Into<String>, active: bool, k: &Kit) -> El {
 
 /// How a page's Markdown is set to be read. Uses proportional prose typography by default
 /// so long-form documents stay comfortable even when Talon uses a monospace UI font.
+#[cfg_attr(not(test), allow(dead_code))]
 fn page_style(k: &Kit) -> rune_kit::MarkdownStyle {
     page_style_for(k, "")
 }
