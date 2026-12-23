@@ -91,7 +91,7 @@ pub fn blocks(src: &str) -> Vec<std::ops::Range<usize>> {
 /// How alike two blocks are, from 0 to 1: the words they share over the
 /// words of the longer.
 // ponytail: likeness is shared words over the longer block, and half alike counts as the same block. A proper diff if blocks are matched wrongly or a revision that rewrites a long page is slow
-fn alike(a: &str, b: &str) -> f32 {
+pub(crate) fn alike(a: &str, b: &str) -> f32 {
     let words = |s: &str| -> Vec<String> { s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect() };
     let (wa, wb) = (words(a), words(b));
     let most = wa.len().max(wb.len());

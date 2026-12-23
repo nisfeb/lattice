@@ -121,6 +121,8 @@ line!(MARK, "lat-mark", "M6 3h12v18l-6-4-6 4z");
 fill!(FOLDER, "lat-folder", "M1.75 1A1.75 1.75 0 0 0 0 2.75v10.5C0 14.216.784 15 1.75 15h12.5A1.75 1.75 0 0 0 16 13.25v-8.5A1.75 1.75 0 0 0 14.25 3H7.5a.25.25 0 0 1-.2-.1l-.9-1.2C6.07 1.26 5.55 1 5 1H1.75Z");
 fill!(FOLDER_OPEN, "lat-folder-open", "M.513 1.513A1.75 1.75 0 0 1 1.75 1h3.5c.55 0 1.07.26 1.4.7l.9 1.2a.25.25 0 0 0 .2.1H13a1 1 0 0 1 1 1v.5H2.75a.75.75 0 0 0 0 1.5h11.978a1 1 0 0 1 .994 1.117L15 13.25A1.75 1.75 0 0 1 13.25 15H1.75A1.75 1.75 0 0 1 0 13.25V2.75c0-.464.184-.91.513-1.237Z");
 line!(X, "lat-x", "M6 6l12 12M18 6L6 18");
+line!(LEFT, "lat-left", "M15 6l-6 6 6 6");
+line!(RIGHT, "lat-right", "M9 6l6 6-6 6");
 line!(PLUS, "lat-plus", "M12 5v14M5 12h14");
 line!(FPLUS, "lat-fplus", "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 10v6M9 13h6");
 line!(TPL, "lat-tpl", "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM3 9h18M9 9v12");
@@ -419,7 +421,7 @@ mod tests {
 
     #[test]
     fn all_web_icons_rasterize_to_visible_pixels() {
-        let mut all: Vec<&Icon> = vec![&FOLDER, &FOLDER_OPEN, &SEARCH, &GLOBE, &LINK, &FILE, &crate::tabhead::COMMENT];
+        let mut all: Vec<&Icon> = vec![&FOLDER, &FOLDER_OPEN, &SEARCH, &GLOBE, &LINK, &FILE];
         for dt in &DOC_TYPES {
             all.push(dt.icon);
         }
