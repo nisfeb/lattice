@@ -344,11 +344,87 @@ enum KeysDone {
     Revoked(String),
 }
 
+/// Sidebar search scope filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SearchFilter {
+    #[default]
+    All,
+    Pages,
+    Memories,
+}
+
+/// Top-level Settings categories for desktop sidebar navigation and mobile drill-down.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SettingsCat {
+    #[default]
+    Connection,
+    Appearance,
+    Editor,
+    Backups,
+    Keys,
+    Integrations,
+    Experimental,
+}
+
+impl SettingsCat {
+    const ALL: [SettingsCat; 7] = [
+        SettingsCat::Connection,
+        SettingsCat::Appearance,
+        SettingsCat::Editor,
+        SettingsCat::Backups,
+        SettingsCat::Keys,
+        SettingsCat::Integrations,
+        SettingsCat::Experimental,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            SettingsCat::Connection => "connection",
+            SettingsCat::Appearance => "appearance",
+            SettingsCat::Editor => "editor",
+            SettingsCat::Backups => "backups",
+            SettingsCat::Keys => "keys",
+            SettingsCat::Integrations => "integrations",
+            SettingsCat::Experimental => "experimental",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            SettingsCat::Connection => "Your node",
+            SettingsCat::Appearance => "Appearance",
+            SettingsCat::Editor => "Editor",
+            SettingsCat::Backups => "Backups & vault",
+            SettingsCat::Keys => "Agent keys",
+            SettingsCat::Integrations => "Integrations",
+            SettingsCat::Experimental => "Experimental",
+        }
+    }
+
+    fn keywords(self) -> &'static str {
+        match self {
+            SettingsCat::Connection => "ship node connect reconnect sign in local pier mount fuse lick publish public grubbery mcp software stack",
+            SettingsCat::Appearance => "theme dark light system mode accent colour color talon font reading font serif proportional",
+            SettingsCat::Editor => "editor font monospace coding size wrap vim modal auto-merge merge",
+            SettingsCat::Backups => "backup backups schedule archive tar vault export restore automatic daily weekly",
+            SettingsCat::Keys => "agent key keys token claude hermes mcp scope permissions sensitive revoke",
+            SettingsCat::Integrations => "map tiles mapbox proxy web clipping bookmarklet openscad scad obelisk mirror search index reindex explorer advanced",
+            SettingsCat::Experimental => "knowledge tab forum boards orrery experimental sidebar",
+        }
+    }
+}
+
 /// The settings on screen: the agent keys once read, and the key being
 /// asked for. Its fields in order: the name, the name it writes as, the
 /// page paths it reads and writes, a ship, and that ship's paths it
 /// reads and writes.
 struct Settings {
+    /// Active desktop settings category.
+    cat: SettingsCat,
+    /// Active mobile drill-down category (`None` shows the category index list).
+    mob_cat: Option<SettingsCat>,
+    /// Live search filter across all settings categories.
+    q: TextEdit,
     keys: Option<Vec<api::AgentKey>>,
     key_edit: Option<KeyEdit>,
     f: Box<[TextEdit; 7]>,
@@ -410,7 +486,7 @@ impl Settings {
     }
 
     fn new_with_proxy(tile_proxy: &str) -> Self {
-        Settings { keys: None, key_edit: None, f: Box::new(std::array::from_fn(|_| TextEdit::new(""))), memory: "write", pages: "read", web: "off", skills: "none", sensitive: false, token: None, minting: false, saving_edit: None, tiles: None, map_token: TextEdit::new("").secure(), tile_proxy: TextEdit::new(tile_proxy), scad: None, local_scad: None, scad_next: 0.0, obelisk: None, ob_tries: 0, ob_next: 0.0, ob_asked: false, reindex: String::new(), connect: false, mount_at: TextEdit::new(""), vault_dir: TextEdit::new(""), vault_file: TextEdit::new(""), bk_label: TextEdit::new(""), bk_dir: TextEdit::new(""), bk_keep: TextEdit::new("7"), bk_every: 24, mount_root: TextEdit::new(""), local: None, stack: None, dist: TextEdit::new("~nisfeb"), grubbery: GrubberyInstall::default(), color_picker: None }
+        Settings { cat: SettingsCat::Connection, mob_cat: None, q: TextEdit::new(""), keys: None, key_edit: None, f: Box::new(std::array::from_fn(|_| TextEdit::new(""))), memory: "write", pages: "read", web: "off", skills: "none", sensitive: false, token: None, minting: false, saving_edit: None, tiles: None, map_token: TextEdit::new("").secure(), tile_proxy: TextEdit::new(tile_proxy), scad: None, local_scad: None, scad_next: 0.0, obelisk: None, ob_tries: 0, ob_next: 0.0, ob_asked: false, reindex: String::new(), connect: false, mount_at: TextEdit::new(""), vault_dir: TextEdit::new(""), vault_file: TextEdit::new(""), bk_label: TextEdit::new(""), bk_dir: TextEdit::new(""), bk_keep: TextEdit::new("7"), bk_every: 24, mount_root: TextEdit::new(""), local: None, stack: None, dist: TextEdit::new("~nisfeb"), grubbery: GrubberyInstall::default(), color_picker: None }
     }
 
     fn ask(&self) -> api::KeyAsk {
@@ -2216,6 +2292,10 @@ struct ShipSession {
     marks_bad: bool,
     /// What is typed into their filter.
     marks_q: TextEdit,
+    /// Bookmark URL whose `...` overflow menu is currently open.
+    mark_menu: Option<String>,
+    /// Sidebar search scope filter (All / Pages / Memories).
+    search_filter: SearchFilter,
     /// The command palette, when open: what is typed and the row chosen.
     palette: Option<TextEdit>,
     /// New from a template: the ship's templates, the dialog when open
@@ -2646,6 +2726,8 @@ impl Default for ShipSession {
             web: WebShow::default(),
             marks_bad: false,
             marks_q: TextEdit::new(""),
+            mark_menu: None,
+            search_filter: SearchFilter::All,
             palette: None,
             templates: Vec::new(),
             templates_req: Latest::default(),
@@ -20855,6 +20937,25 @@ fn save_tile_proxy(s: &mut App, clear: bool) {
     };
 }
 
+/// Consistent visible field label rendered directly above a settings input.
+fn field_label(k: &Kit, label: &str) -> El {
+    text(label.to_owned()).font(k.ty.small_medium).color(k.c.text_base)
+}
+
+/// Bordered card container grouping related settings controls.
+fn settings_card(k: &Kit, key: &str, body: El) -> El {
+    col()
+        .key(key.to_owned())
+        .w_full()
+        .min_w(0.0)
+        .padding(16.0)
+        .gap(8.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+        .child(body)
+}
+
 /// The map tiles, Web Clipping bookmarklets, and OpenSCAD parts of the settings.
 fn settings_more(s: &App, st: &Settings, k: &Kit) -> El {
     let c = &k.c;
@@ -20866,67 +20967,76 @@ fn settings_more(s: &App, st: &Settings, k: &Kit) -> El {
     } else {
         format!("Local tile proxy active: {}", s.prefs.tile_proxy)
     };
-    let tiles = col()
-        .key("set-tiles")
-        .w_full()
-        .gap(6.0)
-        .child(head("Map tiles"))
-        .child(muted("Map pages draw their features on Mapbox's base maps. Your ship fetches each tile with your own Mapbox token and passes it on without keeping it, so Mapbox sees your ship and not this computer. Without a token, maps draw on a plain grid."))
-        .child(text(st.tiles.as_ref().map_or("Checking\u{2026}", api::tiles_say).to_owned()).key("tiles-state").font(k.ty.small).color(c.text_base).wrap_anywhere())
-        .child(TextInput::new(&st.map_token).label("Mapbox token").placeholder("pk\u{2026}").secure().on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").map_token).build(k).w_full().key("tiles-token"))
-        .child(row().gap(4.0).child(small("Save".into(), "tiles-save", || SetAct::Token(true))).child(small("Remove".into(), "tiles-remove", || SetAct::Token(false))))
-        .child(muted("Optional local tile proxy: route tile fetches directly to a local or custom tile proxy URL on this computer instead of through your ship (your ship cookie is never sent to the proxy)."))
-        .child(text(proxy_state).key("tiles-proxy-state").font(k.ty.small).color(c.text_base).wrap_anywhere())
-        .child(TextInput::new(&st.tile_proxy).label("Local tile proxy URL").placeholder("http://127.0.0.1:8090/tile or https://.../{style}/{z}/{x}/{y}").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").tile_proxy).on_submit(|s: &mut App, _| save_tile_proxy(s, false)).build(k).w_full().key("tiles-proxy"))
-        .child(
-            row()
-                .gap(4.0)
-                .child(Button::new("Save proxy").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| save_tile_proxy(s, false)).build(k).key("tiles-proxy-save"))
-                .child(Button::new("Clear proxy").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| save_tile_proxy(s, true)).build(k).key("tiles-proxy-clear")),
-        );
-    let clipping = s.conn.as_ref().and_then(|conn| api::bookmarklets(&conn.url)).map(|(clip_bm, send_bm)| {
-        let clip_copy = clip_bm.clone();
-        let send_copy = send_bm.clone();
+    let tiles = settings_card(
+        k,
+        "set-tiles",
         col()
-            .key("set-clipping")
             .w_full()
             .gap(6.0)
-            .child(head("Web clipping"))
-            .child(muted("Copy a bookmarklet below into a browser bookmark URL. Clicking it on any web page archives it privately under clips/ on your ship."))
+            .child(head("Map tiles"))
+            .child(muted("Map pages draw their features on Mapbox's base maps. Your ship fetches each tile with your own Mapbox token and passes it on without keeping it, so Mapbox sees your ship and not this computer. Without a token, maps draw on a plain grid."))
+            .child(text(st.tiles.as_ref().map_or("Checking\u{2026}", api::tiles_say).to_owned()).key("tiles-state").font(k.ty.small).color(c.text_base).wrap_anywhere())
+            .child(field_label(k, "Mapbox access token"))
+            .child(TextInput::new(&st.map_token).label("Mapbox token").placeholder("pk\u{2026}").secure().on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").map_token).build(k).w_full().key("tiles-token"))
+            .child(row().gap(6.0).child(Button::new("Save token").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(|s: &mut App| settings_do(s, SetAct::Token(true))).build(k).key("tiles-save")).child(small("Remove".into(), "tiles-remove", || SetAct::Token(false))))
+            .child(Divider::horizontal().build(k).my(4.0))
+            .child(muted("Optional local tile proxy: route tile fetches directly to a local or custom tile proxy URL on this computer instead of through your ship (your ship cookie is never sent to the proxy)."))
+            .child(text(proxy_state).key("tiles-proxy-state").font(k.ty.small).color(c.text_base).wrap_anywhere())
+            .child(field_label(k, "Local tile proxy URL"))
+            .child(TextInput::new(&st.tile_proxy).label("Local tile proxy URL").placeholder("http://127.0.0.1:8090/tile or https://.../{style}/{z}/{x}/{y}").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").tile_proxy).on_submit(|s: &mut App, _| save_tile_proxy(s, false)).build(k).w_full().key("tiles-proxy"))
             .child(
                 row()
                     .gap(6.0)
-                    .flex_wrap()
-                    .child(
-                        Button::new("Copy 'Clip to lattice'")
-                            .control_size(ControlSize::Small)
-                            .variant(ButtonVariant::Contrast)
-                            .help("Your ship fetches the page URL directly and converts it to Markdown")
-                            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
-                                tx.copy(clip_copy.clone());
-                                s.note = "copied 'Clip to lattice' bookmarklet to clipboard".into();
-                            })
-                            .build(k)
-                            .key("clip-bm-copy"),
-                    )
-                    .child(
-                        Button::new("Copy 'Send page to lattice'")
-                            .control_size(ControlSize::Small)
-                            .variant(ButtonVariant::Ghost)
-                            .help("Sends the page already loaded in your browser (works behind paywalls and logins)")
-                            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
-                                tx.copy(send_copy.clone());
-                                s.note = "copied 'Send page to lattice' bookmarklet to clipboard".into();
-                            })
-                            .build(k)
-                            .key("send-bm-copy"),
-                    ),
-            )
+                    .child(Button::new("Save proxy").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| save_tile_proxy(s, false)).build(k).key("tiles-proxy-save"))
+                    .child(Button::new("Clear proxy").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).on_press(|s: &mut App| save_tile_proxy(s, true)).build(k).key("tiles-proxy-clear")),
+            ),
+    );
+    let clipping = s.conn.as_ref().and_then(|conn| api::bookmarklets(&conn.url)).map(|(clip_bm, send_bm)| {
+        let clip_copy = clip_bm.clone();
+        let send_copy = send_bm.clone();
+        settings_card(
+            k,
+            "set-clipping",
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(head("Web clipping"))
+                .child(muted("Copy a bookmarklet below into a browser bookmark URL. Clicking it on any web page archives it privately under clips/ on your ship."))
+                .child(
+                    row()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .child(
+                            Button::new("Copy 'Clip to lattice'")
+                                .control_size(ControlSize::Small)
+                                .variant(ButtonVariant::Contrast)
+                                .help("Your ship fetches the page URL directly and converts it to Markdown")
+                                .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                                    tx.copy(clip_copy.clone());
+                                    s.note = "copied 'Clip to lattice' bookmarklet to clipboard".into();
+                                })
+                                .build(k)
+                                .key("clip-bm-copy"),
+                        )
+                        .child(
+                            Button::new("Copy 'Send page to lattice'")
+                                .control_size(ControlSize::Small)
+                                .variant(ButtonVariant::Ghost)
+                                .help("Sends the page already loaded in your browser (works behind paywalls and logins)")
+                                .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                                    tx.copy(send_copy.clone());
+                                    s.note = "copied 'Send page to lattice' bookmarklet to clipboard".into();
+                                })
+                                .build(k)
+                                .key("send-bm-copy"),
+                        ),
+                ),
+        )
     });
-    let mut scad = col().key("set-scad").w_full().gap(6.0).child(head("OpenSCAD pages"));
+    let mut scad_inner = col().w_full().gap(6.0).child(head("OpenSCAD pages"));
     #[cfg(not(target_arch = "wasm32"))]
     {
-        scad = scad.child(muted("This app draws a scad page's part with the OpenSCAD on this computer.")).child(
+        scad_inner = scad_inner.child(muted("This app draws a scad page's part with the OpenSCAD on this computer.")).child(
             text(match &st.local_scad {
                 None => "Looking for it\u{2026}".to_owned(),
                 Some(Some(path)) => format!("Found: {path}"),
@@ -20940,14 +21050,14 @@ fn settings_more(s: &App, st: &Settings, k: &Kit) -> El {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        scad = scad.child(muted("In the browser, OpenSCAD pages render inside a sandboxed Web Worker using the runtime stored on your ship."));
+        scad_inner = scad_inner.child(muted("In the browser, OpenSCAD pages render inside a sandboxed Web Worker using the runtime stored on your ship."));
     }
-    scad = scad.child(muted("A browser draws with a runtime your ship keeps and never runs. It is optional: until it is installed, a scad page in a browser shows its source."));
+    scad_inner = scad_inner.child(muted("A browser draws with a runtime your ship keeps and never runs. It is optional: until it is installed, a scad page in a browser shows its source."));
     match &st.scad {
-        None => scad = scad.child(muted("checking\u{2026}")),
+        None => scad_inner = scad_inner.child(muted("checking\u{2026}")),
         Some(rt) => {
             let (said, install, uninstall) = rt.says();
-            scad = scad.child(text(said).key("scad-state").font(k.ty.small).color(c.text_base).wrap_anywhere());
+            scad_inner = scad_inner.child(text(said).key("scad-state").font(k.ty.small).color(c.text_base).wrap_anywhere());
             let mut acts = row().gap(4.0);
             if let Some(label) = install {
                 acts = acts.child(small(label, "scad-install", || SetAct::Runtime(true)));
@@ -20955,19 +21065,19 @@ fn settings_more(s: &App, st: &Settings, k: &Kit) -> El {
             if uninstall {
                 acts = acts.child(small("Uninstall".into(), "scad-uninstall", || SetAct::Runtime(false)));
             }
-            scad = scad.child(acts);
+            scad_inner = scad_inner.child(acts);
         }
     }
-    let mut ob = col()
-        .key("set-mirror")
+    let scad = settings_card(k, "set-scad", scad_inner);
+    let mut ob_inner = col()
         .w_full()
         .gap(6.0)
         .child(head("Commons mirror"))
         .child(muted("Mirrors your pages, notes, tags, follows and browsing history into the %obelisk database, where you (and your agents) can query across apps with urQL. Turning it off deletes that copy. Optional: without %obelisk everything else works unchanged."));
     match st.obelisk {
-        None => ob = ob.child(muted("checking\u{2026}")),
+        None => ob_inner = ob_inner.child(muted("checking\u{2026}")),
         Some(o) if o.installed => {
-            ob = ob.child(text("%obelisk is installed.").key("mirror-state").font(k.ty.small).color(c.text_base)).child(Switch::new(o.enabled).label("Mirror enabled").on_toggle(move |s: &mut App| settings_do(s, SetAct::Mirror(!o.enabled))).build(k).key("mirror-on"));
+            ob_inner = ob_inner.child(text("%obelisk is installed.").key("mirror-state").font(k.ty.small).color(c.text_base)).child(Switch::new(o.enabled).label("Mirror enabled").on_toggle(move |s: &mut App| settings_do(s, SetAct::Mirror(!o.enabled))).build(k).key("mirror-on"));
         }
         Some(_) => {
             let said = if st.ob_tries > 0 {
@@ -20977,28 +21087,35 @@ fn settings_more(s: &App, st: &Settings, k: &Kit) -> El {
             } else {
                 "%obelisk is not installed."
             };
-            ob = ob.child(text(said).key("mirror-state").font(k.ty.small).color(c.text_base).wrap());
+            ob_inner = ob_inner.child(text(said).key("mirror-state").font(k.ty.small).color(c.text_base).wrap());
             if st.ob_tries == 0 {
-                ob = ob.child(row().child(small("Install %obelisk".into(), "obelisk-install", || SetAct::Obelisk)));
+                ob_inner = ob_inner.child(row().child(small("Install %obelisk".into(), "obelisk-install", || SetAct::Obelisk)));
             }
         }
     }
+    let ob = settings_card(k, "set-mirror", ob_inner);
     let busy = st.reindex == "reindexing...";
-    let search = col()
-        .key("set-search")
-        .w_full()
-        .gap(6.0)
-        .child(head("Search index"))
-        .child(muted("Search covers your published pages, your private page sources and your memories. The ship's index is rebuilt on demand rather than continuously, so reindex after a batch of edits to make them findable."))
-        .child(row().w_full().gap(8.0).center_y().flex_wrap().child(Button::new("Reindex my content").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(|s: &mut App| settings_do(s, SetAct::Reindex)).build(k).key("reindex")).child(text(st.reindex.clone()).key("reindex-state").font(k.ty.small).color(c.text_muted).wrap_anywhere().grow(1.0).min_w(0.0)));
-    let advanced = col()
-        .key("set-advanced")
-        .w_full()
-        .gap(6.0)
-        .child(head("Advanced"))
-        .child(muted("The explorer browses the files lattice keeps on your ship: each page's source, data and history, as grubbery stores them."))
-        .child(row().child(Button::new("Open explorer").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| open_explorer(s, None)).build(k).key("open-explorer")));
-    col().w_full().gap(20.0).child(tiles).children(clipping).child(scad).child(ob).child(search).child(advanced)
+    let search = settings_card(
+        k,
+        "set-search",
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(head("Search index"))
+            .child(muted("Search covers your published pages, your private page sources and your memories. The ship's index is rebuilt on demand rather than continuously, so reindex after a batch of edits to make them findable."))
+            .child(row().w_full().gap(8.0).center_y().flex_wrap().child(Button::new("Reindex my content").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(|s: &mut App| settings_do(s, SetAct::Reindex)).build(k).key("reindex")).child(text(st.reindex.clone()).key("reindex-state").font(k.ty.small).color(c.text_muted).wrap_anywhere().grow(1.0).min_w(0.0))),
+    );
+    let advanced = settings_card(
+        k,
+        "set-advanced",
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(head("Advanced"))
+            .child(muted("The explorer browses the files lattice keeps on your ship: each page's source, data and history, as grubbery stores them."))
+            .child(row().child(Button::new("Open explorer").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| open_explorer(s, None)).build(k).key("open-explorer"))),
+    );
+    col().w_full().gap(14.0).child(tiles).children(clipping).child(scad).child(ob).child(search).child(advanced)
 }
 
 /// Reads the agent keys, optionally after making, updating, or revoking one.
@@ -21386,11 +21503,11 @@ fn backups_view(st: &Settings, list: &[backups::Schedule], said: &str, busy: boo
         );
     #[cfg(target_arch = "wasm32")]
     let bk_dir_row = field(&st.bk_dir, "Folder on this computer", "~/backups", "bk-dir", |st| &mut st.bk_dir);
-    v.child(field(&st.bk_label, "Name", "daily", "bk-label", |st| &mut st.bk_label))
-        .child(every)
-        .child(field(&st.bk_keep, "How many to keep", "0 keeps every one", "bk-keep", |st| &mut st.bk_keep))
-        .child(bk_dir_row)
-        .child(row().child(small("Add schedule", "bk-add".into(), BkAct::Add)))
+    v.child(col().w_full().gap(3.0).child(field_label(k, "Schedule name")).child(field(&st.bk_label, "Name", "daily", "bk-label", |st| &mut st.bk_label)))
+        .child(col().w_full().gap(3.0).child(field_label(k, "Frequency")).child(every))
+        .child(col().w_full().gap(3.0).child(field_label(k, "Copies to keep")).child(field(&st.bk_keep, "How many to keep", "0 keeps every one", "bk-keep", |st| &mut st.bk_keep)))
+        .child(col().w_full().gap(3.0).child(field_label(k, "Backup folder")).child(bk_dir_row))
+        .child(row().child(Button::new("Add schedule").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(|s: &mut App| backup_do(s, BkAct::Add)).build(k).key("bk-add")))
         .child(text(said.to_owned()).key("bk-said").font(k.ty.small).color(c.text_base).wrap_anywhere())
 }
 
@@ -21477,7 +21594,7 @@ fn vault_view(#[cfg_attr(target_arch = "wasm32", allow(unused_variables))] st: &
                 row()
                     .gap(8.0)
                     .flex_wrap()
-                    .child(Button::new(if busy { "Exporting\u{2026}" } else { "Download vault archive" }).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(vault_export).build(k).key("vault-export"))
+                    .child(Button::new(if busy { "Exporting\u{2026}" } else { "Download vault archive" }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(busy).on_press(vault_export).build(k).key("vault-export"))
                     .child(Button::new("Restore from file\u{2026}").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(vault_restore).build(k).key("vault-restore")),
             )
             .child(text(said.to_owned()).key("vault-said").font(k.ty.small).color(c.text_base).wrap_anywhere());
@@ -21543,12 +21660,13 @@ fn vault_view(#[cfg_attr(target_arch = "wasm32", allow(unused_variables))] st: &
     col()
         .key("set-vault")
         .w_full()
-        .gap(6.0)
-        .child(text("Backup").font(k.ty.body_medium).color(c.text_base))
+        .gap(8.0)
+        .child(text("Backup & restore").font(k.ty.body_medium).color(c.text_base))
         .child(text("Every page and memory as one tar. The archive is plain files, readable without lattice.").font(k.ty.small).color(c.text_muted).wrap())
-        .child(vault_dir_row)
-        .child(row().gap(8.0).child(Button::new(if busy { "Exporting\u{2026}" } else { "Export vault" }).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(vault_export).build(k).key("vault-export")))
-        .child(vault_file_row)
+        .child(col().w_full().gap(3.0).child(field_label(k, "Export destination folder")).child(vault_dir_row))
+        .child(row().gap(8.0).child(Button::new(if busy { "Exporting\u{2026}" } else { "Export vault" }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(busy).on_press(vault_export).build(k).key("vault-export")))
+        .child(Divider::horizontal().build(k).my(2.0))
+        .child(col().w_full().gap(3.0).child(field_label(k, "Archive to restore")).child(vault_file_row))
         .child(row().gap(8.0).child(Button::new("Restore vault\u{2026}").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(vault_restore).build(k).key("vault-restore")))
         .child(text(said.to_owned()).key("vault-said").font(k.ty.small).color(c.text_base).wrap_anywhere())
 }
@@ -21587,17 +21705,20 @@ fn local_view(st: &Settings, held: &[mounts::MountSpec], signed_in: bool, busy: 
     }
     if signed_in {
         // the ship this window is signed in to, wherever it runs: over HTTP, with this session
-        v = v.child(muted("The ship you are signed in to can be mounted too, over HTTP with this session: every page, or one part of the tree.")).child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(TextInput::new(&st.mount_root).label("Part of the tree").placeholder("a folder like notes, or empty for every page").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").mount_root).build(k).grow(1.0).min_w(0.0).key("mount-root"))
-                .child(Button::new("Mount this ship").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(mount_conn).build(k).key("mount-ship")),
-        );
+        v = v
+            .child(muted("The ship you are signed in to can be mounted too, over HTTP with this session: every page, or one part of the tree."))
+            .child(field_label(k, "Folder to mount (optional)"))
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(TextInput::new(&st.mount_root).label("Part of the tree").placeholder("a folder like notes, or empty for every page").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").mount_root).build(k).grow(1.0).min_w(0.0).key("mount-root"))
+                    .child(Button::new("Mount this ship").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).disabled(busy).on_press(mount_conn).build(k).key("mount-ship")),
+            );
     }
     if signed_in || st.local.as_ref().is_some_and(|l| l.iter().any(|x| x.lick)) {
-        v = v.child(TextInput::new(&st.mount_at).label("Folder to mount at").placeholder("~/ship-name when left empty").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").mount_at).build(k).w_full().key("mount-at"));
+        v = v.child(col().w_full().gap(3.0).child(field_label(k, "Mount location")).child(TextInput::new(&st.mount_at).label("Folder to mount at").placeholder("~/ship-name when left empty").on_edit(|s: &mut App| &mut s.settings.as_mut().expect("the settings are showing").mount_at).build(k).w_full().key("mount-at")));
     }
     if !held.is_empty() {
         v = v.child(text("Mounts").font(k.ty.small_medium).color(c.text_base));
@@ -21673,6 +21794,7 @@ fn stack_view(s: &App, st: &Settings, k: &Kit) -> Option<El> {
         let busy = st.grubbery.active;
         v = v
             .child(muted("%grubbery is missing. lattice runs as a nexus inside it, so it is installed first, over Ames from a publishing ship. This takes a few minutes: the whole desk transfers over Ames."))
+            .child(field_label(k, "Distribution ship"))
             .child(
                 row()
                     .w_full()
@@ -21779,8 +21901,10 @@ fn ship_view(s: &App, st: &Settings, k: &Kit) -> El {
         .gap(6.0)
         .padding(10.0)
         .radius(k.radius.md)
-        .fill(c.layer_01)
+        .fill(c.layer_02)
+        .child(field_label(k, "Node address"))
         .child(TextInput::new(&s.url).label("Ship address").placeholder("https://your-ship.example.com").on_edit(|s: &mut App| &mut s.url).build(k).w_full().key("ship-address"))
+        .child(field_label(k, "Access code"))
         .child(TextInput::new(&s.code).label("Access code").placeholder("+code").secure().on_edit(|s: &mut App| &mut s.code).on_submit(|s: &mut App, _| sign_in(s)).build(k).w_full().key("ship-code"))
         .child(
             row()
@@ -21795,412 +21919,705 @@ fn ship_view(s: &App, st: &Settings, k: &Kit) -> El {
     v.child(form)
 }
 
-/// The settings: the agent keys, each with what it may touch and a Revoke, and the form that makes one.
+/// Categorized settings: sticky category rail + search on desktop, drill-down category index on mobile.
 fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
     let (pub_ok, font, vim_on) = (s.prefs.pub_ok, s.prefs.font.as_str(), s.prefs.vim);
     let c = &k.c;
-    let ship = ship_view(s, st, k);
-    let mut fonts = row().gap(4.0).flex_wrap();
-    for (pref, name) in EDITOR_FONTS {
-        fonts = fonts.child(Button::new(name).control_size(ControlSize::Small).variant(if font == pref { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).on_press(move |s: &mut App| {
-            s.prefs.font = pref.to_owned();
-            save_prefs(s);
-        }).build(k).key(format!("font-{}", if pref.is_empty() { "app" } else { pref })));
-    }
-    let cur_read_font = s.prefs.read_font.as_str();
-    let mut read_fonts = row().key("read-fonts").gap(4.0).flex_wrap();
-    for (pref, name) in READ_FONTS {
-        let on = if pref.is_empty() { cur_read_font.is_empty() || cur_read_font == "proportional" } else { cur_read_font == pref };
-        read_fonts = read_fonts.child(
-            seg_pill(name, on, k)
-                .on_press(move |s: &mut App| {
-                    s.prefs.read_font = pref.to_owned();
-                    save_prefs(s);
-                })
-                .key(format!("read-font-{}", if pref.is_empty() { "proportional" } else { pref })),
-        );
-    }
-    let sample = editor_kit(k, font).ty.ui;
-    let editor = col()
-        .key("set-editor")
-        .w_full()
-        .gap(6.0)
-        .child(text("Reading font").font(k.ty.body_medium).color(c.text_base))
-        .child(text("Font used when reading Markdown pages, independent of Talon's UI font.").font(k.ty.small).color(c.text_muted).wrap())
-        .child(read_fonts)
-        .child(text("Editor").font(k.ty.body_medium).color(c.text_base).pt(6.0))
-        .child(text("The font a page's source is written in. Kept on this computer.").font(k.ty.small).color(c.text_muted).wrap())
-        .child(fonts)
-        .child({
-            // the size of the text in both editors, and whether a long line is broken at the room's edge
-            let now = edit_size(&s.prefs);
-            let mut sizes = row().key("edit-sizes").role("group").label("Text size").gap(4.0).center_y().flex_wrap().child(text("Size").font(k.ty.small).color(c.text_muted));
-            for size in EDIT_SIZES {
-                sizes = sizes.child(Button::new(format!("{size}")).control_size(ControlSize::Small).variant(if now == size { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).help(format!("Set the editor's text at {size} points")).on_press(move |s: &mut App| {
-                    s.prefs.edit_size = size;
-                    save_prefs(s);
-                }).build(k).key(format!("edit-size-{size}")));
-            }
-            sizes
-        })
-        .child(Switch::new(!s.prefs.no_wrap).label("Wrap long lines").on_toggle(|s: &mut App| {
-            s.prefs.no_wrap ^= true;
-            save_prefs(s);
-        }).build(k).key("edit-wrap"))
-        .child(Switch::new(vim_on).label("Vim mode in the source editor").on_toggle(|s: &mut App| {
-            s.prefs.vim = !s.prefs.vim;
-            save_prefs(s);
-        }).build(k).key("vim-on"))
-        .child(text("Modal editing: Esc for normal, i to insert, :w to save.").font(k.ty.small).color(c.text_muted).wrap())
-        .child(Switch::new(s.prefs.auto_merge).label("Auto-merge non-conflicting changes").on_toggle(|s: &mut App| {
-            s.prefs.auto_merge = !s.prefs.auto_merge;
-            save_prefs(s);
-        }).build(k).key("auto-merge"))
-        .child(text("When a page changes elsewhere in other sections while you edit, merge it in automatically.").font(k.ty.small).color(c.text_muted).wrap())
-        .child(Switch::new(s.prefs.show_know).label("Show Knowledge tab").on_toggle(|s: &mut App| {
-            s.prefs.show_know = !s.prefs.show_know;
-            save_prefs(s);
-        }).build(k).key("show-know"))
-        .child(text("Show the agent memory store and skills tab in the sidebar.").font(k.ty.small).color(c.text_muted).wrap())
-        .child(Switch::new(s.prefs.show_forum).label("Show Forum").on_toggle(|s: &mut App| {
-            s.prefs.show_forum = !s.prefs.show_forum;
-            save_prefs(s);
-        }).build(k).key("show-forum"))
-        .child(text("Show experimental discussion boards in the navigation ribbon.").font(k.ty.small).color(c.text_muted).wrap())
-        .child(Switch::new(s.prefs.show_orrery).label("Show Orrery integration").on_toggle(|s: &mut App| {
-            s.prefs.show_orrery = !s.prefs.show_orrery;
-            save_prefs(s);
-            s.orrery_up = None;
-            s.orrery_up_req.cancel();
-            stop_orrery_polling(s, None);
-            load_orrery_up(s);
-        }).build(k).key("show-orrery"))
-        .child(text("Show Send to orrery on pages when orrery is installed on your ship but not yet used.").font(k.ty.small).color(c.text_muted).wrap())
-        .child(col().w_full().padding(10.0).radius(k.radius.md).fill(c.layer_01).child(text("The quick brown fox jumps over the lazy dog \u{b7} 0123456789 \u{b7} il1 O0 \u{b7} |= ^- @ud").key("font-sample").font(sample).color(c.text_base).wrap_anywhere()));
-    // what is worn is chosen here as on the web client's settings page. Themes themselves are made there or in Talon
-    let worn = &s.prefs.worn;
-    let themed = worn.look().bg.is_some();
-    let pick = |label: String, on: bool| Button::new(label).control_size(ControlSize::Small).variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Ghost });
-    let mut theme = col().key("set-theme").w_full().gap(6.0).child(text("Theme").font(k.ty.body_medium).color(c.text_base));
-    if s.conn.is_some() {
-        let own = worn.own;
-        theme = theme
-            .child(Switch::new(own).label("Use a lattice-specific theme").on_toggle(move |s: &mut App| theme_change(s, |w| w.set_own(!own))).build(k).key("theme-own"))
-            .child(text(worn.said()).key("theme-worn").font(k.ty.small).color(c.text_muted).wrap());
-        if own {
-            let active = worn.own_active().map(str::to_owned);
-            let mut themes = row().key("theme-picks").gap(4.0).flex_wrap().child(pick("Built-in".into(), active.is_none()).on_press(|s: &mut App| theme_change(s, |w| w.set_active(None))).build(k).key("theme-pick:"));
-            for (id, name) in worn.themes() {
-                let on = active.as_deref() == Some(id.as_str());
-                let key = format!("theme-pick:{id}");
-                themes = themes.child(pick(name, on).on_press(move |s: &mut App| theme_change(s, |w| w.set_active(Some(&id)))).build(k).key(key));
-            }
-            let accent = worn.own_accent();
-            let custom = matches!(accent, theme::Accent::Custom(_));
-            let mut accents = row().key("theme-accent").gap(4.0).center_y().flex_wrap()
-                .child(pick("Off".into(), accent == theme::Accent::Off).on_press(|s: &mut App| theme_change(s, |w| w.set_accent(theme::Accent::Off))).build(k).key("accent-off"))
-                .child(pick("Profile colour".into(), accent == theme::Accent::Profile).on_press(|s: &mut App| theme_change(s, |w| w.set_accent(theme::Accent::Profile))).build(k).key("accent-profile"))
-                .child(pick("Custom".into(), custom).on_press(|s: &mut App| {
-                    // the colour it had, or lattice's own green to start from
-                    let hex = match s.prefs.worn.own_accent() {
-                        theme::Accent::Custom(h) if !h.is_empty() => h,
-                        _ => s.prefs.worn.accent.get("customHex").and_then(|v| v.as_str()).and_then(theme::hex_of).unwrap_or_else(|| "#4A7C59".to_owned()),
-                    };
-                    s.accent_hex = TextEdit::new(hex.as_str());
-                    theme_change(s, |w| w.set_accent(theme::Accent::Custom(hex)));
-                }).build(k).key("accent-custom"));
-            if custom {
-                let shown = theme::hex_of(&s.accent_hex.text).and_then(|h| rune::color::hex(&h.to_lowercase()));
-                let invalid = !s.accent_hex.text.trim().is_empty() && shown.is_none();
-                let open = st.color_picker == Some(0);
-                let swatch = el()
-                    .key("accent-swatch")
-                    .role("button")
-                    .label("Pick accent colour")
-                    .size(22.0, 22.0)
-                    .radius(4.0)
-                    .fill(shown.unwrap_or(rune::Color::TRANSPARENT))
-                    .border(if open || invalid { 2.0 } else { 1.0 }, if invalid { c.danger.icon } else if open { c.text_accent } else { c.border_base })
-                    .on_press(|s: &mut App| {
-                        if let Some(st) = s.settings.as_mut() {
-                            st.color_picker = if st.color_picker == Some(0) { None } else { Some(0) };
-                        }
-                    });
-                accents = accents
-                    .child(swatch)
-                    .child(TextInput::new(&s.accent_hex).label("The accent's colour").placeholder("#RRGGBB, then Return").on_edit(|s: &mut App| &mut s.accent_hex).on_submit(|s: &mut App, _| match theme::hex_of(&s.accent_hex.text) {
-                        Some(hex) => theme_change(s, |w| w.set_accent(theme::Accent::Custom(hex))),
-                        None => s.note = "A colour is six hex figures, as #4A7C59".into(),
-                    }).build(k).w(150.0).key("accent-hex"));
-                if invalid {
-                    accents = accents.child(text("Invalid hex (#RRGGBB)").font(k.ty.small).color(c.danger.icon));
-                }
-            }
-            let accent_picker = (custom && st.color_picker == Some(0)).then(|| {
-                color_palette_widget(0, &s.accent_hex.text, k, |s: &mut App, hex: String| {
-                    s.accent_hex = TextEdit::new(hex.as_str());
-                    theme_change(s, |w| w.set_accent(theme::Accent::Custom(hex)));
-                })
-            });
-            // a new theme starts light or dark as the window is now
-            let dark_now = k.c.text_base.luminance() > k.c.bg_base.luminance();
-            let mut tools = row().key("theme-tools").gap(4.0).child(Button::new("New theme").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
-                let id = format!("r{:x}", api::since_epoch().map_or(0, |d| d.as_nanos()));
-                draft_open(s, theme::Draft::new(id, dark_now));
-            }).build(k).key("theme-new"));
-            if let Some(cur) = worn.own_draft() {
-                let id = cur.id.clone();
-                tools = tools
-                    .child(Button::new("Edit").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| draft_open(s, cur.clone())).build(k).key("theme-edit"))
-                    .child(Button::new("Delete").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
-                        s.theme_draft = None;
-                        theme_change(s, |w| w.delete_theme(&id));
-                    }).build(k).key("theme-delete"));
-            }
-            theme = theme
-                .child(text("Your own themes: pick five colours and the rest is worked out. Saved to your ship, so they follow you to every device.").font(k.ty.small).color(c.text_muted).wrap())
-                .child(themes)
-                .child(tools)
-                .children(draft_now(s).map(|d| draft_view(s, &d, k)))
-                .child(text("An accent: one colour over whichever theme is in use, as in Talon.").font(k.ty.small).color(c.text_muted).wrap())
-                .child(accents)
-                .children(accent_picker);
-        }
-        let own_font = worn.own_font;
-        theme = theme
-            .child(Switch::new(!own_font).label("Use Talon's font").on_toggle(move |s: &mut App| theme_change(s, |w| w.set_own_font(!own_font))).build(k).key("theme-font-on"))
-            .child(text(worn.font_said()).key("theme-font").font(k.ty.small).color(c.text_muted).wrap());
-    } else {
-        theme = theme.child(text("The sample pages wear the built-in theme.").key("theme-worn").font(k.ty.small).color(c.text_muted).wrap());
-    }
-    let theme = theme.child(theme_mode_controls(s, k, themed, cfg!(target_arch = "wasm32")));
-    // the way back from "do not ask again"
-    let mut publishing = col()
-        .key("set-publishing")
-        .w_full()
-        .gap(6.0)
-        .child(text("Publishing").font(k.ty.body_medium).color(c.text_base))
-        .child(text(if pub_ok { "Making a page public does not ask first on this computer." } else { "Making a page public asks first." }).key("publish-state").font(k.ty.small).color(c.text_muted).wrap());
-    if pub_ok {
-        publishing = publishing.child(row().child(Button::new("Ask before making a page public").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| {
-            s.prefs.pub_ok = false;
-            s.prefs.save();
-        }).build(k).key("publish-ask")));
-    }
     let muted = |t: &str| text(t.to_owned()).font(k.ty.small).color(c.text_muted).wrap_anywhere();
     let panels = settings_panels_for(cfg!(target_arch = "wasm32"));
-    let mut page = col().key("settings").w_full().max_w(760.0).min_w(0.0).padding(28.0).gap(12.0).child(ship).children(stack_view(s, st, k));
-    if panels.local_piers_and_mounts {
-        page = page.child(local_view(st, &s.global.mounts, s.conn.is_some(), s.global.mount_req.is_pending(), s.local_req.is_pending(), k));
-    }
-    page = page.child(vault_view(st, &s.vault_said, s.vault_req.is_pending() || s.vault_read_req.is_pending(), k));
-    if panels.scheduled_backups {
-        page = page.child(backups_view(st, &s.global.backups, &s.global.bk_said, s.global.bk_req.is_pending(), k));
-    }
-    page = page.child(text("Agent keys").font(k.ty.body_medium).color(c.text_base)).child(muted(
-        "A key lets an agent, such as the lattice plugin for Claude Code or Hermes, use your memory and pages without your login. Everything a key saves is signed with the name it writes as, and its scope says what it may touch. Publishing, sharing and settings stay yours whatever the scope.",
-    ));
-    if let Some(token) = &st.token {
-        let copy = token.clone();
-        page = page.child(
+    let mobile = is_mobile_width(s.global.viewport_w);
+
+    // Category 1: Your node (Connection, stack, local mounts, publishing prompt)
+    let connection_section = || {
+        let mut publishing = col()
+            .key("set-publishing")
+            .w_full()
+            .gap(6.0)
+            .child(text("Publishing").font(k.ty.body_medium).color(c.text_base))
+            .child(text(if pub_ok { "Making a page public does not ask first on this computer." } else { "Making a page public asks first." }).key("publish-state").font(k.ty.small).color(c.text_muted).wrap());
+        if pub_ok {
+            publishing = publishing.child(row().child(Button::new("Ask before making a page public").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| {
+                s.prefs.pub_ok = false;
+                s.prefs.save();
+            }).build(k).key("publish-ask")));
+        }
+        let mut sec = col()
+            .w_full()
+            .gap(14.0)
+            .child(settings_card(k, "card-ship", ship_view(s, st, k)))
+            .children(stack_view(s, st, k).map(|v| settings_card(k, "card-stack", v)));
+        if panels.local_piers_and_mounts {
+            sec = sec.child(settings_card(k, "card-local", local_view(st, &s.global.mounts, s.conn.is_some(), s.global.mount_req.is_pending(), s.local_req.is_pending(), k)));
+        }
+        sec.child(settings_card(k, "card-publishing", publishing))
+    };
+
+    // Category 2: Appearance (Theme + reading font)
+    let appearance_section = || {
+        let worn = &s.prefs.worn;
+        let themed = worn.look().bg.is_some();
+        let pick = |label: String, on: bool| Button::new(label).control_size(ControlSize::Small).variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Ghost });
+        let mut theme = col().key("set-theme").w_full().gap(6.0).child(text("Theme").font(k.ty.body_medium).color(c.text_base));
+        if s.conn.is_some() {
+            let own = worn.own;
+            theme = theme
+                .child(Switch::new(own).label("Use a lattice-specific theme").on_toggle(move |s: &mut App| theme_change(s, |w| w.set_own(!own))).build(k).key("theme-own"))
+                .child(text(worn.said()).key("theme-worn").font(k.ty.small).color(c.text_muted).wrap());
+            if own {
+                let active = worn.own_active().map(str::to_owned);
+                let mut themes = row().key("theme-picks").gap(4.0).flex_wrap().child(pick("Built-in".into(), active.is_none()).on_press(|s: &mut App| theme_change(s, |w| w.set_active(None))).build(k).key("theme-pick:"));
+                for (id, name) in worn.themes() {
+                    let on = active.as_deref() == Some(id.as_str());
+                    let key = format!("theme-pick:{id}");
+                    themes = themes.child(pick(name, on).on_press(move |s: &mut App| theme_change(s, |w| w.set_active(Some(&id)))).build(k).key(key));
+                }
+                let accent = worn.own_accent();
+                let custom = matches!(accent, theme::Accent::Custom(_));
+                let mut accents = row().key("theme-accent").gap(4.0).center_y().flex_wrap()
+                    .child(pick("Off".into(), accent == theme::Accent::Off).on_press(|s: &mut App| theme_change(s, |w| w.set_accent(theme::Accent::Off))).build(k).key("accent-off"))
+                    .child(pick("Profile colour".into(), accent == theme::Accent::Profile).on_press(|s: &mut App| theme_change(s, |w| w.set_accent(theme::Accent::Profile))).build(k).key("accent-profile"))
+                    .child(pick("Custom".into(), custom).on_press(|s: &mut App| {
+                        let hex = match s.prefs.worn.own_accent() {
+                            theme::Accent::Custom(h) if !h.is_empty() => h,
+                            _ => s.prefs.worn.accent.get("customHex").and_then(|v| v.as_str()).and_then(theme::hex_of).unwrap_or_else(|| "#4A7C59".to_owned()),
+                        };
+                        s.accent_hex = TextEdit::new(hex.as_str());
+                        theme_change(s, |w| w.set_accent(theme::Accent::Custom(hex)));
+                    }).build(k).key("accent-custom"));
+                if custom {
+                    let shown = theme::hex_of(&s.accent_hex.text).and_then(|h| rune::color::hex(&h.to_lowercase()));
+                    let invalid = !s.accent_hex.text.trim().is_empty() && shown.is_none();
+                    let open = st.color_picker == Some(0);
+                    let swatch = el()
+                        .key("accent-swatch")
+                        .role("button")
+                        .label("Pick accent colour")
+                        .size(22.0, 22.0)
+                        .radius(4.0)
+                        .fill(shown.unwrap_or(rune::Color::TRANSPARENT))
+                        .border(if open || invalid { 2.0 } else { 1.0 }, if invalid { c.danger.icon } else if open { c.text_accent } else { c.border_base })
+                        .on_press(|s: &mut App| {
+                            if let Some(st) = s.settings.as_mut() {
+                                st.color_picker = if st.color_picker == Some(0) { None } else { Some(0) };
+                            }
+                        });
+                    accents = accents
+                        .child(swatch)
+                        .child(TextInput::new(&s.accent_hex).label("The accent's colour").placeholder("#RRGGBB, then Return").on_edit(|s: &mut App| &mut s.accent_hex).on_submit(|s: &mut App, _| match theme::hex_of(&s.accent_hex.text) {
+                            Some(hex) => theme_change(s, |w| w.set_accent(theme::Accent::Custom(hex))),
+                            None => s.note = "A colour is six hex figures, as #4A7C59".into(),
+                        }).build(k).w(150.0).key("accent-hex"));
+                    if invalid {
+                        accents = accents.child(text("Invalid hex (#RRGGBB)").font(k.ty.small).color(c.danger.icon));
+                    }
+                }
+                let accent_picker = (custom && st.color_picker == Some(0)).then(|| {
+                    color_palette_widget(0, &s.accent_hex.text, k, |s: &mut App, hex: String| {
+                        s.accent_hex = TextEdit::new(hex.as_str());
+                        theme_change(s, |w| w.set_accent(theme::Accent::Custom(hex)));
+                    })
+                });
+                let dark_now = k.c.text_base.luminance() > k.c.bg_base.luminance();
+                let mut tools = row().key("theme-tools").gap(4.0).child(Button::new("New theme").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
+                    let id = format!("r{:x}", api::since_epoch().map_or(0, |d| d.as_nanos()));
+                    draft_open(s, theme::Draft::new(id, dark_now));
+                }).build(k).key("theme-new"));
+                if let Some(cur) = worn.own_draft() {
+                    let id = cur.id.clone();
+                    tools = tools
+                        .child(Button::new("Edit").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| draft_open(s, cur.clone())).build(k).key("theme-edit"))
+                        .child(Button::new("Delete").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
+                            s.theme_draft = None;
+                            theme_change(s, |w| w.delete_theme(&id));
+                        }).build(k).key("theme-delete"));
+                }
+                theme = theme
+                    .child(text("Your own themes: pick five colours and the rest is worked out. Saved to your ship, so they follow you to every device.").font(k.ty.small).color(c.text_muted).wrap())
+                    .child(themes)
+                    .child(tools)
+                    .children(draft_now(s).map(|d| draft_view(s, &d, k)))
+                    .child(text("An accent: one colour over whichever theme is in use, as in Talon.").font(k.ty.small).color(c.text_muted).wrap())
+                    .child(accents)
+                    .children(accent_picker);
+            }
+            let own_font = worn.own_font;
+            theme = theme
+                .child(Switch::new(!own_font).label("Use Talon's font").on_toggle(move |s: &mut App| theme_change(s, |w| w.set_own_font(!own_font))).build(k).key("theme-font-on"))
+                .child(text(worn.font_said()).key("theme-font").font(k.ty.small).color(c.text_muted).wrap());
+        } else {
+            theme = theme.child(text("The sample pages wear the built-in theme.").key("theme-worn").font(k.ty.small).color(c.text_muted).wrap());
+        }
+        let theme = theme.child(theme_mode_controls(s, k, themed, cfg!(target_arch = "wasm32")));
+
+        let cur_read_font = s.prefs.read_font.as_str();
+        let mut read_fonts = row().key("read-fonts").gap(4.0).flex_wrap();
+        for (pref, name) in READ_FONTS {
+            let on = if pref.is_empty() { cur_read_font.is_empty() || cur_read_font == "proportional" } else { cur_read_font == pref };
+            read_fonts = read_fonts.child(
+                seg_pill(name, on, k)
+                    .on_press(move |s: &mut App| {
+                        s.prefs.read_font = pref.to_owned();
+                        save_prefs(s);
+                    })
+                    .key(format!("read-font-{}", if pref.is_empty() { "proportional" } else { pref })),
+            );
+        }
+        let reading_card = settings_card(
+            k,
+            "card-reading-font",
             col()
-                .key("key-token")
                 .w_full()
                 .gap(6.0)
-                .padding(10.0)
-                .radius(k.radius.md)
-                .fill(c.layer_01)
-                .child(text("Copy this key now. It is not shown again.").font(k.ty.small_medium).color(c.text_base))
-                .child(text(token.clone()).key("key-secret").font(k.ty.mono).color(c.text_base).wrap_anywhere().selectable(true))
-                .child(row().child(Button::new("Copy").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press_tx(move |s: &mut App, tx: &mut Tx| {
-                    tx.copy(copy.clone());
-                    s.note = "the key is copied".into();
-                }).build(k).key("key-copy"))),
+                .child(text("Reading font").font(k.ty.body_medium).color(c.text_base))
+                .child(text("Font used when reading Markdown pages, independent of Talon's UI font.").font(k.ty.small).color(c.text_muted).wrap())
+                .child(read_fonts),
         );
-    }
-    match &st.keys {
-        None => page = page.child(muted("reading the keys\u{2026}")),
-        Some(keys) if keys.is_empty() => page = page.child(muted("No keys yet.")),
-        Some(keys) => {
-            for key in keys {
-                let (id, title) = (key.id.clone(), key.title.clone());
-                let editing_this = st.key_edit.as_ref().is_some_and(|e| e.id == key.id);
-                let key_for_edit = key.clone();
-                let mut card = col()
-                    .key(format!("key-{}", key.id))
+        col().w_full().gap(14.0).child(settings_card(k, "card-theme", theme)).child(reading_card)
+    };
+
+    // Category 3: Editor
+    let editor_section = || {
+        let mut fonts = row().gap(4.0).flex_wrap();
+        for (pref, name) in EDITOR_FONTS {
+            fonts = fonts.child(Button::new(name).control_size(ControlSize::Small).variant(if font == pref { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).on_press(move |s: &mut App| {
+                s.prefs.font = pref.to_owned();
+                save_prefs(s);
+            }).build(k).key(format!("font-{}", if pref.is_empty() { "app" } else { pref })));
+        }
+        let sample = editor_kit(k, font).ty.ui;
+        let now = edit_size(&s.prefs);
+        let mut sizes = row().key("edit-sizes").role("group").label("Text size").gap(4.0).center_y().flex_wrap().child(text("Size").font(k.ty.small).color(c.text_muted));
+        for size in EDIT_SIZES {
+            sizes = sizes.child(Button::new(format!("{size}")).control_size(ControlSize::Small).variant(if now == size { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).help(format!("Set the editor's text at {size} points")).on_press(move |s: &mut App| {
+                s.prefs.edit_size = size;
+                save_prefs(s);
+            }).build(k).key(format!("edit-size-{size}")));
+        }
+        let editor = col()
+            .key("set-editor")
+            .w_full()
+            .gap(8.0)
+            .child(text("Source editor").font(k.ty.body_medium).color(c.text_base))
+            .child(text("The font a page's source is written in. Kept on this computer.").font(k.ty.small).color(c.text_muted).wrap())
+            .child(fonts)
+            .child(sizes)
+            .child(col().w_full().padding(10.0).radius(k.radius.sm).fill(c.layer_02).child(text("The quick brown fox jumps over the lazy dog \u{b7} 0123456789 \u{b7} il1 O0 \u{b7} |= ^- @ud").key("font-sample").font(sample).color(c.text_base).wrap_anywhere()))
+            .child(Divider::horizontal().build(k).my(2.0))
+            .child(Switch::new(!s.prefs.no_wrap).label("Wrap long lines").on_toggle(|s: &mut App| {
+                s.prefs.no_wrap ^= true;
+                save_prefs(s);
+            }).build(k).key("edit-wrap"))
+            .child(Switch::new(vim_on).label("Vim mode in the source editor").on_toggle(|s: &mut App| {
+                s.prefs.vim = !s.prefs.vim;
+                save_prefs(s);
+            }).build(k).key("vim-on"))
+            .child(text("Modal editing: Esc for normal, i to insert, :w to save.").font(k.ty.small).color(c.text_muted).wrap())
+            .child(Switch::new(s.prefs.auto_merge).label("Auto-merge non-conflicting changes").on_toggle(|s: &mut App| {
+                s.prefs.auto_merge = !s.prefs.auto_merge;
+                save_prefs(s);
+            }).build(k).key("auto-merge"))
+            .child(text("When a page changes elsewhere in other sections while you edit, merge it in automatically.").font(k.ty.small).color(c.text_muted).wrap());
+        settings_card(k, "card-editor", editor)
+    };
+
+    // Category 4: Backups & vault
+    let backups_section = || {
+        let mut sec = col()
+            .w_full()
+            .gap(14.0)
+            .child(settings_card(k, "card-vault", vault_view(st, &s.vault_said, s.vault_req.is_pending() || s.vault_read_req.is_pending(), k)));
+        if panels.scheduled_backups {
+            sec = sec.child(settings_card(k, "card-backups", backups_view(st, &s.global.backups, &s.global.bk_said, s.global.bk_req.is_pending(), k)));
+        }
+        sec
+    };
+
+    // Category 5: Agent keys
+    let keys_section = || {
+        let mut sec = col()
+            .key("set-keys")
+            .w_full()
+            .gap(12.0)
+            .child(muted(
+                "A key lets an agent, such as the lattice plugin for Claude Code or Hermes, use your memory and pages without your login. Everything a key saves is signed with the name it writes as, and its scope says what it may touch. Publishing, sharing and settings stay yours whatever the scope.",
+            ));
+        if let Some(token) = &st.token {
+            let copy = token.clone();
+            sec = sec.child(
+                col()
+                    .key("key-token")
                     .w_full()
                     .gap(6.0)
-                    .padding(10.0)
+                    .padding(12.0)
                     .radius(k.radius.md)
                     .fill(c.layer_01)
-                    .child(text(key.title.clone()).font(k.ty.ui).color(c.text_base).wrap_anywhere())
-                    .child(muted(&key.detail))
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .child(
-                                Button::new(if editing_this { "Close" } else { "Edit" })
-                                    .control_size(ControlSize::Small)
-                                    .variant(ButtonVariant::Ghost)
-                                    .help("Change this key's permissions without replacing it")
-                                    .on_press(move |s: &mut App| {
-                                        if let Some(st) = &mut s.settings {
-                                            if st.key_edit.as_ref().is_some_and(|e| e.id == key_for_edit.id) {
-                                                st.key_edit = None;
-                                            } else {
-                                                st.key_edit = Some(KeyEdit::from_key(&key_for_edit));
-                                            }
-                                        }
-                                    })
-                                    .build(k)
-                                    .key(format!("key-edit-{}", key.id)),
-                            )
-                            .child(Button::new("Revoke").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).help("It stops working at once").on_press(move |s: &mut App| s.prompt = Some(Prompt::KeyRevoke(id.clone(), title.clone()))).build(k).key(format!("key-revoke-{}", key.id))),
-                    );
-                if let Some(ed) = st.key_edit.as_ref().filter(|e| e.id == key.id) {
-                    let epick = |group: &'static str, now: &'static str, opts: &[(&'static str, &'static str)]| {
-                        let mut r = row().gap(4.0).flex_wrap();
-                        for &(val, label) in opts {
-                            r = r.child(
-                                Button::new(label.to_owned())
-                                    .control_size(ControlSize::Small)
-                                    .variant(if now == val { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
-                                    .on_press(move |s: &mut App| {
-                                        if let Some(ed) = s.settings.as_mut().and_then(|st| st.key_edit.as_mut()) {
-                                            match group {
-                                                "memory" => ed.memory = val,
-                                                "pages" => ed.pages = val,
-                                                "web" => ed.web = val,
-                                                _ => ed.skills = val,
-                                            }
-                                        }
-                                    })
-                                    .build(k)
-                                    .key(format!("ke-{}-{group}-{val}", key.id)),
-                            );
-                        }
-                        r
-                    };
-                    let eline = |i: usize, label: &str, hint: &str, suffix: &str| {
-                        col()
-                            .w_full()
-                            .gap(2.0)
-                            .child(muted(label))
-                            .child(TextInput::new(&ed.f[i]).label(label.to_owned()).placeholder(hint.to_owned()).on_edit(move |s: &mut App| key_edit_field(s, i)).build(k).w_full().key(format!("ke-{}-{suffix}", key.id)))
-                    };
-                    let mut editor = col()
-                        .key(format!("key-editor-{}", key.id))
+                    .border(1.0, sel_border(k))
+                    .child(text("Copy this key now. It is not shown again.").font(k.ty.small_medium).color(c.text_base))
+                    .child(text(token.clone()).key("key-secret").font(k.ty.mono).color(c.text_base).wrap_anywhere().selectable(true))
+                    .child(row().child(Button::new("Copy").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                        tx.copy(copy.clone());
+                        s.note = "the key is copied".into();
+                    }).build(k).key("key-copy"))),
+            );
+        }
+        match &st.keys {
+            None => sec = sec.child(muted("reading the keys\u{2026}")),
+            Some(keys) if keys.is_empty() => sec = sec.child(muted("No keys yet.")),
+            Some(keys) => {
+                for key in keys {
+                    let (id, title) = (key.id.clone(), key.title.clone());
+                    let editing_this = st.key_edit.as_ref().is_some_and(|e| e.id == key.id);
+                    let key_for_edit = key.clone();
+                    let mut card = col()
+                        .key(format!("key-{}", key.id))
                         .w_full()
-                        .gap(8.0)
-                        .padding(8.0)
-                        .radius(k.radius.sm)
-                        .fill(c.layer_02)
-                        .child(eline(0, "Name", "laptop Claude", "name"))
-                        .child(muted("Memory"))
-                        .child(epick("memory", ed.memory, &[("write", "Read and write"), ("read", "Read"), ("none", "None")]))
-                        .child(muted("Pages"))
-                        .child(epick("pages", ed.pages, &[("read", "Read"), ("write", "Read, write private pages"), ("none", "None"), ("some", "Scoped to paths")]));
-                    if ed.pages == "some" {
-                        editor = editor.child(eline(1, "Pages read paths", "/notes, /projects", "pread")).child(eline(2, "Pages write paths", "/notes/agent", "pwrite"));
-                    }
-                    editor = editor.child(muted("Other ships")).child(epick("web", ed.web, &[("off", "None"), ("all", "Read all ships"), ("some", "Scoped to one ship")]));
-                    if ed.web == "some" {
-                        editor = editor.child(eline(3, "Ship", "~sampel-palnet", "wship")).child(eline(4, "Its read paths", "/x", "wread")).child(eline(5, "Its write paths", "/x/out", "wwrite"));
-                        if !ed.extra_web.is_empty() {
-                            let kept = ed.extra_web.keys().cloned().collect::<Vec<_>>().join(", ");
-                            editor = editor.child(muted(&format!("Other scoped ships kept: {kept}")));
-                        }
-                    }
-                    editor = editor
-                        .child(muted("Skills"))
-                        .child(epick("skills", ed.skills, &[("none", "None"), ("read", "Read"), ("write", "Read and write")]))
-                        .child(
-                            Switch::new(ed.sensitive)
-                                .label("Read sensitive memories")
-                                .on_toggle(|s: &mut App| {
-                                    if let Some(ed) = s.settings.as_mut().and_then(|st| st.key_edit.as_mut()) {
-                                        ed.sensitive = !ed.sensitive;
-                                    }
-                                })
-                                .build(k)
-                                .key(format!("ke-{}-sensitive", key.id)),
-                        )
+                        .gap(6.0)
+                        .padding(12.0)
+                        .radius(k.radius.md)
+                        .fill(c.layer_01)
+                        .border(1.0, c.border_weak)
+                        .child(text(key.title.clone()).font(k.ty.ui_medium).color(c.text_base).wrap_anywhere())
+                        .child(muted(&key.detail))
                         .child(
                             row()
                                 .gap(6.0)
-                                .child({
-                                    let saving_this = st.saving_edit.as_deref() == Some(key.id.as_str());
-                                    Button::new(if saving_this { "Saving\u{2026}" } else { "Save" }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(saving_this).on_press(key_save_edit).build(k).key(format!("ke-{}-save", key.id))
-                                })
                                 .child(
-                                    Button::new("Cancel")
+                                    Button::new(if editing_this { "Close" } else { "Edit" })
                                         .control_size(ControlSize::Small)
-                                        .variant(ButtonVariant::GhostMuted)
-                                        .on_press(|s: &mut App| {
+                                        .variant(ButtonVariant::Ghost)
+                                        .help("Change this key's permissions without replacing it")
+                                        .on_press(move |s: &mut App| {
                                             if let Some(st) = &mut s.settings {
-                                                st.key_edit = None;
+                                                if st.key_edit.as_ref().is_some_and(|e| e.id == key_for_edit.id) {
+                                                    st.key_edit = None;
+                                                } else {
+                                                    st.key_edit = Some(KeyEdit::from_key(&key_for_edit));
+                                                }
                                             }
                                         })
                                         .build(k)
-                                        .key(format!("ke-{}-cancel", key.id)),
-                                ),
+                                        .key(format!("key-edit-{}", key.id)),
+                                )
+                                .child(Button::new("Revoke").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).help("It stops working at once").on_press(move |s: &mut App| s.prompt = Some(Prompt::KeyRevoke(id.clone(), title.clone()))).build(k).key(format!("key-revoke-{}", key.id))),
                         );
-                    card = card.child(editor);
-                }
-                page = page.child(card);
-            }
-        }
-    }
-    // one of a few: what the key may do with one thing
-    let pick = |group: &'static str, now: &'static str, opts: &[(&'static str, &'static str)]| {
-        let mut r = row().gap(4.0).flex_wrap();
-        for &(val, label) in opts {
-            r = r.child(Button::new(label.to_owned()).control_size(ControlSize::Small).variant(if now == val { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).on_press(move |s: &mut App| {
-                if let Some(st) = &mut s.settings {
-                    match group {
-                        "memory" => st.memory = val,
-                        "pages" => st.pages = val,
-                        "web" => st.web = val,
-                        _ => st.skills = val,
+                    if let Some(ed) = st.key_edit.as_ref().filter(|e| e.id == key.id) {
+                        let epick = |group: &'static str, now: &'static str, opts: &[(&'static str, &'static str)]| {
+                            let mut r = row().gap(4.0).flex_wrap();
+                            for &(val, label) in opts {
+                                r = r.child(
+                                    Button::new(label.to_owned())
+                                        .control_size(ControlSize::Small)
+                                        .variant(if now == val { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                                        .on_press(move |s: &mut App| {
+                                            if let Some(ed) = s.settings.as_mut().and_then(|st| st.key_edit.as_mut()) {
+                                                match group {
+                                                    "memory" => ed.memory = val,
+                                                    "pages" => ed.pages = val,
+                                                    "web" => ed.web = val,
+                                                    _ => ed.skills = val,
+                                                }
+                                            }
+                                        })
+                                        .build(k)
+                                        .key(format!("ke-{}-{group}-{val}", key.id)),
+                                );
+                            }
+                            r
+                        };
+                        let eline = |i: usize, label: &str, hint: &str, suffix: &str| {
+                            col()
+                                .w_full()
+                                .gap(2.0)
+                                .child(field_label(k, label))
+                                .child(TextInput::new(&ed.f[i]).label(label.to_owned()).placeholder(hint.to_owned()).on_edit(move |s: &mut App| key_edit_field(s, i)).build(k).w_full().key(format!("ke-{}-{suffix}", key.id)))
+                        };
+                        let mut editor = col()
+                            .key(format!("key-editor-{}", key.id))
+                            .w_full()
+                            .gap(8.0)
+                            .padding(10.0)
+                            .radius(k.radius.sm)
+                            .fill(c.layer_02)
+                            .child(eline(0, "Name", "laptop Claude", "name"))
+                            .child(field_label(k, "Memory"))
+                            .child(epick("memory", ed.memory, &[("write", "Read and write"), ("read", "Read"), ("none", "None")]))
+                            .child(field_label(k, "Pages"))
+                            .child(epick("pages", ed.pages, &[("read", "Read"), ("write", "Read, write private pages"), ("none", "None"), ("some", "Scoped to paths")]));
+                        if ed.pages == "some" {
+                            editor = editor.child(eline(1, "Pages read paths", "/notes, /projects", "pread")).child(eline(2, "Pages write paths", "/notes/agent", "pwrite"));
+                        }
+                        editor = editor.child(field_label(k, "Other ships")).child(epick("web", ed.web, &[("off", "None"), ("all", "Read all ships"), ("some", "Scoped to one ship")]));
+                        if ed.web == "some" {
+                            editor = editor.child(eline(3, "Ship", "~sampel-palnet", "wship")).child(eline(4, "Its read paths", "/x", "wread")).child(eline(5, "Its write paths", "/x/out", "wwrite"));
+                            if !ed.extra_web.is_empty() {
+                                let kept = ed.extra_web.keys().cloned().collect::<Vec<_>>().join(", ");
+                                editor = editor.child(muted(&format!("Other scoped ships kept: {kept}")));
+                            }
+                        }
+                        editor = editor
+                            .child(field_label(k, "Skills"))
+                            .child(epick("skills", ed.skills, &[("none", "None"), ("read", "Read"), ("write", "Read and write")]))
+                            .child(
+                                Switch::new(ed.sensitive)
+                                    .label("Read sensitive memories")
+                                    .on_toggle(|s: &mut App| {
+                                        if let Some(ed) = s.settings.as_mut().and_then(|st| st.key_edit.as_mut()) {
+                                            ed.sensitive = !ed.sensitive;
+                                        }
+                                    })
+                                    .build(k)
+                                    .key(format!("ke-{}-sensitive", key.id)),
+                            )
+                            .child(
+                                row()
+                                    .gap(6.0)
+                                    .child({
+                                        let saving_this = st.saving_edit.as_deref() == Some(key.id.as_str());
+                                        Button::new(if saving_this { "Saving\u{2026}" } else { "Save" }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(saving_this).on_press(key_save_edit).build(k).key(format!("ke-{}-save", key.id))
+                                    })
+                                    .child(
+                                        Button::new("Cancel")
+                                            .control_size(ControlSize::Small)
+                                            .variant(ButtonVariant::GhostMuted)
+                                            .on_press(|s: &mut App| {
+                                                if let Some(st) = &mut s.settings {
+                                                    st.key_edit = None;
+                                                }
+                                            })
+                                            .build(k)
+                                            .key(format!("ke-{}-cancel", key.id)),
+                                    ),
+                            );
+                        card = card.child(editor);
                     }
+                    sec = sec.child(card);
                 }
-            }).build(k).key(format!("k{group}-{val}")));
-        }
-        r
-    };
-    let line = |i: usize, label: &str, hint: &str, key: &str| col().w_full().gap(2.0).child(muted(label)).child(TextInput::new(&st.f[i]).label(label.to_owned()).placeholder(hint.to_owned()).on_edit(move |s: &mut App| settings_field(s, i)).build(k).w_full().key(key.to_owned()));
-    let mut form = col()
-        .key("key-form")
-        .w_full()
-        .gap(8.0)
-        .padding(10.0)
-        .radius(k.radius.md)
-        .fill(c.layer_01)
-        .child(text("Make a key").font(k.ty.small_medium).color(c.text_base))
-        .child(line(0, "Name", "laptop Claude", "key-name"))
-        .child(line(1, "Writes as", "claude-laptop", "key-by"))
-        .child(muted("Memory"))
-        .child(pick("memory", st.memory, &[("write", "Read and write"), ("read", "Read"), ("none", "None")]))
-        .child(muted("Pages"))
-        .child(pick("pages", st.pages, &[("read", "Read"), ("write", "Read, write private pages"), ("none", "None"), ("some", "Scoped to paths")]));
-    if st.pages == "some" {
-        form = form.child(line(2, "Pages read paths", "/notes, /projects", "key-pread")).child(line(3, "Pages write paths", "/notes/agent", "key-pwrite"));
-    }
-    form = form.child(muted("Other ships")).child(pick("web", st.web, &[("off", "None"), ("all", "Read all ships"), ("some", "Scoped to one ship")]));
-    if st.web == "some" {
-        form = form.child(line(4, "Ship", "~sampel-palnet", "key-wship")).child(line(5, "Its read paths", "/x", "key-wread")).child(line(6, "Its write paths", "/x/out", "key-wwrite"));
-    }
-    form = form
-        .child(muted("Skills"))
-        .child(pick("skills", st.skills, &[("none", "None"), ("read", "Read"), ("write", "Read and write")]))
-        .child(Switch::new(st.sensitive).label("Read sensitive memories").on_toggle(|s: &mut App| {
-            if let Some(st) = &mut s.settings {
-                st.sensitive = !st.sensitive;
             }
-        }).build(k).key("key-sensitive"))
-        .child(muted("A memory with sensitive: yes in its front matter (health, money, family) is invisible to a key without this. A key with it can read them, but for 12 hours after reading one, everything it writes is marked sensitive too, so it cannot pass what it read to a key without clearance. You can edit a key's permissions or clearance later without replacing it (removing clearance does not shorten an active 12-hour window)."))
-        .child(row().child(Button::new(if st.minting { "Making\u{2026}" } else { "Make key" }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(st.minting).on_press(key_make).build(k).key("key-make")));
-    col().key("settings-pane").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(page.child(form).child(settings_more(s, st, k)).child(publishing).child(theme).child(editor))).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
+        }
+        let pick = |group: &'static str, now: &'static str, opts: &[(&'static str, &'static str)]| {
+            let mut r = row().gap(4.0).flex_wrap();
+            for &(val, label) in opts {
+                r = r.child(Button::new(label.to_owned()).control_size(ControlSize::Small).variant(if now == val { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).on_press(move |s: &mut App| {
+                    if let Some(st) = &mut s.settings {
+                        match group {
+                            "memory" => st.memory = val,
+                            "pages" => st.pages = val,
+                            "web" => st.web = val,
+                            _ => st.skills = val,
+                        }
+                    }
+                }).build(k).key(format!("k{group}-{val}")));
+            }
+            r
+        };
+        let line = |i: usize, label: &str, hint: &str, key: &str| col().w_full().gap(2.0).child(field_label(k, label)).child(TextInput::new(&st.f[i]).label(label.to_owned()).placeholder(hint.to_owned()).on_edit(move |s: &mut App| settings_field(s, i)).build(k).w_full().key(key.to_owned()));
+        let mut form = col()
+            .key("key-form")
+            .w_full()
+            .gap(8.0)
+            .padding(14.0)
+            .radius(k.radius.md)
+            .fill(c.layer_01)
+            .border(1.0, c.border_weak)
+            .child(text("Make a key").font(k.ty.body_medium).color(c.text_base))
+            .child(line(0, "Name", "laptop Claude", "key-name"))
+            .child(line(1, "Writes as", "claude-laptop", "key-by"))
+            .child(field_label(k, "Memory"))
+            .child(pick("memory", st.memory, &[("write", "Read and write"), ("read", "Read"), ("none", "None")]))
+            .child(field_label(k, "Pages"))
+            .child(pick("pages", st.pages, &[("read", "Read"), ("write", "Read, write private pages"), ("none", "None"), ("some", "Scoped to paths")]));
+        if st.pages == "some" {
+            form = form.child(line(2, "Pages read paths", "/notes, /projects", "key-pread")).child(line(3, "Pages write paths", "/notes/agent", "key-pwrite"));
+        }
+        form = form.child(field_label(k, "Other ships")).child(pick("web", st.web, &[("off", "None"), ("all", "Read all ships"), ("some", "Scoped to one ship")]));
+        if st.web == "some" {
+            form = form.child(line(4, "Ship", "~sampel-palnet", "key-wship")).child(line(5, "Its read paths", "/x", "key-wread")).child(line(6, "Its write paths", "/x/out", "key-wwrite"));
+        }
+        form = form
+            .child(field_label(k, "Skills"))
+            .child(pick("skills", st.skills, &[("none", "None"), ("read", "Read"), ("write", "Read and write")]))
+            .child(Switch::new(st.sensitive).label("Read sensitive memories").on_toggle(|s: &mut App| {
+                if let Some(st) = &mut s.settings {
+                    st.sensitive = !st.sensitive;
+                }
+            }).build(k).key("key-sensitive"))
+            .child(muted("A memory with sensitive: yes in its front matter (health, money, family) is invisible to a key without this. A key with it can read them, but for 12 hours after reading one, everything it writes is marked sensitive too, so it cannot pass what it read to a key without clearance. You can edit a key's permissions or clearance later without replacing it (removing clearance does not shorten an active 12-hour window)."))
+            .child(row().child(Button::new(if st.minting { "Making\u{2026}" } else { "Make key" }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(st.minting).on_press(key_make).build(k).key("key-make")));
+        sec.child(form)
+    };
+
+    // Category 6: Integrations
+    let integrations_section = || settings_more(s, st, k);
+
+    // Category 7: Experimental features
+    let experimental_section = || {
+        settings_card(
+            k,
+            "set-experimental",
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(text("Optional workspaces").font(k.ty.body_medium).color(c.text_base))
+                .child(Switch::new(s.prefs.show_know).label("Show Knowledge tab").on_toggle(|s: &mut App| {
+                    s.prefs.show_know = !s.prefs.show_know;
+                    save_prefs(s);
+                }).build(k).key("show-know"))
+                .child(text("Show the agent memory store and skills tab in the sidebar.").font(k.ty.small).color(c.text_muted).wrap())
+                .child(Divider::horizontal().build(k).my(2.0))
+                .child(Switch::new(s.prefs.show_forum).label("Show Forum").on_toggle(|s: &mut App| {
+                    s.prefs.show_forum = !s.prefs.show_forum;
+                    save_prefs(s);
+                }).build(k).key("show-forum"))
+                .child(text("Show experimental discussion boards in the navigation ribbon.").font(k.ty.small).color(c.text_muted).wrap())
+                .child(Divider::horizontal().build(k).my(2.0))
+                .child(Switch::new(s.prefs.show_orrery).label("Show Orrery integration").on_toggle(|s: &mut App| {
+                    s.prefs.show_orrery = !s.prefs.show_orrery;
+                    save_prefs(s);
+                    s.orrery_up = None;
+                    s.orrery_up_req.cancel();
+                    stop_orrery_polling(s, None);
+                    load_orrery_up(s);
+                }).build(k).key("show-orrery"))
+                .child(text("Show Send to orrery on pages when orrery is installed on your ship but not yet used.").font(k.ty.small).color(c.text_muted).wrap()),
+        )
+    };
+
+    let render_cat = |cat: SettingsCat| -> El {
+        match cat {
+            SettingsCat::Connection => connection_section(),
+            SettingsCat::Appearance => appearance_section(),
+            SettingsCat::Editor => editor_section(),
+            SettingsCat::Backups => backups_section(),
+            SettingsCat::Keys => keys_section(),
+            SettingsCat::Integrations => integrations_section(),
+            SettingsCat::Experimental => experimental_section(),
+        }
+    };
+
+    let cat_summary = |cat: SettingsCat| -> String {
+        match cat {
+            SettingsCat::Connection => s.conn.as_ref().map_or_else(|| "Sample pages".into(), |cn| {
+                let name = if cn.ship().is_empty() { cn.url.as_str() } else { cn.ship() };
+                if s.offline.is_some() { format!("{name} (offline)") } else { name.to_owned() }
+            }),
+            SettingsCat::Appearance => {
+                let rf = match s.prefs.read_font.as_str() {
+                    "serif" => "Serif",
+                    "talon" => "Talon font",
+                    _ => "Proportional",
+                };
+                let mode = match s.prefs.theme.as_str() {
+                    "dark" => "Dark",
+                    "light" => "Light",
+                    _ => "System",
+                };
+                format!("{mode} \u{b7} {rf}")
+            }
+            SettingsCat::Editor => {
+                let f = EDITOR_FONTS.iter().find(|(p, _)| *p == font).map_or("App's own", |(_, n)| *n);
+                format!("{f} \u{b7} {}pt{}", edit_size(&s.prefs), if vim_on { " \u{b7} Vim" } else { "" })
+            }
+            SettingsCat::Backups => {
+                let n = s.global.backups.len();
+                if n == 0 { "Vault export & restore".into() } else { format!("{n} schedule{}", if n == 1 { "" } else { "s" }) }
+            }
+            SettingsCat::Keys => match &st.keys {
+                Some(ks) => format!("{} key{}", ks.len(), if ks.len() == 1 { "" } else { "s" }),
+                None => "Manage agent access".into(),
+            },
+            SettingsCat::Integrations => "Map tiles, clipping, OpenSCAD, search".into(),
+            SettingsCat::Experimental => {
+                let on = [s.prefs.show_know, s.prefs.show_forum, s.prefs.show_orrery].into_iter().filter(|b| *b).count();
+                format!("{on} of 3 enabled")
+            }
+        }
+    };
+
+    let query = st.q.text.trim().to_lowercase();
+    let search_input = TextInput::new(&st.q)
+        .label("Search settings")
+        .placeholder("Search settings\u{2026}")
+        .leading_icon(&head::SEARCH)
+        .clear_button()
+        .on_edit(|s: &mut App| &mut s.settings.as_mut().expect("settings open").q)
+        .on_action(|s: &mut App, _| {
+            if let Some(st) = s.settings.as_mut() {
+                st.q = TextEdit::new("");
+                st.q.focused = true;
+            }
+        })
+        .build(k)
+        .w_full()
+        .key("settings-search");
+
+    let build_search_results = |q: &str| -> El {
+        let words: Vec<&str> = q.split_whitespace().collect();
+        let matches: Vec<SettingsCat> = SettingsCat::ALL
+            .into_iter()
+            .filter(|cat| {
+                let hay = format!("{} {}", cat.label().to_lowercase(), cat.keywords());
+                words.iter().all(|w| hay.contains(w))
+            })
+            .collect();
+        let mut body = col().key("settings-results").w_full().gap(18.0);
+        if matches.is_empty() {
+            body = body.child(text(format!("No settings match \"{}\".", st.q.text.trim())).font(k.ty.small).color(c.text_muted).wrap());
+        } else {
+            for cat in matches {
+                body = body
+                    .child(text(cat.label()).font(k.ty.body_medium).color(c.text_base))
+                    .child(render_cat(cat));
+            }
+        }
+        body
+    };
+
+    if mobile {
+        let mut inner = col().key("settings").w_full().min_w(0.0).padding(16.0).gap(12.0);
+        if !query.is_empty() {
+            inner = inner.child(search_input).child(build_search_results(&query));
+        } else if let Some(cat) = st.mob_cat {
+            inner = inner
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            Button::new("\u{2190} Settings")
+                                .control_size(ControlSize::Small)
+                                .variant(ButtonVariant::Ghost)
+                                .on_press(|s: &mut App| {
+                                    if let Some(st) = s.settings.as_mut() {
+                                        st.mob_cat = None;
+                                    }
+                                })
+                                .build(k)
+                                .key("settings-mob-back"),
+                        )
+                        .child(text(cat.label()).font(k.ty.body_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0)),
+                )
+                .child(render_cat(cat));
+        } else {
+            inner = inner.child(search_input);
+            let mut list = col().key("settings-mob-cats").w_full().gap(6.0);
+            for cat in SettingsCat::ALL {
+                list = list.child(
+                    row()
+                        .key(format!("set-cat-{}", cat.key()))
+                        .role("button")
+                        .label(cat.label().to_owned())
+                        .w_full()
+                        .px(14.0)
+                        .py(12.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(k.radius.md)
+                        .fill(c.layer_01)
+                        .border(1.0, c.border_weak)
+                        .hover(c.hover)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(move |s: &mut App| {
+                            if let Some(st) = s.settings.as_mut() {
+                                st.mob_cat = Some(cat);
+                                st.cat = cat;
+                            }
+                        })
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(text(cat.label()).font(k.ty.ui_medium).color(c.text_base))
+                                .child(text(cat_summary(cat)).font(k.ty.small).color(c.text_muted).truncate()),
+                        )
+                        .child(text("\u{203a}").font(k.ty.body_medium).color(c.text_muted)),
+                );
+            }
+            inner = inner.child(list);
+        }
+        return col()
+            .key("settings-pane")
+            .transition(rune::Transition::none())
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .child(inner)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_bar(k);
+    }
+
+    // Desktop: sticky left category nav + focused 640px card column on the right.
+    let mut nav_items = col().w_full().gap(6.0).child(search_input).child(el().h(4.0));
+    for cat in SettingsCat::ALL {
+        let active = query.is_empty() && st.cat == cat;
+        let mut item = row()
+            .key(format!("set-cat-{}", cat.key()))
+            .role("button")
+            .label(cat.label().to_owned())
+            .w_full()
+            .h(32.0)
+            .px(10.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut App| {
+                if let Some(st) = s.settings.as_mut() {
+                    st.cat = cat;
+                    st.q = TextEdit::new("");
+                }
+            })
+            .child(text(cat.label()).font(if active { k.ty.small_medium } else { k.ty.small }).color(if active { c.text_accent } else { c.text_base }).truncate());
+        if active {
+            item = item.fill(sel_tint(k)).border(1.0, sel_border(k));
+        } else {
+            item = item.border(1.0, rune::Color::TRANSPARENT).hover(c.hover);
+        }
+        nav_items = nav_items.child(item);
+    }
+    let nav = col()
+        .key("settings-nav")
+        .role("navigation")
+        .label("Settings categories")
+        .w(212.0)
+        .h_full()
+        .min_h(0.0)
+        .padding(14.0)
+        .border_sides([0.0, 1.0, 0.0, 0.0], c.border_weak)
+        .child(nav_items)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll_bar(k);
+    let content_inner = if !query.is_empty() {
+        col().key("settings").w_full().max_w(640.0).min_w(0.0).padding(24.0).gap(16.0).child(build_search_results(&query))
+    } else {
+        col()
+            .key("settings")
+            .w_full()
+            .max_w(640.0)
+            .min_w(0.0)
+            .padding(24.0)
+            .gap(16.0)
+            .child(text(st.cat.label()).font(k.ty.body_medium).color(c.text_base))
+            .child(render_cat(st.cat))
+    };
+    let content = col()
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .child(col().w_full().items_center().child(content_inner))
+        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll_bar(k);
+    row()
+        .key("settings-pane")
+        .transition(rune::Transition::none())
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(nav)
+        .child(content)
 }
 
 fn next_theme(s: &mut App) {
@@ -26344,22 +26761,27 @@ fn run_search(s: &mut App) {
     (sess.sfound, sess.sskipped) = (0, 0);
     let Some(q) = search::query(&sess.squery.text) else { return };
     let (pages, names, knows) = if sess.memory { (&sess.other.2, &sess.other.1, &sess.cache) } else { (&sess.cache, &sess.names, &sess.other.2) };
+    let filter = sess.search_filter;
     let mut out = Vec::new();
-    for name in names {
-        match pages.get(name) {
-            Some(p) => {
-                let dpath = display_path(&sess.dnames, name);
-                out.extend(search::hit_named(name, &dpath, &search::text_of(&p.kind, &p.body), &q, search::scope(sess.shares.get(name).map(String::as_str)), false));
+    if filter != SearchFilter::Memories {
+        for name in names {
+            match pages.get(name) {
+                Some(p) => {
+                    let dpath = display_path(&sess.dnames, name);
+                    out.extend(search::hit_named(name, &dpath, &search::text_of(&p.kind, &p.body), &q, search::scope(sess.shares.get(name).map(String::as_str)), false));
+                }
+                // its text was not carried: said, so no result is not read as no match
+                None => sess.sskipped += 1,
             }
-            // its text was not carried: said, so no result is not read as no match
-            None => sess.sskipped += 1,
         }
     }
-    for (name, p) in knows {
-        out.extend(search::hit(name, &p.body, &q, "knowledge", true));
+    if filter != SearchFilter::Pages {
+        for (name, p) in knows {
+            out.extend(search::hit(name, &p.body, &q, "knowledge", true));
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if s.global.search_all_ships && s.session.ships.len() > 1 {
+    if filter != SearchFilter::Memories && s.global.search_all_ships && s.session.ships.len() > 1 {
         let cur_url = s.session.conn.as_ref().map(|c| c.url.as_str()).unwrap_or("");
         for acct in &s.session.ships {
             if acct.url == cur_url {
@@ -26390,6 +26812,7 @@ fn run_search(s: &mut App) {
 
 /// Shows the Search tab with its field ready to type in.
 fn open_search(s: &mut App) {
+    s.mark_menu = None;
     s.global.sidebar.set_open(true);
     s.over = Some(Over::Search);
     s.squery.focused = true;
@@ -26403,6 +26826,7 @@ const SAMPLE_MARKS: &[(&str, &str, &str)] = &[("urb://~sampel-palnet/notes", "Sa
 /// Shows the Bookmarks tab and reads the bookmarks again: the reader
 /// keeps and drops them elsewhere, and this is one small request.
 fn open_marks(s: &mut App) {
+    s.mark_menu = None;
     s.global.sidebar.set_open(true);
     s.over = Some(Over::Marks);
     match s.conn.clone() {
@@ -26462,6 +26886,7 @@ fn star(s: &mut App) {
 /// system's browser.
 fn open_mark(s: &mut App, at: usize, tx: &mut Tx) {
     let Some(url) = s.marks.as_ref().and_then(|m| m.get(at)).map(|b| b.url.clone()) else { return };
+    s.mark_menu = None;
     s.global.mobile_drawer = None;
     match marks::opens(&url) {
         marks::Opens::Urb if !leave_edit(s) => {}
@@ -26475,8 +26900,91 @@ fn open_mark(s: &mut App, at: usize, tx: &mut Tx) {
     }
 }
 
+/// Strips raw Markdown formatting markers from search snippets for clean display.
+fn clean_search_snippet(raw: &str) -> String {
+    // Strip markdown links `[label](url)` -> `label` before removing inline formatting.
+    let mut flat = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find('[') {
+        if rest[open..].starts_with("[[") {
+            flat.push_str(&rest[..open]);
+            rest = &rest[open + 2..];
+            continue;
+        }
+        if let Some(mid) = rest[open + 1..].find("](") {
+            let after_mid = open + 1 + mid + 2;
+            if let Some(close) = rest[after_mid..].find(')') {
+                flat.push_str(&rest[..open]);
+                flat.push_str(&rest[open + 1..open + 1 + mid]);
+                rest = &rest[after_mid + close + 1..];
+                continue;
+            }
+        }
+        flat.push_str(&rest[..open + 1]);
+        rest = &rest[open + 1..];
+    }
+    flat.push_str(rest);
+    let cleaned = flat
+        .replace("**", "")
+        .replace("__", "")
+        .replace("[[", "")
+        .replace("]]", "")
+        .replace(['`', '*'], "");
+    let mut out = Vec::new();
+    for tok in cleaned.split_whitespace() {
+        if tok.chars().all(|c| c == '#') || tok == ">" {
+            continue;
+        }
+        out.push(tok);
+    }
+    out.join(" ")
+}
+
+/// Builds case-insensitive UTF-8-safe highlight spans for search query terms inside `text`.
+fn highlight_spans(text: &str, query: &str, k: &Kit) -> Vec<Span> {
+    let terms: Vec<Vec<char>> = query
+        .split_whitespace()
+        .filter(|w| w.chars().count() >= 2)
+        .map(|w| w.chars().flat_map(char::to_lowercase).collect())
+        .filter(|t: &Vec<char>| !t.is_empty())
+        .collect();
+    if terms.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    // Expand each character with `to_lowercase()` so multi-char expansions like `İ` -> `i\u{307}` match cleanly.
+    let hay: Vec<(usize, usize, char)> = text
+        .char_indices()
+        .flat_map(|(i, ch)| {
+            let end = i + ch.len_utf8();
+            ch.to_lowercase().map(move |lc| (i, end, lc))
+        })
+        .collect();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < hay.len() {
+        let mut matched_len = 0usize;
+        for term in &terms {
+            if i + term.len() <= hay.len() && (0..term.len()).all(|j| hay[i + j].2 == term[j]) {
+                matched_len = matched_len.max(term.len());
+            }
+        }
+        if matched_len > 0 {
+            let start = hay[i].0;
+            let end = hay[i + matched_len - 1].1;
+            spans.push(Span::new(start, end).weight(600.0).color(k.c.text_accent).bg(sel_tint(k), 2.0));
+            i += matched_len;
+            while i < hay.len() && hay[i].0 < end {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    spans
+}
+
 /// The Bookmarks tab: a filter, then the bookmarks under their folders.
-fn marks_view(s: &App, k: &Kit) -> El {
+fn marks_view(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let field = TextInput::new(&s.marks_q)
         .placeholder("Filter bookmarks")
         .leading_icon(&head::SEARCH)
@@ -26516,6 +27024,7 @@ fn marks_view(s: &App, k: &Kit) -> El {
                     .gap(6.0)
                     .center_y()
                     .radius(k.radius.sm)
+                    .hover(k.c.hover)
                     .on_press(move |s: &mut App| {
                         match s.prefs.marks_folded.iter().position(|x| *x == f) {
                             Some(i) => drop(s.prefs.marks_folded.remove(i)),
@@ -26528,14 +27037,46 @@ fn marks_view(s: &App, k: &Kit) -> El {
             }
             marks::Row::Mark { at, under } => {
                 let b = &list[at];
+                let open = s.mark_menu.as_deref() == Some(b.url.as_str());
+                let (url_toggle, url_mv, folder_mv, url_rm, shown_rm) = (b.url.clone(), b.url.clone(), b.folder.clone(), b.url.clone(), marks::label(b).to_owned());
+                let dots = IconButton::new(&tabhead::DOTS)
+                    .control_size(ControlSize::Small)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .label(format!("Actions for {}", marks::label(b)))
+                    .help("Bookmark actions")
+                    .expanded(open)
+                    .on_press(move |s: &mut App| {
+                        if s.mark_menu.as_deref() == Some(url_toggle.as_str()) {
+                            s.mark_menu = None;
+                        } else {
+                            s.mark_menu = Some(url_toggle.clone());
+                        }
+                    })
+                    .build(k)
+                    .key(format!("m-menu:{}", b.url));
+                let menu = Menu::new(format!("mark-menu-{at}"))
+                    .trigger(dots)
+                    .open(open)
+                    .on_close(|s: &mut App| s.mark_menu = None)
+                    .item(MenuItem::new("Move to folder").icon(&head::FOLDER).on_select(move |s: &mut App| {
+                        s.mark_menu = None;
+                        let mut t = TextEdit::new(folder_mv.clone());
+                        t.focused = true;
+                        s.prompt = Some(Prompt::MarkMove(url_mv.clone(), t));
+                    }))
+                    .item(MenuItem::new("Remove bookmark").icon(&head::X).danger(true).on_select(move |s: &mut App| {
+                        s.mark_menu = None;
+                        s.prompt = Some(Prompt::MarkDrop(url_rm.clone(), shown_rm.clone()));
+                    }));
                 row()
                     .w_full()
-                    .h(26.0)
-                    .pl(if under { 28.0 } else { 6.0 })
-                    .pr(6.0)
+                    .h(28.0)
+                    .pl(if under { 26.0 } else { 6.0 })
+                    .pr(4.0)
                     .center_y()
                     .radius(k.radius.sm)
-                    .gap(2.0)
+                    .hover(k.c.hover)
+                    .gap(4.0)
                     .child(
                         row()
                             .key(format!("m:{}", b.url))
@@ -26549,18 +27090,7 @@ fn marks_view(s: &App, k: &Kit) -> El {
                             .on_press_tx(move |s: &mut App, tx| open_mark(s, at, tx))
                             .child(text(marks::label(b).to_owned()).font(k.ty.small).color(k.c.text_base).truncate().grow(1.0).min_w(0.0)),
                     )
-                    .child({
-                        let (url, folder) = (b.url.clone(), b.folder.clone());
-                        IconButton::new(&head::FOLDER).control_size(ControlSize::Small).variant(IconButtonVariant::GhostMuted).label(format!("Move {} to a folder", marks::label(b))).help("Move to folder").on_press(move |s: &mut App| {
-                            let mut t = TextEdit::new(folder.clone());
-                            t.focused = true;
-                            s.prompt = Some(Prompt::MarkMove(url.clone(), t));
-                        }).build(k).key(format!("mv:{}", b.url))
-                    })
-                    .child({
-                        let (url, shown) = (b.url.clone(), marks::label(b).to_owned());
-                        IconButton::new(&head::X).control_size(ControlSize::Small).variant(IconButtonVariant::GhostMuted).label(format!("Remove the bookmark {}", marks::label(b))).help("Remove bookmark").on_press(move |s: &mut App| s.prompt = Some(Prompt::MarkDrop(url.clone(), shown.clone()))).build(k).key(format!("rm:{}", b.url))
-                    })
+                    .child(menu.build(k, layer))
             }
         });
     }
@@ -26649,6 +27179,37 @@ fn search_view(s: &App, k: &Kit) -> El {
         .min_w(0.0)
         .key("search-field");
     let mut out = col().key("search").role("search").label("Search").w_full().min_w(0.0).grow(1.0).min_h(0.0).gap(8.0).child(field);
+    out = out.child(
+        row()
+            .key("search-kind-scope")
+            .w_full()
+            .gap(4.0)
+            .flex_wrap()
+            .child(
+                seg_pill("All", s.search_filter == SearchFilter::All, k)
+                    .on_press(|s: &mut App| {
+                        s.search_filter = SearchFilter::All;
+                        run_search(s);
+                    })
+                    .key("search-kind-all"),
+            )
+            .child(
+                seg_pill("Pages", s.search_filter == SearchFilter::Pages, k)
+                    .on_press(|s: &mut App| {
+                        s.search_filter = SearchFilter::Pages;
+                        run_search(s);
+                    })
+                    .key("search-kind-pages"),
+            )
+            .child(
+                seg_pill("Memories", s.search_filter == SearchFilter::Memories, k)
+                    .on_press(|s: &mut App| {
+                        s.search_filter = SearchFilter::Memories;
+                        run_search(s);
+                    })
+                    .key("search-kind-memories"),
+            ),
+    );
     if s.ships.len() > 1 && !cfg!(target_arch = "wasm32") {
         out = out.child(
             row()
@@ -26715,7 +27276,9 @@ fn search_view(s: &App, k: &Kit) -> El {
                     .child(text(if h.dpath.is_empty() { h.key.clone() } else { h.dpath.clone() }).font(k.ty.small_medium).color(k.c.text_base).truncate().grow(1.0).min_w(0.0)),
             );
         if !h.snip.is_empty() {
-            r = r.child(text(h.snip.clone()).font(k.ty.small).color(k.c.text_muted).wrap_anywhere());
+            let clean = clean_search_snippet(&h.snip);
+            let spans = highlight_spans(&clean, &s.squery.text, k);
+            r = r.child(rune::rich(clean, spans).font(k.ty.small).color(k.c.text_muted).wrap_anywhere());
         }
         if s.search_at == Some(i) {
             r = r.fill(k.selection());
@@ -26955,6 +27518,7 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
             head::Half::Marks => open_marks(s),
             // the half that is showing does nothing when pressed, but for leaving the search or the bookmarks
             _ => {
+                s.mark_menu = None;
                 s.over = None;
                 if (what == head::Half::Knowledge) != memory {
                     flip(s);
@@ -26973,7 +27537,7 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
     // the search and the bookmarks show over the tree, so the tree is not built for them
     match s.over {
         Some(Over::Search) => return raised(side.child(search_view(s, k)).children(foot)),
-        Some(Over::Marks) => return raised(side.child(marks_view(s, k)).children(foot)),
+        Some(Over::Marks) => return raised(side.child(marks_view(s, k, layer)).children(foot)),
         None => {}
     }
     let q = if s.memory { s.query.text.trim().to_lowercase() } else { String::new() };
@@ -27216,21 +27780,29 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
         row().key("new-doc-row").w_full().gap(6.0).center_y().child(menu.build(k, layer)).child(up_menu.build(k, layer))
     });
     let know_tools = s.memory.then(|| {
-        let mut bar = row().key("tree-tools").role("toolbar").label("Knowledge").w_full().gap(2.0).center_y();
-        let mut gap = false;
-        for tool in head::tools(true, s.prefs.sort_desc) {
-            if tool.end && !gap {
-                bar = bar.child(el().grow(1.0));
-                gap = true;
-            }
-            let act = tool.act;
-            let mut b = IconButton::new(tool.icon).variant(IconButtonVariant::GhostMuted).help(tool.name);
-            if let Some(keys) = tool.keys {
-                b = b.shortcut(keys);
-            }
-            bar = bar.child(b.on_press_tx(move |s: &mut App, tx| head_go(s, act, tx)).build(k).key(tool.key));
-        }
-        bar
+        let pill = |key: &'static str, label: &'static str, on: bool, help: &'static str| {
+            seg_pill(label, on, k).help(help).key(key)
+        };
+        row()
+            .key("tree-tools")
+            .role("toolbar")
+            .label("Knowledge tools")
+            .w_full()
+            .gap(4.0)
+            .flex_wrap()
+            .child(pill("new", "+ New", false, "New memory").on_press_tx(|s: &mut App, tx| head_go(s, head::Do::New, tx)))
+            .child(pill("skills-open", "Skills", s.skills.is_some(), "Reusable agent skills").on_press_tx(|s: &mut App, tx| head_go(s, head::Do::Skills, tx)))
+            .child(pill("tidy-toggle", "Tidy", s.know_tidy.is_some(), "Inspect memory lint findings").on_press(|s: &mut App| {
+                if s.know_tidy.is_some() {
+                    s.know_tidy = None;
+                } else {
+                    open_know_tidy(s);
+                }
+            }))
+            .child(pill("trash-toggle", "Trash", s.trash.is_some(), "Deleted memories, to bring back").on_press(|s: &mut App| {
+                s.trash = if s.trash.is_some() { None } else { Some(None) };
+                load_trash(s);
+            }))
     });
     let mut heading = row()
         .key("tree-head")
@@ -27238,15 +27810,13 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
         .center_y()
         .gap(2.0)
         .child(text(if s.memory { "KNOWLEDGE" } else { "FILES" }).key("tree-sec").font(k.ty.text_xsmall_medium).color(k.c.text_muted).pl(4.0).grow(1.0));
-    if !s.memory {
-        for tool in head::tools(false, s.prefs.sort_desc) {
-            let act = tool.act;
-            let mut b = IconButton::new(tool.icon).variant(IconButtonVariant::GhostMuted).help(tool.name);
-            if let Some(keys) = tool.keys {
-                b = b.shortcut(keys);
-            }
-            heading = heading.child(b.on_press_tx(move |s: &mut App, tx| head_go(s, act, tx)).build(k).key(tool.key));
+    for tool in head::tools(false, s.prefs.sort_desc) {
+        let act = tool.act;
+        let mut b = IconButton::new(tool.icon).variant(IconButtonVariant::GhostMuted).help(tool.name);
+        if let Some(keys) = tool.keys {
+            b = b.shortcut(keys);
         }
+        heading = heading.child(b.on_press_tx(move |s: &mut App, tx| head_go(s, act, tx)).build(k).key(tool.key));
     }
     // Collapsible tag chips cloud for memories (collapsed by default, remembered in prefs.know_tags_open).
     let tags = if s.memory { know_tags(s) } else { Vec::new() };
@@ -27285,18 +27855,6 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
         }
         sec
     });
-    // Tidy (/know-lint) and Trash buttons in the Knowledge sidebar.
-    let tidy_toggle = Button::new("Tidy").control_size(ControlSize::Small).variant(if s.know_tidy.is_some() { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).help("Inspect memory lint findings (duplicates, stale, broken links, untagged)").on_press(|s: &mut App| {
-        if s.know_tidy.is_some() {
-            s.know_tidy = None;
-        } else {
-            open_know_tidy(s);
-        }
-    }).build(k).key("tidy-toggle");
-    let trash_toggle = Button::new("Trash").control_size(ControlSize::Small).variant(if s.trash.is_some() { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).help("Deleted memories, to bring back").on_press(|s: &mut App| {
-        s.trash = if s.trash.is_some() { None } else { Some(None) };
-        load_trash(s);
-    }).build(k).key("trash-toggle");
     let trash = s.trash.as_ref().filter(|_| s.memory).map(|held| {
         let mut list = col().key("trash").w_full().gap(2.0).padding(6.0).radius(k.radius.md).fill(k.c.layer_01);
         match held {
@@ -27351,7 +27909,7 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
         list
     });
     // what is said, the offline state and what waits are the status bar's, along the bottom of the window
-    raised(side.children(core).children(new_cta).children(filter).children(know_tools).children(tags_sec).child(heading).child(tree).children(trash).children(s.memory.then_some(row().gap(6.0).child(tidy_toggle).child(trash_toggle))).children(foot))
+    raised(side.children(core).children(new_cta).children(filter).children(know_tools).children(tags_sec).child(heading).child(tree).children(trash).children(foot))
 }
 
 /// Whether the Sign out command is available: desktop manages local ship sessions,
@@ -29268,29 +29826,144 @@ fn body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     }
 }
 
-/// A folder in place of a page: what it holds, and what can be done to it.
+/// Share scope label and accent color for a page row in Folder view.
+fn folder_share_badge(s: &App, name: &str, k: &Kit) -> (&'static str, rune::Color) {
+    let mut mode = s.shares.get(name).map(String::as_str).filter(|m| !m.is_empty());
+    if mode.is_none() {
+        let mut cur = name;
+        while let Some((up, _)) = cur.rsplit_once('/') {
+            if let Some(m) = s.dshares.get(up).map(String::as_str).filter(|m| !m.is_empty()) {
+                mode = Some(m);
+                break;
+            }
+            cur = up;
+        }
+    }
+    match mode {
+        Some("clearweb") => ("Web", k.c.warning.icon),
+        Some("shared" | "urbit" | "groups" | "ships") => ("Urbit", k.c.text_accent),
+        _ => ("Private", k.c.text_muted),
+    }
+}
+
+/// A folder in place of a page: direct subfolders above pages, kind icons, share badges, and separated Delete.
 fn folder_view(dir: &str, s: &App, k: &Kit) -> El {
     let c = &k.c;
+    let mobile = is_mobile_width(s.global.viewport_w);
     let pages = under(&s.names, dir);
-    let mut list = col().key("folder-pages").w_full().gap(2.0);
-    for name in pages.iter().take(500) {
-        let pick = name.clone();
-        list = list.child(
-            row()
-                .key(format!("in:{name}"))
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .center_y()
-                .radius(k.radius.sm)
-                .on_press_tx(move |s: &mut App, tx| jump_to(s, &pick, tx))
-                .child(text(name.strip_prefix(dir).and_then(|r| r.strip_prefix('/')).unwrap_or(name).to_owned()).font(k.ty.ui).color(c.text_base).truncate().grow(1.0).min_w(0.0)),
-        );
+    let mut subdirs: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    // Include empty subfolders created via New Folder so they never vanish in Folder view.
+    if !s.memory {
+        for d in &s.dirs {
+            if let Some(rel) = d.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) {
+                let first = rel.split('/').next().unwrap_or(rel);
+                if !first.is_empty() {
+                    subdirs.entry(format!("{dir}/{first}")).or_insert(0);
+                }
+            }
+        }
     }
-    let mut acts = row().w_full().gap(8.0).center_y().flex_wrap().child(Button::new(if s.memory { "New memory here" } else { "New page here" }).on_press(ask_new).build(k).key("folder-new"));
+    let mut direct_pages: Vec<&String> = Vec::new();
+    for name in &pages {
+        if name.as_str() == dir {
+            direct_pages.push(name);
+        } else if let Some(rel) = name.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) {
+            if let Some((sub, _)) = rel.split_once('/') {
+                *subdirs.entry(format!("{dir}/{sub}")).or_insert(0) += 1;
+            } else {
+                direct_pages.push(name);
+            }
+        }
+    }
+    let mut sub_list = col().key("folder-subdirs").w_full().gap(4.0);
+    if !subdirs.is_empty() {
+        sub_list = sub_list.child(text("Folders").font(k.ty.small_medium).color(c.text_muted));
+        for (sub_path, count) in &subdirs {
+            let leaf = if s.memory {
+                sub_path.rsplit('/').next().unwrap_or(sub_path).to_owned()
+            } else {
+                display_path(&s.dnames, sub_path).rsplit('/').next().unwrap_or(sub_path).to_owned()
+            };
+            let target = sub_path.clone();
+            sub_list = sub_list.child(
+                row()
+                    .key(format!("sub:{sub_path}"))
+                    .role("button")
+                    .label(leaf.clone())
+                    .w_full()
+                    .h(34.0)
+                    .px(10.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .fill(c.layer_01)
+                    .border(1.0, c.border_weak)
+                    .hover(c.hover)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |s: &mut App| {
+                        s.folder = Some(target.clone());
+                        s.open = None;
+                    })
+                    .child(rune::icon(&head::FOLDER, 15.0).color(c.text_accent).a11y_hidden())
+                    .child(text(leaf).font(k.ty.ui_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0))
+                    .child(text(format!("{count} {}", if *count == 1 { "item" } else { "items" })).font(k.ty.small).color(c.text_muted)),
+            );
+        }
+    }
+    let mut list = col().key("folder-pages").w_full().gap(2.0);
+    if !direct_pages.is_empty() {
+        list = list.child(text(if s.memory { "Memories" } else { "Pages" }).font(k.ty.small_medium).color(c.text_muted));
+    }
+    for name in direct_pages.iter().take(500) {
+        let pick = (*name).clone();
+        let leaf = if s.memory {
+            name.strip_prefix(dir).and_then(|r| r.strip_prefix('/')).unwrap_or(name).to_owned()
+        } else {
+            let dp = display_path(&s.dnames, name);
+            dp.rsplit('/').next().unwrap_or(&dp).to_owned()
+        };
+        let kind = s.files.get(name.as_str()).and_then(|n| n.data.as_ref()).map_or("md", |d| d.kind.as_str());
+        let (icon, icon_col) = head::kind_icon_color(if s.memory { "" } else { kind });
+        let mut item = row()
+            .key(format!("in:{name}"))
+            .role("button")
+            .label(leaf.clone())
+            .w_full()
+            .h(34.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .hover(c.hover)
+            .cursor(rune::Cursor::Pointer)
+            .on_press_tx(move |s: &mut App, tx| jump_to(s, &pick, tx))
+            .child(rune::icon(icon, 14.0).color(icon_col).a11y_hidden())
+            .child(text(leaf).font(k.ty.ui).color(c.text_base).truncate().grow(1.0).min_w(0.0));
+        if !s.memory {
+            let (badge_txt, badge_col) = folder_share_badge(s, name, k);
+            item = item.child(
+                text(badge_txt)
+                    .font(k.ty.text_xsmall_medium)
+                    .color(badge_col)
+                    .px(6.0)
+                    .py(1.0)
+                    .radius(999.0)
+                    .fill(c.layer_02),
+            );
+        }
+        list = list.child(item);
+    }
+    if subdirs.is_empty() && direct_pages.is_empty() {
+        list = list.child(text("This folder is empty.").font(k.ty.small).color(c.text_muted));
+    }
+    let mut primary_acts = row()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(Button::new(if s.memory { "New memory here" } else { "New page here" }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(ask_new).build(k).key("folder-new"));
     if !s.memory {
         let shared = s.dshares.contains_key(dir);
-        acts = acts.child(Button::new(if shared { "Shared" } else { "Share" }).variant(ButtonVariant::Ghost).on_press(|s: &mut App| {
+        primary_acts = primary_acts.child(Button::new(if shared { "Shared" } else { "Share" }).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| {
             s.kshare = None;
             s.sharing = true;
             load_groups(s);
@@ -29298,28 +29971,63 @@ fn folder_view(dir: &str, s: &App, k: &Kit) -> El {
         }).build(k).key("folder-share"));
     }
     // a memory is its own key: there is no folder on the ship to move or delete
-    if !s.memory {
+    let delete_btn = if !s.memory {
         let (a, b) = (dir.to_owned(), dir.to_owned());
-        acts = acts
-            .child(Button::new("Rename or move").variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
-                let mut t = TextEdit::new(display_path(&s.dnames, &a));
-                t.focused = true;
-                s.prompt = Some(Prompt::Rename(a.clone(), t));
-            }).build(k).key("folder-rename"))
-            .child(Button::new("Delete").variant(ButtonVariant::Ghost).on_press(move |s: &mut App| s.prompt = Some(Prompt::Delete(b.clone()))).build(k).key("folder-delete"));
-    }
+        primary_acts = primary_acts.child(Button::new("Rename or move").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| {
+            let mut t = TextEdit::new(display_path(&s.dnames, &a));
+            t.focused = true;
+            s.prompt = Some(Prompt::Rename(a.clone(), t));
+        }).build(k).key("folder-rename"));
+        Some(
+            row()
+                .key("folder-delete")
+                .role("button")
+                .label("Delete folder")
+                .h(26.0)
+                .px(10.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .border(1.0, c.danger.fg.alpha(0.45))
+                .hover(c.danger.fg.alpha(0.12))
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut App| s.prompt = Some(Prompt::Delete(b.clone())))
+                .child(text("Delete").font(k.ty.small_medium).color(c.danger.fg)),
+        )
+    } else {
+        None
+    };
+    let acts = if let Some(del) = delete_btn {
+        if mobile {
+            // Keep destructive Delete separated below a divider and right-aligned on narrow screens.
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(primary_acts.w_full())
+                .child(Divider::horizontal().build(k))
+                .child(row().w_full().justify_end().child(del))
+        } else {
+            row().w_full().gap(8.0).center_y().justify_between().child(primary_acts.grow(1.0).min_w(0.0)).child(del)
+        }
+    } else {
+        primary_acts.w_full()
+    };
     let dir_shown = if s.memory { dir.to_owned() } else { display_path(&s.dnames, dir) };
     let head = col()
         .w_full()
         .gap(4.0)
         .child(text(dir_shown).font(k.ty.body_medium).color(c.text_base).wrap_anywhere())
         .child(text(format!("{} {}", pages.len(), if s.memory { "memories" } else { "pages" })).font(k.ty.small).color(c.text_muted));
+    let mut page = col().w_full().max_w(760.0).min_w(0.0).padding(if mobile { 16.0 } else { 28.0 }).gap(16.0).child(head).child(acts);
+    if !subdirs.is_empty() {
+        page = page.child(sub_list);
+    }
+    page = page.child(list);
     col()
         .key("folder")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(col().w_full().items_center().child(col().w_full().max_w(760.0).min_w(0.0).padding(28.0).gap(16.0).child(head).child(acts).child(list)))
+        .child(col().w_full().items_center().child(page))
         .scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
@@ -32830,6 +33538,7 @@ fn draft_view(s: &App, d: &theme::Draft, k: &Kit) -> El {
         .child(word("Raised", ink).px(10.0).py(4.0).radius(6.0).fill(l.raised.unwrap_or(c.layer_02)))
         .child(word("Muted", l.muted.unwrap_or(c.text_muted)));
     col().key("theme-draft").w_full().gap(8.0).padding(12.0).radius(k.radius.md).border(1.0, c.border_base)
+        .child(field_label(k, "Theme name"))
         .child(TextInput::new(&fields[0]).label("Theme name").placeholder("Theme name").on_edit(|s: &mut App| theme_field(s, 0)).on_submit(|s: &mut App, _| draft_save(s)).build(k).w(260.0).key("draft-name"))
         .child(row().gap(4.0)
             .child(pick("Light", !d.dark).on_press(|s: &mut App| if let Some(t) = &mut s.theme_draft { t.1 = false }).build(k).key("draft-light"))
@@ -33274,6 +33983,7 @@ fn focused_edit_state(s: &App) -> primary::FocusedEdit<'_> {
             &st.bk_keep,
             &st.mount_root,
             &st.dist,
+            &st.q,
         ]
         .into_iter()
         .enumerate()
@@ -33981,6 +34691,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 .child(
                     mob_tab("mob-sidebar", &head::DOC, "Files", s.global.mobile_drawer == Some(MobileDrawer::Left), 0)
                         .on_press(|s: &mut App| {
+                            s.mark_menu = None;
                             s.global.mobile_drawer = if s.global.mobile_drawer == Some(MobileDrawer::Left) { None } else { Some(MobileDrawer::Left) };
                         }),
                 )
@@ -34016,7 +34727,10 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 .key("mobile-scrim")
                 .pin(Some(0.0), Some(titlebar_band), Some(0.0), Some(0.0))
                 .fill(rune::Color::BLACK.alpha(0.45))
-                .on_press(|s: &mut App| s.global.mobile_drawer = None);
+                .on_press(|s: &mut App| {
+                    s.mark_menu = None;
+                    s.global.mobile_drawer = None;
+                });
             let drawer_w = match which {
                 MobileDrawer::Left => (vw * 0.85).clamp(240.0, 320.0),
                 MobileDrawer::Right => (vw * 0.85).clamp(240.0, 320.0),
@@ -34036,7 +34750,10 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                             .control_size(ControlSize::Small)
                             .variant(IconButtonVariant::GhostMuted)
                             .help("Close")
-                            .on_press(|s: &mut App| s.global.mobile_drawer = None)
+                            .on_press(|s: &mut App| {
+                                s.mark_menu = None;
+                                s.global.mobile_drawer = None;
+                            })
                             .build(&k)
                             .key("mob-drawer-close"),
                     )
@@ -34330,11 +35047,12 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     let modal_open = s.palette.is_some() || s.jump.is_some() || s.ships_open || s.sharing || s.kshare.is_some() || s.tmpl.is_some();
-    let popup_open = modal_open || s.find.is_some() || s.tree_menu.is_some() || s.link_menu.is_some() || s.tab_menu.is_some();
+    let popup_open = modal_open || s.find.is_some() || s.tree_menu.is_some() || s.link_menu.is_some() || s.tab_menu.is_some() || s.mark_menu.is_some();
     let over = popup_open || s.settings.is_some() || s.grub.is_some() || s.skills.is_some();
     let input_focused = s.query.focused
         || s.squery.focused
         || s.marks_q.focused
+        || s.settings.as_ref().is_some_and(|st| st.q.focused)
         || s.comment.focused
         || s.grant_to.focused
         || s.urb.focused
@@ -34429,7 +35147,12 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         step(s, if ev.key == Key::Left { -1 } else { 1 });
         return true;
     }
+    if ev.key == Key::Escape && plain && s.mark_menu.is_some() {
+        s.mark_menu = None;
+        return true;
+    }
     if ev.key == Key::Escape && plain && s.global.mobile_drawer.is_some() {
+        s.mark_menu = None;
         s.global.mobile_drawer = None;
         tx.instant();
         return true;
@@ -43372,6 +44095,88 @@ mod tests {
         assert!(!has_key(&rt_m, "page-field"), "mobile preview mode must not show side-by-side source");
         let pr = rt_m.elements().iter().find(|e| e.key.as_deref() == Some("preview")).map(|e| e.rect).expect("preview rect");
         assert!(pr[2] >= 350.0, "mobile preview should be full width, got {}", pr[2]);
+    }
+
+    #[test]
+    fn part_d_sidebar_search_folder_and_categorized_settings() {
+        let has_key = |rt: &rune::Runtime<App>, k: &str| rt.elements().iter().any(|e| e.key.as_deref() == Some(k));
+
+        // 1. Search snippet cleanup + UTF-8-safe highlights (including multi-char lowercase) + scope filtering.
+        assert_eq!(clean_search_snippet("## **Hello** `world` [link](https://example.com) [[page]]"), "Hello world link page");
+        let kit = Kit::neutral(true);
+        let spans = highlight_spans("Café résumé İstanbul notes", "résumé İstanbul", &kit);
+        assert_eq!(spans.len(), 2);
+        let mut s = sample("welcome");
+        s.other.1.push("notes/mem".into());
+        s.other.2.insert("notes/mem".into(), Page { name: "notes/mem".into(), body: "special needle memory".into(), kind: "md".into(), rev: 1 });
+        s.cache.get_mut("welcome").unwrap().body.push_str("\nspecial needle page\n");
+        s.squery = TextEdit::new("needle");
+        s.search_filter = SearchFilter::Pages;
+        run_search(&mut s);
+        assert!(s.shits.iter().all(|h| !h.know), "Pages filter must exclude memories");
+        assert!(!s.shits.is_empty());
+        s.search_filter = SearchFilter::Memories;
+        run_search(&mut s);
+        assert!(s.shits.iter().all(|h| h.know), "Memories filter must exclude pages");
+        assert!(!s.shits.is_empty());
+
+        // 2. Bookmarks use overflow menu instead of permanent per-row mv:/rm: buttons.
+        let mut sb = sample("welcome");
+        sb.global.viewport_w = 1440.0;
+        sb.over = Some(Over::Marks);
+        sb.marks = Some(vec![api::Bookmark { url: "urb://~zod/notes".into(), title: "Notes".into(), folder: String::new() }]);
+        let mut rt_b = rune::Runtime::new(sb, view, (1440.0, 900.0), rune::Env::default());
+        rt_b.frame(0.2);
+        assert!(has_key(&rt_b, "m-menu:urb://~zod/notes"));
+        assert!(!has_key(&rt_b, "rm:urb://~zod/notes"));
+
+        // 3. Folder view groups direct subfolders (including empty dirs) above pages, keeps same-path pages, and labels Urbit shares.
+        let mut sf = sample("welcome");
+        sf.global.viewport_w = 1440.0;
+        sf.names.push("proj".into());
+        sf.names.push("proj/a".into());
+        sf.names.push("proj/sub/b".into());
+        sf.dirs.push("proj/empty".into());
+        sf.shares.insert("proj/a".into(), "shared".into());
+        assert_eq!(folder_share_badge(&sf, "proj/a", &kit).0, "Urbit");
+        sf.open = None;
+        sf.folder = Some("proj".into());
+        let mut rt_f = rune::Runtime::new(sf, view, (1440.0, 900.0), rune::Env::default());
+        rt_f.frame(0.2);
+        assert!(has_key(&rt_f, "folder-subdirs"));
+        assert!(has_key(&rt_f, "sub:proj/sub"));
+        assert!(has_key(&rt_f, "sub:proj/empty"));
+        assert!(has_key(&rt_f, "in:proj"));
+        assert!(has_key(&rt_f, "in:proj/a"));
+        assert!(has_key(&rt_f, "folder-delete"));
+
+        // 4. Desktop Settings shows sticky category nav + cross-category search.
+        let mut sd = sample("welcome");
+        sd.global.viewport_w = 1440.0;
+        go_settings(&mut sd);
+        let mut rt_sd = rune::Runtime::new(sd, view, (1440.0, 900.0), rune::Env::default());
+        rt_sd.frame(0.2);
+        assert!(has_key(&rt_sd, "settings-nav"));
+        assert!(has_key(&rt_sd, "settings-search"));
+        assert!(has_key(&rt_sd, "set-cat-connection"));
+        assert!(has_key(&rt_sd, "set-cat-appearance"));
+        rt_sd.state.settings.as_mut().unwrap().q = TextEdit::new("vim");
+        rt_sd.frame(0.4);
+        assert!(has_key(&rt_sd, "settings-results"));
+        assert!(has_key(&rt_sd, "vim-on"));
+
+        // 5. Mobile Settings shows drill-down category index, then back button inside a category.
+        let mut sm = sample("welcome");
+        sm.global.viewport_w = 390.0;
+        go_settings(&mut sm);
+        let mut rt_sm = rune::Runtime::new(sm, view, (390.0, 844.0), rune::Env::default());
+        rt_sm.frame(0.2);
+        assert!(has_key(&rt_sm, "settings-mob-cats"));
+        assert!(!has_key(&rt_sm, "settings-nav"));
+        rt_sm.state.settings.as_mut().unwrap().mob_cat = Some(SettingsCat::Appearance);
+        rt_sm.frame(0.4);
+        assert!(has_key(&rt_sm, "settings-mob-back"));
+        assert!(has_key(&rt_sm, "read-fonts"));
     }
 }
 
