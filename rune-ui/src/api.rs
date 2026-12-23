@@ -1032,6 +1032,21 @@ fn when_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error>
     })
 }
 
+/// How far this computer's clock is ahead of UTC, in seconds. 0 where it does not say.
+// ponytail: today's, for every date: a time from the other half of the year can be an hour out where clocks change
+pub fn utc_offset_secs() -> i64 {
+    static AT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| {
+        #[cfg(target_arch = "wasm32")]
+        return -(js_sys::Date::new_0().get_timezone_offset() as i64) * 60;
+        #[cfg(not(target_arch = "wasm32"))]
+        std::process::Command::new("date").arg("+%z").output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).and_then(|z| {
+            let n: i64 = z.trim().parse().ok()?;
+            Some((n / 100 * 60 + n % 100) * 60)
+        }).unwrap_or(0)
+    })
+}
+
 /// Milliseconds since 1970 as the ship writes a date: `~2026.11.17..20.36.35`.
 pub fn da_of_ms(ms: i64) -> String {
     let secs = ms.div_euclid(1000);

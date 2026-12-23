@@ -91,7 +91,7 @@ pub fn blocks(src: &str) -> Vec<std::ops::Range<usize>> {
 /// How alike two blocks are, from 0 to 1: the words they share over the
 /// words of the longer.
 // ponytail: likeness is shared words over the longer block, and half alike counts as the same block. A proper diff if blocks are matched wrongly or a revision that rewrites a long page is slow
-fn alike(a: &str, b: &str) -> f32 {
+pub(crate) fn alike(a: &str, b: &str) -> f32 {
     let words = |s: &str| -> Vec<String> { s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect() };
     let (wa, wb) = (words(a), words(b));
     let most = wa.len().max(wb.len());
@@ -117,7 +117,6 @@ fn alike(a: &str, b: &str) -> f32 {
 /// places. What the two begin and end with alike is paired first, so the
 /// table is only as large as the part that differs: an edit to a long
 /// page costs a few blocks, not the page squared.
-// ponytail: a table of every differing block against every other. Fine for hundreds. A linear diff if two revisions of a page differ in thousands of blocks
 pub(crate) fn same(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
     let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(x, y)| x == y).count();
@@ -131,11 +130,45 @@ pub(crate) fn same(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
 /// The most cells the table of `same_in` may have: 16 MB of it.
 const SAME_MOST: usize = 4_000_000;
 
+/// The same for texts too long for a table: cut where a block stands once in each, and each piece is compared by itself.
+/// Two that have no such block are taken to share none.
+fn same_by_marks(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
+    fn once<'a>(l: &[&'a str]) -> std::collections::HashMap<&'a str, Option<usize>> {
+        let mut at = std::collections::HashMap::new();
+        for (i, s) in l.iter().enumerate() {
+            at.entry(*s).and_modify(|p| *p = None).or_insert(Some(i));
+        }
+        at
+    }
+    let (in_a, in_b) = (once(a), once(b));
+    let both: Vec<(usize, usize)> = a.iter().enumerate().filter_map(|(i, s)| Some((in_a[s].filter(|x| *x == i)?, (*in_b.get(s)?)?))).collect();
+    // the longest run of them that is in order in both
+    let (mut ends, mut before): (Vec<usize>, Vec<Option<usize>>) = (Vec::new(), Vec::new());
+    for (at, (_, j)) in both.iter().enumerate() {
+        let len = ends.partition_point(|e| both[*e].1 < *j);
+        before.push(len.checked_sub(1).map(|l| ends[l]));
+        if len == ends.len() { ends.push(at) } else { ends[len] = at }
+    }
+    let mut marks: Vec<(usize, usize)> = std::iter::successors(ends.last().copied(), |e| before[*e]).map(|e| both[e]).collect();
+    marks.reverse();
+    if marks.is_empty() {
+        return Vec::new();
+    }
+    let (mut out, mut i, mut j) = (Vec::new(), 0, 0);
+    for (x, y) in marks.into_iter().chain([(a.len(), b.len())]) {
+        out.extend(same(&a[i..x], &b[j..y]).into_iter().map(|(p, q)| (p + i, q + j)));
+        if x < a.len() {
+            out.push((x, y));
+        }
+        (i, j) = (x + 1, y + 1);
+    }
+    out
+}
+
 fn same_in(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
     let (n, m) = (a.len(), b.len());
-    // ponytail: two texts that differ in more blocks than the table may hold are taken to share none of them. The scrubber then shows them all as changed, and a merge keeps this window's and says so. A linear diff is the fix
     if n.saturating_mul(m) > SAME_MOST {
-        return Vec::new();
+        return same_by_marks(a, b);
     }
     let mut len = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {

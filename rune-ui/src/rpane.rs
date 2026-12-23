@@ -1,62 +1,47 @@
-//! The right pane's tabs, as the web client has them
-//! (`PANES.r` in `ui-src/lattice/13-frame.js`): the page (who reads
-//! it), outgoing links, backlinks, the outline, comments and history, each an icon.
-
-use crate::ribbon::BACK;
-use crate::tabhead::{COMMENT, HIST, OUT};
-use rune::Icon;
-
-crate::ribbon::line!(SLIDERS, "lat-sliders", "M4 7h16M4 17h16M9 4v6M15 14v6");
-crate::ribbon::line!(LIST, "lat-list", "M4 6h16M8 11h12M12 16h8M8 20h12");
+//! The right pane's tabs: the page's headings, what links to it and from
+//! it, its comments, and the page itself (who can read it, and its history).
 
 /// What a tab of the right pane shows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
-    /// The page itself: who reads it.
-    Page,
-    /// The pages this one links to.
-    #[default]
-    Out,
-    /// The pages that link to this one.
-    Back,
     /// The page's headings.
-    Outline,
+    Contents,
+    /// The pages that link here, then those this one links to.
+    Links,
     Comments,
-    Hist,
+    /// The page itself: who reads it, and its history.
+    Page,
 }
 
 impl Tab {
     pub fn as_str(self) -> &'static str {
         match self {
-            Tab::Page => "page",
-            Tab::Out => "out",
-            Tab::Back => "back",
-            Tab::Outline => "outline",
+            Tab::Contents => "contents",
+            Tab::Links => "links",
             Tab::Comments => "comments",
-            Tab::Hist => "hist",
+            Tab::Page => "page",
         }
     }
 
-    pub fn from_name(name: &str) -> Tab {
-        match name {
-            "page" => Tab::Page,
-            "back" => Tab::Back,
-            "outline" => Tab::Outline,
+    /// The tab kept under `name`, with the names of the six tabs there were before. None until one is picked.
+    pub fn from_name(name: &str) -> Option<Tab> {
+        Some(match name {
+            "contents" | "outline" => Tab::Contents,
+            "links" | "out" | "back" => Tab::Links,
             "comments" => Tab::Comments,
-            "hist" => Tab::Hist,
-            _ => Tab::Out,
-        }
+            "page" | "hist" => Tab::Page,
+            _ => return None,
+        })
     }
 }
 
-/// The pane's tabs, in the web client's order: what each shows, the key
-/// scripts press it by (the one its button in the header had, where it
-/// had one), its name and its icon.
-pub const TABS: [(Tab, &str, &str, &Icon); 6] = [
-    (Tab::Page, "share", "Sharing", &SLIDERS),
-    (Tab::Out, "links-toggle", "Outgoing links", &OUT),
-    (Tab::Back, "backlinks-toggle", "Backlinks", &BACK),
-    (Tab::Outline, "outline-toggle", "Outline", &LIST),
-    (Tab::Comments, "comments-toggle-pane", "Comments", &COMMENT),
-    (Tab::Hist, "history-toggle", "History", &HIST),
+/// The pane's tabs in their order: what each shows, the key scripts press it by, and its name.
+pub const TABS: [(Tab, &str, &str); 4] = [
+    (Tab::Contents, "tab-contents", "Contents"),
+    (Tab::Links, "tab-links", "Links"),
+    (Tab::Comments, "tab-comments", "Comments"),
+    (Tab::Page, "tab-page", "Page"),
 ];
+
+/// Headings enough that a page is long, and the pane opens on them.
+pub const LONG: usize = 3;

@@ -12,6 +12,7 @@ mod away;
 mod backups;
 mod browse;
 mod calc;
+mod changes;
 mod code;
 mod conflicts;
 mod explorer;
@@ -35,10 +36,12 @@ mod map;
 mod marks;
 mod mapio;
 mod md;
+mod mention;
 mod merge;
 mod odf;
 mod orrery;
 mod outline;
+mod past;
 mod pdf;
 mod pins;
 mod ribbon;
@@ -1891,6 +1894,8 @@ struct AppGlobal {
     pending_recovery: Option<(std::path::PathBuf, RecoveryDraft)>,
     /// Last measured root viewport width for responsive narrow/mobile layout (`<= 820px`).
     viewport_w: f32,
+    /// 0 until the first layout.
+    viewport_h: f32,
     /// Active slide-over drawer in narrow/mobile layout.
     mobile_drawer: Option<MobileDrawer>,
     /// Linux PRIMARY selection publisher.
@@ -1942,6 +1947,7 @@ impl Default for AppGlobal {
             recovery_drafts: Vec::new(),
             pending_recovery: None,
             viewport_w: initial_viewport_w(),
+            viewport_h: 0.0,
             mobile_drawer: None,
             #[cfg(any(target_os = "linux", test))]
             primary: primary::PrimaryPublisher::default(),
@@ -2029,7 +2035,9 @@ struct ShipSession {
     revs: Option<(String, Vec<Rev>)>,
     old: Option<Page>,
     hist_req: Latest<Result<(String, Vec<Rev>), String>>,
-    old_req: Latest<Result<Page, String>>,
+    old_req: Latest<Result<past::Text, String>>,
+    past: past::Past,
+    past_req: Latest<(String, u64, Result<past::Text, String>)>,
     /// The page being edited was written elsewhere since it was opened.
     stale: bool,
     /// The open page is a capture not saved yet: it has a name in the
@@ -2085,8 +2093,13 @@ struct ShipSession {
     /// What the share dialog is about when it is a memory or a folder of memories, and who holds it.
     kshare: Option<KShare>,
     kshare_req: Latest<Result<(String, bool, api::KnowShares), String>>,
-    /// The right pane's tab that was asked for last.
-    pane: rpane::Tab,
+    /// The right pane's tab the reader picked last. None until one is: the page then decides ([`pane_now`]).
+    pane: Option<rpane::Tab>,
+    /// The tab a page opened on when none was picked: whether it is a memory, its name, and the tab.
+    pane_first: std::cell::RefCell<Option<(bool, String, rpane::Tab)>>,
+    /// The page whose sharing is open in full in the Page tab, and the one whose comment switches are.
+    share_more: Option<String>,
+    comments_more: Option<String>,
     /// The heading last jumped to from the outline while reading, marked in the page.
     outline_at: Option<usize>,
     back: Option<(bool, String, api::BacklinkSet)>,
@@ -2682,6 +2695,8 @@ impl Default for ShipSession {
             old: None,
             hist_req: Latest::default(),
             old_req: Latest::default(),
+            past: past::Past::default(),
+            past_req: Latest::default(),
             stale: false,
             capture: false,
             kept: None,
@@ -2710,8 +2725,10 @@ impl Default for ShipSession {
             granting: false,
             kshare: None,
             kshare_req: Latest::default(),
-            // the pane opens on the page's outgoing links, which cost no request
-            pane: rpane::Tab::Out,
+            pane: None,
+            pane_first: std::cell::RefCell::default(),
+            share_more: None,
+            comments_more: None,
             outline_at: None,
             back: None,
             back_req: Latest::default(),
@@ -3088,6 +3105,7 @@ impl ShipSession {
         self.op_req.cancel();
         self.hist_req.cancel();
         self.old_req.cancel();
+        self.past_req.cancel();
         self.kept_req.cancel();
         self.back_req.cancel();
         if let Some(c) = self.scad_cancel.take() {
@@ -6103,6 +6121,7 @@ fn setup_session(s: &mut App, waker: Waker) {
     s.theme_put.set_waker(waker.clone());
     s.remote_req.set_waker(waker.clone());
     s.old_req.set_waker(waker.clone());
+    s.past_req.set_waker(waker.clone());
     s.op_req.set_waker(waker.clone());
     // what an older version kept since the files were named for their ships is taken in where it can be told whose it is, and said where it cannot
     #[cfg(not(target_arch = "wasm32"))]
@@ -12056,7 +12075,7 @@ fn map_view(m: &MapView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .fill(c.layer_01)
                 .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
-                .child(row().w_full().justify_center().child(el().w(34.0).h(4.0).radius(2.0).fill(c.border_strong)))
+                .child(sheet_top(k))
                 .child(header_row)
                 .child(col().w_full().max_h(inner_max_h).child(inner).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
         } else {
@@ -14110,10 +14129,10 @@ fn find_bar(q: &TextEdit, s: &App, k: &Kit) -> El {
     }
 }
 
-/// Reads which pages and memories link to the open document when backlinks are showing.
+/// Reads which pages and memories link to the open document while the right pane shows, for its Links tab and the count on it.
 /// The ship's link cache answers. Sample pages and memories are read here.
 fn load_links(s: &mut App) {
-    let Some(p) = s.open.as_ref().filter(|_| s.inspector.is_open() && s.pane == rpane::Tab::Back && s.remote.is_none()) else { return };
+    let Some(p) = s.open.as_ref().filter(|_| pane_shown(s) && s.remote.is_none()) else { return };
     let mem = s.memory;
     match s.conn.clone() {
         Some(c) => s.back_req.request((c, mem, p.name.clone()), |(c, m, n)| {
@@ -14174,112 +14193,192 @@ fn go_kind(s: &mut App, name: &str, memory: bool) {
     }
 }
 
-/// The links pane: the pages and memories that link here, and what this one links to.
-fn links_view(s: &App, k: &Kit, back: bool) -> El {
+/// The sentence `from` links to the open page in, kept from one frame to the next.
+fn mention_in(s: &App, from: &Page, to: &str) -> Option<(String, std::ops::Range<usize>)> {
+    type Kept = HashMap<(bool, String, u64), Option<(String, std::ops::Range<usize>)>>;
+    thread_local! {
+        static LAST: std::cell::RefCell<(String, Kept)> = std::cell::RefCell::default();
+    }
+    if from.kind != "md" {
+        return None;
+    }
+    LAST.with_borrow_mut(|(target, kept)| {
+        if target != to {
+            *target = to.to_owned();
+            kept.clear();
+        }
+        // a memory has no revision of its own: it is told by its text
+        let text = {
+            use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+            BuildHasherDefault::<DefaultHasher>::default().hash_one(&from.body)
+        };
+        kept.entry((s.memory, from.name.clone(), text))
+            .or_insert_with(|| mention::sentence(know_body_without_frontmatter(&from.body), &|n| n.trim_matches('/') == to, &|n| page_shown_as(s, n).title))
+            .clone()
+    })
+}
+
+/// A heading in the right pane.
+fn pane_heading(said: String, k: &Kit) -> El {
+    text(said).font(k.ty.small_medium).color(k.c.text_muted).px(6.0).pb(2.0)
+}
+
+/// What the open page links to that can be followed: a document's links, or a page's.
+fn links_out(s: &App, p: &Page) -> Vec<String> {
+    match p.kind.as_str() {
+        "fodt" => s.writer.as_ref().filter(|v| v.name == p.name).map_or_else(Vec::new, |v| v.links.iter().filter(|h| writer::safe_href(h)).cloned().collect()),
+        "md" => md::links(&p.body),
+        _ => Vec::new(),
+    }
+}
+
+/// What links to the open page, once the ship has said.
+fn links_here(s: &App) -> Option<&api::BacklinkSet> {
+    let p = s.open.as_ref()?;
+    s.back.as_ref().filter(|(m, n, _)| *m == s.memory && *n == p.name).map(|b| &b.2)
+}
+
+/// The Links tab: the pages and memories that link here, each with the sentence it does so in, then what this one links to.
+fn links_view(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let Some(p) = &s.open else {
         return col().key("links").w_full().padding(12.0).child(text("Open a page to see its links.").font(k.ty.small).color(c.text_muted).wrap());
     };
     let mobile = is_mobile_width(s.global.viewport_w);
-    let line = |name: &str, key: String, ghost: bool, target_kind: Option<bool>| {
+    let quiet = |said: &str| text(said.to_owned()).font(k.ty.small).color(c.text_muted).px(6.0).wrap();
+    let row_of = |key: String, label: String| {
+        row().key(key).role("button").label(label.clone()).w_full().min_w(0.0).px(6.0).gap(8.0).center_y().radius(k.radius.sm).hover(c.hover).cursor(rune::Cursor::Pointer)
+    };
+    let (pages, mems) = if s.memory { (&s.other.2, &s.cache) } else { (&s.cache, &s.other.2) };
+    // what links here: its name, and under it why
+    let from = |name: &str, memory: bool| {
+        let shown = if memory { names::Shown { title: name.to_owned(), folder: String::new() } } else { page_shown_as(s, name) };
         let to = name.to_owned();
-        let memory = target_kind == Some(true) || (target_kind.is_none() && (s.memory && s.names.iter().any(|m| m == name) || !s.memory && s.other.1.iter().any(|m| m == name)));
-        // a memory goes by its whole key, and what is not written yet by what the link says
-        let shown = if memory || ghost { names::Shown { title: name.to_owned(), folder: String::new() } } else { page_shown_as(s, name.trim_matches('/')) };
-        let label = if ghost { format!("{name}  (not written)") } else { shown.said() };
-        row()
-            .key(key)
-            .role("button")
-            .label(label.clone())
-            .help_when_truncated(label.clone())
-            .w_full()
-            .min_w(0.0)
-            .h(if mobile && !shown.folder.is_empty() { 44.0 } else { 26.0 })
-            .px(6.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .hover(c.hover)
+        let said = if memory { mems } else { pages }.get(name.trim_matches('/')).and_then(|q| mention_in(s, q, &p.name));
+        let label = said.as_ref().map_or_else(|| shown.said(), |(words, _)| format!("{}: {words}", shown.said()));
+        let mut cell = col().w_full().min_w(0.0).py(5.0)
+            .gap(1.0)
+            .child(row().w_full().min_w(0.0).gap(6.0).center_y().children(memory.then(|| rune::icon(&head::KNOW, 14.0).color(c.text_accent).a11y_hidden())).child(name_cells(&shown, k.ty.small_medium, c.text_base, mobile, k).grow(1.0)));
+        if let Some((words, at)) = said {
+            let marks = vec![Span::new(at.start, at.end).color(c.text_base).bg(sel_tint(k), 2.0)];
+            cell = cell.child(text(words).font(k.ty.small).color(c.text_muted).spans(marks).wrap_anywhere());
+        }
+        row_of(format!("back-{}-{name}", if memory { "kn" } else { "pg" }), label)
             .on_press_tx(move |s: &mut App, tx| {
-                match target_kind {
-                    Some(mem) => go_kind(s, &to, mem),
-                    None => go(s, &to),
-                }
+                go_kind(s, &to, memory);
                 if s.editing {
                     tx.focus_when_shown(FIELD, false);
                 }
             })
-            .child(if ghost { text(label).font(k.ty.small).color(c.text_faint).truncate().grow(1.0).min_w(0.0) } else { name_cells(&shown, k.ty.small, c.text_base, mobile, k) })
+            .child(cell)
     };
-    // one tab for the links that come here and one for those that go out, as on the web
-    let list = if back {
-        let mut here = col().key("links-here").w_full().gap(2.0);
-        match s.back.as_ref().filter(|(m, n, _)| *m == s.memory && *n == p.name) {
-            Some((_, _, set)) if set.pages.is_empty() && set.memories.is_empty() => {
-                here = here.child(text("Nothing links here yet.").font(k.ty.small).color(c.text_faint));
-            }
-            Some((_, _, set)) => {
-                for n in &set.pages {
-                    here = here.child(line(n, format!("back-pg-{n}"), false, Some(false)));
-                }
-                if !set.memories.is_empty() {
-                    here = here.child(text("Memories").font(k.ty.small_medium).color(c.text_muted).pt(if set.pages.is_empty() { 0.0 } else { 8.0 }));
-                    for m in &set.memories {
-                        here = here.child(line(m, format!("back-kn-{m}"), false, Some(true)));
-                    }
-                }
-            }
-            None => here = here.child(text("Reading the links").font(k.ty.small).color(c.text_faint)),
-        }
-        here
-    } else {
-        let mut out = col().key("links-out").w_full().gap(2.0);
+    let mut here = col().key("links-here").w_full().gap(2.0);
+    let set = links_here(s);
+    here = here.child(pane_heading(set.map_or("Links here".to_owned(), |b| format!("Links here ({})", b.pages.len() + b.memories.len())), k));
+    here = match set {
+        Some(b) if b.pages.is_empty() && b.memories.is_empty() => here.child(quiet("Nothing links here yet.")),
+        Some(b) => here.children(b.pages.iter().map(|n| from(n, false))).children(b.memories.iter().map(|n| from(n, true))),
+        None => here.child(quiet(if s.back_req.is_pending() { "Reading the links" } else { "What links here could not be read." })),
+    };
+    let outs = links_out(s, p);
+    let mut out = col().key("links-out").w_full().gap(1.0).child(pane_heading(format!("Links from this page ({})", outs.len()).replace("page", if s.memory { "memory" } else { "page" }), k));
+    if outs.is_empty() {
+        out = out.child(quiet("No links to other pages."));
+    }
+    for (i, n) in outs.iter().enumerate() {
+        let to = n.clone();
         if p.kind == "fodt" {
-            let empty = Vec::new();
-            let hrefs = s.writer.as_ref().filter(|v| v.name == p.name).map_or(&empty, |v| &v.links);
-            for (i, href) in hrefs.iter().enumerate() {
-                if !writer::safe_href(href) {
-                    continue;
-                }
-                let to = href.clone();
-                out = out.child(
-                    row()
-                        .key(format!("out-fodt-{i}"))
-                        .role("button")
-                        .label(href.clone())
-                        .help_when_truncated(href.clone())
-                        .w_full()
-                        .min_w(0.0)
-                        .h(26.0)
-                        .px(6.0)
-                        .center_y()
-                        .radius(k.radius.sm)
-                        .hover(c.hover)
-                        .on_press_tx(move |s: &mut App, tx| follow(s, &to, tx))
-                        .child(text(href.clone()).font(k.ty.small).color(c.text_base).truncate().grow(1.0).min_w(0.0)),
-                );
-            }
-            if hrefs.iter().all(|h| !writer::safe_href(h)) {
-                out = out.child(text("No links in this document.").font(k.ty.small).color(c.text_faint));
-            }
-        } else {
-            let outs = if p.kind == "md" { md::links(&p.body) } else { Vec::new() };
-            for n in &outs {
-                out = out.child(line(n, format!("out-{n}"), ghost(s, n), None));
-            }
-            if outs.is_empty() {
-                out = out.child(text("No links to other pages.").font(k.ty.small).color(c.text_faint));
-            }
+            out = out.child(
+                row_of(format!("out-fodt-{i}"), n.clone())
+                    .help_when_truncated(n.clone())
+                    .h(if mobile { 40.0 } else { 28.0 })
+                    .on_press_tx(move |s: &mut App, tx| follow(s, &to, tx))
+                    .child(rune::icon(&head::LINK, 14.0).color(c.icon_muted).a11y_hidden())
+                    .child(text(n.clone()).font(k.ty.small).color(c.text_base).truncate().grow(1.0).min_w(0.0)),
+            );
+            continue;
         }
-        out
-    };
-    col().key("links").w_full().h_full().min_h(0.0).padding(12.0).gap(14.0).child(list).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
+        let ghost = ghost(s, n);
+        let memory = if s.memory { s.names.iter().any(|m| m == n) } else { s.other.1.iter().any(|m| m == n) };
+        // a memory goes by its whole key, and what is not written yet by what the link says
+        let shown = if memory || ghost { names::Shown { title: n.clone(), folder: String::new() } } else { page_shown_as(s, n.trim_matches('/')) };
+        let label = if ghost { format!("{n}  (not written)") } else { shown.said() };
+        let (ic, ic_col) = if memory { (&head::KNOW, c.text_accent) } else { head::kind_icon_color(pages.get(n.trim_matches('/')).map_or("", |q| q.kind.as_str())) };
+        out = out.child(
+            row_of(format!("out-{n}"), label.clone())
+                .help_when_truncated(label.clone())
+                .h(if mobile { 44.0 } else { 28.0 })
+                .on_press_tx(move |s: &mut App, tx| {
+                    go(s, &to);
+                    if s.editing {
+                        tx.focus_when_shown(FIELD, false);
+                    }
+                })
+                .child(rune::icon(ic, 14.0).color(if ghost { c.icon_muted } else { ic_col }).a11y_hidden())
+                .child(if ghost { text(label).font(k.ty.small).color(c.text_muted).truncate().grow(1.0).min_w(0.0) } else { name_cells(&shown, k.ty.small, c.text_base, mobile, k) }),
+        );
+    }
+    col().key("links").w_full().h_full().min_h(0.0).px(8.0).py(10.0).gap(14.0).child(here).child(out).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
-/// Shows one of the right pane's tabs, or closes the pane when that
-/// tab is the one showing. The links command takes either list of links for its own.
-fn show_pane(s: &mut App, tab: rpane::Tab) {
+/// Whether the right pane is on the screen: beside the page, or as the sheet over it on a phone.
+fn pane_shown(s: &App) -> bool {
+    if is_mobile_width(s.global.viewport_w) { s.global.mobile_drawer == Some(MobileDrawer::Right) } else { s.inspector.is_open() }
+}
+
+/// Whether the right pane has `tab` for what is open.
+fn pane_has(s: &App, tab: rpane::Tab) -> bool {
     use rpane::Tab;
-    if s.inspector.is_open() && (s.pane == tab || (tab == Tab::Out && s.pane == Tab::Back)) {
+    // a page of another ship read by address has its public thread, and no list of links on this one
+    let far = s.remote.is_some();
+    match tab {
+        Tab::Page => true,
+        Tab::Contents => s.open.is_some() && !s.remote.as_ref().is_some_and(Shared::know),
+        Tab::Links => s.open.is_some() && !far,
+        Tab::Comments => s.open.is_some() && (thread_here(s).is_some() || (!far && !s.memory)),
+    }
+}
+
+/// The right pane's tab in front: the one the reader picked, and until one is, the headings of a long page or
+/// the links of a short one. What is open may not have it, and then it is the page's own.
+fn pane_now(s: &App) -> rpane::Tab {
+    use rpane::Tab;
+    // settled once for each page, so it does not turn while one is written
+    let first = || {
+        let Some(p) = &s.open else { return Tab::Links };
+        let mut kept = s.pane_first.borrow_mut();
+        match &*kept {
+            Some((m, n, tab)) if *m == s.memory && *n == p.name => *tab,
+            _ => {
+                let tab = if outline_of(s).len() >= rpane::LONG { Tab::Contents } else { Tab::Links };
+                *kept = Some((s.memory, p.name.clone(), tab));
+                tab
+            }
+        }
+    };
+    let tab = s.pane.unwrap_or_else(first);
+    if pane_has(s, tab) { tab } else { Tab::Page }
+}
+
+/// Reads what the right pane shows: its tab, and the counts on the others.
+fn load_pane(s: &mut App) {
+    load_page_tab(s);
+    load_history(s);
+    load_comments(s);
+    load_links(s);
+}
+
+/// Reads who the open page is shared with, and the groups there are to share it with, for the Page tab.
+fn load_page_tab(s: &mut App) {
+    if pane_shown(s) && s.open.is_some() && !s.memory && s.remote.is_none() && pane_now(s) == rpane::Tab::Page {
+        load_groups(s);
+        load_sens(s);
+    }
+}
+
+/// Shows one of the right pane's tabs, or closes the pane when that tab is the one showing.
+fn show_pane(s: &mut App, tab: rpane::Tab) {
+    if s.inspector.is_open() && !is_mobile_width(s.global.viewport_w) && pane_now(s) == tab {
         s.inspector.set_open(false);
         s.prefs.right_open = Some(false);
         save_prefs(s);
@@ -14288,27 +14387,26 @@ fn show_pane(s: &mut App, tab: rpane::Tab) {
     pane_tab(s, tab);
 }
 
-/// Brings one of the right pane's tabs to the front, and reads what it shows.
+/// Brings one of the right pane's tabs to the front, and reads what it shows. On a phone the pane is a sheet over the page.
 fn pane_tab(s: &mut App, tab: rpane::Tab) {
-    use rpane::Tab;
-    s.inspector.set_open(true);
-    s.pane = tab;
-    s.prefs.right_open = Some(true);
+    if is_mobile_width(s.global.viewport_w) {
+        s.global.mobile_drawer = Some(MobileDrawer::Right);
+    } else {
+        s.inspector.set_open(true);
+        s.prefs.right_open = Some(true);
+    }
+    // the tab in front pressed again leaves the version on screen
+    if pane_now(s) != tab {
+        s.old = None;
+    }
+    s.pane = Some(tab);
     s.prefs.right_tab = tab.as_str().to_owned();
     save_prefs(s);
-    s.old = None;
-    if tab == Tab::Page {
-        // the tab is the page's sharing. A memory's dialog left behind closes, and does not turn into the page's
-        if s.kshare.take().is_some() {
-            s.sharing = false;
-        }
-        // who it is shared with, and the groups there are to share it with
-        load_groups(s);
-        load_sens(s);
+    // the tab is the page's sharing. A memory's dialog left behind closes, and does not turn into the page's
+    if tab == rpane::Tab::Page && s.kshare.take().is_some() {
+        s.sharing = false;
     }
-    load_history(s);
-    load_comments(s);
-    load_links(s);
+    load_pane(s);
 }
 
 /// Headings from the rich editor, skipping `Block::Code` paragraphs so `# comments` inside
@@ -14401,6 +14499,8 @@ fn go_heading(s: &mut App, i: usize, tx: &mut Tx) {
         editor_reveal(s, tx);
     } else {
         s.outline_at = Some(i);
+        // the headings are the version's own: it is shown as it was, to go to one
+        s.past.plain |= s.old.is_some();
         if s.open.as_ref().is_some_and(|p| p.kind == "fods") {
             switch_sheet_tab(s, h.at);
         } else if s.open.as_ref().is_some_and(|p| p.kind == "fodt") {
@@ -14411,7 +14511,7 @@ fn go_heading(s: &mut App, i: usize, tx: &mut Tx) {
     }
 }
 
-/// The Outline tab: the page's headings, set in by their level.
+/// The Contents tab: the page's headings, set in by their level.
 fn outline_view(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let said = |t: &str| col().key("outline").w_full().padding(12.0).child(text(t.to_owned()).key("outline-none").font(k.ty.small).color(c.text_muted).wrap());
@@ -14435,8 +14535,8 @@ fn outline_view(s: &App, k: &Kit) -> El {
             .role("button")
             .label(format!("{}, heading level {}", outline::shown(h), h.level))
             .w_full()
-            .h(26.0)
-            .pl(6.0 + 12.0 * (h.level as f32 - 1.0))
+            .h(if is_mobile_width(s.global.viewport_w) { 40.0 } else { 28.0 })
+            .pl(8.0 + 13.0 * (h.level as f32 - 1.0))
             .pr(6.0)
             .center_y()
             .radius(k.radius.sm)
@@ -14561,11 +14661,11 @@ fn status_bar(s: &App, k: &Kit, busy: bool) -> El {
         .child(bar_row)
 }
 
-/// Memory details panel in the right pane (`rpane::Tab::Page`): author, source, created/verified/updated dates, tags, and sharing.
+/// A memory's details, first in the right pane's Page tab: author, source, created/verified/updated dates, tags, and sharing.
 fn know_details_view(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let Some(p) = s.old.as_ref().filter(|_| !s.editing).or(s.open.as_ref()) else {
-        return col().key("know-details").w_full().padding(12.0).child(text("Open a memory to see its details.").font(k.ty.small).color(c.text_muted).wrap());
+        return col().key("know-details").w_full().px(6.0).child(text("Open a memory to see its details.").font(k.ty.small).color(c.text_muted).wrap());
     };
     let (fm, _) = parse_know_frontmatter(&p.body);
     let (tags, updated_raw) = if s.memory && s.remote.is_none() {
@@ -14574,7 +14674,7 @@ fn know_details_view(s: &App, k: &Kit) -> El {
         (Vec::new(), String::new())
     };
     let updated = Rev::format_when(&updated_raw);
-    let mut rows = col().key("know-details").w_full().padding(12.0).gap(10.0);
+    let mut rows = col().key("know-details").w_full().px(6.0).gap(10.0);
     if s.memory && s.remote.is_none() && s.conn.is_some() {
         rows = rows.child(
             row().w_full().justify_end().child(
@@ -14645,204 +14745,121 @@ fn know_details_view(s: &App, k: &Kit) -> El {
         }
         rows = rows.child(Divider::horizontal().build(k)).child(text("Tags").font(k.ty.small_medium).color(c.text_muted)).child(tag_row);
     }
-    col().key("page-tab").w_full().h_full().min_h(0.0).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
+    rows
 }
 
-/// The right pane: its tabs as icons, then what the one in front shows.
-fn right_pane(s: &App, k: &Kit) -> El {
-    let own = s.open.is_some() && !s.memory && s.remote.is_none();
-    let mem = s.open.is_some() && s.memory && s.remote.is_none();
-    let remote_mem = s.open.is_some() && s.remote.as_ref().is_some_and(Shared::know);
-    // a page of another ship read by address has its public thread as well
-    let thread = thread_here(s).is_some();
-    // a local memory has details, outgoing links, backlinks, outline and history. A shared memory has details and history.
-    let tab_ok = |t: rpane::Tab| {
-        own || (mem && matches!(t, rpane::Tab::Page | rpane::Tab::Out | rpane::Tab::Back | rpane::Tab::Outline | rpane::Tab::Hist))
-            || (remote_mem && t == rpane::Tab::Page)
-            || t == rpane::Tab::Hist
-            || (thread && t == rpane::Tab::Comments)
+/// Who can read the open page, in a few words.
+fn readers_said(s: &App, name: &str) -> String {
+    match s.shares.get(name).map_or("private", String::as_str) {
+        "shared" => "Anyone on Urbit".into(),
+        "clearweb" => "Anyone with the link".into(),
+        _ => match api::effective_readers(&s.groups, name, false, s.sens.get(name) == Some(&true)).len() {
+            0 => "Only you".into(),
+            1 => "You and 1 ship".into(),
+            n => format!("You and {n} ships"),
+        },
+    }
+}
+
+/// The Page tab: who can read the page, what kind it is, and its history. A memory has its details in the first place.
+fn page_tab(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+    let mut out = col().w_full().px(8.0).py(10.0).gap(14.0);
+    let own = s.open.as_ref().filter(|_| s.remote.is_none());
+    if is_memory_doc(s) {
+        out = out.child(know_details_view(s, k));
+    } else if let Some((p, (_, controls))) = own.zip(share_body(s, k)) {
+        if let Some(issue) = page_issue(s) {
+            out = out.child(text(issue).key("page-error-chip").font(k.ty.small).color(c.danger.icon).w_full().px(8.0).py(4.0).radius(k.radius.sm).fill(c.layer_02).wrap_anywhere());
+        }
+        let more = s.share_more.as_ref() == Some(&p.name);
+        let name = p.name.clone();
+        let card = row()
+            .key("share-card")
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.md)
+            .fill(c.layer_01)
+            .border(1.0, c.border_weak)
+            .child(text(readers_said(s, &p.name)).key("share-said").font(k.ty.ui_medium).color(c.text_base).wrap_anywhere().grow(1.0).min_w(0.0))
+            .child(Button::new(if more { "Done" } else { "Share" }).control_size(ControlSize::Small).on_press(move |s: &mut App| s.share_more = if more { None } else { Some(name.clone()) }).build(k).key("share-more"));
+        out = out.child(col().w_full().gap(4.0).child(pane_heading("Who can read it".into(), k)).child(card).children(more.then(|| col().w_full().pt(6.0).child(controls))));
+        let mut kind = row().key("page-tab-kind").w_full().px(6.0).gap(8.0).center_y().justify_between().child(text(format!("Kind: {}", kind_said(&p.kind))).font(k.ty.small).color(c.text_muted));
+        if usable(s, "kind") {
+            kind = kind.child(Button::new("Change").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press_tx(|s: &mut App, tx| run_command(s, "kind", tx)).build(k).key("page-tab-kind-change"));
+        }
+        out = out.child(kind);
+    }
+    out = match &s.remote {
+        Some(sh) => out.child(text(format!("Kept on {}. Its sharing and its history are there.", sh.host)).key("page-far").font(k.ty.small).color(c.text_muted).px(6.0).wrap_anywhere()),
+        None if s.open.is_none() => out.child(text("Open a page to see who can read it, and its history.").font(k.ty.small).color(c.text_muted).px(6.0).wrap()),
+        None => out.child(past::history_view(s, k)),
     };
-    let is_mem = is_memory_doc(s);
-    let now = if tab_ok(s.pane) { s.pane } else { rpane::Tab::Hist };
-    let mut tabs = row().key("rtabs").role("tablist").label("Right pane").w_full().gap(4.0).px(8.0).pt(8.0).pb(6.0);
-    // the tabs in the web client's order, each by the key its button in the header had
-    for (what, key, name, icon) in rpane::TABS.iter().copied().filter(|t| tab_ok(t.0)) {
-        let label = if what == rpane::Tab::Page && is_mem { "Details" } else { name };
+    col().key("page-tab").w_full().h_full().min_h(0.0).child(out).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
+}
+
+/// How many the right pane's `tab` holds, as far as it is known. None for a tab that is not counted.
+fn pane_count(s: &App, tab: rpane::Tab) -> Option<usize> {
+    let p = s.open.as_ref()?;
+    match tab {
+        rpane::Tab::Links => Some(links_out(s, p).len() + links_here(s).map_or(0, |b| b.pages.len() + b.memories.len())),
+        rpane::Tab::Comments => Some(match thread_here(s) {
+            Some(t) => t.list.len(),
+            // the held ones too: they wait for the reader
+            None => s.comments.iter().filter(|m| m.page == p.name).count() + s.page_held.get(&p.name).map_or(0, Vec::len),
+        }),
+        _ => None,
+    }
+    .filter(|n| *n > 0)
+}
+
+/// The right pane: its tabs by name, then what the one in front shows.
+fn right_pane(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+    let mobile = is_mobile_width(s.global.viewport_w);
+    let now = pane_now(s);
+    let mut tabs = row().key("rtabs").role("tablist").label("Right pane").w_full().gap(2.0).px(8.0).py(6.0).border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak);
+    for (what, key, name) in rpane::TABS.iter().copied().filter(|t| pane_has(s, t.0)) {
         let active = what == now;
-        let mut tab_btn = el()
+        let count = pane_count(s, what);
+        let mut tab = row()
             .key(key)
             .role("tab")
-            .label(label.to_owned())
-            .help(label.to_owned())
-            .size(30.0, 28.0)
+            .label(count.map_or_else(|| name.to_owned(), |n| format!("{name}, {n}")))
+            .h(if mobile { 40.0 } else { 28.0 })
+            .px(if mobile { 10.0 } else { 7.0 })
+            .gap(4.0)
             .center()
             .radius(k.radius.sm)
             .cursor(rune::Cursor::Pointer)
             .on_press(move |s: &mut App| pane_tab(s, what))
-            .child(rune::icon(icon, 16.0).color(if active { k.c.text_accent } else { k.c.icon_muted }).a11y_hidden());
-        if active {
-            tab_btn = tab_btn.fill(sel_tint(k)).border(1.0, sel_border(k));
-        } else {
-            tab_btn = tab_btn.hover(k.c.hover);
-        }
-        tabs = tabs.child(tab_btn);
-    }
-    let (tab_title, tab_count): (&str, Option<usize>) = match now {
-        rpane::Tab::Page => (if is_mem { "Details" } else { "Sharing" }, None),
-        rpane::Tab::Out => {
-            let n = s.open.as_ref().map(|p| {
-                if p.kind == "fodt" {
-                    s.writer.as_ref().filter(|v| v.name == p.name).map_or(0, |v| v.links.iter().filter(|h| writer::safe_href(h)).count())
-                } else if p.kind == "md" {
-                    md::links(&p.body).len()
-                } else {
-                    0
-                }
-            });
-            ("Outgoing links", n)
-        }
-        rpane::Tab::Back => {
-            let n = s.open.as_ref().and_then(|p| {
-                s.back
-                    .as_ref()
-                    .filter(|(m, name, _)| *m == s.memory && *name == p.name)
-                    .map(|(_, _, set)| set.pages.len() + set.memories.len())
-            });
-            ("Backlinks", n)
-        }
-        rpane::Tab::Outline => {
-            let n = s
-                .open
-                .as_ref()
-                .filter(|p| matches!(p.kind.as_str(), "md" | "gmi" | "fodt" | "fods"))
-                .map(|_| outline_of(s).len());
-            ("Outline", n)
-        }
-        rpane::Tab::Comments => {
-            let n = if let Some(t) = thread_here(s) {
-                Some(t.list.len())
-            } else {
-                s.open.as_ref().map(|p| {
-                    s.comments.iter().filter(|m| m.page == p.name).count()
-                        + s.page_held.get(&p.name).map_or(0, Vec::len)
-                })
-            };
-            ("Comments", n)
-        }
-        rpane::Tab::Hist => {
-            let n = s.open.as_ref().and_then(|p| {
-                s.revs.as_ref().filter(|(name, _)| *name == p.name).map(|(_, revs)| revs.len())
-            });
-            ("History", n)
-        }
-    };
-    let mut head = row()
-        .key("rpane-head")
-        .w_full()
-        .px(12.0)
-        .py(6.0)
-        .gap(6.0)
-        .center_y()
-        .justify_between()
-        .border_sides([1.0, 0.0, 1.0, 0.0], k.c.border_weak)
-        .child(text(tab_title).font(k.ty.small_medium).color(k.c.text_base));
-    if let Some(n) = tab_count {
-        head = head.child(
-            text(n.to_string())
-                .key("rpane-count")
-                .font(k.ty.text_xsmall_medium)
-                .color(k.c.text_muted)
-                .px(6.0)
-                .py(1.0)
-                .radius(999.0)
-                .fill(k.c.layer_02),
-        );
+            .child(text(name).font(if active { k.ty.small_medium } else { k.ty.small }).color(if active { c.text_base } else { c.text_muted }))
+            .children(count.map(|n| text(n.to_string()).key(format!("{key}-count")).font(k.ty.small).color(c.text_muted)));
+        tab = if active { tab.fill(sel_tint(k)) } else { tab.hover(c.hover) };
+        tabs = tabs.child(tab);
     }
     let body = match now {
-        rpane::Tab::Page if is_mem => know_details_view(s, k),
-        rpane::Tab::Page => match share_body(s, k) {
-            Some((_, body)) => {
-                let mut page_col = col().w_full().padding(12.0).gap(10.0);
-                if let Some(p) = s.open.as_ref().filter(|_| !s.memory) {
-                    let mut meta = row()
-                        .key("page-tab-kind")
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .justify_between()
-                        .child(text(format!("Kind: {}", kind_said(&p.kind))).font(k.ty.small_medium).color(k.c.text_muted));
-                    if usable(s, "kind") {
-                        meta = meta.child(
-                            Button::new("Change")
-                                .control_size(ControlSize::Small)
-                                .variant(ButtonVariant::Ghost)
-                                .on_press_tx(|s: &mut App, tx| run_command(s, "kind", tx))
-                                .build(k)
-                                .key("page-tab-kind-change"),
-                        );
-                    }
-                    page_col = page_col.child(meta);
-                    if let Some(issue) = page_issue(s) {
-                        page_col = page_col.child(
-                            text(issue)
-                                .key("page-error-chip")
-                                .font(k.ty.small)
-                                .color(k.c.danger.icon)
-                                .w_full()
-                                .px(8.0)
-                                .py(4.0)
-                                .radius(k.radius.sm)
-                                .fill(k.c.layer_02)
-                                .wrap_anywhere(),
-                        );
-                    }
-                }
-                col().key("page-tab").w_full().h_full().min_h(0.0).child(page_col.child(body)).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
-            }
-            None => col().key("page-tab").w_full().padding(12.0).child(text("Open a page to share it.").font(k.ty.small).color(k.c.text_muted).wrap()),
-        },
-        rpane::Tab::Outline => outline_view(s, k),
-        rpane::Tab::Out => links_view(s, k, false),
-        rpane::Tab::Back => links_view(s, k, true),
+        rpane::Tab::Page => page_tab(s, k),
+        rpane::Tab::Contents => outline_view(s, k),
+        rpane::Tab::Links => links_view(s, k),
         rpane::Tab::Comments => comments_view(s, k),
-        rpane::Tab::Hist => history_view(s, k),
     };
-    col().key("rpane").w_full().h_full().min_h(0.0).child(tabs).child(head).child(col().w_full().grow(1.0).min_h(0.0).child(body))
+    col().key("rpane").w_full().h_full().min_h(0.0).child(tabs).child(col().w_full().grow(1.0).min_h(0.0).child(body))
 }
 
 /// Reads the open page's revisions when the history pane is showing.
 fn load_history(s: &mut App) {
-    if s.pane != rpane::Tab::Hist {
+    if !pane_shown(s) || s.remote.is_some() || pane_now(s) != rpane::Tab::Page {
         return;
     }
     let (Some(c), Some(p)) = (s.conn.clone(), &s.open) else { return };
-    if s.inspector.is_open() {
+    {
         let memory = s.memory;
         s.hist_req.request((c, p.name.clone()), move |(c, n)| if memory { c.know_history(&format!("/{n}")) } else { c.history(&n) }.map(|r| (n, r)));
     }
-}
-
-/// Shows the open page as it was at `rev`, read-only.
-fn view_rev(s: &mut App, rev: u64) {
-    if s.conn.is_none() || s.open.is_none() {
-        return;
-    }
-    s.global.mobile_drawer = None;
-    let (Some(c), Some(p)) = (s.conn.clone(), &s.open) else { return };
-    // a memory in hand has no number of its own: its newest revision is the one showing
-    let newest = if s.memory { s.revs.as_ref().filter(|(n, _)| *n == p.name).and_then(|(_, r)| r.iter().map(|r| r.rev).max()) } else { Some(p.rev) };
-    if newest == Some(rev) {
-        s.old = None;
-        return;
-    }
-    let memory = s.memory;
-    s.old_req.request((c, p.name.clone()), move |(c, n)| {
-        if !memory {
-            return c.page_at(&n, rev);
-        }
-        let body = c.know_at(&format!("/{n}"), rev)?;
-        Ok(Page { name: n, body, kind: "md".into(), rev })
-    });
 }
 
 /// Saves the old revision on screen as the page's newest. Nothing is
@@ -14915,7 +14932,7 @@ fn show_page(s: &mut App, name: &str) {
     s.outline_at = None;
     // Cancel any background Orrery polls for previously viewed pages.
     stop_orrery_polling(s, Some(name));
-    if s.pane == rpane::Tab::Page && s.inspector.is_open() {
+    if pane_shown(s) && pane_now(s) == rpane::Tab::Page {
         // the Page tab follows the page: readers/groups, whether this one is marked sensitive, and its orrery status
         load_groups(s);
         load_sens(s);
@@ -16919,9 +16936,11 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             load_following(s);
         }
         if let Some(c) = s.conn.clone().filter(|_| w.inbox) {
-            s.waiting_req.request(c, |c| c.waiting());
+            s.waiting_req.request(c.clone(), |c| c.waiting());
             if s.inbox {
                 load_comments(s);
+            } else if pane_shown(s) {
+                s.comments_req.request(c, |c| c.comments());
             }
         }
         if down && s.next_sync > clock + SYNC_EVERY {
@@ -17501,7 +17520,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     load_shared(s);
                 }
                 // Fetch all-page comments after the fast inbox view has populated.
-                let need_comments = s.inbox || (s.inspector.is_open() && s.pane == rpane::Tab::Comments);
+                let need_comments = s.inbox || pane_shown(s);
                 if need_comments
                     && let Some(c) = s.conn.clone()
                 {
@@ -17516,7 +17535,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                         s.notices_req.request(c.clone(), |c| c.notices());
                         s.asks_req.request(c.clone(), |c| c.asks());
                     }
-                    if s.inbox || (s.inspector.is_open() && s.pane == rpane::Tab::Comments) {
+                    if s.inbox || pane_shown(s) {
                         s.comments_req.request(c, |c| c.comments());
                     }
                 }
@@ -17603,7 +17622,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             Err(e) => s.note = format!("bans: {e}"),
         }
     }
-    let show_acl_err = s.access || s.sharing || (s.pane == rpane::Tab::Page && s.inspector.is_open());
+    let show_acl_err = s.access || s.sharing || (pane_shown(s) && pane_now(s) == rpane::Tab::Page);
     if let Some(r) = s.base_req.take() {
         changed = true;
         match r {
@@ -18273,7 +18292,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if let Some(r) = s.hist_req.take() {
         changed = true;
         match r {
-            Ok(h) => s.revs = Some(h),
+            Ok(h) => {
+                s.revs = Some(h);
+                past::again(s);
+            }
             Err(e) => s.note = format!("history: {e}"),
         }
     }
@@ -18281,11 +18303,12 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
         match r {
             // an answer for a page since left is dropped
-            Ok(p) if s.open.as_ref().is_some_and(|o| o.name == p.name) && !s.editing => s.old = Some(p),
+            Ok(t) if s.open.as_ref().is_some_and(|o| o.name == t.0.name) && !s.editing => past::came(s, t),
             Ok(_) => {}
             Err(e) => s.note = format!("revision: {e}"),
         }
     }
+    changed |= past::poll(s, tx);
     if let Some(r) = s.set_req.take() {
         changed = true;
         let mut scad_updated: Option<api::ScadStatus> = None;
@@ -20987,9 +21010,7 @@ fn toggle_right(s: &mut App) {
     save_prefs(s);
     if s.inspector.is_open() {
         s.old = None;
-        load_history(s);
-        load_comments(s);
-        load_links(s);
+        load_pane(s);
     }
 }
 
@@ -24479,6 +24500,7 @@ fn open_share(s: &mut App) {
     // a page's sharing is the right pane's Page tab. A folder has no pane, so its sharing is a dialog
     if s.open.is_some() && !s.memory && s.remote.is_none() {
         s.sharing = false;
+        s.share_more = s.open.as_ref().map(|p| p.name.clone());
         pane_tab(s, rpane::Tab::Page);
         return;
     }
@@ -24756,9 +24778,9 @@ fn run_command(s: &mut App, id: &str, tx: &mut Tx) {
                 tx.focus_when_shown("find-field", false);
             }
         }
-        "links" => show_pane(s, rpane::Tab::Out),
+        "links" => show_pane(s, rpane::Tab::Links),
         "comments" => show_pane(s, rpane::Tab::Comments),
-        "history" => show_pane(s, rpane::Tab::Hist),
+        "history" => show_pane(s, rpane::Tab::Page),
         "inbox" => go_inbox(s),
         "shared" => go_shared(s),
         "urb-open" => go_browser(s),
@@ -26562,8 +26584,8 @@ fn forget_visit(s: &mut App, url: Option<String>) {
     }
 }
 
-/// Reads the comments, and whether they are on for the open page, when
-/// the comments pane is showing.
+/// Reads the comments when the right pane is showing, for its tab and the count on it. Whether they are
+/// on for the open page is read only for the tab itself.
 fn load_comments(s: &mut App) {
     let Some(c) = s.conn.clone() else { return };
     if s.inbox {
@@ -26572,9 +26594,14 @@ fn load_comments(s: &mut App) {
         s.inbox_fast_req.request(c.clone(), |c| c.inbox_fast());
     }
     let Some(p) = &s.open else { return };
-    if s.inspector.is_open() && s.pane == rpane::Tab::Comments && !s.memory && s.remote.is_none() {
-        if !s.inbox {
+    if pane_shown(s) && !s.memory && s.remote.is_none() {
+        let front = pane_now(s) == rpane::Tab::Comments;
+        // one list holds every page's: for the count alone it is read once
+        if !s.inbox && (front || (s.comments.is_empty() && !s.comments_req.is_pending())) {
             s.comments_req.request(c.clone(), |c| c.comments());
+        }
+        if !front {
+            return;
         }
         s.comments_on_req.request((c.clone(), p.name.clone()), |(c, n)| c.comments_on(&n).map(|on| (n, on)));
         s.comets_req.request((c, p.name.clone()), |(c, n)| c.comets(&n).map(|m| (n, m)));
@@ -26709,18 +26736,25 @@ fn trunc_button(label: impl Into<String>) -> Button {
         .label_with(move |font, ink| text(shown).font(font).color(ink).truncate().min_w(0.0).a11y_hidden())
 }
 
+/// How long ago something was, with the whole date on hover.
+fn when_said(when: &str, k: &Kit) -> El {
+    let full = Rev::format_when(when);
+    let secs = api::da_secs(when).map(|at| (api::now_millis() / 1000).saturating_sub(at.max(0) as u64));
+    let said = secs.map_or_else(|| full.clone(), api::ago);
+    text(said).help(full).font(k.ty.small).color(k.c.text_faint)
+}
+
 /// One comment in 4-part card order: header (sender + timestamp), context subtitle (page),
 /// message body, and bottom action bar (filled primary CTA, red-separated destructive button).
 fn comment_card(s: &App, m: &Comment, k: &Kit, link: bool, held: bool, busy: bool) -> El {
     let c = &k.c;
     let (page, id, to) = (m.page.clone(), m.id.clone(), m.page.clone());
-    let when = Rev::format_when(&m.when);
     let top = row()
         .w_full()
         .gap(6.0)
         .center_y()
         .child(text(m.author.clone()).help(m.author.clone()).font(k.ty.small_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0))
-        .child(text(when).font(k.ty.small).color(c.text_faint));
+        .child(when_said(&m.when, k));
     let mut card = col()
         .key(format!("{}-{}", if held { "held" } else { "comment" }, m.id))
         .w_full()
@@ -27050,6 +27084,20 @@ fn comments_view(s: &App, k: &Kit) -> El {
     // one switch at a time: the one out is the one whose refusal is put back
     let switching = s.switch_req.is_pending();
     let on = s.comments_on.get(&p.name).copied();
+    let mode = s.comets.get(&p.name).map(String::as_str);
+    let more = s.comments_more.as_ref() == Some(&p.name);
+    let page = p.name.clone();
+    // how the page takes comments, in one quiet line under them. The switches open from it
+    let said = match (on, mode) {
+        (None, _) => if s.comments_on_req.is_pending() { "Reading whether comments are on" } else { "Whether comments are on is not known." },
+        (Some(false), _) => "Comments are off for this page.",
+        (_, Some("held")) => "Comments are on. Comets are held.",
+        (_, Some("off")) => "Comments are on. Comets are kept out.",
+        _ => "Comments are on. Comets are let in.",
+    };
+    let policy = row().key("comments-policy").w_full().gap(4.0).center_y().child(text(said).font(k.ty.small).color(c.text_muted).wrap().grow(1.0).min_w(0.0)).children(
+        on.map(|_| Button::new(if more { "Done" } else { "Change" }).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| s.comments_more = if more { None } else { Some(page.clone()) }).build(k).key("comments-more")),
+    );
     let name = p.name.clone();
     let toggle = row()
         .key("comments-switch")
@@ -27068,7 +27116,7 @@ fn comments_view(s: &App, k: &Kit) -> El {
             });
         }).build(k).key("comments-toggle"));
     // comets cost nothing to make, so each page says what their comments do
-    let comets = (on == Some(true)).then(|| {
+    let comets = (more && on == Some(true)).then(|| {
         let mut r = row().key("comets").w_full().gap(4.0).center_y().flex_wrap();
         let now = s.comets.get(&p.name).cloned().unwrap_or_default();
         r = r.child(text("Comets").font(k.ty.small).color(c.text_muted));
@@ -27103,23 +27151,6 @@ fn comments_view(s: &App, k: &Kit) -> El {
         }
         list = col().w_full().gap(8.0).child(waiting).child(list);
     }
-    // Render status helpers directly beneath the Comments toggle instead of stranding them at the bottom of the pane.
-    let status_note = match on {
-        None => Some(
-            col().key("comment-write").w_full().child(
-                text(if s.comments_on_req.is_pending() { "Reading whether comments are on" } else { "Whether comments are on is not known." })
-                    .font(k.ty.small)
-                    .color(c.text_muted)
-                    .wrap(),
-            ),
-        ),
-        Some(false) => Some(
-            col().key("comment-write").w_full().child(
-                text("Comments are off for this page.").font(k.ty.small).color(c.text_muted).wrap(),
-            ),
-        ),
-        Some(true) => None,
-    };
     let composer = (on == Some(true)).then(|| {
         col()
             .key("comment-write")
@@ -27135,11 +27166,11 @@ fn comments_view(s: &App, k: &Kit) -> El {
         .min_h(0.0)
         .padding(12.0)
         .gap(10.0)
-        .child(toggle)
-        .children(status_note)
-        .children(comets)
         .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
         .children(composer)
+        .child(policy)
+        .children(more.then_some(toggle))
+        .children(comets)
 }
 
 /// The Comments pane for a page of another ship read by address: its
@@ -27157,10 +27188,9 @@ fn thread_view(t: &Thread, s: &App, k: &Kit) -> El {
         }).build(k).key("thread-older")));
     }
     for (i, m) in t.list.iter().enumerate().skip(hidden) {
-        let when = Rev::format_when(&m.when);
         list = list.child(
             col().key(format!("thread-{i}")).w_full().padding(8.0).gap(4.0).radius(k.radius.sm).fill(c.layer_01)
-                .child(row().w_full().gap(6.0).center_y().child(text(m.author.clone()).help(m.author.clone()).font(k.ty.small_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0)).child(text(when).font(k.ty.small).color(c.text_faint)))
+                .child(row().w_full().gap(6.0).center_y().child(text(m.author.clone()).help(m.author.clone()).font(k.ty.small_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0)).child(when_said(&m.when, k)))
                 .child(text(m.body.clone()).font(k.ty.ui).color(c.text_base).wrap_anywhere().selectable(true)),
         );
     }
@@ -31464,7 +31494,7 @@ fn scrub_bar(sc: &Scrub, k: &Kit) -> El {
     let rev = f.rev;
     let open = Button::new("Open this revision").control_size(ControlSize::Small).help("Read this revision by itself, to restore it").on_press(move |s: &mut App| {
         s.scrub = None;
-        view_rev(s, rev);
+        past::view_rev(s, rev);
     }).build(k).key("scrub-open");
     let said = format!("{} \u{b7} rev {} \u{b7} {} of {n} \u{b7} {}", f.when, f.rev, sc.at + 1, film.said(sc.at));
     col()
@@ -31503,84 +31533,6 @@ fn scrub_page(s: &App, sc: &Scrub, k: &Kit) -> El {
         rune_kit::math::collect("scrub-md", || md.build(k))
     });
     col().key("scrub-page").w_full().h_full().min_h(0.0).items_center().child(col().w_full().max_w(760.0).padding(28.0).gap(12.0).child(page)).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
-}
-
-fn history_view(s: &App, k: &Kit) -> El {
-    let c = &k.c;
-    let mut list = col().key("revs").w_full().gap(2.0);
-    let name = s.open.as_ref().map(|p| p.name.as_str());
-    match s.revs.as_ref().filter(|(n, _)| Some(n.as_str()) == name) {
-        Some((_, revs)) => {
-            let newest = if s.memory { revs.iter().map(|r| r.rev).max().unwrap_or(0) } else { s.open.as_ref().map_or(0, |p| p.rev) };
-            // the revision a scrubber shows is the one marked, and a press here moves it
-            let scrubbed = s.scrub.as_ref().and_then(|sc| sc.film.as_ref()?.frames.get(sc.at)).map(|f| f.rev);
-            let shown = scrubbed.unwrap_or(s.old.as_ref().map_or(newest, |o| o.rev));
-            for r in revs {
-                let rev = r.rev;
-                let attr = r.attribution();
-                let top = row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(text(r.when()).font(k.ty.small).color(c.text_base).truncate().grow(1.0).min_w(0.0))
-                    .child(text(format!("rev {rev}")).font(k.ty.small).color(c.text_faint));
-                let mut line = col()
-                    .key(format!("rev-{rev}"))
-                    .w_full()
-                    .min_h(30.0)
-                    .px(8.0)
-                    .py(5.0)
-                    .gap(2.0)
-                    .justify_center()
-                    .radius(k.radius.sm)
-                    .on_press(move |s: &mut App| match s.scrub.as_ref().and_then(|sc| sc.film.as_ref()?.frames.iter().position(|f| f.rev == rev)) {
-                        Some(at) => scrub_to(s, at),
-                        // a film still being read may yet hold it: the press does nothing until it is read
-                        None if s.scrub.as_ref().is_some_and(|sc| sc.film.is_none()) => {}
-                        // a revision the film does not hold, older than it reaches: the scrubber is left for it
-                        None => {
-                            s.scrub = None;
-                            view_rev(s, rev);
-                        }
-                    })
-                    .child(top);
-                if let Some(attr_text) = attr {
-                    line = line.child(
-                        text(attr_text.clone())
-                            .key(format!("rev-{rev}-writer"))
-                            .font(k.ty.text_xsmall)
-                            .color(c.text_muted)
-                            .truncate()
-                            .min_w(0.0)
-                            .help(attr_text),
-                    );
-                }
-                if rev == shown {
-                    line = line.fill(k.selection());
-                }
-                list = list.child(line);
-            }
-        }
-        None => list = list.child(text(if s.conn.is_some() { "Reading the history" } else if s.anon { "A page read anonymously shows no history." } else { "Sample pages keep no history" }).font(k.ty.small).color(c.text_muted).wrap_anywhere()),
-    }
-    col()
-        .key("history")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .padding(12.0)
-        .gap(8.0)
-        .children(can_scrub(s).then(|| {
-            row().w_full().justify_end().child(
-                Button::new("Scrub through")
-                    .control_size(ControlSize::Small)
-                    .help("Drag through every revision of this page")
-                    .on_press(start_scrub)
-                    .build(k)
-                    .key("scrub"),
-            )
-        }))
-        .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
 }
 
 /// A line across the top of the page that says something and offers one way out.
@@ -31648,21 +31600,8 @@ fn body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     let inner = page_body(s, k, layer);
     let top = match top_banner(s) {
-        Some(TopBanner::Old) => s.old.as_ref().map(|o| {
-            // an old revision can be read, restored, or left
-            row()
-                .key("old-banner")
-                .w_full()
-                .px(16.0)
-                .py(8.0)
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .fill(k.c.layer_01)
-                .child(text(format!("Reading revision {}, not the {} as it is now", o.rev, if s.memory { "memory" } else { "page" })).font(k.ty.small).color(k.c.text_base).wrap_anywhere().grow(1.0).min_w(0.0))
-                .child(Button::new("Restore this").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(restore).build(k).key("restore"))
-                .child(Button::new("Back to now").control_size(ControlSize::Small).on_press(|s: &mut App| s.old = None).build(k).key("leave-old"))
-        }),
+        // an old revision can be read, restored, or left
+        Some(TopBanner::Old) => s.old.as_ref().map(|o| past::bar(s, o, k)),
         Some(TopBanner::SaveError) => s.save_error.as_ref().map(|err| {
             let mut hdr = row()
                 .w_full()
@@ -35274,6 +35213,11 @@ fn home_view(s: &App, k: &Kit) -> El {
     col().w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(out)).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
+/// The handle a bottom sheet has at its top.
+fn sheet_top(k: &Kit) -> El {
+    row().w_full().justify_center().child(el().w(34.0).h(4.0).radius(2.0).fill(k.c.border_strong))
+}
+
 /// Mobile More bottom sheet listing secondary destinations with clear text labels.
 fn mobile_more_sheet(s: &App, k: &Kit) -> El {
     let c = &k.c;
@@ -35336,7 +35280,7 @@ fn mobile_more_sheet(s: &App, k: &Kit) -> El {
         .gap(12.0)
         .fill(c.layer_01)
         .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
-        .child(row().w_full().justify_center().child(el().w(34.0).h(4.0).radius(2.0).fill(c.border_strong)))
+        .child(sheet_top(k))
         .child(
             row()
                 .w_full()
@@ -35503,6 +35447,9 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             panes = panes.child(scad_pane);
         }
         return panes;
+    }
+    if let Some(marked) = past::changes_view(s, k) {
+        return marked;
     }
     if let Some(v) = s.sheet.as_ref().filter(|v| v.name == p.name && v.rev == p.rev) {
         return sheet_view(v, s, k, layer);
@@ -36632,13 +36579,12 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             mtrail = mtrail.child(
                 IconButton::new(&topbar::PANE_RIGHT)
                     .variant(if s.global.mobile_drawer == Some(MobileDrawer::Right) { IconButtonVariant::Neutral } else { IconButtonVariant::GhostMuted })
-                    .help("Page inspector")
+                    .help("Page pane")
                     .on_press(|s: &mut App| {
                         let opening = s.global.mobile_drawer != Some(MobileDrawer::Right);
                         s.global.mobile_drawer = if opening { Some(MobileDrawer::Right) } else { None };
-                        if opening && s.pane == rpane::Tab::Page && s.open.is_some() && !s.memory && s.remote.is_none() {
-                            load_groups(s);
-                            load_sens(s);
+                        if opening {
+                            load_pane(s);
                         }
                     })
                     .build(&k)
@@ -36954,8 +36900,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 });
             let drawer_w = match which {
                 MobileDrawer::Left => (vw * 0.85).clamp(240.0, 320.0),
-                MobileDrawer::Right => (vw * 0.85).clamp(240.0, 320.0),
-                MobileDrawer::More => vw,
+                MobileDrawer::Right | MobileDrawer::More => vw,
             };
             let drawer_head = |title: &'static str| {
                 row()
@@ -36992,12 +36937,16 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                     .child(el().w(drawer_w).grow(1.0).min_w(0.0).min_h(0.0).clip_rounded(0.0).child(tree_menu_view(s, &k, sidebar(s, &k, false, &mut drawer_popups), &mut drawer_popups))),
                 MobileDrawer::Right => col()
                     .key("mobile-drawer-right")
-                    .pin(None, Some(titlebar_band), Some(0.0), Some(0.0))
-                    .w(drawer_w)
-                    .clip_rounded(0.0)
-                    .fill(k.c.bg_base)
-                    .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
-                    .child(drawer_head("Page inspector"))
+                    .role("dialog")
+                    .label("Page pane")
+                    .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                    // most of the page stays in sight over it
+                    .h(if s.global.viewport_h > 0.0 { 455.0_f32.min(s.global.viewport_h * 0.8) } else { 455.0 })
+                    .corners([16.0, 16.0, 0.0, 0.0])
+                    .clip_corners([16.0, 16.0, 0.0, 0.0])
+                    .fill(k.c.layer_01)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
+                    .child(el().w_full().pt(8.0).child(sheet_top(&k)))
                     .child(el().w_full().grow(1.0).min_w(0.0).min_h(0.0).clip_rounded(0.0).child(right_pane(s, &k))),
                 MobileDrawer::More => mobile_more_sheet(s, &k),
             };
@@ -37079,9 +37028,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         .on_layout_tx(|s: &mut App, r, tx| {
             let was_mobile = is_mobile_width(s.global.viewport_w);
             let now_mobile = is_mobile_width(r[2]);
-            let changed = (s.global.viewport_w - r[2]).abs() > 0.5;
+            let changed = (s.global.viewport_w - r[2]).abs() > 0.5 || (s.global.viewport_h - r[3]).abs() > 0.5;
             if changed {
-                s.global.viewport_w = r[2];
+                (s.global.viewport_w, s.global.viewport_h) = (r[2], r[3]);
                 if !now_mobile {
                     s.global.mobile_drawer = None;
                 }
@@ -38260,7 +38209,7 @@ mod tests {
         assert_eq!(s.prefs.right_tab, "page");
         toggle_right(&mut s);
         assert_eq!(s.prefs.right_open, Some(false));
-        assert_eq!(rpane::Tab::from_name(&s.prefs.right_tab), rpane::Tab::Page);
+        assert_eq!(rpane::Tab::from_name(&s.prefs.right_tab), Some(rpane::Tab::Page));
         // split shares persist into prefs
         let mut s2 = sample("welcome");
         split_press(&mut s2, false);
@@ -38299,6 +38248,7 @@ mod tests {
         s.kshare = Some(kshare("/feedback/short-answers", Some(r#"{"sensitive":1}"#)));
         pane_tab(&mut s, rpane::Tab::Page);
         assert!(s.kshare.is_none());
+        s.share_more = Some("welcome".into());
         // and were one there still, the page tab is the page's sharing, and its grant is the page's
         s.kshare = Some(kshare("/feedback/short-answers", Some(r#"{"sensitive":1}"#)));
         s.conn = Some(Conn { url: "http://127.0.0.1:1".into(), cookie: String::new() });
@@ -38777,10 +38727,10 @@ mod tests {
     #[test]
     fn the_links_pane_knows_what_links_here_and_which_links_are_ghosts() {
         let mut s = sample("notes/today");
-        // the pane is open from the start, on the links that go out
-        assert!(s.inspector.is_open() && s.pane == rpane::Tab::Out);
-        pane_tab(&mut s, rpane::Tab::Back);
-        assert_eq!(s.pane, rpane::Tab::Back);
+        // the pane is open from the start, on the links of a short page
+        assert!(s.inspector.is_open() && s.pane.is_none() && pane_now(&s) == rpane::Tab::Links);
+        pane_tab(&mut s, rpane::Tab::Links);
+        assert_eq!(s.pane, Some(rpane::Tab::Links));
         assert_eq!(s.back, Some((false, "notes/today".to_owned(), api::BacklinkSet { pages: vec!["welcome".to_owned()], memories: Vec::new() })));
         assert!(ghost(&s, "not/written") && !ghost(&s, "welcome"));
         // a memory by that name is not a ghost either, and linking from a memory shows up in backlinks
@@ -38795,7 +38745,7 @@ mod tests {
         assert!(s.memory && s.open.as_ref().map(|p| p.name.as_str()) == Some(key.as_str()));
         // a page linking to that memory shows up in the memory's backlinks
         s.other.2.get_mut("welcome").unwrap().body.push_str(&format!("\nsee [[/{key}]]"));
-        pane_tab(&mut s, rpane::Tab::Back);
+        pane_tab(&mut s, rpane::Tab::Links);
         assert_eq!(s.back, Some((true, key.clone(), api::BacklinkSet { pages: vec!["welcome".to_owned()], memories: Vec::new() })));
         // a ghost offers to make the page, a real one opens
         go(&mut s, "not/written");
@@ -38806,10 +38756,56 @@ mod tests {
         assert_eq!(s.open.as_ref().map(|p| p.name.as_str()), Some("welcome"));
         // the links command opens the pane when closed, and closes it when links are showing
         assert!(!s.inspector.is_open());
-        show_pane(&mut s, rpane::Tab::Out);
-        assert!(s.inspector.is_open() && s.pane == rpane::Tab::Out);
-        show_pane(&mut s, rpane::Tab::Out);
+        show_pane(&mut s, rpane::Tab::Links);
+        assert!(s.inspector.is_open() && pane_now(&s) == rpane::Tab::Links);
+        show_pane(&mut s, rpane::Tab::Links);
         assert!(!s.inspector.is_open());
+    }
+
+    #[test]
+    fn the_right_pane_opens_where_the_page_calls_for_and_stays_where_the_reader_puts_it() {
+        use rpane::Tab;
+        let long = "# A\n\n## B\n\ntext\n\n## C\n\ntext\n";
+        let mut s = sample("welcome");
+        let at = |s: &mut App, body: &str| {
+            s.open = Some(Page { name: if body == long { "long" } else { "welcome" }.into(), kind: "md".into(), body: body.into(), rev: 1 });
+            pane_now(s)
+        };
+        assert_eq!((at(&mut s, "short"), at(&mut s, long)), (Tab::Links, Tab::Contents));
+        // it does not turn while the page is written
+        s.open.as_mut().unwrap().body = "short".into();
+        assert_eq!(pane_now(&s), Tab::Contents);
+        pane_tab(&mut s, Tab::Comments);
+        assert_eq!((at(&mut s, "short"), at(&mut s, long)), (Tab::Comments, Tab::Comments));
+        // a page read from another ship has no list of links here, and one shared by it has no comments
+        s.remote = Some(Shared { host: "~bus".into(), path: "/apps/l/page/x/code".into(), ..Shared::default() });
+        assert_eq!(pane_now(&s), Tab::Page);
+        assert!(!pane_has(&s, Tab::Links) && pane_has(&s, Tab::Contents));
+        // the pick is kept, and is back with the next page that has it
+        s.remote = None;
+        assert_eq!(pane_now(&s), Tab::Comments);
+        // the six tabs of before are known by their names
+        for (was, now) in [("out", Tab::Links), ("back", Tab::Links), ("outline", Tab::Contents), ("hist", Tab::Page), ("page", Tab::Page), ("comments", Tab::Comments)] {
+            assert_eq!(Tab::from_name(was), Some(now));
+        }
+        // on a phone the tab comes up in the sheet
+        s.global.viewport_w = 390.0;
+        s.inspector.set_open(false);
+        assert!(!pane_shown(&s));
+        pane_tab(&mut s, Tab::Page);
+        assert!(pane_shown(&s) && !s.inspector.is_open());
+    }
+
+    #[test]
+    fn a_link_here_is_shown_with_its_sentence() {
+        let mut s = sample("notes/today");
+        s.cache.get_mut("welcome").unwrap().body = "First. The plan is in [[notes/today]] for now. Last.".into();
+        load_links(&mut s);
+        let p = s.cache["welcome"].clone();
+        let (said, at) = mention_in(&s, &p, "notes/today").unwrap();
+        assert!(said.starts_with("The plan is in ") && said.ends_with(" for now."), "{said}");
+        assert_eq!(&said[at], page_shown_as(&s, "notes/today").title);
+        assert!(mention_in(&s, &p, "elsewhere").is_none());
     }
 
     #[test]
@@ -40137,7 +40133,7 @@ mod tests {
         assert!(s.editing && s.open.as_ref().unwrap().name == "welcome" && s.remote.is_none() && s.note.contains("an edit is open"));
     }
 
-    fn sample(name: &str) -> App {
+    pub(crate) fn sample(name: &str) -> App {
         let mut s = init();
         s.conn = None;
         browse_sample(&mut s);
@@ -44694,11 +44690,9 @@ mod tests {
 
     #[test]
     fn new_doc_popover_portrait_writer_and_inline_title_edit() {
-        // 1. Upgraded icons: padlock, open book, sliders on Page tab, indented outline.
-        assert_eq!(rpane::TABS[0].3.name, "lat-sliders");
+        // 1. Upgraded icons: padlock, open book.
         assert!(ribbon::KEY.body.contains("M7 11V7a5 5 0 0 1 10 0v4"), "Access icon should be padlock");
         assert!(head::KNOW.body.contains("M2 5h6a4 4"), "Knowledge icon should be open book");
-        assert!(rpane::LIST.body.contains("M4 6h16M8 11h12"), "Outline icon should show indented hierarchy");
 
         // 2. Prominent + New and single Upload buttons in Files sidebar, no redundant toolbar row, and Ctrl+Alt+N inbox capture.
         let s = sample("welcome");
@@ -45099,7 +45093,7 @@ mod tests {
             if vp.0 >= 800.0 {
                 let mut s = sample("welcome");
                 s.inspector.set_open(true);
-                s.pane = rpane::Tab::Comments;
+                s.pane = Some(rpane::Tab::Comments);
                 let remote_path = format!("/{STRESS_PATH}");
                 s.remote = Some(Shared { host: STRESS_COMET.into(), path: remote_path.clone(), mode: "read".into(), dir: false, when: String::new(), kind: String::new(), rel: String::new() });
                 s.thread = Some(Thread {
@@ -45246,7 +45240,8 @@ mod tests {
             if vp.0 >= 800.0 {
                 let mut s = sample("welcome");
                 s.inspector.set_open(true);
-                s.pane = rpane::Tab::Page;
+                s.pane = Some(rpane::Tab::Page);
+                s.share_more = Some("welcome".into());
                 s.vias.insert("welcome".into(), STRESS_PATH.into());
                 s.groups = vec![api::Group {
                     name: "g".into(),
@@ -45930,7 +45925,7 @@ mod tests {
         s.open = Some(Page { name: "project/arch".into(), kind: "md".into(), body: raw_body.into(), rev: 1 });
         s.know_meta.insert("project/arch".into(), (vec!["core".into()], "~2026.12.16..10.30.0".into()));
         s.inspector.set_open(true);
-        s.pane = rpane::Tab::Page;
+        s.pane = Some(rpane::Tab::Page);
 
         // Read mode strips front matter while raw p.body (used by exports/edit) preserves it intact.
         assert_eq!(read_md(&s, s.open.as_ref().unwrap()), Some("# Architecture\n\nBody text here.\n"));
@@ -45969,7 +45964,8 @@ mod tests {
             v: 2,
         }];
         s.inspector.set_open(true);
-        s.pane = rpane::Tab::Page;
+        s.pane = Some(rpane::Tab::Page);
+        s.share_more = s.open.as_ref().map(|p| p.name.clone());
         let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
         rt.frame(0.0);
         let els = rt.elements();
@@ -46034,7 +46030,7 @@ mod tests {
         // 3. History pane displays writer & op metadata and stays clean on legacy revisions.
         let mut sh = sample("welcome");
         sh.inspector.set_open(true);
-        sh.pane = rpane::Tab::Hist;
+        sh.pane = Some(rpane::Tab::Page);
         sh.revs = Some((
             "welcome".into(),
             vec![
@@ -46046,8 +46042,8 @@ mod tests {
         let mut rth = rune::Runtime::new(sh, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
         rth.frame(0.0);
         let hels = rth.elements();
-        assert!(hels.iter().any(|e| e.key.as_deref() == Some("rev-3-writer") && e.text.as_deref() == Some("~nec \u{b7} remote save")));
-        assert!(hels.iter().any(|e| e.key.as_deref() == Some("rev-2-writer") && e.text.as_deref() == Some("claude-laptop (agent) \u{b7} conflict save")));
+        assert!(hels.iter().any(|e| e.key.as_deref() == Some("rev-3-writer") && e.text.as_deref() == Some("~nec")));
+        assert!(hels.iter().any(|e| e.key.as_deref() == Some("rev-2-writer") && e.text.as_deref() == Some("claude-laptop (agent)")));
         assert!(!hels.iter().any(|e| e.key.as_deref() == Some("rev-1-writer")), "legacy rev without attribution stays clean");
     }
 
@@ -46608,11 +46604,9 @@ mod tests {
 
     #[test]
     fn header_chrome_sharing_rename_and_web_footer_removal() {
-        // 1. Right pane first tab is renamed from Page to Sharing while preserving persisted "page" key.
-        assert_eq!(rpane::TABS[0].0, rpane::Tab::Page);
-        assert_eq!(rpane::TABS[0].2, "Sharing");
+        // 1. The page's own tab keeps the name it is kept under.
         assert_eq!(rpane::Tab::Page.as_str(), "page");
-        assert_eq!(rpane::Tab::from_name("page"), rpane::Tab::Page);
+        assert_eq!(rpane::Tab::from_name("page"), Some(rpane::Tab::Page));
 
         // 2. Desktop-only sidebar footer bar (including Sign out) is removed in authenticated web UI,
         // kept for guest/sample views (Leave/Close), and kept on desktop.
@@ -46786,14 +46780,15 @@ mod tests {
         let mut s = sample("welcome");
         s.global.viewport_w = 1440.0;
         s.inspector.set_open(true);
-        s.pane = rpane::Tab::Comments;
+        s.pane = Some(rpane::Tab::Comments);
         let mut rt = rune::Runtime::new(s, view, (1440.0, 900.0), rune::Env::default());
         rt.frame(0.5);
-        assert!(has_key(&rt, "rpane-head"), "right pane should show labeled header");
-        assert!(has_key(&rt, "rpane-count"), "comments tab should show count badge");
-        let sw = rt.elements().iter().find(|e| e.key.as_deref() == Some("comments-switch")).map(|e| e.rect).expect("comments-switch");
-        let note = rt.elements().iter().find(|e| e.key.as_deref() == Some("comment-write")).map(|e| e.rect).expect("comment-write");
-        assert!(note[1] - (sw[1] + sw[3]) < 40.0, "comments helper must sit directly below switch, got gap {}", note[1] - (sw[1] + sw[3]));
+        assert!(rpane::TABS.iter().all(|t| has_key(&rt, t.1)), "every tab is there by name");
+        assert!(has_key(&rt, "tab-links-count"), "the links tab should show its count");
+        assert!(has_key(&rt, "comments-policy") && !has_key(&rt, "comments-switch"), "the switches wait behind the line that says how they stand");
+        rt.state.comments_more = Some("welcome".into());
+        rt.frame(1.0);
+        assert!(has_key(&rt, "comments-switch"));
 
         // 3. Split view accounts for inspector auto-collapse in split_plan under 1300px.
         let mut sp = sample("welcome");
