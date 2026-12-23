@@ -357,6 +357,16 @@ enum SearchFilter {
     Memories,
 }
 
+/// Inbox filter tabs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum InboxFilter {
+    #[default]
+    All,
+    Review,
+    Unread,
+    Comments,
+}
+
 /// Top-level Settings categories for desktop sidebar navigation and mobile drill-down.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SettingsCat {
@@ -2304,6 +2314,8 @@ struct ShipSession {
     mark_menu: Option<String>,
     /// Sidebar search scope filter (All / Pages / Memories).
     search_filter: SearchFilter,
+    /// Active Inbox filter tab.
+    inbox_filter: InboxFilter,
     /// The command palette, when open: what is typed and the row chosen.
     palette: Option<TextEdit>,
     /// New from a template: the ship's templates, the dialog when open
@@ -2736,6 +2748,7 @@ impl Default for ShipSession {
             marks_q: TextEdit::new(""),
             mark_menu: None,
             search_filter: SearchFilter::All,
+            inbox_filter: InboxFilter::All,
             palette: None,
             templates: Vec::new(),
             templates_req: Latest::default(),
@@ -7234,7 +7247,11 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let in_list = matches!(v.cursor.as_ref(), Some(writer::BlockPath::ListItem { .. }));
     let has_cur = v.cursor.is_some();
 
-    let mut bar = row().key("writer-bar").w_full().gap(4.0).px(12.0).py(6.0).center_y().flex_wrap();
+    let mobile = is_mobile_width(s.global.viewport_w);
+    let mut bar = row().key("writer-bar").gap(4.0).px(if mobile { 8.0 } else { 12.0 }).py(6.0).center_y();
+    if !mobile {
+        bar = bar.w_full().flex_wrap();
+    }
     if editable {
         let p_styles = v.doc.styles.named_styles("paragraph");
         let style_label = cur_style
@@ -7624,8 +7641,10 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                     .key("wr-redo"),
             );
     }
+    if !mobile {
+        bar = bar.child(el().grow(1.0));
+    }
     bar = bar
-        .child(el().grow(1.0))
         .child(
             Button::new("Export .odt")
                 .control_size(ControlSize::Small)
@@ -7754,7 +7773,7 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let body_els = writer_blocks_el(v, &v.doc.blocks, &writer::BlockPath::Top, editable, s.outline_at, wr_find, &mut heading_idx, 0, k, "wr");
     // Document page sheet sized from `v.doc.layout`, scaled proportionally on
     // narrow panes to match `ui-src/writer/view.js` (`pageBox` + `fit`).
-    let avail = (v.viewport_w.get() - 32.0).max(0.0);
+    let avail = (v.viewport_w.get() - if mobile { 16.0 } else { 32.0 }).max(0.0);
     let pb = writer::page_box(&v.doc.layout).scaled(avail);
     let sheet = col()
         .key(format!("writer-sheet:{}", v.name))
@@ -7773,12 +7792,17 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .children(body_els);
 
     let vw_cell = v.viewport_w.clone();
+    let bar_el = if mobile {
+        el().key("writer-bar-scroll").w_full().min_w(0.0).scroll_x().child(bar)
+    } else {
+        bar
+    };
     col()
         .key("writer")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(bar)
+        .child(bar_el)
         .child(Divider::horizontal().build(k))
         .children(editor_bar)
         .child(
@@ -7787,8 +7811,8 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .fill(c.layer_01)
-                .px(16.0)
-                .py(16.0)
+                .px(if mobile { 8.0 } else { 16.0 })
+                .py(if mobile { 10.0 } else { 16.0 })
                 .items_center()
                 .on_layout_tx(move |_: &mut App, rect: [f32; 4], tx: &mut Tx| {
                     if (vw_cell.get() - rect[2]).abs() > 1.0 {
@@ -8987,7 +9011,13 @@ fn scad_view(s: &App, p: &Page, compact: bool, k: &Kit) -> El {
         None => ("rendering\u{2026}".to_owned(), false),
     };
     out = out.child(text(status_text).key("scad-status").font(k.ty.small).color(if status_bad { c.danger.icon } else { c.text_muted }).wrap());
-    let (vw, vh) = if compact { PART_SPLIT_SIZE } else { PART_SIZE };
+    let (base_w, base_h) = if compact { PART_SPLIT_SIZE } else { PART_SIZE };
+    let (vw, vh) = if s.global.viewport_w > 0.0 && s.global.viewport_w < 720.0 {
+        let w = (s.global.viewport_w - 40.0).clamp(240.0, base_w);
+        (w, (w * (base_h / base_w)).round())
+    } else {
+        (base_w, base_h)
+    };
     // the part in 3D: keep last rendered view visible while re-rendering or during transient edit errors
     if let Some(v) = s.part.as_ref().filter(|v| v.name == p.name) {
         let ready = |i: &&rune::Image| i.is_ready() && i.error().is_none();
@@ -9022,7 +9052,7 @@ fn scad_view(s: &App, p: &Page, compact: bool, k: &Kit) -> El {
             view = view.child(
                 el()
                     .key("scad-3d-busy")
-                    .absolute(vw - 96.0, 6.0)
+                    .pin(None, Some(6.0), Some(6.0), None)
                     .px(6.0)
                     .py(2.0)
                     .radius(k.radius.sm)
@@ -9397,12 +9427,21 @@ fn params_view(s: &App, params: &[scad::Param], editable: bool, k: &Kit) -> El {
                 (Some(lo), Some(hi)) => format!("{} to {}", scad::js_num(lo), scad::js_num(hi)),
                 _ => String::new(),
             };
-            let mut label = col().w(160.0).child(text(p.name.clone()).font(k.ty.ui).color(c.text_base).truncate());
+            let narrow_params = s.global.viewport_w > 0.0 && s.global.viewport_w < 540.0;
+            let mut label = if narrow_params {
+                col().w_full().child(text(p.name.clone()).font(k.ty.ui).color(c.text_base).truncate())
+            } else {
+                col().w(160.0).child(text(p.name.clone()).font(k.ty.ui).color(c.text_base).truncate())
+            };
             let said = [p.description.as_str(), range.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(" \u{b7} ");
             if !said.is_empty() {
                 label = label.child(text(said).font(k.ty.small).color(c.text_faint).wrap());
             }
-            out = out.child(row().key(key).w_full().gap(10.0).center_y().child(label).child(control));
+            out = out.child(if narrow_params {
+                col().key(key).w_full().gap(4.0).child(label).child(control)
+            } else {
+                row().key(key).w_full().gap(10.0).center_y().child(label).child(control)
+            });
         }
     }
     out
@@ -13360,7 +13399,13 @@ fn status_bar(s: &App, k: &Kit, busy: bool) -> El {
         out = out.child(Spinner::new().build(k));
     }
     // said even when there is nothing: the bar keeps its height, and the page does not jump as notes come and go
-    out = out.child(text(bar.said.unwrap_or_default()).key("note").font(k.ty.small).color(c.text_muted).truncate().grow(1.0).min_w(0.0));
+    let raw_said = bar.said.unwrap_or_default();
+    let shown_said = status::humanize_note(&raw_said);
+    let mut note_el = text(shown_said.clone()).key("note").font(k.ty.small).color(c.text_muted).truncate().grow(1.0).min_w(0.0);
+    if shown_said != raw_said && !raw_said.is_empty() {
+        note_el = note_el.help(raw_said);
+    }
+    out = out.child(note_el);
     out.children(issue.map(err_badge)).children(job_badge).children(bar.offline.map(|b| badge(b, "offline"))).children(bar.waiting.map(|b| badge(b, "waiting-saves"))).children(paused_badge)
 }
 
@@ -17643,6 +17688,7 @@ fn jump_to(s: &mut App, name: &str, tx: &mut Tx) {
 
 fn switcher(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let Some(q) = &s.jump else { return };
+    let mobile = is_mobile_width(s.global.viewport_w);
     let hits = found(s, &q.text);
     let field = TextInput::new(q)
         .placeholder("Jump to a page, search their text, or name a new one")
@@ -17685,6 +17731,9 @@ fn switcher(s: &App, k: &Kit, layer: &mut Vec<El>) {
                         jump_to(s, &name, tx);
                     }
                 }
+                Key::Escape => {
+                    s.jump = None;
+                }
                 _ => return false,
             }
             true
@@ -17695,12 +17744,14 @@ fn switcher(s: &App, k: &Kit, layer: &mut Vec<El>) {
     for (i, (name, line)) in hits.iter().enumerate() {
         let shown = if s.memory { name.clone() } else { display_path(&s.dnames, name) };
         let (dir, leaf) = shown.rsplit_once('/').map_or(("", shown.as_str()), |(d, l)| (d, l));
+        let kind = s.files.get(name.as_str()).and_then(|n| n.data.as_ref()).map_or("md", |d| d.kind.as_str());
+        let (ic, ic_col) = if s.memory { (&head::KNOW, k.c.text_accent) } else { head::kind_icon_color(kind) };
         let pick = name.clone();
         let mut r = row()
             .key(format!("jump:{name}"))
             .w_full()
             .min_w(0.0)
-            .h(30.0)
+            .h(if mobile { 36.0 } else { 30.0 })
             .px(10.0)
             .gap(8.0)
             .center_y()
@@ -17714,38 +17765,99 @@ fn switcher(s: &App, k: &Kit, layer: &mut Vec<El>) {
                     open_in_tab(s, &pick);
                 }
             })
+            .child(rune::icon(ic, 14.0).color(ic_col).a11y_hidden())
             .child(text(leaf.to_owned()).font(k.ty.ui).color(k.c.text_base).truncate().min_w(0.0).shrink())
             .child(text(dir.to_owned()).font(k.ty.small).color(k.c.text_faint).truncate().min_w(0.0).shrink());
         if let Some(line) = line {
             r = r.child(text(line.clone()).font(k.ty.small).color(k.c.text_muted).truncate().grow(1.0).min_w(0.0));
         }
         if i == s.jump_at {
-            r = r.fill(k.selection());
+            r = r.fill(sel_tint(k)).border(1.0, sel_border(k));
         } else {
-            r = r.hover(k.c.hover);
+            r = r.border(1.0, rune::Color::TRANSPARENT).hover(k.c.hover);
         }
         rows = rows.child(r);
     }
     let make = creatable(s, &q.text);
-    if let Some(name) = &make {
-        let mut r = row().key("jump-create").w_full().min_w(0.0).h(30.0).px(10.0).gap(8.0).center_y().radius(k.radius.sm).on_press(jump_create).child(text(format!("Create {name}")).font(k.ty.ui).color(k.c.text_base).truncate().grow(1.0).min_w(0.0)).child(text("Shift-Return").font(k.ty.small).color(k.c.text_faint));
-        if s.jump_at >= hits.len() {
-            r = r.fill(k.selection());
-        } else {
-            r = r.hover(k.c.hover);
-        }
-        rows = rows.child(r);
-    }
     if hits.is_empty() && make.is_none() {
-        rows = rows.child(text(if q.text.trim().is_empty() { "Pages you open will list here" } else { "No page matches" }).font(k.ty.ui).color(k.c.text_muted));
+        rows = rows.child(text(if q.text.trim().is_empty() { "Pages you open will list here" } else { "No page matches" }).font(k.ty.ui).color(k.c.text_muted).px(6.0).py(4.0));
     }
-    Dialog::new("jump", "Jump to a page")
-        .open(true)
-        .width(520.0)
-        .fit()
-        .on_close(|s: &mut App| s.jump = None)
-        .child(col().w_full().px(16.0).pb(16.0).gap(8.0).child(field.key("jump-q")).child(col().w_full().max_h(320.0).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)))
-        .build(k, layer);
+    let footer_create = make.map(|name| {
+        let mut r = row()
+            .key("jump-create")
+            .role("button")
+            .label(format!("Create {name}"))
+            .w_full()
+            .min_w(0.0)
+            .h(if mobile { 38.0 } else { 32.0 })
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(jump_create)
+            .child(rune::icon(&head::PLUS, 14.0).color(k.c.text_accent).a11y_hidden())
+            .child(text(format!("Create \"{name}\"")).font(k.ty.ui_medium).color(k.c.text_accent).truncate().grow(1.0).min_w(0.0));
+        if !mobile {
+            r = r.child(text("Shift-Return").font(k.ty.small).color(k.c.text_faint));
+        }
+        if s.jump_at >= hits.len() {
+            r = r.fill(sel_tint(k)).border(1.0, sel_border(k));
+        } else {
+            r = r.border(1.0, rune::Color::TRANSPARENT).hover(k.c.hover);
+        }
+        col().w_full().gap(6.0).child(Divider::horizontal().build(k)).child(r)
+    });
+    let body = col()
+        .w_full()
+        .gap(8.0)
+        .child(field.key("jump-q"))
+        .child(col().w_full().max_h(if mobile { 260.0 } else { 320.0 }).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
+        .children(footer_create);
+    if mobile {
+        layer.push(
+            el()
+                .key("jump-scrim")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(rune::Color::BLACK.alpha(0.45))
+                .on_press(|s: &mut App| s.jump = None),
+        );
+        layer.push(
+            col()
+                .key("jump")
+                .pin(Some(12.0), Some(16.0), Some(12.0), None)
+                .padding(14.0)
+                .gap(10.0)
+                .radius(k.radius.lg)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_base)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .child(text("Jump to a page").font(k.ty.ui_medium).color(k.c.text_base))
+                        .child(
+                            IconButton::new(&head::X)
+                                .control_size(ControlSize::Small)
+                                .variant(IconButtonVariant::GhostMuted)
+                                .help("Close")
+                                .on_press(|s: &mut App| s.jump = None)
+                                .build(k)
+                                .key("jump-close"),
+                        ),
+                )
+                .child(body),
+        );
+    } else {
+        Dialog::new("jump", "Jump to a page")
+            .open(true)
+            .width(520.0)
+            .fit()
+            .on_close(|s: &mut App| s.jump = None)
+            .child(body.px(16.0).pb(16.0))
+            .build(k, layer);
+    }
 }
 
 /// What to say after an upload: how many pages, and the first few files left out.
@@ -19867,7 +19979,19 @@ fn browser_bar(s: &App, k: &Kit) -> El {
     let mut bar = row().w_full().gap(4.0).center_y()
         .child(nav("browser-back", &tabhead::LEFT, "Back", true, s.nav.can_back()))
         .child(nav("browser-forward", &tabhead::RIGHT, "Forward", false, s.nav.can_forward()))
-        .child(field);
+        .child(field)
+        .child(
+            Button::new("Go")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Contrast)
+                .help("Open address or search pages")
+                .on_press_tx(|s: &mut App, tx| {
+                    let picked = s.sugg_at.and_then(|i| s.sugg.get(i)).map(|x| x.url.clone());
+                    browse_to(s, picked, tx);
+                })
+                .build(k)
+                .key("browser-go"),
+        );
     // the star keeps the page at this address, or drops it
     if cur.starts_with("urb://") {
         if s.orrery_up == Some(true)
@@ -23445,9 +23569,11 @@ fn command_shortcut(id: &str) -> Option<&'static str> {
 
 fn palette_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let Some(q) = &s.palette else { return };
+    let mobile = is_mobile_width(s.global.viewport_w);
     let hits = commands(s, &q.text);
     let field = TextInput::new(q)
         .placeholder("Run a command")
+        .leading_icon(&head::SEARCH)
         .on_edit(|s: &mut App| s.palette.as_mut().expect("the palette is open"))
         .on_change(|s: &mut App, _| s.palette_at = 0)
         .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
@@ -23471,6 +23597,9 @@ fn palette_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
                         run_command(s, id, tx);
                     }
                 }
+                Key::Escape => {
+                    s.palette = None;
+                }
                 _ => return false,
             }
             true
@@ -23482,33 +23611,77 @@ fn palette_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         let mut r = row()
             .key(format!("cmd:{id}"))
             .w_full()
-            .h(30.0)
+            .h(if mobile { 36.0 } else { 30.0 })
             .px(10.0)
             .gap(8.0)
             .center_y()
             .radius(k.radius.sm)
             .on_press_tx(move |s: &mut App, tx| run_command(s, id, tx))
             .child(text(label).font(k.ty.ui).color(k.c.text_base).grow(1.0).min_w(0.0).truncate());
-        if let Some(keys) = command_shortcut(id) {
+        if !mobile
+            && let Some(keys) = command_shortcut(id)
+        {
             r = r.child(text(keys).font(k.ty.small).color(k.c.text_muted));
         }
         if i == s.palette_at {
-            r = r.fill(k.selection());
+            r = r.fill(sel_tint(k)).border(1.0, sel_border(k));
         } else {
-            r = r.hover(k.c.hover);
+            r = r.border(1.0, rune::Color::TRANSPARENT).hover(k.c.hover);
         }
         rows = rows.child(r);
     }
     if hits.is_empty() {
-        rows = rows.child(text("No command matches").font(k.ty.ui).color(k.c.text_muted));
+        rows = rows.child(text("No command matches").font(k.ty.ui).color(k.c.text_muted).px(6.0).py(4.0));
     }
-    Dialog::new("palette", "Commands")
-        .open(true)
-        .width(460.0)
-        .fit()
-        .on_close(|s: &mut App| s.palette = None)
-        .child(col().w_full().px(16.0).pb(16.0).gap(8.0).child(field.key("palette-q")).child(col().w_full().max_h(420.0).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)))
-        .build(k, layer);
+    let body = col()
+        .w_full()
+        .gap(8.0)
+        .child(field.key("palette-q"))
+        .child(col().w_full().max_h(if mobile { 280.0 } else { 420.0 }).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k));
+    if mobile {
+        layer.push(
+            el()
+                .key("palette-scrim")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(rune::Color::BLACK.alpha(0.45))
+                .on_press(|s: &mut App| s.palette = None),
+        );
+        layer.push(
+            col()
+                .key("palette")
+                .pin(Some(12.0), Some(16.0), Some(12.0), None)
+                .padding(14.0)
+                .gap(10.0)
+                .radius(k.radius.lg)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_base)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .child(text("Commands").font(k.ty.ui_medium).color(k.c.text_base))
+                        .child(
+                            IconButton::new(&head::X)
+                                .control_size(ControlSize::Small)
+                                .variant(IconButtonVariant::GhostMuted)
+                                .help("Close")
+                                .on_press(|s: &mut App| s.palette = None)
+                                .build(k)
+                                .key("palette-close"),
+                        ),
+                )
+                .child(body),
+        );
+    } else {
+        Dialog::new("palette", "Commands")
+            .open(true)
+            .width(460.0)
+            .fit()
+            .on_close(|s: &mut App| s.palette = None)
+            .child(body.px(16.0).pb(16.0))
+            .build(k, layer);
+    }
 }
 
 /// The line under the editor: the pages offered for a wiki link being typed.
@@ -23540,21 +23713,39 @@ fn login_view(s: &App, k: &Kit, inset: f32) -> El {
     let mut card = col()
         .key("login")
         .w_full()
-        .max_w(380.0)
+        .max_w(400.0)
         .min_w(0.0)
         .padding(28.0)
         .gap(14.0)
         .radius(k.radius.lg)
         .fill(c.layer_01)
         .border(1.0, c.border_weak)
-        .child(text("lattice").font(k.ty.body_medium).color(c.text_base))
-        .child(text("Sign in to your ship").font(k.ty.small).color(c.text_muted))
-        .child(TextInput::new(&s.url).label("Ship address").placeholder("ship.example.com").on_edit(|s: &mut App| &mut s.url).on_submit(|s: &mut App, _| sign_in(s)).build(k).w_full().key("url"))
-        .child(TextInput::new(&s.code).label("Access code").placeholder("+code").secure().on_edit(|s: &mut App| &mut s.code).on_submit(|s: &mut App, _| sign_in(s)).build(k).w_full().key("code"));
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(text("lattice").font(k.ty.body_medium).color(c.text_base))
+                .child(text("Sign in to your node").font(k.ty.small).color(c.text_muted)),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(field_label(k, "Node address"))
+                .child(TextInput::new(&s.url).label("Node address").placeholder("https://your-node.example.com").on_edit(|s: &mut App| &mut s.url).on_submit(|s: &mut App, _| sign_in(s)).build(k).w_full().key("url")),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(field_label(k, "Access code"))
+                .child(TextInput::new(&s.code).label("Access code").placeholder("xxxx-xxxx-xxxx-xxxx").secure().on_edit(|s: &mut App| &mut s.code).on_submit(|s: &mut App, _| sign_in(s)).build(k).w_full().key("code"))
+                .child(text("Run +code in your node's dojo to get your access code.").key("login-code-help").font(k.ty.small).color(c.text_muted).wrap()),
+        );
     if !s.login_err.is_empty() {
         card = card.child(text(s.login_err.clone()).key("login-error").font(k.ty.small).color(c.danger.icon).wrap_anywhere());
     }
-    let mut go = row().gap(8.0).center_y().child(Button::new("Sign in").variant(ButtonVariant::Contrast).disabled(busy).on_press(sign_in).build(k).key("sign-in"));
+    let mut go = row().w_full().gap(8.0).center_y().child(Button::new(if busy { "Signing in\u{2026}" } else { "Sign in" }).variant(ButtonVariant::Contrast).disabled(busy).on_press(sign_in).build(k).grow(1.0).key("sign-in"));
     if busy {
         go = go.child(Spinner::new().build(k));
     }
@@ -23562,14 +23753,24 @@ fn login_view(s: &App, k: &Kit, inset: f32) -> El {
     // the two ways in with no ship are for a window with none. With a ship in front, signed in, they would put sample pages or the reader's state over that ship's
     let alone = s.conn.is_none();
     if alone {
-        card = card.child(Button::new("Browse sample pages").variant(ButtonVariant::Ghost).on_press(browse_sample).build(k).key("sample"));
-    }
-    // the one other way in: no node, and other ships' published pages read by this computer itself
-    #[cfg(unix)]
-    if alone {
-        card = card
-            .child(text("No node? You can use lattice anonymously. You can browse pages people publish, but you can't save or host pages without a node.").key("anon-said").font(k.ty.small).color(c.text_muted).wrap())
-            .child(Button::new("Use anonymously").variant(ButtonVariant::Ghost).on_press(browse_anon).build(k).key("anon"));
+        card = card.child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(Divider::horizontal().build(k).grow(1.0))
+                .child(text("or").font(k.ty.small).color(c.text_muted))
+                .child(Divider::horizontal().build(k).grow(1.0)),
+        );
+        let mut alt = col().w_full().gap(6.0);
+        #[cfg(unix)]
+        {
+            alt = alt
+                .child(Button::new("Use anonymously").variant(ButtonVariant::Ghost).on_press(browse_anon).build(k).w_full().key("anon"))
+                .child(text("No node? Browse published pages anonymously without signing in.").key("anon-said").font(k.ty.small).color(c.text_muted).wrap());
+        }
+        alt = alt.child(Button::new("Browse sample pages").variant(ButtonVariant::GhostMuted).on_press(browse_sample).build(k).w_full().key("sample"));
+        card = card.child(alt);
     }
     // adding a ship beside the one in front: a way back to it
     if let (true, Some(now)) = (s.adding, &s.conn) {
@@ -24801,8 +25002,9 @@ fn urb_got_with(s: &mut App, url: String, got: api::Urb, meta: Option<AnonPageMe
 /// start, which lists what was saved and what was visited, as the ship's own reader does.
 fn shared_view(s: &App, k: &Kit) -> El {
     let c = &k.c;
+    let mobile = is_mobile_width(s.global.viewport_w);
     let go = |label: String, to: String, key: String| trunc_button(label).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press_tx(move |s: &mut App, tx| browse_to(s, Some(to.clone()), tx)).build(k).shrink().key(key);
-    let mut page = col().w_full().max_w(760.0).min_w(0.0).padding(28.0).gap(16.0);
+    let mut page = col().w_full().max_w(760.0).min_w(0.0).padding(if mobile { 16.0 } else { 28.0 }).gap(16.0);
     if let Some((path, entries)) = &s.urb_folder {
         let mut head_row = row().w_full().center_y().justify_between().gap(8.0).child(text(format!("{path} \u{b7} {} in it", entries.len())).help(path.clone()).font(k.ty.small).color(c.text_muted).truncate().grow(1.0).min_w(0.0));
         let our_actor = current_actor(s);
@@ -24845,9 +25047,11 @@ fn shared_view(s: &App, k: &Kit) -> El {
                             .role("button")
                             .label(marks::label(m))
                             .w_full()
-                            .px(8.0)
-                            .py(4.0)
+                            .px(10.0)
+                            .py(8.0)
                             .radius(k.radius.sm)
+                            .fill(c.layer_01)
+                            .border(1.0, c.border_weak)
                             .hover(c.hover)
                             .on_press_tx(move |s: &mut App, tx| {
                                 if tx.mods().cmd {
@@ -24876,15 +25080,15 @@ fn shared_view(s: &App, k: &Kit) -> El {
         for (i, v) in s.visits.iter().take(30).enumerate() {
             let (to, mid, gone) = (v.url.clone(), v.url.clone(), v.url.clone());
             seen = seen.child(
-                row().key(format!("visited-{i}")).w_full().gap(6.0).center_y()
+                row().key(format!("visited-{i}")).w_full().gap(6.0).px(10.0).py(6.0).radius(k.radius.sm).fill(c.layer_01).border(1.0, c.border_weak).center_y()
                     .child(
                         row()
                             .role("button")
                             .label(if v.title.is_empty() { v.url.clone() } else { v.title.clone() })
                             .grow(1.0)
                             .min_w(0.0)
-                            .px(8.0)
-                            .py(4.0)
+                            .px(4.0)
+                            .py(2.0)
                             .radius(k.radius.sm)
                             .hover(c.hover)
                             .on_press_tx(move |s: &mut App, tx| {
@@ -25207,45 +25411,100 @@ fn trunc_button(label: impl Into<String>) -> Button {
         .label_with(move |font, ink| text(shown).font(font).color(ink).truncate().min_w(0.0).a11y_hidden())
 }
 
-/// One comment: who, when, what, and Remove. In the inbox it also names
-/// its page, which opens when pressed.
+/// One comment in 4-part card order: header (sender + timestamp), context subtitle (page),
+/// message body, and bottom action bar (filled primary CTA, red-separated destructive button).
 fn comment_card(m: &Comment, k: &Kit, link: bool, held: bool, busy: bool) -> El {
     let c = &k.c;
     let (page, id, to) = (m.page.clone(), m.id.clone(), m.page.clone());
     let when = Rev::format_when(&m.when);
-    // a comet's name is long: it is cut to the room there is, and said whole on hover. What can be done
-    // with the comment is on a row of its own, where a long name used to push it out of the pane
-    let top = row().w_full().gap(6.0).center_y().child(text(m.author.clone()).help(m.author.clone()).font(k.ty.small_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0)).child(text(when).font(k.ty.small).color(c.text_faint));
-    let mut acts = row().w_full().gap(6.0).justify_end().flex_wrap();
-    if held {
-        // a held comment is answered, not removed
-        for approve in [true, false] {
-            let (page, id) = (page.clone(), id.clone());
-            let word = if approve { "approve" } else { "reject" };
-            acts = acts.child(Button::new(if approve { "Approve" } else { "Reject" }).control_size(ControlSize::Small).variant(if approve { ButtonVariant::Contrast } else { ButtonVariant::GhostMuted }).disabled(busy).on_press(move |s: &mut App| {
-                match s.conn.clone() {
-                    Some(c) => s.op_req.request((c, page.clone(), id.clone()), move |(c, page, id)| {
-                        c.held_answer(&page, &id, approve)?;
-                        Ok(Op::Commented(format!("comment {}", if approve { "approved" } else { "rejected" })))
-                    }),
-                    None => s.held.retain(|h| h.id != id),
-                }
-            }).build(k).key(format!("held-{word}-{}", m.id)));
-        }
-    }
-    let mut card = col().key(format!("{}-{}", if held { "held" } else { "comment" }, m.id)).w_full().padding(8.0).gap(4.0).radius(k.radius.sm).fill(c.layer_01).child(top).child(if held { acts } else {
-        acts
-            // asked first, as the web client asks: a comment removed cannot be brought back
-            .child(Button::new("Remove").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).disabled(busy).on_press(move |s: &mut App| {
-                if s.conn.is_some() {
-                    s.prompt = Some(Prompt::CommentRemove(page.clone(), id.clone()));
-                }
-            }).build(k).key(format!("comment-del-{}", m.id)))
-    });
+    let top = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(text(m.author.clone()).help(m.author.clone()).font(k.ty.small_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0))
+        .child(text(when).font(k.ty.small).color(c.text_faint));
+    let mut card = col()
+        .key(format!("{}-{}", if held { "held" } else { "comment" }, m.id))
+        .w_full()
+        .padding(12.0)
+        .gap(6.0)
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border_sides([1.0, 1.0, 1.0, if held { 3.0 } else { 1.0 }], if held { c.warning.icon } else { c.border_weak })
+        .child(top);
     if link {
-        card = card.child(row().w_full().min_w(0.0).child(trunc_button(m.page.clone()).control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(move |s: &mut App| open_comment_page(s, &to)).build(k).shrink().key(format!("comment-page-{}", m.id))));
+        let prefix = if held { "Held on " } else { "Comment on " };
+        card = card.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .center_y()
+                .child(text(prefix).font(k.ty.small).color(c.text_muted))
+                .child(
+                    trunc_button(m.page.clone())
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(move |s: &mut App| open_comment_page(s, &to))
+                        .build(k)
+                        .shrink()
+                        .key(format!("comment-page-{}", m.id)),
+                ),
+        );
     }
-    card.child(text(m.body.clone()).font(k.ty.ui).color(c.text_base).wrap_anywhere().selectable(true))
+    card = card.child(text(m.body.clone()).font(k.ty.ui).color(c.text_base).wrap_anywhere().selectable(true));
+    let mut acts = row().w_full().pt(4.0).gap(8.0).center_y().flex_wrap();
+    if held {
+        let (p_ok, id_ok) = (page.clone(), id.clone());
+        let (p_no, id_no) = (page, id);
+        acts = acts
+            .child(
+                Button::new("Approve")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Contrast)
+                    .disabled(busy)
+                    .on_press(move |s: &mut App| match s.conn.clone() {
+                        Some(c) => s.op_req.request((c, p_ok.clone(), id_ok.clone()), move |(c, page, id)| {
+                            c.held_answer(&page, &id, true)?;
+                            Ok(Op::Commented("comment approved".into()))
+                        }),
+                        None => s.held.retain(|h| h.id != id_ok),
+                    })
+                    .build(k)
+                    .key(format!("held-approve-{}", m.id)),
+            )
+            .child(el().grow(1.0))
+            .child(
+                Button::new("Reject")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Danger)
+                    .disabled(busy)
+                    .on_press(move |s: &mut App| match s.conn.clone() {
+                        Some(c) => s.op_req.request((c, p_no.clone(), id_no.clone()), move |(c, page, id)| {
+                            c.held_answer(&page, &id, false)?;
+                            Ok(Op::Commented("comment rejected".into()))
+                        }),
+                        None => s.held.retain(|h| h.id != id_no),
+                    })
+                    .build(k)
+                    .key(format!("held-reject-{}", m.id)),
+            );
+    } else {
+        acts = acts.justify_end().child(
+            Button::new("Remove")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::GhostMuted)
+                .disabled(busy)
+                .on_press(move |s: &mut App| {
+                    if s.conn.is_some() {
+                        s.prompt = Some(Prompt::CommentRemove(page.clone(), id.clone()));
+                    }
+                })
+                .build(k)
+                .key(format!("comment-del-{}", m.id)),
+        );
+    }
+    card.child(acts)
 }
 
 /// Opens the page a comment in the inbox is on, from either half.
@@ -25342,8 +25601,8 @@ fn open_notice(s: &mut App, n: &Notice) {
     }
 }
 
-/// The activity notices: who, what about, when, and the start of what was said.
-fn activity_view(s: &App, k: &Kit) -> El {
+/// The activity notices in 4-part card order: header, context subtitle, body, bottom action bar.
+fn activity_view(s: &App, k: &Kit, unread_only: bool) -> El {
     let c = &k.c;
     let unread = s.notices.iter().filter(|n| !n.read).count();
     let mut head = row().w_full().center_y().gap(8.0).flex_wrap().child(text(if unread > 0 { format!("Activity, {unread} unread") } else { "Activity".to_owned() }).font(k.ty.ui_medium).color(c.text_base).grow(1.0).min_w(0.0));
@@ -25351,48 +25610,79 @@ fn activity_view(s: &App, k: &Kit) -> El {
         head = head.child(Button::new("Mark all read").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| mark_read(s, None)).build(k).key("notice-read-all"));
     }
     let mut list = col().key("notice-list").w_full().gap(8.0).child(head);
-    for n in &s.notices {
+    let mut shown = 0usize;
+    for n in s.notices.iter().filter(|n| !unread_only || !n.read) {
+        shown += 1;
         let when = Rev::format_when(&n.when);
         let mut top = row().w_full().gap(6.0).center_y();
         if !n.read {
-            top = top.child(text("new").font(k.ty.small_medium).color(c.text_accent));
+            top = top.child(text("new").font(k.ty.text_xsmall_medium).color(c.text_accent).px(5.0).py(1.0).radius(999.0).fill(sel_tint(k)));
         }
         top = top
             .child(text(n.who.clone()).help(n.who.clone()).font(k.ty.small_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0))
             .child(text(when).font(k.ty.small).color(c.text_faint));
         let label = n.label();
-        let mut card = col().key(format!("notice-{}", n.id)).w_full().padding(8.0).gap(4.0).radius(k.radius.sm).fill(c.layer_01).child(top);
+        let mut card = col()
+            .key(format!("notice-{}", n.id))
+            .w_full()
+            .padding(12.0)
+            .gap(6.0)
+            .radius(k.radius.md)
+            .fill(c.layer_01)
+            .border_sides([1.0, 1.0, 1.0, if !n.read { 3.0 } else { 1.0 }], if !n.read { c.text_accent } else { c.border_weak })
+            .child(top);
         if !label.is_empty() {
             card = card.child(text(label).font(k.ty.small).color(c.text_muted).wrap_anywhere());
-        }
-        if !n.read || n.opens() != Opens::Nothing {
-            let mut acts = row().w_full().gap(6.0).justify_end().flex_wrap();
-            if !n.read {
-                let id = n.id.clone();
-                acts = acts.child(Button::new("Mark read").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).on_press(move |s: &mut App| mark_read(s, Some(id.clone()))).build(k).key(format!("notice-read-{}", n.id)));
-            }
-            if n.opens() != Opens::Nothing {
-                let to = n.clone();
-                acts = acts.child(Button::new("Open").control_size(ControlSize::Small).on_press(move |s: &mut App| open_notice(s, &to)).build(k).key(format!("notice-open-{}", n.id)));
-            }
-            card = card.child(acts);
         }
         if !n.body.is_empty() {
             card = card.child(text(n.body.clone()).font(k.ty.ui).color(c.text_base).wrap_anywhere().selectable(true));
         }
+        if !n.read || n.opens() != Opens::Nothing {
+            let mut acts = row().w_full().pt(4.0).gap(8.0).center_y().flex_wrap();
+            if n.opens() != Opens::Nothing {
+                let to = n.clone();
+                acts = acts.child(Button::new("Open").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(move |s: &mut App| open_notice(s, &to)).build(k).key(format!("notice-open-{}", n.id)));
+            }
+            if !n.read {
+                let id = n.id.clone();
+                acts = acts.child(Button::new("Mark read").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).on_press(move |s: &mut App| mark_read(s, Some(id.clone()))).build(k).key(format!("notice-read-{}", n.id)));
+            }
+            card = card.child(acts);
+        }
         list = list.child(card);
     }
-    if s.notices.is_empty() {
-        list = list.child(text(if s.notices_req.is_pending() || s.inbox_fast_req.is_pending() { "Loading activity\u{2026}" } else { "No activity yet. Comments from other ships, forum replies, shares and asks to edit show here." }).font(k.ty.small).color(c.text_muted).wrap_anywhere());
+    if shown == 0 {
+        let empty_msg = if unread_only {
+            "No unread activity."
+        } else if s.notices_req.is_pending() || s.inbox_fast_req.is_pending() {
+            "Loading activity\u{2026}"
+        } else {
+            "No activity yet. Comments from other ships, forum replies, shares and asks to edit show here."
+        };
+        list = list.child(text(empty_msg).font(k.ty.small).color(c.text_muted).wrap_anywhere());
     }
     list
 }
 
-/// Every page's comments, newest first, as the ship gives them.
+/// Every page's comments, newest first, with Inbox filter tabs (All, Needs review, Unread, Comments).
 fn inbox_view(s: &App, k: &Kit) -> El {
     let c = &k.c;
+    let mobile = is_mobile_width(s.global.viewport_w);
     // one answer at a time: a second press while the first is out would be a second request
     let busy = s.op_req.is_pending();
+    let unread = s.notices.iter().filter(|n| !n.read).count();
+    let review_lbl = if s.held.is_empty() { "Needs review".to_owned() } else { format!("Needs review ({})", s.held.len()) };
+    let unread_lbl = if unread == 0 { "Unread".to_owned() } else { format!("Unread ({unread})") };
+    let filters = row()
+        .key("inbox-filters")
+        .w_full()
+        .gap(4.0)
+        .flex_wrap()
+        .child(seg_pill("All", s.inbox_filter == InboxFilter::All, k).on_press(|s: &mut App| s.inbox_filter = InboxFilter::All).key("inbox-tab-all"))
+        .child(seg_pill(review_lbl, s.inbox_filter == InboxFilter::Review, k).on_press(|s: &mut App| s.inbox_filter = InboxFilter::Review).key("inbox-tab-review"))
+        .child(seg_pill(unread_lbl, s.inbox_filter == InboxFilter::Unread, k).on_press(|s: &mut App| s.inbox_filter = InboxFilter::Unread).key("inbox-tab-unread"))
+        .child(seg_pill("Comments", s.inbox_filter == InboxFilter::Comments, k).on_press(|s: &mut App| s.inbox_filter = InboxFilter::Comments).key("inbox-tab-comments"));
+
     let mut list = col().key("inbox-list").w_full().gap(8.0);
     for m in &s.comments {
         list = list.child(comment_card(m, k, true, false, busy));
@@ -25400,29 +25690,50 @@ fn inbox_view(s: &App, k: &Kit) -> El {
     if s.comments.is_empty() {
         list = list.child(text(if s.comments_req.is_pending() || s.inbox_fast_req.is_pending() { "Loading comments\u{2026}" } else { "No comments. They are off until switched on for a page, in its Comments pane." }).font(k.ty.small).color(c.text_muted).wrap_anywhere());
     }
-    // what waits for an answer comes first, and only when something does
+    // what waits for an answer comes first, and only when something does (or when Needs review tab is active)
     let mut waiting = col().key("held-list").w_full().gap(8.0);
     if !s.held.is_empty() {
         waiting = waiting.child(text(format!("Held for your yes: {}", s.held.len())).font(k.ty.ui_medium).color(c.text_base));
         for m in &s.held {
             waiting = waiting.child(comment_card(m, k, true, true, busy));
         }
+    } else if s.inbox_filter == InboxFilter::Review {
+        waiting = waiting.child(text("Nothing waiting for your review.").font(k.ty.small).color(c.text_muted));
     }
     let head = col()
         .w_full()
         .gap(4.0)
         .child(text("Inbox").font(k.ty.body_medium).color(c.text_base))
         .child(text("What waits for your yes, what happened, and the comments on your pages, newest first.").font(k.ty.small).color(c.text_muted).wrap_anywhere());
-    // how many of how many, as the web client says it: the ship sends the newest 200
     let shown = s.comments.len() as u64;
     let count = if s.comments_total > shown { format!("Comments: the newest {shown} of {}", s.comments_total) } else { "Comments".to_owned() };
-    let list = col().w_full().gap(8.0).child(text(count).key("inbox-count").font(k.ty.ui_medium).color(c.text_base)).child(list);
+    let comments_sec = col().w_full().gap(8.0).child(text(count).key("inbox-count").font(k.ty.ui_medium).color(c.text_base)).child(list);
+
+    let mut body = col()
+        .w_full()
+        .max_w(760.0)
+        .min_w(0.0)
+        .padding(if mobile { 16.0 } else { 28.0 })
+        .gap(16.0)
+        .child(head)
+        .child(filters);
+    match s.inbox_filter {
+        InboxFilter::All => {
+            if !s.held.is_empty() {
+                body = body.child(waiting);
+            }
+            body = body.child(activity_view(s, k, false)).child(comments_sec);
+        }
+        InboxFilter::Review => body = body.child(waiting),
+        InboxFilter::Unread => body = body.child(activity_view(s, k, true)),
+        InboxFilter::Comments => body = body.child(comments_sec),
+    }
     col()
         .key("inbox")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(col().w_full().items_center().child(col().w_full().max_w(760.0).min_w(0.0).padding(28.0).gap(16.0).child(head).child(waiting).child(activity_view(s, k)).child(list)))
+        .child(col().w_full().items_center().child(body))
         .scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
@@ -25774,6 +26085,7 @@ fn access_view(s: &App, k: &Kit) -> El {
                     .radius(k.radius.md)
                     .border(1.0, c.text_accent)
                     .child(text(g.name.clone()).font(k.ty.ui_medium).color(c.text_base))
+                    .child(field_label(k, "Members (Urbit ships)"))
                     .child(TextInput::new(typed).label("Members (Urbit ships)").placeholder("~sampel-palnet ~zod").on_edit(|s: &mut App| &mut s.group_edit.as_mut().expect("a group is being changed").1).on_submit(|s: &mut App, _| save_ships(s)).build(k).w_full().key("group-edit-ships"))
                     .child(
                         row()
@@ -26019,12 +26331,16 @@ fn access_view(s: &App, k: &Kit) -> El {
     let form = col()
         .key("group-form")
         .w_full()
+        .padding(14.0)
         .gap(8.0)
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
         .child(text("New group").font(k.ty.ui_medium).color(c.text_base))
-        .child(TextInput::new(&s.group_name).label("Group name").placeholder("team").on_edit(|s: &mut App| &mut s.group_name).build(k).w_full().key("group-name"))
-        .child(TextInput::new(&s.group_ships).label("Ships").placeholder("~sampel-palnet ~zod").on_edit(|s: &mut App| &mut s.group_ships).on_submit(|s: &mut App, _| new_group(s)).build(k).w_full().key("group-ships"))
-        .child(row().child(Button::new("Make group").variant(ButtonVariant::Contrast).on_press(new_group).build(k).key("group-make")));
-    let mut banned = col().key("bans").w_full().gap(6.0).child(text("Banned ships").font(k.ty.ui_medium).color(c.text_base));
+        .child(col().w_full().gap(3.0).child(field_label(k, "Group name")).child(TextInput::new(&s.group_name).label("Group name").placeholder("team").on_edit(|s: &mut App| &mut s.group_name).build(k).w_full().key("group-name")))
+        .child(col().w_full().gap(3.0).child(field_label(k, "Members")).child(TextInput::new(&s.group_ships).label("Ships").placeholder("~sampel-palnet ~zod").on_edit(|s: &mut App| &mut s.group_ships).on_submit(|s: &mut App, _| new_group(s)).build(k).w_full().key("group-ships")))
+        .child(row().child(Button::new("Make group").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(new_group).build(k).key("group-make")));
+    let mut banned = col().key("bans").w_full().padding(14.0).gap(8.0).radius(k.radius.md).fill(c.layer_01).border(1.0, c.border_weak).child(text("Banned ships").font(k.ty.ui_medium).color(c.text_base));
     for who in &s.bans {
         let w = who.clone();
         banned = banned.child(
@@ -26047,51 +26363,91 @@ fn access_view(s: &App, k: &Kit) -> El {
         banned = banned.child(text("No ship is banned.").font(k.ty.small).color(c.text_muted));
     }
     banned = banned.child(
-        row()
+        col()
             .w_full()
-            .gap(6.0)
-            .center_y()
-            .child(TextInput::new(&s.ban_who).label("Ship to ban").placeholder("~sampel-palnet, or comets").on_edit(|s: &mut App| &mut s.ban_who).on_submit(|s: &mut App, _| ban(s)).build(k).grow(1.0).min_w(0.0).key("ban-who"))
-            .child(Button::new("Ban").control_size(ControlSize::Small).variant(ButtonVariant::Danger).on_press(ban).build(k).key("ban-go")),
+            .gap(3.0)
+            .child(field_label(k, "Ship to ban"))
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(TextInput::new(&s.ban_who).label("Ship to ban").placeholder("~sampel-palnet, or comets").on_edit(|s: &mut App| &mut s.ban_who).on_submit(|s: &mut App, _| ban(s)).build(k).grow(1.0).min_w(0.0).key("ban-who"))
+                    .child(Button::new("Ban").control_size(ControlSize::Small).variant(ButtonVariant::Danger).on_press(ban).build(k).key("ban-go")),
+            ),
     );
-    // asks for edit that wait for an answer, when there are any
-    let mut asks = col().key("asks").w_full().gap(6.0);
+    // asks for edit in 4-part card order: header, context subtitle, message body, bottom action bar
+    let mut asks = col().key("asks").w_full().gap(8.0);
     if !s.asks.pending.is_empty() {
         asks = asks.child(text(format!("Requests to edit: {}", s.asks.pending.len())).font(k.ty.ui_medium).color(c.text_base));
     }
     for (i, a) in s.asks.pending.iter().enumerate() {
         let when = Rev::format_when(&a.when);
         let top = row().w_full().gap(6.0).center_y().child(text(a.ship.clone()).help(a.ship.clone()).font(k.ty.small_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0)).child(text(when).font(k.ty.small).color(c.text_faint));
-        let mut acts = row().w_full().gap(6.0).justify_end().flex_wrap();
-        for approve in [true, false] {
-            let ask = a.clone();
-            acts = acts.child(Button::new(if approve { "Approve" } else { "Deny" }).control_size(ControlSize::Small).variant(if approve { ButtonVariant::Contrast } else { ButtonVariant::GhostMuted }).on_press(move |s: &mut App| {
-                let a = ask.clone();
-                let say = if approve { format!("{} may now edit {}", a.ship, a.name) } else { format!("declined {}'s request for {}", a.ship, a.name) };
-                match s.conn.clone() {
-                    Some(c) => s.op_req.request((c, a), move |(c, a)| match c.ask_answer(&a.ship, &a.path, approve, 0)? {
-                        api::KnowGrant::Done(_) => Ok(Op::Asked(say)),
-                        api::KnowGrant::Sens(n) => Ok(Op::AskConfirmSens(a, n)),
-                    }),
-                    None => {
-                        s.asks.pending.retain(|x| *x != a);
-                        s.note = say;
-                    }
-                }
-            }).build(k).key(format!("ask-{}-{i}", if approve { "approve" } else { "deny" })));
-        }
+        let ask_ok = a.clone();
+        let ask_no = a.clone();
+        let acts = row()
+            .w_full()
+            .pt(4.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                Button::new("Approve")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Contrast)
+                    .on_press(move |s: &mut App| {
+                        let a = ask_ok.clone();
+                        let say = format!("{} may now edit {}", a.ship, a.name);
+                        match s.conn.clone() {
+                            Some(c) => s.op_req.request((c, a), move |(c, a)| match c.ask_answer(&a.ship, &a.path, true, 0)? {
+                                api::KnowGrant::Done(_) => Ok(Op::Asked(say)),
+                                api::KnowGrant::Sens(n) => Ok(Op::AskConfirmSens(a, n)),
+                            }),
+                            None => {
+                                s.asks.pending.retain(|x| *x != a);
+                                s.note = say;
+                            }
+                        }
+                    })
+                    .build(k)
+                    .key(format!("ask-approve-{i}")),
+            )
+            .child(el().grow(1.0))
+            .child(
+                Button::new("Deny")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Danger)
+                    .on_press(move |s: &mut App| {
+                        let a = ask_no.clone();
+                        let say = format!("declined {}'s request for {}", a.ship, a.name);
+                        match s.conn.clone() {
+                            Some(c) => s.op_req.request((c, a), move |(c, a)| match c.ask_answer(&a.ship, &a.path, false, 0)? {
+                                api::KnowGrant::Done(_) => Ok(Op::Asked(say)),
+                                api::KnowGrant::Sens(n) => Ok(Op::AskConfirmSens(a, n)),
+                            }),
+                            None => {
+                                s.asks.pending.retain(|x| *x != a);
+                                s.note = say;
+                            }
+                        }
+                    })
+                    .build(k)
+                    .key(format!("ask-deny-{i}")),
+            );
         asks = asks.child(
             col()
                 .key(format!("ask-{i}"))
                 .w_full()
-                .padding(8.0)
-                .gap(4.0)
-                .radius(k.radius.sm)
+                .padding(12.0)
+                .gap(6.0)
+                .radius(k.radius.md)
                 .fill(c.layer_01)
+                .border_sides([1.0, 1.0, 1.0, 3.0], c.warning.icon)
                 .child(top)
-                .child(text(if a.kind == "know" { format!("asks to edit memory {}", a.name) } else { format!("asks to edit {}", a.name) }).font(k.ty.small).color(c.text_muted).wrap_anywhere())
-                .child(acts)
-                .child(text(if a.note.is_empty() { "(no note)".to_owned() } else { a.note.clone() }).font(k.ty.ui).color(c.text_base).wrap_anywhere()),
+                .child(text(if a.kind == "know" { format!("Requests edit access to memory {}", a.name) } else { format!("Requests edit access to {}", a.name) }).font(k.ty.small).color(c.text_muted).wrap_anywhere())
+                .child(text(if a.note.is_empty() { "(no message)".to_owned() } else { a.note.clone() }).font(k.ty.ui).color(c.text_base).wrap_anywhere())
+                .child(acts),
         );
     }
     let (pub_shared, pub_web) = published_pages(page_names(s), &s.shares, s.conn.as_ref());
@@ -26155,6 +26511,7 @@ fn access_view(s: &App, k: &Kit) -> El {
             }
         }
     }
+    let mobile = is_mobile_width(s.global.viewport_w);
     let head = col()
         .w_full()
         .gap(4.0)
@@ -26165,7 +26522,7 @@ fn access_view(s: &App, k: &Kit) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(col().w_full().items_center().child(col().w_full().max_w(760.0).min_w(0.0).padding(28.0).gap(16.0).child(head).child(asks).child(list).child(Divider::horizontal().build(k)).child(form).child(Divider::horizontal().build(k)).child(published).child(Divider::horizontal().build(k)).child(banned)))
+        .child(col().w_full().items_center().child(col().w_full().max_w(760.0).min_w(0.0).padding(if mobile { 16.0 } else { 28.0 }).gap(16.0).child(head).child(asks).child(list).child(form).child(published).child(banned)))
         .scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
@@ -32764,9 +33121,9 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
         }
     }
 
+    let mobile = is_mobile_width(s.global.viewport_w);
     let left_rail = col()
         .key("skills-list")
-        .w(260.0)
         .h_full()
         .min_h(0.0)
         .padding(12.0)
@@ -32775,6 +33132,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
         .child(search)
         .child(tag_row)
         .child(col().w_full().grow(1.0).min_h(0.0).child(list_col).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k));
+    let left_rail = if mobile { left_rail.w_full() } else { left_rail.w(260.0) };
 
     let right_pane = if let Some(cur) = &sk.cur {
         let sname = cur.detail.name.clone();
@@ -33141,6 +33499,30 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                     .key("skills-close"),
             )
     };
+
+    if mobile {
+        if sk.cur.is_some() {
+            let back_bar = row()
+                .w_full()
+                .px(12.0)
+                .py(6.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak)
+                .child(
+                    Button::new("\u{2190} All skills")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut App| {
+                            if let Some(sk) = &mut s.skills {
+                                sk.cur = None;
+                            }
+                        })
+                        .build(k)
+                        .key("skills-mob-back"),
+                );
+            return col().key("skills").w_full().h_full().min_h(0.0).child(back_bar).child(right_pane);
+        }
+        return col().key("skills").w_full().h_full().min_h(0.0).child(left_rail);
+    }
 
     row().key("skills").w_full().h_full().min_h(0.0).child(left_rail).child(Divider::vertical().build(k)).child(right_pane)
 }
@@ -33795,7 +34177,8 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             rune::rich(shown.to_owned(), spans).font(k.ty.mono).color(c.text_base).wrap().selectable(true)
         })
     };
-    let mut page = col().w_full().max_w(760.0).padding(28.0).gap(12.0);
+    let mobile = is_mobile_width(s.global.viewport_w);
+    let mut page = col().w_full().max_w(760.0).padding(if mobile { 16.0 } else { 28.0 }).gap(12.0);
     if let Some((fp, Some(facts))) = &s.orrery_facts
         && own_browsed_path(s).as_deref() == Some(fp.as_str()) {
             let mut card = col().key("orrery-facts").w_full().padding(10.0).gap(3.0).radius(k.radius.md).fill(c.layer_01).border(1.0, c.border_weak);
@@ -35539,6 +35922,16 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         || s.grub.as_ref().is_some_and(|g| g.edit.focused)
         || s.skills.as_ref().and_then(|sk| sk.cur.as_ref()).is_some_and(|cur| cur.editor.focused)
         || s.title_edit.as_ref().is_some_and(|t| t.input.focused);
+    if ev.key == Key::Escape && plain && is_mobile_width(s.global.viewport_w) {
+        if s.jump.is_some() {
+            s.jump = None;
+            return true;
+        }
+        if s.palette.is_some() {
+            s.palette = None;
+            return true;
+        }
+    }
     if modal_open {
         // Let the open dialog handle Escape/Enter/typing without firing global shortcuts behind it.
         return false;
@@ -44748,6 +45141,72 @@ mod tests {
         let mt = rt_md.elements().iter().find(|e| e.key.as_deref() == Some("map-tools")).map(|e| e.rect).expect("map-tools");
         assert!(mr[1] + mr[3] <= mz[1] + 1.0, "desktop map-right overlapped map-zoom: mr={mr:?} mz={mz:?}");
         assert!(mz[1] + mz[3] <= mt[1] + 1.0, "desktop map-zoom overlapped map-tools: mz={mz:?} mt={mt:?}");
+    }
+
+    #[test]
+    fn part_f_inbox_signin_modals_scad_writer_and_errors() {
+        let has_key = |rt: &rune::Runtime<App>, k: &str| rt.elements().iter().any(|e| e.key.as_deref() == Some(k));
+
+        // 1. Inbox filter tabs work and cards keep 4-part order (actions at bottom, below body).
+        let mut si = sample("welcome");
+        si.global.viewport_w = 1440.0;
+        si.inbox = true;
+        si.held.push(Comment { id: "h1".into(), page: "welcome".into(), author: "~sampel-palnet".into(), body: "Held comment text".into(), when: String::new() });
+        si.notices.push(Notice { id: "n1".into(), kind: "comment".into(), who: "~zod".into(), place: "welcome".into(), body: "Nice note".into(), when: String::new(), read: false, ..Notice::default() });
+        let mut rt_i = rune::Runtime::new(si, view, (1440.0, 900.0), rune::Env::default());
+        rt_i.frame(0.2);
+        for k in ["inbox-filters", "inbox-tab-all", "inbox-tab-review", "inbox-tab-unread", "inbox-tab-comments"] {
+            assert!(has_key(&rt_i, k), "missing inbox filter {k}");
+        }
+        rt_i.update(|s, _| s.inbox_filter = InboxFilter::Unread);
+        rt_i.frame(0.4);
+        assert!(has_key(&rt_i, "notice-n1"));
+        assert!(!has_key(&rt_i, "held-h1"), "Unread tab should hide held list");
+
+        // 2. Sign-in shows Node address/Access code labels, helper text, and secondary buttons.
+        let mut sl = init();
+        sl.global.viewport_w = 390.0;
+        let mut rt_l = rune::Runtime::new(sl, view, (390.0, 844.0), rune::Env::default());
+        rt_l.frame(0.2);
+        assert!(has_key(&rt_l, "login"));
+        assert!(has_key(&rt_l, "login-code-help"));
+        assert!(has_key(&rt_l, "sign-in"));
+
+        // 3. Mobile Switcher & Palette anchor near top (y < 40) so on-screen keyboards never cover results.
+        let mut sj = sample("welcome");
+        sj.global.viewport_w = 390.0;
+        sj.jump = Some(TextEdit::new("new-page"));
+        let mut rt_j = rune::Runtime::new(sj, view, (390.0, 844.0), rune::Env::default());
+        rt_j.frame(0.2);
+        let jr = rt_j.elements().iter().find(|e| e.key.as_deref() == Some("jump")).map(|e| e.rect).expect("jump rect");
+        assert!(jr[1] < 40.0, "mobile switcher must anchor near top, got y={}", jr[1]);
+        assert!(has_key(&rt_j, "jump-create"));
+
+        // 4. OpenSCAD 3D viewport scales down to fit 390px phone without horizontal overflow.
+        let mut sc = sample("welcome");
+        sc.global.viewport_w = 390.0;
+        let scad_p = Page { name: "cube".into(), body: "w = 10; // [5:20]\ncube(w);\n".into(), kind: "scad".into(), rev: 1 };
+        sc.names.push(scad_p.name.clone());
+        sc.cache.insert(scad_p.name.clone(), scad_p.clone());
+        sc.open = Some(scad_p);
+        sc.part = Some(PartView {
+            name: "cube".into(),
+            mesh: std::sync::Arc::new(scadrun::Mesh { tris: 0, pos: Vec::new(), min: [0.0; 3], max: [0.0; 3] }),
+            cam: view3d::Cam::default(),
+            grab: view3d::Cam::default(),
+            pan: false,
+            smooth: false,
+            smooth_nor: None,
+            pic: None,
+            was: None,
+        });
+        let mut rt_sc = rune::Runtime::new(sc, view, (390.0, 844.0), rune::Env::default());
+        rt_sc.frame(0.2);
+        let sr = rt_sc.elements().iter().find(|e| e.key.as_deref() == Some("scad-3d")).map(|e| e.rect).expect("scad-3d");
+        assert!(sr[2] <= 360.0, "OpenSCAD 3D canvas must scale inside 390px phone, got w={}", sr[2]);
+
+        // 5. Status bar translates raw JSON 404 errors into plain language.
+        assert_eq!(status::humanize_note(r#"page: 404: {"error":"no such page"}"#), "Could not open that page (not found).");
     }
 }
 

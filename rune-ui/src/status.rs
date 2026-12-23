@@ -36,6 +36,49 @@ pub fn bar(note: &str, offline: Option<&str>, waiting: usize, ship: Option<&str>
     Bar { said: (!note.is_empty() && !again).then(|| note.to_owned()), offline: offline_badge, waiting: waiting_badge }
 }
 
+/// Translates raw HTTP/JSON status errors into plain language for the status bar,
+/// leaving ordinary messages unchanged. The raw text remains available on hover.
+pub fn humanize_note(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Parse a trailing JSON object payload when present (e.g. `page: 404: {"error":"no such page"}`).
+    let json_err: Option<String> = trimmed.find('{').and_then(|pos| {
+        let val: serde_json::Value = serde_json::from_str(&trimmed[pos..]).ok()?;
+        val.get("error").and_then(serde_json::Value::as_str).map(str::to_owned)
+    });
+    let lower = trimmed.to_lowercase();
+    let has_http = |code: &str| {
+        lower.starts_with(&format!("{code}:"))
+            || lower.contains(&format!(": {code}:"))
+            || lower.contains(&format!("http {code}"))
+    };
+    if has_http("401") {
+        return "Session expired. Sign in again.".to_owned();
+    }
+    if has_http("403") {
+        return "Permission denied by your node.".to_owned();
+    }
+    if json_err.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("no such page"))
+        || (lower.starts_with("page:") && has_http("404"))
+    {
+        return "Could not open that page (not found).".to_owned();
+    }
+    if has_http("404") && json_err.is_some() {
+        return "Not found on your node.".to_owned();
+    }
+    if (has_http("500") || has_http("502") || has_http("503")) && json_err.is_some() {
+        return "Your node returned an error. Try again in a moment.".to_owned();
+    }
+    if let Some(msg) = json_err
+        && !msg.is_empty()
+    {
+        return format!("Error: {msg}");
+    }
+    raw.to_owned()
+}
+
 /// A compact status-bar badge for a page's compile or parse error.
 pub fn issue_badge(issue: Option<&str>) -> Option<Badge> {
     let raw = issue?.trim();
@@ -102,5 +145,14 @@ mod tests {
         let long = issue_badge(Some("LaTeX: pandoc failed with an unexpectedly long diagnostic message")).unwrap();
         assert!(long.short.ends_with("...") && long.short.chars().count() <= 36);
         assert!(long.long.contains("diagnostic message"));
+    }
+
+    #[test]
+    fn humanize_note_translates_raw_json_and_http_errors() {
+        assert_eq!(humanize_note(r#"page: 404: {"error":"no such page"}"#), "Could not open that page (not found).");
+        assert_eq!(humanize_note(r#"save: 401: {"error":"unauthorized"}"#), "Session expired. Sign in again.");
+        assert_eq!(humanize_note("uploaded 401 pages"), "uploaded 401 pages");
+        assert_eq!(humanize_note("replaced 403 occurrences"), "replaced 403 occurrences");
+        assert_eq!(humanize_note("saved"), "saved");
     }
 }
