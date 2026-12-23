@@ -25,7 +25,7 @@ INDEX = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>lattice</title>
-<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;touch-action:none}#status{font:16px system-ui;padding:24px;line-height:1.5}</style>
+<style>:root{--bg:#f0f1f4;--text:#1a1c1f;--scrollbar-track:#ffffff;--scrollbar-thumb:#c2cbd9}@media(prefers-color-scheme:dark){:root{--bg:#121314;--text:#eff0f2;--scrollbar-track:#1c1d20;--scrollbar-thumb:#3a3f4b}}html,body{margin:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;touch-action:none;background:var(--bg);color:var(--text)}*{scrollbar-width:thin;scrollbar-color:var(--scrollbar-thumb) var(--scrollbar-track)}*::-webkit-scrollbar{width:8px;height:8px}*::-webkit-scrollbar-track,*::-webkit-scrollbar-corner{background:var(--scrollbar-track)}*::-webkit-scrollbar-thumb{background:var(--scrollbar-thumb);border-radius:999px;border:2px solid var(--scrollbar-track)}#status{font:16px system-ui;padding:24px;line-height:1.5}</style>
 <div id="status">Loading…</div>
 <script type="module">
 const status = document.querySelector('#status');

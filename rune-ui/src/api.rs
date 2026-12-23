@@ -4552,6 +4552,9 @@ pub struct Prefs {
     /// The source editor's font: `mono`, `serif` or `coding`, and anything else for the app's own.
     #[serde(default)]
     pub font: String,
+    /// Markdown reading font: empty for proportional (`Inter`), `serif`, or `talon` (match Talon/app font).
+    #[serde(default)]
+    pub read_font: String,
     /// Vim keys in the source editor.
     #[serde(default)]
     pub vim: bool,
@@ -4643,6 +4646,7 @@ impl Default for Prefs {
             core_seen: Vec::new(),
             no_autosave: false,
             font: String::new(),
+            read_font: String::new(),
             vim: false,
             auto_merge: true,
             zoom: 0,
@@ -4686,6 +4690,7 @@ impl Prefs {
     /// vim keys, autosave, how HTML is shown, and how the tree and a split are laid out.
     pub fn take_device(&mut self, from: &Prefs) {
         (self.theme, self.font, self.vim, self.no_autosave) = (from.theme.clone(), from.font.clone(), from.vim, from.no_autosave);
+        self.read_font = from.read_font.clone();
         (self.html_plain, self.sort_desc, self.split_down) = (from.html_plain, from.sort_desc, from.split_down);
         (self.edit_size, self.no_wrap) = (from.edit_size, from.no_wrap);
         (self.zoom, self.auto_merge, self.pub_ok) = (from.zoom, from.auto_merge, from.pub_ok);

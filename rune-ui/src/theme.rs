@@ -87,6 +87,80 @@ fn on(c: Color) -> Color {
     if c.luminance() > 0.4 { rgb(0x1c, 0x19, 0x17) } else { rgb(0xfa, 0xfa, 0xf9) }
 }
 
+/// WCAG 2.1 contrast ratio between two opaque colours, from 1.0 to 21.0.
+pub fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let la = a.luminance().max(0.0);
+    let lb = b.luminance().max(0.0);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Ink or paper colour with the highest WCAG contrast against `bg`,
+/// preferring soft charcoal/paper when >= 4.5:1 and falling back to pure black/white
+/// for mid-luminance backgrounds so contrast always meets 4.5:1.
+pub fn best_on(bg: Color) -> Color {
+    let soft_dark = rgb(0x1c, 0x19, 0x17);
+    let soft_light = rgb(0xfa, 0xfa, 0xf9);
+    let best_soft = if contrast_ratio(soft_dark, bg) >= contrast_ratio(soft_light, bg) { soft_dark } else { soft_light };
+    if contrast_ratio(best_soft, bg) >= 4.5 {
+        return best_soft;
+    }
+    if contrast_ratio(Color::BLACK, bg) >= contrast_ratio(Color::WHITE, bg) { Color::BLACK } else { Color::WHITE }
+}
+
+/// Composites `fg` over opaque `bg` so alpha is accounted for before contrast checks.
+pub fn composite_over(fg: Color, bg: Color) -> Color {
+    over(fg, bg)
+}
+
+/// Adjusts `fg` along Oklab lightness until its WCAG contrast against `bg`
+/// meets `min_ratio`, preserving hue as closely as possible.
+pub fn readable_ink(fg: Color, bg: Color, min_ratio: f32) -> Color {
+    let solid_fg = over(fg, bg);
+    if contrast_ratio(solid_fg, bg) >= min_ratio {
+        return fg;
+    }
+    let lab = solid_fg.to_oklab();
+    let brighten = contrast_ratio(Color::WHITE, bg) >= contrast_ratio(Color::BLACK, bg);
+    let mut lo = if brighten { lab[0] } else { 0.0 };
+    let mut hi = if brighten { 1.0 } else { lab[0] };
+    let at = |l: f32| {
+        let chroma_scale = if brighten {
+            (1.0 - ((l - lab[0]).max(0.0) * 0.55)).clamp(0.35, 1.0)
+        } else {
+            (1.0 - ((lab[0] - l).max(0.0) * 0.45)).clamp(0.45, 1.0)
+        };
+        Color::from_oklab([l.clamp(0.0, 1.0), lab[1] * chroma_scale, lab[2] * chroma_scale, fg.a.clamp(0.0, 1.0)])
+    };
+    let extreme = at(if brighten { 1.0 } else { 0.0 });
+    if contrast_ratio(over(extreme, bg), bg) < min_ratio {
+        return best_on(bg);
+    }
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        let c = at(mid);
+        if contrast_ratio(over(c, bg), bg) >= min_ratio {
+            if brighten { hi = mid; } else { lo = mid; }
+        } else if brighten {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    at(if brighten { hi } else { lo })
+}
+
+/// Default accessible link colour for a light or dark ground.
+pub fn default_link(dark: bool) -> Color {
+    if dark { rgb(0x6e, 0xa8, 0xfe) } else { rgb(0x1d, 0x4e, 0xd8) }
+}
+
+/// Whether `c` matches Talon's raw fallback link blue (`#2962ff`).
+pub fn is_talon_default_link(c: Color) -> bool {
+    let h = c.hex();
+    h.len() >= 7 && h[..7].eq_ignore_ascii_case("#2962ff")
+}
+
 const FIVE: [&str; 5] = ["primary", "secondary", "tertiary", "background", "surface"];
 
 /// The theme in use among those kept, when it is whole: named, with its five colours.
@@ -359,13 +433,6 @@ fn is_root_selector(header: &str, dark: bool) -> bool {
             _ => true,
         }
     })
-}
-
-/// WCAG 2.x relative-luminance contrast ratio between two opaque colours.
-fn contrast_ratio(a: Color, b: Color) -> f32 {
-    let (la, lb) = (a.luminance(), b.luminance());
-    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-    (hi + 0.05) / (lo + 0.05)
 }
 
 /// The look a published folder's `theme` stylesheet gives, from the variables the forum's own
@@ -1140,5 +1207,27 @@ mod tests {
         assert_eq!(adjust_hex("#000000", 1.0).as_deref(), Some("#FFFFFF"));
         assert_eq!(adjust_hex("#FFFFFF", -1.0).as_deref(), Some("#000000"));
         assert_eq!(adjust_hex("not-a-color", 0.2), None);
+    }
+
+    #[test]
+    fn readable_ink_enforces_wcag_aa_contrast_on_dark_and_light_grounds() {
+        let dark_bg = rgb(0x0d, 0x17, 0x1c);
+        let light_bg = rgb(0xff, 0xff, 0xff);
+        let talon_blue = rgb(0x29, 0x62, 0xff);
+        assert!(contrast_ratio(talon_blue, dark_bg) < 4.5, "raw Talon blue fails AA on dark");
+        let fixed_dark = readable_ink(talon_blue, dark_bg, 4.5);
+        assert!(contrast_ratio(fixed_dark, dark_bg) >= 4.5, "lifted link must meet 4.5:1 on dark, got {}", contrast_ratio(fixed_dark, dark_bg));
+
+        let bright_amber = rgb(0xf5, 0x9e, 0x0b);
+        assert!(contrast_ratio(bright_amber, light_bg) < 4.5, "raw amber fails AA on white");
+        let fixed_light = readable_ink(bright_amber, light_bg, 4.5);
+        assert!(contrast_ratio(fixed_light, light_bg) >= 4.5, "darkened amber must meet 4.5:1 on white, got {}", contrast_ratio(fixed_light, light_bg));
+
+        assert!(contrast_ratio(default_link(true), dark_bg) >= 4.5);
+        assert!(contrast_ratio(default_link(false), light_bg) >= 4.5);
+        assert!(is_talon_default_link(talon_blue));
+        assert!(!is_talon_default_link(default_link(true)));
+        assert!(contrast_ratio(best_on(rgb(0x84, 0xef, 0x59)), rgb(0x84, 0xef, 0x59)) >= 10.0);
+        assert!(contrast_ratio(best_on(rgb(0x1d, 0x4e, 0xd8)), rgb(0x1d, 0x4e, 0xd8)) >= 6.0);
     }
 }

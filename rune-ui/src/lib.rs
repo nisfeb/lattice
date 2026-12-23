@@ -91,7 +91,7 @@ use api::{Ask, Asks, Comment, Conn, Notice, Opens, Waiting, Dump, Group, Know, L
 use rune::{AppSpec, Block, LineCap, Phase, Shape, WheelEvent, canvas, Chrome, Cx, El, Key, KeyEvent, Latest, Mark, ScrollSpec, Span, TextEdit, Tx, Waker, col, el, row, text};
 use rune_kit::shell::{self, PaneState, SplitView, Toolbar};
 use rune_kit::syntax::{self, SyntaxTheme};
-use rune_kit::{Cell, Table, TableColumn, TableState};
+use rune_kit::{Cell, ScrollBar, Table, TableColumn, TableState};
 use rune_kit::Switch;
 use rune_kit::{Menu, MenuItem};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Divider, FileNode, FileTree, Kit, Markdown, Spinner, TextArea, TextInput, Tree, TreeItem, TreeModel};
@@ -1464,6 +1464,39 @@ enum MobileDrawer {
     Right,
 }
 
+/// Initial viewport width seeded before the first layout pass so mobile launches
+/// do not flash the desktop sidebar on frame 0.
+fn initial_viewport_w() -> f32 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(w) = web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|v| v.as_f64()) {
+            if w.is_finite() && w > 0.0 {
+                return w as f32;
+            }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut args = std::env::args();
+        while let Some(arg) = args.next() {
+            let val = if arg == "--size" {
+                args.next()
+            } else {
+                arg.strip_prefix("--size=").map(str::to_owned)
+            };
+            if let Some(spec) = val
+                && let Some((w, _)) = spec.split_once(['x', 'X'])
+                && let Ok(parsed) = w.parse::<f32>()
+                && parsed.is_finite()
+                && parsed > 0.0
+            {
+                return parsed;
+            }
+        }
+    }
+    0.0
+}
+
 /// Returns whether a measured viewport width should use the narrow/mobile drawer + bottom-bar layout.
 pub(crate) fn is_mobile_width(w: f32) -> bool {
     w > 0.0 && w <= MOBILE_MAX_W
@@ -1607,7 +1640,7 @@ impl Default for AppGlobal {
             close_confirmed: false,
             recovery_drafts: Vec::new(),
             pending_recovery: None,
-            viewport_w: 0.0,
+            viewport_w: initial_viewport_w(),
             mobile_drawer: None,
             #[cfg(any(target_os = "linux", test))]
             primary: primary::PrimaryPublisher::default(),
@@ -3439,7 +3472,7 @@ fn explorer_view(s: &App, k: &Kit) -> El {
             }
             if !body.is_empty() {
                 if *is_doc {
-                    page = page.child(Markdown::new(body.clone()).selectable(true).style(page_style(k)).build(k));
+                    page = page.child(Markdown::new(body.clone()).selectable(true).style(page_style_for(k, &s.prefs.read_font)).build(k));
                 } else {
                     page = page.child(text(body.clone()).font(k.ty.mono).color(c.text_base).wrap_anywhere().selectable(true));
                 }
@@ -3452,7 +3485,7 @@ fn explorer_view(s: &App, k: &Kit) -> El {
                 .child(row().child(Button::new("Your pages").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(move |s: &mut App| explore_go(s, Some(to.clone()), true)).build(k).key("explorer-your-pages")));
         }
     }
-    col().key("explorer").w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(page)).scroll(ScrollSpec { stick_bottom: false })
+    col().key("explorer").w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(page)).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
 /// Reads the pages of each folder shared whole, one request after
@@ -7669,7 +7702,7 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                     }
                 })
                 .child(sheet)
-                .scroll(ScrollSpec { stick_bottom: false }),
+                .scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k),
         )
 }
 
@@ -9792,7 +9825,8 @@ fn sheet_view(v: &SheetView, s: &App, k: &Kit) -> El {
             vh_cell.set(rect[3]);
             tx.live_only();
         })
-        .child(body_rows);
+        .child(body_rows)
+        .scroll_bar(k);
 
     let grid = col()
         .key("sheet-grid")
@@ -10708,7 +10742,7 @@ fn map_view(m: &MapView, s: &App, k: &Kit) -> El {
             if listed == 0 {
                 rows = rows.child(text("No matching features").font(k.ty.small).color(c.text_faint).padding(4.0));
             }
-            panel = panel.child(col().w_full().max_h((h - 240.0).clamp(100.0, 300.0)).child(rows).scroll(ScrollSpec { stick_bottom: false }));
+            panel = panel.child(col().w_full().max_h((h - 240.0).clamp(100.0, 300.0)).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k));
             right = right.child(panel);
         }
         view = view.child(right);
@@ -11755,7 +11789,7 @@ fn dnames_hash(dnames: &HashMap<String, String>) -> u64 {
 }
 
 fn reader(id: &str, body: &str, s: &App, k: &Kit, found: bool) -> El {
-    let style = page_style(k);
+    let style = page_style_for(k, &s.prefs.read_font);
     let find_key = s.find.as_ref().filter(|_| found).map(|q| (q.text.as_str(), s.find_at));
     let interactive_tasks = id == "reader-main"
         && !s.memory
@@ -11836,14 +11870,72 @@ fn reader(id: &str, body: &str, s: &App, k: &Kit, found: bool) -> El {
     })
 }
 
-/// How a page's Markdown is set to be read. rune-kit's own style is a chat message's, with
-/// headings of 17, 15 and 13 points beside text of 14, so a third-level heading is the text's
-/// size and a page looks hardly marked up at all. A page is a document: its headings step down
-/// from well above the text, as they do in the editor and on the web.
+/// Markdown reading font choices kept on this computer, independent of Talon's UI font.
+const READ_FONTS: [(&str, &str); 3] = [
+    ("", "Proportional"),
+    ("serif", "Serif"),
+    ("talon", "Match Talon"),
+];
+
+fn read_family(pref: &str) -> Option<rune::Family> {
+    match pref {
+        "talon" => None,
+        "serif" => Some(rune::Family::Named("Georgia, Times New Roman, Noto Serif, DejaVu Serif, Liberation Serif")),
+        _ => Some(rune::Family::Named("Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif")),
+    }
+}
+
+/// Unified selection tint background matching the active accent.
+fn sel_tint(k: &Kit) -> rune::Color {
+    k.c.text_accent.alpha(if k.dark { 0.16 } else { 0.11 })
+}
+
+/// Unified selection outline border matching the active accent.
+fn sel_border(k: &Kit) -> rune::Color {
+    k.c.text_accent.alpha(if k.dark { 0.55 } else { 0.48 })
+}
+
+/// Calm segmented option pill: accent tint + accent outline when selected, ghost when idle.
+fn seg_pill(label: impl Into<String>, active: bool, k: &Kit) -> El {
+    let label = label.into();
+    let mut cell = row()
+        .role("button")
+        .label(label.clone())
+        .h(24.0)
+        .px(9.0)
+        .center()
+        .radius(k.radius.sm)
+        .cursor(rune::Cursor::Pointer)
+        .child(text(label).font(if active { k.ty.small_medium } else { k.ty.small }).color(if active { k.c.text_accent } else { k.c.text_muted }));
+    if active {
+        cell = cell.fill(sel_tint(k)).border(1.0, sel_border(k));
+    } else {
+        cell = cell.border(1.0, rune::Color::TRANSPARENT).hover(k.c.hover);
+    }
+    cell
+}
+
+/// How a page's Markdown is set to be read. Uses proportional prose typography by default
+/// so long-form documents stay comfortable even when Talon uses a monospace UI font.
 fn page_style(k: &Kit) -> rune_kit::MarkdownStyle {
-    let body = rune::TextStyle { line_height: 22.4, ..k.ty.body };
+    page_style_for(k, "")
+}
+
+fn page_style_for(k: &Kit, read_font: &str) -> rune_kit::MarkdownStyle {
+    let mut body = rune::TextStyle { line_height: 23.5, ..k.ty.body };
+    if let Some(fam) = read_family(read_font) {
+        body.family = fam;
+    }
     let heading = |size: f32, line: f32| rune::TextStyle { size, weight: 650.0, line_height: line, ..body };
-    rune_kit::MarkdownStyle::from_kit(k).heading_font(1, heading(26.0, 34.0)).heading_font(2, heading(21.0, 28.0)).heading_font(3, heading(17.0, 24.0)).heading_font(4, heading(15.0, 22.0)).selection(selection_of(k))
+    rune_kit::MarkdownStyle::from_kit(k)
+        .body_font(body)
+        .heading_font(1, heading(28.0, 36.0))
+        .heading_font(2, heading(22.0, 30.0))
+        .heading_font(3, heading(18.0, 25.0))
+        .heading_font(4, heading(15.5, 22.0))
+        .link(k.c.text_accent)
+        .link_underline(k.c.text_accent.alpha(0.45))
+        .selection(selection_of(k))
 }
 
 /// The colours of a page's source, by its kind: Rune's own lexers for
@@ -12459,7 +12551,7 @@ fn links_view(s: &App, k: &Kit, back: bool) -> El {
         }
         out
     };
-    col().key("links").w_full().h_full().min_h(0.0).padding(12.0).gap(14.0).child(list).scroll(ScrollSpec { stick_bottom: false })
+    col().key("links").w_full().h_full().min_h(0.0).padding(12.0).gap(14.0).child(list).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
 /// Shows one of the right pane's tabs, or closes the pane when that
@@ -12634,7 +12726,7 @@ fn outline_view(s: &App, k: &Kit) -> El {
         }
         rows = rows.child(item);
     }
-    col().key("outline").w_full().h_full().min_h(0.0).padding(8.0).child(rows).scroll(ScrollSpec { stick_bottom: false })
+    col().key("outline").w_full().h_full().min_h(0.0).padding(8.0).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
 /// The line under the page's header that says something is on its way, as
@@ -12816,7 +12908,7 @@ fn know_details_view(s: &App, k: &Kit) -> El {
         }
         rows = rows.child(Divider::horizontal().build(k)).child(text("Tags").font(k.ty.small_medium).color(c.text_muted)).child(tag_row);
     }
-    col().key("page-tab").w_full().h_full().min_h(0.0).child(rows).scroll(ScrollSpec { stick_bottom: false })
+    col().key("page-tab").w_full().h_full().min_h(0.0).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
 /// The right pane: its tabs as icons, then what the one in front shows.
@@ -12879,7 +12971,7 @@ fn right_pane(s: &App, k: &Kit) -> El {
                         );
                     }
                 }
-                col().key("page-tab").w_full().h_full().min_h(0.0).child(page_col.child(body)).scroll(ScrollSpec { stick_bottom: false })
+                col().key("page-tab").w_full().h_full().min_h(0.0).child(page_col.child(body)).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
             }
             None => col().key("page-tab").w_full().padding(12.0).child(text("Open a page to share it.").font(k.ty.small).color(k.c.text_muted).wrap()),
         },
@@ -16988,7 +17080,7 @@ fn switcher(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .width(520.0)
         .fit()
         .on_close(|s: &mut App| s.jump = None)
-        .child(col().w_full().px(16.0).pb(16.0).gap(8.0).child(field.key("jump-q")).child(col().w_full().max_h(320.0).child(rows).scroll(ScrollSpec { stick_bottom: false })))
+        .child(col().w_full().px(16.0).pb(16.0).gap(8.0).child(field.key("jump-q")).child(col().w_full().max_h(320.0).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)))
         .build(k, layer);
 }
 
@@ -18142,6 +18234,7 @@ fn split_view(d: usize, s: &App, k: &Kit) -> El {
     if !s.editing {
         pane_body = pane_body.on_press(move |s: &mut App| focus_group(s, d, at));
     }
+    let pane_body = pane_body.scroll_bar(k);
     col()
         .key(format!("group-{d}"))
         .w_full()
@@ -21587,12 +21680,28 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
             save_prefs(s);
         }).build(k).key(format!("font-{}", if pref.is_empty() { "app" } else { pref })));
     }
+    let cur_read_font = s.prefs.read_font.as_str();
+    let mut read_fonts = row().key("read-fonts").gap(4.0).flex_wrap();
+    for (pref, name) in READ_FONTS {
+        let on = if pref.is_empty() { cur_read_font.is_empty() || cur_read_font == "proportional" } else { cur_read_font == pref };
+        read_fonts = read_fonts.child(
+            seg_pill(name, on, k)
+                .on_press(move |s: &mut App| {
+                    s.prefs.read_font = pref.to_owned();
+                    save_prefs(s);
+                })
+                .key(format!("read-font-{}", if pref.is_empty() { "proportional" } else { pref })),
+        );
+    }
     let sample = editor_kit(k, font).ty.ui;
     let editor = col()
         .key("set-editor")
         .w_full()
         .gap(6.0)
-        .child(text("Editor").font(k.ty.body_medium).color(c.text_base))
+        .child(text("Reading font").font(k.ty.body_medium).color(c.text_base))
+        .child(text("Font used when reading Markdown pages, independent of Talon's UI font.").font(k.ty.small).color(c.text_muted).wrap())
+        .child(read_fonts)
+        .child(text("Editor").font(k.ty.body_medium).color(c.text_base).pt(6.0))
         .child(text("The font a page's source is written in. Kept on this computer.").font(k.ty.small).color(c.text_muted).wrap())
         .child(fonts)
         .child({
@@ -21964,7 +22073,7 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
         }).build(k).key("key-sensitive"))
         .child(muted("A memory with sensitive: yes in its front matter (health, money, family) is invisible to a key without this. A key with it can read them, but for 12 hours after reading one, everything it writes is marked sensitive too, so it cannot pass what it read to a key without clearance. You can edit a key's permissions or clearance later without replacing it (removing clearance does not shorten an active 12-hour window)."))
         .child(row().child(Button::new(if st.minting { "Making\u{2026}" } else { "Make key" }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(st.minting).on_press(key_make).build(k).key("key-make")));
-    col().key("settings-pane").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(page.child(form).child(settings_more(s, st, k)).child(publishing).child(theme).child(editor))).scroll(ScrollSpec { stick_bottom: false })
+    col().key("settings-pane").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(page.child(form).child(settings_more(s, st, k)).child(publishing).child(theme).child(editor))).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
 fn next_theme(s: &mut App) {
@@ -22388,7 +22497,7 @@ fn palette_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .width(460.0)
         .fit()
         .on_close(|s: &mut App| s.palette = None)
-        .child(col().w_full().px(16.0).pb(16.0).gap(8.0).child(field.key("palette-q")).child(col().w_full().max_h(420.0).child(rows).scroll(ScrollSpec { stick_bottom: false })))
+        .child(col().w_full().px(16.0).pb(16.0).gap(8.0).child(field.key("palette-q")).child(col().w_full().max_h(420.0).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)))
         .build(k, layer);
 }
 
@@ -23920,7 +24029,7 @@ fn shared_view(s: &App, k: &Kit) -> El {
             page = page.child(id_section(s, k));
         }
     }
-    col().key("shared").w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(page)).scroll(ScrollSpec { stick_bottom: false })
+    col().key("shared").w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(page)).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
 /// Forgets one address visited, or all of them.
@@ -24303,7 +24412,7 @@ fn inbox_view(s: &App, k: &Kit) -> El {
         .h_full()
         .min_h(0.0)
         .child(col().w_full().items_center().child(col().w_full().max_w(760.0).min_w(0.0).padding(28.0).gap(16.0).child(head).child(waiting).child(activity_view(s, k)).child(list)))
-        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
 /// The comments pane: whether comments are on, the page's comments
@@ -24393,7 +24502,7 @@ fn comments_view(s: &App, k: &Kit) -> El {
         .child(text("Comments").font(k.ty.ui_medium).color(c.text_base))
         .child(toggle)
         .child(comets)
-        .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec { stick_bottom: false }))
+        .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
         .child(write)
 }
 
@@ -24470,7 +24579,7 @@ fn thread_view(t: &Thread, s: &App, k: &Kit) -> El {
         .padding(12.0)
         .gap(10.0)
         .child(row().w_full().gap(8.0).center_y().child(text(format!("Comments on {}'s page", t.ship)).font(k.ty.ui_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0)).child(again))
-        .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec { stick_bottom: false }))
+        .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
         .child(write)
 }
 
@@ -25030,7 +25139,7 @@ fn access_view(s: &App, k: &Kit) -> El {
         .h_full()
         .min_h(0.0)
         .child(col().w_full().items_center().child(col().w_full().max_w(760.0).min_w(0.0).padding(28.0).gap(16.0).child(head).child(asks).child(list).child(Divider::horizontal().build(k)).child(form).child(Divider::horizontal().build(k)).child(published).child(Divider::horizontal().build(k)).child(banned)))
-        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
 /// What the share dialog is about: the open page, or the folder showing
@@ -26292,7 +26401,7 @@ fn marks_view(s: &App, k: &Kit) -> El {
             }
         });
     }
-    out.child(col().w_full().grow(1.0).min_h(0.0).child(rows).scroll(ScrollSpec { stick_bottom: false }))
+    out.child(col().w_full().grow(1.0).min_h(0.0).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
 }
 
 /// Opens a result: a page among the pages, a memory among the memories.
@@ -26449,7 +26558,7 @@ fn search_view(s: &App, k: &Kit) -> El {
         }
         rows = rows.child(r);
     }
-    out.child(col().w_full().grow(1.0).min_h(0.0).child(rows).scroll(ScrollSpec { stick_bottom: false }))
+    out.child(col().w_full().grow(1.0).min_h(0.0).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
 }
 
 /// What a press on one of the tools over the tree does.
@@ -28132,7 +28241,7 @@ fn merge_pick_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .color(c.text_muted)
                 .wrap(),
         )
-        .child(col().key("mp-list").w_full().max_h(420.0).child(cards).scroll(ScrollSpec { stick_bottom: false }))
+        .child(col().key("mp-list").w_full().max_h(420.0).child(cards).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
         .child(footer);
     Dialog::new("merge-pick", "Resolve merge conflicts")
         .open(true)
@@ -28420,7 +28529,7 @@ fn scrub_page(s: &App, sc: &Scrub, k: &Kit) -> El {
     let Some(f) = sc.film.as_ref().and_then(|film| film.frames.get(sc.at)) else {
         return col().w_full().h_full();
     };
-    let style = page_style(k);
+    let style = page_style_for(k, &s.prefs.read_font);
     let ship_url = s.conn.as_ref().map_or("", |c| c.url.as_str());
     let page = rune::memo("scrub-md", (ship_url, sc.name.as_str(), sc.at, f.rev, s.pics_gen, &style, rune_kit::math::version("scrub-md")), || {
         let pics = s.pics.clone();
@@ -28436,7 +28545,7 @@ fn scrub_page(s: &App, sc: &Scrub, k: &Kit) -> El {
         .style(style.clone());
         rune_kit::math::collect("scrub-md", || md.build(k))
     });
-    col().key("scrub-page").w_full().h_full().min_h(0.0).items_center().child(col().w_full().max_w(760.0).padding(28.0).gap(12.0).child(page)).scroll(ScrollSpec { stick_bottom: false })
+    col().key("scrub-page").w_full().h_full().min_h(0.0).items_center().child(col().w_full().max_w(760.0).padding(28.0).gap(12.0).child(page)).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
 fn history_view(s: &App, k: &Kit) -> El {
@@ -28509,7 +28618,7 @@ fn history_view(s: &App, k: &Kit) -> El {
                 can_scrub(s).then(|| Button::new("Scrub through").control_size(ControlSize::Small).help("Drag through every revision of this page").on_press(start_scrub).build(k).key("scrub")),
             ),
         )
-        .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec { stick_bottom: false }))
+        .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
 }
 
 /// A line across the top of the page that says something and offers one way out.
@@ -28933,7 +29042,7 @@ fn folder_view(dir: &str, s: &App, k: &Kit) -> El {
         .h_full()
         .min_h(0.0)
         .child(col().w_full().items_center().child(col().w_full().max_w(760.0).min_w(0.0).padding(28.0).gap(16.0).child(head).child(acts).child(list)))
-        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
 /// A switch in the Comments pane as it was before it was flipped.
@@ -29888,7 +29997,7 @@ fn sync_web(s: &mut App, tx: &mut Tx) -> bool {
 /// band, in a scroll view. The room's width is noted as it is laid out,
 /// and what is in view is told to the page's thread as it scrolls.
 #[cfg(not(target_arch = "wasm32"))]
-fn web_view(p: &Page, s: &App, _k: &Kit) -> El {
+fn web_view(p: &Page, s: &App, k: &Kit) -> El {
     let room = el().key("web-room").w_full().min_w(0.0).h_full().min_h(0.0).on_layout(|s: &mut App, r| s.web.room = r[2]);
     let Some((ask, _, height)) = s.web.laid.as_ref().filter(|l| l.0.key.name == p.name && l.0.key.rev == p.rev) else {
         // the line under the header says it is on its way
@@ -29924,7 +30033,7 @@ fn web_view(p: &Page, s: &App, _k: &Kit) -> El {
         let see = h.seer();
         scroll = scroll.on_scroll_offset(move |at| see(at.offset[1], at.viewport[1]));
     }
-    room.child(scroll)
+    room.child(scroll.scroll_bar(k))
 }
 
 /// The page's editor at the height there is for it: a page longer than
@@ -30267,7 +30376,7 @@ fn conflicts_view(s: &App, k: &Kit) -> El {
             out = out.child(card);
         }
     }
-    col().key("conflicts").w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(out)).scroll(ScrollSpec { stick_bottom: false })
+    col().key("conflicts").w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(out)).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
 /// Opens an arbitrary local ball grub in the grub editor (`40-grub.js`).
@@ -30402,9 +30511,9 @@ fn grub_view(s: &App, g: &GrubState, k: &Kit) -> El {
                 false
             });
         let scroll = if s.prefs.no_wrap {
-            col().key("grub-scroll").w_full().grow(1.0).min_h(0.0).scroll_xy().child(field.w(UNWRAPPED))
+            col().key("grub-scroll").w_full().grow(1.0).min_h(0.0).scroll_xy().child(field.w(UNWRAPPED)).scroll_bar(k)
         } else {
-            col().key("grub-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(field.w_full().wrap_anywhere())
+            col().key("grub-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(field.w_full().wrap_anywhere()).scroll_bar(k)
         };
         col().w_full().grow(1.0).min_h(0.0).padding(16.0).child(scroll)
     } else {
@@ -30415,7 +30524,7 @@ fn grub_view(s: &App, g: &GrubState, k: &Kit) -> El {
             .min_h(0.0)
             .padding(16.0)
             .child(rune::rich(g.edit.text.clone(), spans).font(k.ty.mono).color(c.text_base).wrap_anywhere().selectable(true))
-            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
     };
     out.child(body)
 }
@@ -31212,7 +31321,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
         .child(left_head)
         .child(search)
         .child(tag_row)
-        .child(col().w_full().grow(1.0).min_h(0.0).child(list_col).scroll(ScrollSpec { stick_bottom: false }));
+        .child(col().w_full().grow(1.0).min_h(0.0).child(list_col).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k));
 
     let right_pane = if let Some(cur) = &sk.cur {
         let sname = cur.detail.name.clone();
@@ -31541,7 +31650,7 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                         }
                     false
                 });
-            col().key("skill-edit-scroll").w_full().grow(1.0).min_h(0.0).child(field.w_full().wrap_anywhere()).scroll(ScrollSpec { stick_bottom: false })
+            col().key("skill-edit-scroll").w_full().grow(1.0).min_h(0.0).child(field.w_full().wrap_anywhere()).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
         } else {
             let shown_text = cur.rev_view.as_ref().map(|v| v.2.as_str()).unwrap_or(&cur.text);
             let mut body_col = col().w_full().gap(10.0);
@@ -31550,15 +31659,15 @@ fn skills_view(s: &App, sk: &SkillsState, k: &Kit) -> El {
                 if !fm.is_empty() {
                     body_col = body_col.child(text(fm.to_owned()).font(k.ty.mono).color(c.text_muted).padding(10.0).radius(k.radius.sm).fill(c.layer_01).wrap_anywhere().selectable(true));
                 }
-                body_col = body_col.child(Markdown::new(md_body.to_owned()).selectable(true).on_link_tx(follow).style(page_style(k)).build(k));
+                body_col = body_col.child(Markdown::new(md_body.to_owned()).selectable(true).on_link_tx(follow).style(page_style_for(k, &s.prefs.read_font)).build(k));
             } else if cur.file.to_ascii_lowercase().ends_with(".md") {
-                body_col = body_col.child(Markdown::new(shown_text.to_owned()).selectable(true).on_link_tx(follow).style(page_style(k)).build(k));
+                body_col = body_col.child(Markdown::new(shown_text.to_owned()).selectable(true).on_link_tx(follow).style(page_style_for(k, &s.prefs.read_font)).build(k));
             } else {
                 let kind = if cur.file.ends_with(".json") { "json" } else { "txt" };
                 let spans = code_spans(kind, shown_text, k);
                 body_col = body_col.child(rune::rich(shown_text.to_owned(), spans).font(k.ty.mono).color(c.text_base).wrap_anywhere().selectable(true));
             }
-            col().key("skill-body-scroll").w_full().grow(1.0).min_h(0.0).child(body_col).scroll(ScrollSpec { stick_bottom: false })
+            col().key("skill-body-scroll").w_full().grow(1.0).min_h(0.0).child(body_col).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
         };
 
         detail_col.child(content)
@@ -31644,7 +31753,7 @@ fn know_tidy_view(_s: &App, report: Option<&api::KnowLint>, k: &Kit) -> El {
     let mut body = col().key("know-tidy").w_full().max_w(760.0).padding(24.0).gap(14.0).child(header);
     let Some(rep) = report else {
         body = body.child(row().gap(8.0).center_y().child(Spinner::new().build(k)).child(text("Checking memories\u{2026}").font(k.ty.small).color(c.text_muted)));
-        return col().w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(body)).scroll(ScrollSpec { stick_bottom: false });
+        return col().w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(body)).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k);
     };
     let total = rep.counts.total();
     body = body.child(
@@ -31776,7 +31885,7 @@ fn know_tidy_view(_s: &App, report: Option<&api::KnowLint>, k: &Kit) -> El {
         }
         body = body.child(sec.child(chips));
     }
-    col().w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(body)).scroll(ScrollSpec { stick_bottom: false })
+    col().w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(body)).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
 /// Memory actions bar (tags, + tag, Verify, Supersede, Prune, Details), rendered in Read and Edit modes.
@@ -31843,7 +31952,7 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             Some(bk) => (bk, bk.c.bg_base),
             None => (k, rune::Color::TRANSPARENT),
         };
-        return col().key("forum-pane").w_full().h_full().min_h(0.0).fill(ground).child(col().w_full().items_center().child(forum_view(f, s.conn.as_ref().map_or("", |c| c.ship()), s.anon, &Pics { had: &s.pics, failed: &s.pics_failed }, k))).scroll(ScrollSpec { stick_bottom: false });
+        return col().key("forum-pane").w_full().h_full().min_h(0.0).fill(ground).child(col().w_full().items_center().child(forum_view(f, s.conn.as_ref().map_or("", |c| c.ship()), s.anon, &Pics { had: &s.pics, failed: &s.pics_failed }, k))).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k);
     }
     if s.exploring && !s.editing {
         return explorer_view(s, k);
@@ -31905,7 +32014,7 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             let preview_el = if kind == "text" {
                 text(s.preview_html.clone()).key("preview-text").font(k.ty.mono).color(c.text_base).wrap().selectable(true)
             } else {
-                let style = page_style(k);
+                let style = page_style_for(k, &s.prefs.read_font);
                 let interactive = kind == "md";
                 rune::memo(
                     "preview-md",
@@ -31945,7 +32054,7 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             let shown = col().key("preview-page").w_full().px(12.0).pt(12.0).pb(16.0).child(preview_el);
             panes = panes
                 .child(Divider::vertical().build(k))
-                .child(col().key("preview").grow(1.0).min_w(0.0).h_full().min_h(0.0).child(shown).scroll(ScrollSpec { stick_bottom: false }));
+                .child(col().key("preview").grow(1.0).min_w(0.0).h_full().min_h(0.0).child(shown).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k));
         } else if s.scad_preview && p.kind == "scad" && !s.memory {
             let mut right = col().key("scad-edit-pane").w_full().px(12.0).pt(12.0).pb(16.0).gap(10.0).child(scad_view(s, p, true, k));
             if s.edit.text.len() <= 512 * 1024 {
@@ -31956,7 +32065,7 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             }
             panes = panes
                 .child(Divider::vertical().build(k))
-                .child(col().key("scad-edit-preview").grow(1.0).min_w(0.0).h_full().min_h(0.0).child(right).scroll(ScrollSpec { stick_bottom: false }));
+                .child(col().key("scad-edit-preview").grow(1.0).min_w(0.0).h_full().min_h(0.0).child(right).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k));
         }
         return panes;
     }
@@ -31978,7 +32087,7 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     } else {
         // other kinds draw as their source, coloured, until each has a native view
         let shown = source_shown(&p.body);
-        let style = page_style(k);
+        let style = page_style_for(k, &s.prefs.read_font);
         let find_key = s.find.as_ref().filter(|_| !s.memory).map(|q| (q.text.as_str(), s.find_at));
         let remote_blocks = if !s.memory && s.old.is_none() && s.remote.is_none() {
             here_reader_blocks(s)
@@ -32040,7 +32149,7 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .h_full()
         .min_h(0.0)
         .child(col().key(format!("page:{}", p.name)).w_full().items_center().child(page.child(shown)))
-        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
 /// Opens the theme editor on a theme: a new one, or one kept.
@@ -32347,7 +32456,7 @@ fn board_kit(s: &App, k: &Kit) -> Option<Kit> {
 /// CSS custom properties that color-match the shared Grubbery top bar (`<grubbery-topbar>`)
 /// and host document root with Rune's active `Kit` in both light and dark modes.
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-fn web_chrome_vars(k: &Kit) -> [(&'static str, String); 16] {
+fn web_chrome_vars(k: &Kit) -> [(&'static str, String); 18] {
     let hex = |c: rune::Color| c.hex().get(..7).unwrap_or("#000000").to_owned();
     let over_bg = |c: rune::Color, bg: rune::Color| {
         let a = c.a.clamp(0.0, 1.0);
@@ -32365,6 +32474,8 @@ fn web_chrome_vars(k: &Kit) -> [(&'static str, String); 16] {
     let accent = hex(k.c.bg_accent);
     let accent_hover = hex(k.c.bg_accent.mix(if k.dark { rune::Color::WHITE } else { rune::Color::BLACK }, 0.14));
     let on_accent = hex(k.c.text_contrast);
+    let scroll_track = surface_hex.clone();
+    let scroll_thumb = border_strong.clone();
     [
         ("color-scheme", if k.dark { "dark".into() } else { "light".into() }),
         ("--bg", bg_hex.clone()),
@@ -32382,6 +32493,8 @@ fn web_chrome_vars(k: &Kit) -> [(&'static str, String); 16] {
         ("--gtb-accent", accent),
         ("--gtb-accent-hover", accent_hover),
         ("--gtb-on-accent", on_accent),
+        ("--scrollbar-track", scroll_track),
+        ("--scrollbar-thumb", scroll_thumb),
     ]
 }
 
@@ -32390,7 +32503,7 @@ fn sync_web_chrome(k: &Kit) {
     use wasm_bindgen::JsCast;
     let vars = web_chrome_vars(k);
     thread_local! {
-        static LAST: std::cell::RefCell<Option<[(&'static str, String); 16]>> = const { std::cell::RefCell::new(None) };
+        static LAST: std::cell::RefCell<Option<[(&'static str, String); 18]>> = const { std::cell::RefCell::new(None) };
     }
     let changed = LAST.with_borrow_mut(|last| {
         if last.as_ref() == Some(&vars) {
@@ -32466,10 +32579,12 @@ fn kit_made(look: theme::Look, dark: bool) -> Kit {
         (Some(bg), Some(fg)) => Kit::from_palette(rune_kit::PaletteSeed { bg, fg, accent: look.accent.unwrap_or(fg) }),
         _ => Kit::neutral(dark),
     };
+    let is_dark = look.dark.unwrap_or(k.dark);
+    let bg = k.c.bg_base;
     let c = &mut k.c;
-    if let Some(muted) = look.muted {
-        (c.text_muted, c.icon_muted) = (muted, muted);
-    }
+    let raw_muted = look.muted.unwrap_or(c.text_muted);
+    let safe_muted = theme::readable_ink(raw_muted, bg, 4.5);
+    (c.text_muted, c.icon_muted) = (safe_muted, safe_muted);
     if let (Some(soft), Some(strong)) = (look.border_soft, look.border) {
         (c.border_muted, c.border_base, c.border_strong) = (soft, soft, strong);
     }
@@ -32477,18 +32592,32 @@ fn kit_made(look: theme::Look, dark: bool) -> Kit {
         (c.layer_01, c.bg_button_neutral, c.surface_raised, c.surface_raised_base) = (raised, raised, raised, raised);
     }
     if let Some(error) = look.error {
-        (c.danger.fg, c.danger.icon) = (error, error);
+        let safe_err = theme::readable_ink(error, bg, 4.5);
+        (c.danger.fg, c.danger.icon) = (safe_err, safe_err);
     }
-    if let (Some(a), Some(on)) = (look.accent, look.on_accent) {
-        // the accent is the primary colour: what stands out is drawn in it, with its own ink
-        (c.bg_accent, c.icon_accent, c.text_accent) = (a, a, a);
+    if let Some(a) = look.accent {
+        // Primary accent: filled CTAs use it with WCAG-checked ink, composited over bg for alpha accents.
+        let solid_a = theme::composite_over(a, bg);
+        let safe_ink = theme::readable_ink(solid_a, bg, 4.5);
+        let on = theme::best_on(solid_a);
+        (c.bg_accent, c.icon_accent, c.text_accent) = (a, safe_ink, safe_ink);
         (c.bg_contrast, c.bg_icon_button_contrast) = (a, a);
         (c.text_contrast, c.icon_contrast, c.submit_fg, c.submit_icon) = (on, on, on, on);
+    } else {
+        let link = theme::readable_ink(theme::default_link(is_dark), bg, 4.5);
+        (c.text_accent, c.icon_accent) = (link, link);
     }
     if let Some(link) = look.link {
-        // links, and the selection the kit tints from them. A theme's own
-        // selection colour is not worn: the kit has no place of its own for one.
-        c.text_accent = link;
+        // If a custom theme inherited Talon's raw #2962ff default without overriding link,
+        // harmonize with the theme's accent when available, else use our accessible default link.
+        let chosen = if theme::is_talon_default_link(link) {
+            look.accent.unwrap_or_else(|| theme::default_link(is_dark))
+        } else {
+            link
+        };
+        let safe_link = theme::readable_ink(chosen, bg, 4.5);
+        c.text_accent = safe_link;
+        c.icon_accent = safe_link;
     }
     k
 }
@@ -32819,8 +32948,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         _ => ("Edit", "Read", "Edit or Read", "Edit / Read (Ctrl+E)"),
     };
     if page && (can_edit || editing) {
-        // Edit and Read, as one switch: Read from an edit saves what was typed, as Ctrl+E does
-        let side = |label: &str, on: bool| Button::new(label).control_size(ControlSize::Small).variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Ghost });
+        // Edit and Read, as one calm segmented switch using unified selection tokens.
         trailing = trailing.child(
             row()
                 .key("edit-read")
@@ -32830,19 +32958,20 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 .padding(2.0)
                 .radius(k.radius.md)
                 .fill(k.c.layer_01)
-                .child(side(edit_lbl, editing).help(toggle_help).on_press_tx(|s: &mut App, tx| {
+                .border(1.0, k.c.border_weak)
+                .child(seg_pill(edit_lbl, editing, &k).help(toggle_help).on_press_tx(|s: &mut App, tx| {
                     if !s.editing {
                         start_edit(s);
                         tx.instant();
                         tx.focus_when_shown(FIELD, false);
                     }
-                }).build(&k).key("edit"))
-                .child(side(read_lbl, !editing).help(toggle_help).on_press_tx(|s: &mut App, tx| {
+                }).key("edit"))
+                .child(seg_pill(read_lbl, !editing, &k).help(toggle_help).on_press_tx(|s: &mut App, tx| {
                     if s.editing {
                         to_read(s);
                         tx.instant();
                     }
-                }).build(&k).key("read")),
+                }).key("read")),
         );
     }
     if s.editing {
@@ -36030,15 +36159,16 @@ mod tests {
         let night = json!({ "id": "a", "name": "Night", "dark": true, "primary": "#8AB4F8", "secondary": "#C58AF9", "tertiary": "#78D9EC", "background": "#101418", "surface": "#1B2026", "link": "", "raised": "#2A3038", "error": "#FF6B6B" });
         p.worn.talon = json!({ "themes": [night], "activeId": "a" });
         let k = kit_of(&p, false);
-        // the theme's own dark ground, though the mode says light
-        assert_eq!([hex(k.c.bg_base), hex(k.c.bg_accent), hex(k.c.bg_contrast), hex(k.c.text_accent)], ["#1b2026", "#8ab4f8", "#8ab4f8", "#2962ff"]);
+        // the theme's own dark ground, though the mode says light; default link harmonizes with readable accent
+        assert_eq!([hex(k.c.bg_base), hex(k.c.bg_accent), hex(k.c.bg_contrast), hex(k.c.text_accent)], ["#1b2026", "#8ab4f8", "#8ab4f8", "#8ab4f8"]);
         assert_eq!([hex(k.c.layer_01), hex(k.c.danger.fg)], ["#2a3038", "#ff6b6b"]);
         assert_eq!(hex(k.c.text_contrast), "#1c1917", "ink on a light accent");
         // an accent alone is laid over the built-in look
         p.worn.talon = serde_json::Value::Null;
         p.worn.talon_accent = json!({ "enabled": true, "mode": "Custom", "customHex": "#5050FF" });
         let k = kit_of(&p, true);
-        assert_eq!([hex(k.c.bg_base), hex(k.c.bg_contrast), hex(k.c.text_contrast)], [hex(Kit::neutral(false).c.bg_base), "#5050ff".into(), "#ffffff".into()]);
+        assert_eq!([hex(k.c.bg_base), hex(k.c.bg_contrast)], [hex(Kit::neutral(false).c.bg_base), "#5050ff".into()]);
+        assert!(theme::contrast_ratio(k.c.text_contrast, k.c.bg_contrast) >= 4.5, "readable ink on dark blue CTA");
     }
 
     /// The sample pages with `name` open, and no ship.
@@ -42265,6 +42395,56 @@ mod tests {
         assert_eq!(dark_vars["--gtb-bg"], "#121314");
         assert!(light_vars["--gtb-accent-hover"].starts_with('#'));
         assert!(dark_vars["--gtb-accent-hover"].starts_with('#'));
+        assert_eq!(light_vars["--scrollbar-track"], "#ffffff");
+        assert_eq!(dark_vars["--scrollbar-track"], "#1c1d20");
+        assert_ne!(light_vars["--scrollbar-track"], dark_vars["--scrollbar-track"]);
+        assert!(dark_vars["--scrollbar-thumb"].starts_with('#'));
+        assert!(light_vars["--scrollbar-thumb"].starts_with('#'));
+    }
+
+    #[test]
+    fn part_a_contrast_guard_reading_font_and_themed_scrollbars() {
+        // Built-in dark and light kits meet 4.5:1 for links and muted text.
+        for dark in [true, false] {
+            let k = kit_made(theme::Look::default(), dark);
+            let ratio = theme::contrast_ratio(k.c.text_accent, k.c.bg_base);
+            assert!(ratio >= 4.5, "default dark={dark} link contrast {ratio} < 4.5");
+            let muted_ratio = theme::contrast_ratio(k.c.text_muted, k.c.bg_base);
+            assert!(muted_ratio >= 4.5, "default dark={dark} muted contrast {muted_ratio} < 4.5");
+        }
+        // Mid-luminance swatches and translucent accents still produce >= 4.5:1 CTA ink.
+        for swatch in ["#2E8B57", "#0284C7", "#E11D48"] {
+            let c = rune::color::hex(swatch).unwrap();
+            assert!(theme::contrast_ratio(theme::best_on(c), c) >= 4.5, "best_on failed 4.5:1 for {swatch}");
+        }
+        let translucent_look = theme::css_look(":root { --bg: #ffffff; --text: #111111; --accent: rgba(0, 0, 0, 0.1); }", false);
+        let tk = kit_made(translucent_look, false);
+        assert!(theme::contrast_ratio(tk.c.text_contrast, theme::composite_over(tk.c.bg_contrast, tk.c.bg_base)) >= 4.5);
+        // Custom dark theme with Talon's low-contrast #2962ff default link gets lifted and harmonized.
+        let mut w = theme::Worn::default();
+        w.own = true;
+        w.mine = serde_json::json!({
+            "activeId": "teal",
+            "themes": [{
+                "id": "teal",
+                "name": "Teal",
+                "dark": true,
+                "primary": "#84EF59",
+                "secondary": "#38BDF8",
+                "tertiary": "#A78BFA",
+                "background": "#091217",
+                "surface": "#0D171C"
+            }]
+        });
+        let k = kit_made(w.look(), true);
+        assert!(theme::contrast_ratio(k.c.text_accent, k.c.bg_base) >= 4.5, "custom theme link must pass 4.5:1");
+        assert!(theme::contrast_ratio(k.c.text_muted, k.c.bg_base) >= 4.5, "custom theme muted text must pass 4.5:1");
+        assert!(theme::contrast_ratio(k.c.text_contrast, k.c.bg_contrast) >= 4.5, "CTA button ink must pass 4.5:1");
+
+        // Independent reading font chooses proportional, serif, or Talon/app default.
+        assert!(matches!(read_family(""), Some(rune::Family::Named(f)) if f.starts_with("Inter")));
+        assert!(matches!(read_family("serif"), Some(rune::Family::Named(f)) if f.starts_with("Georgia")));
+        assert!(read_family("talon").is_none());
     }
 }
 
