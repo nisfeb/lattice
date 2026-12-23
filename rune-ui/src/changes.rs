@@ -72,10 +72,8 @@ pub fn diff(old: &str, new: &str) -> Diff {
 
 /// The blocks between two that stayed: each new one against the old one it was made of, where there is one.
 fn gap(out: &mut Diff, old: &[&str], new: &[&str]) {
-    // ponytail: every block of the gap against every other. A rewrite of a very long page is shown as all of it gone and all of it new
-    let few = old.len() * new.len() <= 10_000;
-    let kinds: Vec<Kind> = old.iter().map(|b| kind_of(b)).collect();
-    let made_of = pairs(old.len(), new.len(), |x, y| few && kinds[x] == kind_of(new[y]) && kin(old[x], new[y]));
+    let (kinds, new_kinds): (Vec<Kind>, Vec<Kind>) = (old.iter().map(|b| kind_of(b)).collect(), new.iter().map(|b| kind_of(b)).collect());
+    let made_of = pairs(old, new, |x, y| kinds[x] == new_kinds[y] && kin(old[x], new[y]));
     let (mut i, mut j) = (0, 0);
     for (x, y) in made_of.into_iter().chain([(old.len(), new.len())]) {
         old[i..x].iter().for_each(|gone| whole(out, gone, kind_of(gone), false));
@@ -100,11 +98,19 @@ fn kin(a: &str, b: &str) -> bool {
     alike > 0.5 || (a.min(b) >= 4 && alike * a.max(b) as f32 / a.min(b) as f32 > 0.8)
 }
 
+/// The most text `pairs` reads to find what was made of what, in bytes: a part of a second of it.
+const MOST_READ: usize = 8_000_000;
+
 /// Which old thing each new one was made of, in order, where `fits` says it could be.
-fn pairs(old: usize, new: usize, mut fits: impl FnMut(usize, usize) -> bool) -> Vec<(usize, usize)> {
+// ponytail: each against every other. A long list or page that was all written anew is shown as all of it gone and all of it new
+fn pairs(old: &[&str], new: &[&str], mut fits: impl FnMut(usize, usize) -> bool) -> Vec<(usize, usize)> {
     let (mut out, mut i) = (Vec::new(), 0);
-    for y in 0..new {
-        if let Some(x) = (i..old).find(|&x| fits(x, y)) {
+    let bytes = |l: &[&str]| l.iter().map(|s| s.len()).sum::<usize>();
+    if old.len() * new.len() > 10_000 || old.len() * bytes(new) + new.len() * bytes(old) > MOST_READ {
+        return out;
+    }
+    for y in 0..new.len() {
+        if let Some(x) = (i..old.len()).find(|&x| fits(x, y)) {
             out.push((x, y));
             i = x + 1;
         }
@@ -210,7 +216,7 @@ fn lines(out: &mut Diff, old: &str, new: &str) {
     for (si, sj) in scrub::same(&o, &n).into_iter().chain([(o.len(), n.len())]) {
         let (was, now) = (&o[i..si], &n[j..sj]);
         let (mut x, mut y) = (0, 0);
-        for (px, py) in pairs(was.len(), now.len(), |x, y| kin(was[x], now[y])).into_iter().chain([(was.len(), now.len())]) {
+        for (px, py) in pairs(was, now, |x, y| kin(was[x], now[y])).into_iter().chain([(was.len(), now.len())]) {
             was[x..px].iter().for_each(|gone| out.side(gone, false, &mut first));
             now[y..py].iter().for_each(|b| out.side(b, true, &mut first));
             if let Some(b) = now.get(py) {
@@ -354,7 +360,7 @@ fn table(out: &mut Diff, old: &str, new: &str) {
         let (was, now) = (&o[i..si], &n[j..sj]);
         let (mut x, mut y) = (0, 0);
         // the same row: named the same in its first cell, or mostly the same words
-        let made_of = pairs(was.len(), now.len(), |x, y| cells(was[x]).first() == cells(now[y]).first() || kin(was[x], now[y]));
+        let made_of = pairs(was, now, |x, y| cells(was[x]).first() == cells(now[y]).first() || kin(was[x], now[y]));
         for (px, py) in made_of.into_iter().chain([(was.len(), now.len())]) {
             was[x..px].iter().for_each(|g| gone(out, g, &mut first));
             now[y..py].iter().for_each(|b| row(out, None, b, &mut first));
@@ -583,6 +589,21 @@ mod tests {
         assert_eq!((lead("## hi"), lead("12. hi"), lead("-hi"), lead("#hi"), lead("")), (3, 4, 0, 0, 0));
         // a formula is not taken apart
         assert_eq!(diff("so $a + b$ holds", "so $a + c$ holds").src, "~~so $a + b$ holds~~ so $a + c$ holds");
+    }
+
+    /// A long page written anew is compared in a moment, and two edits far apart in one are two edits.
+    #[test]
+    fn long_pages_are_compared_in_a_moment() {
+        let long = |w: &str| (0..3000).map(|i| format!("- {w} number {i} of the list")).collect::<Vec<_>>().join("\n");
+        let began = std::time::Instant::now();
+        let (a, b) = (long("one thing"), long("another matter"));
+        assert_eq!(count(&a, &b), (3000, 3000));
+        whole_both_ways(&a, &b);
+        whole_both_ways(&a.replace('\n', "\n\n"), &b.replace('\n', "\n\n"));
+        assert!(began.elapsed().as_secs() < 20, "{:?}", began.elapsed());
+        let c = a.replacen("number 3 ", "number three ", 1).replacen("number 2990 ", "number last ", 1);
+        assert_eq!(count(&a, &c), (2, 2));
+        assert_eq!(diff(&a, &c).added.len(), 2);
     }
 
     #[test]

@@ -202,6 +202,12 @@ pub fn view_rev(s: &mut App, rev: u64) {
     if s.conn.is_none() {
         return;
     }
+    if s.editing {
+        s.note = "Finish editing to see an older version".into();
+        return;
+    }
+    // each look at the history starts with the changes
+    s.past.plain &= s.old.is_some();
     s.global.mobile_drawer = None;
     feed(s);
     s.past.failed.clear();
@@ -406,6 +412,8 @@ pub fn bar(s: &App, o: &Page, k: &Kit) -> El {
         format!("The {what} as it was")
     } else if let Some(d) = marked(s) {
         match (d.added.is_empty(), d.removed.is_empty()) {
+            // a memory's tags and dates are in front of its text
+            (true, true) if s.memory => "Its text is the same. Its tags may not be".into(),
             (true, true) => "Nothing in its text changed".into(),
             _ if with == Some(0) => format!("The {what} as it was made"),
             // a phone says it with the version, above
@@ -477,7 +485,25 @@ pub fn bar(s: &App, o: &Page, k: &Kit) -> El {
             .on_press(move |s: &mut App| pick(s, rev, false))
             .child(text(when).font(k.ty.small_medium).color(c.text_base))
             .child(text(did).font(k.ty.small).color(c.text_muted));
-        strip = strip.child(if on { one.fill(sel_tint(k)) } else { one.hover(c.hover) });
+        let several = on && e.revs.len() > 1;
+        strip = strip.child(if on && !(several && s.past.one.is_some()) { one.fill(sel_tint(k)) } else { one.hover(c.hover) });
+        // the saves of the entry on screen follow it, each to be seen by itself
+        for r in e.revs.iter().filter(|_| several) {
+            let rev = r.rev;
+            let when = changes::day_and_time(&r.updated, (api::now_millis() / 1000) as i64, api::utc_offset_secs()).map_or_else(|| r.when(), |(_, t)| t);
+            let one = row()
+                .key(format!("strip-save-{rev}"))
+                .role("button")
+                .label(format!("The save at {when}"))
+                .min_h(44.0)
+                .px(8.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut App| pick(s, rev, true))
+                .child(text(when).font(k.ty.small).color(c.text_muted));
+            strip = strip.child(if s.past.one == Some(rev) { one.fill(sel_tint(k)) } else { one.hover(c.hover) });
+        }
     }
     let left = told.len().saturating_sub(FIRST + s.past.more);
     if left > 0 {
@@ -556,8 +582,18 @@ mod tests {
         assert_eq!(marked(&s).map(|d| d.src.as_str()), Some("Line ~~7~~ 8 here now"));
         pick(&mut s, 1, false);
         assert_eq!(marked(&s).map(|d| (d.removed.len(), d.added.len())), Some((0, 1)), "all of the first is new");
-        // as it was, with nothing marked
+        // while the page is being written none is put over it
+        (s.old, s.editing) = (None, true);
+        pick(&mut s, 6, false);
+        assert!(s.old.is_none() && !s.old_req.is_pending());
+        s.editing = false;
+        // left as it was, the next look starts with the changes, and one to the next version does not
         s.past.plain = true;
+        pick(&mut s, 6, false);
+        assert!(marked(&s).is_some());
+        s.past.plain = true;
+        pick(&mut s, 1, false);
+        // as it was, with nothing marked
         assert!(marked(&s).is_none());
         s.past.plain = false;
         // another page's history is not this one's

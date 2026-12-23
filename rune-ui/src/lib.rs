@@ -2095,6 +2095,8 @@ struct ShipSession {
     kshare_req: Latest<Result<(String, bool, api::KnowShares), String>>,
     /// The right pane's tab the reader picked last. None until one is: the page then decides ([`pane_now`]).
     pane: Option<rpane::Tab>,
+    /// The tab a page opened on when none was picked: whether it is a memory, its name, and the tab.
+    pane_first: std::cell::RefCell<Option<(bool, String, rpane::Tab)>>,
     /// The page whose sharing is open in full in the Page tab, and the one whose comment switches are.
     share_more: Option<String>,
     comments_more: Option<String>,
@@ -2724,6 +2726,7 @@ impl Default for ShipSession {
             kshare: None,
             kshare_req: Latest::default(),
             pane: None,
+            pane_first: std::cell::RefCell::default(),
             share_more: None,
             comments_more: None,
             outline_at: None,
@@ -14192,7 +14195,7 @@ fn go_kind(s: &mut App, name: &str, memory: bool) {
 
 /// The sentence `from` links to the open page in, kept from one frame to the next.
 fn mention_in(s: &App, from: &Page, to: &str) -> Option<(String, std::ops::Range<usize>)> {
-    type Kept = HashMap<(bool, String, u64, usize), Option<(String, std::ops::Range<usize>)>>;
+    type Kept = HashMap<(bool, String, u64), Option<(String, std::ops::Range<usize>)>>;
     thread_local! {
         static LAST: std::cell::RefCell<(String, Kept)> = std::cell::RefCell::default();
     }
@@ -14204,7 +14207,12 @@ fn mention_in(s: &App, from: &Page, to: &str) -> Option<(String, std::ops::Range
             *target = to.to_owned();
             kept.clear();
         }
-        kept.entry((s.memory, from.name.clone(), from.rev, from.body.len()))
+        // a memory has no revision of its own: it is told by its text
+        let text = {
+            use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+            BuildHasherDefault::<DefaultHasher>::default().hash_one(&from.body)
+        };
+        kept.entry((s.memory, from.name.clone(), text))
             .or_insert_with(|| mention::sentence(know_body_without_frontmatter(&from.body), &|n| n.trim_matches('/') == to, &|n| page_shown_as(s, n).title))
             .clone()
     })
@@ -14248,7 +14256,9 @@ fn links_view(s: &App, k: &Kit) -> El {
         let to = name.to_owned();
         let said = if memory { mems } else { pages }.get(name.trim_matches('/')).and_then(|q| mention_in(s, q, &p.name));
         let label = said.as_ref().map_or_else(|| shown.said(), |(words, _)| format!("{}: {words}", shown.said()));
-        let mut cell = col().w_full().min_w(0.0).py(5.0).gap(1.0).child(name_cells(&shown, k.ty.small_medium, c.text_base, mobile, k).w_full());
+        let mut cell = col().w_full().min_w(0.0).py(5.0)
+            .gap(1.0)
+            .child(row().w_full().min_w(0.0).gap(6.0).center_y().children(memory.then(|| rune::icon(&head::KNOW, 14.0).color(c.text_accent).a11y_hidden())).child(name_cells(&shown, k.ty.small_medium, c.text_base, mobile, k).grow(1.0)));
         if let Some((words, at)) = said {
             let marks = vec![Span::new(at.start, at.end).color(c.text_base).bg(sel_tint(k), 2.0)];
             cell = cell.child(text(words).font(k.ty.small).color(c.text_muted).spans(marks).wrap_anywhere());
@@ -14313,7 +14323,7 @@ fn links_view(s: &App, k: &Kit) -> El {
 
 /// Whether the right pane is on the screen: beside the page, or as the sheet over it on a phone.
 fn pane_shown(s: &App) -> bool {
-    s.inspector.is_open() || s.global.mobile_drawer == Some(MobileDrawer::Right)
+    if is_mobile_width(s.global.viewport_w) { s.global.mobile_drawer == Some(MobileDrawer::Right) } else { s.inspector.is_open() }
 }
 
 /// Whether the right pane has `tab` for what is open.
@@ -14333,7 +14343,20 @@ fn pane_has(s: &App, tab: rpane::Tab) -> bool {
 /// the links of a short one. What is open may not have it, and then it is the page's own.
 fn pane_now(s: &App) -> rpane::Tab {
     use rpane::Tab;
-    let tab = s.pane.unwrap_or_else(|| if outline_of(s).len() >= rpane::LONG { Tab::Contents } else { Tab::Links });
+    // settled once for each page, so it does not turn while one is written
+    let first = || {
+        let Some(p) = &s.open else { return Tab::Links };
+        let mut kept = s.pane_first.borrow_mut();
+        match &*kept {
+            Some((m, n, tab)) if *m == s.memory && *n == p.name => *tab,
+            _ => {
+                let tab = if outline_of(s).len() >= rpane::LONG { Tab::Contents } else { Tab::Links };
+                *kept = Some((s.memory, p.name.clone(), tab));
+                tab
+            }
+        }
+    };
+    let tab = s.pane.unwrap_or_else(first);
     if pane_has(s, tab) { tab } else { Tab::Page }
 }
 
@@ -14372,10 +14395,13 @@ fn pane_tab(s: &mut App, tab: rpane::Tab) {
         s.inspector.set_open(true);
         s.prefs.right_open = Some(true);
     }
+    // the tab in front pressed again leaves the version on screen
+    if pane_now(s) != tab {
+        s.old = None;
+    }
     s.pane = Some(tab);
     s.prefs.right_tab = tab.as_str().to_owned();
     save_prefs(s);
-    s.old = None;
     // the tab is the page's sharing. A memory's dialog left behind closes, and does not turn into the page's
     if tab == rpane::Tab::Page && s.kshare.take().is_some() {
         s.sharing = false;
@@ -14782,7 +14808,8 @@ fn pane_count(s: &App, tab: rpane::Tab) -> Option<usize> {
         rpane::Tab::Links => Some(links_out(s, p).len() + links_here(s).map_or(0, |b| b.pages.len() + b.memories.len())),
         rpane::Tab::Comments => Some(match thread_here(s) {
             Some(t) => t.list.len(),
-            None => s.comments.iter().filter(|m| m.page == p.name).count(),
+            // the held ones too: they wait for the reader
+            None => s.comments.iter().filter(|m| m.page == p.name).count() + s.page_held.get(&p.name).map_or(0, Vec::len),
         }),
         _ => None,
     }
@@ -38741,10 +38768,13 @@ mod tests {
         let long = "# A\n\n## B\n\ntext\n\n## C\n\ntext\n";
         let mut s = sample("welcome");
         let at = |s: &mut App, body: &str| {
-            s.open = Some(Page { name: "welcome".into(), kind: "md".into(), body: body.into(), rev: 1 });
+            s.open = Some(Page { name: if body == long { "long" } else { "welcome" }.into(), kind: "md".into(), body: body.into(), rev: 1 });
             pane_now(s)
         };
         assert_eq!((at(&mut s, "short"), at(&mut s, long)), (Tab::Links, Tab::Contents));
+        // it does not turn while the page is written
+        s.open.as_mut().unwrap().body = "short".into();
+        assert_eq!(pane_now(&s), Tab::Contents);
         pane_tab(&mut s, Tab::Comments);
         assert_eq!((at(&mut s, "short"), at(&mut s, long)), (Tab::Comments, Tab::Comments));
         // a page read from another ship has no list of links here, and one shared by it has no comments
