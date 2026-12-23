@@ -1564,10 +1564,11 @@ enum MobileDrawer {
 fn initial_viewport_w() -> f32 {
     #[cfg(target_arch = "wasm32")]
     {
-        if let Some(w) = web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|v| v.as_f64()) {
-            if w.is_finite() && w > 0.0 {
-                return w as f32;
-            }
+        if let Some(w) = web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|v| v.as_f64())
+            && w.is_finite()
+            && w > 0.0
+        {
+            return w as f32;
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -44821,21 +44822,23 @@ mod tests {
         let tk = kit_made(translucent_look, false);
         assert!(theme::contrast_ratio(tk.c.text_contrast, theme::composite_over(tk.c.bg_contrast, tk.c.bg_base)) >= 4.5);
         // Custom dark theme with Talon's low-contrast #2962ff default link gets lifted and harmonized.
-        let mut w = theme::Worn::default();
-        w.own = true;
-        w.mine = serde_json::json!({
-            "activeId": "teal",
-            "themes": [{
-                "id": "teal",
-                "name": "Teal",
-                "dark": true,
-                "primary": "#84EF59",
-                "secondary": "#38BDF8",
-                "tertiary": "#A78BFA",
-                "background": "#091217",
-                "surface": "#0D171C"
-            }]
-        });
+        let w = theme::Worn {
+            own: true,
+            mine: serde_json::json!({
+                "activeId": "teal",
+                "themes": [{
+                    "id": "teal",
+                    "name": "Teal",
+                    "dark": true,
+                    "primary": "#84EF59",
+                    "secondary": "#38BDF8",
+                    "tertiary": "#A78BFA",
+                    "background": "#091217",
+                    "surface": "#0D171C"
+                }]
+            }),
+            ..Default::default()
+        };
         let k = kit_made(w.look(), true);
         assert!(theme::contrast_ratio(k.c.text_accent, k.c.bg_base) >= 4.5, "custom theme link must pass 4.5:1");
         assert!(theme::contrast_ratio(k.c.text_muted, k.c.bg_base) >= 4.5, "custom theme muted text must pass 4.5:1");
