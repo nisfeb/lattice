@@ -3746,7 +3746,8 @@ pub fn lapsed(error: &str) -> bool {
     error.starts_with("401") || error.starts_with("403") || (error.starts_with("30") && error.contains("/~/login"))
 }
 
-/// Parses the optional `pruned` folder list and destination `rev` returned by `POST /page-move`.
+/// Parses the optional `pruned` folder list and unchanged destination `rev` returned by `POST /page-move`.
+/// Returns `rev` only when the ship confirms the page body was not rewritten (`unchanged: true`) and `rev > 0`.
 /// Returns an empty list and `None` rev for empty or non-JSON answers from older ships.
 pub fn parse_move_result(raw: &str) -> (Vec<String>, Option<u64>) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
@@ -3762,14 +3763,9 @@ pub fn parse_move_result(raw: &str) -> (Vec<String>, Option<u64>) {
                 .collect()
         })
         .unwrap_or_default();
-    let rev = v["rev"].as_u64().filter(|&r| r > 0);
+    let unchanged = v["unchanged"].as_bool().unwrap_or(false);
+    let rev = unchanged.then(|| v["rev"].as_u64().filter(|&r| r > 0)).flatten();
     (pruned, rev)
-}
-
-/// Parses the optional `pruned` folder list returned by `POST /page-move`.
-/// Returns an empty list for empty or non-JSON answers from older ships.
-pub fn parse_pruned(raw: &str) -> Vec<String> {
-    parse_move_result(raw).0
 }
 
 /// Comet comment policy reported by a peer for one of its published pages.
@@ -8368,8 +8364,10 @@ mod tests {
         assert!(!timed_out("SOCKS proxy: timed out connecting after 5000ms"));
         assert!(!timed_out("504: gateway timeout"));
         assert!(!timed_out("connection refused"));
-        assert_eq!(parse_move_result(r#"{"moved":1,"rev":4,"pruned":["/old/sub","old"]}"#), (vec!["old/sub".to_owned(), "old".to_owned()], Some(4)));
-        assert_eq!(parse_move_result(r#"{"moved":3,"rev":0,"pruned":[]}"#), (Vec::new(), None));
+        assert_eq!(parse_move_result(r#"{"moved":1,"rev":4,"unchanged":true,"pruned":["/old/sub","old"]}"#), (vec!["old/sub".to_owned(), "old".to_owned()], Some(4)));
+        assert_eq!(parse_move_result(r#"{"moved":1,"rev":4,"unchanged":false,"pruned":[]}"#), (Vec::new(), None));
+        assert_eq!(parse_move_result(r#"{"moved":1,"rev":4}"#), (Vec::new(), None));
+        assert_eq!(parse_move_result(r#"{"moved":3,"rev":0,"unchanged":true,"pruned":[]}"#), (Vec::new(), None));
         assert_eq!(parse_move_result("not json"), (Vec::new(), None));
     }
 
@@ -10208,11 +10206,11 @@ mod tests {
     }
 
     #[test]
-    fn parse_pruned_reads_page_move_json_and_tolerates_older_ships() {
-        assert_eq!(parse_pruned(r#"{"moved":1,"rev":2,"pruned":["old","old/sub","/extra"]}"#), vec!["old", "old/sub", "extra"]);
-        assert!(parse_pruned(r#"{"moved":1,"rev":2}"#).is_empty());
-        assert!(parse_pruned("ok").is_empty());
-        assert!(parse_pruned("").is_empty());
+    fn parse_move_result_reads_page_move_json_and_tolerates_older_ships() {
+        assert_eq!(parse_move_result(r#"{"moved":1,"rev":2,"pruned":["old","old/sub","/extra"]}"#).0, vec!["old", "old/sub", "extra"]);
+        assert!(parse_move_result(r#"{"moved":1,"rev":2}"#).0.is_empty());
+        assert!(parse_move_result("ok").0.is_empty());
+        assert!(parse_move_result("").0.is_empty());
     }
 
     #[test]

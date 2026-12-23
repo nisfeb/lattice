@@ -2219,8 +2219,13 @@ struct ShipSession {
     /// The deletes and moves made with the ship away, waiting in the order they were made.
     ops: Vec<api::QueuedOp>,
     next_sync: f64,
-    /// Suppress beacon tree/know refetch echo until this app-clock timestamp after a local delete/rename.
+    /// Pending self-generated beacon echoes to absorb after a local delete/rename, plus expiry clock.
+    op_echo_tree: u32,
+    op_echo_know: u32,
     op_echo_until: f64,
+    /// Beacon invalidations that arrived while `op_req` was in flight, deferred until `op_req` settles.
+    op_defer_tree: bool,
+    op_defer_know: bool,
     page_req: Latest<Result<Page, String>>,
     save_req: Latest<Result<Page, String>>,
     /// The read of a moved page's revision, when the tree has not said it in time (`poll`).
@@ -2634,7 +2639,11 @@ impl Default for ShipSession {
             drain_req: inturn::InTurn::default(),
             ops: Vec::new(),
             next_sync: 0.0,
+            op_echo_tree: 0,
+            op_echo_know: 0,
             op_echo_until: 0.0,
+            op_defer_tree: false,
+            op_defer_know: false,
             page_req: Latest::default(),
             save_req: Latest::default(),
             rev_req: Latest::default(),
@@ -2795,6 +2804,11 @@ impl ShipSession {
         self.beacon_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         self.watch_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         self.here_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.op_echo_tree = 0;
+        self.op_echo_know = 0;
+        self.op_echo_until = 0.0;
+        self.op_defer_tree = false;
+        self.op_defer_know = false;
         self.cancel_drawings();
     }
 }
@@ -4685,10 +4699,8 @@ fn remap_moved_views(s: &mut App, a: &str, b: &str, was_folder: bool, moved_rev:
         Some(new) if s.editing => {
             if let Some(p) = &mut s.open {
                 p.name = new.clone();
-                if new == b {
-                    if let Some(r) = moved_rev {
-                        p.rev = r;
-                    }
+                if new == b && let Some(r) = moved_rev {
+                    p.rev = r;
                 }
             }
             // its revision on the ship is no longer the one this edit began from: saves wait for the next read of the tree to say what it is unless /page-move already gave the new rev
@@ -4782,7 +4794,9 @@ fn applied(s: &mut App, op: Op) {
         Op::Renamed(a, b, shown, pruned, rev) => {
             // a page, or a folder and every page and empty subfolder under it
             let was_folder = !s.names.contains(&a);
-            for old in under(&s.names, &a) {
+            let moved_pages = under(&s.names, &a);
+            let single_page = !was_folder && moved_pages.len() == 1;
+            for old in moved_pages {
                 let new = format!("{b}{}", &old[a.len()..]);
                 if let Some(mut p) = s.cache.remove(&old) {
                     p.name = new.clone();
@@ -4837,7 +4851,7 @@ fn applied(s: &mut App, op: Op) {
             s.timed_out_moves.retain(|(f, t)| !(f == &a && t == &b));
             remap_moved_views(s, &a, &b, was_folder, rev);
             s.note = "renamed".into();
-            if !was_folder && (rev.is_some() || s.memory) && s.moved_wait.is_none() {
+            if (single_page && rev.is_some() || (!was_folder && s.memory)) && s.moved_wait.is_none() {
                 redraw_tree(s, false);
                 return;
             }
@@ -5279,16 +5293,20 @@ fn redraw_tree(s: &mut App, all: bool) {
     }
 }
 
-/// Shows the tree as it now stands: redraw immediately from local state, then
-/// read again from the ship when online.
+/// Shows the tree as it now stands: redraw immediately from local state once
+/// booted, then read again from the ship when online.
 fn refresh_tree(s: &mut App) {
-    let none_yet = s.files.is_empty();
-    redraw_tree(s, none_yet);
+    if !s.files.is_empty() {
+        redraw_tree(s, false);
+    }
     if s.conn.is_some() && s.memory {
         load_know(s);
     } else if s.conn.is_some() && s.offline.is_none() {
         load_tree(s);
     } else {
+        if s.files.is_empty() {
+            redraw_tree(s, true);
+        }
         // sample pages have no tree to wait for: what was just made is shown now
         if let Some(name) = s.land.take() {
             land_on(s, &name);
@@ -14927,13 +14945,27 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             }
         }
         let w = s.beacon_state.take(ev);
-        if w.tree && !s.op_req.is_pending() && clock >= s.op_echo_until {
-            // a moment later, so changes that come together are read once
-            s.next_sync = clock + 0.3;
-            tx.wake_after(std::time::Duration::from_millis(300));
+        if w.tree {
+            if s.op_req.is_pending() {
+                s.op_defer_tree = true;
+            } else if s.op_echo_tree > 0 && clock < s.op_echo_until {
+                s.op_echo_tree -= 1;
+            } else {
+                s.op_echo_tree = 0;
+                // a moment later, so changes that come together are read once
+                s.next_sync = clock + 0.3;
+                tx.wake_after(std::time::Duration::from_millis(300));
+            }
         }
-        if w.know && !s.op_req.is_pending() && clock >= s.op_echo_until {
-            load_know(s);
+        if w.know {
+            if s.op_req.is_pending() {
+                s.op_defer_know = true;
+            } else if s.op_echo_know > 0 && clock < s.op_echo_until {
+                s.op_echo_know -= 1;
+            } else {
+                s.op_echo_know = 0;
+                load_know(s);
+            }
         }
         if w.shared {
             load_shared(s);
@@ -14955,8 +14987,8 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     // a window nobody is at asks the ship nothing by the clock (`sync_idle`)
     // unless something waits to be sent: that is work asked for, and the read is what sends it
-    if s.conn.is_some() && !s.op_req.is_pending() && clock >= s.next_sync && (!s.global.away || !s.queue.is_empty() || !s.ops.is_empty()) {
-        if s.next_sync > 0.0 {
+    if s.conn.is_some() && clock >= s.next_sync && (!s.global.away || !s.queue.is_empty() || !s.ops.is_empty()) {
+        if s.next_sync > 0.0 && (!s.op_req.is_pending() || !s.queue.is_empty() || !s.ops.is_empty()) {
             load_tree(s);
         }
         // ponytail: the themes are asked for with the tree, a minute apart at least, so one
@@ -16182,17 +16214,22 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if let Some(r) = s.op_req.take() {
         s.granting = false;
         changed = true;
+        let defer_tree = std::mem::take(&mut s.op_defer_tree);
+        let defer_know = std::mem::take(&mut s.op_defer_know);
+        let mut absorb_tree = false;
+        let mut absorb_know = false;
         match r {
             Ok(op) => {
-                let suppress_echo = matches!(&op, Op::Deleted(_) | Op::Renamed(_, _, _, _, Some(_)))
-                    || (s.memory && matches!(&op, Op::Renamed(..)));
-                applied(s, op);
-                if suppress_echo {
-                    s.op_echo_until = clock + 1.5;
-                    if s.next_sync > 0.0 && s.next_sync < s.op_echo_until {
-                        s.next_sync = clock + SYNC_EVERY;
-                    }
+                let single_page_rename = match &op {
+                    Op::Renamed(a, _, _, _, Some(_)) if !s.memory => s.names.contains(a) && under(&s.names, a).len() == 1,
+                    _ => false,
+                };
+                if s.memory {
+                    absorb_know = matches!(&op, Op::Deleted(_) | Op::Renamed(..));
+                } else {
+                    absorb_tree = matches!(&op, Op::Deleted(_)) || single_page_rename;
                 }
+                applied(s, op);
             }
             // uploads, sharing, grants and the rest are not put by: a grant that seems to work and is refused an hour later is a surprise nobody wants
             Err(e) => {
@@ -16201,6 +16238,26 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     load_groups(s);
                 }
             }
+        }
+        if absorb_tree {
+            if !defer_tree {
+                s.op_echo_tree = s.op_echo_tree.saturating_add(1);
+                s.op_echo_until = clock + 3.0;
+            }
+            if s.next_sync > 0.0 && s.next_sync < clock + 3.0 {
+                s.next_sync = clock + SYNC_EVERY;
+            }
+        } else if defer_tree && !s.tree_req.is_pending() {
+            s.next_sync = clock + 0.3;
+            tx.wake_after(std::time::Duration::from_millis(300));
+        }
+        if absorb_know {
+            if !defer_know {
+                s.op_echo_know = s.op_echo_know.saturating_add(1);
+                s.op_echo_until = clock + 3.0;
+            }
+        } else if defer_know {
+            load_know(s);
         }
     }
     if let Some(r) = s.scad_export_req.take() {
@@ -38113,6 +38170,20 @@ mod tests {
         assert!(s.moved_wait.is_none(), "returned rev skips moved_wait");
         assert!(!s.tree_req.is_pending(), "single-page rename with rev does not force load_tree");
         assert!(s.files.contains("welcome-2"), "renamed page appears in sidebar tree immediately");
+
+        // 2c. Rename with rewritten body (rev = None) or sub-pages still refreshes tree.
+        let mut s = sample("welcome");
+        s.conn = Some(api::Conn { url: "http://127.0.0.1:9".into(), cookie: "urbauth-~zod=abc".into() });
+        s.editing = true;
+        applied(&mut s, Op::Renamed("welcome".into(), "welcome-rewritten".into(), Vec::new(), Vec::new(), None));
+        assert_eq!(s.moved_wait.as_deref(), Some("welcome-rewritten"), "rewritten body waits for tree rev");
+        assert!(s.tree_req.is_pending(), "rewritten body triggers load_tree");
+
+        let mut s = sample("welcome");
+        s.conn = Some(api::Conn { url: "http://127.0.0.1:9".into(), cookie: "urbauth-~zod=abc".into() });
+        s.names.push("welcome/child".into());
+        applied(&mut s, Op::Renamed("welcome".into(), "welcome-parent".into(), Vec::new(), Vec::new(), Some(5)));
+        assert!(s.tree_req.is_pending(), "page with children still refreshes tree for child revs");
 
         // 3. Closing an inactive background tab does not force exiting Edit mode on the active tab.
         let mut s = sample("welcome");

@@ -4866,16 +4866,20 @@
           ['rewritten' (pairs:enjs:format ~[['pages' (numb:enjs:format 0)] ['memories' (numb:enjs:format 0)]])]
       ==
     =/  dacts=(list [pax=path name=@t])  (dname-pairs-of args (pax-of u.to))
-    ;<  r=(each [moved=@ud pruned=(list path) rpg=@ud rkn=@ud] [code=@ud msg=@t])  bind:m
+    ;<  r=(each [moved=@ud pruned=(list path) rpg=@ud rkn=@ud src=(unit @t)] [code=@ud msg=@t])  bind:m
       (fs-move-ex u.from u.to dacts & &)
     ?:  ?=(%| -.r)  (send-err eyre-id code.p.r msg.p.r)
     ::  and the moved page's rev where it landed (0 for a folder): an
-    ::  editor showing it saves from that rev now, not the source's
+    ::  editor showing it saves from that rev now, not the source's.
+    ::  `unchanged` is true only for a single-page move whose body was not
+    ::  rewritten, so the client knows its cached body matches the ship.
     ;<  ph=[rev=@ud src=(unit @t)]  bind:m  (page-head (pax-of u.to))
+    =/  unchanged=?  &(?=(^ src.p.r) =(src.ph src.p.r))
     %+  send-json  eyre-id
     %-  pairs:enjs:format
     :~  ['moved' (numb:enjs:format moved.p.r)]
         ['rev' (numb:enjs:format rev.ph)]
+        ['unchanged' b+unchanged]
         ['pruned' a+(turn pruned.p.r |=(g=path s+(crip (pax-str g))))]
         ['rewritten' (pairs:enjs:format ~[['pages' (numb:enjs:format rpg.p.r)] ['memories' (numb:enjs:format rkn.p.r)]])]
     ==
@@ -10629,7 +10633,7 @@
     ::  this same delete, done already: the page is gone and what it left
     ::  stays (+page-gone-kept). +page-del-run refuses one, so this is
     ::  two of them at once.
-    ?^  (page-gone-kept ball.dv lex)  (pure:m ~)
+    ?^  (page-gone-kept ball.dv lex)  (move-grants-in %page pax.act ~ &)
     ?.  &((~(has by fils) %code) |(lex ?=(^ dir.ball.dv)))
       $(act [%del pax.act])
     ::  the name is left a folder that was a page: noted first, so a
@@ -10646,7 +10650,6 @@
     ;<  ix=pub-index:lp  bind:m  (read-pub-index (rf root /pub %index))
     ;<  ~  bind:m
       ?:  (~(has by ix) key)  (apply-pub root now [%del-page (spat key)])
-      ?.  is-pub  (pure:m ~)
       =/  or=(unit vrail:lp)  (key-to-rail:lp /pub/vault key)
       ?~  or  (pure:m ~)
       ;<  vx=?  bind:m  (peek-exists:fio (rf up pax.u.or nom.u.or))
@@ -12544,8 +12547,15 @@
   ;<  up=@ud  bind:m  nexus-up
   ;<  dv=view:nexus  bind:m  (peek:fio (rv up (weld /page from)) ~)
   ?.  ?=([%ball *] dv)  (pure:m ~)
+  ::  abort without modifying anything if children, links, or folder shares/grants
+  ::  arrived between caller peek and writer execution; caller falls back to multi-page
+  ?^  dir.ball.dv  (pure:m ~)
+  ;<  lex=?  bind:m  (peek-exists:fio (rv up (weld /links from)))
+  ?:  lex  (pure:m ~)
   =/  pf  (ball-fils ball.dv ~)
   ?.  (~(has by pf) %code)  (pure:m ~)
+  ?.  ?=(%private (fils-dshare pf))  (pure:m ~)
+  ?^  (fils-grants pf)  (pure:m ~)
   =/  code=@t  (fils-code pf)
   =/  own=(unit share-mode:le)  (fils-own-share pf)
   =/  dn=(unit @t)  (fils-dname pf)
@@ -12648,22 +12658,29 @@
   =/  m  (fiber:fiber:nexus ,(unit @ud))
   ^-  form:m
   ;<  now=@da  bind:m  bowl-now
-  ;<  res=(unit [moved=@ud pruned=(list path) rpg=@ud rkn=@ud])  bind:m
+  ;<  res=(unit [moved=@ud pruned=(list path) rpg=@ud rkn=@ud src=(unit @t)])  bind:m
     (move-pages-in from to now & ~ | |)
-  (pure:m (bind res |=(r=[moved=@ud pruned=(list path) rpg=@ud rkn=@ud] moved.r)))
+  (pure:m (bind res |=(r=[moved=@ud pruned=(list path) rpg=@ud rkn=@ud src=(unit @t)] moved.r)))
 ::  +move-pages-in: fast single-page atomic move (%move-single) or multi-page
 ::  move with per-page %move-make followed by one atomic %move-finish.
 ++  move-pages-in
   |=  $:  from=path  to=path  now=@da  resuming=?
           dacts=(list [pax=path name=@t])  prune=?  rewrite=?
       ==
-  =/  m  (fiber:fiber:nexus ,(unit [moved=@ud pruned=(list path) rpg=@ud rkn=@ud]))
+  =/  m  (fiber:fiber:nexus ,(unit [moved=@ud pruned=(list path) rpg=@ud rkn=@ud src=(unit @t)]))
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
+  ::  guard with /move-job before peeking source so concurrent saves into `from`
+  ::  are refused and reloads recover cleanly on both single-page and multi-page paths
+  ;<  ~  bind:m  (move-job-set `[from to now])
   =/  sdir=path  (weld /page from)
+  =/  try-single=?  !resuming
+  |-  ^-  form:m
   ;<  dv=view:nexus  bind:m  (peek:fio (rv up sdir) ~)
   ;<  lv=view:nexus  bind:m  (peek:fio (rv up (weld /links from)) ~)
-  ?.  |(?=([%ball *] dv) ?=([%ball *] lv))  (pure:m ~)
+  ?.  |(?=([%ball *] dv) ?=([%ball *] lv))
+    ;<  ~  bind:m  (move-job-clear [from to now])
+    (pure:m ~)
   =/  bl=ball:tarball
     =/  pb=ball:tarball  ?:(?=([%ball *] dv) ball.dv *ball:tarball)
     ?.  ?=([%ball *] lv)  pb
@@ -12694,8 +12711,10 @@
     ?.  rewrite  ~
     `(scot %uv (sham [from to now]))
   ::  Fast path: a single plain page moves atomically inside one writer poke
-  ::  with one +writer-sync, one /beacon/rev bump, and no /move-job churn.
-  ?:  ?&  !resuming
+  ::  with one +writer-sync and one /beacon/rev bump. If a child, link, or
+  ::  folder share/grant arrived before the writer ran, %move-single aborts
+  ::  leaving `sdir` intact and we fall through to the multi-page loop.
+  ?:  ?&  try-single
           !(isl ~)
           =(~ dirs)
           =(~[`path`~] rels)
@@ -12703,18 +12722,25 @@
           =(~ ducts)
           =(~ gdirs)
       ==
+    =/  orig=@t  (fils-code (ball-fils bl ~))
     ;<  ~  bind:m  (poke-eval [%move-single from to dacts prune rid])
     ;<  ~  bind:m  writer-sync
+    ;<  still=?  bind:m  (peek-exists:fio (rv up sdir))
+    ?:  still
+      $(try-single |)
+    ;<  landed=?  bind:m  (peek-exists:fio (rv up (weld /page to)))
+    ?.  landed
+      ;<  ~  bind:m  (move-job-clear [from to now])
+      (pure:m ~)
+    ;<  ~  bind:m  (move-job-clear [from to now])
     ;<  gone=(list path)  bind:m
       ?.  &(prune ?=(^ (move-husks:ls from to)))  (pure:(fiber:fiber:nexus ,(list path)) ~)
       (read-pruned-husks up from to)
     ;<  [rpg=@ud rkn=@ud]  bind:m
       ?~  rid  (pure:(fiber:fiber:nexus ,[@ud @ud]) [0 0])
       (read-rewrite-res up u.rid)
-    (pure:m `[1 gone rpg rkn])
-  ::  Multi-page / folder / link / resumed move: guard with /move-job so
-  ::  concurrent saves into the source are refused and reloads finish it.
-  ;<  ~  bind:m  (move-job-set `[from to now])
+    (pure:m `[1 gone rpg rkn `orig])
+  ::  Multi-page / folder / link / resumed move.
   ;<  sb=path  bind:m  self-base
   ;<  ugv=(unit view:nexus)  bind:m  (peek-soft:fio [%& %| (weld sb /ug)] ~)
   =/  ug=(unit ball:tarball)  ?:(?=([~ %ball *] ugv) `ball.u.ugv ~)
@@ -12774,17 +12800,14 @@
     ;<  ~  bind:m
       %-  poke-eval
       [%move-finish from to seen gdirs pre dacts prune rid]
-    ;<  job=(unit [from=path to=path at=@da])  bind:m  move-job-at
-    ;<  ~  bind:m
-      ?.  =(job `[from to now])  (pure:(fiber:fiber:nexus ,~) ~)
-      (move-job-set ~)
+    ;<  ~  bind:m  (move-job-clear [from to now])
     ;<  gone=(list path)  bind:m
       ?.  &(prune ?=(^ (move-husks:ls from to)))  (pure:(fiber:fiber:nexus ,(list path)) ~)
       (read-pruned-husks up from to)
     ;<  [rpg=@ud rkn=@ud]  bind:m
       ?~  rid  (pure:(fiber:fiber:nexus ,[@ud @ud]) [0 0])
       (read-rewrite-res up u.rid)
-    (pure:m `[count gone rpg rkn])
+    (pure:m `[count gone rpg rkn ~])
   =/  pf  (ball-fils bl i.rels)
   =/  code=@t  (fils-code pf)
   =/  own=(unit share-mode:le)  (fils-own-share pf)
@@ -13129,14 +13152,21 @@
   ::  noted, and a reload mid-way finishes it as the writer starts
   =/  big=?  (gth (lent rels) 1)
   ;<  ~  bind:m  ?.(big (pure:m ~) (job-set `[%del pax]))
-  ::  unpublish FIRST when published or shared: the vault copy at urb://<name>
-  ::  (and its /pub/index entry) is world-readable and otherwise outlives the
-  ::  page forever. Skip on private pages with no /pub/index rows so deletes
-  ::  never trigger a bogus +refuse /faults.json write.
+  ::  unpublish FIRST when published, indexed, or present in /pub/vault: the
+  ::  vault copy at urb://<name> (and its /pub/index entry) is world-readable
+  ::  and otherwise outlives the page forever. Skip when none exist so private
+  ::  deletes never trigger a bogus +refuse /faults.json write.
   =/  pkey=path  (pub-path (crip (pax-str pax)))
   ;<  ix=pub-index:lp  bind:m  (read-pub-index (rf root /pub %index))
   ;<  ~  bind:m
-    ?.  |(has-pub (pub-index-hits ix pkey))  (pure:m ~)
+    ?:  |(has-pub (pub-index-hits ix pkey))
+      (apply-pub root now [%del-page (spat pkey)])
+    ;<  vdir=?  bind:m  (peek-exists:fio (rv up (weld /pub/vault pkey)))
+    ?:  vdir  (apply-pub root now [%del-page (spat pkey)])
+    =/  or=(unit vrail:lp)  (key-to-rail:lp /pub/vault pkey)
+    ?~  or  (pure:m ~)
+    ;<  vx=?  bind:m  (peek-exists:fio (rf up pax.u.or nom.u.or))
+    ?.  vx  (pure:m ~)
     (apply-pub root now [%del-page (spat pkey)])
   ::  cull tombs the CURRENT revision but leaves every stored %firm one.
   ::  Drop them first, for every page under the deleted path.
@@ -13256,6 +13286,13 @@
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
   (put-file move-job-road [/ %noun] job)
+++  move-job-clear
+  |=  expected=[from=path to=path at=@da]
+  =/  m  (fiber:fiber:nexus ,~)
+  ^-  form:m
+  ;<  job=(unit [from=path to=path at=@da])  bind:m  move-job-at
+  ?.  =(job `expected)  (pure:m ~)
+  (move-job-set ~)
 ::  +move-resume-arm: as the writer starts, a /move-job note still fresh
 ::  (+move-resumes:ls) is a move whose request the reload ended, its copy
 ::  half made beside its source. It is finished in a fiber of its own
@@ -13861,7 +13898,8 @@
   ;<  ~  bind:m  (put-file (rf up / %'tree-job') [/ %noun] job)
   ?^  job  (pure:m ~)
   (put-file (rf up / %'tree-job-tries') [/ %ud] 0)
-::  +tree-jobs: the whole-tree actions, the ones +job-set records
+::  +tree-jobs: the whole-tree actions (+job-set records most; %move-finish is
+::  listed so +poke-eval drains it before returning)
 ++  tree-jobs
   |=  act=eval-action:le
   ^-  ?
@@ -15401,7 +15439,7 @@
 ::  in the same writer finalization step.
 ++  fs-move-ex
   |=  [from=@t to=@t dacts=(list [pax=path name=@t]) prune=? rewrite=?]
-  =/  m  (fiber:fiber:nexus ,(each [moved=@ud pruned=(list path) rpg=@ud rkn=@ud] [code=@ud msg=@t]))
+  =/  m  (fiber:fiber:nexus ,(each [moved=@ud pruned=(list path) rpg=@ud rkn=@ud src=(unit @t)] [code=@ud msg=@t]))
   ^-  form:m
   ;<  up=@ud  bind:m  nexus-up
   ?.  &((valid-name from) (valid-name to))  (pure:m |+[400 'bad name'])
@@ -15413,9 +15451,9 @@
   ;<  job=(unit [from=path to=path at=@da])  bind:m  move-job-at
   ;<  now=@da  bind:m  bowl-now
   ?:  (move-resumes:ls job pf pt now move-job-ttl)
-    ;<  r=(unit [moved=@ud pruned=(list path) rpg=@ud rkn=@ud])  bind:m
+    ;<  r=(unit [moved=@ud pruned=(list path) rpg=@ud rkn=@ud src=(unit @t)])  bind:m
       (move-pages-in pf pt now & dacts prune rewrite)
-    (pure:m &+(fall r [0 ~ 0 0]))
+    (pure:m &+(fall r [0 ~ 0 0 ~]))
   ::  never clobber: a page dir or folder at /page/<pt>, or a link at /links/<pt>
   =/  dbase=path  (weld /page pt)
   ;<  ddr=?  bind:m  (peek-exists:fio (rv up dbase))
@@ -15424,45 +15462,12 @@
   ?:  dlk  (pure:m |+[409 'destination exists'])
   ;<  la=(unit path)  bind:m  (link-above pt)
   ?^  la  (pure:m |+[409 (link-above-msg u.la)])
-  ;<  r=(unit [moved=@ud pruned=(list path) rpg=@ud rkn=@ud])  bind:m
+  ;<  r=(unit [moved=@ud pruned=(list path) rpg=@ud rkn=@ud src=(unit @t)])  bind:m
     (move-pages-in pf pt now | dacts prune rewrite)
   ?~  r  (pure:m |+[404 'no such page or folder'])
   (pure:m &+u.r)
-::  +fs-move: move/rename a page or a folder subtree, answering how many
-::  pages moved. Thin wrapper over +fs-move-ex.
-++  fs-move
-  |=  [from=@t to=@t]
-  =/  m  (fiber:fiber:nexus ,(each @ud [code=@ud msg=@t]))
-  ^-  form:m
-  ;<  r=(each [moved=@ud pruned=(list path) rpg=@ud rkn=@ud] [code=@ud msg=@t])  bind:m
-    (fs-move-ex from to ~ | |)
-  ?:  ?=(%| -.r)  (pure:m |+p.r)
-  (pure:m &+moved.p.r)
-::  +prune-husks: after a move that put a whole path under a new one
-::  (+move-husks:ls), delete each folder above the source that it left an
-::  empty shell, from the deepest up, stopping at the first that still
-::  holds something. Answers the ones deleted. Only POST /page-move asks:
-::  a mount's rename (the lick %page-move) keeps what a file system keeps.
-::  The check and the delete are one writer step (%prune-husks), so no
-::  save into the source lands between them. The writer is drained
-::  before the folders are read again to tell which went.
-++  prune-husks
-  |=  [pf=path pt=path]
-  =/  m  (fiber:fiber:nexus ,(list path))
-  ^-  form:m
-  =/  todo=(list path)  (move-husks:ls pf pt)
-  ?:  =(~ todo)  (pure:m ~)
-  ;<  up=@ud  bind:m  nexus-up
-  ;<  ~  bind:m  (poke-eval [%prune-husks pf pt])
-  ;<  ~  bind:m  writer-sync
-  =|  done=(list path)
-  |-  ^-  form:m
-  ?~  todo  (pure:m (flop done))
-  ;<  ex=?  bind:m  (peek-exists:fio (rv up (weld /page i.todo)))
-  ?:  ex  (pure:m (flop done))
-  $(todo t.todo, done [i.todo done])
-::  +prune-husks-in: %prune-husks, in the writer: +prune-husks's check
-::  and delete of each folder, as one step
+::  +prune-husks-in: %prune-husks, in the writer: check and delete each empty
+::  source folder above `pf`, deepest up, as one writer step.
 ++  prune-husks-in
   |=  [root=@ud now=@da pf=path pt=path]
   =/  m  (fiber:fiber:nexus ,~)
@@ -15550,7 +15555,7 @@
     =/  to=(unit @t)    (~(get by q) 'to')
     ?~  from  (pure:m [400 'missing from'])
     ?~  to    (pure:m [400 'missing to'])
-    ;<  r=(each [moved=@ud pruned=(list ^path) rpg=@ud rkn=@ud] [code=@ud msg=@t])  bind:m
+    ;<  r=(each [moved=@ud pruned=(list ^path) rpg=@ud rkn=@ud src=(unit @t)] [code=@ud msg=@t])  bind:m
       (fs-move-ex u.from u.to ~ | &)
     ?:  ?=(%| -.r)  (pure:m p.r)
     %-  pure:m
@@ -15564,18 +15569,6 @@
 ::  +prose-link-builders: page builders whose body is prose where incoming
 ::  wikilinks and internal /apps/lattice/app?name= links are rewritten on move.
 ++  prose-link-builders  ^~(^-((set @tas) (sy `(list @tas)`~[%md %gmi %html %text])))
-::  +rewrite-moved-links: ask /main.sig to atomically rewrite incoming links
-::  after a move from `from` to `to`, answering `[pages memories]` updated.
-++  rewrite-moved-links
-  |=  [from=path to=path]
-  =/  m  (fiber:fiber:nexus ,[pages=@ud memories=@ud])
-  ^-  form:m
-  ;<  up=@ud  bind:m  nexus-up
-  ;<  now=@da  bind:m  bowl-now
-  =/  rid=@ta  (scot %uv (sham [from to now]))
-  ;<  ~  bind:m  (poke-eval [%rewrite-links rid from to])
-  ;<  ~  bind:m  writer-sync
-  (read-rewrite-res up rid)
 ::  +link-matches-prefix: true if normalized link target `tgt` equals `fstr`
 ::  or sits under `fsl` (`from/`).
 ++  link-matches-prefix
@@ -17483,15 +17476,6 @@
   =/  ug=(unit ball:tarball)  ?:(?=([~ %ball *] vw) `ball.u.vw ~)
   ;<  changed=?  bind:m  (move-grants-rewrite-with sb sk from to own ug)
   (pure:m [changed sb ug])
-::  +move-grants-rewrite: rewrite every usergroup weir road on `from` (or
-::  under it when own is |) to `to`, or drop it when `to` is ~. Also keeps
-::  /code-named.json aligned for page moves and deletes.
-++  move-grants-rewrite
-  |=  [sk=share-kind:ls from=path to=(unit path) own=?]
-  =/  m  (fiber:fiber:nexus ,~)
-  ^-  form:m
-  ;<  *  bind:m  (move-grants-rewrite-ex sk from to own)
-  (pure:m ~)
 ::  +move-grants-in: grants follow a page or drop on delete, notifying
 ::  recipients of any resulting revoke or move. When deleting and no group
 ::  weir references `from`, skips +holds-now completely.
