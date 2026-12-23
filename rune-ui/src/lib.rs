@@ -6834,10 +6834,7 @@ fn writer_on_paste(s: &mut App, path: &writer::BlockPath, content: &rune::Clipbo
         return true;
     }
     let plain = content.text();
-    if (plain.contains('\n') || plain.contains('\r')) && writer_paste_text(s, plain) {
-        return true;
-    }
-    false
+    (plain.contains('\n') || plain.contains('\r')) && writer_paste_text(s, plain)
 }
 
 /// Applies a mutation to the active Writer document, saves via minimal-diff
