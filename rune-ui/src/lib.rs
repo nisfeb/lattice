@@ -3913,6 +3913,10 @@ fn kept_open(turned: &std::collections::BTreeSet<String>, memory: bool, id: &str
 /// a read of the tree can be partial, and a shared one comes later than the pages.
 fn note_folds(s: &mut App) -> bool {
     fn walk(m: &Files, at: Option<&str>, memory: bool, turned: &mut std::collections::BTreeSet<String>) -> bool {
+        // a filter opens the folders over its matches for as long as it is there
+        if m.is_filtering() {
+            return false;
+        }
         let mut changed = false;
         for id in m.children(at).filter(|id| m.has_children(id)) {
             changed |= if m.is_expanded(id) == starts_open(memory, id) {
@@ -3925,10 +3929,6 @@ fn note_folds(s: &mut App) -> bool {
             changed |= walk(m, Some(id), memory, turned);
         }
         changed
-    }
-    // a filter opens the folders over its matches for as long as it is there
-    if !s.query.text.trim().is_empty() {
-        return false;
     }
     let sess = &mut s.session;
     let (pages, knows) = if sess.memory { (&sess.other.0, &sess.files) } else { (&sess.files, &sess.other.0) };
@@ -18998,8 +18998,8 @@ fn switcher(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .w_full();
     let mut rows = col().key("jump-rows").w_full().gap(2.0);
     for (i, (name, line)) in hits.iter().enumerate() {
-        // a memory goes by its key, whose last part is its name
-        let shown = if s.memory { names::shown(name, &HashMap::new(), None, 0) } else { page_shown_as(s, name) };
+        // a memory goes by its whole key
+        let shown = if s.memory { names::Shown { title: name.clone(), folder: String::new() } } else { page_shown_as(s, name) };
         let kind = s.files.get(name.as_str()).and_then(|n| n.data.as_ref()).map_or("md", |d| d.kind.as_str());
         let (ic, ic_col) = if s.memory { (&head::KNOW, k.c.text_accent) } else { head::kind_icon_color(kind) };
         let pick = name.clone();
@@ -36550,7 +36550,8 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     } else {
         // a long name gives way to what stands beside it, cut short with its whole self on hover
         let name = text(title.to_owned()).key("title").font(k.ty.ui_medium).color(k.c.text_base).truncate();
-        row().min_w(0.0).shrink().px(6.0).center_y().child(name.min_w(0.0).shrink().help_when_truncated(title.to_owned()))
+        let whole = named.as_ref().map_or_else(|| title.to_owned(), names::Shown::said);
+        row().min_w(0.0).shrink().px(6.0).center_y().child(name.min_w(0.0).shrink().label(whole.clone()).help(whole))
     };
     let mobile = is_mobile_width(s.global.viewport_w);
     let can_back = s.trail_at > 0;
@@ -46569,6 +46570,13 @@ mod tests {
         assert!(note_folds(&mut s));
         assert!(s.prefs.know_turned.contains("work") && s.prefs.pages_turned.is_empty());
         assert!(read(&s.prefs, true, &Files::default(), &all).is_expanded("work"));
+        // a tag picked opens and shuts folders by its matches, which nobody asked to keep
+        s.know_tag = Some("core".into());
+        s.know_meta.insert("garden/list".into(), (vec!["core".into()], String::new()));
+        refilter(&mut s);
+        assert!(s.files.is_filtering() && !note_folds(&mut s));
+        flip(&mut s);
+        assert!(!note_folds(&mut s), "nor from the other half");
 
         // what other ships shared: the ship's folder starts open, a folder shared whole starts shut
         assert!(starts_open(false, swm::ROOT) && starts_open(false, &swm::host_id("~zod")) && !starts_open(false, " shared/~zod//x/page/a/dir-index"));

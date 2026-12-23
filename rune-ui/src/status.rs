@@ -85,7 +85,6 @@ pub fn humanize_note(raw: &str) -> String {
     }
     // a refusal in the ship's own words is said without its number
     match body {
-        Some((_, "")) => "Your node refused that.".to_owned(),
         Some((_, b)) if b.starts_with('<') => "Your node refused that.".to_owned(),
         Some(("", b)) => b.to_owned(),
         Some((lead, b)) => format!("{lead}: {b}"),
@@ -113,8 +112,9 @@ fn no_answer(lower: &str) -> Option<&'static str> {
 fn after_code(raw: &str) -> Option<(&str, &str)> {
     let mut at = 0;
     for part in raw.split(": ").take(3) {
-        if part.len() == 3 && part.starts_with(['4', '5']) && part.bytes().all(|b| b.is_ascii_digit()) {
-            return Some((raw[..at].trim_end_matches(": "), raw[(at + 5).min(raw.len())..].trim()));
+        // words follow a status: `pages: 412` is a count
+        if part.len() == 3 && part.starts_with(['4', '5']) && part.bytes().all(|b| b.is_ascii_digit()) && raw[at + 3..].starts_with(": ") {
+            return Some((raw[..at].trim_end_matches(": "), raw[at + 5..].trim()));
         }
         at += part.len() + 2;
     }
@@ -205,6 +205,7 @@ mod tests {
         assert_eq!(humanize_note("not done: 409: page exists"), "That name is already taken.");
         assert_eq!(humanize_note("not done: 409: destination exists"), "That name is already taken.");
         assert_eq!(humanize_note("uploaded 409 pages"), "uploaded 409 pages");
+        assert_eq!(humanize_note("pages: 412"), "pages: 412");
         assert_eq!(humanize_note("not done: 400: bad name"), "not done: bad name");
         assert_eq!(humanize_note("not done: 500: no"), "Your node returned an error. Try again in a moment.");
         assert_eq!(humanize_note("comments: 403: <html>no</html>"), "Permission denied by your node.");
