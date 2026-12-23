@@ -12495,7 +12495,7 @@ fn links_view(s: &App, k: &Kit, back: bool) -> El {
     };
     // one tab for the links that come here and one for those that go out, as on the web
     let list = if back {
-        let mut here = col().key("links-here").w_full().gap(2.0).child(text("Links here").font(k.ty.small_medium).color(c.text_muted));
+        let mut here = col().key("links-here").w_full().gap(2.0);
         match s.back.as_ref().filter(|(m, n, _)| *m == s.memory && *n == p.name) {
             Some((_, _, set)) if set.pages.is_empty() && set.memories.is_empty() => {
                 here = here.child(text("Nothing links here yet.").font(k.ty.small).color(c.text_faint));
@@ -12515,7 +12515,7 @@ fn links_view(s: &App, k: &Kit, back: bool) -> El {
         }
         here
     } else {
-        let mut out = col().key("links-out").w_full().gap(2.0).child(text("Links out").font(k.ty.small_medium).color(c.text_muted));
+        let mut out = col().key("links-out").w_full().gap(2.0);
         if p.kind == "fodt" {
             let empty = Vec::new();
             let hrefs = s.writer.as_ref().filter(|v| v.name == p.name).map_or(&empty, |v| &v.links);
@@ -12838,23 +12838,18 @@ fn know_details_view(s: &App, k: &Kit) -> El {
     };
     let updated = Rev::format_when(&updated_raw);
     let mut rows = col().key("know-details").w_full().padding(12.0).gap(10.0);
-    let mut header = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .justify_between()
-        .child(text("Details").font(k.ty.ui_medium).color(c.text_base));
     if s.memory && s.remote.is_none() && s.conn.is_some() {
-        header = header.child(
-            Button::new("Share")
-                .control_size(ControlSize::Small)
-                .variant(ButtonVariant::Ghost)
-                .on_press(open_share)
-                .build(k)
-                .key("know-details-share"),
+        rows = rows.child(
+            row().w_full().justify_end().child(
+                Button::new("Share")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(open_share)
+                    .build(k)
+                    .key("know-details-share"),
+            ),
         );
     }
-    rows = rows.child(header);
     let mut entries: Vec<(String, String, String)> = Vec::new();
     let mut push = |key: &str, label: &str, val: String| {
         if !val.trim().is_empty() {
@@ -12930,15 +12925,104 @@ fn right_pane(s: &App, k: &Kit) -> El {
             || t == rpane::Tab::Hist
             || (thread && t == rpane::Tab::Comments)
     };
+    let is_mem = is_memory_doc(s);
     let now = if tab_ok(s.pane) { s.pane } else { rpane::Tab::Hist };
-    let mut tabs = row().key("rtabs").role("tablist").label("Right pane").w_full().gap(4.0).px(8.0).pt(8.0);
+    let mut tabs = row().key("rtabs").role("tablist").label("Right pane").w_full().gap(4.0).px(8.0).pt(8.0).pb(6.0);
     // the tabs in the web client's order, each by the key its button in the header had
     for (what, key, name, icon) in rpane::TABS.iter().copied().filter(|t| tab_ok(t.0)) {
-        let label = if what == rpane::Tab::Page && (mem || remote_mem) { "Details" } else { name };
-        tabs = tabs.child(IconButton::new(icon).control_size(ControlSize::Large).variant(if what == now { IconButtonVariant::Neutral } else { IconButtonVariant::GhostMuted }).help(label).on_press(move |s: &mut App| pane_tab(s, what)).build(k).key(key));
+        let label = if what == rpane::Tab::Page && is_mem { "Details" } else { name };
+        let active = what == now;
+        let mut tab_btn = el()
+            .key(key)
+            .role("tab")
+            .label(label.to_owned())
+            .help(label.to_owned())
+            .size(30.0, 28.0)
+            .center()
+            .radius(k.radius.sm)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut App| pane_tab(s, what))
+            .child(rune::icon(icon, 16.0).color(if active { k.c.text_accent } else { k.c.icon_muted }).a11y_hidden());
+        if active {
+            tab_btn = tab_btn.fill(sel_tint(k)).border(1.0, sel_border(k));
+        } else {
+            tab_btn = tab_btn.hover(k.c.hover);
+        }
+        tabs = tabs.child(tab_btn);
+    }
+    let (tab_title, tab_count): (&str, Option<usize>) = match now {
+        rpane::Tab::Page => (if is_mem { "Details" } else { "Sharing" }, None),
+        rpane::Tab::Out => {
+            let n = s.open.as_ref().map(|p| {
+                if p.kind == "fodt" {
+                    s.writer.as_ref().filter(|v| v.name == p.name).map_or(0, |v| v.links.iter().filter(|h| writer::safe_href(h)).count())
+                } else if p.kind == "md" {
+                    md::links(&p.body).len()
+                } else {
+                    0
+                }
+            });
+            ("Outgoing links", n)
+        }
+        rpane::Tab::Back => {
+            let n = s.open.as_ref().and_then(|p| {
+                s.back
+                    .as_ref()
+                    .filter(|(m, name, _)| *m == s.memory && *name == p.name)
+                    .map(|(_, _, set)| set.pages.len() + set.memories.len())
+            });
+            ("Backlinks", n)
+        }
+        rpane::Tab::Outline => {
+            let n = s
+                .open
+                .as_ref()
+                .filter(|p| matches!(p.kind.as_str(), "md" | "gmi" | "fodt" | "fods"))
+                .map(|_| outline_of(s).len());
+            ("Outline", n)
+        }
+        rpane::Tab::Comments => {
+            let n = if let Some(t) = thread_here(s) {
+                Some(t.list.len())
+            } else {
+                s.open.as_ref().map(|p| {
+                    s.comments.iter().filter(|m| m.page == p.name).count()
+                        + s.page_held.get(&p.name).map_or(0, Vec::len)
+                })
+            };
+            ("Comments", n)
+        }
+        rpane::Tab::Hist => {
+            let n = s.open.as_ref().and_then(|p| {
+                s.revs.as_ref().filter(|(name, _)| *name == p.name).map(|(_, revs)| revs.len())
+            });
+            ("History", n)
+        }
+    };
+    let mut head = row()
+        .key("rpane-head")
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .gap(6.0)
+        .center_y()
+        .justify_between()
+        .border_sides([1.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(text(tab_title).font(k.ty.small_medium).color(k.c.text_base));
+    if let Some(n) = tab_count {
+        head = head.child(
+            text(n.to_string())
+                .key("rpane-count")
+                .font(k.ty.text_xsmall_medium)
+                .color(k.c.text_muted)
+                .px(6.0)
+                .py(1.0)
+                .radius(999.0)
+                .fill(k.c.layer_02),
+        );
     }
     let body = match now {
-        rpane::Tab::Page if is_memory_doc(s) => know_details_view(s, k),
+        rpane::Tab::Page if is_mem => know_details_view(s, k),
         rpane::Tab::Page => match share_body(s, k) {
             Some((_, body)) => {
                 let mut page_col = col().w_full().padding(12.0).gap(10.0);
@@ -12986,7 +13070,7 @@ fn right_pane(s: &App, k: &Kit) -> El {
         rpane::Tab::Comments => comments_view(s, k),
         rpane::Tab::Hist => history_view(s, k),
     };
-    col().key("rpane").w_full().h_full().min_h(0.0).child(tabs).child(col().w_full().grow(1.0).min_h(0.0).child(body))
+    col().key("rpane").w_full().h_full().min_h(0.0).child(tabs).child(head).child(col().w_full().grow(1.0).min_h(0.0).child(body))
 }
 
 /// Reads the open page's revisions when the history pane is showing.
@@ -13558,6 +13642,10 @@ fn start_edit(s: &mut App) {
     s.edit.set_caret(0);
     s.edit.focused = true;
     s.rich = false;
+    if is_mobile_width(s.global.viewport_w) {
+        s.preview = false;
+        s.scad_preview = false;
+    }
     // vim starts each edit in normal mode, on a character
     vim_start(s);
     sync_preview(s);
@@ -13775,10 +13863,18 @@ fn close_rich_link(s: &mut App) {
 /// The rich editor's formatting bar.
 fn format_bar(s: &App, k: &Kit) -> El {
     let e = &s.edit;
+    let mobile = is_mobile_width(s.global.viewport_w);
     let b = |key: &str, label: &str, on: bool, f: fn(&mut App)| {
-        Button::new(label)
-            .control_size(ControlSize::Small)
-            .variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+        let mut item = row()
+            .key(format!("fmt-{key}"))
+            .role("button")
+            .label(label.to_owned())
+            .h(if mobile { 36.0 } else { 26.0 })
+            .min_w(if mobile { 36.0 } else { 0.0 })
+            .px(if mobile { 10.0 } else { 8.0 })
+            .center()
+            .radius(k.radius.sm)
+            .cursor(rune::Cursor::Pointer)
             // a press takes focus from the field: hand it back, so typing goes on
             .on_press_tx(move |s: &mut App, tx| {
                 f(s);
@@ -13787,17 +13883,21 @@ fn format_bar(s: &App, k: &Kit) -> El {
                     tx.focus_when_shown(FIELD, false);
                 }
             })
-            .build(k)
-            .key(format!("fmt-{key}"))
+            .child(text(label.to_owned()).font(if on { k.ty.small_medium } else { k.ty.small }).color(if on { k.c.text_accent } else { k.c.text_base }));
+        if on {
+            item = item.fill(sel_tint(k)).border(1.0, sel_border(k));
+        } else {
+            item = item.border(1.0, rune::Color::TRANSPARENT).hover(k.c.hover);
+        }
+        item
     };
+    let sep = || el().w(1.0).h(if mobile { 20.0 } else { 16.0 }).mx(3.0).fill(k.c.border_weak);
     let blk = e.current_block();
     let h_level = cur_heading_level(e);
-    row()
+    let mut bar = row()
         .key("format")
-        .w_full()
-        .gap(4.0)
+        .gap(3.0)
         .center_y()
-        .flex_wrap()
         .child(b("bold", "B", e.has_mark(&Mark::Bold), |s| {
             close_rich_link(s);
             s.edit.toggle_mark(Mark::Bold);
@@ -13814,17 +13914,7 @@ fn format_bar(s: &App, k: &Kit) -> El {
             close_rich_link(s);
             s.edit.toggle_mark(Mark::Code);
         }))
-        .child(b("link", "Link", e.active_link().is_some() || s.link_open.is_some(), |s| {
-            close_rich_link(s);
-            if s.edit.active_link().is_some() {
-                s.edit.set_link(None);
-            } else {
-                let mut t = TextEdit::new("https://");
-                t.focused = true;
-                s.prompt = Some(Prompt::Link(t));
-            }
-        }))
-        .child(el().w(8.0))
+        .child(sep())
         .child(b("h1", "H1", h_level == 1, |s| {
             close_rich_link(s);
             heading(&mut s.edit, 1);
@@ -13837,7 +13927,7 @@ fn format_bar(s: &App, k: &Kit) -> El {
             close_rich_link(s);
             heading(&mut s.edit, 3);
         }))
-        .child(el().w(8.0))
+        .child(sep())
         .child(b("bullet", "• List", matches!(blk, Block::Bullet(_)), |s| {
             close_rich_link(s);
             s.edit.toggle_block(Block::Bullet(0));
@@ -13854,6 +13944,23 @@ fn format_bar(s: &App, k: &Kit) -> El {
             close_rich_link(s);
             s.edit.toggle_block(Block::Code);
         }))
+        .child(sep())
+        .child(b("link", "Link", e.active_link().is_some() || s.link_open.is_some(), |s| {
+            close_rich_link(s);
+            if s.edit.active_link().is_some() {
+                s.edit.set_link(None);
+            } else {
+                let mut t = TextEdit::new("https://");
+                t.focused = true;
+                s.prompt = Some(Prompt::Link(t));
+            }
+        }));
+    if mobile {
+        el().key("format-scroll").w_full().min_w(0.0).scroll_x().child(bar)
+    } else {
+        bar = bar.w_full().flex_wrap();
+        bar
+    }
 }
 
 /// Starts a page with no question asked: named in the inbox by the
@@ -17748,6 +17855,9 @@ fn add_group(s: &mut App) {
         let at = s.front_at + 1;
         s.tgroups.insert(at, made);
     }
+    if s.global.viewport_w > 0.0 && s.global.viewport_w < 1300.0 {
+        s.inspector.set_open(false);
+    }
     sync_groups(s);
 }
 
@@ -17799,7 +17909,11 @@ fn split_plan(s: &App, down: bool) -> Result<splits::Press, String> {
     if press == splits::Press::Add && s.tgroups.len() >= splits::MOST {
         return Err("Four groups is the most there can be".to_owned());
     }
-    let room = if down { s.groups_room.1 } else { s.groups_room.0 };
+    let mut room = if down { s.groups_room.1 } else { s.groups_room.0 };
+    // Under 1300px, adding a horizontal split auto-collapses the right inspector to reclaim room.
+    if !down && s.inspector.is_open() && s.global.viewport_w > 0.0 && s.global.viewport_w < 1300.0 {
+        room += s.inspector.width();
+    }
     // the share of the room that way that what is split has now
     let share = match press {
         splits::Press::Make => 1.0,
@@ -18430,6 +18544,9 @@ fn restore_panes(s: &mut App) -> bool {
             s.group_share = s.prefs.split_shares.clone();
         } else {
             s.group_share = splits::even(s.tgroups.len());
+        }
+        if s.global.viewport_w > 0.0 && s.global.viewport_w < 1300.0 {
+            s.inspector.set_open(false);
         }
     } else {
         let sp = &saved_panes[0];
@@ -24458,13 +24575,13 @@ fn comments_view(s: &App, k: &Kit) -> El {
             });
         }).build(k).key("comments-toggle"));
     // comets cost nothing to make, so each page says what their comments do
-    let mut comets = row().key("comets").w_full().gap(4.0).center_y().flex_wrap();
-    if on == Some(true) {
+    let comets = (on == Some(true)).then(|| {
+        let mut r = row().key("comets").w_full().gap(4.0).center_y().flex_wrap();
         let now = s.comets.get(&p.name).cloned().unwrap_or_default();
-        comets = comets.child(text("Comets").font(k.ty.small).color(c.text_muted));
+        r = r.child(text("Comets").font(k.ty.small).color(c.text_muted));
         for (mode, label) in [("open", "Open"), ("held", "Held"), ("off", "Off")] {
             let name = p.name.clone();
-            comets = comets.child(Button::new(label).control_size(ControlSize::Small).variant(if now == mode { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).disabled(switching).on_press(move |s: &mut App| {
+            r = r.child(Button::new(label).control_size(ControlSize::Small).variant(if now == mode { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).disabled(switching).on_press(move |s: &mut App| {
                 let Some(c) = s.conn.clone() else { return };
                 let was = s.comets.insert(name.clone(), mode.to_owned()).unwrap_or_else(|| "open".to_owned());
                 s.comment_undo = Some(CommentUndo::Comets(name.clone(), was));
@@ -24474,7 +24591,8 @@ fn comments_view(s: &App, k: &Kit) -> El {
                 });
             }).build(k).key(format!("comets-{mode}")));
         }
-    }
+        r
+    });
     let mine: Vec<&Comment> = s.comments.iter().filter(|m| m.page == p.name).collect();
     let mut list = col().key("comment-list").w_full().gap(8.0);
     for m in &mine {
@@ -24492,17 +24610,31 @@ fn comments_view(s: &App, k: &Kit) -> El {
         }
         list = col().w_full().gap(8.0).child(waiting).child(list);
     }
-    let mut write = col().key("comment-write").w_full().gap(6.0);
-    match on {
-        // the ship has not said yet: a comment posted on a page with comments off would be dropped and called posted
-        None => write = write.child(text(if s.comments_on_req.is_pending() { "Reading whether comments are on" } else { "Whether comments are on is not known." }).font(k.ty.small).color(c.text_muted).wrap()),
-        Some(false) => write = write.child(text("Comments are off for this page.").font(k.ty.small).color(c.text_muted).wrap()),
-        Some(true) => {
-            write = write
-                .child(TextArea::new(&s.comment).label("Your comment").placeholder("Say something").rows(3).on_edit(|s: &mut App| &mut s.comment).build(k).w_full().key("comment-field"))
-                .child(row().child(Button::new(if s.comment_sending { "Posting\u{2026}" } else { "Post" }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(s.comment_sending).on_press(post_comment).build(k).key("comment-post")));
-        }
-    }
+    // Render status helpers directly beneath the Comments toggle instead of stranding them at the bottom of the pane.
+    let status_note = match on {
+        None => Some(
+            col().key("comment-write").w_full().child(
+                text(if s.comments_on_req.is_pending() { "Reading whether comments are on" } else { "Whether comments are on is not known." })
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .wrap(),
+            ),
+        ),
+        Some(false) => Some(
+            col().key("comment-write").w_full().child(
+                text("Comments are off for this page.").font(k.ty.small).color(c.text_muted).wrap(),
+            ),
+        ),
+        Some(true) => None,
+    };
+    let composer = (on == Some(true)).then(|| {
+        col()
+            .key("comment-write")
+            .w_full()
+            .gap(6.0)
+            .child(TextArea::new(&s.comment).label("Your comment").placeholder("Say something").rows(3).on_edit(|s: &mut App| &mut s.comment).build(k).w_full().key("comment-field"))
+            .child(row().child(Button::new(if s.comment_sending { "Posting\u{2026}" } else { "Post" }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(s.comment_sending).on_press(post_comment).build(k).key("comment-post")))
+    });
     col()
         .key("comments")
         .w_full()
@@ -24510,11 +24642,11 @@ fn comments_view(s: &App, k: &Kit) -> El {
         .min_h(0.0)
         .padding(12.0)
         .gap(10.0)
-        .child(text("Comments").font(k.ty.ui_medium).color(c.text_base))
         .child(toggle)
-        .child(comets)
+        .children(status_note)
+        .children(comets)
         .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
-        .child(write)
+        .children(composer)
 }
 
 /// The Comments pane for a page of another ship read by address: its
@@ -24572,16 +24704,16 @@ fn thread_view(t: &Thread, s: &App, k: &Kit) -> El {
         }
     }).build(k).key("thread-again");
     let (blocked_msg, note) = thread_comment_policy(t, s.anon, caller_is_comet(s));
-    let write = match blocked_msg {
-        Some(why) => col().key("comment-write").w_full().child(text(why).font(k.ty.small).color(c.text_muted).wrap_anywhere()),
-        None => {
-            let verb = if !s.anon && t.comments_open == Some(true) { "Post to" } else { "Send to" };
-            col().key("comment-write").w_full().gap(6.0)
-                .child(TextArea::new(&s.comment).label(format!("Your comment to {}", t.ship)).placeholder("Say something").rows(3).on_edit(|s: &mut App| &mut s.comment).build(k).w_full().key("comment-field"))
-                .child(text(note).font(k.ty.small).color(c.text_faint).wrap_anywhere())
-                .child(row().w_full().min_w(0.0).child(trunc_button(if s.comment_sending { "Sending\u{2026}".to_owned() } else { format!("{verb} {}", t.ship) }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(s.comment_sending).on_press(post_remote_comment).build(k).shrink().key("comment-send")))
-        }
-    };
+    let blocked_inline = blocked_msg.as_ref().map(|why| {
+        col().key("comment-write").w_full().child(text(why.clone()).font(k.ty.small).color(c.text_muted).wrap_anywhere())
+    });
+    let composer = blocked_msg.is_none().then(|| {
+        let verb = if !s.anon && t.comments_open == Some(true) { "Post to" } else { "Send to" };
+        col().key("comment-write").w_full().gap(6.0)
+            .child(TextArea::new(&s.comment).label(format!("Your comment to {}", t.ship)).placeholder("Say something").rows(3).on_edit(|s: &mut App| &mut s.comment).build(k).w_full().key("comment-field"))
+            .child(text(note).font(k.ty.small).color(c.text_faint).wrap_anywhere())
+            .child(row().w_full().min_w(0.0).child(trunc_button(if s.comment_sending { "Sending\u{2026}".to_owned() } else { format!("{verb} {}", t.ship) }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(s.comment_sending).on_press(post_remote_comment).build(k).shrink().key("comment-send")))
+    });
     col()
         .key("comments")
         .w_full()
@@ -24589,9 +24721,10 @@ fn thread_view(t: &Thread, s: &App, k: &Kit) -> El {
         .min_h(0.0)
         .padding(12.0)
         .gap(10.0)
-        .child(row().w_full().gap(8.0).center_y().child(text(format!("Comments on {}'s page", t.ship)).font(k.ty.ui_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0)).child(again))
+        .child(row().w_full().gap(8.0).center_y().child(text(format!("{}'s page", t.ship)).font(k.ty.small_medium).color(c.text_muted).truncate().grow(1.0).min_w(0.0)).child(again))
+        .children(blocked_inline)
         .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
-        .child(write)
+        .children(composer)
 }
 
 /// Asks whether what the share dialog is about is marked sensitive.
@@ -26138,6 +26271,24 @@ fn kind_said(kind: &str) -> &str {
         "scad" => "OpenSCAD",
         "fods" => "a sheet",
         "fodt" => "a document",
+        other => other,
+    }
+}
+
+/// Concise pill label for the document kind chip in the page header.
+fn kind_chip(kind: &str) -> &str {
+    match kind {
+        "md" => "Markdown",
+        "gmi" => "Gemtext",
+        "html" => "HTML",
+        "text" => "Text",
+        "js" => "JS",
+        "css" => "CSS",
+        "tex" => "LaTeX",
+        "geojson" => "Map",
+        "scad" => "3D",
+        "fods" => "Sheet",
+        "fodt" => "Writer",
         other => other,
     }
 }
@@ -28735,11 +28886,16 @@ fn history_view(s: &App, k: &Kit) -> El {
         .min_h(0.0)
         .padding(12.0)
         .gap(8.0)
-        .child(
-            row().w_full().center_y().child(text("History").font(k.ty.ui_medium).color(c.text_base).grow(1.0)).children(
-                can_scrub(s).then(|| Button::new("Scrub through").control_size(ControlSize::Small).help("Drag through every revision of this page").on_press(start_scrub).build(k).key("scrub")),
-            ),
-        )
+        .children(can_scrub(s).then(|| {
+            row().w_full().justify_end().child(
+                Button::new("Scrub through")
+                    .control_size(ControlSize::Small)
+                    .help("Drag through every revision of this page")
+                    .on_press(start_scrub)
+                    .build(k)
+                    .key("scrub"),
+            )
+        }))
         .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
 }
 
@@ -32328,30 +32484,39 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         return col().key("editor").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(top).child(field).children(offers);
     }
     if s.editing {
-        // the source, coloured as Markdown: colour only, so nothing moves as it is typed
-        let mut marks = code_spans(&p.kind, &s.edit.text, k);
-        marks.extend(find_spans(s, k));
-        marks.extend(here_spans(s, k));
-        // vim's block: the character under the cursor, or underlined while r waits for its character
-        if let Some((at, under)) = s.prefs.vim.then(|| s.vim.block(&vim_buf(&s.edit))).flatten() {
-            let from = byte_at(&s.edit.text, at);
-            if let Some(ch) = s.edit.text[from..].chars().next().filter(|c| *c != '\n') {
-                let span = Span::new(from, from + ch.len_utf8());
-                marks.push(if under { span.underline(c.text_base) } else { span.bg(c.text_base, 0.0).color(c.bg_base) });
+        let mobile = is_mobile_width(s.global.viewport_w);
+        let show_preview = s.preview && preview_kind(s);
+        let show_scad = !show_preview && s.scad_preview && p.kind == "scad" && !s.memory;
+        let show_source = !mobile || (!show_preview && !show_scad);
+        let mut panes = row().key("editor").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).px(if mobile { 10.0 } else { 16.0 }).gap(16.0);
+        if show_source {
+            // the source, coloured as Markdown: colour only, so nothing moves as it is typed
+            let mut marks = code_spans(&p.kind, &s.edit.text, k);
+            marks.extend(find_spans(s, k));
+            marks.extend(here_spans(s, k));
+            // vim's block: the character under the cursor, or underlined while r waits for its character
+            if let Some((at, under)) = s.prefs.vim.then(|| s.vim.block(&vim_buf(&s.edit))).flatten() {
+                let from = byte_at(&s.edit.text, at);
+                if let Some(ch) = s.edit.text[from..].chars().next().filter(|c| *c != '\n') {
+                    let span = Span::new(from, from + ch.len_utf8());
+                    marks.push(if under { span.underline(c.text_base) } else { span.bg(c.text_base, 0.0).color(c.bg_base) });
+                }
             }
+            // the font is the one chosen in settings: the text area takes its style from the kit it is built with
+            let source = fill_editor(s, "Page source", marks, None, &editor_kit(k, &s.prefs.font));
+            let left_col = col()
+                .key("source-pane")
+                .transition(rune::Transition::none())
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .min_h(0.0)
+                .children(know_meta_bar(s, p, k).map(|b| col().w_full().pt(8.0).pb(4.0).child(b)))
+                .child(source)
+                .children(offers_bar(s, k));
+            panes = panes.child(left_col);
         }
-        // the font is the one chosen in settings: the text area takes its style from the kit it is built with
-        let source = fill_editor(s, "Page source", marks, None, &editor_kit(k, &s.prefs.font));
-        let left_col = col()
-            .grow(1.0)
-            .min_w(0.0)
-            .h_full()
-            .min_h(0.0)
-            .children(know_meta_bar(s, p, k).map(|b| col().w_full().pt(8.0).pb(4.0).child(b)))
-            .child(source)
-            .children(offers_bar(s, k));
-        let mut panes = row().key("editor").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).px(16.0).gap(16.0).child(left_col);
-        if s.preview && preview_kind(s) {
+        if show_preview {
             let kind = if s.memory { "md" } else { p.kind.as_str() };
             let preview_el = if kind == "text" {
                 text(s.preview_html.clone()).key("preview-text").font(k.ty.mono).color(c.text_base).wrap().selectable(true)
@@ -32394,10 +32559,12 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 )
             };
             let shown = col().key("preview-page").w_full().px(12.0).pt(12.0).pb(16.0).child(preview_el);
-            panes = panes
-                .child(Divider::vertical().build(k))
-                .child(col().key("preview").grow(1.0).min_w(0.0).h_full().min_h(0.0).child(shown).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k));
-        } else if s.scad_preview && p.kind == "scad" && !s.memory {
+            let preview_pane = col().key("preview").transition(rune::Transition::none()).grow(1.0).min_w(0.0).h_full().min_h(0.0).child(shown).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k);
+            if show_source {
+                panes = panes.child(Divider::vertical().build(k));
+            }
+            panes = panes.child(preview_pane);
+        } else if show_scad {
             let mut right = col().key("scad-edit-pane").w_full().px(12.0).pt(12.0).pb(16.0).gap(10.0).child(scad_view(s, p, true, k));
             if s.edit.text.len() <= 512 * 1024 {
                 let params = scad::parse_params(&s.edit.text);
@@ -32405,9 +32572,11 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                     right = right.child(params_view(s, &params, true, k));
                 }
             }
-            panes = panes
-                .child(Divider::vertical().build(k))
-                .child(col().key("scad-edit-preview").grow(1.0).min_w(0.0).h_full().min_h(0.0).child(right).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k));
+            let scad_pane = col().key("scad-edit-preview").transition(rune::Transition::none()).grow(1.0).min_w(0.0).h_full().min_h(0.0).child(right).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k);
+            if show_source {
+                panes = panes.child(Divider::vertical().build(k));
+            }
+            panes = panes.child(scad_pane);
         }
         return panes;
     }
@@ -33209,10 +33378,25 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     if let Some(chips) = here_chips(s, &k).filter(|_| page) {
         trailing = trailing.child(chips);
     }
-    // a page that is not Markdown says what it is, since it is read and edited by that kind's rules. Pressed, it asks for another
+    // a page that is not Markdown wears a bordered kind chip; pressed, it asks for another kind
     if let Some(p) = s.open.as_ref().filter(|p| page && remote.is_none() && !s.memory && p.kind != "md" && s.old.is_none()) {
         let can = usable(s, "kind");
-        trailing = trailing.child(Button::new(kind_said(&p.kind).to_owned()).control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).help(if can { "This page's kind. Press to change it" } else { "This page's kind" }).disabled(!can).on_press_tx(|s: &mut App, tx| run_command(s, "kind", tx)).build(&k).key("page-kind"));
+        let chip_lbl = kind_chip(&p.kind).to_owned();
+        let mut chip = row()
+            .key("page-kind")
+            .label(chip_lbl.clone())
+            .help(if can { "This page's kind. Press to change it" } else { "This page's kind" })
+            .h(22.0)
+            .px(8.0)
+            .center_y()
+            .radius(999.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base)
+            .child(text(chip_lbl).font(k.ty.text_xsmall_medium).color(k.c.text_base));
+        if can {
+            chip = chip.role("button").cursor(rune::Cursor::Pointer).hover(k.c.hover).on_press_tx(|s: &mut App, tx| run_command(s, "kind", tx));
+        }
+        trailing = trailing.child(chip);
     }
     // an HTML page is shown as a web page, or read as a document: one press goes between them
     #[cfg(not(target_arch = "wasm32"))]
@@ -33317,12 +33501,35 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         );
     }
     if s.editing {
+        if let Some(p) = &s.open {
+            let dirty = edited(s) != p.body;
+            let status_txt = if saving(s) {
+                "Saving\u{2026}"
+            } else if dirty {
+                "Unsaved"
+            } else if !s.prefs.no_autosave && s.remote.is_none() {
+                "Autosaved"
+            } else {
+                "Saved"
+            };
+            trailing = trailing.child(
+                text(status_txt)
+                    .key("edit-status")
+                    .font(k.ty.text_xsmall_medium)
+                    .color(if dirty { k.c.text_accent } else { k.c.text_muted })
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(999.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_weak),
+            );
+        }
         trailing = trailing
-            .child(Button::new("Cancel").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).help("Leave the edit and drop what was typed").on_press_tx(|s: &mut App, tx| {
+            .child(Button::new("Discard").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).help("Leave the edit and drop what was typed").on_press_tx(|s: &mut App, tx| {
                 cancel_edit(s);
                 tx.instant();
             }).build(&k).key("cancel"))
-            .child(IconButton::new(&tabhead::SAVE).variant(IconButtonVariant::Neutral).help("Save").shortcut("Ctrl+S").on_press_tx(|s: &mut App, tx| {
+            .child(IconButton::new(&tabhead::SAVE).variant(IconButtonVariant::Contrast).help("Save").shortcut("Ctrl+S").on_press_tx(|s: &mut App, tx| {
                 save(s);
                 tx.instant();
             }).build(&k).key("save"));
@@ -33530,7 +33737,133 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
             .child(leading.grow(1.0).min_w(0.0))
             .child(mtrail)
-    } else if narrow || (mobile && s.editing) {
+    } else if mobile && s.editing {
+        let is_md = s.open.as_ref().is_some_and(|p| p.kind == "md");
+        let is_scad = s.open.as_ref().is_some_and(|p| p.kind == "scad") && !s.memory;
+        let mut etrail = row().gap(4.0).center_y();
+        if is_md {
+            let src_on = !s.rich && !s.preview;
+            let rich_on = s.rich;
+            let prev_on = !s.rich && s.preview;
+            etrail = etrail.child(
+                row()
+                    .key("mob-edit-mode")
+                    .role("group")
+                    .label("Source, Rich, or Preview")
+                    .gap(1.0)
+                    .padding(2.0)
+                    .radius(k.radius.md)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_weak)
+                    .child(seg_pill("Edit", src_on, &k).px(6.0).on_press_tx(|s: &mut App, tx| {
+                        if s.rich {
+                            flip_mode(s);
+                        }
+                        s.preview = false;
+                        tx.instant();
+                        tx.focus_when_shown(FIELD, false);
+                    }).key("mob-edit-tab"))
+                    .child(seg_pill("Rich", rich_on, &k).px(6.0).on_press_tx(|s: &mut App, tx| {
+                        if !s.rich {
+                            s.preview = false;
+                            flip_mode(s);
+                        }
+                        tx.instant();
+                        tx.focus_when_shown(FIELD, false);
+                    }).key("mode"))
+                    .child(seg_pill("View", prev_on, &k).px(6.0).on_press_tx(|s: &mut App, tx| {
+                        if s.rich {
+                            flip_mode(s);
+                        }
+                        if !s.preview {
+                            s.preview = true;
+                            sync_preview(s);
+                            tx.instant();
+                        }
+                    }).key("preview-toggle")),
+            );
+        } else if preview_kind(s) {
+            etrail = etrail.child(
+                row()
+                    .key("mob-edit-mode")
+                    .role("group")
+                    .label("Edit or Preview")
+                    .gap(2.0)
+                    .padding(2.0)
+                    .radius(k.radius.md)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_weak)
+                    .child(seg_pill("Edit", !s.preview, &k).px(6.0).on_press_tx(|s: &mut App, tx| {
+                        s.preview = false;
+                        tx.instant();
+                        tx.focus_when_shown(FIELD, false);
+                    }).key("mob-edit-tab"))
+                    .child(seg_pill("Preview", s.preview, &k).px(6.0).on_press_tx(|s: &mut App, tx| {
+                        if !s.preview {
+                            s.preview = true;
+                            sync_preview(s);
+                            tx.instant();
+                        }
+                    }).key("preview-toggle")),
+            );
+        } else if is_scad {
+            etrail = etrail.child(
+                Button::new(if s.scad_preview { "Source" } else { "3D" })
+                    .control_size(ControlSize::Small)
+                    .variant(if s.scad_preview { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
+                    .on_press_tx(|s: &mut App, tx| {
+                        s.scad_preview ^= true;
+                        if s.scad_preview {
+                            s.scad_edit_seen = s.edit.text.clone();
+                            s.scad_edit_text = s.edit.text.clone();
+                            s.scad_edit_at = 0.0;
+                            sync_scad(s);
+                        } else {
+                            tx.focus_when_shown(FIELD, false);
+                        }
+                        tx.instant();
+                    })
+                    .build(&k)
+                    .key("scad-preview-toggle"),
+            );
+        }
+        etrail = etrail
+            .child(
+                Button::new("Discard")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::GhostMuted)
+                    .help("Leave the edit and drop what was typed")
+                    .on_press_tx(|s: &mut App, tx| {
+                        cancel_edit(s);
+                        tx.instant();
+                    })
+                    .build(&k)
+                    .key("cancel"),
+            )
+            .child(
+                Button::new("Done")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Contrast)
+                    .help("Save and finish editing")
+                    .on_press_tx(|s: &mut App, tx| {
+                        to_read(s);
+                        tx.instant();
+                    })
+                    .build(&k)
+                    .key("read"),
+            );
+        row()
+            .key("tab-head")
+            .w_full()
+            .h(48.0)
+            .px(8.0)
+            .gap(4.0)
+            .center_y()
+            .justify_between()
+            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+            .child(text(title.to_owned()).key("title").font(k.ty.ui_medium).color(k.c.text_base).truncate().grow(1.0).min_w(0.0))
+            .child(etrail)
+    } else if narrow {
         col().key("tab-head").w_full().px(8.0)
             .child(row().w_full().h(36.0).center_y().child(leading.grow(1.0).min_w(0.0)))
             .child(trailing.w_full().min_w(0.0).min_h(32.0).py(2.0).flex_wrap().justify_end())
@@ -33563,6 +33896,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 .w_full()
                 .h_full()
                 .min_h(0.0)
+                .border_sides([2.0, 0.0, 0.0, 0.0], k.c.text_accent)
                 .on_layout_tx(|s: &mut App, r, tx| {
                     s.front_rect = r;
                     tx.live_only();
@@ -33759,7 +34093,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 .key("pane-right")
         });
         let mut toolbar = if is_split {
-            Toolbar::new().leading(text(format!("{} split groups", s.tgroups.len())).font(k.ty.small).color(k.c.text_muted))
+            Toolbar::new()
         } else {
             Toolbar::new().leading(tab_strip(s, &k))
         };
@@ -42966,6 +43300,78 @@ mod tests {
         let dr = rt_s.elements().iter().find(|e| e.key.as_deref() == Some("mobile-drawer-left")).map(|e| e.rect).expect("drawer rect");
         let sf = rt_s.elements().iter().find(|e| e.key.as_deref() == Some("search-field")).map(|e| e.rect).expect("search-field rect");
         assert!(sf[0] + sf[2] <= dr[0] + dr[2] + 1.0, "search-field overflowed drawer: sf={sf:?} dr={dr:?}");
+    }
+
+    #[test]
+    fn part_c_header_inspector_comments_split_and_mobile_editing() {
+        let has_key = |rt: &rune::Runtime<App>, k: &str| rt.elements().iter().any(|e| e.key.as_deref() == Some(k));
+
+        // 1. Document kind chips are concise labels.
+        assert_eq!(kind_chip("fods"), "Sheet");
+        assert_eq!(kind_chip("geojson"), "Map");
+        assert_eq!(kind_chip("scad"), "3D");
+        assert_eq!(kind_chip("fodt"), "Writer");
+
+        // 2. Right inspector renders labeled section header with counts; comments status sits directly under toggle.
+        let mut s = sample("welcome");
+        s.global.viewport_w = 1440.0;
+        s.inspector.set_open(true);
+        s.pane = rpane::Tab::Comments;
+        let mut rt = rune::Runtime::new(s, view, (1440.0, 900.0), rune::Env::default());
+        rt.frame(0.5);
+        assert!(has_key(&rt, "rpane-head"), "right pane should show labeled header");
+        assert!(has_key(&rt, "rpane-count"), "comments tab should show count badge");
+        let sw = rt.elements().iter().find(|e| e.key.as_deref() == Some("comments-switch")).map(|e| e.rect).expect("comments-switch");
+        let note = rt.elements().iter().find(|e| e.key.as_deref() == Some("comment-write")).map(|e| e.rect).expect("comment-write");
+        assert!(note[1] - (sw[1] + sw[3]) < 40.0, "comments helper must sit directly below switch, got gap {}", note[1] - (sw[1] + sw[3]));
+
+        // 3. Split view accounts for inspector auto-collapse in split_plan under 1300px.
+        let mut sp = sample("welcome");
+        sp.global.viewport_w = 1200.0;
+        sp.groups_room = (644.0, 800.0);
+        sp.inspector.set_open(true);
+        assert!(split_plan(&sp, false).is_ok(), "split_plan under 1300px should account for inspector auto-collapse");
+        toggle_split(&mut sp);
+        assert!(!sp.inspector.is_open(), "split under 1300px should auto-collapse inspector");
+        let mut rt_sp = rune::Runtime::new(sp, view, (1200.0, 800.0), rune::Env::default());
+        rt_sp.frame(0.5);
+        assert!(has_key(&rt_sp, "group-front"));
+
+        // 4. Mobile editing: single 48px bar within 390px (even with long title), Edit|Rich|View,
+        // 36px touch targets in mobile format_bar, and full-width preview.
+        let mut sm = sample("welcome");
+        sm.open.as_mut().unwrap().name = "projects/very-long-page-title-that-must-truncate-cleanly".into();
+        sm.global.viewport_w = 390.0;
+        sm.preview = true;
+        sm.scad_preview = true;
+        start_edit(&mut sm);
+        assert!(!sm.preview && !sm.scad_preview, "start_edit on mobile must default previews off");
+        let mut rt_m = rune::Runtime::new(sm, view, (390.0, 844.0), rune::Env::default());
+        rt_m.frame(0.2);
+        let head = rt_m.elements().iter().find(|e| e.key.as_deref() == Some("tab-head")).map(|e| e.rect).expect("tab-head");
+        assert!((head[3] - 48.0).abs() <= 1.0, "mobile edit header should be single 48px row, got {}", head[3]);
+        let done_r = rt_m.elements().iter().find(|e| e.key.as_deref() == Some("read")).map(|e| e.rect).expect("Done button");
+        assert!(done_r[0] + done_r[2] <= 390.5, "mobile edit header overflowed 390px: done_r={done_r:?}");
+        assert!(has_key(&rt_m, "page-field"));
+        assert!(has_key(&rt_m, "mode"), "mobile Markdown edit must offer Rich mode");
+        assert!(!has_key(&rt_m, "preview"), "source mode on mobile must not show side-by-side preview");
+        // Switch to Rich mode on mobile and check 36px touch targets + non-overflowing scroll wrapper.
+        flip_mode(&mut rt_m.state);
+        assert!(rt_m.state.rich);
+        rt_m.frame(0.6);
+        let bold_r = rt_m.elements().iter().find(|e| e.key.as_deref() == Some("fmt-bold")).map(|e| e.rect).expect("fmt-bold");
+        assert!(bold_r[3] >= 35.5, "mobile format_bar button should be 36px tall, got {}", bold_r[3]);
+        let fscroll = rt_m.elements().iter().find(|e| e.key.as_deref() == Some("format-scroll")).map(|e| e.rect).expect("format-scroll");
+        assert!(fscroll[0] + fscroll[2] <= 390.5, "mobile format-scroll overflowed 390px: {fscroll:?}");
+        // Flip back to Source then to mobile Preview: preview replaces source full-width!
+        flip_mode(&mut rt_m.state);
+        rt_m.state.preview = true;
+        sync_preview(&mut rt_m.state);
+        rt_m.frame(1.2);
+        assert!(has_key(&rt_m, "preview"), "mobile preview mode must show preview");
+        assert!(!has_key(&rt_m, "page-field"), "mobile preview mode must not show side-by-side source");
+        let pr = rt_m.elements().iter().find(|e| e.key.as_deref() == Some("preview")).map(|e| e.rect).expect("preview rect");
+        assert!(pr[2] >= 350.0, "mobile preview should be full width, got {}", pr[2]);
     }
 }
 
