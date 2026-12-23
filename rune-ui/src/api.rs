@@ -4582,6 +4582,9 @@ pub struct Prefs {
     /// Active tab of the right pane across restarts (`page`, `out`, `back`, `outline`, `comments`, `hist`).
     #[serde(default)]
     pub right_tab: String,
+    /// Whether the desktop navigation rail is expanded to show text labels.
+    #[serde(default)]
+    pub rail_expanded: bool,
     /// The bookmark folders folded away in the left pane.
     #[serde(default)]
     pub marks_folded: Vec<String>,
@@ -4656,6 +4659,7 @@ impl Default for Prefs {
             split_shares: Vec::new(),
             right_open: None,
             right_tab: String::new(),
+            rail_expanded: false,
             marks_folded: Vec::new(),
             worn: crate::theme::Worn::default(),
             html_plain: false,
@@ -4691,7 +4695,7 @@ impl Prefs {
     pub fn take_device(&mut self, from: &Prefs) {
         (self.theme, self.font, self.vim, self.no_autosave) = (from.theme.clone(), from.font.clone(), from.vim, from.no_autosave);
         self.read_font = from.read_font.clone();
-        (self.html_plain, self.sort_desc, self.split_down) = (from.html_plain, from.sort_desc, from.split_down);
+        (self.html_plain, self.sort_desc, self.split_down, self.rail_expanded) = (from.html_plain, from.sort_desc, from.split_down, from.rail_expanded);
         (self.edit_size, self.no_wrap) = (from.edit_size, from.no_wrap);
         (self.zoom, self.auto_merge, self.pub_ok) = (from.zoom, from.auto_merge, from.pub_ok);
         self.tile_proxy = from.tile_proxy.clone();

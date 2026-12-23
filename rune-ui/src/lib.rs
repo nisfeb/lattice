@@ -1457,11 +1457,12 @@ enum KDone {
 /// Maximum viewport width (CSS points) treated as mobile / narrow layout (matches `97-mobar.js`).
 const MOBILE_MAX_W: f32 = 820.0;
 
-/// Slide-over drawer open in narrow-viewport (`<= 820px`) layout.
+/// Slide-over drawer or bottom sheet open in narrow-viewport (`<= 820px`) layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MobileDrawer {
     Left,
     Right,
+    More,
 }
 
 /// Initial viewport width seeded before the first layout pass so mobile launches
@@ -3092,6 +3093,7 @@ fn load_following(s: &mut App) {
 fn open_following(s: &mut App, id: &str, new_tab_wanted: bool) {
     let Some((f, page)) = follow::at(&s.following, id).map(|(f, p)| (f.clone(), p.cloned())) else { return };
     let Some(p) = page else { return };
+    s.global.mobile_drawer = None;
     if follow::mark_seen_local(&mut s.following, &f.host, &f.path, &p.key) {
         redraw_tree(s, false);
         if let Some(c) = s.conn.clone() {
@@ -3278,6 +3280,7 @@ fn open_explorer(s: &mut App, path: Option<String>) {
     (s.open, s.folder, s.remote, s.old, s.want) = (None, None, None, None, None);
     (s.access, s.shared_open, s.inbox, s.forum, s.settings) = (false, false, false, None, None);
     s.exploring = true;
+    s.global.mobile_drawer = None;
     s.exp_nav = browse::Nav::default();
     s.exp_raw = false;
     s.exp_view = None;
@@ -3501,6 +3504,7 @@ fn load_folds(s: &mut App) {
 /// folder, or a page of one, at its address. The folder itself and a ship's only fold.
 fn open_shared(s: &mut App, id: &str) {
     let Some((sh, page)) = swm::at(&s.shared, id).map(|(sh, page)| (sh.clone(), page.map(str::to_owned))) else { return };
+    s.global.mobile_drawer = None;
     if sh.know() {
         // a memory, or one in a shared folder, opens as a shared memory does, with the same guard on unsaved text.
         // The folder itself only folds: its index holds every key and the owner's marks, and is no document
@@ -12668,6 +12672,7 @@ fn outline_of(s: &App) -> std::rc::Rc<[outline::Heading]> {
 fn go_heading(s: &mut App, i: usize, tx: &mut Tx) {
     let heads = outline_of(s);
     let Some(h) = heads.get(i) else { return };
+    s.global.mobile_drawer = None;
     if s.editing {
         if s.open.as_ref().is_some_and(|p| p.kind == "fods") {
             return;
@@ -12998,6 +13003,10 @@ fn load_history(s: &mut App) {
 
 /// Shows the open page as it was at `rev`, read-only.
 fn view_rev(s: &mut App, rev: u64) {
+    if s.conn.is_none() || s.open.is_none() {
+        return;
+    }
+    s.global.mobile_drawer = None;
     let (Some(c), Some(p)) = (s.conn.clone(), &s.open) else { return };
     // a memory in hand has no number of its own: its newest revision is the one showing
     let newest = if s.memory { s.revs.as_ref().filter(|(n, _)| *n == p.name).and_then(|(_, r)| r.iter().map(|r| r.rev).max()) } else { Some(p.rev) };
@@ -18560,6 +18569,7 @@ fn load_tab(s: &mut App, to: usize) {
     match kind {
         TabKind::Explorer(et) => {
             s.exploring = true;
+            s.global.mobile_drawer = None;
             s.exp_nav = et.nav;
             s.exp_input = et.input;
             s.exp_raw = et.raw;
@@ -23623,6 +23633,7 @@ fn urb_go(s: &mut App, to: Option<String>) {
     if !leave_edit(s) {
         return;
     }
+    s.global.mobile_drawer = None;
     #[cfg(unix)]
     if s.anon {
         return urb_go_anon(s, to);
@@ -26042,7 +26053,7 @@ fn tree_menu_view(s: &App, k: &Kit, side: El, layer: &mut Vec<El>) -> El {
             }
         }));
     }
-    menu.build(k, layer)
+    menu.build(k, layer).w_full().min_w(0.0).h_full().min_h(0.0)
 }
 
 /// What the menu of a link in a page offers: to open it, to open it in
@@ -26300,6 +26311,7 @@ fn star(s: &mut App) {
 /// system's browser.
 fn open_mark(s: &mut App, at: usize, tx: &mut Tx) {
     let Some(url) = s.marks.as_ref().and_then(|m| m.get(at)).map(|b| b.url.clone()) else { return };
+    s.global.mobile_drawer = None;
     match marks::opens(&url) {
         marks::Opens::Urb if !leave_edit(s) => {}
         marks::Opens::Urb => urb_go(s, Some(url)),
@@ -26326,7 +26338,7 @@ fn marks_view(s: &App, k: &Kit) -> El {
         .build(k)
         .w_full()
         .key("marks-filter");
-    let mut out = col().key("marks").w_full().grow(1.0).min_h(0.0).gap(8.0).child(field);
+    let mut out = col().key("marks").w_full().min_w(0.0).grow(1.0).min_h(0.0).gap(8.0).child(field);
     let said = |t: &str| text(t.to_owned()).key("marks-note").font(k.ty.small).color(k.c.text_muted).wrap();
     let Some(list) = &s.marks else {
         return out.child(said(if s.marks_bad { "Bookmarks did not load" } else { "Loading bookmarks\u{2026}" }));
@@ -26338,7 +26350,7 @@ fn marks_view(s: &App, k: &Kit) -> El {
     if shown.is_empty() {
         return out.child(said(if s.marks_q.text.trim().is_empty() { "No bookmarks yet" } else { "No bookmark matches that" }));
     }
-    let mut rows = col().key("marks-rows").w_full().gap(2.0);
+    let mut rows = col().key("marks-rows").w_full().min_w(0.0).gap(2.0);
     for r in shown {
         rows = rows.child(match r {
             marks::Row::Folder { name, folded } => {
@@ -26401,7 +26413,7 @@ fn marks_view(s: &App, k: &Kit) -> El {
             }
         });
     }
-    out.child(col().w_full().grow(1.0).min_h(0.0).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
+    out.child(col().w_full().min_w(0.0).grow(1.0).min_h(0.0).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
 }
 
 /// Opens a result: a page among the pages, a memory among the memories.
@@ -26411,6 +26423,7 @@ fn open_hit(s: &mut App, i: usize, tab: bool) {
     if !leave_edit(s) {
         return;
     }
+    s.global.mobile_drawer = None;
     s.search_at = Some(i);
     if let Some((_, url)) = &h.ship
         && s.conn.as_ref().is_none_or(|c| &c.url != url)
@@ -26482,8 +26495,9 @@ fn search_view(s: &App, k: &Kit) -> El {
         })
         .build(k)
         .w_full()
+        .min_w(0.0)
         .key("search-field");
-    let mut out = col().key("search").role("search").label("Search").w_full().grow(1.0).min_h(0.0).gap(8.0).child(field);
+    let mut out = col().key("search").role("search").label("Search").w_full().min_w(0.0).grow(1.0).min_h(0.0).gap(8.0).child(field);
     if s.ships.len() > 1 && !cfg!(target_arch = "wasm32") {
         out = out.child(
             row()
@@ -26524,7 +26538,7 @@ fn search_view(s: &App, k: &Kit) -> El {
         search::summary(s.sfound, s.sskipped)
     };
     out = out.child(text(said).key("search-sum").font(k.ty.small).color(k.c.text_muted).wrap());
-    let mut rows = col().key("search-rows").w_full().gap(2.0);
+    let mut rows = col().key("search-rows").w_full().min_w(0.0).gap(2.0);
     for (i, h) in s.shits.iter().enumerate() {
         let ship_key = h.ship.as_ref().map_or("", |(_, u)| u.as_str());
         let mut r = col()
@@ -26532,6 +26546,7 @@ fn search_view(s: &App, k: &Kit) -> El {
             .role("button")
             .label(format!("{}, {}", h.key, h.scope))
             .w_full()
+            .min_w(0.0)
             .px(8.0)
             .py(5.0)
             .gap(2.0)
@@ -26558,7 +26573,7 @@ fn search_view(s: &App, k: &Kit) -> El {
         }
         rows = rows.child(r);
     }
-    out.child(col().w_full().grow(1.0).min_h(0.0).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
+    out.child(col().w_full().min_w(0.0).grow(1.0).min_h(0.0).child(rows).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k))
 }
 
 /// What a press on one of the tools over the tree does.
@@ -26593,6 +26608,7 @@ fn head_go(s: &mut App, act: head::Do, tx: &mut Tx) {
 /// What a press on one of the ribbon's icons does.
 fn ribbon_go(s: &mut App, go: ribbon::Go, tx: &mut Tx) {
     use ribbon::Go;
+    s.global.mobile_drawer = None;
     match go {
         Go::Today => {
             open_today(s);
@@ -26621,6 +26637,7 @@ fn ribbon_go(s: &mut App, go: ribbon::Go, tx: &mut Tx) {
 /// them, with settings at its foot. `top` clears what the window draws
 /// over its leading corner (a Mac's traffic lights).
 fn ribbon_view(s: &App, k: &Kit, top: f32) -> El {
+    let expanded = s.prefs.rail_expanded;
     let items = ribbon::items(ribbon::Showing {
         shared: s.shared_open,
         show_forum: s.prefs.show_forum,
@@ -26632,33 +26649,115 @@ fn ribbon_view(s: &App, k: &Kit, top: f32) -> El {
         waiting: s.waiting.held + s.waiting.unread,
         conflict_count: conflicts::list(page_names(s)).len() as u32,
     });
-    let one = |it: &ribbon::Item| {
+    let one = |it: &ribbon::Item| -> El {
         let go = it.go;
-        let mut b = IconButton::new(it.icon).control_size(ControlSize::Large).variant(if it.on { IconButtonVariant::Neutral } else { IconButtonVariant::GhostMuted }).help(it.name);
-        if it.count > 0 {
-            // the number painted on it is said with its name
-            b = b.label(it.said());
+        if expanded {
+            let mut r = row()
+                .key(it.key)
+                .role("button")
+                .label(it.said())
+                .help(it.name)
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .cursor(rune::Cursor::Pointer)
+                .on_press_tx(move |s: &mut App, tx| ribbon_go(s, go, tx))
+                .child(rune::icon(it.icon, 16.0).color(if it.on { k.c.text_accent } else { k.c.icon_muted }).a11y_hidden())
+                .child(text(it.name).font(if it.on { k.ty.small_medium } else { k.ty.small }).color(if it.on { k.c.text_accent } else { k.c.text_base }).truncate().grow(1.0).min_w(0.0));
+            if let Some(n) = it.badge() {
+                r = r.child(text(n).key(format!("{}-count", it.key)).font(k.ty.text_xsmall_medium).color(k.c.text_contrast).fill(k.c.bg_contrast).radius(999.0).px(5.0).py(1.0).a11y_hidden());
+            }
+            if it.on {
+                r.fill(sel_tint(k)).border(1.0, sel_border(k))
+            } else {
+                r.border(1.0, rune::Color::TRANSPARENT).hover(k.c.hover)
+            }
+        } else {
+            let mut b = IconButton::new(it.icon).control_size(ControlSize::Large).variant(IconButtonVariant::GhostMuted).help(it.name);
+            if it.count > 0 {
+                // the number painted on it is said with its name
+                b = b.label(it.said());
+            }
+            if let Some(keys) = it.keys {
+                b = b.shortcut(keys);
+            }
+            let b = b.on_press_tx(move |s: &mut App, tx| ribbon_go(s, go, tx)).build(k).key(it.key);
+            let mut cell = el().size(28.0, 28.0).radius(k.radius.sm).child(b);
+            if it.on {
+                cell = cell.fill(sel_tint(k)).border(1.0, sel_border(k));
+            }
+            if let Some(n) = it.badge() {
+                cell = cell.child(text(n).key(format!("{}-count", it.key)).font(k.ty.text_xsmall_medium).color(k.c.text_contrast).fill(k.c.bg_contrast).radius(6.0).px(3.0).absolute(15.0, -3.0).inert().a11y_hidden());
+            }
+            cell
         }
-        if let Some(keys) = it.keys {
-            b = b.shortcut(keys);
-        }
-        let b = b.on_press_tx(move |s: &mut App, tx| ribbon_go(s, go, tx)).build(k).key(it.key);
-        let mut cell = el().size(28.0, 28.0).child(b);
-        if let Some(n) = it.badge() {
-            cell = cell.child(text(n).key(format!("{}-count", it.key)).font(k.ty.text_xsmall_medium).color(k.c.text_base).fill(k.c.layer_02).radius(6.0).px(3.0).absolute(15.0, -3.0).inert().a11y_hidden());
-        }
-        cell
     };
-    let mut head = col().gap(4.0).items_center().child(
+    let mut head = if expanded { col().w_full().gap(3.0) } else { col().gap(4.0).items_center() };
+    head = head.child(if expanded {
+        let on = s.global.sidebar.is_open();
+        let mut r = row()
+            .key("pane-left")
+            .role("button")
+            .label("Left pane")
+            .help("Toggle sidebar")
+            .w_full()
+            .h(30.0)
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut App| s.global.sidebar.toggle())
+            .child(rune::icon(&topbar::PANE_LEFT, 16.0).color(if on { k.c.text_accent } else { k.c.icon_muted }).a11y_hidden())
+            .child(text("Sidebar").font(if on { k.ty.small_medium } else { k.ty.small }).color(if on { k.c.text_accent } else { k.c.text_base }).truncate().grow(1.0).min_w(0.0));
+        if on { r = r.fill(sel_tint(k)).border(1.0, sel_border(k)); } else { r = r.border(1.0, rune::Color::TRANSPARENT).hover(k.c.hover); }
+        r
+    } else {
         IconButton::new(&topbar::PANE_LEFT)
             .control_size(ControlSize::Large)
             .variant(if s.global.sidebar.is_open() { IconButtonVariant::Neutral } else { IconButtonVariant::GhostMuted })
             .help("Left pane")
             .on_press(|s: &mut App| s.global.sidebar.toggle())
             .build(k)
-            .key("pane-left"),
-    );
-    let mut foot = col().gap(4.0).items_center();
+            .key("pane-left")
+    });
+    let mut foot = if expanded { col().w_full().gap(3.0) } else { col().gap(4.0).items_center() };
+    let rail_toggle = if expanded {
+        row()
+            .key("rail-toggle")
+            .role("button")
+            .label("Collapse rail")
+            .help("Collapse navigation rail")
+            .w_full()
+            .h(28.0)
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .cursor(rune::Cursor::Pointer)
+            .hover(k.c.hover)
+            .on_press(|s: &mut App| {
+                s.prefs.rail_expanded = false;
+                save_prefs(s);
+            })
+            .child(rune::icon(&tabhead::LEFT, 14.0).color(k.c.icon_muted).a11y_hidden())
+            .child(text("Collapse").font(k.ty.small).color(k.c.text_muted).truncate().grow(1.0).min_w(0.0))
+    } else {
+        IconButton::new(&tabhead::RIGHT)
+            .control_size(ControlSize::Small)
+            .variant(IconButtonVariant::GhostMuted)
+            .help("Expand navigation rail with labels")
+            .on_press(|s: &mut App| {
+                s.prefs.rail_expanded = true;
+                save_prefs(s);
+            })
+            .build(k)
+            .key("rail-toggle")
+    };
+    foot = foot.child(rail_toggle);
     for it in &items {
         if it.foot {
             foot = foot.child(one(it));
@@ -26667,8 +26766,21 @@ fn ribbon_view(s: &App, k: &Kit, top: f32) -> El {
         }
     }
     let drag = (top > 0.0).then(|| el().key("ribbon-titlebar").w_full().h(top).window_drag().a11y_hidden());
-    let body = col().w_full().grow(1.0).min_h(0.0).pt(8.0).pb(8.0).items_center().justify_between().child(head).child(foot);
-    col().key("ribbon").role("navigation").label("Ribbon").w(40.0).h_full().min_h(0.0).children(drag).child(body)
+    let body = if expanded {
+        col().w_full().grow(1.0).min_h(0.0).padding(8.0).justify_between().child(head).child(foot)
+    } else {
+        col().w_full().grow(1.0).min_h(0.0).pt(8.0).pb(8.0).items_center().justify_between().child(head).child(foot)
+    };
+    col()
+        .key("ribbon")
+        .role("navigation")
+        .label("Ribbon")
+        .w(if expanded { 148.0 } else { 40.0 })
+        .h_full()
+        .min_h(0.0)
+        .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
+        .children(drag)
+        .child(body)
 }
 
 fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
@@ -26702,11 +26814,11 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
     let foot = sidebar_footer(s, k, cfg!(target_arch = "wasm32"));
     // rune-kit keeps a band over the sidebar for its own toggle, level with the top bar. When there are
     // no macOS traffic lights over it, the pane's tabs go up into the band beside the top bar so nothing is left blank
-    let mut side = col().key("pages").w_full().grow(1.0).min_h(0.0).padding(8.0).gap(8.0).child(halves);
+    let mut side = col().key("pages").w_full().min_w(0.0).grow(1.0).min_h(0.0).padding(8.0).gap(8.0).child(halves);
     if pull_up {
         side = side.mt(-rune_kit::shell::TOOLBAR_HEIGHT);
     }
-    let raised = |side: El| col().w_full().h_full().min_h(0.0).hover_motion_within(rune::Anim::INSTANT, rune::Anim::INSTANT).child(side);
+    let raised = |side: El| col().w_full().min_w(0.0).h_full().min_h(0.0).hover_motion_within(rune::Anim::INSTANT, rune::Anim::INSTANT).child(side);
     // the search and the bookmarks show over the tree, so the tree is not built for them
     match s.over {
         Some(Over::Search) => return raised(side.child(search_view(s, k)).children(foot)),
@@ -26838,6 +26950,7 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
                 s.folder = Some(id.to_owned());
                 s.open = None;
                 s.old = None;
+                s.global.mobile_drawer = None;
                 sync_map(s);
                 sync_sheet(s);
             }
@@ -27162,19 +27275,27 @@ fn sidebar_footer(s: &App, k: &Kit, web: bool) -> Option<El> {
         row()
             .key("sidebar-foot")
             .w_full()
+            .pt(6.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
             .center_y()
             .justify_between()
+            .gap(4.0)
             .child(if s.conn.is_some() {
                 // the ship in front, and the way to the others signed in
                 let more = s.ships.len().saturating_sub(1);
+                let dot_color = s.ships
+                    .iter()
+                    .find(|x| x.front)
+                    .and_then(|x| rune::color::hex(&x.colour.to_lowercase()))
+                    .unwrap_or_else(|| if s.offline.is_some() { k.c.warning.icon } else { k.c.success.icon });
                 row()
                     .role("button")
                     .label(if more > 0 { format!("{who}, and {more} more signed in. Ships") } else { format!("{who}. Ships") })
                     .help("Ships signed in: go to another, add one, or sign out")
                     .grow(1.0)
                     .min_w(0.0)
-                    .px(4.0)
-                    .py(2.0)
+                    .px(6.0)
+                    .py(3.0)
                     .radius(k.radius.sm)
                     .hover(k.c.hover)
                     .on_press(|s: &mut App| {
@@ -27183,8 +27304,8 @@ fn sidebar_footer(s: &App, k: &Kit, web: bool) -> Option<El> {
                     })
                     .gap(6.0)
                     .center_y()
-                    .children(s.ships.iter().find(|x| x.front).and_then(|x| rune::color::hex(&x.colour.to_lowercase())).map(|col| el().size(8.0, 8.0).radius(4.0).fill(col)))
-                    .child(text(who).key("ship").font(k.ty.small_medium).color(k.c.text_muted).truncate())
+                    .child(el().size(7.0, 7.0).radius(4.0).fill(dot_color))
+                    .child(text(who).key("ship").font(k.ty.small_medium).color(k.c.text_base).truncate())
                     .children({
                         // what is unread on the ships not in front, so it is seen without going to them
                         let unread: usize = s.seen.lock().map(|m| s.ships.iter().filter(|x| !x.front).filter_map(|x| m.get(&x.url)).map(|x| x.unread).sum()).unwrap_or(0);
@@ -28324,6 +28445,7 @@ fn start_scrub(s: &mut App) {
     if !can_scrub(s) {
         return;
     }
+    s.global.mobile_drawer = None;
     let (Some(c), Some((name, kind))) = (s.conn.clone(), s.open.as_ref().map(|p| (p.name.clone(), p.kind.clone()))) else { return };
     s.old = None;
     let load = std::sync::Arc::new(std::sync::Mutex::new(ScrubLoad::default()));
@@ -30544,6 +30666,7 @@ fn go_skills(s: &mut App) {
     if !leave_edit(s) {
         return;
     }
+    s.global.mobile_drawer = None;
     if s.editing {
         return;
     }
@@ -31697,6 +31820,7 @@ fn open_know_tidy(s: &mut App) {
     if !leave_edit(s) {
         return;
     }
+    s.global.mobile_drawer = None;
     clear_other_screens_for_wave2(s);
     s.know_tidy = Some(None);
     load_know_tidy(s);
@@ -31926,6 +32050,224 @@ fn know_meta_bar(s: &App, p: &Page, k: &Kit) -> Option<El> {
     Some(meta)
 }
 
+/// Whether the right inspector pane is relevant to the current view.
+/// Non-document screens (Home, Settings, Inbox, Access, Browser, Explorer,
+/// Conflicts, Skills, Forum, Folder) auto-hide the inspector so the canvas
+/// gets full width, restoring the user's open/closed state when a page opens.
+fn inspector_relevant(s: &App) -> bool {
+    page_shown(s) && s.know_tidy.is_none()
+}
+
+/// Home / New Tab dashboard shown when no page or folder is open.
+fn home_view(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+    let mobile = is_mobile_width(s.global.viewport_w);
+    let pad = if mobile { 16.0 } else { 28.0 };
+    let head = col()
+        .w_full()
+        .gap(4.0)
+        .child(text(if s.memory { "Knowledge" } else { "Welcome back" }).font(k.ty.body_medium).color(c.text_base))
+        .child(text(if s.memory { "Pick a memory or start a new entry." } else { "Pick up where you left off, or start something new." }).font(k.ty.small).color(c.text_muted).wrap());
+
+    let action_card = |key: &'static str, icon: &'static rune::Icon, title: &'static str, sub: &'static str| {
+        col()
+            .key(key)
+            .role("button")
+            .label(title)
+            .grow(1.0)
+            .min_w(if mobile { 140.0 } else { 132.0 })
+            .padding(12.0)
+            .gap(4.0)
+            .radius(k.radius.md)
+            .fill(c.layer_01)
+            .border(1.0, c.border_weak)
+            .hover(c.hover)
+            .cursor(rune::Cursor::Pointer)
+            .child(rune::icon(icon, 16.0).color(c.text_accent).a11y_hidden())
+            .child(text(title).font(k.ty.ui_medium).color(c.text_base))
+            .child(text(sub).font(k.ty.small).color(c.text_muted))
+    };
+
+    let quick = row()
+        .key("home-actions")
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .child(action_card("home-new", &head::PLUS, if s.memory { "New memory" } else { "New page" }, "Ctrl+N").on_press_tx(|s: &mut App, tx| run_command(s, "new", tx)))
+        .child(action_card("home-today", &ribbon::CAL, "Today's journal", "Daily note").on_press_tx(|s: &mut App, tx| ribbon_go(s, ribbon::Go::Today, tx)))
+        .child(action_card("home-jump", &head::SEARCH, "Jump to page", "Ctrl+O").on_press(|s: &mut App| {
+            let mut q = TextEdit::new("");
+            q.focused = true;
+            (s.jump, s.jump_at) = (Some(q), 0);
+        }))
+        .child(action_card("home-capture", &head::MD, "Capture", "To inbox").on_press_tx(|s: &mut App, tx| run_command(s, "capture", tx)));
+
+    let mut out = col().key("home-view").w_full().max_w(640.0).min_w(0.0).padding(pad).gap(18.0).child(head).child(quick);
+    if s.memory {
+        let mems: Vec<String> = s.names.iter().take(6).cloned().collect();
+        if !mems.is_empty() {
+            let mut list = col().w_full().gap(2.0).padding(4.0).radius(k.radius.md).fill(c.layer_01).border(1.0, c.border_weak);
+            for (i, name) in mems.into_iter().enumerate() {
+                let pick = name.clone();
+                list = list.child(
+                    row()
+                        .key(format!("home-recent-{i}"))
+                        .role("button")
+                        .label(name.clone())
+                        .w_full()
+                        .h(32.0)
+                        .px(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(k.radius.sm)
+                        .hover(c.hover)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(move |s: &mut App| open_page(s, &pick))
+                        .child(rune::icon(&head::KNOW, 14.0).color(c.text_accent).a11y_hidden())
+                        .child(text(name).font(k.ty.ui).color(c.text_base).truncate().grow(1.0).min_w(0.0)),
+                );
+            }
+            out = out.child(col().w_full().gap(6.0).child(text("Memories").font(k.ty.small_medium).color(c.text_muted)).child(list));
+        }
+    } else {
+        let pages = page_names(s);
+        let mut recents: Vec<String> = s.prefs.recent.iter().filter(|n| pages.iter().any(|p| p == *n)).take(6).cloned().collect();
+        if recents.is_empty() {
+            recents = pages.iter().take(6).cloned().collect();
+        }
+        if !recents.is_empty() {
+            let mut list = col().w_full().gap(2.0).padding(4.0).radius(k.radius.md).fill(c.layer_01).border(1.0, c.border_weak);
+            for (i, name) in recents.into_iter().enumerate() {
+                let kind = s.files.get(&name).and_then(|n| n.data.as_ref()).map(|d| d.kind.as_str()).unwrap_or("md");
+                let (ic, col_ic) = head::kind_icon_color(kind);
+                let shown = display_path(&s.dnames, &name);
+                let pick = name.clone();
+                list = list.child(
+                    row()
+                        .key(format!("home-recent-{i}"))
+                        .role("button")
+                        .label(shown.clone())
+                        .w_full()
+                        .h(32.0)
+                        .px(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(k.radius.sm)
+                        .hover(c.hover)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press_tx(move |s: &mut App, tx| jump_to(s, &pick, tx))
+                        .child(rune::icon(ic, 14.0).color(col_ic).a11y_hidden())
+                        .child(text(shown).font(k.ty.ui).color(c.text_base).truncate().grow(1.0).min_w(0.0)),
+                );
+            }
+            out = out.child(col().w_full().gap(6.0).child(text("Recent pages").font(k.ty.small_medium).color(c.text_muted)).child(list));
+        }
+        let openable_shared: Vec<&Shared> = s.shared.iter().filter(|sh| !(sh.know() && sh.dir)).take(4).collect();
+        if !openable_shared.is_empty() {
+            let mut slist = col().w_full().gap(2.0).padding(4.0).radius(k.radius.md).fill(c.layer_01).border(1.0, c.border_weak);
+            for (i, sh) in openable_shared.into_iter().enumerate() {
+                let id = swm::row_id(sh);
+                let shown = swm::name(sh);
+                let label = format!("{shown} ({})", sh.host);
+                slist = slist.child(
+                    row()
+                        .key(format!("home-shared-{i}"))
+                        .role("button")
+                        .label(label)
+                        .w_full()
+                        .h(32.0)
+                        .px(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(k.radius.sm)
+                        .hover(c.hover)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(move |s: &mut App| open_shared(s, &id))
+                        .child(rune::icon(&head::LINK, 14.0).color(c.text_accent).a11y_hidden())
+                        .child(text(shown).font(k.ty.ui).color(c.text_base).truncate().grow(1.0).min_w(0.0))
+                        .child(text(sh.host.clone()).font(k.ty.small).color(c.text_muted).truncate()),
+                );
+            }
+            out = out.child(col().w_full().gap(6.0).child(text("Shared with me").font(k.ty.small_medium).color(c.text_muted)).child(slist));
+        }
+    }
+    col().w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(out)).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
+}
+
+/// Mobile More bottom sheet listing secondary destinations with clear text labels.
+fn mobile_more_sheet(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+    let conflicts_n = conflicts::list(page_names(s)).len();
+    let item = |key: &'static str, icon: &'static rune::Icon, label: String| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label.clone())
+            .grow(1.0)
+            .min_w(136.0)
+            .h(40.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.md)
+            .fill(c.layer_02)
+            .border(1.0, c.border_weak)
+            .hover(c.hover)
+            .cursor(rune::Cursor::Pointer)
+            .child(rune::icon(icon, 16.0).color(c.text_accent).a11y_hidden())
+            .child(text(label).font(k.ty.small_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0))
+    };
+    let mut grid = row()
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .child(item("more-today", &ribbon::CAL, "Today".into()).on_press_tx(|s: &mut App, tx| ribbon_go(s, ribbon::Go::Today, tx)))
+        .child(item("more-browser", &head::GLOBE, "Browser".into()).on_press_tx(|s: &mut App, tx| ribbon_go(s, ribbon::Go::Browser, tx)))
+        .child(item("more-access", &ribbon::KEY, "Access".into()).on_press_tx(|s: &mut App, tx| ribbon_go(s, ribbon::Go::Access, tx)))
+        .child(item("more-settings", &ribbon::GEAR, "Settings".into()).on_press_tx(|s: &mut App, tx| ribbon_go(s, ribbon::Go::Settings, tx)))
+        .child(item("more-commands", &ribbon::TERM, "Commands".into()).on_press_tx(|s: &mut App, tx| ribbon_go(s, ribbon::Go::Commands, tx)));
+    if s.prefs.show_forum || s.forum.is_some() {
+        grid = grid.child(item("more-forum", &ribbon::FORUM, "Forum".into()).on_press_tx(|s: &mut App, tx| ribbon_go(s, ribbon::Go::Forum, tx)));
+    }
+    if s.conn.is_some() {
+        grid = grid.child(item("more-explorer", &head::FOLDER, "Explorer".into()).on_press(|s: &mut App| open_explorer(s, None)));
+    }
+    if conflicts_n > 0 {
+        grid = grid.child(item("more-conflicts", &ribbon::CONFLICT, format!("Conflicts ({conflicts_n})")).on_press_tx(|s: &mut App, tx| ribbon_go(s, ribbon::Go::Conflicts, tx)));
+    }
+    if s.conn.is_some() && !cfg!(target_arch = "wasm32") {
+        grid = grid.child(item("more-ships", &head::GLOBE, "Switch node".into()).on_press(|s: &mut App| {
+            s.global.mobile_drawer = None;
+            s.ships = api::ships();
+            s.ships_open = true;
+        }));
+    }
+    let theme_lbl = match s.prefs.theme.as_str() {
+        "dark" => "Theme: Dark",
+        "light" => "Theme: Light",
+        _ => "Theme: Auto",
+    };
+    grid = grid.child(item("more-theme", &ribbon::GEAR, theme_lbl.into()).on_press(|s: &mut App| next_theme(s)));
+
+    col()
+        .key("mobile-drawer-more")
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .padding(14.0)
+        .gap(12.0)
+        .fill(c.layer_01)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+        .child(row().w_full().justify_center().child(el().w(34.0).h(4.0).radius(2.0).fill(c.border_strong)))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(text("More").font(k.ty.ui_medium).color(c.text_base))
+                .child(IconButton::new(&head::X).control_size(ControlSize::Small).variant(IconButtonVariant::GhostMuted).help("Close").on_press(|s: &mut App| s.global.mobile_drawer = None).build(k).key("mob-drawer-close")),
+        )
+        .child(grid)
+}
+
 fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     if let Some(st) = s.settings.as_ref().filter(|_| !s.editing) {
         return settings_view(s, st, k);
@@ -31969,7 +32311,7 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &k.c;
     // an old revision is read in the open page's place
     let Some(p) = s.old.as_ref().filter(|_| !s.editing).or(s.open.as_ref()) else {
-        return col().w_full().h_full().center().child(text("Pick a page").font(k.ty.ui).color(c.text_muted));
+        return home_view(s, k);
     };
     if s.editing && s.rich {
         let mut spans = rich_spans(&s.edit, k);
@@ -32999,11 +33341,12 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         );
     }
     // the page menu's rows, in the web client's order, for the commands that can run now
+    let mobile = is_mobile_width(s.global.viewport_w);
     let items: Vec<(&str, &str)> = tabhead::MENU.iter().copied().filter(|(id, _)| page && !s.editing && usable(s, id)).collect();
-    if !items.is_empty() {
+    if !items.is_empty() && !(mobile && !s.editing) {
         let dots = IconButton::new(&tabhead::DOTS).variant(IconButtonVariant::GhostMuted).help("Page menu").expanded(s.page_menu).on_press(|s: &mut App| s.page_menu ^= true).build(&k).key("page-menu-open");
         let mut menu = Menu::new("page-menu").trigger(dots).open(s.page_menu).on_close(|s: &mut App| s.page_menu = false);
-        for (id, label) in items {
+        for &(id, label) in &items {
             menu = menu.item(MenuItem::new(label).danger(id == "delete").on_select_tx(move |s: &mut App, tx| {
                 s.page_menu = false;
                 run_command(s, id, tx);
@@ -33011,13 +33354,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         }
         trailing = trailing.child(menu.build(&k, &mut layer));
     }
-    switcher(s, &k, &mut layer);
-    palette_view(s, &k, &mut layer);
-    template_view(s, &k, &mut layer);
-    prompt_view(s, &k, &mut layer);
-    ships_view(s, &k, &mut layer);
-    share_view(s, &k, &mut layer);
-    merge_pick_view(s, &k, &mut layer);
+    // Modals are built after mobile drawers below so dialogs always stack above drawers.
     let nav = |key: &str, icon: &'static rune::Icon, name: &str, by: isize, on: bool| IconButton::new(icon).variant(IconButtonVariant::GhostMuted).help(name).disabled(!on).on_press(move |s: &mut App| step(s, by)).build(&k).key(key.to_owned());
     let editing_title = page
         && remote.is_none()
@@ -33076,22 +33413,126 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         let name = text(title.to_owned()).key("title").font(k.ty.ui_medium).color(k.c.text_base).truncate();
         row().min_w(0.0).shrink().px(6.0).center_y().child(name.min_w(0.0).shrink().help_when_truncated(title.to_owned()))
     };
-    let leading = row()
-        .gap(2.0)
-        .center_y()
-        .child(nav("back", &tabhead::LEFT, "Back", -1, s.trail_at > 0))
-        .child(nav("forward", &tabhead::RIGHT, "Forward", 1, s.trail_at + 1 < s.trail.len()))
-        .child(name);
+    let mobile = is_mobile_width(s.global.viewport_w);
+    let can_back = s.trail_at > 0;
+    let leading = if mobile {
+        let mut r = row().gap(4.0).center_y();
+        if can_back {
+            r = r.child(nav("back", &tabhead::LEFT, "Back", -1, true));
+        }
+        r.child(name)
+    } else {
+        row()
+            .gap(2.0)
+            .center_y()
+            .child(nav("back", &tabhead::LEFT, "Back", -1, can_back))
+            .child(nav("forward", &tabhead::RIGHT, "Forward", 1, s.trail_at + 1 < s.trail.len()))
+            .child(name)
+    };
     let is_split = !s.tgroups.is_empty() && !s.memory;
     // under the top bar, the page's own bar: where it has been, its name, and what can be done with it
-    // In a narrow pane (with the right pane open, or in a split group), trailing controls move to a second row
-    // so they never overlap or clip the page title.
+    // On mobile (non-editing), keep a single calm 48px row with title, Edit action, Inspector icon, and menu.
     let pane_w = if is_split && s.front_rect[2] > 0.0 { s.front_rect[2] } else { s.groups_room.0 };
-    let narrow = pane_w > 0.0 && ((s.editing && pane_w < 720.0) || (!s.editing && pane_w < 540.0));
-    let head = if narrow {
+    let narrow = !mobile && pane_w > 0.0 && ((s.editing && pane_w < 720.0) || (!s.editing && pane_w < 540.0));
+    let head = if mobile && !s.editing {
+        let mut mtrail = row().gap(4.0).center_y();
+        if let Some(sh) = remote {
+            let kept = s.marks.as_deref().is_some_and(|m| marks::has(m, &mark_url(sh)));
+            mtrail = mtrail.child(
+                Button::new(if kept { "Saved" } else { "Bookmark" })
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(star)
+                    .build(&k)
+                    .key("star"),
+            );
+        }
+        if let Some(to) = ask_edit_target(s) {
+            let asked = s.asks.sent.iter().any(|a| a.ship == to.host && a.path == to.path);
+            mtrail = mtrail.child(
+                Button::new(if asked { "Asked" } else { "Ask to edit" })
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(move |s: &mut App| {
+                        let mut t = TextEdit::new("");
+                        t.focused = true;
+                        s.prompt = Some(Prompt::Ask(to.clone(), t));
+                    })
+                    .build(&k)
+                    .key("ask-edit"),
+            );
+        }
+        if page && can_edit {
+            mtrail = mtrail.child(
+                Button::new(edit_lbl)
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Neutral)
+                    .help(toggle_help)
+                    .on_press_tx(|s: &mut App, tx| {
+                        s.global.mobile_drawer = None;
+                        start_edit(s);
+                        tx.instant();
+                        tx.focus_when_shown(FIELD, false);
+                    })
+                    .build(&k)
+                    .key("edit"),
+            );
+        } else if s.settings.is_some() {
+            mtrail = mtrail.child(
+                Button::new("Done")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .on_press_tx(|s: &mut App, tx| {
+                        s.settings = None;
+                        tx.instant();
+                    })
+                    .build(&k)
+                    .key("settings-close"),
+            );
+        }
+        if inspector_relevant(s) {
+            mtrail = mtrail.child(
+                IconButton::new(&topbar::PANE_RIGHT)
+                    .variant(if s.global.mobile_drawer == Some(MobileDrawer::Right) { IconButtonVariant::Neutral } else { IconButtonVariant::GhostMuted })
+                    .help("Page inspector")
+                    .on_press(|s: &mut App| {
+                        let opening = s.global.mobile_drawer != Some(MobileDrawer::Right);
+                        s.global.mobile_drawer = if opening { Some(MobileDrawer::Right) } else { None };
+                        if opening && s.pane == rpane::Tab::Page && s.open.is_some() && !s.memory && s.remote.is_none() {
+                            load_groups(s);
+                            load_sens(s);
+                        }
+                    })
+                    .build(&k)
+                    .key("mob-right"),
+            );
+        }
+        if !items.is_empty() {
+            let dots = IconButton::new(&tabhead::DOTS).variant(IconButtonVariant::GhostMuted).help("Page menu").expanded(s.page_menu).on_press(|s: &mut App| s.page_menu ^= true).build(&k).key("page-menu-open");
+            let mut menu = Menu::new("page-menu-mob").trigger(dots).open(s.page_menu).on_close(|s: &mut App| s.page_menu = false);
+            for (id, label) in &items {
+                let id = *id;
+                menu = menu.item(MenuItem::new(*label).danger(id == "delete").on_select_tx(move |s: &mut App, tx| {
+                    s.page_menu = false;
+                    run_command(s, id, tx);
+                }));
+            }
+            mtrail = mtrail.child(menu.build(&k, &mut layer));
+        }
+        row()
+            .key("tab-head")
+            .w_full()
+            .h(48.0)
+            .px(10.0)
+            .gap(6.0)
+            .center_y()
+            .justify_between()
+            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+            .child(leading.grow(1.0).min_w(0.0))
+            .child(mtrail)
+    } else if narrow || (mobile && s.editing) {
         col().key("tab-head").w_full().px(8.0)
-            .child(row().w_full().h(32.0).center_y().child(leading.grow(1.0).min_w(0.0)))
-            // and wrap among themselves when even that row is too short for them
+            .child(row().w_full().h(36.0).center_y().child(leading.grow(1.0).min_w(0.0)))
             .child(trailing.w_full().min_w(0.0).min_h(32.0).py(2.0).flex_wrap().justify_end())
     } else {
         row().key("tab-head").w_full().h(36.0).px(8.0).gap(8.0).center_y().justify_between().child(leading.grow(1.0).min_w(0.0)).child(trailing)
@@ -33165,135 +33606,139 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     };
     let inset = cx.titlebar_inset();
     let titlebar_band = if inset > 0.0 { rune_kit::shell::TOOLBAR_HEIGHT } else { 0.0 };
-    let mobile = is_mobile_width(s.global.viewport_w);
     let ground = k.c.bg_deep;
     let shell = if mobile {
         let vw = s.global.viewport_w;
-        // Compact bottom navigation bar matching 97-mobar.js: sidebar toggle, back/forward, search/quick-open, edit/read (or new), right pane.
         let waiting = s.waiting.held + s.waiting.unread;
-        let side_label = if waiting > 0 { format!("Files ({waiting})") } else { "Files".into() };
-        let can_back = s.trail_at > 0;
-        let can_fwd = s.trail_at + 1 < s.trail.len();
-        let mob_edit = if page && (can_edit || editing) {
-            Button::new(if editing { read_lbl } else { edit_lbl })
-                .control_size(ControlSize::Small)
-                .variant(if editing { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
-                .on_press_tx(|s: &mut App, tx| {
-                    s.global.mobile_drawer = None;
-                    if s.editing {
-                        to_read(s);
-                    } else {
-                        start_edit(s);
-                        tx.focus_when_shown(FIELD, false);
-                    }
-                    tx.instant();
-                })
-                .build(&k)
-                .key("mob-edit")
-        } else {
-            Button::new("New")
-                .control_size(ControlSize::Small)
-                .variant(ButtonVariant::Ghost)
-                .on_press_tx(|s: &mut App, tx| {
-                    s.global.mobile_drawer = None;
-                    run_command(s, "new", tx);
-                })
-                .build(&k)
-                .key("mob-new")
+        let mob_tab = |key: &'static str, icon: &'static rune::Icon, label: &'static str, active: bool, badge: u32| -> El {
+            let tint = if active { k.c.text_accent } else { k.c.text_muted };
+            let mut icon_box = el().size(22.0, 20.0).center().child(rune::icon(icon, 16.0).color(tint).a11y_hidden());
+            if badge > 0 {
+                let txt = if badge > 99 { "99+".into() } else { badge.to_string() };
+                icon_box = icon_box.child(text(txt).key(format!("{key}-count")).font(k.ty.text_xsmall_medium).color(k.c.text_contrast).fill(k.c.bg_contrast).radius(999.0).px(4.0).absolute(11.0, -3.0).inert().a11y_hidden());
+            }
+            col()
+                .key(key)
+                .role("button")
+                .label(if badge > 0 { format!("{label}, {badge} waiting") } else { label.to_owned() })
+                .grow(1.0)
+                .min_w(0.0)
+                .h(44.0)
+                .gap(2.0)
+                .center()
+                .radius(k.radius.sm)
+                .cursor(rune::Cursor::Pointer)
+                .hover(k.c.hover)
+                .child(icon_box)
+                .child(text(label).font(if active { k.ty.text_xsmall_medium } else { k.ty.small }).color(tint).truncate())
         };
-        let mob_bar = row()
-            .key("mobile-bar")
-            .role("navigation")
-            .label("Bottom bar")
-            .w_full()
-            .h(48.0)
-            .px(8.0)
-            .gap(4.0)
-            .center_y()
-            .justify_between()
-            .fill(k.c.layer_01)
-            .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
-            .child(
-                Button::new(side_label)
-                    .control_size(ControlSize::Small)
-                    .variant(if s.global.mobile_drawer == Some(MobileDrawer::Left) { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
-                    .help("Toggle sidebar drawer")
-                    .on_press(|s: &mut App| {
-                        s.global.mobile_drawer = if s.global.mobile_drawer == Some(MobileDrawer::Left) { None } else { Some(MobileDrawer::Left) };
-                    })
-                    .build(&k)
-                    .key("mob-sidebar"),
-            )
-            .child(
-                row()
-                    .gap(2.0)
-                    .center_y()
-                    .child(IconButton::new(&tabhead::LEFT).variant(IconButtonVariant::GhostMuted).help("Back").disabled(!can_back).on_press(|s: &mut App| step(s, -1)).build(&k).key("mob-back"))
-                    .child(IconButton::new(&tabhead::RIGHT).variant(IconButtonVariant::GhostMuted).help("Forward").disabled(!can_fwd).on_press(|s: &mut App| step(s, 1)).build(&k).key("mob-forward")),
-            )
-            .child(
-                Button::new("Search")
-                    .control_size(ControlSize::Small)
-                    .variant(ButtonVariant::Ghost)
-                    .help("Quick open / search")
-                    .on_press(|s: &mut App| {
-                        s.global.mobile_drawer = None;
-                        let mut q = TextEdit::new("");
-                        q.focused = true;
-                        (s.jump, s.jump_at) = (Some(q), 0);
-                    })
-                    .build(&k)
-                    .key("mob-search"),
-            )
-            .child(mob_edit)
-            .child(
-                IconButton::new(&topbar::PANE_RIGHT)
-                    .variant(if s.global.mobile_drawer == Some(MobileDrawer::Right) { IconButtonVariant::Neutral } else { IconButtonVariant::GhostMuted })
-                    .help("Right pane")
-                    .on_press(|s: &mut App| {
-                        let opening = s.global.mobile_drawer != Some(MobileDrawer::Right);
-                        s.global.mobile_drawer = if opening { Some(MobileDrawer::Right) } else { None };
-                        if opening && s.pane == rpane::Tab::Page && s.open.is_some() && !s.memory && s.remote.is_none() {
-                            load_groups(s);
-                            load_sens(s);
-                        }
-                    })
-                    .build(&k)
-                    .key("mob-right"),
-            );
-        if let Some(which) = s.global.mobile_drawer {
+        let mob_bar = (!s.editing).then(|| {
+            row()
+                .key("mobile-bar")
+                .role("navigation")
+                .label("Bottom bar")
+                .w_full()
+                .h(54.0)
+                .px(4.0)
+                .gap(2.0)
+                .center_y()
+                .fill(k.c.layer_01)
+                .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
+                .child(
+                    mob_tab("mob-sidebar", &head::DOC, "Files", s.global.mobile_drawer == Some(MobileDrawer::Left), 0)
+                        .on_press(|s: &mut App| {
+                            s.global.mobile_drawer = if s.global.mobile_drawer == Some(MobileDrawer::Left) { None } else { Some(MobileDrawer::Left) };
+                        }),
+                )
+                .child(
+                    mob_tab("mob-search", &head::SEARCH, "Search", s.jump.is_some(), 0)
+                        .on_press(|s: &mut App| {
+                            s.global.mobile_drawer = None;
+                            let mut q = TextEdit::new("");
+                            q.focused = true;
+                            (s.jump, s.jump_at) = (Some(q), 0);
+                        }),
+                )
+                .child(
+                    mob_tab("mob-inbox", &ribbon::INBOX, "Inbox", s.inbox, waiting)
+                        .on_press_tx(|s: &mut App, tx| ribbon_go(s, ribbon::Go::Inbox, tx)),
+                )
+                .child(
+                    mob_tab("mob-new", &head::PLUS, "New", false, 0)
+                        .on_press_tx(|s: &mut App, tx| {
+                            s.global.mobile_drawer = None;
+                            run_command(s, "new", tx);
+                        }),
+                )
+                .child(
+                    mob_tab("mob-more", &tabhead::DOTS, "More", s.global.mobile_drawer == Some(MobileDrawer::More), 0)
+                        .on_press(|s: &mut App| {
+                            s.global.mobile_drawer = if s.global.mobile_drawer == Some(MobileDrawer::More) { None } else { Some(MobileDrawer::More) };
+                        }),
+                )
+        });
+        if let Some(which) = s.global.mobile_drawer.filter(|w| *w != MobileDrawer::Right || inspector_relevant(s)) {
             let scrim = el()
                 .key("mobile-scrim")
                 .pin(Some(0.0), Some(titlebar_band), Some(0.0), Some(0.0))
                 .fill(rune::Color::BLACK.alpha(0.45))
                 .on_press(|s: &mut App| s.global.mobile_drawer = None);
             let drawer_w = match which {
-                MobileDrawer::Left => (vw * 0.85).clamp(220.0, 300.0),
-                MobileDrawer::Right => (vw * 0.85).clamp(220.0, 320.0),
+                MobileDrawer::Left => (vw * 0.85).clamp(240.0, 320.0),
+                MobileDrawer::Right => (vw * 0.85).clamp(240.0, 320.0),
+                MobileDrawer::More => vw,
             };
+            let drawer_head = |title: &'static str| {
+                row()
+                    .w_full()
+                    .h(42.0)
+                    .px(12.0)
+                    .center_y()
+                    .justify_between()
+                    .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+                    .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+                    .child(
+                        IconButton::new(&head::X)
+                            .control_size(ControlSize::Small)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .help("Close")
+                            .on_press(|s: &mut App| s.global.mobile_drawer = None)
+                            .build(&k)
+                            .key("mob-drawer-close"),
+                    )
+            };
+            let mut drawer_popups = Vec::new();
             let drawer = match which {
-                MobileDrawer::Left => row()
+                MobileDrawer::Left => col()
                     .key("mobile-drawer-left")
                     .pin(Some(0.0), Some(titlebar_band), None, Some(0.0))
                     .w(drawer_w)
+                    .clip_rounded(0.0)
                     .fill(k.c.bg_base)
                     .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_base)
-                    .child(ribbon_view(s, &k, 0.0))
-                    .child(el().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(tree_menu_view(s, &k, sidebar(s, &k, false, &mut layer), &mut layer))),
+                    .child(drawer_head("Files & Knowledge"))
+                    .child(el().w(drawer_w).grow(1.0).min_w(0.0).min_h(0.0).clip_rounded(0.0).child(tree_menu_view(s, &k, sidebar(s, &k, false, &mut drawer_popups), &mut drawer_popups))),
                 MobileDrawer::Right => col()
                     .key("mobile-drawer-right")
                     .pin(None, Some(titlebar_band), Some(0.0), Some(0.0))
                     .w(drawer_w)
+                    .clip_rounded(0.0)
                     .fill(k.c.bg_base)
                     .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
-                    .child(right_pane(s, &k)),
+                    .child(drawer_head("Page inspector"))
+                    .child(el().w_full().grow(1.0).min_w(0.0).min_h(0.0).clip_rounded(0.0).child(right_pane(s, &k))),
+                MobileDrawer::More => mobile_more_sheet(s, &k),
             };
             layer.push(scrim);
             layer.push(drawer);
+            layer.extend(drawer_popups);
         }
         let mobile_titlebar = (titlebar_band > 0.0).then(|| {
             el().key("mobile-titlebar").w_full().h(titlebar_band).fill(ground).window_drag().a11y_hidden()
         });
+        let idle_sample_note = s.sample && s.note == "sample pages, kept only while the window is open";
+        let has_active_note = !s.note.is_empty() && !idle_sample_note;
+        let show_mob_status = busy || s.offline.is_some() || !s.queue.is_empty() || !s.ops.is_empty() || page_issue(s).is_some() || s.job_wait.is_some() || has_active_note;
         col()
             .w_full()
             .h_full()
@@ -33301,29 +33746,50 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             .fill(ground)
             .children(mobile_titlebar)
             .child(el().w_full().grow(1.0).min_h(0.0).child(main))
-            .child(status_bar(s, &k, busy))
-            .child(mob_bar)
+            .children(show_mob_status.then(|| status_bar(s, &k, busy)))
+            .children(mob_bar)
     } else {
-        let right = IconButton::new(&topbar::PANE_RIGHT).variant(if s.inspector.is_open() { IconButtonVariant::Neutral } else { IconButtonVariant::GhostMuted }).help("Right pane").on_press(toggle_right).build(&k).key("pane-right");
-        let toolbar = if is_split {
-            Toolbar::new().leading(text(format!("{} split groups", s.tgroups.len())).font(k.ty.small).color(k.c.text_muted)).trailing(right)
+        let show_right = inspector_relevant(s);
+        let right = show_right.then(|| {
+            IconButton::new(&topbar::PANE_RIGHT)
+                .variant(if s.inspector.is_open() { IconButtonVariant::Neutral } else { IconButtonVariant::GhostMuted })
+                .help("Right pane")
+                .on_press(toggle_right)
+                .build(&k)
+                .key("pane-right")
+        });
+        let mut toolbar = if is_split {
+            Toolbar::new().leading(text(format!("{} split groups", s.tgroups.len())).font(k.ty.small).color(k.c.text_muted))
         } else {
-            Toolbar::new().leading(tab_strip(s, &k)).trailing(right)
+            Toolbar::new().leading(tab_strip(s, &k))
         };
-        let split_shell = SplitView::new(main)
+        if let Some(r) = right {
+            toolbar = toolbar.trailing(r);
+        }
+        let mut split_builder = SplitView::new(main)
             .sidebar(&s.global.sidebar, |s: &mut App| &mut s.global.sidebar, tree_menu_view(s, &k, sidebar(s, &k, inset == 0.0, &mut layer), &mut layer))
-            .inspector(&s.inspector, |s: &mut App| &mut s.inspector, right_pane(s, &k))
             .toolbar(toolbar)
             // the left pane's toggle is the ribbon's first icon, as on the web
             .hide_sidebar_toggle()
             // the ribbon stands where the window's own buttons would push the toolbar from
-            .titlebar_inset((inset - 40.0).max(0.0))
+            .titlebar_inset((inset - if s.prefs.rail_expanded { 148.0 } else { 40.0 }).max(0.0))
             .frame_inset(8.0)
-            .reduced_motion(cx.is_reduced_motion())
-            .build(&k);
+            .reduced_motion(cx.is_reduced_motion());
+        if show_right {
+            split_builder = split_builder.inspector(&s.inspector, |s: &mut App| &mut s.inspector, right_pane(s, &k));
+        }
+        let split_shell = split_builder.build(&k);
         // the kit's deep background goes behind the ribbon and status bar to match SplitView seamlessly
         row().w_full().h_full().min_h(0.0).fill(ground).child(ribbon_view(s, &k, titlebar_band)).child(col().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(el().w_full().grow(1.0).min_h(0.0).child(split_shell)).child(status_bar(s, &k, busy)))
     };
+    // Build modals after drawers so prompts, switcher, palette, share, and ships always render on top.
+    switcher(s, &k, &mut layer);
+    palette_view(s, &k, &mut layer);
+    template_view(s, &k, &mut layer);
+    prompt_view(s, &k, &mut layer);
+    ships_view(s, &k, &mut layer);
+    share_view(s, &k, &mut layer);
+    merge_pick_view(s, &k, &mut layer);
     if s.global.dropping && !s.editing {
         // said in the middle of the window, over whatever is there
         let hint = if s.map.is_some() && map_changes(s) {
@@ -42445,6 +42911,61 @@ mod tests {
         assert!(matches!(read_family(""), Some(rune::Family::Named(f)) if f.starts_with("Inter")));
         assert!(matches!(read_family("serif"), Some(rune::Family::Named(f)) if f.starts_with("Georgia")));
         assert!(read_family("talon").is_none());
+    }
+
+    #[test]
+    fn part_b_mobile_shell_auto_close_more_sheet_rail_and_home() {
+        let has_key = |rt: &rune::Runtime<App>, k: &str| rt.elements().iter().any(|e| e.key.as_deref() == Some(k));
+        // 1. Mobile 5-slot bottom bar has Files, Search, Inbox, New, More; no status bar when idle.
+        let mut s = sample("welcome");
+        s.global.viewport_w = 390.0;
+        let mut rt = rune::Runtime::new(s, view, (390.0, 844.0), rune::Env::default());
+        rt.frame(0.0);
+        for k in ["mobile-bar", "mob-sidebar", "mob-search", "mob-inbox", "mob-new", "mob-more", "mob-right"] {
+            assert!(has_key(&rt, k), "missing mobile control {k}");
+        }
+        assert!(!has_key(&rt, "statusbar"), "idle mobile screen hides status bar");
+
+        // 2. More sheet opens and ribbon_go auto-closes any open mobile drawer.
+        rt.state.global.mobile_drawer = Some(MobileDrawer::More);
+        rt.frame(0.1);
+        assert!(has_key(&rt, "mobile-drawer-more"));
+        let mut tx = Tx::default();
+        ribbon_go(&mut rt.state, ribbon::Go::Inbox, &mut tx);
+        assert_eq!(rt.state.global.mobile_drawer, None);
+        assert!(rt.state.inbox);
+
+        // 3. Context-aware inspector auto-hides on Home, Inbox, Settings; returns on pages.
+        let mut desk = sample("welcome");
+        desk.global.viewport_w = 1440.0;
+        assert!(inspector_relevant(&desk));
+        desk.open = None;
+        assert!(!inspector_relevant(&desk));
+        let mut rt_home = rune::Runtime::new(desk, view, (1440.0, 900.0), rune::Env::default());
+        rt_home.frame(0.0);
+        assert!(has_key(&rt_home, "home-view"));
+        assert!(has_key(&rt_home, "home-actions"));
+        assert!(!has_key(&rt_home, "pane-right"), "right pane toggle hidden on Home");
+        assert!(has_key(&rt_home, "rail-toggle"));
+
+        // 4. Expanded desktop rail widens from 40px to 148px once animation settles.
+        rt_home.state.prefs.rail_expanded = true;
+        rt_home.frame(1.0);
+        let r = rt_home.elements().iter().find(|e| e.key.as_deref() == Some("ribbon")).map(|e| e.rect).expect("ribbon rect");
+        assert!((r[2] - 148.0).abs() < 1.0, "expanded rail width should be ~148, got {}", r[2]);
+
+        // 5. Mobile search inside left drawer stays clipped inside drawer bounds.
+        let mut sm = sample("welcome");
+        sm.global.viewport_w = 390.0;
+        sm.global.mobile_drawer = Some(MobileDrawer::Left);
+        sm.over = Some(Over::Search);
+        sm.squery = TextEdit::new("rune");
+        run_search(&mut sm);
+        let mut rt_s = rune::Runtime::new(sm, view, (390.0, 844.0), rune::Env::default());
+        rt_s.frame(0.5);
+        let dr = rt_s.elements().iter().find(|e| e.key.as_deref() == Some("mobile-drawer-left")).map(|e| e.rect).expect("drawer rect");
+        let sf = rt_s.elements().iter().find(|e| e.key.as_deref() == Some("search-field")).map(|e| e.rect).expect("search-field rect");
+        assert!(sf[0] + sf[2] <= dr[0] + dr[2] + 1.0, "search-field overflowed drawer: sf={sf:?} dr={dr:?}");
     }
 }
 
