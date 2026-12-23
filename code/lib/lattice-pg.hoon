@@ -689,4 +689,40 @@
   ?:  &(=('<' i.t) ?=([%'/' *] t.t))
     ['<' '\\' $(t t.t)]
   [i.t $(t t.t)]
+::  +replace-in: replace non-overlapping occurrences of `old` with `new` in
+::  `body`. Unless `all` is &, requires a unique occurrence so an ambiguous
+::  patch fails instead of editing the wrong place.
+++  replace-in
+  |=  [body=@t old=@t new=@t all=?]
+  ^-  (each [out=@t count=@ud] [code=@ud msg=@t])
+  ?:  =('' old)  [%| 400 'old text must not be empty']
+  =/  hay=tape  (trip body)
+  =/  ned=tape  (trip old)
+  =/  rep=tape  (trip new)
+  =/  nlen=@ud  (lent ned)
+  =/  hits=(list @ud)  (fand ned hay)
+  ?~  hits  [%| 422 'target text not found in page']
+  =/  pos=(list @ud)
+    =/  todo=(list @ud)  hits
+    =|  acc=(list @ud)
+    =|  floor=@ud
+    |-  ^-  (list @ud)
+    ?~  todo  (flop acc)
+    ?:  (lth i.todo floor)  $(todo t.todo)
+    $(todo t.todo, acc [i.todo acc], floor (add i.todo nlen))
+  =/  cnt=@ud  (lent pos)
+  ?:  &(!all (gth cnt 1))
+    :+  %|  409
+    (crip "target text matched {(num-tape cnt)} times; include more context or pass all=true")
+  =/  out=tape
+    =/  cur=tape  hay
+    =/  at=@ud  0
+    =|  parts=(list tape)
+    |-  ^-  tape
+    ?~  pos  (zing (flop [cur parts]))
+    =/  skip=@ud  (sub i.pos at)
+    =/  head=tape  (scag skip cur)
+    =/  tail=tape  (slag (add skip nlen) cur)
+    $(pos t.pos, cur tail, at (add i.pos nlen), parts [rep head parts])
+  [%& (crip out) cnt]
 --

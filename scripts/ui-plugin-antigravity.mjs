@@ -88,6 +88,14 @@ const fake = http.createServer((req, res) => {
       ],
     });
   }
+  if (route === 'page-patch' || route === 'page-move' || route === 'know-save') {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      sendJson({ ok: true, route, query: Object.fromEntries(u.searchParams.entries()), body: Buffer.concat(chunks).toString('utf8') });
+    });
+    return;
+  }
   if (route === 'page-source') {
     const n = u.searchParams.get('name');
     if (n === 'linked/doc') return sendJson({ name: n, link: { host: A }, body: 'linked body' });
@@ -187,9 +195,18 @@ try {
   check('inherited property name is rejected as unknown tool', badTool.error?.code === -32602, JSON.stringify(badTool));
 
   const toolNames = (await s.rpc('tools/list', {})).result.tools.map((t) => t.name);
-  for (const n of ['memory_index', 'skill_index', 'skill_read', 'skill_save', 'wiki_search', 'wiki_read', 'wiki_write', 'urb_read', 'urb_list', 'web_read']) {
+  for (const n of ['memory_index', 'memory_save', 'skill_index', 'skill_read', 'skill_save', 'wiki_search', 'wiki_read', 'wiki_write', 'wiki_patch', 'wiki_move', 'urb_read', 'urb_list', 'web_read']) {
     check(`antigravity lists ${n}`, toolNames.includes(n));
   }
+
+  let pRes = await s.tool('wiki_patch', { name: 'notes/big', old: 'foo', new: 'bar', base: 3 });
+  check('wiki_patch posts JSON payload to page-patch with base', !pRes.err && pRes.text.includes('"route":"page-patch"') && pRes.text.includes('"base":"3"') && pRes.text.includes('\\"old\\":\\"foo\\"'), pRes.text);
+
+  pRes = await s.tool('wiki_move', { from: 'old/a', to: 'new/a' });
+  check('wiki_move posts from/to to page-move', !pRes.err && pRes.text.includes('"route":"page-move"') && pRes.text.includes('"from":"old/a"') && pRes.text.includes('"to":"new/a"'), pRes.text);
+
+  pRes = await s.tool('memory_save', { key: '/reference/secret', body: 'val', sensitive: true });
+  check('memory_save forwards sensitive=1', !pRes.err && pRes.text.includes('"route":"know-save"') && pRes.text.includes('"sensitive":"1"'), pRes.text);
 
   let r = await s.tool('memory_index', { world: true });
   check('memory_index passes world=1', seen.some((x) => x.includes('know-index?world=1')), seen.join(','));
