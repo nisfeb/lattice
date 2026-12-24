@@ -41,6 +41,8 @@ mod merge;
 mod odf;
 mod orrery;
 mod outline;
+mod home;
+mod inbox;
 mod newpage;
 mod past;
 mod pdf;
@@ -368,9 +370,8 @@ enum SearchFilter {
 enum InboxFilter {
     #[default]
     All,
-    Review,
-    Unread,
-    Comments,
+    New,
+    Read,
 }
 
 /// Top-level Settings categories for desktop sidebar navigation and mobile drill-down.
@@ -2151,6 +2152,8 @@ struct ShipSession {
     comment: TextEdit,
     /// How many comments the ship has in all: it sends the newest 200.
     comments_total: u64,
+    /// The ship has said what comments there are, even if none.
+    comments_known: bool,
     /// A comment is on its way to the ship: Post waits, and the text stays until it is known to have landed.
     comment_sending: bool,
     /// A switch flipped here before the ship said yes, with what it was: put back if the ship refuses.
@@ -2560,6 +2563,18 @@ struct ShipSession {
     search_filter: SearchFilter,
     /// Active Inbox filter tab.
     inbox_filter: InboxFilter,
+    /// The Inbox row that stands open. None until one is chosen or has something new, and empty when all are shut.
+    inbox_open: Option<String>,
+    /// What is typed on Home's line, to be kept as a page.
+    jot: TextEdit,
+    /// Where the reader is in the page in front.
+    place: std::cell::RefCell<home::Place>,
+    /// The memories not checked for long, which Knowledge's home says. Asked for once.
+    lint: Vec<api::KnowLintStale>,
+    lint_asked: bool,
+    lint_req: Latest<Result<api::KnowLint, String>>,
+    /// The count of what waits that its notices were last asked for at.
+    news_asked: Option<(u32, u32)>,
     /// The command palette, when open: what is typed and the row chosen.
     /// New from a template: the ship's templates, the dialog when open
     /// (the one chosen and the name typed), and what to show once the
@@ -2758,6 +2773,7 @@ impl Default for ShipSession {
             comments_on_req: Latest::default(),
             comment: TextEdit::new(""),
             comments_total: 0,
+            comments_known: false,
             comment_sending: false,
             comment_undo: None,
             page_held: HashMap::new(),
@@ -3005,6 +3021,13 @@ impl Default for ShipSession {
             mark_menu: None,
             search_filter: SearchFilter::All,
             inbox_filter: InboxFilter::All,
+            inbox_open: None,
+            jot: TextEdit::new(""),
+            place: Default::default(),
+            lint: Vec::new(),
+            lint_asked: false,
+            lint_req: Latest::default(),
+            news_asked: None,
             templates: Vec::new(),
             templates_req: Latest::default(),
             tmpl: None,
@@ -3138,6 +3161,7 @@ impl ShipSession {
         self.core_req.cancel();
         self.know_req.cancel();
         self.know_tidy_req.cancel();
+        self.lint_req.cancel();
         self.legacy_status_req.cancel();
         self.legacy_migrate_req.cancel();
         self.forum_req.cancel();
@@ -4027,6 +4051,11 @@ fn browse_sample(s: &mut App) {
 /// Switches between pages and memories. Nothing is open after it, and the
 /// trail of visits starts again: a name means one thing in each half.
 fn flip(s: &mut App) {
+    flip_to(s, false);
+}
+
+/// Switches halves. `stay` keeps to the tab in front, where a tab of the other half would be gone to: Home shows either in its place.
+fn flip_to(s: &mut App, stay: bool) {
     if !leave_edit(s) {
         return;
     }
@@ -4055,7 +4084,7 @@ fn flip(s: &mut App) {
     s.query = TextEdit::new("");
     refilter(s);
     s.inspector = s.inspector.collapsed();
-    if let Some(dest) = s.tabs.iter().position(|t| matches!(t.kind, TabKind::Know) == s.memory && (!s.memory || t.know().is_some())) {
+    if let Some(dest) = s.tabs.iter().position(|t| matches!(t.kind, TabKind::Know) == s.memory && (!s.memory || t.know().is_some())).filter(|_| !stay) {
         load_tab(s, dest);
     } else {
         let new_kind = if s.memory { TabKind::Know } else { TabKind::Page };
@@ -5449,6 +5478,7 @@ fn applied(s: &mut App, op: Op) {
         }
         Op::KnowVerified(n) => {
             s.note = format!("verified {n}");
+            s.lint.retain(|x| x.key != n);
             load_know(s);
             if s.know_tidy.is_some() {
                 load_know_tidy(s);
@@ -5953,6 +5983,7 @@ fn setup_session(s: &mut App, waker: Waker) {
     s.hist_req.set_waker(waker.clone());
     s.know_req.set_waker(waker.clone());
     s.know_tidy_req.set_waker(waker.clone());
+    s.lint_req.set_waker(waker.clone());
     s.legacy_status_req.set_waker(waker.clone());
     s.legacy_migrate_req.set_waker(waker.clone());
     s.groups_req.set_waker(waker.clone());
@@ -6143,9 +6174,9 @@ fn open_page(s: &mut App, name: &str) {
         return;
     }
     // the page to open again next run. Only a ship's: sample pages are not kept
-    if !s.memory && s.prefs.recent.first().map(String::as_str) != Some(name) {
+    if !s.memory && (s.prefs.last != name || s.prefs.recent.first().map(String::as_str) != Some(name)) {
         s.prefs.last = name.to_owned();
-        s.prefs.opened(name);
+        s.prefs.opened(name, api::now_millis() / 1000);
         save_prefs(s);
     }
     // a new visit drops what was ahead of it, as a browser does
@@ -7435,6 +7466,7 @@ fn writer_key_with(s: &mut App, ev: &KeyEvent, _tx: Option<&mut Tx>) -> bool {
         || s.query.focused
         || s.squery.focused
         || s.comment.focused
+        || s.jot.focused
         || s.grant_to.focused
         || s.accent_hex.focused
         || s.marks_q.focused
@@ -9836,6 +9868,7 @@ fn sheet_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         || s.squery.focused
         || s.marks_q.focused
         || s.comment.focused
+        || s.jot.focused
         || s.grant_to.focused
         || s.urb.focused
         || s.ban_who.focused
@@ -13456,7 +13489,8 @@ fn reader(id: &str, body: &str, s: &App, k: &Kit, found: bool) -> El {
         dnames_hash(&s.dnames),
         s.pics_gen,
         s.tlon_groups_rev,
-        (found, find_key, s.outline_at, interactive_tasks),
+        // the page's name too: two alike are still two pages to go back to
+        (found, find_key, s.outline_at, interactive_tasks, s.open.as_ref().map(|p| p.name.as_str())),
         &remote_blocks,
         &style,
         rune_kit::math::version(id),
@@ -13487,6 +13521,14 @@ fn reader(id: &str, body: &str, s: &App, k: &Kit, found: bool) -> El {
         if let Some(h) = s.outline_at.and_then(|i| outline::outline(&src, "md").into_iter().nth(i)).filter(|h| !h.words.is_empty()) {
             marks.push((vec![h.words], rune_kit::Highlight::new().key("md-outline")));
         }
+        // each heading's block goes by its place among them, so the page can be gone back to at one
+        let heads: Vec<outline::Heading> = if id == "reader-main" { outline::outline(&src, "md").into_iter().take(home::HEADS).collect() } else { Vec::new() };
+        let keys: Vec<(usize, String)> = heads.iter().enumerate().map(|(i, h)| (h.at, home::head_key(i))).collect();
+        if id == "reader-main" {
+            let mut place = s.place.borrow_mut();
+            place.page = s.open.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+            place.heads = heads.iter().map(home::head_words).collect();
+        }
         let tasks_aligned = interactive_tasks && md::task_states(&src).len() == md::task_states(body).len();
         let src_for_task = src.clone();
         let mut view = style_tlon_links(
@@ -13496,6 +13538,7 @@ fn reader(id: &str, body: &str, s: &App, k: &Kit, found: bool) -> El {
                 .on_link_secondary(|s: &mut App, url, p, _| s.link_menu = Some((url.to_owned(), p)))
                 .images(move |src| pics.get(src).cloned())
                 .highlights(marks)
+                .block_keys(keys)
                 .style(style.clone()),
             &s.tlon_groups,
             k,
@@ -14827,8 +14870,9 @@ fn show_page(s: &mut App, name: &str) {
     load_history(s);
     load_comments(s);
     load_links(s);
-    // a heading marked in the page before is not this page's
+    // a heading marked in the page before is not this page's, and nor is how far down it was
     s.outline_at = None;
+    s.place.borrow().at.set((0.0, 0.0));
     // Cancel any background Orrery polls for previously viewed pages.
     stop_orrery_polling(s, Some(name));
     if pane_shown(s) && pane_now(s) == rpane::Tab::Page {
@@ -15728,6 +15772,7 @@ fn cancel_edit(s: &mut App) {
 /// answer and a save the ship refuses is not lost. `false` when the
 /// editor could not be left, with why said.
 fn leave_edit(s: &mut App) -> bool {
+    home::note_stop(s);
     if skill_saving(s) {
         s.note = "saving skill; please wait".into();
         return false;
@@ -16239,7 +16284,9 @@ fn drained(s: &mut App, (did, out, unwritten): Drained) {
         // and when the ship took it as it was, with nothing kept aside, the page's new revision is all that moved:
         // it is set above, and the tree and the memories are not read again for it
         let plain = read_save && gone_to_ship == 1 && said.is_empty() && !stopped;
-        said.insert(0, if plain { "saved".to_owned() } else { format!("sent {gone_to_ship} saved on this device") });
+        // a line written down on Home is said as what it was, not as something that waited
+        let kept = gone_to_ship == 1 && said.is_empty() && !stopped && s.note == home::KEPT_SENDING;
+        said.insert(0, if plain { "saved".to_owned() } else if kept { home::KEPT.to_owned() } else { format!("sent {gone_to_ship} saved on this device") });
         if !plain {
             // the memories too: one of them may have been among what went
             load_know(s);
@@ -16914,10 +16961,19 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             s.prefs.worn = worn;
             save_prefs(s);
         }
+    home::ask(s);
+    // a ship that does not check its memories has nothing to say of them
+    if let Some(Ok(report)) = s.lint_req.take() {
+        changed = true;
+        s.lint = home::lint_of(&report.stale);
+    }
     if let Some(r) = s.know_tidy_req.take() {
         changed = true;
         match r {
-            Ok(report) => s.know_tidy = Some(Some(report)),
+            Ok(report) => {
+                s.lint = home::lint_of(&report.stale);
+                s.know_tidy = Some(Some(report));
+            }
             Err(e) => {
                 s.know_tidy = None;
                 s.note = format!("memory tidy: {e}");
@@ -17283,7 +17339,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if let Some(r) = s.comments_req.take() {
         changed = true;
         match r {
-            Ok((list, total)) => (s.comments, s.comments_total) = (list, total),
+            Ok((list, total)) => {
+                (s.comments, s.comments_total, s.comments_known) = (list, total, true);
+                inbox::settle(s);
+            }
             Err(e) => s.note = format!("comments: {e}"),
         }
     }
@@ -17415,6 +17474,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 s.held = fast.held;
                 s.notices = fast.items;
                 s.asks = fast.asks;
+                inbox::settle(s);
                 if s.remote.is_some() && !s.shared_req.is_pending() {
                     load_shared(s);
                 }
@@ -17455,6 +17515,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             Ok(list) => {
                 s.waiting.unread = list.iter().filter(|n| !n.read).count() as u32;
                 s.notices = list;
+                inbox::settle(s);
                 if s.remote.is_some() && !s.shared_req.is_pending() {
                     load_shared(s);
                 }
@@ -22289,6 +22350,9 @@ fn go_inbox(s: &mut App) {
         s.settings = None;
         s.shared_open = false;
         s.exploring = false;
+        // the first thread with something new opens by itself
+        s.inbox_open = None;
+        inbox::settle(s);
         load_comments(s);
     }
 }
@@ -24211,6 +24275,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("open", "Open a page"),
     ("search", "Search your pages and notes"),
     ("tab", "New tab"),
+    ("home", "Home"),
     ("tab-copy", "Open this page in a new tab"),
     ("tab-close", "Close this tab"),
     ("split", "Split: hold this page beside, or close the split"),
@@ -24364,6 +24429,7 @@ fn run_command(s: &mut App, id: &str, tx: &mut Tx) {
             tx.focus_when_shown(FIELD, false);
         }
         "tab" => new_tab(s),
+        "home" => home::go(s),
         "split" => toggle_split(s),
         "tab-copy" => {
             if let Some(name) = s.open.as_ref().map(|p| p.name.clone()) {
@@ -26245,11 +26311,10 @@ fn when_said(when: &str, k: &Kit) -> El {
     text(said).help(full).font(k.ty.small).color(k.c.text_faint)
 }
 
-/// One comment in 4-part card order: header (sender + timestamp), context subtitle (page),
-/// message body, and bottom action bar (filled primary CTA, red-separated destructive button).
-fn comment_card(s: &App, m: &Comment, k: &Kit, link: bool, held: bool, busy: bool) -> El {
+/// One comment beside its page: header (sender + timestamp), message body, and bottom action bar (filled primary CTA, red-separated destructive button).
+fn comment_card(m: &Comment, k: &Kit, held: bool, busy: bool) -> El {
     let c = &k.c;
-    let (page, id, to) = (m.page.clone(), m.id.clone(), m.page.clone());
+    let (page, id) = (m.page.clone(), m.id.clone());
     let top = row()
         .w_full()
         .gap(6.0)
@@ -26265,26 +26330,6 @@ fn comment_card(s: &App, m: &Comment, k: &Kit, link: bool, held: bool, busy: boo
         .fill(c.layer_01)
         .border_sides([1.0, 1.0, 1.0, if held { 3.0 } else { 1.0 }], if held { c.warning.icon } else { c.border_weak })
         .child(top);
-    if link {
-        let prefix = if held { "Held on " } else { "Comment on " };
-        card = card.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(2.0)
-                .center_y()
-                .child(text(prefix).font(k.ty.small).color(c.text_muted))
-                .child(
-                    trunc_button(page_shown_as(s, &m.page).title)
-                        .control_size(ControlSize::Small)
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(move |s: &mut App| open_comment_page(s, &to))
-                        .build(k)
-                        .shrink()
-                        .key(format!("comment-page-{}", m.id)),
-                ),
-        );
-    }
     card = card.child(text(m.body.clone()).font(k.ty.ui).color(c.text_base).wrap_anywhere().selectable(true));
     let mut acts = row().w_full().pt(4.0).gap(8.0).center_y().flex_wrap();
     if held {
@@ -26352,18 +26397,16 @@ fn open_comment_page(s: &mut App, name: &str) {
     }
 }
 
-/// Marks one notice read, or all with no id. On sample pages, in place.
-fn mark_read(s: &mut App, id: Option<String>) {
+/// Marks every notice read. On sample pages, in place.
+fn mark_all_read(s: &mut App) {
     match s.conn.clone() {
-        Some(c) => s.op_req.request((c, id), |(c, id)| {
-            c.notice_read(id.as_deref())?;
-            Ok(Op::Commented(if id.is_some() { "marked read".into() } else { "all activity marked read".into() }))
+        Some(c) => s.op_req.request(c, |c| {
+            c.notice_read(None)?;
+            Ok(Op::Commented("all activity marked read".into()))
         }),
         None => {
-            for n in s.notices.iter_mut().filter(|n| id.as_ref().is_none_or(|i| *i == n.id)) {
-                n.read = true;
-            }
-            s.waiting.unread = s.notices.iter().filter(|n| !n.read).count() as u32;
+            s.notices.iter_mut().for_each(|n| n.read = true);
+            s.waiting.unread = 0;
         }
     }
 }
@@ -26418,157 +26461,10 @@ fn open_notice(s: &mut App, n: &Notice) {
         Opens::Nothing => return,
     }
     if !n.read {
-        match s.conn.clone() {
-            // marked behind what was opened, and said by the mark going: its answer has nothing to add, and on the
-            // request the other actions share it took the place of whatever the opening had to say
-            Some(c) => {
-                let id = n.id.clone();
-                spawn(move || drop(c.notice_read(Some(&id))));
-                for x in s.notices.iter_mut().filter(|x| x.id == n.id) {
-                    x.read = true;
-                }
-                s.waiting.unread = s.waiting.unread.saturating_sub(1);
-            }
-            None => mark_read(s, Some(n.id.clone())),
-        }
+        // marked behind what was opened: its answer has nothing to add, and on the request the other actions
+        // share it took the place of whatever the opening had to say
+        inbox::mark_behind(s, vec![n.id.clone()]);
     }
-}
-
-/// The activity notices in 4-part card order: header, context subtitle, body, bottom action bar.
-fn activity_view(s: &App, k: &Kit, unread_only: bool) -> El {
-    let c = &k.c;
-    let unread = s.notices.iter().filter(|n| !n.read).count();
-    let mut head = row().w_full().center_y().gap(8.0).flex_wrap().child(text(if unread > 0 { format!("Activity, {unread} unread") } else { "Activity".to_owned() }).font(k.ty.ui_medium).color(c.text_base).grow(1.0).min_w(0.0));
-    if unread > 0 {
-        head = head.child(Button::new("Mark all read").control_size(ControlSize::Small).variant(ButtonVariant::Ghost).on_press(|s: &mut App| mark_read(s, None)).build(k).key("notice-read-all"));
-    }
-    let mut list = col().key("notice-list").w_full().gap(8.0).child(head);
-    let mut shown = 0usize;
-    for n in s.notices.iter().filter(|n| !unread_only || !n.read) {
-        shown += 1;
-        let when = Rev::format_when(&n.when);
-        let mut top = row().w_full().gap(6.0).center_y();
-        if !n.read {
-            top = top.child(text("new").font(k.ty.text_xsmall_medium).color(c.text_accent).px(5.0).py(1.0).radius(999.0).fill(sel_tint(k)));
-        }
-        top = top
-            .child(text(n.who.clone()).help(n.who.clone()).font(k.ty.small_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0))
-            .child(text(when).font(k.ty.small).color(c.text_faint));
-        // a comment is on a page of this ship, which goes by its name
-        let label = if let Opens::Page(p) = n.opens() { format!("comment on {}", page_shown_as(s, &p).title) } else { n.label() };
-        let mut card = col()
-            .key(format!("notice-{}", n.id))
-            .w_full()
-            .padding(12.0)
-            .gap(6.0)
-            .radius(k.radius.md)
-            .fill(c.layer_01)
-            .border_sides([1.0, 1.0, 1.0, if !n.read { 3.0 } else { 1.0 }], if !n.read { c.text_accent } else { c.border_weak })
-            .child(top);
-        if !label.is_empty() {
-            card = card.child(text(label).font(k.ty.small).color(c.text_muted).wrap_anywhere());
-        }
-        if !n.body.is_empty() {
-            card = card.child(text(n.body.clone()).font(k.ty.ui).color(c.text_base).wrap_anywhere().selectable(true));
-        }
-        if !n.read || n.opens() != Opens::Nothing {
-            let mut acts = row().w_full().pt(4.0).gap(8.0).center_y().flex_wrap();
-            if n.opens() != Opens::Nothing {
-                let to = n.clone();
-                acts = acts.child(Button::new("Open").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(move |s: &mut App| open_notice(s, &to)).build(k).key(format!("notice-open-{}", n.id)));
-            }
-            if !n.read {
-                let id = n.id.clone();
-                acts = acts.child(Button::new("Mark read").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).on_press(move |s: &mut App| mark_read(s, Some(id.clone()))).build(k).key(format!("notice-read-{}", n.id)));
-            }
-            card = card.child(acts);
-        }
-        list = list.child(card);
-    }
-    if shown == 0 {
-        let empty_msg = if unread_only {
-            "No unread activity."
-        } else if s.notices_req.is_pending() || s.inbox_fast_req.is_pending() {
-            "Loading activity\u{2026}"
-        } else {
-            "No activity yet. Comments from other ships, forum replies, shares and asks to edit show here."
-        };
-        list = list.child(text(empty_msg).font(k.ty.small).color(c.text_muted).wrap_anywhere());
-    }
-    list
-}
-
-/// Every page's comments, newest first, with Inbox filter tabs (All, Needs review, Unread, Comments).
-fn inbox_view(s: &App, k: &Kit) -> El {
-    let c = &k.c;
-    let mobile = is_mobile_width(s.global.viewport_w);
-    // one answer at a time: a second press while the first is out would be a second request
-    let busy = s.op_req.is_pending();
-    let unread = s.notices.iter().filter(|n| !n.read).count();
-    let review_lbl = if s.held.is_empty() { "Needs review".to_owned() } else { format!("Needs review ({})", s.held.len()) };
-    let unread_lbl = if unread == 0 { "Unread".to_owned() } else { format!("Unread ({unread})") };
-    let filters = row()
-        .key("inbox-filters")
-        .w_full()
-        .gap(4.0)
-        .flex_wrap()
-        .child(seg_pill("All", s.inbox_filter == InboxFilter::All, k).on_press(|s: &mut App| s.inbox_filter = InboxFilter::All).key("inbox-tab-all"))
-        .child(seg_pill(review_lbl, s.inbox_filter == InboxFilter::Review, k).on_press(|s: &mut App| s.inbox_filter = InboxFilter::Review).key("inbox-tab-review"))
-        .child(seg_pill(unread_lbl, s.inbox_filter == InboxFilter::Unread, k).on_press(|s: &mut App| s.inbox_filter = InboxFilter::Unread).key("inbox-tab-unread"))
-        .child(seg_pill("Comments", s.inbox_filter == InboxFilter::Comments, k).on_press(|s: &mut App| s.inbox_filter = InboxFilter::Comments).key("inbox-tab-comments"));
-
-    let mut list = col().key("inbox-list").w_full().gap(8.0);
-    for m in &s.comments {
-        list = list.child(comment_card(s, m, k, true, false, busy));
-    }
-    if s.comments.is_empty() {
-        list = list.child(text(if s.comments_req.is_pending() || s.inbox_fast_req.is_pending() { "Loading comments\u{2026}" } else { "No comments. They are off until switched on for a page, in its Comments pane." }).font(k.ty.small).color(c.text_muted).wrap_anywhere());
-    }
-    // what waits for an answer comes first, and only when something does (or when Needs review tab is active)
-    let mut waiting = col().key("held-list").w_full().gap(8.0);
-    if !s.held.is_empty() {
-        waiting = waiting.child(text(format!("Held for your yes: {}", s.held.len())).font(k.ty.ui_medium).color(c.text_base));
-        for m in &s.held {
-            waiting = waiting.child(comment_card(s, m, k, true, true, busy));
-        }
-    } else if s.inbox_filter == InboxFilter::Review {
-        waiting = waiting.child(text("Nothing waiting for your review.").font(k.ty.small).color(c.text_muted));
-    }
-    let head = col()
-        .w_full()
-        .gap(4.0)
-        .child(text("Inbox").font(k.ty.body_medium).color(c.text_base))
-        .child(text("What waits for your yes, what happened, and the comments on your pages, newest first.").font(k.ty.small).color(c.text_muted).wrap_anywhere());
-    let shown = s.comments.len() as u64;
-    let count = if s.comments_total > shown { format!("Comments: the newest {shown} of {}", s.comments_total) } else { "Comments".to_owned() };
-    let comments_sec = col().w_full().gap(8.0).child(text(count).key("inbox-count").font(k.ty.ui_medium).color(c.text_base)).child(list);
-
-    let mut body = col()
-        .w_full()
-        .max_w(760.0)
-        .min_w(0.0)
-        .padding(if mobile { 16.0 } else { 28.0 })
-        .gap(16.0)
-        .child(head)
-        .child(filters);
-    match s.inbox_filter {
-        InboxFilter::All => {
-            if !s.held.is_empty() {
-                body = body.child(waiting);
-            }
-            body = body.child(activity_view(s, k, false)).child(comments_sec);
-        }
-        InboxFilter::Review => body = body.child(waiting),
-        InboxFilter::Unread => body = body.child(activity_view(s, k, true)),
-        InboxFilter::Comments => body = body.child(comments_sec),
-    }
-    col()
-        .key("inbox")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .child(col().w_full().items_center().child(body))
-        .scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
 /// The comments pane: whether comments are on, the page's comments
@@ -26638,7 +26534,7 @@ fn comments_view(s: &App, k: &Kit) -> El {
     let mine: Vec<&Comment> = s.comments.iter().filter(|m| m.page == p.name).collect();
     let mut list = col().key("comment-list").w_full().gap(8.0);
     for m in &mine {
-        list = list.child(comment_card(s, m, k, false, false, busy));
+        list = list.child(comment_card(m, k, false, busy));
     }
     if mine.is_empty() {
         list = list.child(text(if s.comments_req.is_pending() { "Reading the comments" } else { "No comments on this page." }).font(k.ty.small).color(c.text_muted));
@@ -26648,7 +26544,7 @@ fn comments_view(s: &App, k: &Kit) -> El {
     if let Some(held) = held {
         let mut waiting = col().key("page-held").w_full().gap(8.0).child(text(format!("Held for your yes: {}", held.len())).font(k.ty.small_medium).color(c.text_base));
         for m in held {
-            waiting = waiting.child(comment_card(s, m, k, false, true, busy));
+            waiting = waiting.child(comment_card(m, k, true, busy));
         }
         list = col().w_full().gap(8.0).child(waiting).child(list);
     }
@@ -29716,6 +29612,7 @@ fn typed_sum(s: &App) -> u64 {
     };
     add(&s.edit);
     add(&s.comment);
+    add(&s.jot);
     for e in s.find.iter().chain(s.seek.as_ref().map(|b| &b.q)) {
         add(e);
     }
@@ -31638,8 +31535,11 @@ fn switched(s: &mut App, r: Result<String, String>) {
     }
 }
 
-/// What the comment field's text is for: the thread of another ship's page in front, or this ship's page.
+/// What the comment field's text is for: the page of the thread open in the Inbox, the thread of another ship's page in front, or this ship's page.
 fn comment_key(s: &App) -> String {
+    if s.inbox {
+        return inbox::answers(s);
+    }
     match (thread_here(s), &s.open) {
         (Some(t), _) => t.url.clone(),
         (None, Some(p)) if !s.memory && s.remote.is_none() => p.name.clone(),
@@ -34521,138 +34421,6 @@ fn inspector_relevant(s: &App) -> bool {
     page_shown(s) && s.know_tidy.is_none()
 }
 
-/// Home / New Tab dashboard shown when no page or folder is open.
-fn home_view(s: &App, k: &Kit) -> El {
-    let c = &k.c;
-    let mobile = is_mobile_width(s.global.viewport_w);
-    let pad = if mobile { 16.0 } else { 28.0 };
-    let head = col()
-        .w_full()
-        .gap(4.0)
-        .child(text(if s.memory { "Knowledge" } else { "Welcome back" }).font(k.ty.body_medium).color(c.text_base))
-        .child(text(if s.memory { "Pick a memory or start a new entry." } else { "Pick up where you left off, or start something new." }).font(k.ty.small).color(c.text_muted).wrap());
-
-    let action_card = |key: &'static str, icon: &'static rune::Icon, title: &'static str, sub: &'static str| {
-        col()
-            .key(key)
-            .role("button")
-            .label(title)
-            .grow(1.0)
-            .min_w(if mobile { 140.0 } else { 132.0 })
-            .padding(12.0)
-            .gap(4.0)
-            .radius(k.radius.md)
-            .fill(c.layer_01)
-            .border(1.0, c.border_weak)
-            .hover(c.hover)
-            .cursor(rune::Cursor::Pointer)
-            .child(rune::icon(icon, 16.0).color(c.text_accent).a11y_hidden())
-            .child(text(title).font(k.ty.ui_medium).color(c.text_base))
-            .children((!mobile || !sub.starts_with("Ctrl+")).then(|| text(sub).font(k.ty.small).color(c.text_muted)))
-    };
-
-    let quick = row()
-        .key("home-actions")
-        .w_full()
-        .gap(8.0)
-        .flex_wrap()
-        .child(action_card("home-new", &head::PLUS, if s.memory { "New memory" } else { "New page" }, "Ctrl+N").on_press_tx(|s: &mut App, tx| run_command(s, "new", tx)))
-        .child(action_card("home-today", &ribbon::CAL, "Today's journal", "Daily note").on_press_tx(|s: &mut App, tx| ribbon_go(s, ribbon::Go::Today, tx)))
-        .child(action_card("home-jump", &head::SEARCH, "Jump to page", "Ctrl+O").on_press(|s: &mut App| seek::open(s, seek::here(s), "")))
-        .child(action_card("home-capture", &head::MD, "Capture", "To inbox").on_press_tx(|s: &mut App, tx| run_command(s, "capture", tx)));
-
-    let mut out = col().key("home-view").w_full().max_w(640.0).min_w(0.0).padding(pad).gap(18.0).child(head).child(quick);
-    if s.memory {
-        let mems: Vec<String> = s.names.iter().take(6).cloned().collect();
-        if !mems.is_empty() {
-            let mut list = col().w_full().gap(2.0).padding(4.0).radius(k.radius.md).fill(c.layer_01).border(1.0, c.border_weak);
-            for (i, name) in mems.into_iter().enumerate() {
-                let pick = name.clone();
-                list = list.child(
-                    row()
-                        .key(format!("home-recent-{i}"))
-                        .role("button")
-                        .label(name.clone())
-                        .w_full()
-                        .h(32.0)
-                        .px(8.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(k.radius.sm)
-                        .hover(c.hover)
-                        .cursor(rune::Cursor::Pointer)
-                        .on_press(move |s: &mut App| open_page(s, &pick))
-                        .child(rune::icon(&head::KNOW, 14.0).color(c.text_accent).a11y_hidden())
-                        .child(text(name).font(k.ty.ui).color(c.text_base).truncate().grow(1.0).min_w(0.0)),
-                );
-            }
-            out = out.child(col().w_full().gap(6.0).child(text("Memories").font(k.ty.small_medium).color(c.text_muted)).child(list));
-        }
-    } else {
-        let pages = page_names(s);
-        let mut recents: Vec<String> = s.prefs.recent.iter().filter(|n| pages.iter().any(|p| p == *n)).take(6).cloned().collect();
-        if recents.is_empty() {
-            recents = pages.iter().take(6).cloned().collect();
-        }
-        if !recents.is_empty() {
-            let mut list = col().w_full().gap(2.0).padding(4.0).radius(k.radius.md).fill(c.layer_01).border(1.0, c.border_weak);
-            for (i, name) in recents.into_iter().enumerate() {
-                let kind = s.files.get(&name).and_then(|n| n.data.as_ref()).map(|d| d.kind.as_str()).unwrap_or("md");
-                let (ic, col_ic) = head::kind_icon_color(kind);
-                let shown = page_shown_as(s, &name);
-                let pick = name.clone();
-                list = list.child(
-                    row()
-                        .key(format!("home-recent-{i}"))
-                        .role("button")
-                        .label(shown.said())
-                        .w_full()
-                        .h(if mobile { 44.0 } else { 32.0 })
-                        .px(8.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(k.radius.sm)
-                        .hover(c.hover)
-                        .cursor(rune::Cursor::Pointer)
-                        .on_press_tx(move |s: &mut App, tx| jump_to(s, &pick, tx))
-                        .child(rune::icon(ic, 14.0).color(col_ic).a11y_hidden())
-                        .child(name_cells(&shown, k.ty.ui, c.text_base, mobile, k)),
-                );
-            }
-            out = out.child(col().w_full().gap(6.0).child(text("Recent pages").font(k.ty.small_medium).color(c.text_muted)).child(list));
-        }
-        let openable_shared: Vec<&Shared> = s.shared.iter().filter(|sh| !(sh.know() && sh.dir)).take(4).collect();
-        if !openable_shared.is_empty() {
-            let mut slist = col().w_full().gap(2.0).padding(4.0).radius(k.radius.md).fill(c.layer_01).border(1.0, c.border_weak);
-            for (i, sh) in openable_shared.into_iter().enumerate() {
-                let id = swm::row_id(sh);
-                let shown = swm::name(sh);
-                let label = format!("{shown} ({})", sh.host);
-                slist = slist.child(
-                    row()
-                        .key(format!("home-shared-{i}"))
-                        .role("button")
-                        .label(label)
-                        .w_full()
-                        .h(32.0)
-                        .px(8.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(k.radius.sm)
-                        .hover(c.hover)
-                        .cursor(rune::Cursor::Pointer)
-                        .on_press(move |s: &mut App| open_shared(s, &id))
-                        .child(rune::icon(&head::LINK, 14.0).color(c.text_accent).a11y_hidden())
-                        .child(text(shown).font(k.ty.ui).color(c.text_base).truncate().grow(1.0).min_w(0.0))
-                        .child(text(sh.host.clone()).font(k.ty.small).color(c.text_muted).truncate()),
-                );
-            }
-            out = out.child(col().w_full().gap(6.0).child(text("Shared with me").font(k.ty.small_medium).color(c.text_muted)).child(slist));
-        }
-    }
-    col().w_full().h_full().min_h(0.0).child(col().w_full().items_center().child(out)).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
-}
-
 /// The handle a bottom sheet has at its top.
 fn sheet_top(k: &Kit) -> El {
     row().w_full().justify_center().child(el().w(34.0).h(4.0).radius(2.0).fill(k.c.border_strong))
@@ -34685,6 +34453,7 @@ fn mobile_more_sheet(s: &App, k: &Kit) -> El {
         .w_full()
         .gap(8.0)
         .flex_wrap()
+        .child(item("more-home", &pins::HOME, "Home".into()).on_press(home::go))
         .child(item("more-today", &ribbon::CAL, "Today".into()).on_press_tx(|s: &mut App, tx| ribbon_go(s, ribbon::Go::Today, tx)))
         .child(item("more-browser", &head::GLOBE, "Browser".into()).on_press_tx(|s: &mut App, tx| ribbon_go(s, ribbon::Go::Browser, tx)))
         .child(item("more-access", &ribbon::KEY, "Access".into()).on_press_tx(|s: &mut App, tx| ribbon_go(s, ribbon::Go::Access, tx)))
@@ -34767,7 +34536,7 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         return shared_view(s, k);
     }
     if s.inbox && !s.editing {
-        return inbox_view(s, k);
+        return inbox::view(s, k);
     }
     if let Some(dir) = s.folder.as_ref().filter(|_| s.open.is_none()) {
         return folder_view(dir, s, k);
@@ -34775,7 +34544,7 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &k.c;
     // an old revision is read in the open page's place
     let Some(p) = s.old.as_ref().filter(|_| !s.editing).or(s.open.as_ref()) else {
-        return home_view(s, k);
+        return home::view(s, k);
     };
     if s.editing && s.rich {
         let mut spans = rich_spans(&s.edit, k);
@@ -34965,6 +34734,7 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     if let Some((_, _, why)) = s.tex_why.as_ref().filter(|(n, rev, _)| *n == p.name && *rev == p.rev) {
         page = page.child(text(why.clone()).key("tex-why").font(k.ty.small).color(c.text_muted).wrap());
     }
+    home::watch(s);
     col()
         .key("reader")
         .transition(rune::Transition::none())
@@ -34972,6 +34742,10 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .h_full()
         .min_h(0.0)
         .child(col().key(format!("page:{}", p.name)).w_full().items_center().child(page.child(shown)))
+        .on_scroll_offset({
+            let at = s.place.borrow().at.clone();
+            move |to| at.set((to.offset[1], to.max[1]))
+        })
         .scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
 }
 
@@ -35607,6 +35381,7 @@ fn focused_edit_state(s: &App) -> primary::FocusedEdit<'_> {
         &s.ban_who,
         &s.accent_hex,
         &s.url,
+        &s.jot,
     ]
     .into_iter()
     .enumerate()
@@ -35664,7 +35439,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     } else if s.access {
         "Access"
     } else {
-        named.as_ref().map(|n| n.title.as_str()).or(path).unwrap_or("lattice")
+        named.as_ref().map(|n| n.title.as_str()).or(path).unwrap_or(if home::shown(s) { "Home" } else { "lattice" })
     };
     let busy = s.tree_req.is_pending() || s.page_req.is_pending() || s.save_req.is_pending() || s.drain_req.is_pending() || s.op_req.is_pending() || s.exp_req.is_pending() || s.grub_req.is_pending() || s.grub_save_req.is_pending() || s.skills_req.is_pending();
     let mut layer = Vec::new();
@@ -35672,7 +35447,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let remote = s.remote.as_ref().filter(|_| page);
     // the Edit and Read switch: a page shows it, a screen that is no page (the forum, the inbox, a folder) does not
     let (editing, can_edit) = (page && s.editing, remote.is_none_or(Shared::editable));
-    let mut trailing = row().gap(6.0).center_y();
+    let mut trailing = row().gap(6.0).center_y().children(home::halves(s, &k));
     // who else is on the page comes first, where it is seen without looking for it
     if let Some(chips) = here_chips(s, &k).filter(|_| page) {
         trailing = trailing.child(chips);
@@ -35953,7 +35728,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     // On mobile (non-editing), keep a single calm 48px row with title, Edit action, Inspector icon, and menu.
     let narrow = !mobile && pane_w > 0.0 && ((s.editing && pane_w < 720.0) || (!s.editing && pane_w < 540.0));
     let head = if mobile && !s.editing {
-        let mut mtrail = row().gap(4.0).center_y();
+        let mut mtrail = row().gap(4.0).center_y().children(home::halves(s, &k));
         if let Some(sh) = remote {
             let kept = s.marks.as_deref().is_some_and(|m| marks::has(m, &mark_url(sh)));
             mtrail = mtrail.child(
@@ -36669,6 +36444,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         || s.marks_q.focused
         || s.settings.as_ref().is_some_and(|st| st.q.focused)
         || s.comment.focused
+        || s.jot.focused
         || s.grant_to.focused
         || s.urb.focused
         || s.ban_who.focused
@@ -38316,7 +38092,7 @@ mod tests {
         let names: Vec<String> = seek::rows(&s, "  ", seek::Scope::Pages).0.iter().map(seek::Row::key).collect();
         assert_eq!(names, ["jump:notes/today", "jump:welcome", "jump:budget"]);
         for i in 0..20 {
-            s.prefs.opened(&format!("p{i}"));
+            s.prefs.opened(&format!("p{i}"), i);
         }
         assert_eq!(s.prefs.recent.len(), 10);
         // a name no page has can be made, an exact one cannot, and a typed name becomes a path
@@ -39221,7 +38997,7 @@ mod tests {
         s.notices[1].read = false;
         open_notice(&mut s, &forum);
         assert!(!s.notices[1].read);
-        mark_read(&mut s, None);
+        mark_all_read(&mut s);
         assert!(s.notices.iter().all(|n| n.read));
     }
 
@@ -44501,7 +44277,7 @@ mod tests {
                     failures.push(format!("vp={vp:?} inbox: {e}"));
                 }
                 let els = rt.elements();
-                for needle in ["Check https://example.invalid/", "Held comment pointing to https://", "Normal comment with unbroken link https://"] {
+                for needle in ["Check https://example.invalid/", "\u{201c}Held comment pointing to https://", "Normal comment with unbroken link https://"] {
                     let node = els.iter().find(|e| e.text.as_deref().is_some_and(|t| t.starts_with(needle)));
                     match node {
                         Some(n) if n.rect[3] >= 30.0 => {}
@@ -46435,7 +46211,7 @@ mod tests {
     fn part_f_inbox_signin_modals_scad_writer_and_errors() {
         let has_key = |rt: &rune::Runtime<App>, k: &str| rt.elements().iter().any(|e| e.key.as_deref() == Some(k));
 
-        // 1. Inbox filter tabs work and cards keep 4-part order (actions at bottom, below body).
+        // 1. The Inbox has its filters, what waits for a yes, and a row for each page.
         let mut si = sample("welcome");
         si.global.viewport_w = 1440.0;
         si.inbox = true;
@@ -46443,13 +46219,9 @@ mod tests {
         si.notices.push(Notice { id: "n1".into(), kind: "comment".into(), who: "~zod".into(), place: "welcome".into(), body: "Nice note".into(), when: String::new(), read: false, ..Notice::default() });
         let mut rt_i = rune::Runtime::new(si, view, (1440.0, 900.0), rune::Env::default());
         rt_i.frame(0.2);
-        for k in ["inbox-filters", "inbox-tab-all", "inbox-tab-review", "inbox-tab-unread", "inbox-tab-comments"] {
+        for k in ["inbox-filters", "inbox-tab-all", "inbox-tab-new", "inbox-tab-read", "held-h1", "inbox-row-page:welcome"] {
             assert!(has_key(&rt_i, k), "missing inbox filter {k}");
         }
-        rt_i.update(|s, _| s.inbox_filter = InboxFilter::Unread);
-        rt_i.frame(0.4);
-        assert!(has_key(&rt_i, "notice-n1"));
-        assert!(!has_key(&rt_i, "held-h1"), "Unread tab should hide held list");
 
         // 2. Sign-in shows Node address/Access code labels, helper text, and secondary buttons.
         let mut sl = init();

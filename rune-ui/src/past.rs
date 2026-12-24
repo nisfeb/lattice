@@ -567,7 +567,8 @@ mod tests {
         assert_eq!(s.old.as_ref().map(|o| o.body.as_str()), Some("Line 7 here now"), "one in hand is shown at once");
         s.past.texts.remove(&8);
         pick(s, 8, false);
-        assert!(s.old_req.is_pending(), "one that is not is asked for");
+        // nothing listens there, so the answer may be back already
+        assert!(s.old_req.is_pending() || s.old_req.take().is_some(), "one that is not is asked for");
     }
 
     /// What a version is compared with, and how its changes are said: the entry it is told in, or the save by itself.
