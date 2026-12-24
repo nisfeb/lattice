@@ -367,7 +367,7 @@ pub fn view(s: &App, n: &NewPage, k: &Kit, band: f32, layer: &mut Vec<El>) {
         .on_press_tx(|s: &mut App, tx| {
             s.prompt = None;
             if s.editing {
-                tx.focus_when_shown(FIELD, false);
+                tx.focus_when_shown(live::field(s), false);
             }
         })
         .build(k)
@@ -378,7 +378,7 @@ pub fn view(s: &App, n: &NewPage, k: &Kit, band: f32, layer: &mut Vec<El>) {
         .on_press_tx(|s: &mut App, tx| {
             confirm(s);
             if s.prompt.is_none() && s.editing {
-                tx.focus_when_shown(FIELD, false);
+                tx.focus_when_shown(live::field(s), false);
             }
         })
         .build(k)

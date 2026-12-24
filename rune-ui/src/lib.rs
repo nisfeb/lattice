@@ -32,6 +32,7 @@ mod funcs;
 mod head;
 mod here;
 mod linkedit;
+mod live;
 mod map;
 mod marks;
 mod mapio;
@@ -2577,6 +2578,8 @@ struct ShipSession {
     jot: TextEdit,
     /// Where the reader is in the page in front.
     place: std::cell::RefCell<home::Place>,
+    /// The rich editor's fields. In a cell since they are made again as the page is drawn.
+    live: std::cell::RefCell<live::Live>,
     /// The memories not checked for long, which Knowledge's home says. Asked for once.
     lint: Vec<api::KnowLintStale>,
     lint_asked: bool,
@@ -2908,6 +2911,7 @@ impl Default for ShipSession {
             share_base: None,
             edit_room: 0.0,
             edit_pane_w: 0.0,
+            live: std::cell::RefCell::default(),
             edit_wide: 0.0,
             split_down: false,
             groups_room: (0.0, 0.0),
@@ -6301,7 +6305,7 @@ fn follow_in(s: &mut App, url: &str, aside: bool, tx: &mut Tx) {
             // a link to a page not written yet starts it, named, ready to type in
             Some(rn) => {
                 start_named_as(s, rn);
-                tx.focus_when_shown(FIELD, false);
+                tx.focus_when_shown(live::field(s), false);
             }
             None => s.note = format!("{raw} is not a name a page can have"),
         },
@@ -10304,7 +10308,7 @@ fn jump_scad_line(s: &mut App, line_1based: usize, tx: &mut Tx) {
     s.edit.set_selection(at, at);
     s.edit.focused = true;
     s.edit_reveal_pending = !editor_reveal(s, tx);
-    tx.focus_when_shown(FIELD, false);
+    tx.focus_when_shown(live::field(s), false);
 }
 
 /// Sets an ephemeral `-D` preview override for a parameter (used during live
@@ -14049,7 +14053,7 @@ fn find_bar(q: &TextEdit, s: &App, k: &Kit) -> El {
                 s.find_replace.focused = false;
                 // back to the text, where the match found is selected
                 if s.editing {
-                    tx.focus_when_shown(FIELD, false);
+                    tx.focus_when_shown(live::field(s), false);
                 }
                 true
             }
@@ -14072,7 +14076,7 @@ fn find_bar(q: &TextEdit, s: &App, k: &Kit) -> El {
             s.find = None;
             s.find_replace.focused = false;
             if s.editing {
-                tx.focus_when_shown(FIELD, false);
+                tx.focus_when_shown(live::field(s), false);
             }
         }).build(k).key("find-close"));
     if s.editing && find_where(s) == FindIn::Editor {
@@ -14087,7 +14091,7 @@ fn find_bar(q: &TextEdit, s: &App, k: &Kit) -> El {
                 Key::Escape => {
                     s.find = None;
                     s.find_replace.focused = false;
-                    tx.focus_when_shown(FIELD, false);
+                    tx.focus_when_shown(live::field(s), false);
                     true
                 }
                 _ => false,
@@ -14249,7 +14253,7 @@ fn links_view(s: &App, k: &Kit) -> El {
             .on_press_tx(move |s: &mut App, tx| {
                 go_kind(s, &to, memory);
                 if s.editing {
-                    tx.focus_when_shown(FIELD, false);
+                    tx.focus_when_shown(live::field(s), false);
                 }
             })
             .child(cell)
@@ -14293,7 +14297,7 @@ fn links_view(s: &App, k: &Kit) -> El {
                 .on_press_tx(move |s: &mut App, tx| {
                     go(s, &to);
                     if s.editing {
-                        tx.focus_when_shown(FIELD, false);
+                        tx.focus_when_shown(live::field(s), false);
                     }
                 })
                 .child(rune::icon(ic, 14.0).color(if ghost { c.icon_muted } else { ic_col }).a11y_hidden())
@@ -14477,7 +14481,7 @@ fn go_heading(s: &mut App, i: usize, tx: &mut Tx) {
         // the caret on the heading's line is what the field keeps in view
         s.edit.set_selection(h.at, h.at);
         s.edit.focused = true;
-        tx.focus_when_shown(FIELD, false);
+        tx.focus_when_shown(live::field(s), false);
         editor_reveal(s, tx);
     } else {
         s.outline_at = Some(i);
@@ -15395,6 +15399,7 @@ fn start_edit(s: &mut App) {
     };
     s.edit.set_caret(0);
     s.edit.focused = true;
+    live::seek(s);
     if is_mobile_width(s.global.viewport_w) {
         s.preview = false;
         s.scad_preview = false;
@@ -15440,6 +15445,7 @@ fn flip_mode(s: &mut App) {
             Some(d) => {
                 s.edit = rich_edit(d, &mut s.seps);
                 s.rich = true;
+                live::seek(s);
                 s.edit_pane_w = 0.0;
                 s.note.clear();
             }
@@ -15514,16 +15520,6 @@ fn rich_fence_open(line: &str) -> Option<(u8, usize, Option<&str>)> {
     Some((first, n, lang))
 }
 
-fn rich_fence_close(line: &str, ch: u8, min_len: usize) -> bool {
-    let indent = line.bytes().take_while(|&b| b == b' ').count();
-    if indent > 3 {
-        return false;
-    }
-    let rest = &line[indent..];
-    let n = rest.bytes().take_while(|&b| b == ch).count();
-    n >= min_len && rest[n..].trim().is_empty()
-}
-
 /// Highlights a fenced code block using `code.rs` for lattice languages (`hoon`, `scad`, `tex`, `gmi`)
 /// and Rune's built-in syntax highlighter for all others.
 fn rich_code_highlights(lang: Option<&str>, code: &str) -> std::rc::Rc<[syntax::Highlight]> {
@@ -15540,95 +15536,6 @@ fn rich_code_highlights(lang: Option<&str>, code: &str) -> std::rc::Rc<[syntax::
         }
     }
     syntax::highlight(lang, code)
-}
-
-/// How the rich field draws what stays as text: headings larger with their
-/// `#` dimmed, and fenced code coloured by its language. Cached by text and
-/// block structure so cursor/hover/blink frames never re-lex code blocks.
-fn rich_spans(e: &TextEdit, k: &Kit) -> Vec<Span> {
-    // cache raw code-block highlights and heading ranges independently of theme colours,
-    // keyed directly on text and block kinds so cursor-blink/hover frames skip e.paragraphs()
-    enum RichItem {
-        Heading(usize, usize, usize, f32),
-        Code(usize, std::rc::Rc<[syntax::Highlight]>),
-    }
-    thread_local! {
-        static LAST: std::cell::RefCell<(String, Vec<Block>, Vec<RichItem>)> = const { std::cell::RefCell::new((String::new(), Vec::new(), Vec::new())) };
-    }
-    let theme = SyntaxTheme::from_kit(k);
-    LAST.with_borrow_mut(|last| {
-        if last.0 != e.text || last.1.as_slice() != e.blocks() {
-            let paras = e.paragraphs();
-            let mut items = Vec::new();
-            let mut i = 0;
-            while i < paras.len() {
-                let p = &paras[i];
-                let text = &e.text[p.range.clone()];
-                if p.block == Block::Code {
-                    let fence = rich_fence_open(text);
-                    let lang = fence.and_then(|(_, _, l)| l);
-                    let start = if fence.is_some() { p.range.end + 1 } else { p.range.start };
-                    let mut end = if fence.is_some() { start } else { p.range.end };
-                    while i + 1 < paras.len() && paras[i + 1].block == Block::Code {
-                        let next_text = &e.text[paras[i + 1].range.clone()];
-                        if let Some((fch, flen, _)) = fence {
-                            if rich_fence_close(next_text, fch, flen) {
-                                i += 1;
-                                break;
-                            }
-                        } else if rich_fence_open(next_text).is_some() {
-                            break;
-                        }
-                        i += 1;
-                        end = paras[i].range.end;
-                    }
-                    let from = start.min(e.text.len());
-                    let to = end.min(e.text.len());
-                    if from < to
-                        && let Some(code) = e.text.get(from..to) {
-                            items.push(RichItem::Code(from, rich_code_highlights(lang, code)));
-                        }
-                } else if p.block == Block::Paragraph {
-                    let hashes = text.len() - text.trim_start_matches('#').len();
-                    if (1..=3).contains(&hashes) && text[hashes..].starts_with(' ') {
-                        let size = [22.0, 18.0, 15.0][hashes - 1];
-                        items.push(RichItem::Heading(p.range.start, hashes, p.range.end, size));
-                    }
-                }
-                i += 1;
-            }
-            *last = (e.text.clone(), e.blocks().to_vec(), items);
-        }
-        let mut out = Vec::new();
-        for item in &last.2 {
-            match item {
-                RichItem::Heading(start, hashes, end, size) => {
-                    out.push(Span::new(*start, *start + *hashes).size(*size).color(k.c.text_faint));
-                    out.push(Span::new(*start + *hashes, *end).size(*size).weight(600.0));
-                }
-                RichItem::Code(offset, hl) => out.extend(theme.spans(hl, *offset)),
-            }
-        }
-        out
-    })
-}
-
-/// The heading level (1..=3) of the caret's current paragraph, or 0 if not a heading.
-fn cur_heading_level(e: &TextEdit) -> usize {
-    let caret = e.range().0.min(e.text.len());
-    let start = e.text[..caret].rfind('\n').map_or(0, |i| i + 1);
-    let line_idx = e.text[..start].bytes().filter(|&b| b == b'\n').count();
-    if e.blocks().get(line_idx).copied().unwrap_or(Block::Paragraph) != Block::Paragraph {
-        return 0;
-    }
-    let end = e.text[caret..].find('\n').map_or(e.text.len(), |i| caret + i);
-    let text = &e.text[start..end];
-    let hashes = text.len() - text.trim_start_matches('#').len();
-    if (1..=3).contains(&hashes) && text[hashes..].starts_with(' ') {
-        hashes
-    } else {
-        0
-    }
 }
 
 /// Closes any open inline link editor in rich mode before mutating block structure or links.
@@ -15655,10 +15562,12 @@ fn format_bar(s: &App, k: &Kit) -> El {
             .cursor(rune::Cursor::Pointer)
             // a press takes focus from the field: hand it back, so typing goes on
             .on_press_tx(move |s: &mut App, tx| {
+                live::pull(s);
+                close_rich_link(s);
                 f(s);
                 if s.prompt.is_none() {
                     s.edit.focused = true;
-                    tx.focus_when_shown(FIELD, false);
+                    tx.focus_when_shown(live::field(s), false);
                 }
             })
             .child(text(label.to_owned()).font(if on { k.ty.small_medium } else { k.ty.small }).color(if on { k.c.text_accent } else { k.c.text_base }));
@@ -15670,61 +15579,29 @@ fn format_bar(s: &App, k: &Kit) -> El {
         item
     };
     let sep = || el().w(1.0).h(if mobile { 20.0 } else { 16.0 }).mx(3.0).fill(k.c.border_weak);
-    let blk = e.current_block();
-    let h_level = cur_heading_level(e);
-    let mut bar = row()
+    let shape = live::shape(s);
+    let on = |a: live::Shape| shape == Some(a);
+    let bar = row()
         .key("format")
         .gap(3.0)
         .center_y()
-        .child(b("bold", "B", e.has_mark(&Mark::Bold), |s| {
-            close_rich_link(s);
-            s.edit.toggle_mark(Mark::Bold);
-        }))
-        .child(b("italic", "I", e.has_mark(&Mark::Italic), |s| {
-            close_rich_link(s);
-            s.edit.toggle_mark(Mark::Italic);
-        }))
-        .child(b("strike", "S", e.has_mark(&Mark::Strike), |s| {
-            close_rich_link(s);
-            s.edit.toggle_mark(Mark::Strike);
-        }))
-        .child(b("code", "<>", e.has_mark(&Mark::Code), |s| {
-            close_rich_link(s);
-            s.edit.toggle_mark(Mark::Code);
-        }))
+        .child(b("bold", "B", e.has_mark(&Mark::Bold), |s| s.edit.toggle_mark(Mark::Bold)))
+        .child(b("italic", "I", e.has_mark(&Mark::Italic), |s| s.edit.toggle_mark(Mark::Italic)))
+        .child(b("strike", "S", e.has_mark(&Mark::Strike), |s| s.edit.toggle_mark(Mark::Strike)))
+        .child(b("code", "<>", e.has_mark(&Mark::Code), |s| s.edit.toggle_mark(Mark::Code)))
         .child(sep())
-        .child(b("h1", "H1", h_level == 1, |s| {
-            close_rich_link(s);
-            heading(&mut s.edit, 1);
-        }))
-        .child(b("h2", "H2", h_level == 2, |s| {
-            close_rich_link(s);
-            heading(&mut s.edit, 2);
-        }))
-        .child(b("h3", "H3", h_level == 3, |s| {
-            close_rich_link(s);
-            heading(&mut s.edit, 3);
-        }))
+        .child(b("h1", "H1", on(live::Shape::Head(1)), |s| live::reshape(s, live::Shape::Head(1))))
+        .child(b("h2", "H2", on(live::Shape::Head(2)), |s| live::reshape(s, live::Shape::Head(2))))
+        .child(b("h3", "H3", on(live::Shape::Head(3)), |s| live::reshape(s, live::Shape::Head(3))))
         .child(sep())
-        .child(b("bullet", "• List", matches!(blk, Block::Bullet(_)), |s| {
-            close_rich_link(s);
-            s.edit.toggle_block(Block::Bullet(0));
-        }))
-        .child(b("numbered", "1. List", matches!(blk, Block::Numbered(_)), |s| {
-            close_rich_link(s);
-            s.edit.toggle_block(Block::Numbered(0));
-        }))
-        .child(b("quote", "Quote", blk == Block::Quote, |s| {
-            close_rich_link(s);
-            s.edit.toggle_block(Block::Quote);
-        }))
-        .child(b("codeblock", "Code", blk == Block::Code, |s| {
-            close_rich_link(s);
-            s.edit.toggle_block(Block::Code);
-        }))
+        .child(b("bullet", "• List", on(live::Shape::Bullet), |s| live::reshape(s, live::Shape::Bullet)))
+        .child(b("numbered", "1. List", on(live::Shape::Numbered), |s| live::reshape(s, live::Shape::Numbered)))
+        .child(b("task", "Task", on(live::Shape::Task), |s| live::reshape(s, live::Shape::Task)))
+        .child(b("table", "Table", on(live::Shape::Table), |s| live::reshape(s, live::Shape::Table)))
+        .child(b("quote", "Quote", on(live::Shape::Quote), |s| live::reshape(s, live::Shape::Quote)))
+        .child(b("codeblock", "Code", on(live::Shape::Code), |s| live::reshape(s, live::Shape::Code)))
         .child(sep())
         .child(b("link", "Link", e.active_link().is_some() || s.link_open.is_some(), |s| {
-            close_rich_link(s);
             if s.edit.active_link().is_some() {
                 s.edit.set_link(None);
             } else {
@@ -15733,12 +15610,8 @@ fn format_bar(s: &App, k: &Kit) -> El {
                 s.prompt = Some(Prompt::Link(t));
             }
         }));
-    if mobile {
-        el().key("format-scroll").w_full().min_w(0.0).scroll_x().child(bar)
-    } else {
-        bar = bar.w_full().flex_wrap();
-        bar
-    }
+    // one row at any width: what does not fit is reached by scrolling it
+    el().key("format-scroll").w_full().min_w(0.0).scroll_x().child(bar)
 }
 
 /// Starts a page with no question asked: named in the inbox by the
@@ -16784,6 +16657,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     // a link in the rich editor reads as its Markdown while the caret is in it, to be changed by typing,
     // and is a link again once the caret has left. The page's Markdown is the same either way
+    changed |= live::sync(s, tx);
     if s.editing && s.rich {
         match s.link_open {
             Some(o) if linkedit::left(&s.edit, o) => {
@@ -16797,6 +16671,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 changed |= s.link_open.is_some();
             }
         }
+        changed |= live::sync(s, tx);
     } else {
         s.link_open = None;
     }
@@ -24515,12 +24390,12 @@ fn run_command(s: &mut App, id: &str, tx: &mut Tx) {
         }
         "capture" => {
             capture(s);
-            tx.focus_when_shown(FIELD, false);
+            tx.focus_when_shown(live::field(s), false);
         }
         "today" => {
             open_today(s);
             if s.editing {
-                tx.focus_when_shown(FIELD, false);
+                tx.focus_when_shown(live::field(s), false);
             }
         }
         "open" => seek::open(s, seek::here(s), ""),
@@ -24528,7 +24403,7 @@ fn run_command(s: &mut App, id: &str, tx: &mut Tx) {
         "edit" => {
             start_edit(s);
             tx.instant();
-            tx.focus_when_shown(FIELD, false);
+            tx.focus_when_shown(live::field(s), false);
         }
         "tab" => new_tab(s),
         "home" => home::go(s),
@@ -24693,7 +24568,7 @@ fn offers_bar(s: &App, k: &Kit) -> Option<El> {
         let label = if !offer.is_memory && ghost(s, &offer.path) { format!("{shown}  (not written)") } else { shown };
         bar = bar.child(trunc_button(label).control_size(ControlSize::Small).variant(if i == at { ButtonVariant::Contrast } else { ButtonVariant::Ghost }).on_press_tx(move |s: &mut App, tx| {
             accept_link(s, start, &pick);
-            tx.focus_when_shown(FIELD, false);
+            tx.focus_when_shown(live::field(s), false);
         }).build(k).shrink().key(format!("offer-{i}")));
     }
     Some(bar.child(text("Tab or Enter to complete, arrows to choose, Esc to dismiss").font(k.ty.small).color(c.text_faint).grow(1.0).min_w(0.0).truncate()))
@@ -25223,13 +25098,13 @@ fn prompt_view(s: &App, k: &Kit, band: f32, layer: &mut Vec<El>) {
         .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press_tx(|s: &mut App, tx| {
             s.prompt = None;
             if s.editing {
-                tx.focus_when_shown(FIELD, false);
+                tx.focus_when_shown(live::field(s), false);
             }
         }).build(k).key("prompt-cancel"))
         .child(Button::new(verb).variant(variant).on_press_tx(|s: &mut App, tx| {
             confirm(s);
             if s.prompt.is_none() && s.editing {
-                tx.focus_when_shown(FIELD, false);
+                tx.focus_when_shown(live::field(s), false);
             }
         }).build(k).key("prompt-ok"));
     Dialog::new("prompt", title)
@@ -28972,7 +28847,7 @@ fn ribbon_go(s: &mut App, go: ribbon::Go, tx: &mut Tx) {
         Go::Today => {
             open_today(s);
             if s.editing {
-                tx.focus_when_shown(FIELD, false);
+                tx.focus_when_shown(live::field(s), false);
             }
         }
         Go::Browser => go_browser(s),
@@ -32625,7 +32500,7 @@ thread_local! {
 /// chosen in the settings, long lines run on when that is asked for, and the room can be sent
 /// to where the caret is (`editor_reveal`). The text sits directly on the page surface with no
 /// local border, matching the reader.
-fn fill_editor(s: &App, label: &str, spans: Vec<Span>, centered: Option<f32>, k: &Kit) -> El {
+fn fill_editor(s: &App, label: &str, spans: Vec<Span>, k: &Kit) -> El {
     let c = &k.c;
     let style = edit_style(k, edit_size(&s.prefs));
     EDIT_DRAWN.set(Some((style, spans.clone())));
@@ -32633,57 +32508,10 @@ fn fill_editor(s: &App, label: &str, spans: Vec<Span>, centered: Option<f32>, k:
         .key("input")
         .label(label.to_owned())
         .color(c.text_base)
-        .rich_style(rune::RichStyle { link: c.text_accent, code_fg: None, code_bg: c.layer_03, code_block_bg: c.layer_02, quote_bar: c.border_strong, marker: Some(c.text_muted) })
         .caret(c.text_base, selection_of(k))
         .spans(spans)
         .on_edit(|s: &mut App| &mut s.edit)
         .on_input_key(editor_key);
-    if let Some(max_w) = centered {
-        // Rich mode: keep the vertical scroll viewport across the full pane width (matching Read
-        // mode) so wheel scrolling works from the side margins too, with the centered text inside.
-        let inner = col().w_full().min_w(0.0).on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
-            if s.edit_wide == r[2] && !s.edit_reveal_pending {
-                tx.live_only();
-            }
-            s.edit_wide = r[2];
-            if s.edit_reveal_pending && editor_reveal(s, tx) {
-                s.edit_reveal_pending = false;
-            }
-        });
-        let inner = if s.prefs.no_wrap {
-            inner.scroll_x().child(field.w(UNWRAPPED))
-        } else {
-            inner.child(field.w_full().wrap_anywhere())
-        };
-        // Short pages still fill the viewport height so clicking below the last line focuses input.
-        let floor = (s.edit_room - 24.0).max(style.line_px() + 16.0);
-        let boxed = col().key(FIELD).role("textbox").padding(8.0).min_h(floor);
-        // Once the scroll viewport width is known, give the centered box its exact width so
-        // Taffy does not re-measure the full rich document at MaxContent on the first edit
-        // after cursor movement.
-        let boxed = if s.edit_pane_w > 0.0 {
-            boxed.w((s.edit_pane_w - 32.0).clamp(0.0, max_w))
-        } else {
-            boxed.w_full().min_w(0.0).max_w(max_w)
-        }
-        .child(inner);
-        let view = col()
-            .key(FIELD_SCROLL)
-            .w_full()
-            .min_w(0.0)
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec { stick_bottom: false })
-            .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
-                if s.edit_room == r[3] && s.edit_pane_w == r[2] {
-                    tx.live_only();
-                }
-                s.edit_pane_w = r[2];
-                s.edit_room = r[3];
-            })
-            .child(col().w_full().items_center().px(16.0).pt(8.0).pb(16.0).child(boxed));
-        return col().key("edit-room").w_full().min_w(0.0).grow(1.0).min_h(0.0).child(k.scroll_bar(view));
-    }
     let view = col().key(FIELD_SCROLL).w_full().min_w(0.0).grow(1.0).min_h(0.0);
     let view = if s.prefs.no_wrap {
         // lines run on, and the room scrolls sideways to follow them
@@ -32735,6 +32563,10 @@ fn caret_down(text: &str, at: usize, style: rune::TextStyle, spans: &[Span], wid
 /// in view as it is typed at, and not one put somewhere by the app, as the outline and find put it.
 /// Returns `true` when `EDIT_DRAWN` was available and the scroll was scheduled.
 fn editor_reveal(s: &App, tx: &mut Tx) -> bool {
+    if s.editing && s.rich {
+        tx.scroll_into_view(live::field(s));
+        return true;
+    }
     let Some((style, spans)) = EDIT_DRAWN.with_borrow(|d| d.clone()) else { return false };
     let wide = (!s.prefs.no_wrap && s.edit_wide > 0.0).then_some(s.edit_wide);
     let down = caret_down(&s.edit.text, s.edit.range().0, style, &spans, wide);
@@ -34591,6 +34423,10 @@ fn mobile_more_sheet(s: &App, k: &Kit) -> El {
         .child(grid)
 }
 
+/// How high the rich editor's strip is, and the room over a page that is read, which the strip stands in.
+const STRIP: f32 = 37.0;
+const STRIP_ROOM: f32 = 44.0;
+
 fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     if let Some(st) = s.settings.as_ref().filter(|_| !s.editing) {
         return settings_view(s, st, k);
@@ -34639,21 +34475,9 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let Some(p) = s.old.as_ref().filter(|_| !s.editing).or(s.open.as_ref()) else {
         return home::view(s, k);
     };
-    if s.editing && s.rich {
-        let mut spans = rich_spans(&s.edit, k);
-        spans.extend(find_spans(s, k));
-        spans.extend(here_spans(s, k));
-        let field = fill_editor(s, "Page", spans, Some(788.0), k);
-        let top = col()
-            .w_full()
-            .items_center()
-            .px(16.0)
-            .pt(16.0)
-            .child(col().w_full().min_w(0.0).max_w(788.0).gap(8.0).children(know_meta_bar(s, p, k)).child(format_bar(s, k)).child(Divider::horizontal().build(k)));
-        let offers = offers_bar(s, k).map(|b| col().w_full().items_center().px(16.0).child(col().w_full().min_w(0.0).max_w(788.0).child(b)));
-        return col().key("editor").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(top).child(field).children(offers);
-    }
-    if s.editing {
+    // the rich editor is the page as it is read, with fields for its words: only what is around it differs
+    let rich = s.editing && s.rich;
+    if s.editing && !rich {
         let mobile = is_mobile_width(s.global.viewport_w);
         let show_preview = s.preview && preview_kind(s);
         let show_scad = !show_preview && s.scad_preview && p.kind == "scad" && !s.memory;
@@ -34673,7 +34497,7 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 }
             }
             // the font is the one chosen in settings: the text area takes its style from the kit it is built with
-            let source = fill_editor(s, "Page source", marks, None, &editor_kit(k, &s.prefs.font));
+            let source = fill_editor(s, "Page source", marks, &editor_kit(k, &s.prefs.font));
             let left_col = col()
                 .key("source-pane")
                 .transition(rune::Transition::none())
@@ -34750,7 +34574,7 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         }
         return panes;
     }
-    if let Some(marked) = past::changes_view(s, k) {
+    if let Some(marked) = past::changes_view(s, k).filter(|_| !rich) {
         return marked;
     }
     if let Some(v) = s.sheet.as_ref().filter(|v| v.name == p.name && v.rev == p.rev) {
@@ -34766,7 +34590,11 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     if web_page(s).is_some_and(|w| w.name == p.name && w.rev == p.rev) {
         return web_view(p, s, k);
     }
-    let shown = if let Some(body) = read_md(s, p) {
+    let shown = if rich {
+        let mut marks = find_spans(s, k);
+        marks.extend(here_spans(s, k));
+        live::page(s, marks, k)
+    } else if let Some(body) = read_md(s, p) {
         reader("reader-main", body, s, k, true)
     } else {
         // other kinds draw as their source, coloured, until each has a native view
@@ -34796,6 +34624,10 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     };
     let mobile = is_mobile_width(s.global.viewport_w);
     let mut page = col().w_full().max_w(760.0).padding(if mobile { 16.0 } else { 28.0 }).gap(12.0);
+    // a page that can be edited where it is read keeps room for what the editor adds: the strip over it, which takes its height from the page's top, and the marks beside it
+    if p.kind == "md" {
+        page = if mobile { page.pl(32.0) } else { page.pt(if rich { STRIP_ROOM - STRIP } else { STRIP_ROOM }) };
+    }
     if let Some((fp, Some(facts))) = &s.orrery_facts
         && own_browsed_path(s).as_deref() == Some(fp.as_str()) {
             let mut card = col().key("orrery-facts").w_full().padding(10.0).gap(3.0).radius(k.radius.md).fill(c.layer_01).border(1.0, c.border_weak);
@@ -34828,18 +34660,33 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         page = page.child(text(why.clone()).key("tex-why").font(k.ty.small).color(c.text_muted).wrap());
     }
     home::watch(s);
-    col()
+    let read = col()
         .key("reader")
         .transition(rune::Transition::none())
         .w_full()
         .h_full()
         .min_h(0.0)
         .child(col().key(format!("page:{}", p.name)).w_full().items_center().child(page.child(shown)))
+        .children(rich.then(|| el().key("page-room").w_full().grow(1.0).a11y_hidden().cursor(rune::Cursor::Text).on_press_tx(live::go_to_end)))
         .on_scroll_offset({
             let at = s.place.borrow().at.clone();
             move |to| at.set((to.offset[1], to.max[1]))
         })
-        .scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)
+        .scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k).shrink();
+    // the same pane around both, so that the scroll is the same one and stays where it is when Edit or Done is pressed
+    let pane = col().key("page-pane").transition(rune::Transition::none()).instant_changes().w_full().h_full().min_h(0.0);
+    if !rich {
+        return pane.child(read);
+    }
+    let strip = format_bar(s, k);
+    let line = || el().w_full().h(1.0).fill(k.c.border_weak);
+    let offers = offers_bar(s, k).map(|b| col().w_full().items_center().px(16.0).child(col().w_full().min_w(0.0).max_w(704.0).child(b)));
+    if mobile {
+        pane.child(read).children(offers).child(line()).child(col().w_full().px(8.0).py(4.0).child(strip))
+    } else {
+        let strip = col().w_full().h(STRIP - 1.0).items_center().px(28.0).py(5.0).child(col().w_full().min_w(0.0).max_w(704.0).child(strip));
+        pane.child(strip).child(line()).child(read).children(offers)
+    }
 }
 
 /// Opens the theme editor on a theme: a new one, or one kept.
@@ -35606,7 +35453,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             let way = |name: &'static str, rich: bool| seg_pill(name, s.rich == rich, &k).on_press_tx(move |s: &mut App, tx| {
                 choose_mode(s, rich);
                 tx.instant();
-                tx.focus_when_shown(FIELD, false);
+                tx.focus_when_shown(live::field(s), false);
             });
             trailing = trailing.child(seg_group("edit-mode", "Rich or Source", &k).child(way("Rich", true).help("Edit the page as it reads").key("mode")).child(way("Source", false).help("Edit the page's Markdown").key("source")));
         }
@@ -35617,7 +35464,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                     sync_preview(s);
                 }
                 tx.instant();
-                tx.focus_when_shown(FIELD, false);
+                tx.focus_when_shown(live::field(s), false);
             }).build(&k).key("preview-toggle"));
         }
         if !s.rich && is_scad {
@@ -35630,7 +35477,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                     sync_scad(s);
                 }
                 tx.instant();
-                tx.focus_when_shown(FIELD, false);
+                tx.focus_when_shown(live::field(s), false);
             }).build(&k).key("scad-preview-toggle"));
         }
     } else if let Some(sh) = remote {
@@ -35661,7 +35508,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         if !s.editing {
             start_edit(s);
             tx.instant();
-            tx.focus_when_shown(FIELD, false);
+            tx.focus_when_shown(live::field(s), false);
         }
     };
     if page && !editing && can_edit && read_lbl != "Read" {
@@ -35852,7 +35699,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                         s.global.mobile_drawer = None;
                         start_edit(s);
                         tx.instant();
-                        tx.focus_when_shown(FIELD, false);
+                        tx.focus_when_shown(live::field(s), false);
                     })
                     .build(&k)
                     .key("edit"),
@@ -35924,13 +35771,13 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                         choose_mode(s, true);
                         s.preview &= !s.rich;
                         tx.instant();
-                        tx.focus_when_shown(FIELD, false);
+                        tx.focus_when_shown(live::field(s), false);
                     }).key("mode"))
                     .child(seg_pill("Source", !s.rich && !s.preview, &k).px(6.0).on_press_tx(|s: &mut App, tx| {
                         choose_mode(s, false);
                         s.preview = false;
                         tx.instant();
-                        tx.focus_when_shown(FIELD, false);
+                        tx.focus_when_shown(live::field(s), false);
                     }).key("source"))
                     .child(seg_pill("View", !s.rich && s.preview, &k).px(6.0).on_press_tx(|s: &mut App, tx| {
                         // a look at the page, which is no choice of how to edit it
@@ -35950,7 +35797,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                     .child(seg_pill("Edit", !s.preview, &k).px(6.0).on_press_tx(|s: &mut App, tx| {
                         s.preview = false;
                         tx.instant();
-                        tx.focus_when_shown(FIELD, false);
+                        tx.focus_when_shown(live::field(s), false);
                     }).key("mob-edit-tab"))
                     .child(seg_pill("Preview", s.preview, &k).px(6.0).on_press_tx(|s: &mut App, tx| {
                         if !s.preview {
@@ -35973,7 +35820,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                             s.scad_edit_at = 0.0;
                             sync_scad(s);
                         } else {
-                            tx.focus_when_shown(FIELD, false);
+                            tx.focus_when_shown(live::field(s), false);
                         }
                         tx.instant();
                     })
@@ -36485,14 +36332,14 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 Key::Enter => {
                     confirm(s);
                     if s.prompt.is_none() && s.editing {
-                        tx.focus_when_shown(FIELD, false);
+                        tx.focus_when_shown(live::field(s), false);
                     }
                     return true;
                 }
                 Key::Escape => {
                     s.prompt = None;
                     if s.editing {
-                        tx.focus_when_shown(FIELD, false);
+                        tx.focus_when_shown(live::field(s), false);
                     }
                     return true;
                 }
@@ -36582,7 +36429,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             Chord::Group(forward) => turn_group(s, forward),
             Chord::Capture => {
                 capture(s);
-                tx.focus_when_shown(FIELD, false);
+                tx.focus_when_shown(live::field(s), false);
             }
             Chord::Delete => ask_delete(s),
         }
@@ -36636,7 +36483,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.find = None;
         s.find_replace = TextEdit::new("");
         if s.editing {
-            tx.focus_when_shown(FIELD, false);
+            tx.focus_when_shown(live::field(s), false);
         }
         return true;
     }
@@ -36729,7 +36576,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('e') && !s.editing && !page_hidden(s) && usable(s, "edit") {
         start_edit(s);
         tx.instant();
-        tx.focus_when_shown(FIELD, false);
+        tx.focus_when_shown(live::field(s), false);
         return true;
     }
     if ev.is_command('q') && !over
@@ -39410,6 +39257,8 @@ mod tests {
     pub(crate) fn sample(name: &str) -> App {
         let mut s = init();
         s.conn = None;
+        // the tests share one folder, and another may have chosen Rich
+        s.prefs.edit_rich = false;
         browse_sample(&mut s);
         open_page(&mut s, name);
         s
@@ -40851,48 +40700,43 @@ mod tests {
             step(&mut rt, &mut clk, 0.016);
         }
 
-        let els = rt.elements();
-        let scroll_el = els.iter().find(|e| e.key.as_deref() == Some(FIELD_SCROLL)).expect("FIELD_SCROLL");
-        let box_el = els.iter().find(|e| e.key.as_deref() == Some(FIELD)).expect("FIELD");
-        let input_el = els.iter().find(|e| e.path.ends_with("/input") && e.focused).expect("focused editor input");
         assert!(rt.state.rich, "Rich editor button switches to rich mode");
-        assert!(scroll_el.rect[2] > 3000.0, "rich mode scroll viewport must span the full pane width, got {}", scroll_el.rect[2]);
-        assert!(scroll_el.rect[3] > 700.0, "scroll viewport must fill its flex height on frame 1 without a 400px jump, got {}", scroll_el.rect[3]);
-        let caret = input_el.caret.expect("caret must be visible on edit start");
-        assert!(caret[1] >= scroll_el.rect[1] && caret[1] < scroll_el.rect[1] + 80.0, "caret must start near top of viewport, got {caret:?} vs viewport {:?}", scroll_el.rect);
-        assert_eq!(rt.state.edit.range(), (0, 0), "caret starts at byte 0");
+        let at = |rt: &rune::Runtime<App>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}")).rect;
+        let room = at(&rt, "reader");
+        assert!(room[2] > 3000.0 && room[3] > 700.0, "the room to scroll in is the whole pane, got {room:?}");
+        let first = rt.elements().into_iter().find(|e| e.focused && e.caret.is_some()).expect("the caret is shown when an edit starts");
+        assert_eq!(first.key.as_deref(), Some("page-leaf-0"), "the caret starts in the first block");
+        let caret = first.caret.unwrap();
+        assert!(caret[1] >= room[1] && caret[1] < room[1] + 80.0, "caret must start near top of viewport, got {caret:?} vs viewport {room:?}");
 
-        // Scroll in the wide right margin (well outside the 788px centered card) WITHOUT clicking
-        let mx = box_el.rect[0] + box_el.rect[2] + 400.0;
-        let my = scroll_el.rect[1] + 200.0;
-        assert!(mx < scroll_el.rect[0] + scroll_el.rect[2], "test point inside full-width scroll viewport");
+        // the wheel scrolls the page from the wide margin beside it, without a click
+        let (mx, my) = (room[0] + room[2] - 100.0, room[1] + 200.0);
+        let top = at(&rt, "page-live")[1];
         rt.pointer_move(mx, my);
         for _ in 0..30 {
             rt.wheel_event(rune::WheelEvent::new(0.0, -120.0).at(mx, my));
             step(&mut rt, &mut clk, 0.05);
         }
-        let scrolled_y = rt.elements().into_iter().find(|e| e.path.ends_with("/input") && e.focused).unwrap().scrolled[1];
-        assert!(scrolled_y > 1000.0, "wheeling in right margin must scroll to bottom of long page, got {scrolled_y}");
+        let down = at(&rt, "page-live")[1];
+        assert!(top - down > 1000.0, "wheeling in the margin must scroll a long page to its end, got {}", top - down);
 
         // Wayland's zwp_text_input_v3 replies to cursor-rectangle updates during scroll with an
         // empty IME preedit/commit. Outside an active composition, those must NOT snap scroll back
         // to the off-screen caret.
         rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
         step(&mut rt, &mut clk, 0.016);
-        let after_empty_preedit = rt.elements().into_iter().find(|e| e.path.ends_with("/input") && e.focused).unwrap().scrolled[1];
-        assert_eq!(after_empty_preedit, scrolled_y, "empty Wayland IME preedit must not snap scroll back to caret");
+        assert_eq!(at(&rt, "page-live")[1], down, "empty Wayland IME preedit must not snap scroll back to caret");
         rt.ime(rune::Ime::Commit(String::new()));
         step(&mut rt, &mut clk, 0.016);
-        let after_empty_commit = rt.elements().into_iter().find(|e| e.path.ends_with("/input") && e.focused).unwrap().scrolled[1];
-        assert_eq!(after_empty_commit, scrolled_y, "empty Wayland IME commit must not snap scroll back to caret");
+        assert_eq!(at(&rt, "page-live")[1], down, "empty Wayland IME commit must not snap scroll back to caret");
 
         // Shrink window height and confirm scroll viewport shrinks cleanly with it
         rt.set_viewport((1400.0, 600.0), 1.0);
         for _ in 0..10 {
             step(&mut rt, &mut clk, 0.016);
         }
-        let shrunk = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(FIELD_SCROLL)).unwrap().rect;
-        assert!(shrunk[3] < 460.0 && shrunk[3] > 250.0, "scroll viewport must shrink with window, got {shrunk:?}");
+        let shrunk = at(&rt, "reader");
+        assert!(shrunk[3] < 520.0 && shrunk[3] > 250.0, "scroll viewport must shrink with window, got {shrunk:?}");
     }
 
     #[test]
@@ -43200,8 +43044,8 @@ mod tests {
 
         assert_eq!(rich_fence_open("~~~hoon"), Some((b'~', 3, Some("hoon"))));
         assert_eq!(rich_fence_open("````scad"), Some((b'`', 4, Some("scad"))));
-        assert!(!rich_fence_close("```", b'`', 4));
-        assert!(rich_fence_close("````", b'`', 4));
+        assert!(!md::fence_close("```", (b'`', 4)));
+        assert!(md::fence_close("````", (b'`', 4)));
         assert!(!rich_code_highlights(Some("hoon"), "=/  a  1").is_empty());
         assert!(!rich_code_highlights(Some("scad"), "cube([1, 2, 3]);").is_empty());
         assert!(!rich_code_highlights(Some("tex"), "\\section{Hi}").is_empty());
@@ -43507,25 +43351,7 @@ mod tests {
     }
 
     #[test]
-    fn cur_heading_level_and_cached_rich_outline() {
-        let mut e = TextEdit::new("# One\n## Two\n### Three\nBody\n# code comment\nPlain");
-        e.set_blocks(vec![Block::Paragraph, Block::Paragraph, Block::Paragraph, Block::Paragraph, Block::Code, Block::Paragraph]);
-        e.set_caret(2);
-        assert_eq!(cur_heading_level(&e), 1);
-        e.set_caret(8);
-        assert_eq!(cur_heading_level(&e), 2);
-        e.set_caret(15);
-        assert_eq!(cur_heading_level(&e), 3);
-        e.set_caret(24);
-        assert_eq!(cur_heading_level(&e), 0);
-        let code_at = e.text.rfind("# code").unwrap();
-        e.set_caret(code_at + 2);
-        assert_eq!(cur_heading_level(&e), 0, "code blocks must not report as headings");
-        // Multi-line selection starting on a code line and ending on a paragraph line must use the start line's block.
-        let plain_at = e.text.rfind("Plain").unwrap();
-        e.set_selection(code_at + 1, plain_at + 2);
-        assert_eq!(cur_heading_level(&e), 0, "selection starting in code block must not report as heading");
-
+    fn cached_rich_outline() {
         let mut s = sample("welcome");
         s.open = Some(Page { name: "notes/h".into(), kind: "md".into(), body: "# One\n\n## Two\n\nBody".into(), rev: 1 });
         start_edit(&mut s);
@@ -43552,8 +43378,9 @@ mod tests {
     }
 
     #[test]
-    fn fill_editor_pins_viewport_width_in_rich_and_source() {
-        for want_rich in [true, false] {
+    fn fill_editor_pins_viewport_width() {
+        {
+            let want_rich = false;
             let mut s = sample("welcome");
             s.open = Some(Page { name: "notes/w".into(), kind: "md".into(), body: "# Title\n\nBody paragraph.".into(), rev: 1 });
             s.preview = false;

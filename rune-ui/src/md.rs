@@ -634,7 +634,7 @@ fn same_list(a: Block, b: Block) -> bool {
 
 /// CommonMark opening code fence: 0 to 3 spaces, 3+ backticks or tildes,
 /// and no backticks in a backtick fence's info string.
-fn fence_open(line: &str) -> Option<(u8, usize)> {
+pub fn fence_open(line: &str) -> Option<(u8, usize)> {
     let line = line.trim_end_matches(['\r', '\n']);
     let b = line.as_bytes();
     let indent = b.iter().take_while(|&&c| c == b' ').count();
@@ -658,7 +658,7 @@ fn fence_open(line: &str) -> Option<(u8, usize)> {
 
 /// CommonMark closing code fence matching `open`: 0 to 3 spaces, at least
 /// `open.1` copies of `open.0`, and only spaces or tabs after.
-fn fence_close(line: &str, open: (u8, usize)) -> bool {
+pub fn fence_close(line: &str, open: (u8, usize)) -> bool {
     let line = line.trim_end_matches(['\r', '\n']);
     let b = line.as_bytes();
     let indent = b.iter().take_while(|&&c| c == b' ').count();
@@ -1432,6 +1432,26 @@ pub fn emit_with(text: &str, marks: &[MarkRange], blocks: &[Block], soft: &[u32]
         out.push('\n');
     }
     out
+}
+
+/// Each line of a rich document as it is written, without its list's or quote's marker. A line of
+/// code is the text it is.
+pub fn line_sources(text: &str, marks: &[MarkRange], blocks: &[Block]) -> Vec<String> {
+    let mut marked = Marked::new(marks);
+    let mut at = 0;
+    text.split('\n')
+        .enumerate()
+        .map(|(n, line)| {
+            let start = at;
+            at += line.len() + 1;
+            if blocks.get(n) == Some(&Block::Code) {
+                return line.to_owned();
+            }
+            let mut s = String::new();
+            emit_inline(line, start, &marked.on(start, start + line.len()), &mut s);
+            s
+        })
+        .collect()
 }
 
 #[cfg(test)]

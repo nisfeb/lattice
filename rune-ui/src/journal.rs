@@ -344,7 +344,7 @@ pub fn blank_view(d: i64, s: &App, k: &Kit) -> El {
         .child(Button::new("Start writing").control_size(if mobile { ControlSize::Large } else { ControlSize::Regular }).variant(ButtonVariant::Contrast).help("The page is made when you save").on_press_tx(move |s: &mut App, tx| {
             start_named(s, format!("{DIR}/{}", iso(d)));
             tx.instant();
-            tx.focus_when_shown(FIELD, false);
+            tx.focus_when_shown(live::field(s), false);
         }).build(k).key("day-start"));
     col().w_full().items_center().child(page)
 }
