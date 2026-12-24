@@ -35,7 +35,6 @@ pub struct DocType {
     pub kind: &'static str,
     pub ext: &'static str,
     pub name: &'static str,
-    pub group: &'static str,
     pub icon: &'static Icon,
     pub color_hex: &'static str,
 }
@@ -47,18 +46,18 @@ impl DocType {
 }
 
 pub const DOC_TYPES: [DocType; 12] = [
-    DocType { kind: "fodt", ext: "fodt", name: "Document", group: "Documents", icon: &FODT, color_hex: "#4285f4" },
-    DocType { kind: "fods", ext: "fods", name: "Spreadsheet", group: "Documents", icon: &FODS, color_hex: "#188038" },
-    DocType { kind: "md", ext: "md", name: "Note / Markdown", group: "Documents", icon: &MD, color_hex: "#519aba" },
-    DocType { kind: "text", ext: "txt", name: "Plain Text", group: "Documents", icon: &TXT, color_hex: "#6d8086" },
-    DocType { kind: "geojson", ext: "geojson", name: "Map", group: "Visual & Structured", icon: &GEOJSON, color_hex: "#2aa198" },
-    DocType { kind: "scad", ext: "scad", name: "3D Model", group: "Visual & Structured", icon: &SCAD, color_hex: "#d99b26" },
-    DocType { kind: "tex", ext: "tex", name: "LaTeX", group: "Visual & Structured", icon: &TEX, color_hex: "#8dc149" },
-    DocType { kind: "gmi", ext: "gmi", name: "Gemtext", group: "Visual & Structured", icon: &GMI, color_hex: "#9b72cf" },
-    DocType { kind: "html", ext: "html", name: "Web Page", group: "Web & Code", icon: &HTML, color_hex: "#e37933" },
-    DocType { kind: "css", ext: "css", name: "Stylesheet", group: "Web & Code", icon: &CSS, color_hex: "#519aba" },
-    DocType { kind: "js", ext: "js", name: "Script", group: "Web & Code", icon: &JS, color_hex: "#cbcb41" },
-    DocType { kind: "hoon", ext: "hoon", name: "Hoon Source", group: "Web & Code", icon: &HOON, color_hex: "#8b7ec8" },
+    DocType { kind: "fodt", ext: "fodt", name: "Document", icon: &FODT, color_hex: "#4285f4" },
+    DocType { kind: "fods", ext: "fods", name: "Spreadsheet", icon: &FODS, color_hex: "#188038" },
+    DocType { kind: "md", ext: "md", name: "Note", icon: &MD, color_hex: "#519aba" },
+    DocType { kind: "text", ext: "txt", name: "Plain text", icon: &TXT, color_hex: "#6d8086" },
+    DocType { kind: "geojson", ext: "geojson", name: "Map", icon: &GEOJSON, color_hex: "#2aa198" },
+    DocType { kind: "scad", ext: "scad", name: "3D part", icon: &SCAD, color_hex: "#d99b26" },
+    DocType { kind: "tex", ext: "tex", name: "LaTeX", icon: &TEX, color_hex: "#8dc149" },
+    DocType { kind: "gmi", ext: "gmi", name: "Gemtext", icon: &GMI, color_hex: "#9b72cf" },
+    DocType { kind: "html", ext: "html", name: "Web page", icon: &HTML, color_hex: "#e37933" },
+    DocType { kind: "css", ext: "css", name: "Stylesheet", icon: &CSS, color_hex: "#519aba" },
+    DocType { kind: "js", ext: "js", name: "Script", icon: &JS, color_hex: "#cbcb41" },
+    DocType { kind: "hoon", ext: "hoon", name: "Hoon source", icon: &HOON, color_hex: "#8b7ec8" },
 ];
 
 pub fn doc_type(kind: &str) -> &'static DocType {
@@ -106,10 +105,6 @@ pub fn clearweb_dirs(
     out
 }
 
-pub fn doc_type_label(kind: &str) -> String {
-    let d = doc_type(kind);
-    format!("{} (.{})", d.name, d.ext)
-}
 /// The theme's button: a circle, half of it filled.
 pub static CONTRAST: Icon = Icon {
     name: "lat-contrast",
@@ -125,12 +120,10 @@ line!(LEFT, "lat-left", "M15 6l-6 6 6 6");
 line!(RIGHT, "lat-right", "M9 6l6 6-6 6");
 line!(PLUS, "lat-plus", "M12 5v14M5 12h14");
 line!(FPLUS, "lat-fplus", "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 10v6M9 13h6");
-line!(TPL, "lat-tpl", "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM3 9h18M9 9v12");
 line!(UPLOAD, "lat-upload", "M12 16V4M7 9l5-5 5 5M4 20h16");
 line!(UPDIR, "lat-updir", "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 16v-6M9 13l3-3 3 3");
 line!(SORT, "lat-sort", "M7 4v16M3 16l4 4 4-4M17 20V4M13 8l4-4 4 4");
 line!(FOLD, "lat-fold", "M7 15l5 5 5-5M7 9l5-5 5 5");
-line!(SKILL, "lat-skill", "M13 3L5 13h6l-1 8 8-10h-6z");
 
 /// What a tab shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,7 +175,6 @@ pub enum Do {
     New,
     Skills,
     NewFolder,
-    Template,
     Upload,
     UploadFolder,
     Sort,
@@ -202,15 +194,13 @@ pub struct Tool {
     pub end: bool,
 }
 
-/// The sidebar's tree tools. Files has the + New and Upload menus at the top
-/// of the pane, so only sort and collapse stay beside the FILES heading.
-/// Knowledge keeps its toolbar for New memory, Skills, sort and collapse.
+/// What stands beside the tree's heading. Making a page and uploading have
+/// buttons of their own over it, and so has all a memory needs but the order.
 pub fn tools(memory: bool, desc: bool) -> Vec<Tool> {
     let t = |act, key, name, icon| Tool { act, key, name, keys: None, icon, end: false };
     let mut out = Vec::new();
-    if memory {
-        out.push(t(Do::New, "new", "New memory", &PLUS));
-        out.push(t(Do::Skills, "skills-open", "Skills", &SKILL));
+    if !memory {
+        out.push(Tool { end: true, ..t(Do::NewFolder, "new-folder", "New folder", &FPLUS) });
     }
     out.push(Tool { end: true, ..t(Do::Sort, "tree-sort", if desc { "Sort: name, descending" } else { "Sort: name" }, &SORT) });
     out.push(Tool { end: true, ..t(Do::Fold, "tree-fold", "Collapse all", &FOLD) });
@@ -277,23 +267,10 @@ mod tests {
     }
 
     #[test]
-    fn files_tools_only_keep_sort_and_collapse() {
-        let t = tools(false, false);
-        let keys: Vec<_> = t.iter().map(|t| t.key).collect();
-        assert_eq!(keys, ["tree-sort", "tree-fold"]);
-        let end: Vec<_> = t.iter().filter(|t| t.end).map(|t| t.act).collect();
-        assert_eq!(end, [Do::Sort, Do::Fold]);
-    }
-
-    #[test]
-    fn the_memories_toolbar_is_shorter() {
-        let t = tools(true, false);
-        let acts: Vec<_> = t.iter().map(|t| t.act).collect();
-        assert_eq!(acts, [Do::New, Do::Skills, Do::Sort, Do::Fold]);
-        assert_eq!(t[0].name, "New memory");
-        assert_eq!(t[0].key, "new");
-        assert_eq!(t[1].name, "Skills");
-        assert_eq!(t[1].key, "skills-open");
+    fn files_can_make_a_folder_and_memories_have_none() {
+        let acts = |memory| tools(memory, false).iter().map(|t| (t.act, t.key)).collect::<Vec<_>>();
+        assert_eq!(acts(false), [(Do::NewFolder, "new-folder"), (Do::Sort, "tree-sort"), (Do::Fold, "tree-fold")]);
+        assert_eq!(acts(true), [(Do::Sort, "tree-sort"), (Do::Fold, "tree-fold")]);
     }
 
     #[test]
@@ -340,14 +317,8 @@ mod tests {
     }
 
     #[test]
-    fn doc_types_cover_all_twelve_kinds_with_expected_top_items() {
+    fn doc_types_cover_all_twelve_kinds() {
         assert_eq!(DOC_TYPES.len(), 12);
-        assert_eq!(doc_type_label("fodt"), "Document (.fodt)");
-        assert_eq!(doc_type_label("fods"), "Spreadsheet (.fods)");
-        assert_eq!(doc_type_label("md"), "Note / Markdown (.md)");
-        assert_eq!(doc_type_label("text"), "Plain Text (.txt)");
-        assert_eq!(doc_type_label("geojson"), "Map (.geojson)");
-        assert_eq!(doc_type_label("scad"), "3D Model (.scad)");
     }
 
     #[test]

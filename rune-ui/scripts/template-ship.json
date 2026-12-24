@@ -1,6 +1,6 @@
 {"events": [
   {"t": 3.0, "type": "tap", "key": "rune-probe"},
-  {"t": 4.0, "type": "tap", "key": "new"},
+  {"t": 4.0, "type": "tap", "key": "new-doc"},
   {"t": 5.0, "type": "tap", "key": "prompt-template"},
   {"t": 8.0, "type": "tap", "key": "tmpl-site"},
   {"t": 9.0, "type": "tap", "key": "tmpl-name"},
