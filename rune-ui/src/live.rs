@@ -1267,7 +1267,6 @@ pub fn settle(s: &mut App, tx: &mut Tx) {
 }
 
 fn act(s: &mut App, ev: &KeyEvent) -> bool {
-    let plain = ev.mods == rune::Mods::default();
     if (has_offers(s) || ['b', 'i', 'k'].iter().any(|c| ev.is_command(*c))) && !(ev.key == Key::Enter && !has_offers(s)) && editor_key_rich(s, ev) {
         return true;
     }
@@ -1407,12 +1406,12 @@ fn act(s: &mut App, ev: &KeyEvent) -> bool {
             s.edit.set_caret(to);
             true
         }
-        // the tick box by keyboard
-        Key::Enter if word && !ev.mods.shift && leaf.kind == Kind::Item => {
+        // the tick box by keyboard. Alt+Enter is Enter
+        Key::Enter if (ev.mods.ctrl || ev.mods.cmd) && !ev.mods.alt && !ev.mods.shift && leaf.kind == Kind::Item => {
             tick(s, at);
             true
         }
-        Key::Enter if plain || (ev.mods.shift && !word) => {
+        Key::Enter if !ev.mods.ctrl && !ev.mods.cmd => {
             enter(&mut s.edit, &tree, at, ev.mods.shift);
             true
         }
@@ -2461,6 +2460,10 @@ mod tests {
                         mods.ctrl = true;
                         Key::Enter
                     }
+                    "alttick" => {
+                        mods.alt = true;
+                        Key::Enter
+                    }
                     "back" => Key::Backspace,
                     "del" => Key::Delete,
                     "tab" => Key::Tab,
@@ -2665,6 +2668,8 @@ mod tests {
         // and by keyboard, where the caret stays and a line that is no task is left alone
         typed(&mut rt, "{tick}{tick}{tick}z");
         assert_eq!(edited(&rt.state), "- [ ] za\n- [ ] b\n");
+        typed(&mut rt, "{alttick}y");
+        assert_eq!(edited(&rt.state), "- [ ] z\n- [ ] ya\n- [ ] b\n");
         let mut rt = at("- a\n", 0, 0);
         typed(&mut rt, "{tick}");
         assert_eq!(edited(&rt.state), "- a\n");

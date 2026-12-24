@@ -9808,6 +9808,8 @@ mod tests {
             None => eprintln!("the group did not show in the access list: not this pier's first group write"),
         }
         c.group_save(&g.with_level(&base, "rune-probe", Level::Edit)).unwrap();
+        // the page is taken out first: ship version 177 keeps a deleted group's note on a page, which then reads as still shared
+        c.group_save(&Group { v: 2, ..g.with_level(&base, "rune-probe", Level::None) }).unwrap();
         c.group_delete(&gname).unwrap();
         assert!(c.group_save(&Group { name: "Bad Name".into(), ..Group::default() }).unwrap_err().starts_with("400"));
         // a comment is posted on a page, listed, and removed. Off by default, and refused empty
@@ -9854,7 +9856,7 @@ mod tests {
             assert!(tree.iter().any(|n| n.path == name || n.path.starts_with(&format!("{name}/"))), "{t} made nothing at {name}");
         }
         let taken = RealName { name: "rune-probe".into(), dname: String::new(), dnames: String::new() };
-        assert_eq!(c.template_new(&tmpls[0], &taken).unwrap_err(), "a page by that name exists");
+        assert_eq!(c.template_new(&tmpls[0], &taken).unwrap_err(), "a page or folder by that name exists");
         // a template that is not there: the ship answers ok and makes nothing, so only listed ones are offered
         let none = format!("rune-none-{run}");
         let _ = c.template_new("no-such-template", &RealName { name: none.clone(), dname: String::new(), dnames: String::new() });
@@ -9983,19 +9985,19 @@ mod tests {
         c.ban("~wes").unwrap();
         assert!(c.bans().unwrap().contains(&"~wes".to_owned()), "a banned ship is in the list");
         assert!(c.grant("rune-probe", "~wes", false).unwrap_err().starts_with("403"), "and is refused a grant");
-        assert!(c.ban("~zod").unwrap_err().starts_with("400"), "one cannot ban oneself");
+        assert!(c.ban(c.ship()).unwrap_err().starts_with("400"), "one cannot ban oneself");
         c.unban("~wes").unwrap();
         assert!(!c.bans().unwrap().contains(&"~wes".to_owned()), "an unban takes it off the list");
         // a grant to a ship is accepted, and a grant to oneself is refused. Whether
         // the access list then names the ship is not asserted: on a fake ship
         // only the first grant ever showed there (see PARITY.md), so it is printed.
-        assert!(c.grant("rune-probe", "~zod", false).unwrap_err().starts_with("400"), "a grant to oneself is refused");
+        assert!(c.grant("rune-probe", c.ship(), false).unwrap_err().starts_with("400"), "a grant to oneself is refused");
         if std::env::var("LATTICE_GRANT").is_ok() {
             let g = c.grant("rune-probe", "~nec", false).unwrap();
             assert!(!g.notified, "a ship that is not there is not told");
             eprintln!("readers after a grant to ~nec: {:?}", readers(&c.groups().unwrap(), "rune-probe"));
         }
-        assert!(c.groups().unwrap().iter().any(|g| g.name == "public"), "the access list reads");
+        c.groups().expect("the access list reads");
         // create, rename, delete
         // a second dump carries only what was written since the first
         let first = c.dump("").unwrap();

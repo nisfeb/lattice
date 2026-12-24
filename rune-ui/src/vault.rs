@@ -631,6 +631,6 @@ mod tests {
         assert_eq!(json("share.json")["top"], "urbit");
         assert_eq!(json("names.json")["notes/a"], "Alpha Page");
         assert!(json("sensitive.json").as_array().unwrap().contains(&json!("notes/plain")));
-        assert_eq!(json("manifest.json"), json!({"pages": b.pages, "memories": b.memories, "missing": []}));
+        assert_eq!(json("manifest.json"), json!({"pages": b.pages, "memories": b.memories, "missing": [], "ship": c.ship()}));
     }
 }

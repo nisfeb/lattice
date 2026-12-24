@@ -8118,10 +8118,10 @@
 ::  /rune/source.json is configured, or receive pre-populated /rune/* grubs.
 ::  scripts/build-rune-web.mjs --check-pin keeps these constants in step with
 ::  scripts/lib/rune-web-pin.mjs.
-::  Pinned to the standalone rune-web-runtime-1.0.73 branch at a fixed commit
+::  Pinned to the standalone rune-web-runtime-1.0.74 branch at a fixed commit
 ::  on raw.githubusercontent.com (plain address, no signed release redirect).
-++  rune-url  ^-(@t 'https://raw.githubusercontent.com/nisfeb/lattice/33689b74d5a6882e4dc583f736b2ea4830a71570/')
-++  rune-ver  ^-(@t '1.0.73')
+++  rune-url  ^-(@t 'https://raw.githubusercontent.com/nisfeb/lattice/26db513416cf6c2eeee61d219ace8fbe7b870bcf/')
+++  rune-ver  ^-(@t '1.0.74')
 ++  rune-files
   ^-  (list rune-file:lrn)
   :~  :*  %'s-rune-bridge.js'  %'s-rune-bridge.js'
@@ -8161,12 +8161,12 @@
           866  'application/javascript'  ~
       ==
       :*  %'app.js'  %'app.js'
-          '4d718e8f2d86505aedb1ccace860d1bb3dd95267c5e38620a6c7ad96afaeae27'
-          158.684  'application/javascript'  ~
+          '20fa7f03c392225f710a9c3aca2e88de440bdf3f35b5bdc4f11b01500053a72e'
+          158.958  'application/javascript'  ~
       ==
       :*  %'app_bg.wasm'  %'app_bg.wasm.gz'
-          '6e4f2862facfaf4afec9ff8480cd09f9b57168ca6ca5931eae3a8fc5d82cc6d1'
-          6.073.233  'application/wasm'  `'gzip'
+          '5d08874cb78e0c05eb16c86e50f1f2c7ab6d062b616064bd859c1aa9508be4da'
+          6.267.909  'application/wasm'  `'gzip'
       ==
       :*  %'Inter-Medium.ttf'  %'Inter-Medium.ttf.gz'
           '78c514ebf366d3789811ebe754bd4737e2cb8a70006baf5bad9919dbe45d8b81'
