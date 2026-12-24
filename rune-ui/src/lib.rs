@@ -15596,7 +15596,7 @@ fn format_bar(s: &App, k: &Kit) -> El {
         .child(sep())
         .child(b("bullet", "• List", on(live::Shape::Bullet), |s| live::reshape(s, live::Shape::Bullet)))
         .child(b("numbered", "1. List", on(live::Shape::Numbered), |s| live::reshape(s, live::Shape::Numbered)))
-        .child(b("task", "Task", on(live::Shape::Task), |s| live::reshape(s, live::Shape::Task)))
+        .child(b("task", "Task", on(live::Shape::Task), |s| live::reshape(s, live::Shape::Task)).help("Task list").help_row("Tick the task you are in").help_keys(["Ctrl", "Enter"]))
         .child(b("table", "Table", on(live::Shape::Table), |s| live::reshape(s, live::Shape::Table)))
         .child(b("quote", "Quote", on(live::Shape::Quote), |s| live::reshape(s, live::Shape::Quote)))
         .child(b("codeblock", "Code", on(live::Shape::Code), |s| live::reshape(s, live::Shape::Code)))

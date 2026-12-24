@@ -1407,6 +1407,11 @@ fn act(s: &mut App, ev: &KeyEvent) -> bool {
             s.edit.set_caret(to);
             true
         }
+        // the tick box by keyboard
+        Key::Enter if word && !ev.mods.shift && leaf.kind == Kind::Item => {
+            tick(s, at);
+            true
+        }
         Key::Enter if plain || (ev.mods.shift && !word) => {
             enter(&mut s.edit, &tree, at, ev.mods.shift);
             true
@@ -2452,6 +2457,10 @@ mod tests {
                 let name = name.strip_prefix('+').inspect(|_| mods.shift = true).unwrap_or(name);
                 match name {
                     "enter" => Key::Enter,
+                    "tick" => {
+                        mods.ctrl = true;
+                        Key::Enter
+                    }
                     "back" => Key::Backspace,
                     "del" => Key::Delete,
                     "tab" => Key::Tab,
@@ -2653,6 +2662,12 @@ mod tests {
         rt.update(|s, _| tick(s, 0));
         rt.update(|s, _| tick(s, 1));
         assert_eq!(edited(&rt.state), "- [x] a\n- [ ] b\n");
+        // and by keyboard, where the caret stays and a line that is no task is left alone
+        typed(&mut rt, "{tick}{tick}{tick}z");
+        assert_eq!(edited(&rt.state), "- [ ] za\n- [ ] b\n");
+        let mut rt = at("- a\n", 0, 0);
+        typed(&mut rt, "{tick}");
+        assert_eq!(edited(&rt.state), "- a\n");
         let mut rt = at("see [[a/b|Bee]] now\n", 0, 0);
         rt.update(|s, _| s.live.get_mut().fields[0].set_caret(6));
         typed(&mut rt, "z");
