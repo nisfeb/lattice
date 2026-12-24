@@ -49,7 +49,7 @@ fn sum(text: &str) -> u64 {
 
 impl Open {
     /// Where it ends in a text of this length, or nothing when the text no longer holds it.
-    fn end(&self, len: usize) -> Option<usize> {
+    pub fn end(&self, len: usize) -> Option<usize> {
         len.checked_sub(self.tail).filter(|e| *e >= self.start)
     }
 }
