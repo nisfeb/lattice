@@ -13,4 +13,4 @@ line!(SAVE, "lat-save", "M5 3h11l5 5v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 
 
 /// The page menu's rows, in the web client's order: the command each
 /// runs (`COMMANDS` in `lib.rs`) and what it says. Delete is last.
-pub const MENU: [(&str, &str); 13] = [("copy-link", "Copy link"), ("copy-name", "Copy path"), ("duplicate", "Duplicate"), ("send-ship", "Send to another ship"), ("kind", "Change kind"), ("wrap", "Toggle line wrap"), ("download", "Download"), ("pdf", "Export PDF"), ("tex", "Convert to HTML"), ("open-raw", "Open raw"), ("link-in", "Move into my pages"), ("link-back", "Move back to shared with me"), ("delete", "Delete")];
+pub const MENU: [(&str, &str); 14] = [("rename", "Rename"), ("copy-link", "Copy link"), ("copy-name", "Copy path"), ("duplicate", "Duplicate"), ("send-ship", "Send to another ship"), ("kind", "Change kind"), ("wrap", "Toggle line wrap"), ("download", "Download"), ("pdf", "Export PDF"), ("tex", "Convert to HTML"), ("open-raw", "Open raw"), ("link-in", "Move into my pages"), ("link-back", "Move back to shared with me"), ("delete", "Delete")];
