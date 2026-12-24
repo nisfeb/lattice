@@ -6,5 +6,5 @@
   {"t": 3.0, "type": "tap", "key": "fmt-bold"},
   {"t": 3.4, "type": "type", "text": "typed bold"},
   {"t": 4.4, "type": "tap", "key": "fmt-bullet"},
-  {"t": 5.0, "type": "tap", "key": "save"}
+  {"t": 5.0, "type": "tap", "key": "read"}
 ]}

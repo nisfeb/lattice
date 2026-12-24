@@ -4584,6 +4584,9 @@ pub struct Prefs {
     /// Autosave is on unless this says otherwise.
     #[serde(default)]
     pub no_autosave: bool,
+    /// Markdown was last edited as rich text, so Edit opens it that way again.
+    #[serde(default)]
+    pub edit_rich: bool,
     /// The source editor's font: `mono`, `serif` or `coding`, and anything else for the app's own.
     #[serde(default)]
     pub font: String,
@@ -4690,6 +4693,7 @@ impl Default for Prefs {
             outside: Vec::new(),
             core_seen: Vec::new(),
             no_autosave: false,
+            edit_rich: false,
             font: String::new(),
             read_font: String::new(),
             vim: false,
@@ -4739,6 +4743,7 @@ impl Prefs {
     pub fn take_device(&mut self, from: &Prefs) {
         (self.theme, self.font, self.vim, self.no_autosave) = (from.theme.clone(), from.font.clone(), from.vim, from.no_autosave);
         self.read_font = from.read_font.clone();
+        self.edit_rich = from.edit_rich;
         (self.html_plain, self.sort_desc, self.split_down, self.rail_expanded) = (from.html_plain, from.sort_desc, from.split_down, from.rail_expanded);
         (self.edit_size, self.no_wrap) = (from.edit_size, from.no_wrap);
         (self.zoom, self.auto_merge, self.pub_ok) = (from.zoom, from.auto_merge, from.pub_ok);
@@ -8237,9 +8242,10 @@ mod tests {
                 assert_eq!(now.get(key), Some(v), "{key}");
             }
         }
-        // no key of that version is left out of the test, and only the new one is new
-        let new: Vec<&String> = now.as_object().unwrap().keys().filter(|k| was.get(k.as_str()).is_none()).collect();
-        assert_eq!(new, ["stops"]);
+        // no key of that version is left out of the test, and only the new ones are new
+        let mut new: Vec<&String> = now.as_object().unwrap().keys().filter(|k| was.get(k.as_str()).is_none()).collect();
+        new.sort();
+        assert_eq!(new, ["edit_rich", "stops"]);
         assert_eq!(p.panes[0].tabs[0].target, "projects/garden/plan");
     }
 
