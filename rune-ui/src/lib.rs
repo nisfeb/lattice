@@ -19192,11 +19192,12 @@ fn upload_dir(s: &mut App) -> String {
     }
 }
 
-/// Asks for a file or a folder and uploads the text files in it as pages.
-fn ask_upload(s: &mut App, folder: bool, tx: &mut Tx) {
+/// Asks for a file or a folder and uploads the text files in it as pages, in the folder `to` when there is one.
+/// Whether it asked: an edit that cannot be left refuses it.
+fn ask_upload(s: &mut App, folder: bool, to: Option<String>, tx: &mut Tx) -> bool {
     s.upload_to = None;
     if !leave_edit(s) {
-        return;
+        return false;
     }
     if s.memory {
         flip(s);
@@ -19204,7 +19205,7 @@ fn ask_upload(s: &mut App, folder: bool, tx: &mut Tx) {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = tx;
-        let Some(waker) = s.global.waker.clone() else { return };
+        let Some(waker) = s.global.waker.clone() else { return false };
         if let Err(e) = api::web::pick_files(
             api::WebPickKind::Upload,
             ".md,.gmi,.html,.htm,.txt,.text,.js,.css,.hoon,.tex,.latex,.fodt,.fods,.geojson,.scad,.csv,.odt,.ods",
@@ -19213,6 +19214,7 @@ fn ask_upload(s: &mut App, folder: bool, tx: &mut Tx) {
             waker,
         ) {
             s.note = format!("no file picker could open: {e}");
+            return false;
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -19229,6 +19231,8 @@ fn ask_upload(s: &mut App, folder: bool, tx: &mut Tx) {
             tx.open_file(options.filter("Pages", &["md", "gmi", "html", "htm", "txt", "text", "js", "css", "hoon", "tex", "latex", "fodt", "fods", "geojson", "scad", "csv", "odt", "ods"]), answer);
         }
     }
+    s.upload_to = to;
+    true
 }
 
 /// Uploads in-memory `(filename, bytes)` files picked via the browser `<input type="file">` bridge.
@@ -24336,8 +24340,12 @@ fn run_command(s: &mut App, id: &str, tx: &mut Tx) {
             }
         }
         "template" => ask_template(s),
-        "upload" => ask_upload(s, false, tx),
-        "upload-folder" => ask_upload(s, true, tx),
+        "upload" => {
+            ask_upload(s, false, None, tx);
+        }
+        "upload-folder" => {
+            ask_upload(s, true, None, tx);
+        }
         "capture" => {
             capture(s);
             tx.focus_when_shown(FIELD, false);
@@ -28938,8 +28946,12 @@ fn head_go(s: &mut App, act: head::Do, tx: &mut Tx) {
             t.focused = true;
             s.prompt = Some(Prompt::NewFolder(t));
         }
-        Do::Upload => ask_upload(s, false, tx),
-        Do::UploadFolder => ask_upload(s, true, tx),
+        Do::Upload => {
+            ask_upload(s, false, None, tx);
+        }
+        Do::UploadFolder => {
+            ask_upload(s, true, None, tx);
+        }
         Do::Sort => {
             s.prefs.sort_desc ^= true;
             save_prefs(s);
@@ -36531,6 +36543,16 @@ fn ship_figure(ev: &KeyEvent) -> Option<usize> {
     (1..=9u8).find(|n| ev.is_command((b'0' + n) as char)).map(|n| usize::from(n) - 1)
 }
 
+/// What each of the search shortcuts looks through.
+fn search_scope(s: &App, c: &Chord) -> Option<seek::Scope> {
+    match c {
+        Chord::Palette => Some(seek::Scope::Commands),
+        Chord::Jump => Some(seek::here(s)),
+        Chord::Search => Some(seek::Scope::All),
+        _ => None,
+    }
+}
+
 fn chord(s: &App, ev: &KeyEvent) -> Option<Chord> {
     let m = ev.mods;
     if ev.key == Key::Tab && m.ctrl && !m.alt {
@@ -36681,14 +36703,13 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if c == Chord::Delete && (over || input_focused) {
             return false;
         }
-        let ask = |s: &mut App, scope: seek::Scope, tx: &mut Tx| {
+        if let Some(scope) = search_scope(s, &c) {
             seek::open(s, scope, "");
             tx.focus_when_shown("jump-q", false);
-        };
+            return true;
+        }
         match c {
-            Chord::Palette => ask(s, seek::Scope::Commands, tx),
-            Chord::Jump => ask(s, seek::here(s), tx),
-            Chord::Search => ask(s, seek::Scope::All, tx),
+            Chord::Palette | Chord::Jump | Chord::Search => {}
             Chord::Settings => {
                 go_settings(s);
                 tx.instant();

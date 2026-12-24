@@ -148,6 +148,14 @@ fn add_folder(s: &mut App) {
     }
 }
 
+/// Makes no folder after all, and goes back to the title.
+fn no_folder(s: &mut App) -> bool {
+    let Some(n) = held(s) else { return false };
+    n.naming = None;
+    n.title.focused = true;
+    true
+}
+
 fn open_it(s: &mut App, name: &str) {
     s.prompt = None;
     open_page(s, name);
@@ -167,10 +175,11 @@ fn template(s: &mut App) {
 
 fn upload(s: &mut App, tx: &mut Tx) {
     let dir = held(s).and_then(|n| api::real_name(&n.dir)).map_or(String::new(), |rn| rn.name);
-    s.prompt = None;
-    ask_upload(s, false, tx);
-    // only once the asking has begun: it may be refused
-    s.upload_to = Some(dir);
+    let was = s.prompt.take();
+    // refused: what was typed is still there, under whatever it was refused for
+    if !ask_upload(s, false, Some(dir), tx) && s.prompt.is_none() {
+        s.prompt = was;
+    }
 }
 
 fn close(s: &mut App) {
@@ -219,9 +228,8 @@ fn kinds(n: &NewPage, k: &Kit, phone: bool) -> El {
             n.more ^= true;
         }
     }));
-    if n.more {
-        cells.extend(head::DOC_TYPES.iter().filter(|d| !KINDS.iter().any(|(k, _)| *k == d.kind)).map(|d| of(d.kind, format!(".{}", d.ext))));
-    }
+    // folded, the one picked under it still shows
+    cells.extend(head::DOC_TYPES.iter().filter(|d| !KINDS.iter().any(|(k, _)| *k == d.kind) && (n.more || d.kind == n.kind)).map(|d| of(d.kind, format!(".{}", d.ext))));
     let mut grid = col().key("new-kinds").role("radiogroup").label("Kind").w_full().gap(7.0);
     let mut cells = cells.into_iter().peekable();
     while cells.peek().is_some() {
@@ -248,6 +256,7 @@ fn folder(s: &App, n: &NewPage, k: &Kit, over: &mut Vec<El>, wide: f32) -> El {
                     .placeholder(hint)
                     .on_edit(|s: &mut App| held(s).and_then(|n| n.naming.as_mut()).expect("a folder is being named"))
                     .on_submit(|s: &mut App, _| add_folder(s))
+                    .on_key(|s: &mut App, ev, _| ev.key == Key::Escape && no_folder(s))
                     .build(k)
                     .w_full()
                     .grow(1.0)
@@ -256,10 +265,7 @@ fn folder(s: &App, n: &NewPage, k: &Kit, over: &mut Vec<El>, wide: f32) -> El {
             )
             .child(Button::new("Add").variant(ButtonVariant::Ghost).on_press(add_folder).build(k).key("new-folder-add"))
             .child(IconButton::new(&head::X).variant(IconButtonVariant::GhostMuted).label("No new folder").help("No new folder").on_press(|s: &mut App| {
-                if let Some(n) = held(s) {
-                    n.naming = None;
-                    n.title.focused = true;
-                }
+                no_folder(s);
             }).build(k).key("new-folder-no"));
     }
     let name = folder_name(s, &n.dir);
@@ -529,6 +535,39 @@ mod tests {
             confirm(&mut s);
             assert_eq!(s.open.as_ref().map(|p| (p.name.as_str(), p.kind.as_str())), Some(("made-here", d.kind)));
         }
+    }
+
+    #[test]
+    fn the_kind_picked_shows_with_more_folded() {
+        let mut s = sample("welcome");
+        let mut n = page("x", "");
+        (n.kind, n.more) = ("tex", false);
+        s.prompt = Some(Prompt::New(n.into()));
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 844.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let keys: Vec<_> = rt.elements().iter().filter_map(|e| e.key.clone()).filter(|k| k.starts_with("new-kind-")).collect();
+        assert!(keys.contains(&"new-kind-tex".to_owned()) && keys.len() == KINDS.len() + 2, "{keys:?}");
+    }
+
+    #[test]
+    fn escape_leaves_the_folder_being_named_and_then_the_dialog() {
+        let mut s = sample("welcome");
+        let mut n = page("Typed", "");
+        n.title.focused = false;
+        let mut t = TextEdit::new("Beds");
+        t.focused = true;
+        n.naming = Some(t);
+        s.prompt = Some(Prompt::New(n.into()));
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 844.0), rune::Env::new(true, 1.0));
+        rt.state.global.viewport_w = 1200.0;
+        rt.frame(0.0);
+        let esc = || KeyEvent { key: Key::Escape, mods: rune::Mods::default() };
+        rt.key(esc());
+        rt.frame(0.1);
+        assert!(new(&rt.state).naming.is_none() && new(&rt.state).title.text == "Typed");
+        rt.key(esc());
+        rt.frame(0.2);
+        assert!(rt.state.prompt.is_none());
     }
 
     #[test]

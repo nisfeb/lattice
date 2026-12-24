@@ -70,6 +70,18 @@ pub fn open(s: &mut App, scope: Scope, text: &str) {
     look(s);
 }
 
+/// Looks for the same words in another scope.
+pub fn turn(s: &mut App, scope: Scope) {
+    if let Some(b) = &mut s.seek {
+        if b.q.text.trim_start().starts_with('>') {
+            b.q = TextEdit::new(b.words());
+        }
+        b.scope = scope;
+        b.q.focused = true;
+    }
+    look(s);
+}
+
 /// The scope Ctrl+O opens on: the half that is showing.
 pub fn here(s: &App) -> Scope {
     if s.memory { Scope::Memories } else { Scope::Pages }
@@ -240,9 +252,9 @@ pub fn make(s: &mut App) {
     confirm(s);
 }
 
-/// Goes to the row at `i`.
-fn go(s: &mut App, i: usize, tab: bool, tx: &mut Tx) {
-    let Some(row) = s.seek.as_ref().and_then(|b| b.rows.get(i)).cloned() else { return };
+/// Goes to the row of that key: the list may have changed since it was drawn.
+fn go(s: &mut App, key: &str, tab: bool, tx: &mut Tx) {
+    let Some(row) = s.seek.as_ref().and_then(|b| b.rows.iter().find(|r| r.key() == key)).cloned() else { return };
     match row {
         Row::Cmd(id, _) => run_command(s, id, tx),
         Row::New { .. } if tab => {}
@@ -270,6 +282,11 @@ fn keep(s: &mut App) {
 }
 
 fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // a search shortcut turns the open box to its scope
+    if let Some(scope) = chord(s, ev).and_then(|c| search_scope(s, &c)) {
+        turn(s, scope);
+        return true;
+    }
     let Some(b) = &mut s.seek else { return false };
     let n = b.rows.len();
     match ev.key {
@@ -282,14 +299,17 @@ fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Enter if ev.mods.shift && b.rows.iter().any(|r| matches!(r, Row::New { .. })) => make(s),
         // Ctrl-Return opens the page chosen in a new tab
         Key::Enter => {
-            let at = b.at;
-            go(s, at, ev.mods.cmd || ev.mods.ctrl, tx);
+            let Some(at) = b.rows.get(b.at).map(Row::key) else { return true };
+            go(s, &at, ev.mods.cmd || ev.mods.ctrl, tx);
         }
         Key::Escape => s.seek = None,
         _ => return false,
     }
     true
 }
+
+/// How high a scope is under a finger.
+const TOUCH: f32 = 40.0;
 
 /// How much of a page the preview shows, and how much of it stands before the match.
 const PREVIEW: usize = 5000;
@@ -307,7 +327,7 @@ fn window(body: &str, at: Option<usize>) -> std::ops::Range<usize> {
         None => 0,
         Some(at) => {
             let near = floor(at - BEFORE);
-            let start = body[near..at].find("\n\n").map(|i| near + i + 2).or_else(|| body[..at].rfind('\n').map(|i| i + 1)).unwrap_or(near);
+            let start = body[near..at].find("\n\n").map(|i| near + i + 2).or_else(|| body[near..at].rfind('\n').map(|i| near + i + 1)).unwrap_or(near);
             // inside a fence it starts where the fence does, unless that is far off
             let (mut fence, mut pos) = (None, 0);
             for line in body[..start].split_inclusive('\n') {
@@ -439,6 +459,7 @@ fn row_view(s: &App, b: &Seek, i: usize, mobile: bool, k: &Kit) -> El {
         }
     };
     let on = i == b.at && !mobile;
+    let (press, middle) = (r.key(), r.key());
     let mut out = row()
         .key(r.key())
         .role("button")
@@ -452,8 +473,8 @@ fn row_view(s: &App, b: &Seek, i: usize, mobile: bool, k: &Kit) -> El {
         .items_start()
         .radius(k.radius.sm)
         .cursor(rune::Cursor::Pointer)
-        .on_press_tx(move |s: &mut App, tx| go(s, i, false, tx))
-        .on_middle_press(move |s: &mut App, tx| go(s, i, true, tx))
+        .on_press_tx(move |s: &mut App, tx| go(s, &press, false, tx))
+        .on_middle_press(move |s: &mut App, tx| go(s, &middle, true, tx))
         .child(el().pt(2.0).child(rune::icon(icon, 14.0).color(tint).a11y_hidden()))
         .child(body);
     if !mobile {
@@ -502,17 +523,8 @@ pub fn view(s: &App, k: &Kit, band: f32, layer: &mut Vec<El>) {
         if at == Scope::Memories && !usable(s, "half") {
             continue;
         }
-        let pill = seg_pill(label, scope == at, k).key(key).on_press(move |s: &mut App| {
-            if let Some(b) = &mut s.seek {
-                if b.q.text.trim_start().starts_with('>') {
-                    b.q = TextEdit::new(b.words());
-                }
-                b.scope = at;
-                b.q.focused = true;
-            }
-            look(s);
-        });
-        scopes = scopes.child(if mobile { pill.h(32.0) } else { pill });
+        let pill = seg_pill(label, scope == at, k).key(key).on_press(move |s: &mut App| turn(s, at));
+        scopes = scopes.child(if mobile { pill.h(TOUCH) } else { pill });
     }
     if s.ships.len() > 1 && !cfg!(target_arch = "wasm32") && scope != Scope::Commands {
         let all = s.global.search_all_ships;
@@ -523,7 +535,7 @@ pub fn view(s: &App, k: &Kit, band: f32, layer: &mut Vec<El>) {
                     s.global.search_all_ships = !all;
                     look(s);
                 })
-                .h(if mobile { 32.0 } else { 24.0 }),
+                .h(if mobile { TOUCH } else { 24.0 }),
         );
     }
     let pin = (!mobile && scope != Scope::Commands && !b.words().is_empty())
@@ -560,6 +572,7 @@ pub fn view(s: &App, k: &Kit, band: f32, layer: &mut Vec<El>) {
                 .fill(c.bg_base)
                 .child(top)
                 .child(scopes)
+                // not modal: the bar along the bottom still works under it
                 .child(list.w_full().grow(1.0)),
         );
         return;
@@ -610,6 +623,20 @@ mod tests {
         flip(&mut s);
         on_key(&mut s, &cmd('o', false), &mut Tx::default());
         assert_eq!(s.seek.as_ref().map(|b| b.scope()), Some(Scope::Memories), "Ctrl+O stays in the half that is showing");
+    }
+
+    #[test]
+    fn a_shortcut_in_the_open_box_turns_it_and_keeps_the_words() {
+        let mut s = sample("welcome");
+        open(&mut s, Scope::Pages, "budge");
+        let mut rt = window_of(s, 1200.0);
+        for (i, (c, shift, scope)) in [('p', false, Scope::Commands), ('f', true, Scope::All), ('o', false, Scope::Pages)].into_iter().enumerate() {
+            let ev = cmd(c, shift);
+            rt.key(ev);
+            rt.frame(0.1 * (i + 1) as f64);
+            let b = rt.state.seek.as_ref().unwrap();
+            assert_eq!((b.scope(), b.words()), (scope, "budge"), "{c}");
+        }
     }
 
     #[test]
@@ -766,6 +793,10 @@ mod tests {
         let code = format!("{}```\n{}needle\n```\n", "text\n\n".repeat(200), "line\n\n".repeat(150));
         let w = window(&code, first(&code, "needle"));
         assert!(code[w].starts_with("```\n"));
+        // deep in one long line there is no line to start from
+        let long = format!("{}needle{}", "word ".repeat(2000), " word".repeat(2000));
+        let at = first(&long, "needle").unwrap();
+        assert!(window(&long, Some(at)).contains(&at));
         // the words apart, when they are not side by side
         assert_eq!(first("one two three", "three two"), Some(8));
         assert_eq!(first("one", "zz"), None);
