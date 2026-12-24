@@ -1033,18 +1033,27 @@ fn when_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error>
 }
 
 /// How far this computer's clock is ahead of UTC, in seconds. 0 where it does not say.
+/// Read once an hour, so an app left open follows its clock when that changes.
 // ponytail: today's, for every date: a time from the other half of the year can be an hour out where clocks change
+#[cfg(target_arch = "wasm32")]
 pub fn utc_offset_secs() -> i64 {
-    static AT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *AT.get_or_init(|| {
-        #[cfg(target_arch = "wasm32")]
-        return -(js_sys::Date::new_0().get_timezone_offset() as i64) * 60;
-        #[cfg(not(target_arch = "wasm32"))]
-        std::process::Command::new("date").arg("+%z").output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).and_then(|z| {
+    -(js_sys::Date::new_0().get_timezone_offset() as i64) * 60
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn utc_offset_secs() -> i64 {
+    static AT: std::sync::Mutex<Option<(u64, i64)>> = std::sync::Mutex::new(None);
+    let hour = now_millis() / 3_600_000;
+    let mut at = AT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, secs)) = at.filter(|(read, _)| *read == hour) {
+        return secs;
+    }
+    let secs = std::process::Command::new("date").arg("+%z").output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).and_then(|z| {
             let n: i64 = z.trim().parse().ok()?;
             Some((n / 100 * 60 + n % 100) * 60)
-        }).unwrap_or(0)
-    })
+        }).unwrap_or(0);
+    *at = Some((hour, secs));
+    secs
 }
 
 /// Milliseconds since 1970 as the ship writes a date: `~2026.11.17..20.36.35`.
@@ -1350,16 +1359,9 @@ pub fn journal_forms(date: &str) -> Vec<String> {
     vec![format!("journal/{date}"), format!("journal/{y}.{}.{}", bare(m), bare(d)), format!("journal/{y}.{m}.{d}")]
 }
 
-/// The local date, `YYYY-MM-DD`.
-// ponytail: asks the system's `date`, since std has no time zones. UTC when that fails.
+/// The local date, `YYYY-MM-DD`: the same day the journal is on.
 pub fn today() -> String {
-    let local = std::process::Command::new("date").arg("+%Y-%m-%d").output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| s.trim().to_owned());
-    local.filter(|d| d.len() == 10).unwrap_or_else(|| {
-        let ms = crate::api::since_epoch().map_or(0, |d| d.as_millis() as i64);
-        let da = da_of_ms(ms);
-        let ymd: Vec<&str> = da.trim_start_matches('~').split("..").next().unwrap_or("").split('.').collect();
-        format!("{}-{:0>2}-{:0>2}", ymd[0], ymd.get(1).unwrap_or(&"1"), ymd.get(2).unwrap_or(&"1"))
-    })
+    crate::journal::iso(crate::journal::today())
 }
 
 /// A note cut to whole characters within the 280 bytes a host keeps.

@@ -34,34 +34,42 @@ pub fn shown(path: &str, dnames: &HashMap<String, String>, page: Option<(&str, &
     Shown { title, folder: crate::display_path(dnames, dir).replace('/', " / ") }
 }
 
-/// A date as a day: `2026-12-23`, or with dots as older journal pages have it, is
-/// `Wednesday 23 December`. The year is said when it is not this one.
-pub fn day(leaf: &str, this_year: i64) -> Option<String> {
-    const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
-    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+pub const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+/// The day a name says it is, counted from 1970: `2026-12-23`, or with dots as older journal pages have it.
+pub fn date(leaf: &str) -> Option<i64> {
     let sep = if leaf.contains('-') { '-' } else { '.' };
-    let parts: Vec<&str> = leaf.split(sep).collect();
-    let [y, m, d] = parts.as_slice() else { return None };
+    let mut parts = leaf.split(sep);
+    let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
     let number = |s: &str, most: usize| (s.len() <= most && !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<i64>().ok()).flatten();
-    if y.len() != 4 {
+    if y.len() != 4 || parts.next().is_some() {
         return None;
     }
-    let (y, m, d) = (number(y, 4)?, number(m, 2)?, number(d, 2)?);
-    let days = sheet::days_from_civil(y, m, d);
-    if sheet::civil_from_days(days) != (y, m, d) {
-        return None;
-    }
-    // 1970-01-01 was a Thursday
-    let mut said = format!("{} {d} {}", DAYS[(days + 3).rem_euclid(7) as usize], MONTHS[(m - 1) as usize]);
-    if y != this_year {
-        said.push_str(&format!(" {y}"));
-    }
-    Some(said)
+    let ymd = (number(y, 4)?, number(m, 2)?, number(d, 2)?);
+    let days = sheet::days_from_civil(ymd.0, ymd.1, ymd.2);
+    (sheet::civil_from_days(days) == ymd).then_some(days)
 }
 
-/// The year it is now, in UTC.
+pub fn weekday(days: i64) -> &'static str {
+    // 1970-01-01 was a Thursday
+    ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][(days + 3).rem_euclid(7) as usize]
+}
+
+/// A day as it is read: `Wednesday 23 December`. The year is said when it is not this one.
+pub fn said(days: i64, this_year: i64) -> String {
+    let (y, m, d) = sheet::civil_from_days(days);
+    let said = format!("{} {d} {}", weekday(days), MONTHS[(m - 1) as usize]);
+    if y == this_year { said } else { format!("{said} {y}") }
+}
+
+/// A name that is a date, as the day it is.
+pub fn day(leaf: &str, this_year: i64) -> Option<String> {
+    date(leaf).map(|d| said(d, this_year))
+}
+
+/// The year it is now, where this computer is.
 pub fn this_year() -> i64 {
-    sheet::civil_from_days((crate::api::now_millis() / 86_400_000) as i64).0
+    sheet::civil_from_days(crate::journal::today()).0
 }
 
 /// The words of a page's first heading, without their marks. Only the start of the page is read, as this is

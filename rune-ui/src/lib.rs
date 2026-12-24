@@ -49,6 +49,7 @@ mod pdf;
 mod pins;
 mod ribbon;
 mod scrub;
+mod journal;
 mod seek;
 mod rpane;
 mod scad;
@@ -1897,6 +1898,8 @@ struct AppGlobal {
     viewport_h: f32,
     /// Active slide-over drawer in narrow/mobile layout.
     mobile_drawer: Option<MobileDrawer>,
+    /// The journal's month put away. It shows until it is.
+    month_shut: bool,
     /// Linux PRIMARY selection publisher.
     #[cfg(any(target_os = "linux", test))]
     primary: primary::PrimaryPublisher,
@@ -1915,6 +1918,7 @@ impl Default for AppGlobal {
             id_known: (None, false),
             sidebar: PaneState::new(264.0).range(160.0, 520.0),
             titled: "lattice".into(),
+            month_shut: false,
             mounts: Vec::new(),
             backups: Vec::new(),
             bk_req: Latest::default(),
@@ -2425,6 +2429,10 @@ struct ShipSession {
     search_at: Option<usize>,
     /// The page menu in the tab header is open.
     page_menu: bool,
+    /// The day of the journal shown that has no page. It stands with `folder` at the journal's, and goes when that does.
+    day: Option<i64>,
+    /// The day the tree's names were worked out on: yesterday is another day after midnight.
+    tree_day: i64,
     /// The + New document-type popover in the Files sidebar is open.
     /// The Upload (files / folder) popover in the Files sidebar is open.
     upload_menu: bool,
@@ -2940,6 +2948,8 @@ impl Default for ShipSession {
             sskipped: 0,
             search_at: None,
             page_menu: false,
+            day: None,
+            tree_day: journal::today(),
             upload_menu: false,
             upload_to: None,
             title_edit: None,
@@ -3267,9 +3277,9 @@ fn sample_nodes() -> Vec<Node> {
     SAMPLE.iter().map(|(p, _)| Node { path: (*p).into(), page: true, kind: "md".into(), rev: 1, body: None, ..Node::default() }).collect()
 }
 
-/// Puts the tree in the order asked for: folders first, then by name, from the end when `desc`.
-fn sort_files(m: &mut Files, desc: bool) {
-    m.sort_by(|a, b| head::order((a.dir, head::sort_key(&a.path, &a.name)), (b.dir, head::sort_key(&b.path, &b.name)), desc));
+/// Puts the tree in the order asked for: folders first, then by name, from the end when `desc`. The journal's days are newest first either way.
+fn sort_files(m: &mut Files, desc: bool, days: bool) {
+    m.sort_by(|a, b| days.then(|| journal::order(a, b)).flatten().unwrap_or_else(|| head::order((a.dir, head::sort_key(&a.path, &a.name)), (b.dir, head::sort_key(&b.path, &b.name)), desc)));
 }
 
 /// The folders of shared with me and following as they stand now, each open or shut, to leave them so when the tree is made again.
@@ -3932,10 +3942,10 @@ fn forget_shared(s: &mut App, sh: Shared) {
 }
 
 /// Whether a folder of the tree starts open. A folder shared whole, or one
-/// followed, is shut until it is opened, and so is every folder of memories.
+/// followed, is shut until it is opened, and so is a month of the journal and every folder of memories.
 fn starts_open(memory: bool, id: &str) -> bool {
     let under = |root: &str| id.strip_prefix(root).and_then(|r| r.strip_prefix('/'));
-    !memory && under(follow::ROOT).is_none() && under(swm::ROOT).is_none_or(|r| !r.contains('/'))
+    !memory && !journal::is_month(id) && under(follow::ROOT).is_none() && under(swm::ROOT).is_none_or(|r| !r.contains('/'))
 }
 
 /// Whether a folder stands open by what was kept of it.
@@ -3970,17 +3980,16 @@ fn note_folds(s: &mut App) -> bool {
     walk(pages, None, false, &mut sess.prefs.pages_turned) | walk(knows, None, true, &mut sess.prefs.know_turned)
 }
 
-fn files_of(nodes: Vec<Node>, keep: &Files, desc: bool, open_first: impl Fn(&str) -> bool) -> Files {
+/// The tree of the pages, or of the memories. `today` is for the pages', whose journal is listed by day.
+fn files_of(nodes: Vec<Node>, keep: &Files, desc: bool, today: Option<i64>, open_first: impl Fn(&str) -> bool) -> Files {
     let shown: Vec<(String, String)> = nodes.iter().filter(|n| !n.dname.is_empty()).map(|n| (n.path.clone(), n.dname.clone())).collect();
     // a folder with no page in it is a row too
     let dirs: Vec<String> = nodes.iter().filter(|n| !n.page).map(|n| n.path.clone()).collect();
-    let pages: Vec<Node> = nodes.into_iter().filter(|n| n.page).collect();
+    let mut pages: Vec<Node> = nodes.into_iter().filter(|n| n.page).collect();
     // a refreshed tree keeps what was open and selected
-    let open: Vec<String> = pages
-        .iter()
-        .flat_map(|n| n.path.match_indices('/').map(|(i, _)| n.path[..i].to_owned()))
-        .filter(|d| if keep.contains(d) { keep.is_expanded(d) } else { open_first(d) })
-        .collect();
+    let stood_open = |d: &String| if keep.contains(d) { keep.is_expanded(d) } else { open_first(d) };
+    let mut open: Vec<String> = pages.iter().flat_map(|n| n.path.match_indices('/').map(|(i, _)| n.path[..i].to_owned())).filter(stood_open).collect();
+    let older = today.map(|_| journal::take_older(&mut pages, &dirs)).unwrap_or_default();
     let mut m = FileTree::new().build(pages.into_iter().map(|n| (n.path.clone(), n)));
     let mut added = false;
     for dir in &dirs {
@@ -3993,16 +4002,20 @@ fn files_of(nodes: Vec<Node>, keep: &Files, desc: bool, open_first: impl Fn(&str
             parent = Some(path);
         }
     }
-    // the tree is built in name order, but a row put in by hand went last
-    if added || desc {
-        sort_files(&mut m, desc);
-    }
     // a row shows the name its page or folder was given. A row that stands
     // for several folders at once (a/b/c) keeps its path.
     for (path, name) in shown {
         if let Some(n) = m.get_mut(&path).filter(|n| !n.name.contains('/')) {
             n.name = name;
         }
+    }
+    if let Some(today) = today {
+        added |= journal::fold_months(&mut m, older, today);
+        open.extend(m.children(Some("journal")).filter(|id| journal::is_month(id)).map(str::to_owned).filter(stood_open));
+    }
+    // the tree is built in name order, but a row put in by hand went last
+    if added || desc {
+        sort_files(&mut m, desc, today.is_some());
     }
     for id in open {
         m.set_expanded(&id, true);
@@ -4025,7 +4038,7 @@ fn browse_sample(s: &mut App) {
         let kind = |b: &str| if b.starts_with('{') { "geojson" } else if b.starts_with("<?xml") { "fods" } else { "md" };
         s.cache = SAMPLE.iter().map(|(p, b)| ((*p).to_owned(), Page { name: (*p).into(), body: (*b).into(), kind: kind(b).into(), rev: 1 })).collect();
         s.names = SAMPLE.iter().map(|(p, _)| (*p).to_owned()).collect();
-        s.files = files_of(sample_nodes(), &Files::default(), s.prefs.sort_desc, |_| true);
+        s.files = files_of(sample_nodes(), &Files::default(), s.prefs.sort_desc, Some(journal::today()), |_| true);
         s.note = "sample pages, kept only while the window is open".into();
         // a page another ship shared, to open from the list
         s.shared = vec![Shared { host: "~sampel-palnet".into(), path: "/apps/shell/desks/lattice.desk/desk/data/lattice.lattice_app/page/plans/trip/code".into(), mode: "edit".into(), when: "~2026.11.16..18.5.0".into(), ..Shared::default() }];
@@ -4043,7 +4056,7 @@ fn browse_sample(s: &mut App) {
         let knows = [("feedback/short-answers", "Keep answers short.\n\n**Why:** long ones are not read.\n"), ("project/lattice/rune", "An experimental native client, drawn with Rune.\n")];
         s.other.1 = knows.iter().map(|(k, _)| (*k).to_owned()).collect();
         s.other.2 = knows.iter().map(|(k, b)| ((*k).to_owned(), Page { name: (*k).into(), body: (*b).into(), kind: "md".into(), rev: 0 })).collect();
-        s.other.0 = files_of(s.other.1.iter().map(|p| Node { path: p.clone(), page: true, kind: "md".into(), rev: 0, body: None, ..Node::default() }).collect(), &Files::default(), s.prefs.sort_desc, |_| true);
+        s.other.0 = files_of(s.other.1.iter().map(|p| Node { path: p.clone(), page: true, kind: "md".into(), rev: 0, body: None, ..Node::default() }).collect(), &Files::default(), s.prefs.sort_desc, None, |_| true);
         s.know_meta.insert("feedback/short-answers".into(), (vec!["style".into()], "~2026.11.17..9.30.0".into()));
     }
 }
@@ -4204,7 +4217,7 @@ fn take_knows(s: &mut App, knows: Vec<Know>) {
     s.know_meta = knows.iter().map(|k| (name(k), (k.tags.clone(), k.updated.clone()))).collect();
     s.cache = knows.iter().map(|k| (name(k), Page { name: name(k), body: k.body.clone(), kind: "md".into(), rev: 0 })).collect();
     let nodes = s.names.iter().map(|p| Node { path: p.clone(), page: true, kind: "md".into(), rev: 0, body: None, ..Node::default() }).collect();
-    s.files = files_of(nodes, &s.files, s.prefs.sort_desc, |d| kept_open(if s.memory { &s.prefs.know_turned } else { &s.prefs.pages_turned }, s.memory, d));
+    s.files = files_of(nodes, &s.files, s.prefs.sort_desc, (!s.memory).then(journal::today), |d| kept_open(if s.memory { &s.prefs.know_turned } else { &s.prefs.pages_turned }, s.memory, d));
     seek::refresh(s);
     if s.over == Some(Over::Search) {
         run_search(s);
@@ -5881,7 +5894,7 @@ fn redraw_tree(s: &mut App) {
         nodes.extend(s.dirs.iter().filter(|d| !s.dnames.contains_key(*d)).map(|d| Node { path: d.clone(), ..Node::default() }));
     }
     let shut = shared_shut(s);
-    s.files = files_of(nodes, &s.files, s.prefs.sort_desc, |d| kept_open(if s.memory { &s.prefs.know_turned } else { &s.prefs.pages_turned }, s.memory, d));
+    s.files = files_of(nodes, &s.files, s.prefs.sort_desc, (!s.memory).then(journal::today), |d| kept_open(if s.memory { &s.prefs.know_turned } else { &s.prefs.pages_turned }, s.memory, d));
     seek::refresh(s);
     if s.over == Some(Over::Search) {
         run_search(s);
@@ -6165,6 +6178,28 @@ fn load_tree(s: &mut App) {
         // the inbox's count rides along with every sync: it is cheap on the ship
         s.waiting_req.request(c, |c| c.waiting());
     }
+}
+
+/// Shows a folder in place of the page. The editor has been left.
+fn show_folder(s: &mut App, id: &str) {
+    remote_cancel(s);
+    stop_orrery_polling(s, None);
+    clear_wave2_screens(s);
+    // a folder shows what it holds, and can be renamed, moved or deleted there
+    s.access = false;
+    s.settings = None;
+    s.shared_open = false;
+    s.exploring = false;
+    s.inbox = false;
+    s.forum = None;
+    s.remote = None;
+    s.want = None;
+    (s.folder, s.day) = (Some(id.to_owned()), None);
+    s.open = None;
+    s.old = None;
+    s.global.mobile_drawer = None;
+    sync_map(s);
+    sync_sheet(s);
 }
 
 /// Shows a page: from the cache at once when it is there, and from the ship
@@ -14843,7 +14878,7 @@ fn show_page(s: &mut App, name: &str) {
     s.forum = None;
     s.access = false;
     s.settings = None;
-    s.folder = None;
+    (s.folder, s.day) = (None, None);
     s.old = None;
     (s.stale, s.moved_changed) = (false, false);
     // the page is read again, with its revision
@@ -15701,7 +15736,7 @@ fn start_named_as(s: &mut App, rn: api::RealName) {
     }
     // nothing is asked of the ship: the page is not there until it is saved
     clear_wave2_screens(s);
-    (s.remote, s.folder, s.old, s.want) = (None, None, None, None);
+    (s.remote, s.folder, s.day, s.old, s.want) = (None, None, None, None, None);
     (s.shared_open, s.inbox, s.access, s.stale, s.exploring) = (false, false, false, false, false);
     s.settings = None;
     s.forum = None;
@@ -15758,7 +15793,9 @@ fn cancel_edit(s: &mut App) {
     if s.capture {
         s.capture = false;
         s.start_rn = None;
-        s.open = None;
+        if let Some(p) = s.open.take() {
+            journal::back_to_blank(s, &p.name);
+        }
         s.note.clear();
     } else if s.open.as_ref().is_some_and(|p| p.kind == "scad") {
         sync_scad(s);
@@ -15804,7 +15841,10 @@ fn leave_edit(s: &mut App) -> bool {
     };
     let body = edited(s);
     if p.body == body || (s.capture && body.trim().is_empty()) {
+        // something else is gone to, so a day whose page was never kept is not gone back to
+        let folder = s.folder.clone();
         cancel_edit(s);
+        s.folder = folder;
         return true;
     }
     if s.conn.is_none() {
@@ -16549,6 +16589,16 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     // a formula was set since the last look: the pages that drew its source build again (`math::version`)
     let mut changed = s.global.math.changed();
     s.map_clock = clock;
+    // a day with no page is in front only while the journal is
+    if s.day.is_some() && s.folder.as_deref() != Some("journal") {
+        s.day = None;
+    }
+    // midnight went by: the days the tree lists have other names now
+    let now = journal::today();
+    if !s.memory && std::mem::replace(&mut s.tree_day, now) != now {
+        redraw_tree(s);
+        changed = true;
+    }
     if note_folds(s) {
         save_prefs(s);
     }
@@ -18014,7 +18064,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 let shut = shared_shut(s);
                 // whether the page in front had a row before this read: one just made or moved has none yet
                 let had = s.open.as_ref().is_some_and(|p| s.files.contains(&p.name));
-                s.files = files_of(nodes, &s.files, s.prefs.sort_desc, |d| kept_open(&s.prefs.pages_turned, false, d));
+                s.files = files_of(nodes, &s.files, s.prefs.sort_desc, Some(journal::today()), |d| kept_open(&s.prefs.pages_turned, false, d));
                 graft_shared(s, &shut);
     graft_following(s, &shut);
                 seek::refresh(s);
@@ -18023,6 +18073,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 }
                 // what was just made is gone to at this read or not at all: kept for a later one, it would pull the window there long after
                 let land = s.land.take();
+                if !away {
+                    journal::arrived(s);
+                }
                 if !away
                     && let Some(name) = land {
                         land_on(s, &name);
@@ -20536,7 +20589,7 @@ fn tab_label(s: &App, i: usize) -> String {
         }
     } else {
         let name = s.open.as_ref().filter(|_| s.remote.is_none()).map(|p| p.name.as_str());
-        name.map_or_else(|| "New tab".to_owned(), |n| page_shown_as(s, n).title)
+        name.map(|n| page_shown_as(s, n).title).or_else(|| journal::blank_day(s).map(journal::said)).unwrap_or_else(|| "New tab".to_owned())
     };
     let mut out = String::new();
     if s.tabs.get(i).is_some_and(|t| t.pinned) {
@@ -24325,7 +24378,12 @@ const COMMANDS: &[(&str, &str)] = &[
 /// Whether an open page is the active screen in the main pane (no overlay screen like Settings,
 /// Forum, Access, Inbox, Explorer, Browser, Conflicts, Grub, or Skills standing in front of it).
 fn page_shown(s: &App) -> bool {
-    s.open.is_some() && s.settings.is_none() && s.forum.is_none() && !s.access && !s.shared_open && !s.inbox && !s.exploring && !s.conflicts_open && s.grub.is_none() && s.skills.is_none()
+    s.open.is_some() && no_screen(s)
+}
+
+/// Whether no screen stands in front of the page's place.
+fn no_screen(s: &App) -> bool {
+    s.settings.is_none() && s.forum.is_none() && !s.access && !s.shared_open && !s.inbox && !s.exploring && !s.conflicts_open && s.grub.is_none() && s.skills.is_none()
 }
 
 /// Whether a command can run now: the ones about a page need one open.
@@ -28854,9 +28912,8 @@ fn head_go(s: &mut App, act: head::Do, tx: &mut Tx) {
             // both halves, so the one not showing is in the same order when it is turned to
             let desc = s.prefs.sort_desc;
             let sess = &mut s.session;
-            for m in [&mut sess.files, &mut sess.other.0] {
-                sort_files(m, desc);
-            }
+            sort_files(&mut sess.files, desc, !sess.memory);
+            sort_files(&mut sess.other.0, desc, sess.memory);
         }
         Do::Fold => s.files.collapse_all(),
         Do::Skills => go_skills(s),
@@ -29098,8 +29155,10 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
             };
             let (muted, hover, accent) = (k.c.text_muted, k.c.hover, k.c.text_accent);
             let follow_total = follow::total_new(&following);
+            let months = if memory { HashMap::new() } else { journal::badges(&s.files) };
             move |n, r| {
                 let is_remote_tree = swm::is_ours(&n.path) || follow::is_ours(&n.path);
+                let month = months.get(&n.path);
                 let item = TreeItem::new(n.name.clone()).highlight(q.clone());
                 let item = if n.dir {
                     item.icon(if r.expanded == Some(true) { &head::FOLDER_OPEN } else { &head::FOLDER })
@@ -29116,7 +29175,7 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
                 };
                 // the tree has no right-click of its own for a row, so a row of this ship's carries a clear
                 // sheet over itself that takes one. It has no press, so a click still reaches the row
-                let item = if is_remote_tree {
+                let item = if is_remote_tree || month.is_some() {
                     item
                 } else {
                     let page = !n.dir;
@@ -29145,6 +29204,9 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
                         item
                     }
                 };
+                if let Some(count) = month {
+                    return item.badge(count.clone());
+                }
                 if links.contains(&n.path) {
                     return item;
                 }
@@ -29191,25 +29253,8 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
                 open_shared(s, id);
             } else if s.files.get(id).is_some_and(|n| !n.dir) {
                 open_page(s, id);
-            } else if leave_edit(s) {
-                remote_cancel(s);
-                stop_orrery_polling(s, None);
-                clear_wave2_screens(s);
-                // a folder shows what it holds, and can be renamed, moved or deleted there
-                s.access = false;
-                s.settings = None;
-                s.shared_open = false;
-                s.exploring = false;
-                s.inbox = false;
-                s.forum = None;
-                s.remote = None;
-                s.want = None;
-                s.folder = Some(id.to_owned());
-                s.open = None;
-                s.old = None;
-                s.global.mobile_drawer = None;
-                sync_map(s);
-                sync_sheet(s);
+            } else if !journal::is_month(id) && leave_edit(s) {
+                show_folder(s, id);
             }
         })
         .build(s, k)
@@ -29413,7 +29458,8 @@ fn sidebar(s: &App, k: &Kit, pull_up: bool, layer: &mut Vec<El>) -> El {
         list
     });
     // what is said, the offline state and what waits are the status bar's, along the bottom of the window
-    raised(side.children(core).children(new_cta).children(filter).children(know_tools).children(tags_sec).child(heading).child(tree).children(trash).children(foot))
+    let month = journal::in_front(s).filter(|_| !is_mobile_width(s.global.viewport_w) && journal::month_shown(s)).map(|d| col().w_full().pt(8.0).border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak).child(journal::month(s, d, k)));
+    raised(side.children(core).children(new_cta).children(filter).children(know_tools).children(tags_sec).child(heading).child(tree).children(trash).children(month).children(foot))
 }
 
 /// Whether the Sign out command is available: desktop manages local ship sessions,
@@ -34538,6 +34584,9 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     if s.inbox && !s.editing {
         return inbox::view(s, k);
     }
+    if let Some(d) = journal::blank_day(s) {
+        return journal::blank_view(d, s, k);
+    }
     if let Some(dir) = s.folder.as_ref().filter(|_| s.open.is_none()) {
         return folder_view(dir, s, k);
     }
@@ -35419,6 +35468,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let path = s.open.as_ref().map(|p| p.name.as_str()).or(s.folder.as_deref());
     // its name, and the folder it is in. The path is in the page menu
     let named = path.filter(|_| !s.memory && s.remote.is_none()).map(|p| page_shown_as(s, p));
+    let day = journal::in_front(s);
+    // a day with no page is no folder, whatever stands behind it
+    let blank = journal::blank_day(s).map(|d| names::said(d, names::this_year()));
     let grub_title = s.grub.as_ref().map(|g| format!("grub: {}", g.path));
     let title = if s.settings.is_some() {
         "Settings"
@@ -35439,7 +35491,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     } else if s.access {
         "Access"
     } else {
-        named.as_ref().map(|n| n.title.as_str()).or(path).unwrap_or(if home::shown(s) { "Home" } else { "lattice" })
+        blank.as_deref().or(named.as_ref().map(|n| n.title.as_str())).or(path).unwrap_or(if home::shown(s) { "Home" } else { "lattice" })
     };
     let busy = s.tree_req.is_pending() || s.page_req.is_pending() || s.save_req.is_pending() || s.drain_req.is_pending() || s.op_req.is_pending() || s.exp_req.is_pending() || s.grub_req.is_pending() || s.grub_save_req.is_pending() || s.skills_req.is_pending();
     let mut layer = Vec::new();
@@ -35623,7 +35675,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     // the page menu's rows, in the web client's order, for the commands that can run now
     let mobile = is_mobile_width(s.global.viewport_w);
-    let items: Vec<(&str, &str)> = tabhead::MENU.iter().copied().filter(|(id, _)| page && !s.editing && usable(s, id)).collect();
+    let items: Vec<(&str, &str)> = tabhead::MENU.iter().copied().filter(|(id, _)| page && !s.editing && usable(s, id) && (*id != "rename" || day.is_some())).collect();
     if !items.is_empty() && !(mobile && !s.editing) {
         let dots = IconButton::new(&tabhead::DOTS).variant(IconButtonVariant::GhostMuted).help("Page menu").expanded(s.page_menu).on_press(|s: &mut App| s.page_menu ^= true).build(&k).key("page-menu-open");
         let mut menu = Menu::new("page-menu").trigger(dots).open(s.page_menu).on_close(|s: &mut App| s.page_menu = false);
@@ -35667,6 +35719,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             .min_w(120.0)
             .key("title-edit");
         row().key("title-edit-row").min_w(0.0).grow(1.0).gap(4.0).center_y().children(dir_prefix).child(inp)
+    } else if let Some(d) = day {
+        // the name is the day, and pressing it is for the month: a rename is in the page's menu
+        journal::header(s, d, mobile || (pane_w > 0.0 && pane_w < 540.0), &k)
     } else if page && remote.is_none() && !s.editing {
         let name = text(title.to_owned()).key("title").font(k.ty.ui_medium).color(k.c.text_base).truncate().min_w(0.0);
         let mut most = None;
@@ -35712,7 +35767,8 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let can_back = s.trail_at > 0;
     let leading = if mobile {
         let mut r = row().gap(4.0).center_y();
-        if can_back {
+        // the day before stands where Back does, and there is no room for both
+        if can_back && day.is_none() {
             r = r.child(nav("back", &tabhead::LEFT, "Back", -1, true));
         }
         r.child(name)
@@ -35811,7 +35867,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             }
             mtrail = mtrail.child(menu.build(&k, &mut layer));
         }
-        row()
+        let bar = row()
             .key("tab-head")
             .w_full()
             .h(48.0)
@@ -35821,7 +35877,11 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             .justify_between()
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
             .child(leading.grow(1.0).min_w(0.0))
-            .child(mtrail)
+            .child(mtrail);
+        match day.filter(|_| journal::month_shown(s)) {
+            Some(d) => col().w_full().child(bar).child(col().w_full().px(10.0).py(8.0).fill(k.c.layer_01).border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak).child(journal::month(s, d, &k))),
+            None => bar,
+        }
     } else if mobile && s.editing {
         let is_md = s.open.as_ref().is_some_and(|p| p.kind == "md");
         let is_scad = s.open.as_ref().is_some_and(|p| p.kind == "scad") && !s.memory;
@@ -45727,7 +45787,7 @@ mod tests {
     fn a_folded_folder_stays_folded_over_a_restart() {
         let page = |p: &str| Node { path: p.into(), page: true, kind: "md".into(), ..Node::default() };
         let read = |prefs: &api::Prefs, memory: bool, keep: &Files, paths: &[&str]| {
-            files_of(paths.iter().map(|p| page(p)).collect(), keep, false, |d| kept_open(if memory { &prefs.know_turned } else { &prefs.pages_turned }, memory, d))
+            files_of(paths.iter().map(|p| page(p)).collect(), keep, false, (!memory).then_some(20_810), |d| kept_open(if memory { &prefs.know_turned } else { &prefs.pages_turned }, memory, d))
         };
         let mut s = init();
         s.conn = None;
