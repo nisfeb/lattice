@@ -427,7 +427,7 @@ impl SettingsCat {
         match self {
             SettingsCat::Connection => "ship node connect reconnect sign in local pier mount fuse lick publish public grubbery mcp software stack",
             SettingsCat::Appearance => "theme dark light system mode accent colour color talon font reading font serif proportional",
-            SettingsCat::Editor => "editor font monospace coding size wrap vim modal auto-merge merge",
+            SettingsCat::Editor => "editor font monospace coding size wrap vim modal autosave save auto-merge merge",
             SettingsCat::Backups => "backup backups schedule archive tar vault export restore automatic daily weekly",
             SettingsCat::Keys => "agent key keys token claude hermes mcp scope permissions sensitive revoke",
             SettingsCat::Integrations => "map tiles mapbox proxy web clipping bookmarklet openscad scad obelisk mirror search index reindex explorer advanced",
@@ -13635,6 +13635,11 @@ fn seg_pill(label: impl Into<String>, active: bool, k: &Kit) -> El {
     cell
 }
 
+/// The box a switch of `seg_pill`s stands in.
+fn seg_group(key: &'static str, label: &'static str, k: &Kit) -> El {
+    row().key(key).role("group").label(label).gap(2.0).padding(2.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak)
+}
+
 /// How a page's Markdown is set to be read. Uses proportional prose typography by default
 /// so long-form documents stay comfortable even when Talon uses a monospace UI font.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -15377,18 +15382,28 @@ fn start_edit(s: &mut App) {
     s.save_error = None;
     // that autosave was refused was said of one edit of one page: this is another
     s.auto_held = false;
-    // Open in source mode by default; Markdown pages offer the "Rich editor" button to switch.
-    s.edit = TextEdit::new(p.body.clone());
+    // the way Markdown was last edited, where this page can be: one the rich editor would rewrite opens as source, and what was chosen stands for the next page
+    let rich = (s.prefs.edit_rich && p.kind == "md").then(|| md::exact(&p.body));
+    if matches!(rich, Some(None)) {
+        s.note = KEPT_AS_SOURCE.into();
+    }
+    let rich = rich.flatten();
+    s.rich = rich.is_some();
+    s.edit = match rich {
+        Some(d) => rich_edit(d, &mut s.seps),
+        None => TextEdit::new(p.body.clone()),
+    };
     s.edit.set_caret(0);
     s.edit.focused = true;
-    s.rich = false;
     if is_mobile_width(s.global.viewport_w) {
         s.preview = false;
         s.scad_preview = false;
     }
-    // vim starts each edit in normal mode, on a character
-    vim_start(s);
-    sync_preview(s);
+    if !s.rich {
+        // vim starts each edit in normal mode, on a character
+        vim_start(s);
+        sync_preview(s);
+    }
     s.scad_edit_seen = p.body.clone();
     s.scad_edit_text = p.body.clone();
     s.scad_edit_at = 0.0;
@@ -15431,6 +15446,29 @@ fn flip_mode(s: &mut App) {
             None => s.note = KEPT_AS_SOURCE.into(),
         }
     }
+}
+
+/// Rich or Source, pressed. What was chosen is how the next page is opened too.
+fn choose_mode(s: &mut App, rich: bool) {
+    if s.rich != rich {
+        flip_mode(s);
+    }
+    if s.rich == rich && s.prefs.edit_rich != rich {
+        s.prefs.edit_rich = rich;
+        save_prefs(s);
+    }
+}
+
+/// What the edit's bar says of the text, and whether some of it is not saved yet.
+fn edit_status(s: &App) -> Option<(&'static str, bool)> {
+    let p = s.open.as_ref()?;
+    Some(if saving(s) {
+        ("Saving\u{2026}", false)
+    } else if edited(s) != p.body {
+        ("Unsaved", true)
+    } else {
+        ("Saved", false)
+    })
 }
 
 /// Makes the caret's line a heading of `level`, or plain again when it is one.
@@ -15861,9 +15899,9 @@ fn leave_edit(s: &mut App) -> bool {
     // another ship's page, one that changed elsewhere, a remotely deleted page, and one locked in another window are saved on purpose only
     if s.remote.is_some() || s.stale || s.edit_lock_busy.is_some() || s.remote_deleted.as_deref() == Some(p.name.as_str()) {
         s.note = if s.save_error.is_some() {
-            "Save or cancel this edit first (Cancel discards this draft; copy unsaved changes from the banner above)".into()
+            "Press Done or Discard first (Discard drops this draft; copy unsaved changes from the banner above)".into()
         } else {
-            "Save or cancel this edit first: it is not saved by itself".into()
+            "Press Done or Discard first: this edit is not saved by itself".into()
         };
         return false;
     }
@@ -15892,6 +15930,12 @@ fn leave_edit(s: &mut App) -> bool {
 /// web client.
 const AUTOSAVE_AFTER: f64 = 2.0;
 
+/// Another ship's page, a page that changed elsewhere, a remotely deleted page, one held by
+/// another local window, or one whose last autosave was refused: autosave leaves it alone.
+fn saved_on_purpose(s: &App) -> bool {
+    s.auto_held || s.stale || s.remote.is_some() || s.edit_lock_busy.is_some() || s.remote_deleted.as_deref() == s.open.as_ref().map(|p| p.name.as_str())
+}
+
 /// Looks at the text being edited every `AUTOSAVE_AFTER` seconds and
 /// saves it when it has changed and then rested for one look. Text that
 /// is as the page was read is never written. `true` when a save started.
@@ -15904,14 +15948,7 @@ fn autosave_tick(s: &mut App, clock: f64) -> bool {
         return false;
     }
     s.next_auto = clock + AUTOSAVE_AFTER;
-    // another ship's page, a page that changed elsewhere, a remotely deleted page, or one held by another local window saves on purpose only
-    if s.prefs.no_autosave
-        || s.auto_held
-        || s.stale
-        || s.remote.is_some()
-        || s.edit_lock_busy.is_some()
-        || s.remote_deleted.as_deref() == s.open.as_ref().map(|p| p.name.as_str())
-    {
+    if s.prefs.no_autosave || saved_on_purpose(s) {
         return false;
     }
     let body = edited(s);
@@ -15935,7 +15972,9 @@ fn autosave_tick(s: &mut App, clock: f64) -> bool {
 /// cannot be left that way is saved in the open, as before: another
 /// ship's page, a page that changed elsewhere, and a save already on its way.
 fn to_read(s: &mut App) {
-    if s.remote.is_some() || s.stale || saving(s) {
+    // pressed on purpose, so it saves over another window's lock, brings a deleted page back, waits for a move and tries a refused save again, as Ctrl+S does
+    let meant = s.save_error.is_some() || s.edit_lock_busy.is_some() || s.open.as_ref().is_some_and(|p| [&s.remote_deleted, &s.moved_wait].into_iter().any(|n| n.as_deref() == Some(p.name.as_str())));
+    if s.remote.is_some() || s.stale || saving(s) || (meant && s.conn.is_some() && s.open.as_ref().is_some_and(|p| edited(s) != p.body)) {
         return save(s);
     }
     // Read is a save made on purpose: autosave that was waiting for one goes on again
@@ -18841,7 +18880,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     let said = e.strip_prefix("202: ").map_or_else(|| format!("not saved: {e}"), str::to_owned);
                     if std::mem::take(&mut s.autosaving) {
                         s.auto_held = true;
-                        s.note = format!("{said}. Autosave waits until you press Save");
+                        s.note = format!("{said}. Autosave waits until you press Done");
                     } else {
                         s.note = said;
                     }
@@ -18855,7 +18894,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     }
                     if std::mem::take(&mut s.autosaving) {
                         s.auto_held = true;
-                        s.note = format!("{said}. Autosave waits until you press Save");
+                        s.note = format!("{said}. Autosave waits until you press Done");
                     } else {
                         s.note = said;
                     }
@@ -23778,6 +23817,11 @@ fn settings_view(s: &App, st: &Settings, k: &Kit) -> El {
                 save_prefs(s);
             }).build(k).key("vim-on"))
             .child(text("Modal editing: Esc for normal, i to insert, :w to save.").font(k.ty.small).color(c.text_muted).wrap())
+            .child(Switch::new(!s.prefs.no_autosave).label("Autosave").on_toggle(|s: &mut App| {
+                s.prefs.no_autosave = !s.prefs.no_autosave;
+                save_prefs(s);
+            }).build(k).key("autosave"))
+            .child(text("Saves a page a few seconds after you stop typing. With it off, Done and Ctrl+S save.").font(k.ty.small).color(c.text_muted).wrap())
             .child(Switch::new(s.prefs.auto_merge).label("Auto-merge non-conflicting changes").on_toggle(|s: &mut App| {
                 s.prefs.auto_merge = !s.prefs.auto_merge;
                 save_prefs(s);
@@ -32108,7 +32152,7 @@ fn restore_recovery_draft(s: &mut App) {
     if s.editing {
         let dirty = s.open.as_ref().is_some_and(|p| edited(s) != p.body);
         if dirty || !leave_edit(s) {
-            s.note = "Save or cancel your current edits before restoring the recovered draft.".into();
+            s.note = "Finish or discard your current edit before restoring the recovered draft.".into();
             return;
         }
     } else if !leave_edit(s) {
@@ -35450,6 +35494,9 @@ fn focused_edit_state(s: &App) -> primary::FocusedEdit<'_> {
     FocusedEdit::None
 }
 
+/// The narrowest a pane can be with the name and the edit's buttons in one row.
+const EDIT_ROW: f32 = 640.0;
+
 fn view(s: &App, cx: &mut Cx<App>) -> El {
     #[cfg(any(target_os = "linux", test))]
     if s.global.in_front {
@@ -35534,6 +35581,21 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         }).build(&k).key("html-mode"));
     }
     if s.editing {
+        // first, so that nothing beside it moves when what it says changes
+        if let Some((said, dirty)) = edit_status(s) {
+            trailing = trailing.child(
+                text(said)
+                    .key("edit-status")
+                    .help(if s.prefs.no_autosave { "Autosave is off. It is turned on in Settings, Editor" } else if saved_on_purpose(s) { "This edit is saved when you press Done" } else { "Autosave is on. It is turned off in Settings, Editor" })
+                    .font(k.ty.text_xsmall_medium)
+                    .color(if dirty { k.c.text_accent } else { k.c.text_muted })
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(999.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_weak),
+            );
+        }
         if s.prefs.vim && !s.rich {
             trailing = trailing.child(text(s.vim.indicator()).key("vim-mode").font(k.ty.small_medium).color(k.c.text_muted));
         }
@@ -35541,11 +35603,12 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         let is_md = s.open.as_ref().is_some_and(|p| p.kind == "md");
         let is_scad = s.open.as_ref().is_some_and(|p| p.kind == "scad") && !s.memory;
         if is_md {
-            trailing = trailing.child(Button::new(if s.rich { "Source" } else { "Rich editor" }).control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).on_press_tx(|s: &mut App, tx| {
-                flip_mode(s);
+            let way = |name: &'static str, rich: bool| seg_pill(name, s.rich == rich, &k).on_press_tx(move |s: &mut App, tx| {
+                choose_mode(s, rich);
                 tx.instant();
                 tx.focus_when_shown(FIELD, false);
-            }).build(&k).key("mode"));
+            });
+            trailing = trailing.child(seg_group("edit-mode", "Rich or Source", &k).child(way("Rich", true).help("Edit the page as it reads").key("mode")).child(way("Source", false).help("Edit the page's Markdown").key("source")));
         }
         if !s.rich && preview_kind(s) {
             trailing = trailing.child(Button::new(if s.preview { "Hide preview" } else { "Preview" }).control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).on_press_tx(|s: &mut App, tx| {
@@ -35570,11 +35633,6 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 tx.focus_when_shown(FIELD, false);
             }).build(&k).key("scad-preview-toggle"));
         }
-        trailing = trailing
-            .child(Switch::new(!s.prefs.no_autosave).label("Autosave").on_toggle(|s: &mut App| {
-                s.prefs.no_autosave = !s.prefs.no_autosave;
-                save_prefs(s);
-            }).build(&k).key("autosave"));
     } else if let Some(sh) = remote {
         // another ship's page: read, and edited when that ship lets this one
         trailing = trailing.child(text(format!("from {}", sh.host)).font(k.ty.small).color(k.c.text_muted));
@@ -35599,66 +35657,33 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         Some("geojson") => ("Source", "Map", "Source or Map", "Source / Map (Ctrl+E)"),
         _ => ("Edit", "Read", "Edit or Read", "Edit / Read (Ctrl+E)"),
     };
-    if page && (can_edit || editing) {
-        // Edit and Read, as one calm segmented switch using unified selection tokens.
+    let begin = |s: &mut App, tx: &mut Tx| {
+        if !s.editing {
+            start_edit(s);
+            tx.instant();
+            tx.focus_when_shown(FIELD, false);
+        }
+    };
+    if page && !editing && can_edit && read_lbl != "Read" {
+        // a sheet, a document and a map are each shown two ways, so both are named
         trailing = trailing.child(
-            row()
-                .key("edit-read")
-                .role("group")
-                .label(toggle_lbl)
-                .gap(2.0)
-                .padding(2.0)
-                .radius(k.radius.md)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_weak)
-                .child(seg_pill(edit_lbl, editing, &k).help(toggle_help).on_press_tx(|s: &mut App, tx| {
-                    if !s.editing {
-                        start_edit(s);
-                        tx.instant();
-                        tx.focus_when_shown(FIELD, false);
-                    }
-                }).key("edit"))
-                .child(seg_pill(read_lbl, !editing, &k).help(toggle_help).on_press_tx(|s: &mut App, tx| {
-                    if s.editing {
-                        to_read(s);
-                        tx.instant();
-                    }
-                }).key("read")),
+            seg_group("edit-read", toggle_lbl, &k)
+                .child(seg_pill(edit_lbl, false, &k).help(toggle_help).on_press_tx(begin).key("edit"))
+                .child(seg_pill(read_lbl, true, &k).help(toggle_help).key("read")),
         );
+    } else if page && !editing && can_edit {
+        trailing = trailing.child(Button::new(edit_lbl).control_size(ControlSize::Small).variant(ButtonVariant::Outline).icon(&tabhead::EDIT).help("Edit this page").shortcut("Ctrl+E").on_press_tx(begin).build(&k).key("edit"));
     }
     if s.editing {
-        if let Some(p) = &s.open {
-            let dirty = edited(s) != p.body;
-            let status_txt = if saving(s) {
-                "Saving\u{2026}"
-            } else if dirty {
-                "Unsaved"
-            } else if !s.prefs.no_autosave && s.remote.is_none() {
-                "Autosaved"
-            } else {
-                "Saved"
-            };
-            trailing = trailing.child(
-                text(status_txt)
-                    .key("edit-status")
-                    .font(k.ty.text_xsmall_medium)
-                    .color(if dirty { k.c.text_accent } else { k.c.text_muted })
-                    .px(6.0)
-                    .py(2.0)
-                    .radius(999.0)
-                    .fill(k.c.layer_01)
-                    .border(1.0, k.c.border_weak),
-            );
-        }
         trailing = trailing
             .child(Button::new("Discard").control_size(ControlSize::Small).variant(ButtonVariant::GhostMuted).help("Leave the edit and drop what was typed").on_press_tx(|s: &mut App, tx| {
                 cancel_edit(s);
                 tx.instant();
             }).build(&k).key("cancel"))
-            .child(IconButton::new(&tabhead::SAVE).variant(IconButtonVariant::Contrast).help("Save").shortcut("Ctrl+S").on_press_tx(|s: &mut App, tx| {
-                save(s);
+            .child(Button::new("Done").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).help("Save and finish editing").shortcut("Ctrl+S").on_press_tx(|s: &mut App, tx| {
+                to_read(s);
                 tx.instant();
-            }).build(&k).key("save"));
+            }).build(&k).key("read"));
     } else if s.settings.is_some() {
         trailing = trailing.child(
             Button::new("Close")
@@ -35721,12 +35746,12 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         row().key("title-edit-row").min_w(0.0).grow(1.0).gap(4.0).center_y().children(dir_prefix).child(inp)
     } else if let Some(d) = day {
         // the name is the day, and pressing it is for the month: a rename is in the page's menu
-        journal::header(s, d, mobile || (pane_w > 0.0 && pane_w < 540.0), &k)
-    } else if page && remote.is_none() && !s.editing {
+        journal::header(s, d, mobile || (pane_w > 0.0 && pane_w < if s.editing { 840.0 } else { 540.0 }), &k)
+    } else if page && remote.is_none() {
         let name = text(title.to_owned()).key("title").font(k.ty.ui_medium).color(k.c.text_base).truncate().min_w(0.0);
         let mut most = None;
         // what the bar has for the folder and the name: back and forward stand before them, and Edit, Read and the menu after, unless those are on a line of their own
-        let crumb_room = if pane_w <= 0.0 { f32::MAX } else { pane_w - if pane_w < 540.0 { 90.0 } else { 240.0 } };
+        let crumb_room = if pane_w <= 0.0 { f32::MAX } else { pane_w - if s.editing && pane_w >= EDIT_ROW { 500.0 } else if pane_w < 540.0 || s.editing { 90.0 } else { 240.0 } };
         let title_el = match named.as_ref().filter(|n| !n.folder.is_empty()) {
             Some(n) if mobile => col().min_w(0.0).shrink().child(name).child(text(n.folder.clone()).key("title-folder").font(k.ty.text_xsmall).color(k.c.text_muted).truncate().min_w(0.0)),
             Some(n) if crumb_fits(title, crumb_room, k.ty.ui_medium) => {
@@ -35739,10 +35764,15 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             }
             _ => row().min_w(0.0).shrink().center_y().child(name),
         };
-        let button = row()
+        let whole = named.as_ref().map_or_else(|| title.to_owned(), names::Shown::said);
+        // a page is not renamed under its own edit: the name is only said
+        let button = if s.editing {
+            row().min_w(0.0).shrink().px(6.0).h(24.0).center_y().child(title_el.label(whole.clone()).help(whole))
+        } else {
+            row()
             .key("rename")
             .role("button")
-            .label(format!("{}: rename document", named.as_ref().map_or_else(|| title.to_owned(), names::Shown::said)))
+            .label(format!("{whole}: rename document"))
             .help("Rename document")
             .min_w(0.0)
             .shrink()
@@ -35752,7 +35782,8 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             .radius(k.radius.sm)
             .hover(k.c.hover)
             .on_press(start_title_edit)
-            .child(title_el.help_when_truncated(title.to_owned()));
+            .child(title_el.help_when_truncated(title.to_owned()))
+        };
         match most {
             Some(most) => button.grow(1.0).max_w(most),
             None => button,
@@ -35782,7 +35813,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     };
     // under the top bar, the page's own bar: where it has been, its name, and what can be done with it
     // On mobile (non-editing), keep a single calm 48px row with title, Edit action, Inspector icon, and menu.
-    let narrow = !mobile && pane_w > 0.0 && ((s.editing && pane_w < 720.0) || (!s.editing && pane_w < 540.0));
+    let narrow = !mobile && pane_w > 0.0 && ((s.editing && pane_w < EDIT_ROW) || (!s.editing && pane_w < 540.0));
     let head = if mobile && !s.editing {
         let mut mtrail = row().gap(4.0).center_y().children(home::halves(s, &k));
         if let Some(sh) = remote {
@@ -35887,36 +35918,22 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         let is_scad = s.open.as_ref().is_some_and(|p| p.kind == "scad") && !s.memory;
         let mut etrail = row().gap(4.0).center_y();
         if is_md {
-            let src_on = !s.rich && !s.preview;
-            let rich_on = s.rich;
-            let prev_on = !s.rich && s.preview;
             etrail = etrail.child(
-                row()
-                    .key("mob-edit-mode")
-                    .role("group")
-                    .label("Source, Rich, or Preview")
-                    .gap(1.0)
-                    .padding(2.0)
-                    .radius(k.radius.md)
-                    .fill(k.c.layer_01)
-                    .border(1.0, k.c.border_weak)
-                    .child(seg_pill("Edit", src_on, &k).px(6.0).on_press_tx(|s: &mut App, tx| {
-                        if s.rich {
-                            flip_mode(s);
-                        }
-                        s.preview = false;
-                        tx.instant();
-                        tx.focus_when_shown(FIELD, false);
-                    }).key("mob-edit-tab"))
-                    .child(seg_pill("Rich", rich_on, &k).px(6.0).on_press_tx(|s: &mut App, tx| {
-                        if !s.rich {
-                            s.preview = false;
-                            flip_mode(s);
-                        }
+                seg_group("mob-edit-mode", "Rich, Source, or Preview", &k)
+                    .child(seg_pill("Rich", s.rich, &k).px(6.0).on_press_tx(|s: &mut App, tx| {
+                        choose_mode(s, true);
+                        s.preview &= !s.rich;
                         tx.instant();
                         tx.focus_when_shown(FIELD, false);
                     }).key("mode"))
-                    .child(seg_pill("View", prev_on, &k).px(6.0).on_press_tx(|s: &mut App, tx| {
+                    .child(seg_pill("Source", !s.rich && !s.preview, &k).px(6.0).on_press_tx(|s: &mut App, tx| {
+                        choose_mode(s, false);
+                        s.preview = false;
+                        tx.instant();
+                        tx.focus_when_shown(FIELD, false);
+                    }).key("source"))
+                    .child(seg_pill("View", !s.rich && s.preview, &k).px(6.0).on_press_tx(|s: &mut App, tx| {
+                        // a look at the page, which is no choice of how to edit it
                         if s.rich {
                             flip_mode(s);
                         }
@@ -35929,15 +35946,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             );
         } else if preview_kind(s) {
             etrail = etrail.child(
-                row()
-                    .key("mob-edit-mode")
-                    .role("group")
-                    .label("Edit or Preview")
-                    .gap(2.0)
-                    .padding(2.0)
-                    .radius(k.radius.md)
-                    .fill(k.c.layer_01)
-                    .border(1.0, k.c.border_weak)
+                seg_group("mob-edit-mode", "Edit or Preview", &k)
                     .child(seg_pill("Edit", !s.preview, &k).px(6.0).on_press_tx(|s: &mut App, tx| {
                         s.preview = false;
                         tx.instant();
@@ -35972,7 +35981,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                     .key("scad-preview-toggle"),
             );
         }
-        etrail = etrail
+        let quit = row().gap(4.0).center_y()
             .child(
                 Button::new("Discard")
                     .control_size(ControlSize::Small)
@@ -36006,8 +36015,10 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             .center_y()
             .justify_between()
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
-            .child(text(title.to_owned()).key("title").font(k.ty.ui_medium).color(k.c.text_base).truncate().grow(1.0).min_w(0.0))
+            // the name is not here: what can be done with the edit takes the row, and the page itself is under it
             .child(etrail)
+            .children(edit_status(s).map(|(said, dirty)| text(said).key("edit-status").font(k.ty.text_xsmall).color(if dirty { k.c.text_accent } else { k.c.text_muted }).truncate().min_w(0.0)))
+            .child(quit)
     } else if narrow {
         col().key("tab-head").w_full().px(8.0)
             .child(row().w_full().h(36.0).center_y().child(leading.grow(1.0).min_w(0.0)))
@@ -39456,6 +39467,94 @@ mod tests {
     }
 
     #[test]
+    fn edit_opens_the_way_it_was_last_used_and_rewrites_nothing() {
+        let mut s = sample("welcome");
+        // Source until the other is chosen
+        start_edit(&mut s);
+        assert!(!s.rich);
+        choose_mode(&mut s, true);
+        assert!(s.rich && s.prefs.edit_rich);
+        cancel_edit(&mut s);
+        for body in ["# A\n\n- [ ] one\n- [x] two\n\n```rust\nfn a() {}\n\n```\n", "no last line end", "", "| a | b |\n| --- | --- |\n| 1 | 2 |\n"] {
+            s.open.as_mut().unwrap().body = body.into();
+            start_edit(&mut s);
+            assert_eq!(edited(&s), body, "opening a page writes nothing in it");
+            assert_eq!(edit_status(&s), Some(("Saved", false)));
+            cancel_edit(&mut s);
+        }
+        // one the rich editor would rewrite opens as source, and the choice stands for the next page
+        s.open.as_mut().unwrap().body = "1. one\n1. numbered by hand\n".into();
+        start_edit(&mut s);
+        assert!(!s.rich && s.note == KEPT_AS_SOURCE && s.prefs.edit_rich);
+        cancel_edit(&mut s);
+        // so does a page that is not Markdown
+        let p = s.open.as_mut().unwrap();
+        (p.kind, p.body) = ("txt".into(), "plain".into());
+        start_edit(&mut s);
+        assert!(!s.rich && s.prefs.edit_rich);
+        cancel_edit(&mut s);
+        let p = s.open.as_mut().unwrap();
+        (p.kind, p.body) = ("md".into(), "# A\n".into());
+        start_edit(&mut s);
+        assert!(s.rich);
+        choose_mode(&mut s, false);
+        assert!(!s.rich && !s.prefs.edit_rich);
+    }
+
+    #[test]
+    fn the_edit_bar_is_one_row_with_the_folder_and_no_autosave_switch() {
+        for (w, own) in [(1280.0, true), (1120.0, true), (1080.0, true), (1040.0, true), (1000.0, true), (920.0, true), (390.0, false), (320.0, false)] {
+            let mut s = sample("welcome");
+            s.global.viewport_w = w;
+            s.open.as_mut().unwrap().name = "projects/garden/plan".into();
+            (s.prefs.vim, s.preview) = (own, own);
+            start_edit(&mut s);
+            let mut rt = rune::Runtime::new(s, view, (w, 800.0), rune::Env::default());
+            rt.window_focus(true);
+            for _ in 0..3 {
+                rt.frame(0.3);
+            }
+            let at = |key: &str| rt.elements().iter().find(|e| e.key.as_deref() == Some(key)).map(|e| e.rect);
+            let head = at("tab-head").unwrap();
+            assert!(head[3] <= 48.5 || (own && head[2] < EDIT_ROW), "one row at {w}, got {head:?}");
+            for key in ["mode", "source", "edit-status", "cancel", "read"] {
+                let r = at(key).unwrap_or_else(|| panic!("no {key} at {w}"));
+                assert!(r[0] >= 0.0 && r[0] + r[2] <= w + 0.5, "{key} at {w} is off the side: {r:?}");
+            }
+            assert_eq!(at("title-folder").is_some(), own, "the folder is named at {w}");
+            assert!(at("autosave").is_none() && at("rename").is_none() && at("edit").is_none());
+            let (x, y) = rt.find("mode").unwrap();
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.1);
+            assert!(rt.state.rich && rt.state.prefs.edit_rich);
+        }
+    }
+
+    #[test]
+    fn done_saves_what_is_only_saved_on_purpose() {
+        // a page just moved: the save is kept in mind, not refused
+        let mut s = sample("welcome");
+        s.conn = Some(api::Conn { url: "http://127.0.0.1:9".into(), ..Default::default() });
+        start_edit(&mut s);
+        let name = s.open.as_ref().unwrap().name.clone();
+        s.edit.insert("new ");
+        s.moved_wait = Some(name.clone());
+        to_read(&mut s);
+        assert!(s.moved_save && s.editing, "{}", s.note);
+        // locked in another window, or gone from the ship: sent, over it
+        for deleted in [false, true] {
+            (s.moved_wait, s.moved_save) = (None, false);
+            s.edit_lock_busy = (!deleted).then(|| ("other".into(), false));
+            s.remote_deleted = deleted.then(|| name.clone());
+            s.save_req.cancel();
+            to_read(&mut s);
+            assert!(saving(&s), "deleted {deleted}: {}", s.note);
+        }
+    }
+
+    #[test]
     fn a_page_the_rich_editor_would_rewrite_opens_as_source() {
         let mut s = sample("welcome");
         let odd = "1. one\n1. numbered by hand\n";
@@ -40854,7 +40953,7 @@ mod tests {
         rt.frame(0.016);
         assert!(rt.state.settings.is_none(), "Close button must close Settings");
         assert!(rt.find("settings-close").is_none());
-        assert!(rt.find("edit-read").is_some(), "previous page returns after closing Settings");
+        assert!(rt.find("edit").is_some(), "previous page returns after closing Settings");
 
         // 2. Pressing the Settings icon / Ctrl+, again toggles Settings off.
         let mut s = rt.state;
@@ -44800,7 +44899,7 @@ mod tests {
 
         // Navigation guard stays intact while dirty.
         assert!(!leave_edit(&mut s), "unsaved-edit guard must block leaving dirty remote edit");
-        assert!(s.note.starts_with("Save or cancel this edit first"), "{}", s.note);
+        assert!(s.note.starts_with("Press Done or Discard first"), "{}", s.note);
 
         // Render in headless Rune runtime: Copy unsaved changes, Cancel, Details toggle, and expandable details.
         let mut rt = rune::Runtime::new(s, view, (1200.0, 800.0), rune::Env::new(true, 1.0));

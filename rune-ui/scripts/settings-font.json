@@ -4,5 +4,5 @@
   {"t": 2.5, "type": "tap", "key": "font-serif"},
   {"t": 4.0, "type": "tap", "key": "welcome"},
   {"t": 5.0, "type": "tap", "key": "edit"},
-  {"t": 6.0, "type": "tap", "key": "mode"}
+  {"t": 6.0, "type": "tap", "key": "source"}
 ]}
