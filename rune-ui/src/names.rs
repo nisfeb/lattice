@@ -77,7 +77,12 @@ fn heading(body: &str, kind: &str) -> Option<String> {
     // a line cut in two is not a heading's whole words
     let end = if end < body.len() { body[..end].rfind('\n').unwrap_or(end) } else { end };
     let first = outline::outline(&body[..end], kind).into_iter().find(|h| !h.text.is_empty())?.text;
-    let words = if kind == "md" { md::parse(&md::wikilinks(&format!("# {first}"), &|_| false)).text } else { first };
+    plain(&first, kind)
+}
+
+/// A heading's words without their marks, as they are read.
+pub fn plain(words: &str, kind: &str) -> Option<String> {
+    let words = if kind == "md" { md::parse(&md::wikilinks(&format!("# {words}"), &|_| false)).text } else { words.to_owned() };
     let words = words.trim_start_matches('#').trim_end_matches('#').trim().to_owned();
     (!words.is_empty()).then_some(words)
 }

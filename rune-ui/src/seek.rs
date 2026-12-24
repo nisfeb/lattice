@@ -407,7 +407,8 @@ fn preview(s: &App, b: &Seek, k: &Kit) -> El {
         _ => plain(clean_search_snippet(&h.snip)),
     });
     let saved = s.know_meta.get(&h.key).filter(|_| h.know).and_then(|m| changes::day_and_time(&m.1, (api::now_millis() / 1000) as i64, api::utc_offset_secs()));
-    pane.children(saved.map(|(day, _)| quiet(format!("Saved {}", if matches!(day.as_str(), "Today" | "Yesterday") { day.to_lowercase() } else { day }))))
+    let opened = page.filter(|_| !h.know).and_then(|_| home::opened(s, &h.key));
+    pane.children(opened.map(quiet)).children(saved.map(|(day, _)| quiet(format!("Saved {}", if matches!(day.as_str(), "Today" | "Yesterday") { day.to_lowercase() } else { day }))))
 }
 
 fn row_view(s: &App, b: &Seek, i: usize, mobile: bool, k: &Kit) -> El {

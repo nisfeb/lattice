@@ -4529,6 +4529,17 @@ pub struct SavedPane {
     pub active: usize,
 }
 
+/// Where a page was left: when in seconds, and the heading the reader was at, with its place among the page's headings.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Stop {
+    #[serde(default)]
+    pub at: u64,
+    #[serde(default)]
+    pub head: String,
+    #[serde(default)]
+    pub nth: usize,
+}
+
 /// What the window remembers between runs, beside the session.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Prefs {
@@ -4541,6 +4552,9 @@ pub struct Prefs {
     /// The pages opened last on this device, newest first, ten at most.
     #[serde(default)]
     pub recent: Vec<String>,
+    /// When each of those pages, and the last, was left on this device, and at which heading.
+    #[serde(default)]
+    pub stops: std::collections::BTreeMap<String, Stop>,
     /// The palette's commands run on this device, the last one first.
     #[serde(default)]
     pub used: Vec<String>,
@@ -4664,6 +4678,7 @@ impl Default for Prefs {
             theme: String::new(),
             last: String::new(),
             recent: Vec::new(),
+            stops: std::collections::BTreeMap::new(),
             used: Vec::new(),
             tabs: Vec::new(),
             tab: 0,
@@ -4799,11 +4814,27 @@ impl Prefs {
         self.outside.truncate(500);
     }
 
-    /// Notes a page as the one opened last.
-    pub fn opened(&mut self, name: &str) {
+    /// Notes a page as the newest of the recent ones, had open at `at`.
+    pub fn opened(&mut self, name: &str, at: u64) {
         self.recent.retain(|n| n != name);
         self.recent.insert(0, name.to_owned());
         self.recent.truncate(10);
+        self.stops.entry(name.to_owned()).or_default().at = at;
+        self.stops.retain(|n, _| *n == self.last || self.recent.contains(n));
+    }
+
+    /// Notes where a page was left. Only one of the recent ones, and `false` when that says nothing new.
+    pub fn stopped(&mut self, name: &str, stop: Stop) -> bool {
+        if name != self.last && !self.recent.iter().any(|n| n == name) {
+            return false;
+        }
+        let was = self.stops.entry(name.to_owned()).or_default();
+        // a page is left many times over in a minute: each press of a tab is one
+        let news = (&was.head, was.nth) != (&stop.head, stop.nth) || stop.at >= was.at + 30;
+        if news {
+            *was = stop;
+        }
+        news
     }
 
     /// The next theme in the round: system, dark, light.
@@ -8186,6 +8217,43 @@ mod tests {
         assert_eq!(ship_seen(Ok(vec![note(false), note(true), note(false)]), 1), ShipSeen { up: true, unread: 2, waiting: 1, expired: false, aside: 0 });
         assert_eq!(ship_seen(Err("403: missing".into()), 0), ShipSeen { up: true, unread: 0, waiting: 0, expired: true, aside: 0 });
         assert_eq!(ship_seen(Err("could not reach https://zod.test: timed out".into()), 3), ShipSeen { up: false, unread: 0, waiting: 3, expired: false, aside: 0 });
+    }
+
+    /// A `prefs.json` as version 1.0.73 wrote it, every key of it.
+    const PREFS_1_0_73: &str = r#"{"theme":"dark","last":"projects/garden/plan","recent":["projects/garden/plan","journal/2026-12-22"],"used":["edit"],"tabs":["projects/garden/plan",""],"tab":1,"split":"notes","panes":[{"tabs":[{"kind":"page","target":"projects/garden/plan","pinned":true}],"active":0}],"active_pane":0,"outside":["a/b"],"core_seen":["core/a"],"no_autosave":true,"font":"serif","read_font":"talon","vim":true,"auto_merge":false,"zoom":125,"pub_ok":true,"sort_desc":true,"split_down":true,"split_shares":[0.5,0.5],"right_open":false,"right_tab":"hist","rail_expanded":true,"marks_folded":["web"],"pages_turned":["projects"],"know_turned":["feedback"],"worn":{},"html_plain":true,"pins":{"place/home":"home"},"edit_size":18.0,"no_wrap":true,"last_dropped_job":"x","legacy_done":true,"know_tags_open":false,"show_know":true,"show_forum":true,"show_orrery":true,"tile_proxy":"http://127.0.0.1:8090/tile"}"#;
+
+    #[test]
+    fn prefs_of_1_0_73_load_with_nothing_lost() {
+        let was: serde_json::Value = serde_json::from_str(PREFS_1_0_73).unwrap();
+        let p: Prefs = serde_json::from_str(PREFS_1_0_73).unwrap();
+        assert!(p.stops.is_empty());
+        let now = serde_json::to_value(&p).unwrap();
+        for (key, v) in was.as_object().unwrap() {
+            if key == "worn" {
+                assert!(now.get(key).is_some(), "{key}");
+            } else {
+                assert_eq!(now.get(key), Some(v), "{key}");
+            }
+        }
+        // no key of that version is left out of the test, and only the new one is new
+        let new: Vec<&String> = now.as_object().unwrap().keys().filter(|k| was.get(k.as_str()).is_none()).collect();
+        assert_eq!(new, ["stops"]);
+        assert_eq!(p.panes[0].tabs[0].target, "projects/garden/plan");
+    }
+
+    #[test]
+    fn a_stop_is_kept_for_the_recent_pages_and_the_last_alone() {
+        let mut p = Prefs { last: "first".into(), ..Prefs::default() };
+        p.opened("first", 100);
+        for i in 0..12 {
+            p.opened(&format!("inbox/{i}"), 200 + i);
+        }
+        assert_eq!((p.recent.len(), p.stops.len()), (10, 11));
+        assert_eq!(p.stops["first"].at, 100, "the page to carry on with outlives ten captures");
+        assert!(!p.stopped("other", Stop::default()));
+        assert!(p.stopped("first", Stop { at: 101, head: "Beds".into(), nth: 1 }));
+        assert!(!p.stopped("first", Stop { at: 110, head: "Beds".into(), nth: 1 }), "the same place a moment later");
+        assert!(p.stopped("first", Stop { at: 140, head: "Beds".into(), nth: 1 }));
     }
 
     #[test]

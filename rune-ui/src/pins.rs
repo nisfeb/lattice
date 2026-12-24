@@ -8,7 +8,7 @@ use rune::Icon;
 
 macro_rules! pin {
     ($id:ident, $name:literal, $d:literal) => {
-        static $id: Icon = Icon {
+        pub(super) static $id: Icon = Icon {
             name: $name,
             view: 24.0,
             body: concat!(r#"<path d=""#, $d, r#"" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>"#),
