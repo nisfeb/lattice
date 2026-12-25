@@ -1,0 +1,117 @@
+{
+  "version": "1.0.77",
+  "files": [
+    {
+      "name": "s-rune-bridge.js",
+      "file": "s-rune-bridge.js",
+      "sha256": "4a8baa7291dcefa2bd7e65e584f794337d61ef1f141aea995cf58fdf1c6a0007",
+      "size": 63262,
+      "type": "application/javascript",
+      "encoding": null
+    },
+    {
+      "name": "s-rune-health.js",
+      "file": "s-rune-health.js",
+      "sha256": "0e06cedda4200a137a5d8d7bb1923d98ef8533897fdd189dfd04adca0e03c40e",
+      "size": 3616,
+      "type": "application/javascript",
+      "encoding": null
+    },
+    {
+      "name": "s-rune-pipelines.js",
+      "file": "s-rune-pipelines.js",
+      "sha256": "0f80a483a9917b23e1e0cb0943fbc37b5be9ed1d2c7eb11dfc6e9343d20bec96",
+      "size": 2361,
+      "type": "application/javascript",
+      "encoding": null
+    },
+    {
+      "name": "s-rune-platform.js",
+      "file": "s-rune-platform.js",
+      "sha256": "23269e6fc6e4dfa34f1236953c254b74bdb2d25104b4175be76507c35f4de1bd",
+      "size": 9788,
+      "type": "application/javascript",
+      "encoding": null
+    },
+    {
+      "name": "s-rune-image-from-url.js",
+      "file": "s-rune-image-from-url.js",
+      "sha256": "ba1f0b0cf808474a8ba3cb9a1ca1ecbc21a6dcbe4c5c7256518e3a0c8e4cd2de",
+      "size": 2202,
+      "type": "application/javascript",
+      "encoding": null
+    },
+    {
+      "name": "s-rune-spell-web.js",
+      "file": "s-rune-spell-web.js",
+      "sha256": "635f08a57a6a25c0d0e63742a3a3e0e92efeea1e95a7309a388422f2156030ca",
+      "size": 231,
+      "type": "application/javascript",
+      "encoding": null
+    },
+    {
+      "name": "s-rune-text-platform-text.js",
+      "file": "s-rune-text-platform-text.js",
+      "sha256": "e2d39ad694699c3eb18204fae9509ac1abaaeac7c977059873d4619462d7c3b9",
+      "size": 3219,
+      "type": "application/javascript",
+      "encoding": null
+    },
+    {
+      "name": "s-rune-text-browser-platform.js",
+      "file": "s-rune-text-browser-platform.js",
+      "sha256": "09ab5fef2338b9446b014934129ec6f5aae40efc9f3d669766b97f15e0a9a6f9",
+      "size": 340,
+      "type": "application/javascript",
+      "encoding": null
+    },
+    {
+      "name": "s-rune-text-web.js",
+      "file": "s-rune-text-web.js",
+      "sha256": "972800315f80c01e4069f80642e848f31b29b732082e282500b1294179538b99",
+      "size": 866,
+      "type": "application/javascript",
+      "encoding": null
+    },
+    {
+      "name": "app.js",
+      "file": "app.js",
+      "sha256": "9b3266de759f4937bd6a9d6a55de8f8f5181bc66d8452ba91cd9a11f61294b26",
+      "size": 160656,
+      "type": "application/javascript",
+      "encoding": null
+    },
+    {
+      "name": "app_bg.wasm",
+      "file": "app_bg.wasm.gz",
+      "sha256": "ed03dda020e5aa3d760fefa8d8f94765a838579dc5230684241918d9fb0f8173",
+      "size": 6331060,
+      "type": "application/wasm",
+      "encoding": "gzip"
+    },
+    {
+      "name": "Inter-Medium.ttf",
+      "file": "Inter-Medium.ttf.gz",
+      "sha256": "78c514ebf366d3789811ebe754bd4737e2cb8a70006baf5bad9919dbe45d8b81",
+      "size": 146393,
+      "type": "font/ttf",
+      "encoding": "gzip"
+    },
+    {
+      "name": "Inter-Regular.ttf",
+      "file": "Inter-Regular.ttf.gz",
+      "sha256": "b78312d28f5b824aab11c6d66339c1053485b1cf9e51cb72f08f15e05cf15d88",
+      "size": 142535,
+      "type": "font/ttf",
+      "encoding": "gzip"
+    },
+    {
+      "name": "Inter-SemiBold.ttf",
+      "file": "Inter-SemiBold.ttf.gz",
+      "sha256": "3aaa863eabced1079b7f40f3cadab29f3d5a84d0f7c3b14f54f34927ca80cba9",
+      "size": 146611,
+      "type": "font/ttf",
+      "encoding": "gzip"
+    }
+  ]
+}
