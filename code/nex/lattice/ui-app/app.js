@@ -15036,7 +15036,7 @@ const AI_H = '0v3.9idqs.dngt6.77hfp.pvjbp.6rta2';
       const a = Math.min(src.selectionStart, src.selectionEnd), b = Math.max(src.selectionStart, src.selectionEnd);
       if (b > a) selection = { start: a, end: b, text: raw.slice(a, b) };
     }
-    const sensUnknown = !isGrub && !isKnow && !!current && sensKnown.get(current) !== true;
+    const sensUnknown = !isGrub && !isKnow && !!path && sensKnown.get(current) !== true;
     const sensitive = !!(current && sensKnown.get(current) === true)
       || (isKnow && typeof knowFront === 'function' && knowFront(raw).meta.some(([k, v]) => k === 'sensitive' && /^(true|yes|1)$/i.test(v)));
     return {
@@ -15051,8 +15051,10 @@ const AI_H = '0v3.9idqs.dngt6.77hfp.pvjbp.6rta2';
   async function aiCheckSensitive(path) {
     if (!path) return false;
     if (sensKnown.get(path) === true) return true;
+    const rn = realName(path);
+    if (!rn) return true;
     try {
-      const r = await fetch(api + '/page-sensitive?name=' + encodeURIComponent(path));
+      const r = await fetch(api + '/page-sensitive?name=' + encodeURIComponent(rn.name));
       if (!r.ok) return true;
       const d = await r.json();
       return !d || d.any !== false;

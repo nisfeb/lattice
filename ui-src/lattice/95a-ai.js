@@ -64,8 +64,9 @@
       if (b > a) selection = { start: a, end: b, text: raw.slice(a, b) };
     }
     // sensKnown holds the page's OWN mark. Off there still leaves the folders
-    // above, so only a page marked itself is settled without asking.
-    const sensUnknown = !isGrub && !isKnow && !!current && sensKnown.get(current) !== true;
+    // above, so only a page marked itself is settled without asking. A new
+    // page has no mark yet, but the folder its name puts it in may.
+    const sensUnknown = !isGrub && !isKnow && !!path && sensKnown.get(current) !== true;
     const sensitive = !!(current && sensKnown.get(current) === true)
       || (isKnow && typeof knowFront === 'function' && knowFront(raw).meta.some(([k, v]) => k === 'sensitive' && /^(true|yes|1)$/i.test(v)));
     return {
@@ -83,8 +84,11 @@
   async function aiCheckSensitive(path) {
     if (!path) return false;
     if (sensKnown.get(path) === true) return true;
+    // the name a new page would be saved under, not the one typed
+    const rn = realName(path);
+    if (!rn) return true;
     try {
-      const r = await fetch(api + '/page-sensitive?name=' + encodeURIComponent(path));
+      const r = await fetch(api + '/page-sensitive?name=' + encodeURIComponent(rn.name));
       if (!r.ok) return true;
       const d = await r.json();
       return !d || d.any !== false;

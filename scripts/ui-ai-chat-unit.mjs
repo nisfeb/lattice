@@ -880,6 +880,7 @@ check('fenceFor exceeds runs longer than 6 backticks',
   const sandbox = {
     api: '/apps/lattice',
     fetch: (u) => { if (u.includes('/page-sensitive?name=')) sensAsks++; return sensReply(u); },
+    realName: (t) => (t === '???' ? null : { name: t.toLowerCase().replace(/ /g, '-') }),
     AI_H: 'test-hash',
     ico: () => '<svg></svg>',
     action: () => {},
@@ -984,6 +985,16 @@ check('fenceFor exceeds runs longer than 6 backticks',
   sens.set('notes/a', true);
   check("the page's own mark settles it without asking",
     unknown() === false && await hostOpts.checkSensitive('notes/a') === true && sensAsks === before);
+
+  // A page not saved yet is asked about by the name it would be saved under
+  sandbox.current = null; sandbox.pname.value = 'Private/My Page';
+  let asked = '';
+  sensReply = async (u) => { asked = u; return { ok: true, json: async () => ({ on: false, any: true }) }; };
+  check('a new page in a sensitive folder is asked about, by its real name',
+    unknown() === true && await hostOpts.checkSensitive(hostOpts.getContext().path) === true
+    && asked.endsWith('name=' + encodeURIComponent('private/my-page')));
+  check('a name no page can have counts as sensitive', await hostOpts.checkSensitive('???') === true);
+  sandbox.current = 'notes/a'; sandbox.pname.value = 'notes/a';
 
   // Keydown event with undefined e.key (browser autofill) does not throw
   let keyErr = null;
