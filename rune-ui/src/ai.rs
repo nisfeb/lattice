@@ -5,6 +5,7 @@
 //! sent only after a yes for that document, and one whose mark could not be read counts as marked.
 
 use super::*;
+use std::borrow::Cow;
 use std::ops::Range;
 
 use rune::Icon;
@@ -42,9 +43,9 @@ struct Ctx {
     path: String,
     title: String,
     kind: String,
-    /// What is sent: the raw text, or the words of a document or sheet shown as one.
-    content: String,
     raw: String,
+    /// A document or sheet shown as one, and not as its source.
+    visual: bool,
     editable: bool,
     /// Why not, when it is not.
     why: String,
@@ -62,6 +63,16 @@ impl Ctx {
     fn name(&self) -> &str {
         [&self.title, &self.path].into_iter().find(|t| !t.is_empty()).map_or("Untitled", |t| t.as_str())
     }
+
+    /// What is sent: the raw text, or the words of a document or sheet shown as one.
+    /// Worked out only to send, since the tab is drawn again at each word of an answer.
+    fn content(&self) -> Cow<'_, str> {
+        match self.kind.as_str() {
+            "fodt" if self.visual => writer::fodt_text(&self.raw).into(),
+            "fods" if self.visual => (0..sheet::parse(&self.raw).len()).filter_map(|i| sheet::export_csv(&self.raw, i).ok()).collect::<Vec<_>>().join("\n").into(),
+            _ => self.raw.as_str().into(),
+        }
+    }
 }
 
 fn context(s: &App) -> Ctx {
@@ -73,11 +84,6 @@ fn context(s: &App) -> Ctx {
     let raw = if s.editing { edited(s) } else { old.unwrap_or(p).body.clone() };
     let kind = if s.memory { "md" } else { p.kind.as_str() };
     let visual = !s.editing && matches!(kind, "fodt" | "fods");
-    let content = match kind {
-        "fodt" if visual => writer::fodt_text(&raw),
-        "fods" if visual => (0..sheet::parse(&raw).len()).filter_map(|i| sheet::export_csv(&raw, i).ok()).collect::<Vec<_>>().join("\n"),
-        _ => raw.clone(),
-    };
     let link = s.links.get(&p.name).filter(|_| !s.memory && s.remote.is_none());
     let why = if old.is_some() {
         "Viewing a historical revision (read-only)"
@@ -111,8 +117,8 @@ fn context(s: &App) -> Ctx {
         selection,
         sensitive: s.memory && (marked(&raw) || marked(&p.body)),
         ship: s.remote.as_ref().map(|sh| sh.host.clone()).or_else(|| link.map(|l| l.host.clone())).unwrap_or_default(),
-        content,
         raw,
+        visual,
     }
 }
 
@@ -250,7 +256,8 @@ fn build(ctx: Option<&Ctx>, turns: &[Turn], prompt: &str) -> Built {
     let most = ((MAX_TURNS - keep * 2) / 2).clamp(1, 3);
     let kept = &before[before.len() - keep * 2..];
 
-    let content = ctx.content.as_str();
+    let content = ctx.content();
+    let content = &*content;
     let total = content.len();
     let sel = ctx.selection.as_ref().map_or("", |s| s.text.as_str());
     let sel_truncated = sel.len() > MAX_SEL;

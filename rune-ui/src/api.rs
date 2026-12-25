@@ -3144,6 +3144,7 @@ pub mod web {
                 loop {
                     let chunk = wasm_bindgen_futures::JsFuture::from(reader.read()).await.map_err(|_| AiHeard::Broke)?;
                     if stop.load(Ordering::Relaxed) {
+                        ctrl.abort();
                         return Ok(AiHeard::End);
                     }
                     let done = js_sys::Reflect::get(&chunk, &JsValue::from_str("done")).ok().and_then(|v| v.as_bool()).unwrap_or(true);

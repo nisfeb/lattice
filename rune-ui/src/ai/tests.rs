@@ -12,6 +12,14 @@ fn t(v: &Value) -> String {
 }
 
 #[test]
+fn a_sheet_shown_as_one_is_sent_as_its_cells_and_its_source_as_it_is() {
+    let raw = sheet::from_csv("seven\n").unwrap();
+    let ctx = |visual| Ctx { has_doc: true, kind: "fods".into(), raw: raw.clone(), visual, ..Ctx::default() };
+    assert_eq!(ctx(false).content(), raw.as_str());
+    assert_eq!(ctx(true).content().trim(), "seven");
+}
+
+#[test]
 fn what_is_sent_is_what_the_web_client_sends() {
     for c in web()["build"].as_array().unwrap() {
         let x = &c["ctx"];
@@ -21,7 +29,7 @@ fn what_is_sent_is_what_the_web_client_sends() {
             path: t(&x["path"]),
             title: t(&x["title"]),
             kind: t(&x["kind"]),
-            content: t(&x["content"]),
+            raw: t(&x["content"]),
             editable: x["editable"] == true,
             selection: x["selection"].is_object().then(|| Sel { at: 0..0, text: t(&x["selection"]["text"]) }),
             ship: t(&x["ship"]),
