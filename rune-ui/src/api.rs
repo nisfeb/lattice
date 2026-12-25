@@ -2387,6 +2387,103 @@ pub mod web {
         Some(WebLockGuard { release: Some(release) })
     }
 
+    /// The controller, and what it calls when another tab changes how the lock stands.
+    type EditLock = (js_sys::Function, Closure<dyn FnMut()>);
+
+    /// The page's edit lock among this browser's tabs, named as the classic client names it
+    /// (`ui-src/lattice/36-editlock.js`). `poll` holds `name`, or waits for it, and says how it stands.
+    /// `ask` asks the holder for it, `refuse` keeps it after being asked, `drop` lets go.
+    const EDIT_LOCK_JS: &str = r#"
+        const locks = navigator.locks;
+        const ch = typeof BroadcastChannel === 'function' ? new BroadcastChannel('lat-edit') : null;
+        let name = null, held = false, busy = false, give = 0, free = null, wait = null, asked = 0;
+        const letGo = () => {
+          if (wait) wait.abort();
+          if (free) free();
+          name = wait = free = null;
+          held = busy = false;
+          give = asked = 0;
+        };
+        const hold = (ac) => {
+          held = true; busy = false; asked = 0;
+          wake();
+          return new Promise((res) => { if (wait === ac) free = res; else res(); });
+        };
+        const take = (n) => {
+          letGo();
+          name = n;
+          const ac = wait = new AbortController(), key = 'lat-edit:' + n;
+          locks.request(key, { ifAvailable: true }, (l) => {
+            if (wait !== ac) return null;
+            if (l) return hold(ac);
+            // a document this tab is leaving still holds it for a moment
+            const grace = setTimeout(() => { if (wait === ac && !held) { busy = true; wake(); } }, 2000);
+            locks.request(key, { signal: ac.signal }, () => {
+              clearTimeout(grace);
+              return wait === ac ? hold(ac) : null;
+            }).catch(() => clearTimeout(grace));
+            return null;
+          }).catch(() => {});
+        };
+        if (ch) ch.onmessage = (e) => {
+          const m = e.data || {};
+          if (!m.give || !held || m.give !== name) return;
+          give = Date.now();
+          wake();
+          // a hidden tab draws nothing, so nothing polls: Rune runs one pass when it hears this
+          if (document.hidden) document.dispatchEvent(new Event('visibilitychange'));
+        };
+        // a page kept for the back button keeps its locks: let go, and the next poll takes it again
+        addEventListener('pagehide', letGo);
+        return (cmd, n) => {
+          if (!locks) return 'held';
+          if (cmd === 'drop') { if (n === name) letGo(); return ''; }
+          if (n !== name) take(n);
+          if (cmd === 'refuse') give = 0;
+          if (cmd === 'ask' && !held && ch) { ch.postMessage({ give: n }); asked = Date.now(); }
+          // a save that lands long after the ask hands the page to nobody
+          if (held) return Date.now() - give < 30000 ? 'give' : 'held';
+          // a holder that cannot save keeps it and says nothing: offer the button again
+          if (!busy || Date.now() - asked >= 10000) return busy ? 'busy' : 'wait';
+          // asked again at each poll: a hidden holder saves on one ask and lets go on the next
+          if (ch && cmd !== 'ask') ch.postMessage({ give: n });
+          return 'asked';
+        };
+    "#;
+
+    thread_local! {
+        static EDIT_LOCK: RefCell<Option<EditLock>> = const { RefCell::new(None) };
+        static EDIT_LOCK_CHANGED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Sets up the edit lock once. `waker` runs when another tab changes how it stands.
+    pub fn edit_lock_ready(waker: rune::Waker) {
+        EDIT_LOCK.with(|slot| {
+            if slot.borrow().is_some() {
+                return;
+            }
+            let wake = Closure::wrap(Box::new(move || {
+                EDIT_LOCK_CHANGED.with(|c| c.set(true));
+                waker();
+            }) as Box<dyn FnMut()>);
+            let made = js_sys::Function::new_with_args("wake", EDIT_LOCK_JS).call1(&JsValue::NULL, wake.as_ref());
+            if let Some(f) = made.ok().and_then(|v| v.dyn_into::<js_sys::Function>().ok()) {
+                *slot.borrow_mut() = Some((f, wake));
+            }
+        });
+    }
+
+    /// One command to the edit lock and how it stands after, or nothing in a browser without it.
+    pub fn edit_lock(cmd: &str, name: &str) -> String {
+        let f = EDIT_LOCK.with(|slot| slot.borrow().as_ref().map(|(f, _)| f.clone()));
+        f.and_then(|f| f.call2(&JsValue::NULL, &JsValue::from_str(cmd), &JsValue::from_str(name)).ok()).and_then(|v| v.as_string()).unwrap_or_default()
+    }
+
+    /// Whether another tab changed how the edit lock stands since this was last asked.
+    pub fn edit_lock_changed() -> bool {
+        EDIT_LOCK_CHANGED.with(|c| c.replace(false))
+    }
+
     fn broadcast_kv(key: &str, val: &str) {
         let msg = js_sys::Array::of2(&JsValue::from_str(key), &JsValue::from_str(val));
         KV_CHANNEL.with(|slot| {

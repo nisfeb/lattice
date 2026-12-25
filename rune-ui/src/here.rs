@@ -290,7 +290,6 @@ pub struct LockFile {
 }
 
 /// Result of attempting to acquire or heartbeat a local edit lock.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LockStatus {
     /// This window holds the lock.
@@ -415,11 +414,71 @@ pub fn lock_refuse_handover(dir: &std::path::Path, key: &str, me: &str, now: u64
         }
 }
 
+/// The same lock in a browser: `navigator.locks` keeps it and a `BroadcastChannel` asks for it, under the
+/// names the classic client uses (`36-editlock.js`), so a tab of each hears the other. The browser keys both
+/// to the origin and frees a closed tab's lock, so the folder, the window's id and the time are not used.
+#[cfg(target_arch = "wasm32")]
+mod web_lock {
+    use super::LockStatus;
+    use crate::api::web::edit_lock as ask;
+    use std::path::{Path, PathBuf};
+
+    pub fn lock_dir() -> Option<PathBuf> {
+        Some(PathBuf::new())
+    }
+
+    pub fn lock_key(_url: &str, _ship: &str, page: &str) -> String {
+        page.to_owned()
+    }
+
+    pub fn lock_poll(_dir: &Path, key: &str, _me: &str, _now: u64) -> LockStatus {
+        super::web_status(&ask("poll", key))
+    }
+
+    pub fn lock_ask_takeover(_dir: &Path, key: &str, _me: &str, _now: u64) -> LockStatus {
+        super::web_status(&ask("ask", key))
+    }
+
+    pub fn lock_release(_dir: &Path, key: &str, _me: &str) {
+        ask("drop", key);
+    }
+
+    pub fn lock_handover(_dir: &Path, key: &str, _me: &str, _to: &str, _now: u64) {
+        ask("drop", key);
+    }
+
+    pub fn lock_refuse_handover(_dir: &Path, key: &str, _me: &str, _now: u64) {
+        ask("refuse", key);
+    }
+}
+#[cfg(target_arch = "wasm32")]
+pub use web_lock::*;
+
+/// What the browser's lock answered. While it has not answered yet the page stays editable, as in the
+/// classic client, so anything but a known other holder is `Held`.
+#[cfg(any(target_arch = "wasm32", test))]
+fn web_status(said: &str) -> LockStatus {
+    match said {
+        "busy" | "asked" => LockStatus::Busy { holder: "another tab".into(), requested: said == "asked" },
+        "give" => LockStatus::GiveRequested("another tab".into()),
+        _ => LockStatus::Held,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const PAGE: &str = "# The shed\n\nA plan.\n\n## Site\n\nBehind the tree.\n\nOn the slab.\n\n## Cost\n\n- Timber\n";
+
+    #[test]
+    fn a_browser_lock_is_read_only_once_another_tab_is_known_to_hold_it() {
+        assert_eq!(web_status("held"), LockStatus::Held);
+        assert_eq!(web_status("wait"), LockStatus::Held, "not answered yet: still editable");
+        assert!(matches!(web_status("busy"), LockStatus::Busy { requested: false, .. }));
+        assert!(matches!(web_status("asked"), LockStatus::Busy { requested: true, .. }));
+        assert!(matches!(web_status("give"), LockStatus::GiveRequested(_)));
+    }
 
     #[test]
     fn a_table_is_cut_to_what_a_ship_could_send() {
