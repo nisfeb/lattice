@@ -8022,6 +8022,7 @@ fn writer_inlines_el(
     ink: rune::Color,
     surface_bg: rune::Color,
     editable: bool,
+    spell: bool,
     show_placeholder: bool,
     a11y_label: String,
     find: Option<(&str, bool)>,
@@ -8058,6 +8059,7 @@ fn writer_inlines_el(
             .caret(ink, selection_of(k))
             .spans(spans)
             .strikes(strikes)
+            .spellcheck(spell)
             .on_edit(rune::edit_access(move |s: &mut App| writer_edit_access(s, &p_edit)))
             .on_input_change(move |s: &mut App, tx: &mut Tx| writer_on_text_change(s, &p_chg, tx))
             .on_input_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| writer_key_with(s, ev, Some(tx)))
@@ -8104,6 +8106,7 @@ fn writer_blocks_el(
     blocks: &[writer::Block],
     parent: &dyn Fn(usize) -> writer::BlockPath,
     editable: bool,
+    spell: bool,
     outline_at: Option<usize>,
     find: Option<(&str, Option<&str>)>,
     heading_idx: &mut usize,
@@ -8169,6 +8172,7 @@ fn writer_blocks_el(
                     ink,
                     surface,
                     editable,
+                    spell,
                     only_empty_idx == Some(idx),
                     a11y_label,
                     find_arg,
@@ -8238,6 +8242,7 @@ fn writer_blocks_el(
                     ink,
                     surface,
                     editable,
+                    spell,
                     false,
                     format!("Heading {level}"),
                     find_arg,
@@ -8279,6 +8284,7 @@ fn writer_blocks_el(
                         &it.blocks,
                         &move |bi| writer::BlockPath::ListItem { path: Box::new(lp.clone()), item: ii, block: bi },
                         editable,
+                        spell,
                         outline_at,
                         find,
                         heading_idx,
@@ -8322,6 +8328,7 @@ fn writer_blocks_el(
                             &cell.blocks,
                             &move |bi| writer::BlockPath::TableCell { path: Box::new(tp.clone()), row: ri, col: ci, block: bi },
                             editable,
+                            spell,
                             outline_at,
                             find,
                             heading_idx,
@@ -8343,6 +8350,7 @@ fn writer_blocks_el(
                     sub,
                     &move |bi| writer::BlockPath::Section { path: Box::new(sp.clone()), block: bi },
                     editable,
+                    spell,
                     outline_at,
                     find,
                     heading_idx,
@@ -8927,7 +8935,7 @@ fn writer_view(v: &WriterView, s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         (!ms.is_empty()).then(|| ms[s.find_at.min(ms.len() - 1)].1.clone())
     });
     let wr_find = wr_find_q.map(|q| (q, wr_find_cur.as_deref()));
-    let body_els = writer_blocks_el(v, &v.doc.blocks, &writer::BlockPath::Top, editable, s.outline_at, wr_find, &mut heading_idx, 0, k, "wr");
+    let body_els = writer_blocks_el(v, &v.doc.blocks, &writer::BlockPath::Top, editable, !s.prefs.no_spell, s.outline_at, wr_find, &mut heading_idx, 0, k, "wr");
     // Document page sheet sized from `v.doc.layout`, scaled proportionally on
     // narrow panes to match `ui-src/writer/view.js` (`pageBox` + `fit`).
     let avail = (v.viewport_w.get() - if mobile { 16.0 } else { 32.0 }).max(0.0);
@@ -19898,6 +19906,12 @@ fn save_prefs(s: &App) {
     }
 }
 
+/// Turns the marks under misspelled words on or off, and keeps the choice.
+fn set_spellcheck(s: &mut App, on: bool, _: &mut Tx) {
+    s.prefs.no_spell = !on;
+    save_prefs(s);
+}
+
 /// Notes the page held beside, all split panes, and the split shares in the preferences.
 fn keep_split(s: &mut App) {
     sync_beside(s);
@@ -22062,7 +22076,7 @@ fn refusals(f: &Forum, k: &Kit, always: bool) -> Option<El> {
 }
 
 /// The forum: the boards, a board's threads, or a thread with its comments under what they answer.
-fn forum_view(f: &Forum, ours: &str, anon: bool, pics: &Pics, k: &Kit) -> El {
+fn forum_view(f: &Forum, ours: &str, anon: bool, spell: bool, pics: &Pics, k: &Kit) -> El {
     let c = &k.c;
     let when = |da: &str| Rev::format_when(da);
     let muted = |t: String| text(t).font(k.ty.small).color(c.text_muted);
@@ -22171,7 +22185,7 @@ fn forum_view(f: &Forum, ours: &str, anon: bool, pics: &Pics, k: &Kit) -> El {
             }).build(k).key("reply-none")));
         }
         write = write
-            .child(TextArea::new(&f.comment).label("Comment").placeholder("Write a comment, in Markdown").rows(4).on_edit(|s: &mut App| &mut s.forum.as_mut().expect("the forum is showing").comment).build(k).w_full().key("forum-comment"))
+            .child(TextArea::new(&f.comment).label("Comment").placeholder("Write a comment, in Markdown").rows(4).spellcheck(spell).on_edit(|s: &mut App| &mut s.forum.as_mut().expect("the forum is showing").comment).build(k).w_full().key("forum-comment"))
             .child(row().child(Button::new(if f.sending { "Sending\u{2026}" } else if to.is_some() { "Reply" } else { "Comment" }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(f.sending).on_press(forum_comment).build(k).key("forum-send")));
         return page.child(write);
     }
@@ -22303,7 +22317,7 @@ fn forum_view(f: &Forum, ours: &str, anon: bool, pics: &Pics, k: &Kit) -> El {
                         .fill(c.layer_01)
                         .child(line(0, "Title", "What the thread is about", "draft-title"))
                         .child(line(1, "Link", "A link, if it is about one", "draft-link"))
-                        .child(TextArea::new(&d[2]).label("Text (Markdown)").placeholder("The text, if it has one").rows(5).on_edit(|s: &mut App| draft_field(s, 2)).build(k).w_full().key("draft-body"));
+                        .child(TextArea::new(&d[2]).label("Text (Markdown)").placeholder("The text, if it has one").rows(5).spellcheck(spell).on_edit(|s: &mut App| draft_field(s, 2)).build(k).w_full().key("draft-body"));
                     if !anon {
                         draft_box = draft_box
                             .child(line(3, "Tags", "Up to five: lowercase letters, digits and dashes", "draft-tags"))
@@ -26729,7 +26743,7 @@ fn comments_view(s: &App, k: &Kit) -> El {
             .key("comment-write")
             .w_full()
             .gap(6.0)
-            .child(TextArea::new(&s.comment).label("Your comment").placeholder("Say something").rows(3).on_edit(|s: &mut App| &mut s.comment).build(k).w_full().key("comment-field"))
+            .child(TextArea::new(&s.comment).label("Your comment").placeholder("Say something").rows(3).spellcheck(!s.prefs.no_spell).on_edit(|s: &mut App| &mut s.comment).build(k).w_full().key("comment-field"))
             .child(row().child(Button::new(if s.comment_sending { "Posting\u{2026}" } else { "Post" }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(s.comment_sending).on_press(post_comment).build(k).key("comment-post")))
     });
     col()
@@ -26806,7 +26820,7 @@ fn thread_view(t: &Thread, s: &App, k: &Kit) -> El {
     let composer = blocked_msg.is_none().then(|| {
         let verb = if !s.anon && t.comments_open == Some(true) { "Post to" } else { "Send to" };
         col().key("comment-write").w_full().gap(6.0)
-            .child(TextArea::new(&s.comment).label(format!("Your comment to {}", t.ship)).placeholder("Say something").rows(3).on_edit(|s: &mut App| &mut s.comment).build(k).w_full().key("comment-field"))
+            .child(TextArea::new(&s.comment).label(format!("Your comment to {}", t.ship)).placeholder("Say something").rows(3).spellcheck(!s.prefs.no_spell).on_edit(|s: &mut App| &mut s.comment).build(k).w_full().key("comment-field"))
             .child(text(note).font(k.ty.small).color(c.text_faint).wrap_anywhere())
             .child(row().w_full().min_w(0.0).child(trunc_button(if s.comment_sending { "Sending\u{2026}".to_owned() } else { format!("{verb} {}", t.ship) }).control_size(ControlSize::Small).variant(ButtonVariant::Contrast).disabled(s.comment_sending).on_press(post_remote_comment).build(k).shrink().key("comment-send")))
     });
@@ -32693,6 +32707,11 @@ thread_local! {
     static EDIT_DRAWN: std::cell::RefCell<Option<(rune::TextStyle, Vec<Span>)>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Whether the page being edited is written in words, to be spell checked, and not in code or markup.
+fn is_prose(s: &App) -> bool {
+    s.memory || s.open.as_ref().is_none_or(|p| matches!(p.kind.as_str(), "md" | "gmi" | "text"))
+}
+
 /// The editor's field, filling the room it is given. It is built here from Rune's own text field
 /// and not from the kit's text area, which sets its text at one size with no way to say another,
 /// always breaks long lines, and keeps its scrolling room to itself. Here the size is the one
@@ -32709,6 +32728,7 @@ fn fill_editor(s: &App, label: &str, spans: Vec<Span>, k: &Kit) -> El {
         .color(c.text_base)
         .caret(c.text_base, selection_of(k))
         .spans(spans)
+        .spellcheck(!s.prefs.no_spell && is_prose(s))
         .on_edit(|s: &mut App| &mut s.edit)
         .on_input_key(editor_key);
     let view = col().key(FIELD_SCROLL).w_full().min_w(0.0).grow(1.0).min_h(0.0);
@@ -34654,7 +34674,7 @@ fn page_body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             Some(bk) => (bk, bk.c.bg_base),
             None => (k, rune::Color::TRANSPARENT),
         };
-        return col().key("forum-pane").w_full().h_full().min_h(0.0).fill(ground).child(col().w_full().items_center().child(forum_view(f, s.conn.as_ref().map_or("", |c| c.ship()), s.anon, &Pics { had: &s.pics, failed: &s.pics_failed }, k))).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k);
+        return col().key("forum-pane").w_full().h_full().min_h(0.0).fill(ground).child(col().w_full().items_center().child(forum_view(f, s.conn.as_ref().map_or("", |c| c.ship()), s.anon, !s.prefs.no_spell, &Pics { had: &s.pics, failed: &s.pics_failed }, k))).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k);
     }
     if s.exploring && !s.editing {
         return explorer_view(s, k);
@@ -36393,6 +36413,8 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 s.global.primary.on_window_blur(focused_edit_state(s));
             }
         });
+    // the text menus' Spellcheck item, only where there is a checker for it to switch
+    let root = if cfg!(any(target_os = "macos", target_os = "windows")) { root.on_spellcheck(!s.prefs.no_spell, set_spellcheck) } else { root };
     if s.global.away {
         // only listen for pointer moves while idle, so moving the mouse over an active window never forces per-pixel redraws
         root.on_pointer_move_local(|s: &mut App, _, _| {
@@ -41105,6 +41127,22 @@ mod tests {
         let els = rt.elements();
         assert!(!els.iter().any(|e| e.key.as_deref() == Some("editor")), "editor must unmount immediately on Read, not cross-fade out");
         assert!(!els.iter().any(|e| e.exiting), "no elements should linger in an exit animation on Read");
+    }
+
+    #[test]
+    fn words_are_spell_checked_and_code_is_not_until_it_is_switched_off() {
+        let mut s = sample("welcome");
+        assert!(!s.prefs.no_spell, "on to begin with");
+        for (kind, prose) in [("md", true), ("gmi", true), ("text", true), ("html", false), ("tex", false), ("hoon", false), ("geojson", false)] {
+            s.open.as_mut().unwrap().kind = kind.into();
+            assert_eq!(is_prose(&s), prose, "{kind}");
+        }
+        s.memory = true;
+        assert!(is_prose(&s), "a memory is prose whatever was open before");
+        set_spellcheck(&mut s, false, &mut Tx::default());
+        assert!(s.prefs.no_spell);
+        set_spellcheck(&mut s, true, &mut Tx::default());
+        assert!(!s.prefs.no_spell);
     }
 
     #[test]

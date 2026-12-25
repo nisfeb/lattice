@@ -1932,6 +1932,7 @@ impl Draw<'_> {
             .caret(c.text_base, selection_of(k))
             .spans(spans)
             .strikes(strikes)
+            .spellcheck(!self.s.prefs.no_spell && !matches!(leaf.kind, Kind::Code | Kind::Raw))
             .exact_lines()
             .w_full()
             .wrap_anywhere()

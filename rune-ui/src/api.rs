@@ -4946,6 +4946,9 @@ pub struct Prefs {
     /// Long lines in the editor run on, to be scrolled sideways, where they would be broken at the room's edge.
     #[serde(default)]
     pub no_wrap: bool,
+    /// Misspelled words are not marked, where the platform has a checker (macOS and Windows).
+    #[serde(default)]
+    pub no_spell: bool,
     /// Timestamp token of the last dropped `/tree-job` warning already shown to the user.
     #[serde(default)]
     pub last_dropped_job: String,
@@ -5015,6 +5018,7 @@ impl Default for Prefs {
             pins: std::collections::BTreeMap::new(),
             edit_size: 0.0,
             no_wrap: false,
+            no_spell: false,
             last_dropped_job: String::new(),
             legacy_done: false,
             know_tags_open: true,
@@ -5046,7 +5050,7 @@ impl Prefs {
         self.read_font = from.read_font.clone();
         self.edit_rich = from.edit_rich;
         (self.html_plain, self.sort_desc, self.split_down, self.rail_expanded) = (from.html_plain, from.sort_desc, from.split_down, from.rail_expanded);
-        (self.edit_size, self.no_wrap) = (from.edit_size, from.no_wrap);
+        (self.edit_size, self.no_wrap, self.no_spell) = (from.edit_size, from.no_wrap, from.no_spell);
         (self.zoom, self.auto_merge, self.pub_ok) = (from.zoom, from.auto_merge, from.pub_ok);
         self.tile_proxy = from.tile_proxy.clone();
     }
@@ -8747,7 +8751,7 @@ mod tests {
         // no key of that version is left out of the test, and only the new ones are new
         let mut new: Vec<&String> = now.as_object().unwrap().keys().filter(|k| was.get(k.as_str()).is_none()).collect();
         new.sort();
-        assert_eq!(new, ["ai_model", "ai_no_doc", "edit_rich", "stops"]);
+        assert_eq!(new, ["ai_model", "ai_no_doc", "edit_rich", "no_spell", "stops"]);
         assert_eq!(p.panes[0].tabs[0].target, "projects/garden/plan");
     }
 
