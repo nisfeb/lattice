@@ -16696,6 +16696,15 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     sync_idle(s, was_away, clock, tx);
     changed |= sync_here(s, clock, tx);
     changed |= sync_edit_lock(s, clock, tx);
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(waker) = s.global.waker.clone() {
+            api::web::edge_swipe_ready(waker);
+        }
+        if let Some(from_left) = api::web::edge_swiped() {
+            changed |= edge_swipe(s, from_left);
+        }
+    }
     changed |= sync_draft(s);
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -34543,6 +34552,57 @@ fn inspector_relevant(s: &App) -> bool {
     (page_shown(s) || (s.pane == Some(rpane::Tab::Ai) && s.conn.is_some())) && s.know_tidy.is_none()
 }
 
+/// The drawer a swipe in from the left or right side of a phone would open now, as on the web.
+/// Not at login, over a dialog or another drawer, nor while text is selected. Nor in an editor, a sheet or
+/// a map, where a sideways drag scrolls the toolbar or moves the map.
+#[cfg(any(target_arch = "wasm32", test))]
+fn edge_drawer(s: &App, from_left: bool) -> Option<MobileDrawer> {
+    let selecting = |e: &TextEdit| e.focused && !e.selected().is_empty();
+    if !is_mobile_width(s.global.viewport_w)
+        || (s.conn.is_none() && !s.sample)
+        || s.adding
+        || s.global.mobile_drawer.is_some()
+        || s.editing
+        || s.writer.as_ref().is_some_and(|v| v.focused_edit().is_some())
+        || s.sheet.is_some()
+        || s.map.is_some()
+        || s.seek.is_some()
+        || s.prompt.is_some()
+        || s.tmpl.is_some()
+        || s.sharing
+        || s.kshare.is_some()
+        || s.ships_open
+        || s.page_menu
+        || s.tree_menu.is_some()
+        || s.link_menu.is_some()
+        || s.tab_menu.is_some()
+        || selecting(&s.comment)
+        || selecting(&s.ai.input)
+    {
+        return None;
+    }
+    if from_left {
+        Some(MobileDrawer::Left)
+    } else {
+        inspector_relevant(s).then_some(MobileDrawer::Right)
+    }
+}
+
+/// Opens the drawer of the side swiped in from, and says whether there was one to open.
+#[cfg(any(target_arch = "wasm32", test))]
+fn edge_swipe(s: &mut App, from_left: bool) -> bool {
+    let Some(drawer) = edge_drawer(s, from_left) else {
+        return false;
+    };
+    s.global.mobile_drawer = Some(drawer);
+    if from_left {
+        s.mark_menu = None;
+    } else {
+        load_pane(s);
+    }
+    true
+}
+
 /// The handle a bottom sheet has at its top.
 fn sheet_top(k: &Kit) -> El {
     row().w_full().justify_center().child(el().w(34.0).h(4.0).radius(2.0).fill(k.c.border_strong))
@@ -35546,6 +35606,8 @@ fn focused_edit_state(s: &App) -> primary::FocusedEdit<'_> {
 const EDIT_ROW: f32 = 640.0;
 
 fn view(s: &App, cx: &mut Cx<App>) -> El {
+    #[cfg(target_arch = "wasm32")]
+    api::web::edge_swipe_sides(edge_drawer(s, true).is_some(), edge_drawer(s, false).is_some());
     #[cfg(any(target_os = "linux", test))]
     if s.global.in_front {
         s.global.primary.observe_edit(focused_edit_state(s), s.global.waker.as_ref());
@@ -46135,6 +46197,44 @@ mod tests {
         assert!(matches!(read_family(""), Some(rune::Family::Named(f)) if f.starts_with("Inter")));
         assert!(matches!(read_family("serif"), Some(rune::Family::Named(f)) if f.starts_with("Georgia")));
         assert!(read_family("talon").is_none());
+    }
+
+    #[test]
+    fn a_swipe_in_from_a_side_opens_that_drawer_on_a_phone_only_when_nothing_is_in_the_way() {
+        let phone = || {
+            let mut s = sample("welcome");
+            s.global.viewport_w = 390.0;
+            s
+        };
+        let mut s = phone();
+        assert!(edge_swipe(&mut s, true));
+        assert_eq!(s.global.mobile_drawer, Some(MobileDrawer::Left));
+        assert!(!edge_swipe(&mut s, false), "a drawer is open");
+        assert_eq!(s.global.mobile_drawer, Some(MobileDrawer::Left));
+        let mut s = phone();
+        assert!(edge_swipe(&mut s, false));
+        assert_eq!(s.global.mobile_drawer, Some(MobileDrawer::Right));
+        let blocked = |what: &str, set: fn(&mut App)| {
+            let mut s = phone();
+            set(&mut s);
+            assert!(!edge_swipe(&mut s, true) && s.global.mobile_drawer.is_none(), "{what}");
+        };
+        blocked("a wide window", |s| s.global.viewport_w = 1200.0);
+        blocked("the login screen", |s| s.sample = false);
+        blocked("adding a ship", |s| s.adding = true);
+        blocked("a dialog", |s| s.prompt = Some(Prompt::NewFolder(TextEdit::new(""))));
+        blocked("search", |s| seek::open(s, seek::Scope::All, ""));
+        blocked("the editor", |s| s.editing = true);
+        blocked("selected text", |s| {
+            s.comment = TextEdit::new("some words");
+            s.comment.focused = true;
+            s.comment.set_selection(0, 4);
+        });
+        // no page is open, so there is no page pane, and the files still open
+        let mut s = phone();
+        s.open = None;
+        assert!(!edge_swipe(&mut s, false) && s.global.mobile_drawer.is_none());
+        assert!(edge_swipe(&mut s, true));
     }
 
     #[test]

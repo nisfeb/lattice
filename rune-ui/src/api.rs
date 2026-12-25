@@ -2486,6 +2486,79 @@ pub mod web {
         EDIT_LOCK_CHANGED.with(|c| c.replace(false))
     }
 
+    // The web client's edge swipe (97-mobar.js): one finger that starts within EDGE px of a side
+    // and travels EDGE px inward, more across than down. Until then it only listens, so a tap or a
+    // scroll at the edge still reaches the app. From then on the finger is taken from the app, which
+    // would else press the row it started on when it lifts. `swiped` says whether a drawer may open.
+    const EDGE_SWIPE_JS: &str = r#"
+        const EDGE = 24, how = { capture: true };
+        const down = new Set();
+        let sw = null, taken = null;
+        addEventListener('pointerdown', (e) => {
+          if (e.pointerType !== 'touch') return;
+          if (e.isPrimary) { down.clear(); taken = null; }
+          down.add(e.pointerId);
+          sw = null;
+          if (down.size !== 1) return;
+          const { clientX: x, clientY: y } = e;
+          const side = x <= EDGE ? 1 : x >= innerWidth - EDGE ? -1 : 0;
+          if (side) sw = { side, x, y, id: e.pointerId };
+        }, how);
+        addEventListener('pointermove', (e) => {
+          if (e.pointerId === taken) { e.stopImmediatePropagation(); return; }
+          if (!sw || e.pointerId !== sw.id) return;
+          const dx = (e.clientX - sw.x) * sw.side, dy = Math.abs(e.clientY - sw.y);
+          if (dy > EDGE && dy >= dx) { sw = null; return; }
+          if (dx < EDGE || dx <= dy) return;
+          const s = sw.side; sw = null;
+          if (!swiped(s)) return;
+          e.stopImmediatePropagation();
+          const { pointerId, clientX, clientY, screenX, screenY } = e;
+          e.target.dispatchEvent(new PointerEvent('pointercancel', { pointerId, clientX, clientY, screenX, screenY, pointerType: 'touch', isPrimary: true, bubbles: true }));
+          taken = pointerId;
+        }, how);
+        for (const n of ['pointerup', 'pointercancel']) addEventListener(n, (e) => {
+          down.delete(e.pointerId);
+          if (sw && e.pointerId === sw.id) sw = null;
+          if (e.pointerId === taken) { taken = null; e.stopImmediatePropagation(); }
+        }, how);
+    "#;
+
+    thread_local! {
+        static EDGE_SWIPE_ON: Cell<bool> = const { Cell::new(false) };
+        static EDGE_SWIPED: Cell<Option<bool>> = const { Cell::new(None) };
+        static EDGE_SWIPE_SIDES: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+    }
+
+    /// Starts listening for a swipe in from a side of the screen, once. `waker` runs when there is one.
+    pub fn edge_swipe_ready(waker: rune::Waker) {
+        if EDGE_SWIPE_ON.replace(true) {
+            return;
+        }
+        let swiped = Closure::<dyn FnMut(f64) -> bool>::new(move |side: f64| {
+            let (left, right) = EDGE_SWIPE_SIDES.get();
+            let opens = if side > 0.0 { left } else { right };
+            if opens {
+                EDGE_SWIPED.set(Some(side > 0.0));
+                waker();
+            }
+            opens
+        });
+        let _ = js_sys::Function::new_with_args("swiped", EDGE_SWIPE_JS).call1(&JsValue::NULL, swiped.as_ref());
+        // the page listens for as long as it lives
+        swiped.forget();
+    }
+
+    /// Which sides have a drawer a swipe may open now. A swipe from any other side is left to the app.
+    pub fn edge_swipe_sides(left: bool, right: bool) {
+        EDGE_SWIPE_SIDES.set((left, right));
+    }
+
+    /// The side swiped in from since this was last asked: true for the left.
+    pub fn edge_swiped() -> Option<bool> {
+        EDGE_SWIPED.take()
+    }
+
     fn broadcast_kv(key: &str, val: &str) {
         let msg = js_sys::Array::of2(&JsValue::from_str(key), &JsValue::from_str(val));
         KV_CHANNEL.with(|slot| {
