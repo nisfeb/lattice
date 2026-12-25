@@ -3260,6 +3260,75 @@ pub mod web {
         let _ = wasm_bindgen_futures::JsFuture::from(p).await;
     }
 
+    /// [`super::Conn::ai_ask`] in the browser.
+    pub fn start_ai_stream(origin: String, payload: String, stop: Arc<AtomicBool>, say: impl Fn(super::AiHeard) + 'static) {
+        use super::AiHeard;
+        wasm_bindgen_futures::spawn_local(async move {
+            let (Some(win), Ok(ctrl)) = (web_sys::window(), web_sys::AbortController::new()) else { return say(AiHeard::Away) };
+            // the request is let go as soon as the answer is not wanted, so the ship stops too
+            let (watch_stop, watch_ctrl) = (stop.clone(), ctrl.clone());
+            let watch = Closure::wrap(Box::new(move || {
+                if watch_stop.load(Ordering::Relaxed) {
+                    watch_ctrl.abort();
+                }
+            }) as Box<dyn FnMut()>);
+            let id = win.set_interval_with_callback_and_timeout_and_arguments_0(watch.as_ref().unchecked_ref(), 250).ok();
+            let sig = ctrl.signal();
+            let ask = async |what: &str| -> Result<(String, web_sys::Response), ()> {
+                let url = format!("{origin}/apps/grubbery/helper/{what}");
+                let req = build_request_with_signal("POST", &url, Some("application/json"), Some(super::AI_ACCEPT), Some(&payload), true, Some(&sig)).map_err(|_| ())?;
+                let r = wasm_bindgen_futures::JsFuture::from(win.fetch_with_request(&req)).await.map_err(|_| ())?;
+                Ok((url, r.dyn_into().map_err(|_| ())?))
+            };
+            let end = async {
+                let mut got = ask("stream").await.map_err(|_| AiHeard::Away)?;
+                if got.1.status() == 404 && !stop.load(Ordering::Relaxed) {
+                    got = ask("ask").await.map_err(|_| AiHeard::Away)?;
+                }
+                let (url, r) = got;
+                let code = r.status();
+                let kind = r.headers().get("content-type").ok().flatten().unwrap_or_default();
+                if code != 200 || !kind.starts_with("text/event-stream") {
+                    let text = wasm_bindgen_futures::JsFuture::from(r.text().map_err(|_| AiHeard::Broke)?).await.map_err(|_| AiHeard::Broke)?.as_string().unwrap_or_default();
+                    // signed out, the ship sends the browser to its sign-in page
+                    let out = super::is_login_redirect(&url, &r.url(), r.redirected(), code, &text);
+                    return Ok(if out { AiHeard::Answer(401, String::new()) } else { AiHeard::Answer(code, text) });
+                }
+                let reader: web_sys::ReadableStreamDefaultReader = r.body().ok_or(AiHeard::Broke)?.get_reader().dyn_into().map_err(|_| AiHeard::Broke)?;
+                let mut buf: Vec<u8> = Vec::new();
+                loop {
+                    let chunk = wasm_bindgen_futures::JsFuture::from(reader.read()).await.map_err(|_| AiHeard::Broke)?;
+                    if stop.load(Ordering::Relaxed) {
+                        ctrl.abort();
+                        return Ok(AiHeard::End);
+                    }
+                    let done = js_sys::Reflect::get(&chunk, &JsValue::from_str("done")).ok().and_then(|v| v.as_bool()).unwrap_or(true);
+                    match js_sys::Reflect::get(&chunk, &JsValue::from_str("value")) {
+                        Ok(v) if !done => super::push_sse_bytes(&mut buf, &js_sys::Uint8Array::new(&v).to_vec()),
+                        // a last event with no blank line after it counts
+                        _ => super::push_sse_bytes(&mut buf, b"\n\n"),
+                    }
+                    for (name, data) in super::sse_events_bytes(&mut buf) {
+                        say(AiHeard::Event(name, data));
+                    }
+                    if done {
+                        return Ok(AiHeard::End);
+                    }
+                    if buf.len() > super::SSE_MOST {
+                        ctrl.abort();
+                        return Err(AiHeard::Broke);
+                    }
+                }
+            }
+            .await;
+            if let Some(id) = id {
+                win.clear_interval_with_handle(id);
+            }
+            drop(watch);
+            say(end.unwrap_or_else(|e| e));
+        });
+    }
+
     /// Connects to the ship's live change beacon stream asynchronously on `wasm32`, parsing
     /// dynamic `old /...` and `upd /...` SSE frames from `/grubbery/api/keep{base}/beacon/rev`
     /// (with `/apps/lattice/beacon` fallback), pushing `Beacon` events into `heard` and waking
@@ -3755,6 +3824,66 @@ fn sse_events_bytes(buf: &mut Vec<u8>) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// One thing heard while the ship's AI helper answers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AiHeard {
+    /// An event of the stream: its name and its data.
+    Event(String, String),
+    /// The whole answer at once, with its status: from a helper that does not stream, or a refusal.
+    Answer(u16, String),
+    /// The stream ended.
+    End,
+    /// It broke, or ran on past what one event may be.
+    Broke,
+    /// The ship could not be reached.
+    Away,
+}
+
+/// An answer on its way from the ship's AI helper. Dropped, it stops.
+pub struct AiStream {
+    heard: std::sync::Arc<std::sync::Mutex<Vec<AiHeard>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl AiStream {
+    /// What came since the last look.
+    pub fn take(&self) -> Vec<AiHeard> {
+        std::mem::take(&mut *self.heard.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl Drop for AiStream {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+const AI_ACCEPT: &str = "text/event-stream, application/json";
+
+/// Reads a streamed answer to its end, saying each event as it comes. `read` gives the next bytes, and none at the end.
+#[cfg(not(target_arch = "wasm32"))]
+fn ai_events(mut read: impl FnMut() -> Result<Vec<u8>, ()>, stopped: impl Fn() -> bool, say: impl Fn(AiHeard)) {
+    let mut buf = Vec::new();
+    loop {
+        let Ok(got) = read() else { return say(AiHeard::Broke) };
+        if stopped() {
+            return;
+        }
+        let done = got.is_empty();
+        // a last event with no blank line after it counts
+        push_sse_bytes(&mut buf, if done { b"\n\n" } else { &got });
+        for (name, data) in sse_events_bytes(&mut buf) {
+            say(AiHeard::Event(name, data));
+        }
+        if done {
+            return say(AiHeard::End);
+        }
+        if buf.len() > SSE_MOST {
+            return say(AiHeard::Broke);
+        }
+    }
 }
 
 /// The event a stream's name and data are: `old /rev`, `upd /know` and
@@ -4784,6 +4913,12 @@ pub struct Prefs {
     /// Active tab of the right pane across restarts (`page`, `out`, `back`, `outline`, `comments`, `hist`).
     #[serde(default)]
     pub right_tab: String,
+    /// The AI model picked for the chat, or nothing for the ship's own.
+    #[serde(default)]
+    pub ai_model: String,
+    /// The chat leaves the open document out of what it sends.
+    #[serde(default)]
+    pub ai_no_doc: bool,
     /// Whether the desktop navigation rail is expanded to show text labels.
     #[serde(default)]
     pub rail_expanded: bool,
@@ -4869,6 +5004,8 @@ impl Default for Prefs {
             split_shares: Vec::new(),
             right_open: None,
             right_tab: String::new(),
+            ai_model: String::new(),
+            ai_no_doc: false,
             rail_expanded: false,
             marks_folded: Vec::new(),
             pages_turned: std::collections::BTreeSet::new(),
@@ -6088,13 +6225,18 @@ impl Conn {
     }
 
     fn post_json(&self, route: &str, body: &serde_json::Value) -> Result<String, String> {
+        self.post_json_at(&format!("{}/apps/lattice/{route}", self.url), body)
+    }
+
+    /// One write of JSON to the ship, at any of its addresses.
+    fn post_json_at(&self, url: &str, body: &serde_json::Value) -> Result<String, String> {
         #[cfg(target_arch = "wasm32")]
         {
-            web::text(web::request("POST", &format!("{}/apps/lattice/{route}", self.url), Some("application/json"), None, Some(&body.to_string())))
+            web::text(web::request("POST", url, Some("application/json"), None, Some(&body.to_string())))
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let req = ship_agent().post(&format!("{}/apps/lattice/{route}", self.url)).timeout(Duration::from_secs(30)).set("cookie", &self.cookie).set("content-type", "application/json");
+            let req = ship_agent().post(url).timeout(Duration::from_secs(30)).set("cookie", &self.cookie).set("content-type", "application/json");
             match req.send_string(&body.to_string()) {
                 Ok(r) if (300..400).contains(&r.status()) => {
                     let loc = r.header("location").unwrap_or("");
@@ -7361,6 +7503,84 @@ impl Conn {
         }
     }
 
+    /// The state of the ship's AI helper, none where it has none, and the models it offers. With `count` the credit is
+    /// counted again first.
+    pub fn ai_status(&self, count: bool) -> (Option<serde_json::Map<String, serde_json::Value>>, serde_json::Value) {
+        if count {
+            // the state is read whether or not the count could be
+            let _ = self.post_json_at(&format!("{}/apps/armillary/api/balance/refresh", self.url), &serde_json::json!({}));
+        }
+        let get = |what: &str| self.call_url(30, "GET", &format!("{}/apps/grubbery/helper/{what}", self.url), None).ok().and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok());
+        match get("status") {
+            Some(serde_json::Value::Object(mut st)) => {
+                st.entry("unavailable").or_insert(false.into());
+                (Some(st), get("models").unwrap_or_default())
+            }
+            _ => (None, serde_json::Value::Null),
+        }
+    }
+
+    /// Asks the ship's AI helper, and hears the answer as it is written. On its own thread: an answer can take minutes, and
+    /// the threads that serve requests are few.
+    pub fn ai_ask(&self, payload: String, waker: Option<rune::Waker>) -> AiStream {
+        let out = AiStream { heard: Default::default(), stop: Default::default() };
+        let (heard, stop) = (out.heard.clone(), out.stop.clone());
+        let say = move |h: AiHeard| {
+            heard.lock().unwrap_or_else(|e| e.into_inner()).push(h);
+            if let Some(w) = &waker {
+                w();
+            }
+        };
+        #[cfg(target_arch = "wasm32")]
+        web::start_ai_stream(self.url.clone(), payload, stop, say);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::sync::atomic::Ordering;
+            let c = self.clone();
+            std::thread::spawn(move || {
+                let ask = |what: &str| {
+                    let req = sse_agent(300).request("POST", &format!("{}/apps/grubbery/helper/{what}", c.url));
+                    match req.set("cookie", &c.cookie).set("content-type", "application/json").set("accept", AI_ACCEPT).send_string(&payload) {
+                        Ok(r) | Err(ureq::Error::Status(_, r)) => Some(r),
+                        Err(_) => None,
+                    }
+                };
+                let mut got = ask("stream");
+                // a helper from before streaming
+                if got.as_ref().is_some_and(|r| r.status() == 404) && !stop.load(Ordering::Relaxed) {
+                    got = ask("ask");
+                }
+                let Some(r) = got else { return say(AiHeard::Away) };
+                if r.status() == 200 && r.content_type() == "text/event-stream" {
+                    let mut from = r.into_reader();
+                    let read = || {
+                        let mut b = [0u8; 8192];
+                        std::io::Read::read(&mut from, &mut b).map(|n| b[..n].to_vec()).map_err(|_| ())
+                    };
+                    return ai_events(read, || stop.load(Ordering::Relaxed), say);
+                }
+                let code = r.status();
+                say(read_text(r, SSE_MOST as u64).map_or(AiHeard::Broke, |b| AiHeard::Answer(code, b)));
+            });
+        }
+        out
+    }
+
+    /// Whether a page is marked sensitive, or a folder it is in. The ship's own rule lets a page clear its folder's mark.
+    /// The ship does not say when one has, so such a page counts as marked here.
+    pub fn sensitive_above(&self, name: &str) -> Result<bool, String> {
+        let mut at = name;
+        loop {
+            if self.sensitive(at)? {
+                return Ok(true);
+            }
+            match at.rsplit_once('/') {
+                Some((up, _)) => at = up,
+                None => return Ok(false),
+            }
+        }
+    }
+
     /// Whether a page or folder is marked sensitive itself. A page under a
     /// sensitive folder is sensitive too, and this does not say so.
     pub fn sensitive(&self, name: &str) -> Result<bool, String> {
@@ -8146,6 +8366,62 @@ mod tests {
         answer("200 OK", "", body.as_bytes())
     }
 
+    /// All a chat request heard, waited for to its end.
+    fn heard_all(st: &AiStream) -> Vec<AiHeard> {
+        let mut out = Vec::new();
+        for _ in 0..500 {
+            out.extend(st.take());
+            if matches!(out.last(), Some(AiHeard::Answer(..) | AiHeard::End | AiHeard::Broke | AiHeard::Away)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        out
+    }
+
+    fn streamed(body: &str) -> Vec<u8> {
+        format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream; charset=utf-8\r\nconnection: close\r\n\r\n{body}").into_bytes()
+    }
+
+    #[test]
+    fn an_ai_answer_is_heard_as_it_is_streamed_with_its_last_event_whole() {
+        let (url, log) = serve(|_| streamed("event: delta\r\ndata: {\"text\":\"caf\u{e9}\"}\r\n\r\n: beat\n\nevent: done\ndata: {}"));
+        let st = conn(&url, "~zod").ai_ask(r#"{"prompt":"hi"}"#.into(), None);
+        let ev = |n: &str, d: &str| AiHeard::Event(n.into(), d.into());
+        assert_eq!(heard_all(&st), [ev("delta", "{\"text\":\"caf\u{e9}\"}"), ev("done", "{}"), AiHeard::End]);
+        let asked = &log.lock().unwrap()[0];
+        assert_eq!((asked.path.as_str(), asked.body.as_str()), ("/apps/grubbery/helper/stream", r#"{"prompt":"hi"}"#));
+        assert!(asked.head.to_lowercase().contains("content-type: application/json") && asked.head.contains("urbauth-~zod"), "{}", asked.head);
+        // a character cut between two reads is not lost, and a read that fails is said
+        let parts = std::cell::RefCell::new(vec![Err(()), Ok(b"\xa9\n\n".to_vec()), Ok(b"event: delta\ndata: \xc3".to_vec())]);
+        let out = std::cell::RefCell::new(Vec::new());
+        ai_events(|| parts.borrow_mut().pop().unwrap(), || false, |h| out.borrow_mut().push(h));
+        assert_eq!(out.into_inner(), [ev("delta", "\u{e9}"), AiHeard::Broke]);
+    }
+
+    #[test]
+    fn an_ai_helper_that_does_not_stream_is_asked_for_the_whole_answer() {
+        let (url, _) = serve(|a| if a.path.ends_with("/stream") { answer("404 Not Found", "", b"") } else { ok(r#"{"answer":"yes"}"#) });
+        assert_eq!(heard_all(&conn(&url, "~zod").ai_ask("{}".into(), None)), [AiHeard::Answer(200, r#"{"answer":"yes"}"#.into())]);
+        let (url, _) = serve(|_| answer("402 Payment Required", "", br#"{"error":"no credit"}"#));
+        assert_eq!(heard_all(&conn(&url, "~zod").ai_ask("{}".into(), None)), [AiHeard::Answer(402, r#"{"error":"no credit"}"#.into())]);
+        assert_eq!(heard_all(&conn("http://127.0.0.1:1", "~zod").ai_ask("{}".into(), None)), [AiHeard::Away]);
+    }
+
+    #[test]
+    fn a_page_in_a_sensitive_folder_counts_as_sensitive_and_a_failed_look_is_no_answer() {
+        let (url, log) = serve(|a| match a.path.rsplit('=').next().unwrap_or("") {
+            "keep" => ok(r#"{"on":true}"#),
+            "gone" => answer("500 Oops", "", b""),
+            _ => ok(r#"{"on":false}"#),
+        });
+        let c = conn(&url, "~zod");
+        assert_eq!(c.sensitive_above("keep/a/b"), Ok(true));
+        assert_eq!(log.lock().unwrap().len(), 3);
+        assert_eq!(c.sensitive_above("open/a"), Ok(false));
+        assert!(c.sensitive_above("gone/a").is_err());
+    }
+
     fn conn(url: &str, ship: &str) -> Conn {
         Conn { url: url.to_owned(), cookie: format!("urbauth-{ship}=0v7.of{}", &ship[1..]) }
     }
@@ -8471,7 +8747,7 @@ mod tests {
         // no key of that version is left out of the test, and only the new ones are new
         let mut new: Vec<&String> = now.as_object().unwrap().keys().filter(|k| was.get(k.as_str()).is_none()).collect();
         new.sort();
-        assert_eq!(new, ["edit_rich", "stops"]);
+        assert_eq!(new, ["ai_model", "ai_no_doc", "edit_rich", "stops"]);
         assert_eq!(p.panes[0].tabs[0].target, "projects/garden/plan");
     }
 
