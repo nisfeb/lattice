@@ -2263,6 +2263,8 @@ pub enum WebPickKind {
 pub struct WebPicked {
     pub kind: WebPickKind,
     pub files: Vec<(String, Vec<u8>)>,
+    /// An upload's files that no page kind holds, not read: name, size and the number `web::put_file` takes.
+    pub held: Vec<(String, u64, usize)>,
 }
 
 /// Result of the asynchronous startup session check on `wasm32`.
@@ -2992,25 +2994,30 @@ pub mod web {
             }
             wasm_bindgen_futures::spawn_local(async move {
                 let mut out = Vec::with_capacity(files.len());
+                let mut held = Vec::new();
                 let mut total_bytes: u64 = 0;
                 for f in files {
                     let sz = f.size().max(0.0) as u64;
-                    if total_bytes.saturating_add(sz) > PICK_MAX_BYTES {
-                        continue;
-                    }
                     let rel = js_sys::Reflect::get(&f, &JsValue::from_str("webkitRelativePath"))
                         .ok()
                         .and_then(|v| v.as_string())
                         .filter(|s| !s.is_empty());
                     let name = rel.unwrap_or_else(|| f.name());
+                    if kind == super::WebPickKind::Upload && crate::upload::file_kind(&name).is_none() {
+                        held.push((name, sz, hold(f)));
+                        continue;
+                    }
+                    if total_bytes.saturating_add(sz) > PICK_MAX_BYTES {
+                        continue;
+                    }
                     if let Ok(ab) = wasm_bindgen_futures::JsFuture::from(f.array_buffer()).await {
                         let bytes = js_sys::Uint8Array::new(&ab).to_vec();
                         total_bytes = total_bytes.saturating_add(bytes.len() as u64);
                         out.push((name, bytes));
                     }
                 }
-                if !out.is_empty() {
-                    PICKED_QUEUE.with(|q| q.borrow_mut().push_back(super::WebPicked { kind, files: out }));
+                if !out.is_empty() || !held.is_empty() {
+                    PICKED_QUEUE.with(|q| q.borrow_mut().push_back(super::WebPicked { kind, files: out, held }));
                     waker();
                 }
             });
@@ -3026,6 +3033,57 @@ pub mod web {
         }
         input.click();
         Ok(())
+    }
+
+    thread_local! {
+        /// Files picked and not read, by number, until `put_file` takes them.
+        // ponytail: one left out of an upload stays here until the tab closes. It is a handle, not the bytes
+        static HELD: RefCell<(usize, HashMap<usize, web_sys::File>)> = RefCell::default();
+    }
+
+    fn hold(f: web_sys::File) -> usize {
+        HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            h.0 += 1;
+            let id = h.0;
+            h.1.insert(id, f);
+            id
+        })
+    }
+
+    /// PUTs a held file to another site with no cookies, straight from the
+    /// disk, and gives the status and the answer. `url` holds a signature,
+    /// so no error repeats it. A redirect is not followed.
+    pub fn put_file(url: &str, headers: &[(&str, &str)], id: usize, timeout_secs: u64) -> Result<(u16, String), String> {
+        if !rune::task::can_wait() {
+            return Err("async fetch requires active task fiber".into());
+        }
+        let file = HELD.with(|h| h.borrow_mut().1.remove(&id)).ok_or("the picked file is gone")?;
+        let win = web_sys::window().ok_or("no browser window")?;
+        let abort_guard = abort_after(&win, i32::try_from(timeout_secs * 1000).unwrap_or(i32::MAX));
+        let bad = |_: JsValue| "the S3 bucket's address is not one a browser can use".to_owned();
+        let init = web_sys::RequestInit::new();
+        init.set_method("PUT");
+        init.set_credentials(web_sys::RequestCredentials::Omit);
+        init.set_redirect(web_sys::RequestRedirect::Error);
+        init.set_signal(abort_guard.as_ref().map(|(c, _)| c.signal()).as_ref());
+        let hdrs = web_sys::Headers::new().map_err(bad)?;
+        for (k, v) in headers {
+            hdrs.set(k, v).map_err(bad)?;
+        }
+        init.set_headers(&hdrs);
+        init.set_body(&file);
+        let req = web_sys::Request::new_with_str_and_init(url, &init).map_err(bad)?;
+        let resp = rune::task::wait(&win.fetch_with_request(&req)).ok_or("async fetch suspended outside fiber")?.map_err(|_| {
+            if abort_guard.as_ref().is_some_and(|(c, _)| c.signal().aborted()) {
+                "the S3 upload took too long"
+            } else {
+                "the S3 bucket could not be reached, or its CORS rules do not allow this site"
+            }
+        })?;
+        let resp: web_sys::Response = resp.dyn_into().map_err(|_| "invalid fetch response")?;
+        let said = resp.text().ok().and_then(|p| rune::task::wait(&p)).and_then(Result::ok).and_then(|t| t.as_string()).unwrap_or_default();
+        Ok((resp.status(), said))
     }
 
     /// Drains any files picked via `pick_files` since the last `poll()`.
@@ -3406,8 +3464,13 @@ pub(crate) fn make_temp_dir(prefix: &str) -> Result<std::path::PathBuf, String> 
     Err("could not create a temporary folder".into())
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 hex digest (used on all platforms including Windows and wasm32).
+/// `sha256` as hex.
 pub fn sha256_hex(data: &[u8]) -> String {
+    sha256(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 digest (used on all platforms including Windows and wasm32).
+pub fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -3460,7 +3523,11 @@ pub fn sha256_hex(data: &[u8]) -> String {
             *slot = slot.wrapping_add(delta);
         }
     }
-    h.iter().map(|v| format!("{v:08x}")).collect()
+    let mut out = [0u8; 32];
+    for (four, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        *four = v.to_be_bytes();
+    }
+    out
 }
 
 /// Writes a file only its owner reads, whole or not at all: beside it first, then moved into place.
@@ -6358,6 +6425,14 @@ impl Conn {
         }
     }
 
+    /// The S3 bucket the ship's `%storage` names, or nothing when it has none set up.
+    pub fn bucket(&self) -> Result<Option<crate::s3::Bucket>, String> {
+        Ok(match (self.scry("storage/credentials")?, self.scry("storage/configuration")?) {
+            (Some(creds), Some(config)) => crate::s3::bucket(&creds, &config),
+            _ => None,
+        })
+    }
+
     /// Writes one entry of lattice's %settings bucket, as the web client's
     /// theme script and Talon write one: a poke on a channel of its own,
     /// the value as text that holds JSON. The channel is let go once the
@@ -7853,6 +7928,51 @@ pub(crate) fn is_json_object(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_upload_sends_a_file_to_the_bucket_and_makes_the_page_that_shows_it() {
+        use crate::upload::{Item, Media, Plan, Source};
+        let (s3, sent) = serve(|r| if r.body == "refuse me" { answer("403 Forbidden", "", b"<Error>AccessDenied</Error>") } else { ok("") });
+        let creds = serde_json::json!({ "storage-update": { "credentials": { "endpoint": s3, "access-key-id": "KEYID", "secret-access-key": "HUSH" } } }).to_string();
+        let config = r#"{"storage-update":{"configuration":{"current-bucket":"bkt","region":"us-east-1"}}}"#;
+        let (url, asked) = serve(move |r| match r.path.as_str() {
+            "/~/scry/storage/credentials.json" => ok(&creds),
+            "/~/scry/storage/configuration.json" => ok(config),
+            p if p.contains("name=there") => answer("409 Conflict", "", b"exists"),
+            p if p.contains("page-save?") => ok(r#"{"rev":4}"#),
+            _ => ok("{}"),
+        });
+        let c = Conn { url, cookie: "urbauth-~zod=mine".into() };
+        let dir = std::env::temp_dir().join(format!("lattice-rune-s3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |rel: &str, name: &str, body: &str| {
+            std::fs::write(dir.join(rel), body).unwrap();
+            Media { rel: rel.into(), name: name.into(), size: body.len() as u64, src: Source::Path(dir.join(rel)) }
+        };
+        let plan = |media| Plan { items: vec![Item { name: "day".into(), kind: "md", body: "hi".into() }], media, skipped: vec![] };
+        let news = std::cell::RefCell::new(Vec::new());
+        let media = vec![file("song.mp3", "song", "la la"), file("no.png", "no", "refuse me"), file("old.png", "there", "x")];
+        let (op, pics) = crate::upload_all(&c, plan(media), |t| news.borrow_mut().push(t)).unwrap();
+        let crate::Op::Uploaded { made, skipped, failed: 0, err: None } = op else { panic!("it was uploaded") };
+        assert_eq!(made.iter().map(|p| (p.name.as_str(), p.rev)).collect::<Vec<_>>(), [("day", 1), ("song", 4)]);
+        assert_eq!(pics, ["song"]);
+        assert_eq!(skipped, ["no.png (the S3 bucket refused it, HTTP 403)", "old.png (it is in the S3 bucket, but its page was not saved: there is a page there already)"]);
+        assert_eq!(news.borrow()[0], "uploading to S3 1/3: song.mp3");
+        let put = sent.lock().unwrap()[0].clone();
+        assert!(put.head.starts_with("PUT /bkt/lattice/") && put.path.contains(".mp3?X-Amz-Algorithm="), "{}", put.head);
+        assert_eq!((put.body.as_str(), put.cookie()), ("la la", ""), "the bucket is not given the ship's session");
+        assert!(put.head.to_lowercase().contains("content-type: audio/mpeg") && !put.head.contains("HUSH"));
+        assert!(made[1].body.starts_with(&format!("# song.mp3\n\n![song.mp3]({s3}/bkt/lattice/")) && !made[1].body.contains("X-Amz"), "{}", made[1].body);
+        assert!(asked.lock().unwrap().iter().any(|a| a.path.contains("name=song") && a.path.contains("new=1")), "it never writes over a page");
+
+        // no storage set up: the pages still go
+        let (url, _) = serve(|r| if r.path.contains("/storage/") { answer("404 Not Found", "", b"") } else { ok("{}") });
+        let (op, pics) = crate::upload_all(&Conn { url, cookie: String::new() }, plan(vec![file("song.mp3", "song", "la la")]), |_| {}).unwrap();
+        let crate::Op::Uploaded { made, skipped, .. } = op else { panic!("it was uploaded") };
+        assert_eq!((made.len(), pics.len()), (1, 0));
+        assert_eq!(skipped, ["song.mp3 (S3 storage is not configured on this ship)"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// One request a stand-in ship was sent.
     #[derive(Clone, Debug)]
