@@ -453,6 +453,7 @@ pub(super) fn view(s: &App, k: &Kit) -> El {
                 .plain()
                 .label("Capture")
                 .placeholder("Write something down")
+                .spellcheck(!s.prefs.no_spell)
                 .text_style(if mobile { k.ty.body } else { k.ty.ui })
                 .on_edit(|s: &mut App| &mut s.jot)
                 .on_submit(|s: &mut App, _| keep(s))

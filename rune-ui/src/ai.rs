@@ -1062,6 +1062,7 @@ pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             TextArea::new(&ai.input)
                 .label("Message AI assistant")
                 .placeholder("Ask about, draft, or edit this document\u{2026}")
+                .spellcheck(!s.prefs.no_spell)
                 .auto_grow(2, 6)
                 .on_edit(|s: &mut App| &mut s.ai.input)
                 .on_submit(|s: &mut App, _| send_input(s))

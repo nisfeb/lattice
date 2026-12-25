@@ -458,6 +458,7 @@ fn thread_row(s: &App, r: &Row, open: bool, busy: bool, k: &Kit) -> El {
                     TextArea::new(&s.comment)
                         .label(format!("Reply on {}", shown.title))
                         .placeholder(format!("Reply on {}", shown.title))
+                        .spellcheck(!s.prefs.no_spell)
                         .width(None)
                         .rows(1)
                         .auto_grow(1, 8)
