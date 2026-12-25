@@ -18063,6 +18063,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     }
                     s.want = None;
                     s.open = Some(p);
+                } else if s.editing && same_open && s.remote.is_none() && s.open.as_ref().is_some_and(|o| page_diverged(o, &p)) {
+                    // saved elsewhere, as by the window that just handed over editing: merged in before anything is typed
+                    s.stale = true;
                 }
             }
             // offline, the page shows as it was kept: that the ship still does not answer is already said
@@ -40545,6 +40548,29 @@ mod tests {
         let mut layer = Vec::new();
         let _ = body(&s, &k, &mut layer);
         merge_pick_view(&s, &k, &mut layer);
+    }
+
+    #[test]
+    fn a_page_handed_over_shows_what_the_other_window_saved() {
+        let mut s = init();
+        browse_sample(&mut s);
+        s.prefs.auto_merge = true;
+        let page = Page { name: "plan".into(), kind: "md".into(), body: "# Plan\n\nAlpha.\n".into(), rev: 1 };
+        s.open = Some(page.clone());
+        s.cache.insert("plan".into(), page.clone());
+        start_edit(&mut s);
+        let fresh = Page { body: "# Plan\n\nAlpha, and more.\n".into(), rev: 2, ..page };
+        s.page_req.request((), move |()| Ok(fresh));
+        let mut tx = Tx::default();
+        for _ in 0..1000 {
+            poll(&mut s, 0.0, &mut tx);
+            if s.open.as_ref().is_some_and(|p| p.rev == 2) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(edited(&s), "# Plan\n\nAlpha, and more.\n", "the editor takes the text that was saved");
+        assert!(!s.stale && s.open.as_ref().is_some_and(|p| p.rev == 2), "the next save goes on top of it");
     }
 
     #[test]
