@@ -29763,29 +29763,29 @@ fn page_diverged(p: &Page, c: &Page) -> bool {
 /// Acquires (or checks) the same-device multi-window local edit lock for the currently edited local page.
 fn edit_lock_acquire(s: &mut App) {
     release_edit_lock(s);
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        if !s.editing || s.memory || s.remote.is_some() || s.anon || s.sample {
-            return;
+    #[cfg(target_arch = "wasm32")]
+    if let Some(waker) = s.global.waker.clone() {
+        api::web::edit_lock_ready(waker);
+    }
+    if !s.editing || s.memory || s.remote.is_some() || s.anon || s.sample {
+        return;
+    }
+    let (Some(c), Some(p)) = (s.conn.as_ref(), s.open.as_ref()) else { return };
+    let Some(dir) = here::lock_dir() else { return };
+    let key = here::lock_key(&c.url, c.ship(), &p.name);
+    let now = api::since_epoch().map_or(0, |d| d.as_secs());
+    s.edit_lock_key = Some(key.clone());
+    match here::lock_poll(&dir, &key, &s.global.client_id, now) {
+        here::LockStatus::Held => s.edit_lock_busy = None,
+        here::LockStatus::Busy { holder, requested } => {
+            s.edit_lock_busy = Some((holder, requested));
         }
-        let (Some(c), Some(p)) = (s.conn.as_ref(), s.open.as_ref()) else { return };
-        let Some(dir) = here::lock_dir() else { return };
-        let key = here::lock_key(&c.url, c.ship(), &p.name);
-        let now = api::since_epoch().map_or(0, |d| d.as_secs());
-        s.edit_lock_key = Some(key.clone());
-        match here::lock_poll(&dir, &key, &s.global.client_id, now) {
-            here::LockStatus::Held => s.edit_lock_busy = None,
-            here::LockStatus::Busy { holder, requested } => {
-                s.edit_lock_busy = Some((holder, requested));
-            }
-            here::LockStatus::GiveRequested(_) => s.edit_lock_busy = None,
-        }
+        here::LockStatus::GiveRequested(_) => s.edit_lock_busy = None,
     }
 }
 
 /// Releases any local same-device edit lock currently held by this window.
 fn release_edit_lock(s: &mut App) {
-    #[cfg(not(target_arch = "wasm32"))]
     if let Some(key) = s.edit_lock_key.take()
         && let Some(dir) = here::lock_dir() {
             here::lock_release(&dir, &key, &s.global.client_id);
@@ -29795,98 +29795,94 @@ fn release_edit_lock(s: &mut App) {
 
 /// Polls the same-device multi-window edit lock every 3 seconds while editing a local page.
 fn sync_edit_lock(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (s, clock, tx);
-        false
+    if !s.editing || s.memory || s.remote.is_some() || s.anon || s.sample || s.conn.is_none() {
+        if s.edit_lock_key.is_some() || s.edit_lock_busy.is_some() {
+            release_edit_lock(s);
+            return true;
+        }
+        return false;
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        if !s.editing || s.memory || s.remote.is_some() || s.anon || s.sample || s.conn.is_none() {
-            if s.edit_lock_key.is_some() || s.edit_lock_busy.is_some() {
-                release_edit_lock(s);
-                return true;
-            }
-            return false;
-        }
-        const LOCK_POLL_EVERY: f64 = 3.0;
-        if s.edit_lock_key.is_none() {
-            edit_lock_acquire(s);
-            s.edit_lock_at = clock + LOCK_POLL_EVERY;
-            tx.wake_after(std::time::Duration::from_secs_f64(LOCK_POLL_EVERY));
-            return s.edit_lock_busy.is_some();
-        }
-        if clock < s.edit_lock_at {
-            return false;
-        }
+    const LOCK_POLL_EVERY: f64 = 3.0;
+    if s.edit_lock_key.is_none() {
+        edit_lock_acquire(s);
         s.edit_lock_at = clock + LOCK_POLL_EVERY;
         tx.wake_after(std::time::Duration::from_secs_f64(LOCK_POLL_EVERY));
-        let Some(key) = s.edit_lock_key.clone() else { return false };
-        let Some(dir) = here::lock_dir() else { return false };
-        let now = api::since_epoch().map_or(0, |d| d.as_secs());
-        let prev = s.edit_lock_busy.clone();
-        match here::lock_poll(&dir, &key, &s.global.client_id, now) {
-            here::LockStatus::Held => {
-                s.edit_lock_busy = None;
-                // If we just received handover from another window, refresh the page so we see
-                // any save that window flushed before yielding the lock.
-                if prev.is_some() {
-                    if let (Some(c), Some(p)) = (s.conn.clone(), s.open.clone()) {
-                        let name = p.name.clone();
-                        s.page_req.request((c, name), |(c, n)| c.page(&n));
-                    }
-                    return true;
+        return s.edit_lock_busy.is_some();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let woken = api::web::edit_lock_changed();
+    #[cfg(not(target_arch = "wasm32"))]
+    let woken = false;
+    if clock < s.edit_lock_at && !woken {
+        return false;
+    }
+    s.edit_lock_at = clock + LOCK_POLL_EVERY;
+    tx.wake_after(std::time::Duration::from_secs_f64(LOCK_POLL_EVERY));
+    let Some(key) = s.edit_lock_key.clone() else { return false };
+    let Some(dir) = here::lock_dir() else { return false };
+    let now = api::since_epoch().map_or(0, |d| d.as_secs());
+    let prev = s.edit_lock_busy.clone();
+    match here::lock_poll(&dir, &key, &s.global.client_id, now) {
+        here::LockStatus::Held => {
+            s.edit_lock_busy = None;
+            // If we just received handover from another window, refresh the page so we see
+            // any save that window flushed before yielding the lock.
+            if prev.is_some() {
+                if let (Some(c), Some(p)) = (s.conn.clone(), s.open.clone()) {
+                    let name = p.name.clone();
+                    s.page_req.request((c, name), |(c, n)| c.page(&n));
                 }
-                false
+                return true;
             }
-            here::LockStatus::Busy { holder, requested } => {
-                s.edit_lock_busy = Some((holder, requested));
-                s.edit_lock_busy != prev
-            }
-            here::LockStatus::GiveRequested(requester) => {
-                // Another window on this device asked to take over. Mirror the web client
-                // (`ui-src/lattice/36-editlock.js:87-92`): never discard unsaved changes that
-                // cannot be saved (stale conflict, remote deletion, offline, or pending move),
-                // and wait for any in-flight save to land before handing over the lock.
-                if let Some(p) = s.open.clone() {
-                    let body = edited(s);
-                    let dirty = body != p.body;
-                    let page_queued = s.queue.contains_key(&p.name) || s.drain_req.is_pending();
-                    if dirty {
-                        if s.stale
-                            || s.remote_deleted.as_deref() == Some(p.name.as_str())
-                            || s.moved_wait.as_deref() == Some(p.name.as_str())
-                            || s.offline.is_some()
-                        {
-                            here::lock_refuse_handover(&dir, &key, &s.global.client_id, now);
-                            s.note = "Another window asked to edit this page; save or resolve your changes first".into();
-                            return true;
-                        }
-                        if !saving(s) && !page_queued {
-                            let base = claim(s, &p);
-                            let mut save_p = p;
-                            save_p.body = body;
-                            queue_save(s, save_p, base, false);
-                            drain(s);
-                        }
-                        // Wait for the save to finish landing before releasing the lock.
-                        s.edit_lock_at = clock + 0.5;
-                        tx.wake_after(std::time::Duration::from_millis(500));
-                        return false;
+            false
+        }
+        here::LockStatus::Busy { holder, requested } => {
+            s.edit_lock_busy = Some((holder, requested));
+            s.edit_lock_busy != prev
+        }
+        here::LockStatus::GiveRequested(requester) => {
+            // Another window on this device asked to take over. Mirror the web client
+            // (`ui-src/lattice/36-editlock.js:87-92`): never discard unsaved changes that
+            // cannot be saved (stale conflict, remote deletion, offline, or pending move),
+            // and wait for any in-flight save to land before handing over the lock.
+            if let Some(p) = s.open.clone() {
+                let body = edited(s);
+                let dirty = body != p.body;
+                let page_queued = s.queue.contains_key(&p.name) || s.drain_req.is_pending();
+                if dirty {
+                    if s.stale
+                        || s.remote_deleted.as_deref() == Some(p.name.as_str())
+                        || s.moved_wait.as_deref() == Some(p.name.as_str())
+                        || s.offline.is_some()
+                    {
+                        here::lock_refuse_handover(&dir, &key, &s.global.client_id, now);
+                        s.note = "Another window asked to edit this page; save or resolve your changes first".into();
+                        return true;
                     }
-                    if saving(s) || page_queued {
-                        s.edit_lock_at = clock + 0.5;
-                        tx.wake_after(std::time::Duration::from_millis(500));
-                        return false;
+                    if !saving(s) && !page_queued {
+                        let base = claim(s, &p);
+                        let mut save_p = p;
+                        save_p.body = body;
+                        queue_save(s, save_p, base, false);
+                        drain(s);
                     }
+                    // Wait for the save to finish landing before releasing the lock.
+                    s.edit_lock_at = clock + 0.5;
+                    tx.wake_after(std::time::Duration::from_millis(500));
+                    return false;
                 }
-                here::lock_handover(&dir, &key, &s.global.client_id, &requester, now);
-                s.edit_lock_key = None;
-                s.edit_lock_busy = None;
-                s.editing = false;
-                s.note = "Page is being edited in another window now".into();
-                true
+                if saving(s) || page_queued {
+                    s.edit_lock_at = clock + 0.5;
+                    tx.wake_after(std::time::Duration::from_millis(500));
+                    return false;
+                }
             }
+            here::lock_handover(&dir, &key, &s.global.client_id, &requester, now);
+            s.edit_lock_key = None;
+            s.edit_lock_busy = None;
+            s.editing = false;
+            s.note = "Page is being edited in another window now".into();
+            true
         }
     }
 }
@@ -31102,8 +31098,7 @@ fn body(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .fill(k.c.layer_01)
                 .child(text(msg).font(k.ty.small).color(k.c.text_base).wrap_anywhere().grow(1.0).min_w(0.0));
             if !*requested {
-                r = r.child(Button::new("Edit here instead").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(|#[cfg_attr(target_arch = "wasm32", allow(unused_variables))] s: &mut App| {
-                    #[cfg(not(target_arch = "wasm32"))]
+                r = r.child(Button::new("Edit here instead").control_size(ControlSize::Small).variant(ButtonVariant::Contrast).on_press(|s: &mut App| {
                     if let (Some(key), Some(dir)) = (s.edit_lock_key.clone(), here::lock_dir()) {
                         let now = api::since_epoch().map_or(0, |d| d.as_secs());
                         match here::lock_ask_takeover(&dir, &key, &s.global.client_id, now) {
