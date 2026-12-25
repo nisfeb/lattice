@@ -292,6 +292,19 @@ fn exercise(mnt: &Path, ship: &Ship) {
     drop(f);
     assert_eq!(ship.body("hello").unwrap(), b"# rewritten\nappended\ntwice\n");
 
+    // nor on the size of a reader still open from before the first of two.
+    // It answers for the file's size between them, with the size it read.
+    let reader = fs::File::open(mnt.join("hello.md")).unwrap();
+    for line in ["three\n", "four\n"] {
+        let mut f = fs::OpenOptions::new().append(true).open(mnt.join("hello.md")).unwrap();
+        f.write_all(line.as_bytes()).unwrap();
+    }
+    drop(reader);
+    assert_eq!(
+        String::from_utf8(ship.body("hello").unwrap()).unwrap(),
+        "# rewritten\nappended\ntwice\nthree\nfour\n"
+    );
+
     // a write past EOF zero-fills the gap rather than dropping bytes
     let mut f = fs::OpenOptions::new().write(true).open(mnt.join("demo/child.gmi")).unwrap();
     f.seek(SeekFrom::Start(14)).unwrap();

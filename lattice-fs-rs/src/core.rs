@@ -168,6 +168,11 @@ pub struct GrubberyFs {
     // failed or skipped), which is when refresh_pending goes false. body()
     // waits on it rather than racing that dump with a page-source of its own.
     swapped: Arc<Condvar>,
+    // Held while deletes of held pages, or a write over one, are on the wire.
+    // The FUSE thread and a background refresh both send those deletes: two
+    // at once sent one twice, and one sent beside a save of the same page
+    // took what was just saved. Always taken before `st`, never under it.
+    releasing: Arc<Mutex<()>>,
     uid: u32,
     gid: u32,
     // where a buffer the ship would not take goes on RELEASE (see recover)
@@ -275,6 +280,7 @@ impl GrubberyFs {
             proj,
             st,
             swapped: Arc::new(Condvar::new()),
+            releasing: Arc::new(Mutex::new(())),
             uid: unsafe { libc::getuid() },
             gid: unsafe { libc::getgid() },
             recovery: default_recovery_dir(),
@@ -331,6 +337,7 @@ impl GrubberyFs {
         let st = self.st.clone();
         let proj = self.proj.clone();
         let swapped = self.swapped.clone();
+        let releasing = self.releasing.clone();
         struct RefreshGuard {
             st: Arc<Mutex<State>>,
             swapped: Arc<Condvar>,
@@ -380,7 +387,7 @@ impl GrubberyFs {
                 Some(Ok(snap)) => {
                     if s.write_gen == start_gen {
                         apply_swap(&mut s, snap);
-                        release_after = has_free_held(&s);
+                        release_after = !free_held(&s).is_empty();
                     }
                 }
                 Some(Err(_)) => {}
@@ -390,7 +397,7 @@ impl GrubberyFs {
             // out wakes a body() that is waiting on this refresh
             swapped.notify_all();
             if release_after {
-                release_held_with(&st, &*proj);
+                release_held_with(&releasing, &st, &*proj);
             }
         });
     }
@@ -662,7 +669,7 @@ impl GrubberyFs {
 
     /// Sends the delete of each held page with nothing under it now.
     fn release_held(&self) {
-        release_held_with(&self.st, &*self.proj);
+        release_held_with(&self.releasing, &self.st, &*self.proj);
     }
 
     /// FS vpath -> (projection rel, kind). Strips the extension; maps a
@@ -812,6 +819,10 @@ impl GrubberyFs {
         // Recreating a held page as empty overwrites the existing ship page
         // (create=false), so seed "\n" here just like page-save create does.
         let payload: &[u8] = if recreate && buf.is_empty() { b"\n" } else { &buf };
+        // a delete of the held page already on the wire lands first, and then
+        // there is no page to write over: this save makes it
+        let _pass = recreate.then(|| self.releasing.lock().unwrap());
+        let new = new || (recreate && !self.st.lock().unwrap().held.contains(&rel));
         match self.save(&rel, &kind, payload, new, base) {
             Ok(rev) => {
                 let mut s = self.st.lock().unwrap();
@@ -977,10 +988,13 @@ impl GrubberyFs {
         dst_path: &str,
         dst_rel: &str,
         dst_kind: &str,
-        dst_exists: bool,
     ) -> Result<(), PErr> {
-        let (v, open_fh, was_held, base) = {
+        // a delete of a held page already on the wire lands before this
+        let _pass = self.releasing.lock().unwrap();
+        let (v, open_fh, was_held, base, dst_exists) = {
             let s = self.st.lock().unwrap();
+            // a held page's file is hidden from the listing, but the page is on the ship
+            let dst_exists = s.vt.contains_key(dst_path) || s.held.contains(dst_rel);
             match s.vt.get(dst_path) {
                 Some(VEntry { kind: VKind::File, node: Some(n) }) if n.readonly => {
                     return Err(PErr::new(libc::EACCES, "rename: destination is read-only"));
@@ -1023,7 +1037,7 @@ impl GrubberyFs {
             } else {
                 None
             };
-            (v, open_fh, was_held, base)
+            (v, open_fh, was_held, base, dst_exists)
         };
         let payload: &[u8] = if was_held && v.is_empty() { b"\n" } else { &v };
         let rev = self
@@ -1103,14 +1117,16 @@ impl Drop for GrubberyFs {
     }
 }
 
-/// True when any held page has nothing left under it and no active writer.
-fn has_free_held(s: &State) -> bool {
-    s.held.iter().any(|rel| {
-        let under = format!("/{rel}/");
-        let has_kids = s.vt.keys().any(|k| k.starts_with(&under) && !s.scratch.contains_key(k));
-        let has_writer = s.handles.values().any(|h| !h.scratch && h.rel == *rel && h.writable);
-        !has_kids && !has_writer
-    })
+/// Whether a held page has nothing left under it and no active writer.
+fn is_free_held(s: &State, rel: &str) -> bool {
+    let under = format!("/{rel}/");
+    s.held.contains(rel)
+        && !s.vt.keys().any(|k| k.starts_with(&under) && !s.scratch.contains_key(k))
+        && !s.handles.values().any(|h| !h.scratch && h.rel == rel && h.writable)
+}
+
+fn free_held(s: &State) -> Vec<String> {
+    s.held.iter().filter(|rel| is_free_held(s, rel)).cloned().collect()
 }
 
 /// Sends the delete of each held page with nothing under it now: on any
@@ -1123,23 +1139,10 @@ fn has_free_held(s: &State) -> bool {
 /// the page-only delete takes everything under a name it deletes. So
 /// the ship is asked what is under the page just before, not the mount's
 /// last listing, and a page with anything under it stays held.
-fn release_held_with(st: &Mutex<State>, proj: &dyn Projection) {
+fn release_held_with(releasing: &Mutex<()>, st: &Mutex<State>, proj: &dyn Projection) {
+    let _pass = releasing.lock().unwrap();
     loop {
-        let free: Vec<String> = {
-            let s = st.lock().unwrap();
-            s.held
-                .iter()
-                .filter(|rel| {
-                    let under = format!("/{rel}/");
-                    let has_kids =
-                        s.vt.keys().any(|k| k.starts_with(&under) && !s.scratch.contains_key(k));
-                    let has_writer =
-                        s.handles.values().any(|h| !h.scratch && h.rel == **rel && h.writable);
-                    !has_kids && !has_writer
-                })
-                .cloned()
-                .collect()
-        };
+        let free = free_held(&st.lock().unwrap());
         if free.is_empty() {
             return;
         }
@@ -1151,15 +1154,23 @@ fn release_held_with(st: &Mutex<State>, proj: &dyn Projection) {
             if on_ship.iter().any(|n| n.rel.starts_with(&under)) {
                 continue;
             }
+            // it may have been written again while the ship was asked
+            if !is_free_held(&st.lock().unwrap(), &rel) {
+                continue;
+            }
             if proj.delete(&rel).is_ok() {
                 let mut s = st.lock().unwrap();
                 s.held.remove(&rel);
                 s.cache_take(&rel);
                 let dir = format!("/{rel}");
-                s.mutated(&dir, false);
-                // its folder went with it, and the page above may be free now
-                s.vt.remove(&dir);
-                s.ghost_dirs.insert(dir, Instant::now());
+                let under = format!("{dir}/");
+                // its folder went with it, and the page above may be free now.
+                // Not when the page is being made again: that file is in it.
+                if !s.vt.keys().any(|k| k.starts_with(&under)) {
+                    s.mutated(&dir, false);
+                    s.vt.remove(&dir);
+                    s.ghost_dirs.insert(dir, Instant::now());
+                }
                 released = true;
             }
         }
@@ -1506,10 +1517,14 @@ pub(crate) fn now_secs() -> i64 {
 // `find` over the HashMap picked one at random, so a reader left open beside
 // a writer made stat flip between the two lengths, and an append could seek
 // to the reader's.
+//
+// A handle that is closed (flushed) with nothing unsaved does not answer.
+// Its RELEASE can come late, after a newer writer's, and its buffer is from
+// before that save, whose size `publish` has put on the node.
 fn open_size(s: &State, rel: &str) -> Option<u64> {
     s.handles
         .iter()
-        .filter(|(_, h)| h.rel == rel)
+        .filter(|(_, h)| h.rel == rel && (h.dirty || !h.flushed))
         .max_by_key(|(&fh, h)| (h.dirty, h.writable && !h.flushed, fh))
         .map(|(_, h)| h.buf.len() as u64)
 }
@@ -1991,6 +2006,10 @@ impl GrubberyFs {
         // POSIX: a non-empty directory is ENOTEMPTY. Without this, rmdir of a
         // populated lattice folder would pass straight to page-del and take the
         // whole subtree with it (rm -r still works because it empties, then rmdirs).
+        //
+        // A background pass may be sending the delete of this folder's page.
+        // Wait for it, and the check below finds the folder gone.
+        let pass = self.releasing.lock().unwrap();
         {
             let mut s = self.st.lock().unwrap();
             let prefix = format!("{path}/");
@@ -2008,6 +2027,7 @@ impl GrubberyFs {
                 s.vt.remove(&path);
                 s.to_ino.remove(&path);
                 drop(s);
+                drop(pass);
                 self.release_held();
                 return Ok(());
             }
@@ -2023,6 +2043,7 @@ impl GrubberyFs {
             s.held.remove(&rel);
             s.ghost_dirs.remove(&path);
         }
+        drop(pass);
         self.release_held();
         Ok(())
     }
@@ -2082,13 +2103,11 @@ impl GrubberyFs {
         if refuse_as_scratch(newname, |ext| self.proj.kind_for_ext(ext)) {
             return Err(libc::EINVAL);
         }
-        let (src_rel, dst_rel, dst_kind, dst_exists) = {
+        let (src_rel, dst_rel, dst_kind) = {
             let s = self.st.lock().unwrap();
             let (src_rel, _) = self.rel_kind_of(&s, &src_path);
             let (dst_rel, dst_kind) = self.rel_kind_of(&s, &dst_path);
-            // a held page's file is hidden from the listing, but the page is on the ship
-            let dst_exists = s.vt.contains_key(&dst_path) || s.held.contains(&dst_rel);
-            (src_rel, dst_rel, dst_kind, dst_exists)
+            (src_rel, dst_rel, dst_kind)
         };
         // Any rename touching a scratch name must never delete/clobber the page it
         // shadows. Handle the editor patterns explicitly: each arm owns both its
@@ -2115,7 +2134,7 @@ impl GrubberyFs {
                     Ok(())
                 }
                 EditorMove::Promote => {
-                    self.promote(&src_path, &dst_path, &dst_rel, &dst_kind, dst_exists)
+                    self.promote(&src_path, &dst_path, &dst_rel, &dst_kind)
                 }
                 EditorMove::Backup => self.backup(&src_path, &dst_path, &src_rel),
             };
@@ -2568,16 +2587,23 @@ impl Filesystem for GrubberyFs {
         offset: u64,
         data: &[u8],
         _write_flags: WriteFlags,
-        _flags: OpenFlags,
+        flags: OpenFlags,
         _lock: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
         let mut s = self.st.lock().unwrap();
         match s.handles.get_mut(&fh.0) {
-            Some(h) => match write_buf(h, offset, data) {
-                Ok(()) => reply.written(data.len() as u32),
-                Err(e) => reply.error(err(e)),
-            },
+            Some(h) => {
+                // The kernel works an append's offset out from the size it
+                // last saw, which a save or an edit elsewhere can outdate.
+                // The end of the buffer is what O_APPEND means.
+                let append = flags.0 & libc::O_APPEND != 0;
+                let at = if append { h.buf.len() as u64 } else { offset };
+                match write_buf(h, at, data) {
+                    Ok(()) => reply.written(data.len() as u32),
+                    Err(e) => reply.error(err(e)),
+                }
+            }
             None => reply.error(err(libc::EBADF)),
         }
     }
@@ -3083,6 +3109,10 @@ mod tests {
         during_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         // runs once inside the next read_at(), while body_at holds no lock.
         during_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        // the same inside the next list(), and inside the next delete()
+        // before it takes effect.
+        during_list: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        during_delete: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         // make dump() panic once (to test the refresh_pending Drop guard).
         panic_dump: AtomicBool,
         // rels for which needs_read_for_write() returns true (simulating links).
@@ -3127,7 +3157,12 @@ mod tests {
             "~test".into()
         }
         fn list(&self) -> Result<Vec<Node>, PErr> {
-            Ok(self.nodes.lock().unwrap().clone())
+            let nodes = self.nodes.lock().unwrap().clone();
+            let hook = self.during_list.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+            Ok(nodes)
         }
         fn read(&self, rel: &str) -> Result<Vec<u8>, PErr> {
             self.reads.fetch_add(1, Ordering::SeqCst);
@@ -3273,6 +3308,10 @@ mod tests {
         }
         fn delete(&self, rel: &str) -> Result<(), PErr> {
             self.log.lock().unwrap().push(format!("delete {rel}"));
+            let hook = self.during_delete.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
             if self.page_only_del.load(Ordering::SeqCst) {
                 let under = format!("{rel}/");
                 let mut nodes = self.nodes.lock().unwrap();
@@ -3574,7 +3613,7 @@ mod tests {
         assert!(fs.st.lock().unwrap().vt_ts.is_some(), "warm");
         fs.st.lock().unwrap().scratch.insert("/.note.md.swp".into(), b"stale".to_vec());
         f.moved_write.store(true, Ordering::SeqCst);
-        let e = fs.promote("/.note.md.swp", "/note.md", "note", "md", true).unwrap_err();
+        let e = fs.promote("/.note.md.swp", "/note.md", "note", "md").unwrap_err();
         assert_eq!(e.errno, libc::ENOENT, "the writer is told the file is gone");
         let s = fs.st.lock().unwrap();
         assert!(s.vt_ts.is_none(), "the stale listing must go");
@@ -3591,7 +3630,7 @@ mod tests {
         fs.st.lock().unwrap().scratch.insert("/.note.md.swp".into(), b"new body".to_vec());
 
         f.fail_write.store(true, Ordering::SeqCst);
-        let e = fs.promote("/.note.md.swp", "/note.md", "note", "md", true).unwrap_err();
+        let e = fs.promote("/.note.md.swp", "/note.md", "note", "md").unwrap_err();
         assert_eq!(e.errno, libc::EIO, "the ship's error reaches the editor");
         {
             let s = fs.st.lock().unwrap();
@@ -3601,7 +3640,7 @@ mod tests {
 
         // the editor retries, the ship takes it, and only now the temp goes
         f.fail_write.store(false, Ordering::SeqCst);
-        fs.promote("/.note.md.swp", "/note.md", "note", "md", true).unwrap();
+        fs.promote("/.note.md.swp", "/note.md", "note", "md").unwrap();
         assert_eq!(f.log(), vec!["write note md new body new=false"]);
         let s = fs.st.lock().unwrap();
         assert!(!s.scratch.contains_key("/.note.md.swp"));
@@ -3609,7 +3648,7 @@ mod tests {
         drop(s);
 
         // a temp that does not exist is ENOENT, not an empty page on the ship
-        let e = fs.promote("/.gone.md.swp", "/gone.md", "gone", "md", false).unwrap_err();
+        let e = fs.promote("/.gone.md.swp", "/gone.md", "gone", "md").unwrap_err();
         assert_eq!(e.errno, libc::ENOENT);
         assert_eq!(f.log().len(), 1, "a missing temp must not write anything");
     }
@@ -4182,6 +4221,97 @@ mod tests {
         assert_eq!(open_size(&s, "c"), None, "no open handle: fall back to the vtree size");
     }
 
+    #[test]
+    fn a_closed_handle_not_yet_released_does_not_answer_for_the_size() {
+        // RELEASE is async and can come out of order: the newest handle goes
+        // while an older one that is closed too stays a moment longer. Its
+        // buffer is from before the save, and an append seeked to its end.
+        let mut s = bare_state();
+        let mut reader = handle("a", "md", &[0; 8], false, false);
+        reader.writable = false;
+        reader.flushed = true;
+        s.handles.insert(1, reader);
+        let mut writer = handle("a", "md", &[0; 12], false, false);
+        writer.flushed = true;
+        s.handles.insert(2, writer);
+        assert_eq!(open_size(&s, "a"), None, "both are closed: the published size is the answer");
+        // one whose save failed still holds the only copy
+        s.handles.get_mut(&2).unwrap().dirty = true;
+        assert_eq!(open_size(&s, "a"), Some(12));
+    }
+
+    /// `demo` held with nothing under it: what a release pass acts on.
+    fn free_held() -> (Arc<Fake>, Arc<GrubberyFs>) {
+        let f = Fake::new(vec![page("demo", "md", 1), page("demo/kid", "md", 1)], &[("demo", "p"), ("demo/kid", "k")]);
+        let fs = Arc::new(warm_fs(f.clone()));
+        let ino = ino_of(&fs, "/demo");
+        fs.unlink_in(ino, "demo.md").unwrap();
+        f.nodes.lock().unwrap().retain(|n| n.rel != "demo/kid");
+        fs.st.lock().unwrap().vt.remove("/demo/kid.md");
+        (f, fs)
+    }
+
+    /// Runs `op` on a second thread and gives it time to finish. It must be
+    /// able to block: the caller is inside a pass, and `op` may wait for it.
+    fn beside(
+        fs: &Arc<GrubberyFs>,
+        op: impl FnOnce(&GrubberyFs) + Send + 'static,
+    ) -> (Box<dyn FnOnce() + Send>, std::sync::mpsc::Receiver<()>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fs = fs.clone();
+        let hook = Box::new(move || {
+            std::thread::spawn(move || {
+                op(&fs);
+                let _ = tx.send(());
+            });
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        (hook, rx)
+    }
+
+    #[test]
+    fn two_passes_at_once_send_a_held_pages_delete_once() {
+        // the FUSE thread and a background refresh both release held pages
+        let (f, fs) = free_held();
+        let (hook, done) = beside(&fs, |fs| fs.release_held());
+        *f.during_list.lock().unwrap() = Some(hook);
+        fs.release_held();
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(f.log(), ["delete demo"]);
+    }
+
+    #[test]
+    fn an_rmdir_beside_a_pass_does_not_send_the_delete_again() {
+        let (f, fs) = free_held();
+        let (hook, done) = beside(&fs, |fs| fs.rmdir_in(1, "demo").unwrap());
+        *f.during_delete.lock().unwrap() = Some(hook);
+        fs.release_held();
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(f.log(), ["delete demo"]);
+    }
+
+    #[test]
+    fn a_page_written_again_beside_a_pass_is_not_deleted() {
+        for in_delete in [false, true] {
+            let (f, fs) = free_held();
+            let ino = ino_of(&fs, "/demo");
+            let (hook, done) = beside(&fs, move |fs| {
+                let (_, _, fh) = fs.create_in(ino, "demo.md").unwrap();
+                write_through(fs, fh, b"again");
+                fs.release_fh(fh).unwrap();
+            });
+            *(if in_delete { &f.during_delete } else { &f.during_list }).lock().unwrap() = Some(hook);
+            fs.release_held();
+            done.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                f.bodies.lock().unwrap().get("demo").map(Vec::as_slice),
+                Some(&b"again"[..]),
+                "in_delete={in_delete}: {:?}",
+                f.log()
+            );
+        }
+    }
+
     // ---------- truncate, release and the writer's base ----------
 
     fn ino_of(fs: &GrubberyFs, path: &str) -> u64 {
@@ -4618,13 +4748,13 @@ mod tests {
 
         // Read-only target is refused with EACCES and temp stays intact.
         fs.st.lock().unwrap().scratch.insert("/.idx.tmp".into(), b"hack".to_vec());
-        let e = fs.promote("/.idx.tmp", "/idx.md", "idx", "md", true).unwrap_err();
+        let e = fs.promote("/.idx.tmp", "/idx.md", "idx", "md").unwrap_err();
         assert_eq!(e.errno, libc::EACCES);
         assert_eq!(fs.st.lock().unwrap().scratch["/.idx.tmp"], b"hack");
 
         // Directory target is refused with EISDIR.
         fs.st.lock().unwrap().scratch.insert("/.dir.tmp".into(), b"x".to_vec());
-        let e = fs.promote("/.dir.tmp", "/folder", "folder", "hoon", true).unwrap_err();
+        let e = fs.promote("/.dir.tmp", "/folder", "folder", "hoon").unwrap_err();
         assert_eq!(e.errno, libc::EISDIR);
         assert!(f.log().is_empty());
 
@@ -4642,7 +4772,7 @@ mod tests {
         // If the page moved remotely to rev 3, another atomic save claiming rev 2 conflicts (EEXIST).
         f.edit("note", "remote edit");
         fs.st.lock().unwrap().scratch.insert("/.note.md.tmp".into(), b"stale atomic".to_vec());
-        let e = fs.promote("/.note.md.tmp", "/note.md", "note", "md", true).unwrap_err();
+        let e = fs.promote("/.note.md.tmp", "/note.md", "note", "md").unwrap_err();
         assert_eq!(e.errno, libc::EEXIST);
         assert_eq!(ship_body(&f, "note"), b"remote edit");
     }
