@@ -144,7 +144,7 @@
     (expect-eq !>(|) !>((should-auto-install & | | `'1.0.60' '1.0.61' | &)))
     ::  already busy -> do not double-start
     (expect-eq !>(|) !>((should-auto-install & | & ~ '1.0.61' | |)))
-    ::  prior error -> wait for manual retry or reload
+    ::  this pin failed before (+held-by-error) -> wait for the owner
     (expect-eq !>(|) !>((should-auto-install & | | ~ '1.0.61' & |)))
     ::  already at pinned version -> no-op
     (expect-eq !>(|) !>((should-auto-install & | | `'1.0.61' '1.0.61' | |)))
@@ -154,6 +154,23 @@
     (expect-eq !>(|) !>((should-auto-install & & | `'1.0.62-dev' '1.0.61' | |)))
     ::  installed with empty pin -> stay installed
     (expect-eq !>(|) !>((should-auto-install & | | `'1.0.61' '' | |)))
+  ==
+++  test-held-by-error
+  =/  st
+    |=  kv=(list [@t json])
+    ^-  (unit json)
+    `(pairs:enjs:format kv)
+  ;:  weld
+    ::  nothing recorded, or no error -> not held
+    (expect-eq !>(|) !>((held-by-error ~ '1.0.61')))
+    (expect-eq !>(|) !>((held-by-error (st ~[['tried' s+'1.0.61']]) '1.0.61')))
+    (expect-eq !>(|) !>((held-by-error (st ~[['tried' s+'1.0.61'] ['error' ~]]) '1.0.61')))
+    ::  the pin that failed is not tried again
+    (expect-eq !>(&) !>((held-by-error (st ~[['tried' s+'1.0.61'] ['error' s+'timed out']]) '1.0.61')))
+    ::  a new release is
+    (expect-eq !>(|) !>((held-by-error (st ~[['tried' s+'1.0.60'] ['error' s+'timed out']]) '1.0.61')))
+    ::  and so is an error from before the pin was kept
+    (expect-eq !>(|) !>((held-by-error (st ~[['error' s+'timed out']]) '1.0.61')))
   ==
 ++  test-status-json-off
   =/  j=json  (status-json '1.0.61' 100 ~ ~ ~ | & | &)
