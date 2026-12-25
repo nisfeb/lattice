@@ -16709,8 +16709,8 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         if let Some(waker) = s.global.waker.clone() {
             api::web::edge_swipe_ready(waker);
         }
-        if let Some(from_left) = api::web::edge_swiped() {
-            changed |= edge_swipe(s, from_left);
+        if let Some(rightward) = api::web::edge_swiped() {
+            changed |= edge_swipe(s, rightward);
         }
     }
     changed |= sync_draft(s);
@@ -34572,20 +34572,13 @@ fn inspector_relevant(s: &App) -> bool {
     (page_shown(s) || (s.pane == Some(rpane::Tab::Ai) && s.conn.is_some())) && s.know_tidy.is_none()
 }
 
-/// The drawer a swipe in from the left or right side of a phone would open now, as on the web.
-/// Not at login, over a dialog or another drawer, nor while text is selected. Nor in an editor, a sheet or
-/// a map, where a sideways drag scrolls the toolbar or moves the map.
+/// Whether a dialog, a menu or selected text is in the way of a swipe.
 #[cfg(any(target_arch = "wasm32", test))]
-fn edge_drawer(s: &App, from_left: bool) -> Option<MobileDrawer> {
+fn swipe_blocked(s: &App) -> bool {
     let selecting = |e: &TextEdit| e.focused && !e.selected().is_empty();
-    if !is_mobile_width(s.global.viewport_w)
+    !is_mobile_width(s.global.viewport_w)
         || (s.conn.is_none() && !s.sample)
         || s.adding
-        || s.global.mobile_drawer.is_some()
-        || s.editing
-        || s.writer.as_ref().is_some_and(|v| v.focused_edit().is_some())
-        || s.sheet.is_some()
-        || s.map.is_some()
         || s.seek.is_some()
         || s.prompt.is_some()
         || s.tmpl.is_some()
@@ -34598,6 +34591,19 @@ fn edge_drawer(s: &App, from_left: bool) -> Option<MobileDrawer> {
         || s.tab_menu.is_some()
         || selecting(&s.comment)
         || selecting(&s.ai.input)
+}
+
+/// The drawer a swipe in from the left or right side of a phone would open now, as on the web.
+/// Not at login, over a dialog or another drawer, nor while text is selected. Nor in an editor, a sheet or
+/// a map, where a sideways drag scrolls the toolbar or moves the map.
+#[cfg(any(target_arch = "wasm32", test))]
+fn edge_drawer(s: &App, from_left: bool) -> Option<MobileDrawer> {
+    if swipe_blocked(s)
+        || s.global.mobile_drawer.is_some()
+        || s.editing
+        || s.writer.as_ref().is_some_and(|v| v.focused_edit().is_some())
+        || s.sheet.is_some()
+        || s.map.is_some()
     {
         return None;
     }
@@ -34608,14 +34614,32 @@ fn edge_drawer(s: &App, from_left: bool) -> Option<MobileDrawer> {
     }
 }
 
-/// Opens the drawer of the side swiped in from, and says whether there was one to open.
+/// Whether a sideways swipe that starts anywhere is about the open drawer, and not about the row under the finger.
 #[cfg(any(target_arch = "wasm32", test))]
-fn edge_swipe(s: &mut App, from_left: bool) -> bool {
-    let Some(drawer) = edge_drawer(s, from_left) else {
+fn swipe_on_drawer(s: &App) -> bool {
+    let drawn = match s.global.mobile_drawer {
+        Some(MobileDrawer::Left) => true,
+        Some(MobileDrawer::Right) => inspector_relevant(s),
+        _ => false,
+    };
+    drawn && !swipe_blocked(s)
+}
+
+/// Opens the drawer of the side swiped in from, or shuts the open one swiped back out.
+/// Says whether either happened: a swipe further in does nothing.
+#[cfg(any(target_arch = "wasm32", test))]
+fn edge_swipe(s: &mut App, rightward: bool) -> bool {
+    let out = if rightward { MobileDrawer::Right } else { MobileDrawer::Left };
+    if swipe_on_drawer(s) && s.global.mobile_drawer == Some(out) {
+        s.mark_menu = None;
+        s.global.mobile_drawer = None;
+        return true;
+    }
+    let Some(drawer) = edge_drawer(s, rightward) else {
         return false;
     };
     s.global.mobile_drawer = Some(drawer);
-    if from_left {
+    if rightward {
         s.mark_menu = None;
     } else {
         load_pane(s);
@@ -35627,7 +35651,10 @@ const EDIT_ROW: f32 = 640.0;
 
 fn view(s: &App, cx: &mut Cx<App>) -> El {
     #[cfg(target_arch = "wasm32")]
-    api::web::edge_swipe_sides(edge_drawer(s, true).is_some(), edge_drawer(s, false).is_some());
+    {
+        let way = |rightward| if swipe_on_drawer(s) { api::web::Swipe::Anywhere } else if edge_drawer(s, rightward).is_some() { api::web::Swipe::Edge } else { api::web::Swipe::Off };
+        api::web::edge_swipe_sides(way(true), way(false));
+    }
     #[cfg(any(target_os = "linux", test))]
     if s.global.in_front {
         s.global.primary.observe_edit(focused_edit_state(s), s.global.waker.as_ref());
@@ -46247,7 +46274,7 @@ mod tests {
         let mut s = phone();
         assert!(edge_swipe(&mut s, true));
         assert_eq!(s.global.mobile_drawer, Some(MobileDrawer::Left));
-        assert!(!edge_swipe(&mut s, false), "a drawer is open");
+        assert!(!edge_swipe(&mut s, true), "a drawer is open");
         assert_eq!(s.global.mobile_drawer, Some(MobileDrawer::Left));
         let mut s = phone();
         assert!(edge_swipe(&mut s, false));
@@ -46273,6 +46300,42 @@ mod tests {
         s.open = None;
         assert!(!edge_swipe(&mut s, false) && s.global.mobile_drawer.is_none());
         assert!(edge_swipe(&mut s, true));
+    }
+
+    #[test]
+    fn a_swipe_back_out_shuts_the_open_drawer() {
+        for (drawer, out) in [(MobileDrawer::Left, false), (MobileDrawer::Right, true)] {
+            let open = || {
+                let mut s = sample("welcome");
+                s.global.viewport_w = 390.0;
+                s.global.mobile_drawer = Some(drawer);
+                s
+            };
+            let mut s = open();
+            assert!(swipe_on_drawer(&s), "either way is taken from the row under the finger");
+            assert!(!edge_swipe(&mut s, !out) && s.global.mobile_drawer == Some(drawer), "a swipe further in does nothing");
+            assert!(edge_swipe(&mut s, out) && s.global.mobile_drawer.is_none(), "{drawer:?}");
+            // the editor is under the drawer, so it is not in the way
+            let mut s = open();
+            s.editing = true;
+            assert!(edge_swipe(&mut s, out) && s.global.mobile_drawer.is_none(), "{drawer:?} over the editor");
+            // a dialog is over it
+            let mut s = open();
+            s.prompt = Some(Prompt::NewFolder(TextEdit::new("")));
+            assert!(!swipe_on_drawer(&s) && !edge_swipe(&mut s, out) && s.global.mobile_drawer == Some(drawer), "{drawer:?} under a dialog");
+        }
+        // the right pane is not drawn while the page tidy is open
+        let mut s = sample("welcome");
+        s.global.viewport_w = 390.0;
+        s.global.mobile_drawer = Some(MobileDrawer::Right);
+        s.know_tidy = Some(Default::default());
+        assert!(!swipe_on_drawer(&s), "a pane that is not drawn takes no swipe");
+        // the sheet from the bottom has no side
+        let mut s = sample("welcome");
+        s.global.viewport_w = 390.0;
+        s.global.mobile_drawer = Some(MobileDrawer::More);
+        assert!(!swipe_on_drawer(&s) && !edge_swipe(&mut s, true) && !edge_swipe(&mut s, false));
+        assert_eq!(s.global.mobile_drawer, Some(MobileDrawer::More));
     }
 
     #[test]
