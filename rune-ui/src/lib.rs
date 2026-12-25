@@ -6,6 +6,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod accounts;
+mod ai;
 mod anon;
 mod api;
 mod away;
@@ -1006,6 +1007,8 @@ enum Prompt {
     TitleUrb(String),
     /// Approving an edit ask for a sensitive memory or page requires explicit confirmation.
     AskApproveSens(api::Ask, u32),
+    /// What the AI chat asks before it sends a document or changes one.
+    Ai(ai::Ask),
 }
 
 /// Friendly error banner shown near the document when a save fails (keeping raw details behind "Details").
@@ -2152,6 +2155,8 @@ struct ShipSession {
     tex_why: Option<(String, u64, String)>,
     comments: Vec<Comment>,
     comments_req: Latest<Result<(Vec<Comment>, u64), String>>,
+    /// The AI chat of this ship.
+    ai: ai::Chat,
     comments_on: HashMap<String, bool>,
     comments_on_req: Latest<Result<(String, bool), String>>,
     comment: TextEdit,
@@ -2780,6 +2785,7 @@ impl Default for ShipSession {
             tex_why: None,
             comments: Vec::new(),
             comments_req: Latest::default(),
+            ai: ai::Chat::default(),
             comments_on: HashMap::new(),
             comments_on_req: Latest::default(),
             comment: TextEdit::new(""),
@@ -3150,6 +3156,7 @@ impl ShipSession {
         self.tex_req.cancel();
         self.tex_preview_req.cancel();
         self.comments_req.cancel();
+        self.ai.cancel();
         self.comments_on_req.cancel();
         self.thread_req.cancel();
         self.comment_req.cancel();
@@ -4434,6 +4441,9 @@ fn confirm(s: &mut App) {
         Some(p) => p,
         None => return,
     };
+    if let Prompt::Ai(ask) = p {
+        return ai::confirmed(s, ask);
+    }
     if let Prompt::TitleUrb(url) = &p {
         open_browser_tab(s, Some(url.clone()));
         return;
@@ -6010,6 +6020,7 @@ fn setup_session(s: &mut App, waker: Waker) {
     s.sens_req.set_waker(waker.clone());
     s.kshare_req.set_waker(waker.clone());
     s.comments_req.set_waker(waker.clone());
+    s.ai.set_waker(&waker);
     s.comments_on_req.set_waker(waker.clone());
     s.held_req.set_waker(waker.clone());
     s.notices_req.set_waker(waker.clone());
@@ -7505,6 +7516,7 @@ fn writer_key_with(s: &mut App, ev: &KeyEvent, _tx: Option<&mut Tx>) -> bool {
         || s.query.focused
         || s.squery.focused
         || s.comment.focused
+        || s.ai.input.focused
         || s.jot.focused
         || s.grant_to.focused
         || s.accent_hex.focused
@@ -9907,6 +9919,7 @@ fn sheet_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         || s.squery.focused
         || s.marks_q.focused
         || s.comment.focused
+        || s.ai.input.focused
         || s.jot.focused
         || s.grant_to.focused
         || s.urb.focused
@@ -14319,6 +14332,7 @@ fn pane_has(s: &App, tab: rpane::Tab) -> bool {
     let far = s.remote.is_some();
     match tab {
         Tab::Page => true,
+        Tab::Ai => s.conn.is_some(),
         Tab::Contents => s.open.is_some() && !s.remote.as_ref().is_some_and(Shared::know),
         Tab::Links => s.open.is_some() && !far,
         Tab::Comments => s.open.is_some() && (thread_here(s).is_some() || (!far && !s.memory)),
@@ -14381,8 +14395,8 @@ fn pane_tab(s: &mut App, tab: rpane::Tab) {
         s.inspector.set_open(true);
         s.prefs.right_open = Some(true);
     }
-    // the tab in front pressed again leaves the version on screen
-    if pane_now(s) != tab {
+    // the tab in front pressed again leaves the version on screen, and the chat can be asked about it
+    if pane_now(s) != tab && tab != rpane::Tab::Ai {
         s.old = None;
     }
     s.pane = Some(tab);
@@ -14803,12 +14817,12 @@ fn pane_count(s: &App, tab: rpane::Tab) -> Option<usize> {
 }
 
 /// The right pane: its tabs by name, then what the one in front shows.
-fn right_pane(s: &App, k: &Kit) -> El {
+fn right_pane(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &k.c;
     let mobile = is_mobile_width(s.global.viewport_w);
     let now = pane_now(s);
-    let mut tabs = row().key("rtabs").role("tablist").label("Right pane").w_full().gap(2.0).px(8.0).py(6.0).border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak);
-    for (what, key, name) in rpane::TABS.iter().copied().filter(|t| pane_has(s, t.0)) {
+    let mut tabs = row().key("rtabs").role("tablist").label("Right pane").w_full().gap(1.0).px(6.0).py(6.0).border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak);
+    for (what, key, name) in rpane::TABS.iter().copied().filter(|t| pane_has(s, t.0) && (t.0 == rpane::Tab::Ai || page_shown(s))) {
         let active = what == now;
         let count = pane_count(s, what);
         let mut tab = row()
@@ -14816,7 +14830,7 @@ fn right_pane(s: &App, k: &Kit) -> El {
             .role("tab")
             .label(count.map_or_else(|| name.to_owned(), |n| format!("{name}, {n}")))
             .h(if mobile { 40.0 } else { 28.0 })
-            .px(if mobile { 10.0 } else { 7.0 })
+            .px(if mobile { 10.0 } else { 5.0 })
             .gap(4.0)
             .center()
             .radius(k.radius.sm)
@@ -14832,6 +14846,7 @@ fn right_pane(s: &App, k: &Kit) -> El {
         rpane::Tab::Contents => outline_view(s, k),
         rpane::Tab::Links => links_view(s, k),
         rpane::Tab::Comments => comments_view(s, k),
+        rpane::Tab::Ai => ai::view(s, k, layer),
     };
     col().key("rpane").w_full().h_full().min_h(0.0).child(tabs).child(col().w_full().grow(1.0).min_h(0.0).child(body))
 }
@@ -15052,11 +15067,8 @@ fn vim_buf(e: &TextEdit) -> vim::Buf {
     vim::Buf { text: e.text.chars().collect(), a: char_at(&e.text, a), b: char_at(&e.text, b) }
 }
 
-/// Puts what vim made of the text into the editor: the part that changed
-/// goes in as one typed edit, so the editor's own undo takes it back,
-/// and the selection is set where vim left it.
-fn vim_put(e: &mut TextEdit, b: &vim::Buf) {
-    let new: String = b.text.iter().collect();
+/// Makes `new` the editor's text: the part that changed goes in as one typed edit, so the editor's own undo takes it back.
+fn replace_text(e: &mut TextEdit, new: &str) {
     if new != e.text {
         let pre = e.text.bytes().zip(new.bytes()).take_while(|(x, y)| x == y).count();
         // back to a character's start in both
@@ -15068,6 +15080,11 @@ fn vim_put(e: &mut TextEdit, b: &vim::Buf) {
         e.break_history_group();
         e.insert(&new[pre..new.len() - suf]);
     }
+}
+
+/// Puts what vim made of the text into the editor, with the selection where vim left it.
+fn vim_put(e: &mut TextEdit, b: &vim::Buf) {
+    replace_text(e, &b.text.iter().collect::<String>());
     (e.anchor, e.focus) = (byte_at(&e.text, b.a), byte_at(&e.text, b.b));
 }
 
@@ -16500,6 +16517,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     // a formula was set since the last look: the pages that drew its source build again (`math::version`)
     let mut changed = s.global.math.changed();
+    changed |= ai::poll(s);
     s.map_clock = clock;
     // a day with no page is in front only while the journal is
     if s.day.is_some() && s.folder.as_deref() != Some("journal") {
@@ -24274,6 +24292,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("find", "Find in this page"),
     ("links", "Links"),
     ("comments", "Comments on this page"),
+    ("aichat", "AI chat"),
     ("history", "History"),
     ("inbox", "Inbox"),
     ("shared", "Shared with me"),
@@ -24332,6 +24351,7 @@ fn usable(s: &App, id: &str) -> bool {
         "share" => own,
         "rename" | "links" | "history" => own,
         "comments" => own && !s.memory,
+        "aichat" => s.conn.is_some() && s.know_tidy.is_none(),
         "find" => page && find_where(s) != FindIn::Nothing,
         "reload" | "map-token" | "explorer" | "open-grub" => s.conn.is_some(),
         "half" => s.prefs.show_know || s.memory || !s.other.1.is_empty(),
@@ -24490,6 +24510,7 @@ fn run_command(s: &mut App, id: &str, tx: &mut Tx) {
         }
         "links" => show_pane(s, rpane::Tab::Links),
         "comments" => show_pane(s, rpane::Tab::Comments),
+        "aichat" => ai::toggle(s, tx),
         "history" => show_pane(s, rpane::Tab::Page),
         "inbox" => go_inbox(s),
         "shared" => go_shared(s),
@@ -24539,6 +24560,7 @@ fn command_shortcut(id: &str) -> Option<&'static str> {
         "open" => Some("Ctrl+O"),
         "new" => Some("Ctrl+N"),
         "search" => Some("Ctrl+Shift+F"),
+        "aichat" => Some("Ctrl+Shift+A"),
         "edit" => Some("Ctrl+E"),
         "find" => Some("Ctrl+F"),
         "tab" => Some("Ctrl+T"),
@@ -24782,6 +24804,24 @@ fn feature_field(s: &mut App, i: usize) -> &mut TextEdit {
     }
 }
 
+/// Whether the open prompt is one the AI chat asked.
+fn chat_asked(s: &App) -> bool {
+    matches!(&s.prompt, Some(Prompt::Ai(_)))
+}
+
+/// Gives the keys back once a prompt is answered: to the chat's message when it was the `chat` that asked, and else to the editor.
+fn after_prompt(s: &App, chat: bool, tx: &mut Tx) {
+    if s.prompt.is_some() {
+        return;
+    }
+    if chat {
+        // not the document: what is typed next would go into it
+        tx.focus_when_shown(ai::FIELD, false);
+    } else if s.editing {
+        tx.focus_when_shown(live::field(s), false);
+    }
+}
+
 fn prompt_view(s: &App, k: &Kit, band: f32, layer: &mut Vec<El>) {
     let Some(p) = &s.prompt else { return };
     if let Prompt::New(n) = p {
@@ -24795,7 +24835,7 @@ fn prompt_view(s: &App, k: &Kit, band: f32, layer: &mut Vec<El>) {
         inp
             .on_edit(|s: &mut App| match s.prompt.as_mut().expect("a prompt is open") {
                 Prompt::ShipLabel(_, t) | Prompt::Kind(t) | Prompt::RenameSheet(_, t) | Prompt::WriterLink(t, _) | Prompt::Rename(_, t) | Prompt::Link(t) | Prompt::Ask(_, t) | Prompt::Duplicate(_, t) | Prompt::SendShip { name: t, .. } | Prompt::Token(t) | Prompt::Param(_, _, t) | Prompt::Tag(t) | Prompt::ForumTags(t) | Prompt::MarkMove(_, t) | Prompt::LinkIn(_, t) | Prompt::NewFolder(t) | Prompt::OpenGrub(t) | Prompt::SkillNew(t) | Prompt::SkillNewFile(_, t) | Prompt::KnowSupersede(_, t) | Prompt::KnowPrune(_, t) => t,
-                Prompt::New(_) | Prompt::Delete(_) | Prompt::ForumDelete(_) | Prompt::ForumRowDelete(..) | Prompt::CommentRemove(..) | Prompt::GroupDelete(_) | Prompt::BanShip(_) | Prompt::BoardDelete(_) | Prompt::KeyRevoke(..) | Prompt::MarkDrop(..) | Prompt::Forget(_) | Prompt::Publish(..) | Prompt::Restore(_) | Prompt::Feature(..) | Prompt::ShipOut(_) | Prompt::GrubDiscard | Prompt::SkillDelete(_) | Prompt::SkillDeleteFile(..) | Prompt::SkillRestoreRev(..) | Prompt::SkillDiscard | Prompt::LegacyImport | Prompt::CloseGuard(_) | Prompt::TitleUrb(_) | Prompt::AskApproveSens(..) => unreachable!("it has no field of this kind"),
+                Prompt::New(_) | Prompt::Delete(_) | Prompt::ForumDelete(_) | Prompt::ForumRowDelete(..) | Prompt::CommentRemove(..) | Prompt::GroupDelete(_) | Prompt::BanShip(_) | Prompt::BoardDelete(_) | Prompt::KeyRevoke(..) | Prompt::MarkDrop(..) | Prompt::Forget(_) | Prompt::Publish(..) | Prompt::Restore(_) | Prompt::Feature(..) | Prompt::ShipOut(_) | Prompt::GrubDiscard | Prompt::SkillDelete(_) | Prompt::SkillDeleteFile(..) | Prompt::SkillRestoreRev(..) | Prompt::SkillDiscard | Prompt::LegacyImport | Prompt::CloseGuard(_) | Prompt::TitleUrb(_) | Prompt::AskApproveSens(..) | Prompt::Ai(_) => unreachable!("it has no field of this kind"),
                 #[cfg(unix)]
                 Prompt::IdOut(..) | Prompt::IdIn(..) | Prompt::IdUse(..) => unreachable!("it has fields of its own"),
             })
@@ -25089,6 +25129,10 @@ fn prompt_view(s: &App, k: &Kit, band: f32, layer: &mut Vec<El>) {
                 ButtonVariant::Danger,
             )
         }
+        Prompt::Ai(ask) => {
+            let (title, say, verb) = ask.words();
+            (title, text(say.to_owned()).key("ai-ask").font(k.ty.ui).color(k.c.text_muted).wrap_anywhere(), verb, ButtonVariant::Contrast)
+        }
     };
     let buttons = row()
         .w_full()
@@ -25096,16 +25140,14 @@ fn prompt_view(s: &App, k: &Kit, band: f32, layer: &mut Vec<El>) {
         .flex_wrap()
         .justify_end()
         .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press_tx(|s: &mut App, tx| {
+            let was = chat_asked(s);
             s.prompt = None;
-            if s.editing {
-                tx.focus_when_shown(live::field(s), false);
-            }
+            after_prompt(s, was, tx);
         }).build(k).key("prompt-cancel"))
         .child(Button::new(verb).variant(variant).on_press_tx(|s: &mut App, tx| {
+            let was = chat_asked(s);
             confirm(s);
-            if s.prompt.is_none() && s.editing {
-                tx.focus_when_shown(live::field(s), false);
-            }
+            after_prompt(s, was, tx);
         }).build(k).key("prompt-ok"));
     Dialog::new("prompt", title)
         .open(true)
@@ -34339,8 +34381,9 @@ fn know_meta_bar(s: &App, p: &Page, k: &Kit) -> Option<El> {
 /// Non-document screens (Home, Settings, Inbox, Access, Browser, Explorer,
 /// Conflicts, Skills, Forum, Folder) auto-hide the inspector so the canvas
 /// gets full width, restoring the user's open/closed state when a page opens.
+/// The AI chat is about anything, so its tab stays.
 fn inspector_relevant(s: &App) -> bool {
-    page_shown(s) && s.know_tidy.is_none()
+    (page_shown(s) || (s.pane == Some(rpane::Tab::Ai) && s.conn.is_some())) && s.know_tidy.is_none()
 }
 
 /// The handle a bottom sheet has at its top.
@@ -34385,6 +34428,7 @@ fn mobile_more_sheet(s: &App, k: &Kit) -> El {
         grid = grid.child(item("more-forum", &ribbon::FORUM, "Forum".into()).on_press_tx(|s: &mut App, tx| ribbon_go(s, ribbon::Go::Forum, tx)));
     }
     if s.conn.is_some() {
+        grid = grid.child(item("more-ai", &ai::SPARK, "AI chat".into()).on_press_tx(|s: &mut App, tx| ai::toggle(s, tx)));
         grid = grid.child(item("more-explorer", &head::FOLDER, "Explorer".into()).on_press(|s: &mut App| open_explorer(s, None)));
     }
     if conflicts_n > 0 {
@@ -36066,14 +36110,18 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                     .role("dialog")
                     .label("Page pane")
                     .pin(Some(0.0), None, Some(0.0), Some(0.0))
-                    // most of the page stays in sight over it
-                    .h(if s.global.viewport_h > 0.0 { 455.0_f32.min(s.global.viewport_h * 0.8) } else { 455.0 })
+                    // most of the page stays in sight over it, but a chat needs the room
+                    .h(match s.global.viewport_h {
+                        h if h > 0.0 && pane_now(s) == rpane::Tab::Ai => h * 0.92,
+                        h if h > 0.0 => 455.0_f32.min(h * 0.8),
+                        _ => 455.0,
+                    })
                     .corners([16.0, 16.0, 0.0, 0.0])
                     .clip_corners([16.0, 16.0, 0.0, 0.0])
                     .fill(k.c.layer_01)
                     .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
                     .child(el().w_full().pt(8.0).child(sheet_top(&k)))
-                    .child(el().w_full().grow(1.0).min_w(0.0).min_h(0.0).clip_rounded(0.0).child(right_pane(s, &k))),
+                    .child(el().w_full().grow(1.0).min_w(0.0).min_h(0.0).clip_rounded(0.0).child(right_pane(s, &k, &mut drawer_popups))),
                 MobileDrawer::More => mobile_more_sheet(s, &k),
             };
             layer.push(scrim);
@@ -36123,7 +36171,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             .frame_inset(8.0)
             .reduced_motion(cx.is_reduced_motion());
         if show_right {
-            split_builder = split_builder.inspector(&s.inspector, |s: &mut App| &mut s.inspector, right_pane(s, &k));
+            split_builder = split_builder.inspector(&s.inspector, |s: &mut App| &mut s.inspector, right_pane(s, &k, &mut layer));
         }
         let split_shell = split_builder.build(&k);
         // the kit's deep background goes behind the ribbon and status bar to match SplitView seamlessly
@@ -36215,6 +36263,8 @@ enum Chord {
     Read,
     /// Ctrl+Shift+L: the Files tree.
     Files,
+    /// Ctrl+Shift+A: the AI chat.
+    Ai,
     /// Ctrl+\: split right.
     Split,
     /// Ctrl+Shift+\: split down.
@@ -36266,6 +36316,8 @@ fn chord(s: &App, ev: &KeyEvent) -> Option<Chord> {
             Some(Chord::Search)
         } else if ev.is_command('l') {
             Some(Chord::Files)
+        } else if ev.is_command('a') && usable(s, "aichat") {
+            Some(Chord::Ai)
         } else if (ev.is_command('\\') || ev.is_command('|')) && !s.editing {
             // a shifted key comes as either of its two characters, by the keyboard and the platform
             Some(Chord::SplitDown)
@@ -36322,6 +36374,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             | Prompt::SkillRestoreRev(..)
             | Prompt::SkillDiscard
             | Prompt::LegacyImport
+            | Prompt::Ai(_)
             | Prompt::CloseGuard(_) => true,
             #[cfg(unix)]
             Prompt::IdUse(_, _) => true,
@@ -36330,17 +36383,15 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if confirm_only && plain {
             match ev.key {
                 Key::Enter => {
+                    let was = chat_asked(s);
                     confirm(s);
-                    if s.prompt.is_none() && s.editing {
-                        tx.focus_when_shown(live::field(s), false);
-                    }
+                    after_prompt(s, was, tx);
                     return true;
                 }
                 Key::Escape => {
+                    let was = chat_asked(s);
                     s.prompt = None;
-                    if s.editing {
-                        tx.focus_when_shown(live::field(s), false);
-                    }
+                    after_prompt(s, was, tx);
                     return true;
                 }
                 _ => {}
@@ -36362,6 +36413,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         || s.marks_q.focused
         || s.settings.as_ref().is_some_and(|st| st.q.focused)
         || s.comment.focused
+        || s.ai.input.focused
         || s.jot.focused
         || s.grant_to.focused
         || s.urb.focused
@@ -36424,6 +36476,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.global.sidebar.set_open(true);
                 tx.focus_when_shown("files", false);
             }
+            Chord::Ai => ai::toggle(s, tx),
             Chord::Split => split_press(s, false),
             Chord::SplitDown => split_press(s, true),
             Chord::Group(forward) => turn_group(s, forward),
@@ -37376,7 +37429,7 @@ mod tests {
         assert!(s.kshare.as_ref().is_some_and(|k| k.ask.is_none()), "the sensitive memory is not asked about: the grant is the page's");
         s.conn = None;
         fn pane(s: &App, _: &mut Cx<App>) -> El {
-            right_pane(s, &Kit::neutral(true))
+            right_pane(s, &Kit::neutral(true), &mut Vec::new())
         }
         let keys = keys_drawn(s, pane);
         assert!(keys.iter().any(|k| k == "share-sensitive"), "{keys:?}");
@@ -45967,7 +46020,8 @@ mod tests {
         s.pane = Some(rpane::Tab::Comments);
         let mut rt = rune::Runtime::new(s, view, (1440.0, 900.0), rune::Env::default());
         rt.frame(0.5);
-        assert!(rpane::TABS.iter().all(|t| has_key(&rt, t.1)), "every tab is there by name");
+        assert!(rpane::TABS.iter().filter(|t| t.0 != rpane::Tab::Ai).all(|t| has_key(&rt, t.1)), "every tab is there by name");
+        assert!(!has_key(&rt, "tab-ai"), "sample pages have no ship to ask");
         assert!(has_key(&rt, "tab-links-count"), "the links tab should show its count");
         assert!(has_key(&rt, "comments-policy") && !has_key(&rt, "comments-switch"), "the switches wait behind the line that says how they stand");
         rt.state.comments_more = Some("welcome".into());

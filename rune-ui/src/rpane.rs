@@ -11,6 +11,8 @@ pub enum Tab {
     Comments,
     /// The page itself: who reads it, and its history.
     Page,
+    /// The AI chat, about the page or with none open.
+    Ai,
 }
 
 impl Tab {
@@ -20,6 +22,7 @@ impl Tab {
             Tab::Links => "links",
             Tab::Comments => "comments",
             Tab::Page => "page",
+            Tab::Ai => "ai",
         }
     }
 
@@ -30,17 +33,19 @@ impl Tab {
             "links" | "out" | "back" => Tab::Links,
             "comments" => Tab::Comments,
             "page" | "hist" => Tab::Page,
+            "ai" => Tab::Ai,
             _ => return None,
         })
     }
 }
 
 /// The pane's tabs in their order: what each shows, the key scripts press it by, and its name.
-pub const TABS: [(Tab, &str, &str); 4] = [
+pub const TABS: [(Tab, &str, &str); 5] = [
     (Tab::Contents, "tab-contents", "Contents"),
     (Tab::Links, "tab-links", "Links"),
     (Tab::Comments, "tab-comments", "Comments"),
     (Tab::Page, "tab-page", "Page"),
+    (Tab::Ai, "tab-ai", "AI"),
 ];
 
 /// Headings enough that a page is long, and the pane opens on them.
