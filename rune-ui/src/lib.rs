@@ -41890,7 +41890,8 @@ mod tests {
         s.op_req.request((), |()| Ok(Op::Said("other-op".into())));
         assert!(s.scad_export_req.is_pending(), "unrelated op_req must not cancel scad_export_req");
         let mut got_export = false;
-        for _ in 0..50 {
+        // Requests share four threads, and the other tests can fill them for seconds.
+        for _ in 0..3000 {
             if let Some(Ok(Op::Said(msg))) = s.scad_export_req.take() {
                 assert_eq!(msg, "3mf-ready");
                 got_export = true;
