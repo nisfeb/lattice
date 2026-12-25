@@ -3,7 +3,7 @@
 //   node scripts/web/drive.mjs URL STEPS.json
 // Steps, in order: {"wait": ms} {"click": [x, y]} {"type": "text"} {"key": "Enter"}
 // {"down": "Control"} {"up": "Control"} {"shot": "out.png"} {"storage": "name"}
-// {"reload": true} {"goto": "url"} {"text": "css selector"} {"follow": "css selector of a link"} {"where": true}. What a step reads is printed as JSON lines.
+// {"reload": true} {"goto": "url"} {"viewport": [w, h], "touch": true} {"swipe": [x1, y1, x2, y2]} {"text": "css selector"} {"follow": "css selector of a link"} {"where": true}. What a step reads is printed as JSON lines.
 // Needs puppeteer-core: PUPPETEER_MODULE names its folder when it is not beside this.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -35,10 +35,17 @@ try {
   }
   for (const s of [{ goto: url }, ...JSON.parse(fs.readFileSync(stepsFile, 'utf8'))]) {
     if (s.goto) await page.goto(s.goto, { waitUntil: 'load' });
-    if (s.viewport) await page.setViewport({ width: s.viewport[0], height: s.viewport[1] });
+    if (s.viewport) await page.setViewport({ width: s.viewport[0], height: s.viewport[1], hasTouch: !!s.touch });
     if (s.reload) await page.reload({ waitUntil: 'load' });
     if (s.wait) await new Promise((r) => setTimeout(r, s.wait));
     if (s.click) await page.mouse.click(s.click[0], s.click[1]);
+    // {"swipe": [x1, y1, x2, y2]}: one finger, in steps. The viewport step must have asked for touch
+    if (s.swipe) {
+      const [x1, y1, x2, y2] = s.swipe;
+      const t = await page.touchscreen.touchStart(x1, y1);
+      for (let i = 1; i <= 8; i++) await t.move(x1 + ((x2 - x1) * i) / 8, y1 + ((y2 - y1) * i) / 8);
+      await t.end();
+    }
     if (s.type) await page.keyboard.type(s.type, { delay: 20 });
     if (s.key) await page.keyboard.press(s.key);
     if (s.down) await page.keyboard.down(s.down);
