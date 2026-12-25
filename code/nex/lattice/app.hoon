@@ -1230,7 +1230,9 @@
         ;<  ~  bind:m  take-kick
         ?^  prod  (pure:m ~)
         ;<  st=vase  bind:m  get-state:io
-        ?:  =(%run q.st)
+        ::  cut short by the update to a new release: that one is not tried yet
+        ;<  rst=(unit json)  bind:m  (rune-state up)
+        ?:  &(=(%run q.st) (tried:lrn rst rune-ver))
           (rune-put-state up ~[['error' s+'the install was cut short by a crash or a reload, install again']])
         ;<  ~  bind:m  (replace:io %run)
         ;<  ~  bind:m  rune-install-run
@@ -8243,6 +8245,7 @@
 ++  rune-install-run
   =/  m  (fiber:fiber:nexus ,~)
   ^-  form:m
+  ;<  ~  bind:m  (rune-put-state up ~[['tried' s+rune-ver]])
   ;<  src=(unit [url=@t any=? ttl=@dr])  bind:m  (rune-source up)
   ?~  src
     (rune-put-state up ~[['error' s+'this build of lattice names no address to install the Rune UI runtime from']])
@@ -8341,15 +8344,11 @@
     ?.  ?=([~ %s @] hv)  ~
     ?:  =('' p.u.hv)  ~
     `p.u.hv
-  =/  has-err=?
-    ?.  ?=([~ %o *] st)  |
-    =/  ev=(unit json)  (~(get by p.u.st) 'error')
-    &(?=([~ %s @] ev) !=('' p.u.ev))
   =/  opt-out=?
     ?.  ?=([~ %o *] st)  |
     =(`[%b %.y] (~(get by p.u.st) 'off'))
   =/  is-ov=?  &(?=(^ src) any.u.src)
-  ?.  (should-auto-install:lrn ?=(^ src) is-ov =(%live job) have rune-ver has-err opt-out)
+  ?.  (should-auto-install:lrn ?=(^ src) is-ov =(%live job) have rune-ver (held-by-error:lrn st rune-ver) opt-out)
     (pure:m ~)
   ;<  *  bind:m
     ?.  =(%dead job)  (pure:(fiber:fiber:nexus ,(unit tang)) ~)
