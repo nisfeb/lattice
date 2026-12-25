@@ -14821,7 +14821,7 @@ fn right_pane(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &k.c;
     let mobile = is_mobile_width(s.global.viewport_w);
     let now = pane_now(s);
-    let mut tabs = row().key("rtabs").role("tablist").label("Right pane").w_full().gap(1.0).px(6.0).py(6.0).border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak);
+    let mut tabs = row().key("rtabs").role("tablist").label("Right pane").w_full().flex_wrap().gap(1.0).px(6.0).py(6.0).border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak);
     for (what, key, name) in rpane::TABS.iter().copied().filter(|t| pane_has(s, t.0) && (t.0 == rpane::Tab::Ai || page_shown(s))) {
         let active = what == now;
         let count = pane_count(s, what);

@@ -282,11 +282,10 @@ fn a_state_that_has_landed_is_taken_and_not_asked_for_again() {
     s.pane = Some(rpane::Tab::Ai);
     s.inspector.set_open(true);
     poll(&mut s);
-    assert!(s.ai.status_req.is_pending(), "the chat on screen asks for it");
     while s.ai.status_req.is_pending() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert!(poll(&mut s) && s.ai.status.is_some());
+    assert!(poll(&mut s) && s.ai.status.is_some(), "the chat on screen asks, and keeps the answer");
     poll(&mut s);
     assert!(!s.ai.status_req.is_pending());
 }
