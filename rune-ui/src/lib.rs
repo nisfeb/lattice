@@ -34552,11 +34552,11 @@ fn inspector_relevant(s: &App) -> bool {
     (page_shown(s) || (s.pane == Some(rpane::Tab::Ai) && s.conn.is_some())) && s.know_tidy.is_none()
 }
 
-/// A swipe in from the left or right side of a phone opens that side's drawer, as on the web.
+/// The drawer a swipe in from the left or right side of a phone would open now, as on the web.
 /// Not over a dialog or another drawer, nor while text is selected. Nor in an editor, a sheet or
 /// a map, where a sideways drag scrolls the toolbar or moves the map.
 #[cfg(any(target_arch = "wasm32", test))]
-fn edge_swipe(s: &mut App, from_left: bool) -> bool {
+fn edge_drawer(s: &App, from_left: bool) -> Option<MobileDrawer> {
     let selecting = |e: &TextEdit| e.focused && !e.selected().is_empty();
     if !is_mobile_width(s.global.viewport_w)
         || s.global.mobile_drawer.is_some()
@@ -34577,16 +34577,26 @@ fn edge_swipe(s: &mut App, from_left: bool) -> bool {
         || selecting(&s.comment)
         || selecting(&s.ai.input)
     {
-        return false;
+        return None;
     }
     if from_left {
-        s.mark_menu = None;
-        s.global.mobile_drawer = Some(MobileDrawer::Left);
-    } else if inspector_relevant(s) {
-        s.global.mobile_drawer = Some(MobileDrawer::Right);
-        load_pane(s);
+        Some(MobileDrawer::Left)
     } else {
+        inspector_relevant(s).then_some(MobileDrawer::Right)
+    }
+}
+
+/// Opens the drawer of the side swiped in from, and says whether there was one to open.
+#[cfg(any(target_arch = "wasm32", test))]
+fn edge_swipe(s: &mut App, from_left: bool) -> bool {
+    let Some(drawer) = edge_drawer(s, from_left) else {
         return false;
+    };
+    s.global.mobile_drawer = Some(drawer);
+    if from_left {
+        s.mark_menu = None;
+    } else {
+        load_pane(s);
     }
     true
 }
@@ -35594,6 +35604,8 @@ fn focused_edit_state(s: &App) -> primary::FocusedEdit<'_> {
 const EDIT_ROW: f32 = 640.0;
 
 fn view(s: &App, cx: &mut Cx<App>) -> El {
+    #[cfg(target_arch = "wasm32")]
+    api::web::edge_swipe_sides(edge_drawer(s, true).is_some(), edge_drawer(s, false).is_some());
     #[cfg(any(target_os = "linux", test))]
     if s.global.in_front {
         s.global.primary.observe_edit(focused_edit_state(s), s.global.waker.as_ref());
