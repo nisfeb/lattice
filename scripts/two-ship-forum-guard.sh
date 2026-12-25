@@ -129,12 +129,16 @@ noted() { bnotes | grep -qF 'cannot post'; }
 if until_ 60 noted; then ok "a refusal on a real board is still noted"; else fail "a refusal on a real board is still noted" "$(bnotes | head -c 300)"; fi
 
 echo "==> 3. refusal notes are stored cut to size"
+# A files 30 notes an hour from one ship and drops the rest, and
+# two-ship-notify.sh floods it with 40 from B. Start from none, or A may
+# rightly drop the notes this section sends
+is "A's count of B's notes cleared" 200 "$(code -H "$AK" -X DELETE "${A_URL%/}/grubbery/api/cull$BASE/forum/note-hits")"
 A_ -o /dev/null -X POST "$A/forum-notes/clear"
 poke forum.sig forum-note "[%$UB (crip (reap 5.000 'r'))]" >/dev/null
 stored() { anotes | grep -q 'rrrrrrrrrr'; }
 if until_ 60 stored; then ok "an oversize note is kept"; else fail "an oversize note is kept" "$(anotes | head -c 300)"; fi
 longest=$(anotes | grep -o 'r\{10,\}' | awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }')
-if [ "$longest" -le 280 ]; then ok "its reason is clipped ($longest bytes)"; else fail "its reason is clipped" "$longest bytes kept"; fi
+if [ "$longest" -gt 0 ] && [ "$longest" -le 280 ]; then ok "its reason is clipped ($longest bytes)"; else fail "its reason is clipped" "$longest bytes kept"; fi
 poke forum.sig forum-note "['Not A Board $FAKE' 'dropme$FAKE']" >/dev/null
 poke forum.sig forum-note "[(crip (reap 5.000 'B')) 'dropme$FAKE']" >/dev/null
 sleep 10

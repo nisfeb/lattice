@@ -449,6 +449,13 @@ def main():
         st, txt = a('GET', f'/grubbery/api/peek{sb}/faults.json')
         return ((js(txt) or {}).get('refused') or {}) if st == 200 else {}
 
+    def refused_for(why, was):
+        # one row holds the last refusal: it must have changed since `was`
+        def seen():
+            now = refused()
+            return True if now != was and why in (now.get('what') or '') else now
+        return seen
+
     def unverified(st, j):
         return st == 202 and j.get('outcome') == 'unverified'
 
@@ -562,18 +569,22 @@ def main():
 
     # ── empty refused ── an empty body would leave a sensitive memory only
     # its front matter, so A's writer refuses it as it does the owner's
+    was = refused()
     st, j, txt = rsave('e2', '', brev('e2'))
     check('empty refused: unverified', unverified(st, j), f'{st} {txt[:200]}')
     settle('empty refused')
+    until("empty refused: A's writer refused it", refused_for('body is empty', was))
     check("empty refused: A's e2 is unchanged", aread('e2') == body2, aread('e2'))
-    check("empty refused: A's writer refused it", 'body is empty' in (refused().get('what') or ''), refused())
 
-    # ── oversize refused ──
+    # ── oversize refused ── a 1 MB body can take longer to cross than the
+    # 10 s B waits for the ack. Then the answer is a 504 (A may not have
+    # it) and not a 202 (A has it). Neither one says it was saved.
+    was = refused()
     st, j, txt = rsave('e1', 'x' * 1048577, brev('e1'))
-    check('oversize refused: unverified', unverified(st, j), f'{st} {txt[:200]}')
-    settle('oversize refused')
+    check('oversize refused: not saved', unverified(st, j) or st == 504, f'{st} {txt[:200]}')
+    # so the refusal comes first here: before it, unchanged proves nothing
+    until("oversize refused: A's writer refused it", refused_for('over the cap', was))
     check("oversize refused: A's body is unchanged", aread('e1') == mine, str(aread('e1'))[:200])
-    check("oversize refused: A's writer refused it", 'over the cap' in (refused().get('what') or ''), refused())
 
     # ── banned cannot edit ── (last: a ban takes away every grant B had)
     rev = brev('e1')
