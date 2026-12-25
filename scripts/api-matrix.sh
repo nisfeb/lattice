@@ -749,8 +749,11 @@ is  "scoped batch scad granted" 200 "$(BC -X POST "$B/page-save-batch" -H 'conte
 
 echo "==> sensitive pages"
 is "mark sensitive (owner)"          200 "$(sc -X POST "$B/page-sensitive?name=$P/note&on=1")"
+# a page under a marked one: its own mark is off, and `any` still says so
+is "page under a marked one"         200 "$(sc -X POST "$B/page-save?name=$P/note/under&type=md" --data-binary 'x')"
 sleep 2
 # uncleared scoped key: sensitive page is hidden/refused
+is "  its own mark is off, the one above counts" '{"on":false,"any":true}' "$(G "$B/page-sensitive?name=$P/note/under")"
 is "sensitive read blocked (uncleared)"  403 "$(BC "$B/page-source?name=$P/note")"
 is "sensitive write blocked (uncleared)" 403 "$(BC -X POST "$B/page-save?name=$P/note&type=md" --data-binary 'nope')"
 is "tree hides sensitive (uncleared)"    "" "$(BG "$B/page-tree" | python3 -c 'import json,sys;print("".join(str(1) for n in json.load(sys.stdin).get("nodes",[]) if n["path"]==sys.argv[1]))' "$P/note")"
@@ -771,7 +774,7 @@ is "tainted flip existing nonsensitive refused" 403 "$(CC -X POST "$B/page-save?
 # tainted: a NEW page is allowed and force-marked sensitive
 is "tainted write to new page allowed"   200 "$(CC -X POST "$B/page-save?name=$P/out/post&type=md" --data-binary 'secret')"
 sleep 1
-is "tainted new page force-marked sensitive" '{"on":true}' "$(G "$B/page-sensitive?name=$P/out/post")"
+is "tainted new page force-marked sensitive" '{"on":true,"any":true}' "$(G "$B/page-sensitive?name=$P/out/post")"
 # a tainted key names no folder that is not sensitive: the name of a
 # plain folder is listed to every key, so it would carry what the key read
 is "tainted save with dnames"            200 "$(CC -X POST "$B/page-save?name=$P/out/post&type=md&dnames=%2FLEAKED%2FSecret%20Page" --data-binary 'more')"
@@ -786,6 +789,7 @@ sc -o /dev/null -X POST "$B/key-revoke?id=$CKID" >/dev/null
 # clear the mark and confirm access restored
 is "unmark sensitive (owner)"        200 "$(sc -X POST "$B/page-sensitive?name=$P/note&on=0")"
 sleep 2
+is "nothing above marks it now" '{"on":false,"any":false}' "$(G "$B/page-sensitive?name=$P/note/under")"
 is "uncleared key reads after unmark" 200 "$(BC "$B/page-source?name=$P/note")"
 
 # revoke the test key

@@ -5569,15 +5569,18 @@
     :~  ['ok' b+&]
         ['shared' b+&(on |(!?=(%private mode) !=(~ own)))]
     ==
-      ::  GET: the page's OWN sensitive flag (not the inherited walk), so the
-      ::  share panel checkbox reflects exactly what its own toggle controls.
+      ::  GET: `on` is the page's OWN sensitive flag, so the share panel
+      ::  checkbox reflects exactly what its own toggle controls. `any` is
+      ::  the inherited walk (+page-sensitive): the AI chat asks it before
+      ::  it sends a page, which a folder above may mark.
       [%'GET' %page-sensitive]
     =/  name=(unit @t)  (~(get by args) 'name')
     ?~  name  (send-err eyre-id 400 'missing name')
     ?.  (valid-name u.name)  (send-err eyre-id 400 'bad name')
     ;<  seen=view:nexus  bind:m
       (peek:fio (rf up (weld /page (pax-of u.name)) %sensitive) ~)
-    (send-json eyre-id (pairs:enjs:format ~[['on' b+?=([%file *] seen)]]))
+    ;<  ps=?  bind:m  (page-sensitive (pax-of u.name))
+    (send-json eyre-id (pairs:enjs:format ~[['on' b+?=([%file *] seen)] ['any' b+ps]]))
       ::  owner commenting on their OWN page (author = us). Other ships comment
       ::  through the public inbox fiber. body is the raw POST body.
       [%'POST' %comment]

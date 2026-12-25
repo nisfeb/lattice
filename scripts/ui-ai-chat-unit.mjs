@@ -875,7 +875,12 @@ check('fenceFor exceeds runs longer than 6 backticks',
     disabled: false,
     focus() {},
   };
+  let hostOpts = null, sensAsks = 0;
+  let sensReply = async () => ({ ok: true, json: async () => ({ on: false, any: false }) });
   const sandbox = {
+    api: '/apps/lattice',
+    fetch: (u) => { if (u.includes('/page-sensitive?name=')) sensAsks++; return sensReply(u); },
+    realName: (t) => (t === '???' ? null : { name: t.toLowerCase().replace(/ /g, '-') }),
     AI_H: 'test-hash',
     ico: () => '<svg></svg>',
     action: () => {},
@@ -927,8 +932,9 @@ check('fenceFor exceeds runs longer than 6 backticks',
         append(s) {
           resolveScript = () => {
             sandbox.window.LatAi = {
-              mount() {
+              mount(o) {
                 mountCount++;
+                hostOpts = o;
                 return { open() { openCalls++; }, close() {}, toggle() { openCalls++; }, notifyContext() {} };
               },
             };
@@ -960,6 +966,35 @@ check('fenceFor exceeds runs longer than 6 backticks',
   await Promise.all([p1, p2]);
   check('rapid double-trigger of aiToggle mounts sidebar exactly once (no duplicate panels)',
     mountCount === 1 && openCalls === 2);
+
+  // A page whose own mark is off can still sit under a sensitive folder
+  const sens = sandbox.sensKnown, unknown = () => hostOpts.getContext().sensitiveUnknown;
+  const asks = async (d) => { sensReply = async () => ({ ok: true, json: async () => d }); return hostOpts.checkSensitive('notes/a'); };
+  check('a page not opened yet has unknown sensitivity', unknown() === true);
+  sens.set('notes/a', false);
+  check("a page's own mark being off leaves its sensitivity unknown", unknown() === true);
+  check('a page under a sensitive folder is sensitive', await asks({ on: false, any: true }) === true);
+  check('a page with no mark at or above it is not', await asks({ on: false, any: false }) === false);
+  check("the folder's answer stays out of the page's own mark", sens.get('notes/a') === false);
+  check('an answer without the folder part counts as sensitive', await asks({ on: false }) === true && await asks(null) === true);
+  sensReply = async () => ({ ok: false });
+  check('a refused check counts as sensitive', await hostOpts.checkSensitive('notes/a') === true);
+  sensReply = async () => { throw new Error('offline'); };
+  check('a failed check counts as sensitive', await hostOpts.checkSensitive('notes/a') === true);
+  const before = sensAsks;
+  sens.set('notes/a', true);
+  check("the page's own mark settles it without asking",
+    unknown() === false && await hostOpts.checkSensitive('notes/a') === true && sensAsks === before);
+
+  // A page not saved yet is asked about by the name it would be saved under
+  sandbox.current = null; sandbox.pname.value = 'Private/My Page';
+  let asked = '';
+  sensReply = async (u) => { asked = u; return { ok: true, json: async () => ({ on: false, any: true }) }; };
+  check('a new page in a sensitive folder is asked about, by its real name',
+    unknown() === true && await hostOpts.checkSensitive(hostOpts.getContext().path) === true
+    && asked.endsWith('name=' + encodeURIComponent('private/my-page')));
+  check('a name no page can have counts as sensitive', await hostOpts.checkSensitive('???') === true);
+  sandbox.current = 'notes/a'; sandbox.pname.value = 'notes/a';
 
   // Keydown event with undefined e.key (browser autofill) does not throw
   let keyErr = null;
