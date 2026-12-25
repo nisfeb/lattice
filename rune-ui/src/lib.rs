@@ -34617,7 +34617,12 @@ fn edge_drawer(s: &App, from_left: bool) -> Option<MobileDrawer> {
 /// Whether a sideways swipe that starts anywhere is about the open drawer, and not about the row under the finger.
 #[cfg(any(target_arch = "wasm32", test))]
 fn swipe_on_drawer(s: &App) -> bool {
-    matches!(s.global.mobile_drawer, Some(MobileDrawer::Left | MobileDrawer::Right)) && !swipe_blocked(s)
+    let drawn = match s.global.mobile_drawer {
+        Some(MobileDrawer::Left) => true,
+        Some(MobileDrawer::Right) => inspector_relevant(s),
+        _ => false,
+    };
+    drawn && !swipe_blocked(s)
 }
 
 /// Opens the drawer of the side swiped in from, or shuts the open one swiped back out.
@@ -46319,6 +46324,12 @@ mod tests {
             s.prompt = Some(Prompt::NewFolder(TextEdit::new("")));
             assert!(!swipe_on_drawer(&s) && !edge_swipe(&mut s, out) && s.global.mobile_drawer == Some(drawer), "{drawer:?} under a dialog");
         }
+        // the right pane is not drawn while the page tidy is open
+        let mut s = sample("welcome");
+        s.global.viewport_w = 390.0;
+        s.global.mobile_drawer = Some(MobileDrawer::Right);
+        s.know_tidy = Some(Default::default());
+        assert!(!swipe_on_drawer(&s), "a pane that is not drawn takes no swipe");
         // the sheet from the bottom has no side
         let mut s = sample("welcome");
         s.global.viewport_w = 390.0;
