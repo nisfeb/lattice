@@ -2396,13 +2396,13 @@ pub mod web {
     const EDIT_LOCK_JS: &str = r#"
         const locks = navigator.locks;
         const ch = typeof BroadcastChannel === 'function' ? new BroadcastChannel('lat-edit') : null;
-        let name = null, held = false, busy = false, give = false, free = null, wait = null, asked = 0;
+        let name = null, held = false, busy = false, give = 0, free = null, wait = null, asked = 0;
         const letGo = () => {
           if (wait) wait.abort();
           if (free) free();
           name = wait = free = null;
-          held = busy = give = false;
-          asked = 0;
+          held = busy = false;
+          give = asked = 0;
         };
         const hold = (ac) => {
           held = true; busy = false; asked = 0;
@@ -2428,7 +2428,7 @@ pub mod web {
         if (ch) ch.onmessage = (e) => {
           const m = e.data || {};
           if (!m.give || !held || m.give !== name) return;
-          give = true;
+          give = Date.now();
           wake();
           // a hidden tab draws nothing, so nothing polls: Rune runs one pass when it hears this
           if (document.hidden) document.dispatchEvent(new Event('visibilitychange'));
@@ -2439,9 +2439,10 @@ pub mod web {
           if (!locks) return 'held';
           if (cmd === 'drop') { if (n === name) letGo(); return ''; }
           if (n !== name) take(n);
-          if (cmd === 'refuse') give = false;
+          if (cmd === 'refuse') give = 0;
           if (cmd === 'ask' && !held && ch) { ch.postMessage({ give: n }); asked = Date.now(); }
-          if (held) return give ? 'give' : 'held';
+          // a save that lands long after the ask hands the page to nobody
+          if (held) return Date.now() - give < 30000 ? 'give' : 'held';
           // a holder that cannot save keeps it and says nothing: offer the button again
           if (!busy || Date.now() - asked >= 10000) return busy ? 'busy' : 'wait';
           // asked again at each poll: a hidden holder saves on one ask and lets go on the next
