@@ -1166,7 +1166,7 @@ fn release_held_with(releasing: &Mutex<()>, st: &Mutex<State>, proj: &dyn Projec
                 let under = format!("{dir}/");
                 // its folder went with it, and the page above may be free now.
                 // Not when the page is being made again: that file is in it.
-                if !s.vt.keys().any(|k| k.starts_with(&under)) {
+                if !s.vt.keys().any(|k| k.starts_with(&under) && !s.scratch.contains_key(k)) {
                     s.mutated(&dir, false);
                     s.vt.remove(&dir);
                     s.ghost_dirs.insert(dir, Instant::now());
