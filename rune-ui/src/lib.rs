@@ -34614,18 +34614,18 @@ fn edge_drawer(s: &App, from_left: bool) -> Option<MobileDrawer> {
     }
 }
 
-/// Whether a swipe to the right (or to the left) that starts anywhere shuts the open drawer: the way it came in.
+/// Whether a sideways swipe that starts anywhere is about the open drawer, and not about the row under the finger.
 #[cfg(any(target_arch = "wasm32", test))]
-fn swipe_shuts(s: &App, rightward: bool) -> bool {
-    let side = if rightward { MobileDrawer::Right } else { MobileDrawer::Left };
-    s.global.mobile_drawer == Some(side) && !swipe_blocked(s)
+fn swipe_on_drawer(s: &App) -> bool {
+    matches!(s.global.mobile_drawer, Some(MobileDrawer::Left | MobileDrawer::Right)) && !swipe_blocked(s)
 }
 
 /// Opens the drawer of the side swiped in from, or shuts the open one swiped back out.
-/// Says whether there was one.
+/// Says whether either happened: a swipe further in does nothing.
 #[cfg(any(target_arch = "wasm32", test))]
 fn edge_swipe(s: &mut App, rightward: bool) -> bool {
-    if swipe_shuts(s, rightward) {
+    let out = if rightward { MobileDrawer::Right } else { MobileDrawer::Left };
+    if swipe_on_drawer(s) && s.global.mobile_drawer == Some(out) {
         s.mark_menu = None;
         s.global.mobile_drawer = None;
         return true;
@@ -35647,7 +35647,7 @@ const EDIT_ROW: f32 = 640.0;
 fn view(s: &App, cx: &mut Cx<App>) -> El {
     #[cfg(target_arch = "wasm32")]
     {
-        let way = |rightward| if swipe_shuts(s, rightward) { api::web::Swipe::Anywhere } else if edge_drawer(s, rightward).is_some() { api::web::Swipe::Edge } else { api::web::Swipe::Off };
+        let way = |rightward| if swipe_on_drawer(s) { api::web::Swipe::Anywhere } else if edge_drawer(s, rightward).is_some() { api::web::Swipe::Edge } else { api::web::Swipe::Off };
         api::web::edge_swipe_sides(way(true), way(false));
     }
     #[cfg(any(target_os = "linux", test))]
@@ -46307,6 +46307,7 @@ mod tests {
                 s
             };
             let mut s = open();
+            assert!(swipe_on_drawer(&s), "either way is taken from the row under the finger");
             assert!(!edge_swipe(&mut s, !out) && s.global.mobile_drawer == Some(drawer), "a swipe further in does nothing");
             assert!(edge_swipe(&mut s, out) && s.global.mobile_drawer.is_none(), "{drawer:?}");
             // the editor is under the drawer, so it is not in the way
@@ -46316,13 +46317,13 @@ mod tests {
             // a dialog is over it
             let mut s = open();
             s.prompt = Some(Prompt::NewFolder(TextEdit::new("")));
-            assert!(!edge_swipe(&mut s, out) && s.global.mobile_drawer == Some(drawer), "{drawer:?} under a dialog");
+            assert!(!swipe_on_drawer(&s) && !edge_swipe(&mut s, out) && s.global.mobile_drawer == Some(drawer), "{drawer:?} under a dialog");
         }
         // the sheet from the bottom has no side
         let mut s = sample("welcome");
         s.global.viewport_w = 390.0;
         s.global.mobile_drawer = Some(MobileDrawer::More);
-        assert!(!edge_swipe(&mut s, true) && !edge_swipe(&mut s, false));
+        assert!(!swipe_on_drawer(&s) && !edge_swipe(&mut s, true) && !edge_swipe(&mut s, false));
         assert_eq!(s.global.mobile_drawer, Some(MobileDrawer::More));
     }
 
