@@ -223,6 +223,22 @@
   ?:  |((~(has in keep) fil.i.old) (~(has in seen) fil.i.old))
     $(old t.old)
   $(old t.old, seen (~(put in seen) fil.i.old), out [fil.i.old out])
+::  +tried: whether the install of this pin was already started once, by
+::  /rune/state.json. A state from before it was kept says no.
+++  tried
+  |=  [st=(unit json) pin=@t]
+  ^-  ?
+  ?.  ?=([~ %o *] st)  |
+  =(`[%s pin] (~(get by p.u.st) 'tried'))
+::  +held-by-error: whether the last error stops the ship from installing by
+::  itself. Only for the pin that failed: a new release is tried again, once,
+::  so a release that cannot install never loops.
+++  held-by-error
+  |=  [st=(unit json) pin=@t]
+  ^-  ?
+  ?.  ?=([~ %o *] st)  |
+  =/  ev=(unit json)  (~(get by p.u.st) 'error')
+  &(?=([~ %s @] ev) !=('' p.u.ev) (tried st pin))
 ::  +should-auto-install: whether a ship should kick off /rune-job/install
 ::  on startup. Installs when nothing is installed unless the owner opted
 ::  out via Uninstall (opt-out=&); only auto-updates an existing install
@@ -234,14 +250,14 @@
           busy=?
           have=(unit @t)
           pin=@t
-          has-err=?
+          held=?
           opt-out=?
       ==
   ^-  ?
   ?.  has-source  |
   ?:  opt-out  |
   ?:  busy  |
-  ?:  has-err  |
+  ?:  held  |
   ?~  have  &
   ?:  is-override  |
   ?:  =('' pin)  |
