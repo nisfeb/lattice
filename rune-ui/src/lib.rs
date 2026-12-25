@@ -5559,7 +5559,7 @@ fn applied(s: &mut App, op: Op) {
             let base_note = upload_note(names.len(), &skipped);
             s.note = if failed > 0 {
                 let why = err.as_deref().unwrap_or("request failed");
-                format!("uploaded {} file(s), {} failed ({why})", names.len(), failed)
+                format!("uploaded {} file(s), {} failed ({why}){}", names.len(), failed, left_out(&skipped))
             } else {
                 base_note
             };
@@ -18907,12 +18907,17 @@ fn upload_note(made: usize, skipped: &[String]) -> String {
         1 => "uploaded 1 page".to_owned(),
         n => format!("uploaded {n} pages"),
     };
+    format!("{pages}{}", left_out(skipped))
+}
+
+/// The first few files left out, as the end of a note.
+fn left_out(skipped: &[String]) -> String {
     if skipped.is_empty() {
-        return pages;
+        return String::new();
     }
     let shown = skipped.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
     let more = if skipped.len() > 4 { format!(", and {} more", skipped.len() - 4) } else { String::new() };
-    format!("{pages}. Left out {}: {shown}{more}", skipped.len())
+    format!(". Left out {}: {shown}{more}", skipped.len())
 }
 
 /// The folder every one of these pages is under, or nothing.
@@ -19415,7 +19420,8 @@ fn upload_send(s: &mut App, mut plan: upload::Plan) {
 }
 
 /// Saves the pages, then sends each file for the S3 bucket and saves the
-/// page that shows it. Gives those last pages by name too.
+/// page that shows it. Gives by name too the pages with their file in them,
+/// and not only a link to it.
 fn upload_all(c: &Conn, plan: upload::Plan, say: impl Fn(String)) -> Result<(Op, Vec<String>), String> {
     let upload::Plan { items, media, mut skipped } = plan;
     let total = items.len();
@@ -19427,7 +19433,8 @@ fn upload_all(c: &Conn, plan: upload::Plan, say: impl Fn(String)) -> Result<(Op,
             if made.is_empty() {
                 return Err(e);
             }
-            let failed = total - made.len() + media.len();
+            let failed = total - made.len();
+            skipped.extend(media.iter().map(|m| format!("{} (not sent)", m.rel)));
             return Ok((Op::Uploaded { made, skipped, failed, err: Some(e) }, Vec::new()));
         }
         made.extend(part.iter().map(|(name, kind, body)| Page { name: name.clone(), body: body.clone(), kind: (*kind).to_owned(), rev: 1 }));
@@ -19455,8 +19462,8 @@ fn upload_all(c: &Conn, plan: upload::Plan, say: impl Fn(String)) -> Result<(Op,
                 }
             };
             say(format!("uploading to S3 {}/{all}: {}", i + 1, m.leaf()));
-            let body = match s3::send(b, &m) {
-                Ok(body) => body,
+            let (body, at) = match s3::send(b, &m) {
+                Ok(sent) => sent,
                 Err(e) => {
                     skipped.push(format!("{} ({e})", m.rel));
                     continue;
@@ -19466,13 +19473,15 @@ fn upload_all(c: &Conn, plan: upload::Plan, say: impl Fn(String)) -> Result<(Op,
             // only as a new page: the tree here may be older than the ship's
             match c.save_as(&page, None, true) {
                 Ok(rev) => {
-                    pics.push(page.name.clone());
+                    if s3::shows(&m.rel) {
+                        pics.push(page.name.clone());
+                    }
                     made.push(Page { rev, ..page });
                 }
                 Err(e) => {
                     lost = api::gone(&e) || api::timed_out(&e);
                     let why = if e.starts_with("409") { format!("there is a page {} already", page.name) } else { e };
-                    skipped.push(format!("{} (it is in the S3 bucket, but its page was not saved: {why})", m.rel));
+                    skipped.push(format!("{} (it is in the S3 bucket at {at}, but its page was not saved: {why})", m.rel));
                 }
             }
         }
@@ -43232,6 +43241,10 @@ mod tests {
         assert!(su.names.contains(&"up/1".to_owned()));
         assert!(su.cache.contains_key("up/1"));
         assert!(su.note.contains("uploaded 1 file(s), 2 failed"), "{}", su.note);
+
+        // the files left out are named then too
+        applied(&mut su, Op::Uploaded { made: Vec::new(), skipped: vec!["a.png (not sent)".into()], failed: 1, err: Some("500 boom".into()) });
+        assert!(su.note.ends_with("1 failed (500 boom). Left out 1: a.png (not sent)"), "{}", su.note);
 
         // C.14: Theme poll generation counter prevents stale poll from reverting newer local theme change.
         let mut st = sample("welcome");

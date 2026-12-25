@@ -7951,13 +7951,14 @@ mod tests {
         };
         let plan = |media| Plan { items: vec![Item { name: "day".into(), kind: "md", body: "hi".into() }], media, skipped: vec![] };
         let news = std::cell::RefCell::new(Vec::new());
-        let media = vec![file("song.mp3", "song", "la la"), file("no.png", "no", "refuse me"), file("old.png", "there", "x")];
+        let media = vec![file("song.mp3", "song", "la la"), file("no.png", "no", "refuse me"), file("old.png", "there", "x"), file("a.zip", "a", "zip"), Media { size: 1, ..file("grew.log", "grew", "more") }];
         let (op, pics) = crate::upload_all(&c, plan(media), |t| news.borrow_mut().push(t)).unwrap();
         let crate::Op::Uploaded { made, skipped, failed: 0, err: None } = op else { panic!("it was uploaded") };
-        assert_eq!(made.iter().map(|p| (p.name.as_str(), p.rev)).collect::<Vec<_>>(), [("day", 1), ("song", 4)]);
-        assert_eq!(pics, ["song"]);
-        assert_eq!(skipped, ["no.png (the S3 bucket refused it, HTTP 403)", "old.png (it is in the S3 bucket, but its page was not saved: there is a page there already)"]);
-        assert_eq!(news.borrow()[0], "uploading to S3 1/3: song.mp3");
+        assert_eq!(made.iter().map(|p| (p.name.as_str(), p.rev)).collect::<Vec<_>>(), [("day", 1), ("song", 4), ("a", 4)]);
+        assert_eq!(pics, ["song"], "a page with only a link in it loads nothing from outside");
+        assert_eq!((skipped.len(), skipped[0].as_str(), skipped[2].as_str()), (3, "no.png (the S3 bucket refused it, HTTP 403)", "grew.log (it changed after it was picked)"));
+        assert!(skipped[1].starts_with(&format!("old.png (it is in the S3 bucket at {s3}/bkt/lattice/")) && skipped[1].ends_with(".png, but its page was not saved: there is a page there already)"), "{}", skipped[1]);
+        assert_eq!(news.borrow()[0], "uploading to S3 1/5: song.mp3");
         let put = sent.lock().unwrap()[0].clone();
         assert!(put.head.starts_with("PUT /bkt/lattice/") && put.path.contains(".mp3?X-Amz-Algorithm="), "{}", put.head);
         assert_eq!((put.body.as_str(), put.cookie()), ("la la", ""), "the bucket is not given the ship's session");
@@ -7971,6 +7972,14 @@ mod tests {
         let crate::Op::Uploaded { made, skipped, .. } = op else { panic!("it was uploaded") };
         assert_eq!((made.len(), pics.len()), (1, 0));
         assert_eq!(skipped, ["song.mp3 (S3 storage is not configured on this ship)"]);
+
+        // the second fifty pages fail: the file is not sent, and is named
+        let (url, asked) = serve(|r| if r.body.contains("p60") { answer("500 Internal Server Error", "", b"boom") } else { ok("{}") });
+        let items = (0..61).map(|i| Item { name: format!("p{i}"), kind: "md", body: "x".into() }).collect();
+        let (op, _) = crate::upload_all(&Conn { url, cookie: String::new() }, Plan { items, media: vec![file("song.mp3", "song", "la la")], skipped: vec![] }, |_| {}).unwrap();
+        let crate::Op::Uploaded { made, skipped, failed: 11, err: Some(_) } = op else { panic!("eleven pages failed") };
+        assert_eq!((made.len(), skipped), (50, vec!["song.mp3 (not sent)".to_owned()]));
+        assert!(!asked.lock().unwrap().iter().any(|a| a.path.contains("/storage/")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

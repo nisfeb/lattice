@@ -186,8 +186,8 @@ fn refusal(status: u16, said: &str) -> String {
     }
 }
 
-/// Sends one file to the bucket and gives the page that shows it.
-pub fn send(b: &Bucket, m: &Media) -> Result<String, String> {
+/// Sends one file to the bucket and gives the page that shows it, and the file's public address.
+pub fn send(b: &Bucket, m: &Media) -> Result<(String, String), String> {
     let e = ext(&m.rel);
     let safe = !e.is_empty() && e.len() <= 8 && e.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
     let key = format!("lattice/{}{}", crate::api::random_hex(16)?, if safe { format!(".{e}") } else { String::new() });
@@ -197,7 +197,7 @@ pub fn send(b: &Bucket, m: &Media) -> Result<String, String> {
     if !(200..300).contains(&status) {
         return Err(refusal(status, &said));
     }
-    page(m.leaf(), &put.public_url, mime, m.size, shows(&m.rel))
+    Ok((page(m.leaf(), &put.public_url, mime, m.size, shows(&m.rel))?, put.public_url))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -211,6 +211,10 @@ fn send_file(put: &Put, src: &Source, size: u64) -> Result<(u16, String), String
     use std::io::Read;
     let Source::Path(path) = src;
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    // a file still being written would be sent cut short
+    if file.metadata().map_err(|e| e.to_string())?.len() != size {
+        return Err("it changed after it was picked".into());
+    }
     // a signed request is for one host: it does not follow the bucket anywhere else
     let mut req = ureq::AgentBuilder::new().redirects(0).build().put(&put.url).timeout(std::time::Duration::from_secs(timeout_secs(size)));
     for (k, v) in &put.headers {
