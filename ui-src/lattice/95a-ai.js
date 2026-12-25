@@ -63,7 +63,9 @@
       const a = Math.min(src.selectionStart, src.selectionEnd), b = Math.max(src.selectionStart, src.selectionEnd);
       if (b > a) selection = { start: a, end: b, text: raw.slice(a, b) };
     }
-    const sensUnknown = !isGrub && !isKnow && !!current && !sensKnown.has(current);
+    // sensKnown holds the page's OWN mark. Off there still leaves the folders
+    // above, so only a page marked itself is settled without asking.
+    const sensUnknown = !isGrub && !isKnow && !!current && sensKnown.get(current) !== true;
     const sensitive = !!(current && sensKnown.get(current) === true)
       || (isKnow && typeof knowFront === 'function' && knowFront(raw).meta.some(([k, v]) => k === 'sensitive' && /^(true|yes|1)$/i.test(v)));
     return {
@@ -75,17 +77,17 @@
     };
   }
 
+  // Is this page sensitive, by its own mark or a folder's above it? Asked
+  // before each send, and anything but a plain no counts as yes. The answer
+  // stays out of sensKnown, which the share panel's checkbox reads.
   async function aiCheckSensitive(path) {
     if (!path) return false;
-    if (sensKnown.has(path)) return sensKnown.get(path) === true;
-    const gen = sensGen;
+    if (sensKnown.get(path) === true) return true;
     try {
       const r = await fetch(api + '/page-sensitive?name=' + encodeURIComponent(path));
       if (!r.ok) return true;
       const d = await r.json();
-      const on = !!(d && d.on === true);
-      if (gen === sensGen) sensKnown.set(path, on);
-      return on;
+      return !d || d.any !== false;
     } catch {
       return true;
     }
