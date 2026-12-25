@@ -12,10 +12,36 @@ pub struct Item {
     pub body: String,
 }
 
-/// What a pick came to: the pages to make, and the files left out with why.
+/// Where a file's bytes are: a path, or in a browser the number of a file `api::web` holds.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Source {
+    #[cfg(not(target_arch = "wasm32"))]
+    Path(std::path::PathBuf),
+    #[cfg(target_arch = "wasm32")]
+    Held(usize),
+}
+
+/// A file no page kind holds, which goes to the ship's S3 bucket. It is
+/// never read whole. `name` is the page that will show it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Media {
+    pub rel: String,
+    pub name: String,
+    pub size: u64,
+    pub src: Source,
+}
+
+impl Media {
+    pub fn leaf(&self) -> &str {
+        self.rel.rsplit('/').next().unwrap_or(&self.rel)
+    }
+}
+
+/// What a pick came to: the pages to make, the files for the S3 bucket, and the files left out with why.
 #[derive(Debug, Default, PartialEq)]
 pub struct Plan {
     pub items: Vec<Item>,
+    pub media: Vec<Media>,
     pub skipped: Vec<String>,
 }
 
@@ -43,22 +69,63 @@ pub fn ext_kind(ext: &str) -> Option<&'static str> {
     })
 }
 
+/// The page kind a file comes in as, by its name: a .csv and an .ods as a
+/// spreadsheet page, an .odt as a document.
+pub fn file_kind(rel: &str) -> Option<&'static str> {
+    let (_, ext) = rel.rsplit_once('.')?;
+    match ext.to_ascii_lowercase().as_str() {
+        "csv" | "ods" => Some("fods"),
+        "odt" => Some("fodt"),
+        e => ext_kind(e),
+    }
+}
+
 /// The page a file becomes: its path without the extension, each part
 /// made a name a page can have, under `dir` when there is one.
 pub fn page_name(rel: &str, dir: &str) -> Option<(String, &'static str)> {
-    let (stem, ext) = rel.rsplit_once('.')?;
-    // a .csv and an .ods come in as a spreadsheet page, an .odt as a document
-    let kind = match ext.to_ascii_lowercase().as_str() {
-        "csv" | "ods" => "fods",
-        "odt" => "fodt",
-        e => ext_kind(e)?,
-    };
+    let kind = file_kind(rel)?;
+    let (stem, _) = rel.rsplit_once('.')?;
     let under = if dir.is_empty() { stem.to_owned() } else { format!("{}/{stem}", dir.trim_matches('/')) };
     Some((crate::api::real_name(&under)?.name, kind))
 }
 
 fn why_not(rel: &str) -> String {
-    format!("{rel} (not a kind of page)")
+    format!("{rel} (not a name a page can have)")
+}
+
+/// Gives each file for the bucket the page it will have, under `dir`: its
+/// path without the extension, and with the extension put back where
+/// another file or a page the ship has (`names`) took that name. These
+/// pages never write over one. Hidden files are passed over.
+pub fn name_media(plan: &mut Plan, dir: &str, names: &[String]) {
+    let mut used: std::collections::HashSet<String> = names.iter().cloned().chain(plan.items.iter().map(|i| i.name.clone())).collect();
+    let mut found = std::mem::take(&mut plan.media);
+    found.retain(|m| !m.rel.split('/').any(|p| p.starts_with('.')));
+    if found.len() > MAX_FILES {
+        found.truncate(MAX_FILES);
+        plan.skipped.push(format!("everything after the first {MAX_FILES} files"));
+    }
+    for mut m in found {
+        if m.size > crate::s3::MAX_BYTES {
+            plan.skipped.push(format!("{} (larger than 500 MB)", m.rel));
+            continue;
+        }
+        let ext = m.leaf().rsplit_once('.').map_or("", |p| p.1);
+        let stem = m.rel.strip_suffix(ext).map_or(m.rel.as_str(), |s| s.trim_end_matches('.'));
+        let under = if dir.is_empty() { stem.to_owned() } else { format!("{}/{stem}", dir.trim_matches('/')) };
+        let Some(base) = crate::api::real_name(&under).map(|r| r.name) else {
+            plan.skipped.push(why_not(&m.rel));
+            continue;
+        };
+        let more = crate::api::real_name(ext).map_or("file".to_owned(), |r| r.name);
+        m.name = std::iter::once(base.clone())
+            .chain(std::iter::once(format!("{base}-{more}")))
+            .chain((2..).map(|n| format!("{base}-{more}-{n}")))
+            .find(|n| !used.contains(n))
+            .expect("the numbers do not run out");
+        used.insert(m.name.clone());
+        plan.media.push(m);
+    }
 }
 
 enum ReadFail {
@@ -150,6 +217,15 @@ pub fn read_bytes_all(files: &[(String, Vec<u8>)], dir: &str) -> Plan {
 
 /// Reads one file into the plan. A file too large, or not text, is left out.
 fn take(plan: &mut Plan, path: &Path, rel: &str, dir: &str) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if file_kind(rel).is_none() {
+        match std::fs::metadata(path) {
+            Ok(m) if m.is_file() => plan.media.push(Media { rel: rel.to_owned(), name: String::new(), size: m.len(), src: Source::Path(path.to_owned()) }),
+            Ok(_) => plan.skipped.push(format!("{rel} (not a regular file)")),
+            Err(e) => plan.skipped.push(format!("{rel} ({e})")),
+        }
+        return;
+    }
     if page_name(rel, dir).is_none() {
         plan.skipped.push(why_not(rel));
         return;
@@ -190,7 +266,7 @@ fn read_limited(path: &Path, dir: &str, limit: usize) -> (Plan, bool) {
             match e.file_type() {
                 Ok(t) if t.is_dir() => stack.push((e.path(), rel)),
                 Ok(t) if t.is_file() => {
-                    if plan.items.len() + plan.skipped.len() >= limit {
+                    if plan.items.len() + plan.media.len() + plan.skipped.len() >= limit {
                         hit = true;
                         break 'walk;
                     }
@@ -234,12 +310,12 @@ pub fn download_name(page: &str, kind: &str, memory: bool) -> String {
 pub fn read_all(paths: &[std::path::PathBuf], dir: &str) -> Plan {
     let mut all = Plan::default();
     for p in paths {
-        let used = all.items.len() + all.skipped.len();
+        let used = all.items.len() + all.media.len() + all.skipped.len();
         if used >= MAX_FILES {
             all.skipped.push(format!("everything after the first {MAX_FILES} files"));
             break;
         }
-        let (Plan { items, skipped }, hit) = read_limited(p, dir, MAX_FILES - used);
+        let (Plan { items, media, skipped }, hit) = read_limited(p, dir, MAX_FILES - used);
         // two files that come to one name: the first is the page, the second is said
         for i in items {
             if all.items.iter().any(|x| x.name == i.name) {
@@ -248,6 +324,7 @@ pub fn read_all(paths: &[std::path::PathBuf], dir: &str) -> Plan {
                 all.items.push(i);
             }
         }
+        all.media.extend(media);
         all.skipped.extend(skipped);
         if hit {
             all.skipped.push(format!("everything after the first {MAX_FILES} files"));
@@ -303,7 +380,8 @@ mod tests {
         assert_eq!(crate::sheet::parse(names[0].2)[0].rows, vec![vec!["a", "b"]]);
         let mut skipped = plan.skipped.clone();
         skipped.sort();
-        assert_eq!(skipped, ["Trip/bad.md (not text)", "Trip/photo.png (not a kind of page)"]);
+        assert_eq!(skipped, ["Trip/bad.md (not text)"]);
+        assert_eq!(plan.media, [Media { rel: "Trip/photo.png".into(), name: String::new(), size: 4, src: Source::Path(top.join("photo.png")) }]);
         // a file called .odt that is no package says why and makes nothing
         std::fs::write(top.join("fake.odt"), "not a zip").unwrap();
         let fake = read(&top.join("fake.odt"), "");
@@ -340,19 +418,42 @@ mod tests {
     }
 
     #[test]
+    fn a_file_for_the_bucket_never_takes_the_name_of_another_page() {
+        let media = |rel: &str, size: u64| Media { rel: rel.into(), name: String::new(), size, src: Source::Path(rel.into()) };
+        let mut plan = Plan {
+            items: vec![Item { name: "in/day".into(), kind: "md", body: "x".into() }],
+            media: vec![
+                media("day.png", 1),
+                media("My Song.MP3", 1),
+                media("My Song.wav", 1),
+                media("My Song.mp3", 1),
+                media("day.png", 1),
+                media("README", 1),
+                media(".DS_Store", 1),
+                media("Trip/.git/x.png", 1),
+                media("film.mov", crate::s3::MAX_BYTES + 1),
+                media("\u{65e5}.png", 1),
+            ],
+            skipped: Vec::new(),
+        };
+        name_media(&mut plan, "in", &["in/my-song".into()]);
+        let names: Vec<&str> = plan.media.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names[..6], ["in/day-png", "in/my-song-mp3", "in/my-song-wav", "in/my-song-mp3-2", "in/day-png-2", "in/readme"]);
+        assert_eq!(plan.skipped[0], "film.mov (larger than 500 MB)");
+    }
+
+    #[test]
     fn phase5_read_bytes_all_handles_browser_picked_files() {
         let files = vec![
             ("note.md".to_owned(), b"# Hello\n".to_vec()),
             ("data.csv".to_owned(), b"a,b\n1,2\n".to_vec()),
             (".hidden.md".to_owned(), b"skip me".to_vec()),
-            ("photo.png".to_owned(), vec![0x89, b'P', b'N', b'G']),
             ("huge.md".to_owned(), vec![b'x'; (MAX_BYTES as usize) + 1]),
         ];
         let plan = read_bytes_all(&files, "inbox");
         let got: Vec<(&str, &str)> = plan.items.iter().map(|i| (i.name.as_str(), i.kind)).collect();
         assert_eq!(got, [("inbox/data", "fods"), ("inbox/note", "md")]);
-        assert_eq!(plan.skipped.len(), 2);
-        assert!(plan.skipped.iter().any(|s| s.contains("photo.png")));
+        assert_eq!(plan.skipped.len(), 1);
         assert!(plan.skipped.iter().any(|s| s.contains("huge.md") && s.contains("larger than 4 MB")));
     }
 }

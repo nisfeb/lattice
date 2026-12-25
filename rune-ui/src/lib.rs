@@ -70,6 +70,7 @@ mod tex;
 mod theme;
 mod tlon;
 mod topbar;
+mod s3;
 mod upload;
 mod vault;
 mod view3d;
@@ -1654,6 +1655,14 @@ impl TabGroup {
     }
 }
 
+/// What an upload's own thread came to.
+enum Uploading {
+    /// The files are read, for this folder.
+    Read(upload::Plan, String),
+    /// All of it is sent. With the pages made for files in the S3 bucket, and what was in front when it began.
+    Sent(Op, Vec<String>, Option<String>),
+}
+
 /// A change to the tree that landed on the ship.
 enum Op {
     /// A core rule an agent key wrote was kept or untagged: what to say.
@@ -2117,6 +2126,12 @@ struct ShipSession {
     /// Dedicated in-flight request slot for 3MF/STL/PNG exports and Save view
     /// so unrelated `op_req` actions cannot silently cancel an export.
     scad_export_req: Latest<Result<Op, String>>,
+    /// An upload, in a slot of its own: a large file takes long, and no other change waits for it.
+    upload_req: Latest<Result<Uploading, String>>,
+    /// Files read and waiting for a yes before any goes to the S3 bucket.
+    upload_ask: Option<upload::Plan>,
+    /// How far an upload is, from its thread.
+    upload_said: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// Cancellation handle for the currently running OpenSCAD export process.
     scad_export_cancel: Option<scadrun::Cancel>,
     /// Content key of the OpenSCAD render last requested, and the latest finished result.
@@ -2392,7 +2407,7 @@ struct ShipSession {
     drawn_in: std::sync::Arc<std::sync::Mutex<Vec<(String, Result<(u32, u32, Vec<u8>), String>)>>>,
     pics_for: Option<(String, u64)>,
     /// How many of the pictures had were decoded at the last look.
-    pics_ready: usize,
+    pics_ready: (usize, usize),
     /// Map tiles: what the ship says it can give, how many are on their
     /// way, per-tile retry backoff, transient pause, and why none are coming.
     tile_status: Option<api::TileStatus>,
@@ -2760,6 +2775,9 @@ impl Default for ShipSession {
             scad_status: None,
             scad_cancel: None,
             scad_export_req: Latest::default(),
+            upload_req: Latest::default(),
+            upload_ask: None,
+            upload_said: Default::default(),
             scad_export_cancel: None,
             scad_for: None,
             scad: None,
@@ -2928,7 +2946,7 @@ impl Default for ShipSession {
             pics_in: Default::default(),
             drawn_in: Default::default(),
             pics_for: None,
-            pics_ready: 0,
+            pics_ready: (0, 0),
             tile_status: None,
             tile_status_req: Latest::default(),
             tiles_flying: 0,
@@ -3146,6 +3164,10 @@ impl ShipSession {
         }
         self.scad_req.cancel();
         self.scad_export_req.cancel();
+        // what is being sent goes on to the ship it began on. Only its news is let go
+        self.upload_req.cancel();
+        self.upload_ask = None;
+        self.upload_said = Default::default();
         self.part_req.cancel();
         self.tex_req.cancel();
         self.tex_preview_req.cancel();
@@ -5537,13 +5559,14 @@ fn applied(s: &mut App, op: Op) {
             let base_note = upload_note(names.len(), &skipped);
             s.note = if failed > 0 {
                 let why = err.as_deref().unwrap_or("request failed");
-                format!("uploaded {} file(s), {} failed ({why})", names.len(), failed)
+                format!("uploaded {} file(s), {} failed ({why}){}", names.len(), failed, left_out(&skipped))
             } else {
                 base_note
             };
             s.resync = true;
             // what was made is shown when the tree has it: the one page, or the folder they share
             s.land = match names.as_slice() {
+                _ if s.editing => None,
                 [] => None,
                 [one] => Some(one.clone()),
                 many => Some(common_folder(many)).filter(|f| !f.is_empty()),
@@ -6038,6 +6061,7 @@ fn setup_session(s: &mut App, waker: Waker) {
     s.tex_preview_req.set_waker(waker.clone());
     s.scad_req.set_waker(waker.clone());
     s.scad_export_req.set_waker(waker.clone());
+    s.upload_req.set_waker(waker.clone());
     s.part_req.set_waker(waker.clone());
     s.asks_req.set_waker(waker.clone());
     s.waiting_req.set_waker(waker.clone());
@@ -13340,8 +13364,13 @@ fn take_pics(s: &mut App) -> bool {
         }
     }
     // a picture's decode ends on another thread and wakes the app: it is drawn at the next look
-    let ready = s.pics.values().filter(|i| i.is_ready()).count();
-    any |= std::mem::replace(&mut s.pics_ready, ready) != ready;
+    let ready = s.pics.iter().filter(|(_, i)| i.is_ready()).fold((0, 0), |(tiles, pages), (k, _)| if k.starts_with("tile:") { (tiles + 1, pages) } else { (tiles, pages + 1) });
+    let before = std::mem::replace(&mut s.pics_ready, ready);
+    any |= before != ready;
+    if before.1 != ready.1 {
+        // the readers keep what they drew: without this one goes on showing a picture as broken that was not decoded when it was drawn
+        s.pics_gen = s.pics_gen.wrapping_add(1);
+    }
     for (src, res) in got {
         if src.starts_with("tile:") {
             s.tiles_flying = s.tiles_flying.saturating_sub(1);
@@ -16556,7 +16585,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         for picked in api::web::drain_picked() {
             changed = true;
             match picked.kind {
-                api::WebPickKind::Upload => upload_bytes(s, picked.files),
+                api::WebPickKind::Upload => upload_bytes(s, picked.files, picked.held),
                 api::WebPickKind::MapImport => map_import_bytes(s, picked.files),
                 api::WebPickKind::VaultRestore => {
                     if let Some((name, bytes)) = picked.files.into_iter().next() {
@@ -18189,6 +18218,32 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             Err(e) => not_done(s, &e),
         }
     }
+    let said = s.upload_said.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(said) = said {
+        changed = true;
+        s.note = said;
+    }
+    if let Some(r) = s.upload_req.take() {
+        changed = true;
+        match r {
+            Ok(Uploading::Read(plan, dir)) => upload_read(s, plan, &dir),
+            Ok(Uploading::Sent(op, pics, from)) => {
+                // what these pages show is in the owner's own bucket
+                for n in &pics {
+                    s.prefs.allow_outside(n);
+                }
+                if !pics.is_empty() {
+                    save_prefs(s);
+                }
+                let moved = in_front(s) != from;
+                applied(s, op);
+                if moved {
+                    s.land = None;
+                }
+            }
+            Err(e) => not_done(s, &e),
+        }
+    }
     if let Some(r) = s.comment_req.take() {
         changed = true;
         commented(s, r);
@@ -18855,12 +18910,17 @@ fn upload_note(made: usize, skipped: &[String]) -> String {
         1 => "uploaded 1 page".to_owned(),
         n => format!("uploaded {n} pages"),
     };
+    format!("{pages}{}", left_out(skipped))
+}
+
+/// The first few files left out, as the end of a note.
+fn left_out(skipped: &[String]) -> String {
     if skipped.is_empty() {
-        return pages;
+        return String::new();
     }
     let shown = skipped.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
     let more = if skipped.len() > 4 { format!(", and {} more", skipped.len() - 4) } else { String::new() };
-    format!("{pages}. Left out {}: {shown}{more}", skipped.len())
+    format!(". Left out {}: {shown}{more}", skipped.len())
 }
 
 /// The folder every one of these pages is under, or nothing.
@@ -19223,7 +19283,7 @@ fn upload_dir(s: &mut App) -> String {
     }
 }
 
-/// Asks for a file or a folder and uploads the text files in it as pages, in the folder `to` when there is one.
+/// Asks for a file or a folder and uploads what is in it, in the folder `to` when there is one.
 /// Whether it asked: an edit that cannot be left refuses it.
 fn ask_upload(s: &mut App, folder: bool, to: Option<String>, tx: &mut Tx) -> bool {
     s.upload_to = None;
@@ -19239,7 +19299,7 @@ fn ask_upload(s: &mut App, folder: bool, to: Option<String>, tx: &mut Tx) -> boo
         let Some(waker) = s.global.waker.clone() else { return false };
         if let Err(e) = api::web::pick_files(
             api::WebPickKind::Upload,
-            ".md,.gmi,.html,.htm,.txt,.text,.js,.css,.hoon,.tex,.latex,.fodt,.fods,.geojson,.scad,.csv,.odt,.ods",
+            "",
             true,
             folder,
             waker,
@@ -19259,108 +19319,202 @@ fn ask_upload(s: &mut App, folder: bool, to: Option<String>, tx: &mut Tx) -> boo
         if folder {
             tx.open_folder(options, answer);
         } else {
-            tx.open_file(options.filter("Pages", &["md", "gmi", "html", "htm", "txt", "text", "js", "css", "hoon", "tex", "latex", "fodt", "fods", "geojson", "scad", "csv", "odt", "ods"]), answer);
+            tx.open_file(options, answer);
         }
     }
     s.upload_to = to;
     true
 }
 
-/// Uploads in-memory `(filename, bytes)` files picked via the browser `<input type="file">` bridge.
-#[cfg(target_arch = "wasm32")]
-fn upload_bytes(s: &mut App, files: Vec<(String, Vec<u8>)>) {
-    if files.is_empty() || !leave_edit(s) {
-        return;
+/// Makes ready for an upload and gives the folder it goes to, or nothing when it cannot begin.
+fn upload_begin(s: &mut App) -> Option<String> {
+    s.global.dropping = false;
+    if s.upload_req.is_pending() || s.upload_ask.is_some() {
+        s.note = "an upload is still running. Try again when it is done".into();
+        return None;
+    }
+    if !leave_edit(s) {
+        return None;
     }
     if s.memory {
         flip(s);
     }
-    let dir = upload_dir(s);
-    s.global.dropping = false;
-    s.note = if files.len() == 1 { format!("reading {}", files[0].0) } else { format!("reading {} files", files.len()) };
-    let plan = upload::read_bytes_all(&files, &dir);
-    match s.conn.clone() {
-        Some(c) => s.op_req.request((c, plan), |(c, plan)| {
-            let total = plan.items.len();
-            let items: Vec<(String, &str, String)> = plan.items.into_iter().map(|i| (i.name, i.kind, i.body)).collect();
-            let mut committed: Vec<Page> = Vec::with_capacity(total);
-            for part in items.chunks(50) {
-                match c.save_batch(part) {
-                    Ok(()) => {
-                        for (name, kind, body) in part {
-                            committed.push(Page { name: name.clone(), body: body.clone(), kind: (*kind).to_owned(), rev: 1 });
-                        }
-                    }
-                    Err(e) => {
-                        if committed.is_empty() {
-                            return Err(e);
-                        }
-                        let failed = total.saturating_sub(committed.len());
-                        return Ok(Op::Uploaded { made: committed, skipped: plan.skipped, failed, err: Some(e) });
-                    }
-                }
-            }
-            Ok(Op::Uploaded { made: committed, skipped: plan.skipped, failed: 0, err: None })
-        }),
-        None => {
-            let made: Vec<Page> = plan.items.into_iter().map(|i| Page { name: i.name, body: i.body, kind: i.kind.into(), rev: 1 }).collect();
-            applied(s, Op::Uploaded { made, skipped: plan.skipped, failed: 0, err: None });
-            if let Some(name) = s.land.take() {
-                land_on(s, &name);
-            }
-        }
-    }
+    Some(upload_dir(s))
 }
 
-/// Reads the picked file or folder and saves its pages, off the window's thread.
+/// Uploads files picked in the browser: `(filename, bytes)`, and those held for the S3 bucket.
+#[cfg(target_arch = "wasm32")]
+fn upload_bytes(s: &mut App, files: Vec<(String, Vec<u8>)>, held: Vec<(String, u64, usize)>) {
+    let Some(dir) = upload_begin(s) else { return };
+    let mut plan = upload::read_bytes_all(&files, &dir);
+    plan.media = held.into_iter().map(|(rel, size, id)| upload::Media { rel, name: String::new(), size, src: upload::Source::Held(id) }).collect();
+    upload_read(s, plan, &dir);
+}
+
+/// Reads the picked file or folder and uploads it, off the window's thread.
 fn upload(s: &mut App, paths: Vec<std::path::PathBuf>) {
-    if paths.is_empty() || !leave_edit(s) {
+    if paths.is_empty() {
         return;
     }
-    if s.memory {
-        flip(s);
-    }
-    let dir = upload_dir(s);
-    s.global.dropping = false;
+    let Some(dir) = upload_begin(s) else { return };
     s.note = match paths.as_slice() {
         [one] => format!("reading {}", one.display()),
         many => format!("reading {} files", many.len()),
     };
-    match s.conn.clone() {
-        Some(c) => s.op_req.request((c, paths, dir), |(c, paths, dir)| {
-            let plan = upload::read_all(&paths, &dir);
-            let total = plan.items.len();
-            let items: Vec<(String, &str, String)> = plan.items.into_iter().map(|i| (i.name, i.kind, i.body)).collect();
-            let mut committed: Vec<Page> = Vec::with_capacity(total);
-            // fifty to a request, as the web client sends them: if a later chunk fails, commit what landed and report exact counts
-            for part in items.chunks(50) {
-                match c.save_batch(part) {
-                    Ok(()) => {
-                        for (name, kind, body) in part {
-                            committed.push(Page { name: name.clone(), body: body.clone(), kind: (*kind).to_owned(), rev: 1 });
-                        }
-                    }
-                    Err(e) => {
-                        if committed.is_empty() {
-                            return Err(e);
-                        }
-                        let failed = total.saturating_sub(committed.len());
-                        return Ok(Op::Uploaded { made: committed, skipped: plan.skipped, failed, err: Some(e) });
-                    }
-                }
-            }
-            Ok(Op::Uploaded { made: committed, skipped: plan.skipped, failed: 0, err: None })
-        }),
+    if s.conn.is_some() {
+        s.upload_req.request((paths, dir), |(paths, dir)| Ok(Uploading::Read(upload::read_all(&paths, &dir), dir)));
+    } else {
+        let plan = upload::read_all(&paths, &dir);
+        upload_read(s, plan, &dir);
+    }
+}
+
+/// The files are read: sends them, once there is a yes for what needs one.
+fn upload_read(s: &mut App, mut plan: upload::Plan, dir: &str) {
+    upload::name_media(&mut plan, dir, &s.names);
+    if s.conn.is_some() && s3::question(&plan.media).is_some() {
+        s.note.clear();
+        s.upload_ask = Some(plan);
+    } else {
+        upload_send(s, plan);
+    }
+}
+
+/// Answers the question about the S3 bucket. The pages go either way.
+fn upload_answer(s: &mut App, yes: bool) {
+    let Some(mut plan) = s.upload_ask.take() else { return };
+    if !yes {
+        plan.skipped.extend(plan.media.drain(..).map(|m| m.rel));
+    }
+    upload_send(s, plan);
+}
+
+/// The page or folder in front.
+fn in_front(s: &App) -> Option<String> {
+    s.open.as_ref().map(|p| p.name.clone()).or_else(|| s.folder.clone())
+}
+
+fn upload_send(s: &mut App, mut plan: upload::Plan) {
+    let Some(c) = s.conn.clone() else {
         // sample pages: kept for the session
-        None => {
-            let plan = upload::read_all(&paths, &dir);
-            let made: Vec<Page> = plan.items.into_iter().map(|i| Page { name: i.name, body: i.body, kind: i.kind.into(), rev: 1 }).collect();
-            applied(s, Op::Uploaded { made, skipped: plan.skipped, failed: 0, err: None });
-            if let Some(name) = s.land.take() {
-                land_on(s, &name);
+        plan.skipped.extend(plan.media.drain(..).map(|m| format!("{} (that needs a ship)", m.rel)));
+        let made: Vec<Page> = plan.items.into_iter().map(|i| Page { name: i.name, body: i.body, kind: i.kind.into(), rev: 1 }).collect();
+        applied(s, Op::Uploaded { made, skipped: plan.skipped, failed: 0, err: None });
+        if let Some(name) = s.land.take() {
+            land_on(s, &name);
+        }
+        return;
+    };
+    s.note = match plan.items.len() + plan.media.len() {
+        0 => String::new(),
+        1 => "uploading".into(),
+        n => format!("uploading {n} files"),
+    };
+    let (said, waker, from) = (s.upload_said.clone(), s.global.waker.clone(), in_front(s));
+    s.upload_req.request((c, plan), move |(c, plan)| {
+        upload_all(&c, plan, |t| {
+            *said.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
+            if let Some(w) = &waker {
+                w();
+            }
+        })
+        .map(|(op, pics)| Uploading::Sent(op, pics, from))
+    });
+}
+
+/// Saves the pages, then sends each file for the S3 bucket and saves the
+/// page that shows it. Gives by name too the pages with their file in them,
+/// and not only a link to it.
+fn upload_all(c: &Conn, plan: upload::Plan, say: impl Fn(String)) -> Result<(Op, Vec<String>), String> {
+    let upload::Plan { items, media, mut skipped } = plan;
+    let total = items.len();
+    let items: Vec<(String, &str, String)> = items.into_iter().map(|i| (i.name, i.kind, i.body)).collect();
+    let mut made: Vec<Page> = Vec::with_capacity(total + media.len());
+    // fifty to a request, as the web client sends them: if a later chunk fails, commit what landed and report exact counts
+    for part in items.chunks(50) {
+        if let Err(e) = c.save_batch(part) {
+            if made.is_empty() {
+                return Err(e);
+            }
+            let failed = total - made.len();
+            skipped.extend(media.iter().map(|m| format!("{} (not sent)", m.rel)));
+            return Ok((Op::Uploaded { made, skipped, failed, err: Some(e) }, Vec::new()));
+        }
+        made.extend(part.iter().map(|(name, kind, body)| Page { name: name.clone(), body: body.clone(), kind: (*kind).to_owned(), rev: 1 }));
+    }
+    let mut pics = Vec::new();
+    if !media.is_empty() {
+        let bucket = match c.bucket() {
+            Ok(Some(b)) => Ok(b),
+            Ok(None) => Err("S3 storage is not configured on this ship".to_owned()),
+            Err(e) => Err(format!("the ship did not say where its S3 storage is: {e}")),
+        };
+        let all = media.len();
+        // the ship stopped answering: what is left would be sent and have no page
+        let mut lost = false;
+        for (i, m) in media.into_iter().enumerate() {
+            let b = match &bucket {
+                Ok(b) if !lost => b,
+                Ok(_) => {
+                    skipped.push(format!("{} (not sent)", m.rel));
+                    continue;
+                }
+                Err(e) => {
+                    skipped.push(format!("{} ({e})", m.rel));
+                    continue;
+                }
+            };
+            say(format!("uploading to S3 {}/{all}: {}", i + 1, m.leaf()));
+            let (body, at) = match s3::send(b, &m) {
+                Ok(sent) => sent,
+                Err(e) => {
+                    skipped.push(format!("{} ({e})", m.rel));
+                    continue;
+                }
+            };
+            let page = Page { name: m.name, body, kind: "md".into(), rev: 1 };
+            // only as a new page: the tree here may be older than the ship's
+            match c.save_as(&page, None, true) {
+                Ok(rev) => {
+                    if s3::shows(&m.rel) {
+                        pics.push(page.name.clone());
+                    }
+                    made.push(Page { rev, ..page });
+                }
+                Err(e) => {
+                    lost = api::gone(&e) || api::timed_out(&e);
+                    let why = if e.starts_with("409") { format!("there is a page {} already", page.name) } else { e };
+                    skipped.push(format!("{} (it is in the S3 bucket at {at}, but its page was not saved: {why})", m.rel));
+                }
             }
         }
     }
+    Ok((Op::Uploaded { made, skipped, failed: 0, err: None }, pics))
+}
+
+/// The question before files go to the S3 bucket.
+fn upload_view(s: &App, k: &Kit, layer: &mut Vec<El>) {
+    let Some(plan) = s.upload_ask.as_ref().filter(|_| s.prompt.is_none()) else { return };
+    let Some(ask) = s3::question(&plan.media) else { return };
+    let also = match plan.items.len() {
+        0 => String::new(),
+        1 => " The page is uploaded either way.".into(),
+        n => format!(" The {n} pages are uploaded either way."),
+    };
+    let acts = row()
+        .w_full()
+        .gap(8.0)
+        .justify_end()
+        .flex_wrap()
+        .child(Button::new(if plan.media.len() == 1 { "Leave it out" } else { "Leave them out" }).variant(ButtonVariant::Ghost).on_press(|s: &mut App| upload_answer(s, false)).build(k).key("s3-no"))
+        .child(Button::new("Upload to S3").variant(ButtonVariant::Contrast).on_press(|s: &mut App| upload_answer(s, true)).build(k).key("s3-yes"));
+    Dialog::new("s3-ask", "Upload to S3?")
+        .open(true)
+        .width(440.0)
+        .fit()
+        .on_close(|s: &mut App| upload_answer(s, false))
+        .child(col().w_full().px(16.0).pb(16.0).gap(14.0).child(text(format!("{ask}{also}")).font(k.ty.body).color(k.c.text_base).w_full()).child(acts))
+        .build(k, layer);
 }
 
 /// Shows what a template made: the page of that name, or the index of
@@ -31738,6 +31892,8 @@ fn restart_busy_reason(s: &App) -> Option<&'static str> {
         Some("A vault export or restore is running. Press Restart again once it finishes")
     } else if s.global.mount_req.is_pending() {
         Some("A local folder mount operation is running. Press Restart again once it finishes")
+    } else if s.upload_req.is_pending() {
+        Some("An upload is running. Press Restart again once it finishes")
     } else {
         None
     }
@@ -31843,6 +31999,9 @@ fn unsaved_close_warning(s: &App) -> Option<String> {
         && (v.dirty || v.has_unsynced_edit().is_some())
     {
         return Some(format!("You have unsaved edits in Writer document {}.", v.name));
+    }
+    if s.upload_req.is_pending() {
+        return Some("An upload is still running.".into());
     }
     None
 }
@@ -36132,6 +36291,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     template_view(s, &k, &mut layer);
     prompt_view(s, &k, titlebar_band, &mut layer);
     ships_view(s, &k, &mut layer);
+    upload_view(s, &k, &mut layer);
     share_view(s, &k, &mut layer);
     merge_pick_view(s, &k, &mut layer);
     if s.global.dropping && !s.editing {
@@ -36877,6 +37037,9 @@ mod tests {
         assert_eq!(s.pics_gen, 0, "map tiles must not invalidate memoized Markdown readers");
         insert_pic(&mut s, "https://example.test/a.png".into(), cache.rgba(1, 1, vec![255, 0, 0, 255]));
         assert_eq!(s.pics_gen, 1, "page images bump pics_gen so memoized readers refresh");
+        assert!(take_pics(&mut s));
+        assert_eq!(s.pics_gen, 2, "a picture whose decode has ended is drawn, though the page was drawn without it");
+        assert!(!take_pics(&mut s) && s.pics_gen == 2, "and only once");
         // render two frames with an unchanged page and verify the memoized reader mounts cleanly
         let mut rt = rune::Runtime::new(s, view, (1000.0, 700.0), rune::Env::default());
         rt.frame(0.0);
@@ -38578,7 +38741,7 @@ mod tests {
         let mut s = sample("welcome");
         upload(&mut s, vec![root.join("Trip")]);
         assert!(s.names.contains(&"trip/plan".to_owned()) && s.cache["trip/days/one"].body == "one\n");
-        assert_eq!(s.note, "uploaded 2 pages. Left out 1: Trip/photo.png (not a kind of page)");
+        assert_eq!(s.note, "uploaded 2 pages. Left out 1: Trip/photo.png (that needs a ship)");
         assert_eq!((s.open.is_none(), s.folder.as_deref()), (true, Some("trip")), "the folder they share is shown");
         // one file, into the folder showing: it is opened
         upload(&mut s, vec![root.join("Trip/plan.md")]);
@@ -43100,6 +43263,10 @@ mod tests {
         assert!(su.names.contains(&"up/1".to_owned()));
         assert!(su.cache.contains_key("up/1"));
         assert!(su.note.contains("uploaded 1 file(s), 2 failed"), "{}", su.note);
+
+        // the files left out are named then too
+        applied(&mut su, Op::Uploaded { made: Vec::new(), skipped: vec!["a.png (not sent)".into()], failed: 1, err: Some("500 boom".into()) });
+        assert!(su.note.ends_with("1 failed (500 boom). Left out 1: a.png (not sent)"), "{}", su.note);
 
         // C.14: Theme poll generation counter prevents stale poll from reverting newer local theme change.
         let mut st = sample("welcome");
