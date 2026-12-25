@@ -34553,12 +34553,14 @@ fn inspector_relevant(s: &App) -> bool {
 }
 
 /// The drawer a swipe in from the left or right side of a phone would open now, as on the web.
-/// Not over a dialog or another drawer, nor while text is selected. Nor in an editor, a sheet or
+/// Not at login, over a dialog or another drawer, nor while text is selected. Nor in an editor, a sheet or
 /// a map, where a sideways drag scrolls the toolbar or moves the map.
 #[cfg(any(target_arch = "wasm32", test))]
 fn edge_drawer(s: &App, from_left: bool) -> Option<MobileDrawer> {
     let selecting = |e: &TextEdit| e.focused && !e.selected().is_empty();
     if !is_mobile_width(s.global.viewport_w)
+        || (s.conn.is_none() && !s.sample)
+        || s.adding
         || s.global.mobile_drawer.is_some()
         || s.editing
         || s.writer.as_ref().is_some_and(|v| v.focused_edit().is_some())
@@ -46218,6 +46220,8 @@ mod tests {
             assert!(!edge_swipe(&mut s, true) && s.global.mobile_drawer.is_none(), "{what}");
         };
         blocked("a wide window", |s| s.global.viewport_w = 1200.0);
+        blocked("the login screen", |s| s.sample = false);
+        blocked("adding a ship", |s| s.adding = true);
         blocked("a dialog", |s| s.prompt = Some(Prompt::NewFolder(TextEdit::new(""))));
         blocked("search", |s| seek::open(s, seek::Scope::All, ""));
         blocked("the editor", |s| s.editing = true);
