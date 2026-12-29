@@ -16908,20 +16908,28 @@
   ?^  pb  (pure:m pb)
   (peer-base-remember shp)
 ::  +peer-base-probe: check whether `shp` answers at layout `base` right now.
-::  Tries the tiny /pub/share-move marker first and falls back to /pub/index
-::  only when the peer answered (non-~) without /pub/share-move, so modern
-::  peers never transfer their full /pub/index and offline or weir-blocked
-::  peers time out only once per base.
+::  Tries the tiny /pub/share-move marker first, so a peer that has it never
+::  transfers its full /pub/index, and asks for /pub/index on any other
+::  outcome. No answer counts as one: a peer that upgraded from grubbery
+::  state %16 serves files it has not written since under their old hashes,
+::  our kernel drops those, and the read never settles. The marker is written
+::  once, so it stays that way, while the index is written on every publish.
+::  Both reads share one deadline, ~s8 per base. A page open repeats this for
+::  a peer that never answers, since only an answer is remembered, so a
+::  longer wait here is paid several times over.
 ++  peer-base-probe
   |=  [base=path shp=@p]
   =/  m  (fiber:fiber:nexus ,?)
   ^-  form:m
+  ;<  t0=@da  bind:m  bowl-now
+  =/  until=@da  (add t0 ~s8)
   ;<  cap=(unit view:nexus)  bind:m
-    (peek-remote-quiet [%& %& (weld base /pub) %'share-move'] shp ~s8)
+    (peek-remote-quiet [%& %& (weld base /pub) %'share-move'] shp ~s3)
   ?:  ?=([~ %file *] cap)  (pure:m &)
-  ?~  cap  (pure:m |)
+  ;<  t=@da  bind:m  bowl-now
+  ?:  (gte t until)  (pure:m |)
   ;<  ix=(unit view:nexus)  bind:m
-    (peek-remote-quiet [%& %& (weld base /pub) %index] shp ~s8)
+    (peek-remote-quiet [%& %& (weld base /pub) %index] shp (sub until t))
   (pure:m ?=([~ %file *] ix))
 ::  +peer-base-remember: ask the peer (+peer-base) and record the answer. A
 ::  peer that answers at neither layout is not recorded.
