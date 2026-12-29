@@ -278,12 +278,12 @@ pub fn place_said(place: &str) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 pub const LOCK_STALE_SECS: u64 = 15;
 
-/// Whether a lock stamped `ts` is a live window's at `now`. A stamp from the future is no live
-/// window's: a clock set back after a window died holding the lock would otherwise keep the page
-/// locked for as long as it was ahead.
+/// Whether a lock stamped `ts` is a live window's at `now`. A stamp from the future counts as live,
+/// so a clock stepped back never lets a second window take a live lock; the callers pull such a
+/// stamp back to `now`, so a dead holder frees within the stale window.
 #[cfg(not(target_arch = "wasm32"))]
 fn lock_live(ts: u64, now: u64) -> bool {
-    ts <= now.saturating_add(LOCK_STALE_SECS) && now.saturating_sub(ts) <= LOCK_STALE_SECS
+    now.saturating_sub(ts) <= LOCK_STALE_SECS
 }
 
 /// On-disk record for a same-device multi-window edit lock (matching `36-editlock.js`).
@@ -364,7 +364,11 @@ pub fn lock_poll(dir: &std::path::Path, key: &str, me: &str, now: u64) -> LockSt
             let _ = write_lock(dir, key, &LockFile { holder: me.to_owned(), ts: now, give_to: String::new() });
             LockStatus::Held
         }
-        Some(cur) if lock_live(cur.ts, now) => {
+        Some(mut cur) if lock_live(cur.ts, now) => {
+            if cur.ts > now {
+                cur.ts = now;
+                let _ = write_lock(dir, key, &cur);
+            }
             LockStatus::Busy { holder: cur.holder, requested: cur.give_to == me }
         }
         _ => {
@@ -381,6 +385,7 @@ pub fn lock_ask_takeover(dir: &std::path::Path, key: &str, me: &str, now: u64) -
     match read_lock(&path) {
         Some(mut cur) if cur.holder != me && lock_live(cur.ts, now) => {
             cur.give_to = me.to_owned();
+            cur.ts = cur.ts.min(now);
             let _ = write_lock(dir, key, &cur);
             LockStatus::Busy { holder: cur.holder, requested: true }
         }
@@ -609,17 +614,47 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_stamped_in_the_future_is_not_a_live_one() {
+    fn a_lock_stamped_in_the_future_is_pulled_back_not_taken() {
         let dir = std::env::temp_dir().join(format!("lattice-lock-skew-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let key = lock_key("http://localhost:8080", "~zod", "notes/plan");
-        // a window died holding the lock while this device's clock ran ahead, and the clock was then set right
+        let busy = |requested| LockStatus::Busy { holder: "win-a".into(), requested };
+        let stale = LOCK_STALE_SECS;
+
+        // a window that dies holding the lock while the clock was ahead: the clock then steps back 1 h
         assert_eq!(lock_poll(&dir, &key, "win-a", 1_000_000), LockStatus::Held);
-        let now = 1_000_000 - 3600;
-        assert_eq!(lock_ask_takeover(&dir, &key, "win-b", now), LockStatus::Held, "a takeover is not refused by a holder an hour ahead");
+        let t0 = 1_000_000 - 3600;
+        assert_eq!(lock_poll(&dir, &key, "win-b", t0), busy(false), "a stamp from the future is still live");
+        assert_eq!(read_lock(&lock_path(&dir, &key)).unwrap().ts, t0, "the stamp is pulled back to now");
+        assert_eq!(lock_poll(&dir, &key, "win-b", t0 + stale), busy(false));
+        assert_eq!(lock_poll(&dir, &key, "win-b", t0 + stale + 1), LockStatus::Held, "freed within the stale window");
         let _ = std::fs::remove_dir_all(&dir);
+
+        // the same through a takeover request
         assert_eq!(lock_poll(&dir, &key, "win-a", 1_000_000), LockStatus::Held);
-        assert_eq!(lock_poll(&dir, &key, "win-b", now), LockStatus::Held, "the lock is not held for an hour by a stamp from the future");
+        assert_eq!(lock_ask_takeover(&dir, &key, "win-b", t0), busy(true));
+        assert_eq!(read_lock(&lock_path(&dir, &key)).unwrap().ts, t0);
+        assert_eq!(lock_ask_takeover(&dir, &key, "win-b", t0 + stale + 1), LockStatus::Held);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // a live holder keeps its lock across a 60 s step back
+        assert_eq!(lock_poll(&dir, &key, "win-a", 1_000_000), LockStatus::Held);
+        let back = 1_000_000 - 60;
+        assert_eq!(lock_poll(&dir, &key, "win-b", back), busy(false));
+        assert_eq!(lock_poll(&dir, &key, "win-a", back + 1), LockStatus::Held);
+        assert_eq!(lock_poll(&dir, &key, "win-b", back + 2), busy(false));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // boundaries: 15 s old is live, 16 s old is not
+        assert_eq!(lock_poll(&dir, &key, "win-a", 100), LockStatus::Held);
+        assert_eq!(lock_poll(&dir, &key, "win-b", 100 + 15), busy(false));
+        assert_eq!(lock_poll(&dir, &key, "win-b", 100 + 16), LockStatus::Held);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(lock_poll(&dir, &key, "win-a", 100), LockStatus::Held);
+        assert_eq!(lock_ask_takeover(&dir, &key, "win-b", 100 + 15), busy(true));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(lock_poll(&dir, &key, "win-a", 100), LockStatus::Held);
+        assert_eq!(lock_ask_takeover(&dir, &key, "win-b", 100 + 16), LockStatus::Held);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
