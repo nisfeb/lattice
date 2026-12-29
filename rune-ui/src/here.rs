@@ -278,6 +278,14 @@ pub fn place_said(place: &str) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 pub const LOCK_STALE_SECS: u64 = 15;
 
+/// Whether a lock stamped `ts` is a live window's at `now`. A stamp from the future is no live
+/// window's: a clock set back after a window died holding the lock would otherwise keep the page
+/// locked for as long as it was ahead.
+#[cfg(not(target_arch = "wasm32"))]
+fn lock_live(ts: u64, now: u64) -> bool {
+    ts <= now.saturating_add(LOCK_STALE_SECS) && now.saturating_sub(ts) <= LOCK_STALE_SECS
+}
+
 /// On-disk record for a same-device multi-window edit lock (matching `36-editlock.js`).
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -356,7 +364,7 @@ pub fn lock_poll(dir: &std::path::Path, key: &str, me: &str, now: u64) -> LockSt
             let _ = write_lock(dir, key, &LockFile { holder: me.to_owned(), ts: now, give_to: String::new() });
             LockStatus::Held
         }
-        Some(cur) if now.saturating_sub(cur.ts) <= LOCK_STALE_SECS => {
+        Some(cur) if lock_live(cur.ts, now) => {
             LockStatus::Busy { holder: cur.holder, requested: cur.give_to == me }
         }
         _ => {
@@ -371,7 +379,7 @@ pub fn lock_poll(dir: &std::path::Path, key: &str, me: &str, now: u64) -> LockSt
 pub fn lock_ask_takeover(dir: &std::path::Path, key: &str, me: &str, now: u64) -> LockStatus {
     let path = lock_path(dir, key);
     match read_lock(&path) {
-        Some(mut cur) if cur.holder != me && now.saturating_sub(cur.ts) <= LOCK_STALE_SECS => {
+        Some(mut cur) if cur.holder != me && lock_live(cur.ts, now) => {
             cur.give_to = me.to_owned();
             let _ = write_lock(dir, key, &cur);
             LockStatus::Busy { holder: cur.holder, requested: true }
@@ -597,6 +605,21 @@ mod tests {
         lock_release(&dir, &key, "win-c");
         assert_eq!(lock_poll(&dir, &key, "win-a", 200), LockStatus::Held);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lock_stamped_in_the_future_is_not_a_live_one() {
+        let dir = std::env::temp_dir().join(format!("lattice-lock-skew-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = lock_key("http://localhost:8080", "~zod", "notes/plan");
+        // a window died holding the lock while this device's clock ran ahead, and the clock was then set right
+        assert_eq!(lock_poll(&dir, &key, "win-a", 1_000_000), LockStatus::Held);
+        let now = 1_000_000 - 3600;
+        assert_eq!(lock_ask_takeover(&dir, &key, "win-b", now), LockStatus::Held, "a takeover is not refused by a holder an hour ahead");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(lock_poll(&dir, &key, "win-a", 1_000_000), LockStatus::Held);
+        assert_eq!(lock_poll(&dir, &key, "win-b", now), LockStatus::Held, "the lock is not held for an hour by a stamp from the future");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
