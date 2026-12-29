@@ -16908,21 +16908,48 @@
   ?^  pb  (pure:m pb)
   (peer-base-remember shp)
 ::  +peer-base-probe: check whether `shp` answers at layout `base` right now.
-::  Tries the tiny /pub/share-move marker first and falls back to /pub/index
-::  only when the peer answered (non-~) without /pub/share-move, so modern
-::  peers never transfer their full /pub/index and offline or weir-blocked
-::  peers time out only once per base.
+::  Asks for the tiny /pub/share-move marker first, so a peer that has it
+::  never transfers its full /pub/index. A peer that says it has no marker
+::  is an older lattice, and gets ~s8 more for its /pub/index.
+::
+::  No answer says nothing: a peer that upgraded from grubbery state %16
+::  can serve files it has not written since under their old hashes, our
+::  kernel drops those, and the read never settles. The marker is written
+::  once, so it stays that way, while the index is written on every
+::  publish. So after ~s3 of silence we ask for the index too, and the
+::  first of the two to arrive before ~s8 answers. The marker still counts
+::  then, since a slow peer's reply may be on its way. A page open repeats
+::  this for a peer that never answers, since only an answer is remembered,
+::  so a longer wait here is paid several times over.
 ++  peer-base-probe
   |=  [base=path shp=@p]
   =/  m  (fiber:fiber:nexus ,?)
   ^-  form:m
-  ;<  cap=(unit view:nexus)  bind:m
-    (peek-remote-quiet [%& %& (weld base /pub) %'share-move'] shp ~s8)
+  =/  mark=road:tarball  [%& %& (weld base /pub) %'share-move']
+  =/  indx=road:tarball  [%& %& (weld base /pub) %index]
+  =/  ask-index
+    ^-  form:m
+    ;<  ix=(unit view:nexus)  bind:m  (peek-remote-quiet indx shp ~s8)
+    (pure:m ?=([~ %file *] ix))
+  ;<  now=@da  bind:m  bowl-now
+  =/  soon=@da  (add now ~s3)
+  =/  until=@da  (add now ~s8)
+  ;<  mw=wire  bind:m  (nonce:io /peek)
+  ;<  ~  bind:m  (send-dart:io %node mw (remote-road mark shp) %peek ~ ~ %.y)
+  ;<  ~  bind:m  (send-wait-dated soon)
+  ;<  cap=(unit view:nexus)  bind:m  (take-peek-or-wake mw soon)
+  ;<  ~  bind:m  (cancel-timer:io /wait/(scot %da soon))
   ?:  ?=([~ %file *] cap)  (pure:m &)
-  ?~  cap  (pure:m |)
-  ;<  ix=(unit view:nexus)  bind:m
-    (peek-remote-quiet [%& %& (weld base /pub) %index] shp ~s8)
-  (pure:m ?=([~ %file *] ix))
+  ?^  cap  ask-index
+  ;<  iw=wire  bind:m  (nonce:io /peek)
+  ;<  ~  bind:m  (send-dart:io %node iw (remote-road indx shp) %peek ~ ~ %.y)
+  ;<  ~  bind:m  (send-wait-dated until)
+  ;<  got=(unit [w=wire =view:nexus])  bind:m
+    (take-peeks-or-wake (sy mw iw ~) until)
+  ;<  ~  bind:m  (cancel-timer:io /wait/(scot %da until))
+  ?~  got  (pure:m |)
+  ?:  ?=(%file -.view.u.got)  (pure:m &)
+  ?:(=(mw w.u.got) ask-index (pure:m |))
 ::  +peer-base-remember: ask the peer (+peer-base) and record the answer. A
 ::  peer that answers at neither layout is not recorded.
 ++  peer-base-remember
@@ -19155,6 +19182,18 @@
   |=  [pwire=wire until=@da]
   =/  m  (fiber:fiber:nexus ,(unit view:nexus))
   ^-  form:m
+  ;<  got=(unit [w=wire =view:nexus])  bind:m
+    (take-peeks-or-wake (sy pwire ~) until)
+  (pure:m ?~(got ~ `view.u.got))
+::  +take-peeks-or-wake: the same for several peeks at once. The first to
+::  answer wins, with its wire.
+::
+++  take-peeks-or-wake
+  |=  [pwires=(set wire) until=@da]
+  =/  m  (fiber:fiber:nexus ,(unit [w=wire =view:nexus]))
+  ^-  form:m
+  ::  bound here, since the input's own `in` hides the set core below
+  =/  ours  ~(has in pwires)
   |=  input:fiber:nexus
   :+  ~  q.state
   ?+  in  [%skip ~]
@@ -19164,11 +19203,11 @@
       ::  the peek we're actually awaiting. peek-remote-wait always sends a %node dart,
       ::  so match that shape (wire sits at a consistent axis only within one branch).
       [~ %veto %node * * *]
-    ?.  =(pwire wire.dart.u.in)  [%skip ~]
+    ?.  (ours wire.dart.u.in)  [%skip ~]
     [%done ~]
       [~ %peek * *]
-    ?.  =(pwire wire.u.in)  [%skip ~]
-    [%done `view.u.in]
+    ?.  (ours wire.u.in)  [%skip ~]
+    [%done `[wire.u.in view.u.in]]
       [~ %poke * *]
     ?.  =([/ %timer-wake] p.sage.u.in)  [%skip ~]
     =/  wak=path  !<(path q.sage.u.in)
@@ -28165,6 +28204,10 @@
       ?^  cap  (pure:(fiber:fiber:nexus ,(unit view:nexus)) cap)
       (peek-remote-quiet [%& %& (weld u.base /pub) %'share-move'] who.job ~s8)
     ?:  ?=([~ %file *] cap2)  (send-mov)
+    ::  only a peer that says it has no marker is an older one. Silence may
+    ::  be a current peer whose marker never settles (+peer-base-probe), and
+    ::  the %del below would fail its links, so that retries too
+    ?~  cap2  (pure:bm |)
     ::  older recipient without /pub/share-move: add new first, then del old
     =/  add-act=action:ls
       ?:((dir-key:ls new.job) [%dir new.job mode.job] [%add new.job mode.job])
